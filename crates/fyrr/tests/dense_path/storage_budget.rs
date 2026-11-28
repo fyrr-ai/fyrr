@@ -1777,3 +1777,94 @@ async fn status_and_receipts_read_the_chain_no_more_than_main() {
         "writer status, the newest receipt, the oldest receipt"
     );
 }
+
+/// What `writer status` reads of the publication chain, its cut and its
+/// evidence when no envelope is stored: there is nothing to resolve, so it
+/// does not walk the retained chain, whole or trimmed.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "");
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    let mut texts = Vec::new();
+    for i in 0..4 {
+        texts.push((format!("{i}.txt"), format!("ledger entry {i}")));
+        let shown: Vec<_> = texts
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .collect();
+        sync_texts(&config, &root, &shown);
+        success(&config, &["writer", "commit"]);
+    }
+    // A copy has the rows of its source and none of its envelopes.
+    let copy = super::namespace_copy::elsewhere(&config, "copy", None);
+    super::namespace_copy::copied(&config, &copy);
+    for _ in 0..2 {
+        success(&copy, &["writer", "maintain"]);
+    }
+    for source in ["allowed", "denied"] {
+        success(&config, &["writer", "source", "purge", source, "--confirm"]);
+    }
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
+    // GETs of one status: the served manifest, the most of any older one, the
+    // cut and evidence.
+    let read = |config: &Path| {
+        let mark = seen.len();
+        let status = success(
+            &super::corrections::proxied(config, &observed),
+            &["writer", "status"],
+        );
+        assert_eq!(status["envelopes"], 0);
+        assert_eq!(status["pending_envelopes"], 0);
+        let requests = seen.all(mark);
+        let mut manifests = std::collections::BTreeMap::<_, usize>::new();
+        let mut first = None;
+        for request in &requests {
+            if let Some(path) = request.strip_prefix("GET publications/") {
+                first.get_or_insert(path);
+                *manifests.entry(path).or_default() += 1;
+            }
+        }
+        // Status reads the served manifest first.
+        let served = manifests.remove(first.unwrap()).unwrap();
+        let older = manifests.into_values().max().unwrap_or(0);
+        let count = |part: &str| requests.iter().filter(|r| r.starts_with(part)).count();
+        let cut = count("GET history-cut.json");
+        [served, older, cut, count("GET evidence/")]
+    };
+    let intact = read(&copy);
+    let purged = read(&config);
+    fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
+    for config in [&copy, &config] {
+        for _ in 0..2 {
+            success(config, &["writer", "maintain"]);
+        }
+    }
+    let trimmed = read(&copy);
+    let trimmed_purged = read(&config);
+    for config in [&copy, &config] {
+        let loaded = fyrr_core::config::load(config).unwrap();
+        let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let cut = fyrr_reader::storage::history_cut(store.as_ref(), &namespace).await;
+        assert!(cut.unwrap().is_some(), "maintenance trimmed the chain");
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    // The chains, the cursors, then the purge check, which walks the chain
+    // once. Main read the served manifest once more for the served shape.
+    assert_eq!(
+        [intact, purged, trimmed, trimmed_purged],
+        [[3, 1, 1, 0]; 4],
+        "[served, an older one, cut, evidence] GETs: intact, purged, trimmed, trimmed and purged"
+    );
+}

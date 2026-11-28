@@ -122,8 +122,11 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     let (store, root) = namespace_store(config)?;
-    // A lost retained manifest fails the walk.
-    let (served, resolved) = crate::commit::resolved_by_walk(config, &head).await?;
+    // The walk of the retained chain, at most once and only for an envelope to
+    // resolve: without one, status reads no older manifest here. A lost retained
+    // manifest fails the walk.
+    let walk = tokio::sync::OnceCell::new();
+    let resolve = || walk.get_or_try_init(|| crate::commit::resolved_by_walk(config, &head));
     let prefix = root.clone().join("envelopes");
     let mut listing = store.list(Some(&prefix)).fuse();
     let mut envelopes = 0;
@@ -146,6 +149,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         }
         #[cfg(test)]
         tests::page(paths.len());
+        let (_, resolved) = resolve().await?;
         for path in paths {
             // One decoded envelope at a time, and a 128-path page; ObjectStore's
             // listing also retains its own bounded service page.
@@ -200,7 +204,15 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     // And every chain a publication applied, of whatever source, listed in
     // this configuration or not: it breaks when its cursor goes, whatever is
     // pending, and `blocked_sources` names it.
-    let applied_chains = served.iter().flat_map(|manifest| {
+    let unwalked;
+    let served = match walk.get() {
+        Some((served, _)) => served.as_ref(),
+        None => {
+            unwalked = crate::commit::previous_manifest(store.as_ref(), &root, &head).await?;
+            unwalked.as_ref()
+        }
+    };
+    let applied_chains = served.into_iter().flat_map(|manifest| {
         manifest
             .chain_applied
             .iter()
@@ -235,7 +247,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     // A link the walk read by ID, which no listing showed, is pending when no
     // publication resolved it, as the committer applies it.
     for link in links.iter().filter(|link| !chained.contains_key(&link.id)) {
-        if pending_state(link) && !resolved.contains(&link.id) {
+        if pending_state(link) && !resolve().await?.1.contains(&link.id) {
             pending += 1;
         }
     }
@@ -266,7 +278,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     // segments of each index, which the cost of a read and of a commit follows.
     let mut fragments = 0;
     let mut index_segments = BTreeMap::<String, u64>::new();
-    if let Some(manifest) = &served {
+    if let Some(manifest) = served {
         fragments = manifest
             .files
             .iter()
