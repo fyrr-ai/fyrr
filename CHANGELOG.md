@@ -719,6 +719,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A fetch cursor belongs to one incarnation of its namespace. One issued before
+  a namespace was deleted and created again answered with text of the new
+  namespace at the same Lance version; it is now `stale_cursor`. A cursor
+  issued by an earlier build is `stale_cursor` too; fetch the first page again.
 - `fyrr writer commit --receipt` answers `receipt_unpublished` for an envelope
   that a publication rejected, also one that publication lists as applied and
   as rejected: a revision conflict, or a write API `delete_where` over more

@@ -128,6 +128,19 @@ impl Mcp {
     }
 }
 
+/// What the reader signs a cursor of the published namespace with.
+async fn cursor_signature(config: &Path, payload: &str) -> String {
+    let incarnation = super::coordination::publication(config).await.1.incarnation;
+    let loaded = fyrr_core::config::load(config).unwrap();
+    fyrr_reader::storage::hash_principal(
+        &loaded.config,
+        "cursor",
+        &format!("fyrr-fetch-2:{incarnation}:{payload}"),
+    )
+    .unwrap()[7..]
+        .to_owned()
+}
+
 impl Drop for Mcp {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -459,22 +472,14 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     assert_eq!(changed["document_changed"], true);
     assert!(changed["documents"].as_array().unwrap().is_empty());
     // Expiry is fixed across pages, and authentication rejects a forged payload.
-    let payload = cursor.rsplit_once('.').unwrap().0;
+    let (payload, issued) = cursor.rsplit_once('.').unwrap();
+    assert_eq!(issued, cursor_signature(&config, payload).await);
     let mut expired: Value = serde_json::from_str(payload).unwrap();
     expired["expires"] = json!(0);
     let payload = expired.to_string();
-    let loaded = fyrr_core::config::load(&config).unwrap();
-    let signature = fyrr_reader::storage::hash_principal(
-        &loaded.config,
-        "cursor",
-        &format!("fyrr-fetch-1:{payload}"),
-    )
-    .unwrap();
+    let signature = cursor_signature(&config, &payload).await;
     error(
-        client.call(
-            "fetch",
-            json!({"cursor":format!("{payload}.{}",&signature[7..])}),
-        ),
+        client.call("fetch", json!({"cursor":format!("{payload}.{signature}")})),
         "stale_cursor",
     );
     // Republish changed text, restart, then compare the old record revision and cursor.
@@ -940,18 +945,9 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     let mut expired = initial;
     expired["expires"] = json!(0);
     let payload = expired.to_string();
-    let loaded = fyrr_core::config::load(&config).unwrap();
-    let signature = fyrr_reader::storage::hash_principal(
-        &loaded.config,
-        "cursor",
-        &format!("fyrr-fetch-1:{payload}"),
-    )
-    .unwrap();
+    let signature = cursor_signature(&config, &payload).await;
     error(
-        client.call(
-            "fetch",
-            json!({"cursor":format!("{payload}.{}",&signature[7..])}),
-        ),
+        client.call("fetch", json!({"cursor":format!("{payload}.{signature}")})),
         "stale_cursor",
     );
     let mut tampered = cursor;

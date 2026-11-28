@@ -16,16 +16,21 @@ fn secret(n: usize) -> String {
     secret
 }
 
-struct Key {
+pub(super) struct Key {
     name: &'static str,
     variable: &'static str,
-    secret: String,
+    pub(super) secret: String,
     readers: &'static str,
     /// More lines of the key's table, such as `roles`.
     extra: String,
 }
 impl Key {
-    fn new(name: &'static str, variable: &'static str, n: usize, readers: &'static str) -> Self {
+    pub(super) fn new(
+        name: &'static str,
+        variable: &'static str,
+        n: usize,
+        readers: &'static str,
+    ) -> Self {
         Self {
             name,
             variable,
@@ -34,7 +39,7 @@ impl Key {
             extra: String::new(),
         }
     }
-    fn table(&self) -> String {
+    pub(super) fn table(&self) -> String {
         let readers = if self.readers.is_empty() {
             String::new()
         } else {
@@ -48,7 +53,7 @@ impl Key {
 }
 
 /// Only the writer holds the secrets.
-fn writer(config: &Path, keys: &[&Key]) -> Command {
+pub(super) fn writer(config: &Path, keys: &[&Key]) -> Command {
     let mut command = host_command(config);
     for key in keys {
         command.env(key.variable, &key.secret);
@@ -106,7 +111,7 @@ async fn refresh(reader: &Reader) {
 }
 
 /// The reader's HTTP table for a deployment without OIDC.
-fn key_http(address: &std::net::SocketAddr, base: &str) -> String {
+pub(super) fn key_http(address: &std::net::SocketAddr, base: &str) -> String {
     format!(
         "\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\noperator_credential={{env='FYRR_HTTP_OPERATOR'}}\nuser_requests_per_minute=1000\ngroup_requests_per_minute=1000\n"
     )
