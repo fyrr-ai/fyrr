@@ -811,6 +811,39 @@ async fn local_store_listing_tolerates_concurrent_deletes() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Another writer may create the directory of an object while this one looks
+/// for the object: that is a missing object, whenever the directory appears.
+#[test]
+fn local_store_reads_tolerate_concurrent_directory_creation() {
+    let root = scratch("directories");
+    let store = LocalStore::open(&root).unwrap();
+    std::fs::create_dir_all(root.join("namespaces/ns")).unwrap();
+    for round in 0..2000 {
+        let directory = root.join(format!("namespaces/ns/{round}"));
+        let location = at(&store, &format!("namespaces/ns/{round}/object.json"));
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let creator = scope.spawn(|| {
+                start.wait();
+                std::fs::create_dir(&directory).unwrap();
+            });
+            start.wait();
+            loop {
+                let done = creator.is_finished();
+                let read = store.get_blocking(location.clone(), GetOptions::default());
+                assert!(
+                    matches!(read, Err(Error::NotFound { .. })),
+                    "round {round}: {read:?}"
+                );
+                if done {
+                    break;
+                }
+            }
+        });
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Every write draws a new random tag, so an object deleted and created
 /// again never matches a tag of an earlier incarnation, whatever inode it
 /// reuses and whatever bytes it holds.

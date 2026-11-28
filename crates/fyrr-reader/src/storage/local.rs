@@ -436,6 +436,8 @@ impl LocalStore {
             };
             let file = match opened {
                 Ok(file) => File::from(file),
+                // Missing when it was opened, whoever creates it meanwhile.
+                Err(error @ rustix::io::Errno::NOENT) => return Err(error.into()),
                 Err(error) => {
                     return Err(match above.entry(name) {
                         Ok(Some(entry)) if is_symlink(&entry) => {
