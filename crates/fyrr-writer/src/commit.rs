@@ -1147,9 +1147,7 @@ pub(crate) async fn drain_authorization(
         if head.content.is_none() {
             return Ok(groups);
         }
-        // Authorization only, so no content waits on what `remaining` replaces.
-        let unresolved = unconsumed_rejections(config, &head, &remaining).await?;
-        let group = commit_group_with_rejections(config, remaining, &head, unresolved).await?;
+        let group = commit_group(config, remaining, &head).await?;
         if group.is_empty() {
             return Ok(groups);
         }
@@ -1198,35 +1196,22 @@ async fn drain(
 
 pub(crate) async fn commit_group(
     config: &Config,
-    pending: Vec<PreparedEnvelope>,
-    head: &ServingHead,
-) -> Result<Vec<PreparedEnvelope>> {
-    let published = unconsumed_rejections(config, head, &[]).await?;
-    commit_group_with_rejections(config, pending, head, published).await
-}
-/// `published` are the rejections that no published read replaces.
-async fn commit_group_with_rejections(
-    config: &Config,
     mut pending: Vec<PreparedEnvelope>,
     head: &ServingHead,
-    published: Vec<RejectionMarker>,
 ) -> Result<Vec<PreparedEnvelope>> {
-    // A replacement that is pending consumes a rejection for the order of its key.
-    let reads: Vec<_> = pending.iter().collect();
-    let unresolved: Vec<_> = published
-        .iter()
-        .filter(|m| !consumed(m, &reads))
-        .cloned()
-        .collect();
+    // The rejections that no published read replaces: a replacement goes first
+    // until a publication applies it.
+    let rejections = unconsumed_rejections(config, head, &[]).await?;
     // Content waits for a publication that applies the replacement of a rejected
     // authorization read, as `commit_one` holds it back. A group holds one kind,
     // except before the first content, when the permissions wait in every group:
     // the replacement is committed with the content, or rejected and it waits again.
-    let blocked = blocked_sources(if head.content.is_none() {
-        &unresolved
-    } else {
-        &published
-    });
+    let reads: Vec<_> = pending.iter().collect();
+    let blocked = blocked_sources(
+        rejections
+            .iter()
+            .filter(|m| head.content.is_some() || !consumed(m, &reads)),
+    );
     pending.retain(|e| {
         e.kind != fyrr_core::connector::SyncKind::Content || !blocked.contains(&e.source_id)
     });
@@ -1260,7 +1245,7 @@ async fn commit_group_with_rejections(
                 .is_ok_and(|age| age > config.writer.max_envelope_age.as_duration())
         {
             0
-        } else if unresolved.iter().any(|m| {
+        } else if rejections.iter().any(|m| {
             m.source_id == e.source_id
                 && m.kind == e.kind
                 && e.rejection_generation > m.rejection_generation
@@ -1665,9 +1650,11 @@ pub(crate) async fn read_envelopes(
     Ok((envelopes, unreadable))
 }
 
-fn blocked_sources(rejections: &[RejectionMarker]) -> BTreeSet<String> {
+fn blocked_sources<'a>(
+    rejections: impl IntoIterator<Item = &'a RejectionMarker>,
+) -> BTreeSet<String> {
     rejections
-        .iter()
+        .into_iter()
         .filter(|marker| marker.kind.is_authorization())
         .map(|marker| marker.source_id.clone())
         .collect()

@@ -4577,6 +4577,50 @@ async fn incremental_a_listing_precedes_the_content_of_another_source_beside_rep
     listing_precedes_content(true, &["a", "b"]).await;
 }
 
+/// A complete replacement of rejected content goes before a pending listing,
+/// as the parts of one do: while it is pending it has consumed no rejection.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_complete_content_replacement_precedes_a_listing_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("a","r2","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let expired = newest_content(&worker).await;
+    age(&worker, &expired.envelope_id, 4).await;
+    publish(&commit);
+    assert_eq!(resolved(&commit, &expired.envelope_id).await, (false, true));
+
+    input(
+        &root,
+        json!({"epoch":3,"content":[[doc("a","r3","fixture document 3")]],
+            "listing":[{"last":true,"complete":true,"roots":["a","b"]}]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let replacement = newest_content(&worker).await;
+    assert!(replacement.advances_cursor);
+    assert!(replacement.rejection_generation > expired.rejection_generation);
+    worker_sync(&worker, &["incremental", "--kind", "reconcile"]);
+    let listing = envelopes(&worker)
+        .await
+        .into_iter()
+        .map(|(_, e)| e)
+        .filter(|e| e.source_id == "incremental" && e.kind == SyncKind::Reconcile)
+        .max_by_key(|e| e.sequence)
+        .unwrap();
+
+    publish(&commit);
+    let at = applied_by(&commit).await;
+    let (replacement, listing) = (at[&replacement.envelope_id], at[&listing.envelope_id]);
+    assert!(
+        replacement < listing,
+        "publications: complete content replacement {replacement}, listing {listing}"
+    );
+}
+
 async fn listing_precedes_content(publish_older: bool, replaced: &[&str]) {
     let (worker, commit, root, _, _) = pending_content_replacement(publish_older, replaced).await;
     std::fs::write(root.join("sources/0.txt"), "fixture document 3").unwrap();

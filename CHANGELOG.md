@@ -730,6 +730,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   while the manifest was retained and after maintenance deleted it.
   "Applied" means applied and rejected by none, as the committer reads it.
 
+- A complete replacement of a rejected read is committed before the other
+  pending kinds, as the parts of one are. It lost that place to a listing, a
+  permissions read or a members read while it was pending.
 - Excerpt highlights mark only whole tokens of the record. With a tokenizer
   other than `simple`, an excerpt whose edge cut a token could mark part of
   it: with `whitespace`, an excerpt ending at the `-` of `cat-dog` marked
