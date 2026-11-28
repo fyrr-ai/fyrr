@@ -742,6 +742,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `cat`. The cut was judged by alphanumeric characters; it is now judged by
   the namespace's tokenizer.
 
+- Before the first content of a namespace, members snapshots over the rows or
+  bytes of one commit group no longer keep a newer snapshot, or content that
+  only deletes, from being committed: every commit takes all that wait.
 - A root whose rows are over `writer.commit.group_max_rows` or
   `group_max_bytes` no longer fails `fyrr writer restore` or the commit of a
   content change that replaces it with `envelope_bounds_invalid`, nor does the

@@ -3296,6 +3296,104 @@ async fn incremental_members_behind_waiting_permissions_are_applied_on_storage()
     );
 }
 
+/// Before the first content a members snapshot stays pending, so a commit
+/// takes all that wait, whatever a group holds: the newest is served, and the
+/// commits after it write nothing.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_bounded_member_groups_reach_the_newest_snapshot_before_first_content_on_storage()
+ {
+    let (worker, commit, root) = fixture_host(768, false);
+    drop_other_sources(&worker).await;
+    let config = std::fs::read_to_string(&commit).unwrap().replace(
+        "[reader]",
+        "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n[reader]",
+    );
+    std::fs::write(&commit, config).unwrap();
+    for (epoch, id) in [(1, "old"), (2, "new")] {
+        input(
+            &root,
+            json!({"epoch":epoch,"members":[{"users":[{"id":id,"email":format!("{id}@example.test"),
+                "email_verification":"verified_corporate","active":true}]}]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "members"]);
+    }
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut snapshots: Vec<_> = fyrr_writer::commit::pending(&loaded.config, &head)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == SyncKind::Members)
+        .collect();
+    snapshots.sort_by_key(|e| e.sequence);
+    assert_eq!(snapshots.len(), 2);
+    let mut served = Vec::new();
+    for _ in 0..3 {
+        let receipt = publish(&commit);
+        assert!(receipt["publication_id"].is_null());
+        let head = fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .unwrap();
+        let identity: fyrr_core::identity::IdentityArtifact =
+            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.identity)
+                .await
+                .unwrap();
+        let input = identity
+            .inputs
+            .iter()
+            .find(|i| i.id == "incremental")
+            .unwrap();
+        let snapshot = snapshots
+            .iter()
+            .position(|e| e.created_at == input.read_at)
+            .unwrap();
+        served.push(snapshot + 1);
+    }
+    assert_eq!(
+        served.last(),
+        Some(&2),
+        "snapshots served after three commits: {served:?}"
+    );
+    let writes = observed_writes(&commit, 2);
+    assert!(writes.is_empty(), "an idle commit wrote {writes:?}");
+}
+
+/// A waiting members snapshot keeps no content from being committed before the
+/// first content: deletes alone are published in the first commit, which
+/// applies the snapshot too.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_deletes_behind_a_waiting_members_snapshot_are_published_on_storage() {
+    let (worker, commit, root) = fixture_host(768, false);
+    drop_other_sources(&worker).await;
+    input(
+        &root,
+        json!({"epoch":1,
+            "content":[[{"id":"gone","delete":true,"revision":"r1"}]],
+            "members":[{"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}]}]}),
+    );
+    worker_sync(
+        &worker,
+        &["incremental", "--kind", "content", "--kind", "members"],
+    );
+    let receipt = publish(&commit);
+    assert_eq!(
+        receipt["envelope_ids"].as_array().map(Vec::len),
+        Some(2),
+        "{receipt}"
+    );
+    assert_eq!(
+        command(&commit, &["writer", "status"])["pending_envelopes"],
+        0
+    );
+}
+
 /// Before the first content, waiting permissions and a members snapshot change
 /// nothing a commit publishes once the identity is: the commits after the
 /// first take no lease and write nothing, and the envelopes stay pending.

@@ -1220,7 +1220,7 @@ async fn commit_group_with_rejections(
         .collect();
     // Content waits for a publication that applies the replacement of a rejected
     // authorization read, as `commit_one` holds it back. A group holds one kind,
-    // except before the first content, when the permissions wait in every group:
+    // except before the first content, when the authorization waits in every group:
     // the replacement is committed with the content, or rejected and it waits again.
     let blocked = blocked_sources(if head.content.is_none() {
         &unresolved
@@ -1291,14 +1291,15 @@ async fn commit_group_with_rejections(
     if first {
         return Ok(pending);
     } // Only the empty namespace's first IVF training.
-    // Before the first content the permissions envelopes only wait, or are
-    // rejected: they never keep another kind from being chosen, and they are
-    // judged with what is, so that a rejection is recorded at once and a
-    // commit with nothing else to do writes nothing.
+    // Before the first content no manifest records the permissions and members
+    // envelopes as applied: they stay pending, so a group never fills with
+    // them and they never keep another kind from being chosen. They are judged
+    // with what is, so that the newest members snapshot is served, a rejection
+    // is recorded at once and a commit with nothing else to do writes nothing.
     let waiting: Vec<_> = if head.content.is_none() {
         let (waiting, rest) = std::mem::take(&mut pending)
             .into_iter()
-            .partition(|e| e.kind == SyncKind::Permissions);
+            .partition(|e| e.kind.is_authorization());
         pending = rest;
         waiting
     } else {
