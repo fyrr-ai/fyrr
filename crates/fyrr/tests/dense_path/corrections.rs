@@ -2,6 +2,7 @@
 use super::*;
 #[path = "corrections/local.rs"]
 mod local;
+use std::collections::BTreeSet;
 use std::net::{TcpListener, TcpStream};
 use std::sync::{
     Arc, Mutex,
@@ -396,6 +397,104 @@ fn proxy_with_hook(
     )
 }
 
+/// The content envelopes in the log, whether a cursor confirmed them or not.
+async fn stored_content(
+    store: &dyn object_store::ObjectStore,
+    namespace: &object_store::path::Path,
+) -> Vec<fyrr_core::envelope::PreparedEnvelope> {
+    let listed = store
+        .list_with_delimiter(Some(&namespace.clone().join("envelopes")))
+        .await
+        .unwrap();
+    let mut stored: Vec<fyrr_core::envelope::PreparedEnvelope> = Vec::new();
+    for object in listed.objects {
+        stored.push(
+            fyrr_reader::storage::read_contract(store, &object.location)
+                .await
+                .unwrap(),
+        );
+    }
+    stored.retain(|e| e.kind == fyrr_core::connector::SyncKind::Content);
+    stored
+}
+
+async fn all_pending(
+    config: &fyrr_core::config::Config,
+) -> Vec<fyrr_core::envelope::PreparedEnvelope> {
+    let head = fyrr_reader::storage::optional_head(config)
+        .await
+        .unwrap()
+        .unwrap();
+    fyrr_writer::commit::pending(config, &head).await.unwrap()
+}
+
+async fn pending_content(
+    config: &fyrr_core::config::Config,
+) -> Vec<fyrr_core::envelope::PreparedEnvelope> {
+    let mut pending = all_pending(config).await;
+    pending.retain(|e| e.kind == fyrr_core::connector::SyncKind::Content);
+    pending
+}
+
+fn ids(envelopes: &[fyrr_core::envelope::PreparedEnvelope]) -> BTreeSet<String> {
+    envelopes.iter().map(|e| e.envelope_id.clone()).collect()
+}
+
+/// The content envelopes the publications name as applied.
+async fn published_content(
+    store: &dyn object_store::ObjectStore,
+    namespace: &object_store::path::Path,
+) -> BTreeSet<String> {
+    let listed = store
+        .list_with_delimiter(Some(&namespace.clone().join("publications")))
+        .await
+        .unwrap();
+    let mut applied = BTreeSet::new();
+    for object in listed.objects {
+        let manifest: fyrr_core::publication::ContentManifest =
+            fyrr_reader::storage::read_contract(store, &object.location)
+                .await
+                .unwrap();
+        applied.extend(manifest.envelope_ids);
+    }
+    let content = ids(&stored_content(store, namespace).await);
+    applied.intersection(&content).cloned().collect()
+}
+
+fn root_ids(envelope: &fyrr_core::envelope::PreparedEnvelope) -> Vec<&str> {
+    let fyrr_core::envelope::EnvelopePayload::Content(payload) = &envelope.payload else {
+        panic!("content envelope expected");
+    };
+    payload
+        .documents
+        .iter()
+        .map(|d| d.root_id.as_str())
+        .collect()
+}
+
+fn served(config: &std::path::Path) -> Vec<String> {
+    let found = success(
+        config,
+        &[
+            "reader",
+            "search",
+            "fixture query",
+            "--output",
+            "content",
+            "--limit",
+            "75",
+        ],
+    );
+    let mut served: Vec<_> = found["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["content"].as_str().unwrap().to_owned())
+        .collect();
+    served.sort();
+    served
+}
+
 #[tokio::test]
 #[ignore = "real executable and RustFS fixture; scripts/ci"]
 async fn correction_durability_acl_and_private_mirror_on_storage() {
@@ -406,13 +505,17 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         .take(2)
         .collect::<Vec<_>>()
         .join("[[sources]]");
+    // One document per page: the first read takes two.
+    let text = format!("{text}\n[writer]\nenvelope_max_rows = 1\n");
     std::fs::write(&config, &text).unwrap();
     let sources = root.join("sources");
     // This directory was created solely by setup in this test.
     std::fs::remove_dir_all(&sources).unwrap();
     std::fs::create_dir(&sources).unwrap();
     let file = sources.join("0.txt");
-    std::fs::write(&file, "fixture document 0").unwrap();
+    let second = sources.join("1.txt");
+    std::fs::write(&file, "fixture document 1").unwrap();
+    std::fs::write(&second, "fixture document 2").unwrap();
     success(&config, &["writer", "namespace", "create"]);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let revoked = root.join("revoked.toml");
@@ -444,19 +547,13 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     assert!(!String::from_utf8_lossy(&failed.stdout).contains("batch_rejected"));
     let loaded = fyrr_core::config::load(&config).unwrap();
     let (store, path) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let pending = fyrr_writer::commit::pending(
-        &loaded.config,
-        &fyrr_reader::storage::optional_head(&loaded.config)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .await
-    .unwrap()
-    .into_iter()
-    .filter(|e| e.kind == fyrr_core::connector::SyncKind::Content)
-    .collect::<Vec<_>>();
-    assert_eq!(pending.len(), 1, "envelope PUT succeeded");
+    let stored = stored_content(store.as_ref(), &path).await;
+    assert_eq!(stored.len(), 1, "envelope PUT succeeded");
+    let unconfirmed = &stored[0].envelope_id;
+    assert!(
+        pending_content(&loaded.config).await.is_empty(),
+        "no cursor write confirmed the envelope"
+    );
     let cursor: fyrr_core::connector::CursorState = fyrr_reader::storage::read_contract(
         store.as_ref(),
         &path.clone().join("cursors").join("allowed-content.json"),
@@ -469,33 +566,82 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     );
     assert_eq!(cursor.cursor, None);
     reject.store(false, Ordering::Relaxed);
+    // The document changed between the attempts.
+    std::fs::write(&file, "fixture document 0").unwrap();
     let resumed = run(&config, &["writer", "sync"]);
     assert!(resumed.status.success(), "{}", report(&resumed));
-    assert!(String::from_utf8_lossy(&resumed.stdout).contains("\"upserts\":0"));
-    // A -> B -> A before one publication must contain only the final A.
-    std::fs::write(&file, "fixture document 1").unwrap();
+    assert!(
+        String::from_utf8_lossy(&resumed.stdout).contains("\"upserts\":2"),
+        "the unconfirmed page is read again, then the next one"
+    );
+    let confirmed = pending_content(&loaded.config).await;
+    assert_eq!(confirmed.len(), 2);
+    assert_eq!(confirmed[0].sequence, 1);
+    assert_eq!(root_ids(&confirmed[0]), ["0.txt"]);
+    assert_eq!(confirmed[1].sequence, 2);
+    assert_eq!(root_ids(&confirmed[1]), ["1.txt"]);
+    let mut unconfirmed = BTreeSet::from([unconfirmed.clone()]);
+    // A -> B -> A before one publication must contain only the final A. The
+    // first read of B is not confirmed, and keeps what was confirmed before it.
+    std::fs::write(&second, "fixture document 3").unwrap();
+    reject.store(true, Ordering::Relaxed);
+    let failed = run(&proxied, &["writer", "sync"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("sync_lease_lost"));
+    assert_eq!(
+        ids(&pending_content(&loaded.config).await),
+        ids(&confirmed),
+        "a failed cursor write keeps the envelopes confirmed before it"
+    );
+    unconfirmed.extend(
+        ids(&stored_content(store.as_ref(), &path).await)
+            .difference(&ids(&confirmed))
+            .cloned(),
+    );
+    assert_eq!(unconfirmed.len(), 2);
+    reject.store(false, Ordering::Relaxed);
     {
         let output = run(&config, &["writer", "sync"]);
         assert!(output.status.success(), "{}", report(&output));
     }
-    std::fs::write(&file, "fixture document 0").unwrap();
+    std::fs::write(&second, "fixture document 2").unwrap();
     {
         let output = run(&config, &["writer", "sync"]);
         assert!(output.status.success(), "{}", report(&output));
     }
+    let confirmed = ids(&pending_content(&loaded.config).await);
+    assert_eq!(confirmed.len(), 4);
+    assert!(confirmed.is_disjoint(&unconfirmed));
+    assert_eq!(
+        ids(&stored_content(store.as_ref(), &path).await),
+        &confirmed | &unconfirmed,
+        "a later read deletes no unconfirmed envelope"
+    );
     success(&config, &["writer", "commit"]);
     assert_eq!(
-        success(
-            &config,
-            &["reader", "search", "fixture query", "--limit", "75"]
-        )["hits"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1,
-        "A->B->A logical uniqueness"
+        published_content(store.as_ref(), &path).await,
+        confirmed,
+        "the publication applied exactly the confirmed envelopes"
     );
-    // A reset lineage must be recovered by sequence even when S3 still has C.
+    assert_eq!(
+        served(&config),
+        ["fixture document 0", "fixture document 2"],
+        "the content of the last reads, each document once"
+    );
+    // Every confirmed envelope counts for the next read, not only the newest:
+    // the restored revision is the published one, with a change pending.
+    std::fs::write(&file, "fixture document 1").unwrap();
+    success(&config, &["writer", "sync"]);
+    std::fs::remove_file(&second).unwrap();
+    success(&config, &["writer", "sync"]);
+    std::fs::write(&file, "fixture document 0").unwrap();
+    let restored = run(&config, &["writer", "sync"]);
+    assert!(restored.status.success(), "{}", report(&restored));
+    assert!(String::from_utf8_lossy(&restored.stdout).contains("\"upserts\":1"));
+    success(&config, &["writer", "commit"]);
+    assert_eq!(served(&config), ["fixture document 0"]);
+    // A full read whose cursor write failed resets nothing: the next read
+    // starts at the cursor that is stored, and its page takes the sequence.
     let cursor_path = path.clone().join("cursors").join("allowed-content.json");
     let before_reset: fyrr_core::connector::CursorState =
         fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
@@ -523,7 +669,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     reject.store(false, Ordering::Relaxed);
     let restarted = run(&config, &["writer", "sync"]);
     assert!(restarted.status.success(), "{}", report(&restarted));
-    assert!(String::from_utf8_lossy(&restarted.stdout).contains("\"upserts\":0"));
+    assert!(String::from_utf8_lossy(&restarted.stdout).contains("\"upserts\":1"));
     let recovered: fyrr_core::connector::CursorState =
         fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
             .await
@@ -534,21 +680,10 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         let output = run(&config, &["writer", "sync"]);
         assert!(output.status.success(), "{}", report(&output));
     }
-    let pending = fyrr_writer::commit::pending(
-        &loaded.config,
-        &fyrr_reader::storage::optional_head(&loaded.config)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .await
-    .unwrap()
-    .into_iter()
-    .filter(|e| e.kind == fyrr_core::connector::SyncKind::Content)
-    .collect::<Vec<_>>();
+    let pending = pending_content(&loaded.config).await;
     assert_eq!(pending.len(), 2);
     assert_eq!(pending[0].sequence, before_reset.sequence + 1);
-    assert_eq!(pending[0].cursor.start, None);
+    assert_eq!(pending[0].cursor.start, before_reset.cursor);
     assert_eq!(pending[1].sequence, before_reset.sequence + 2);
     assert_eq!(pending[1].cursor.start, recovered.cursor);
     let fyrr_core::envelope::EnvelopePayload::Content(restored) = &pending[1].payload else {
@@ -572,9 +707,8 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     );
     assert_eq!(latest["hits"].as_array().unwrap().len(), 1);
     assert_eq!(latest["hits"][0]["content"], "fixture document 0");
-    // Cron may commit the durable envelope before restarting the failed sync.
-    // Applied envelopes still advance the cursor cache; revision lookup alone
-    // must not conceal the gap and reuse the already-applied sequence/id.
+    // Cron may commit before the failed sync is restarted. The commit leaves
+    // the unconfirmed envelope out, and the restarted sync reads its page again.
     let before_applied: fyrr_core::connector::CursorState =
         fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
             .await
@@ -582,7 +716,15 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     std::fs::write(&file, "fixture document 1").unwrap();
     reject.store(true, Ordering::Relaxed);
     assert!(!run(&proxied, &["writer", "sync"]).status.success());
+    let published = published_content(store.as_ref(), &path).await;
     success(&config, &["writer", "commit"]);
+    assert_eq!(published_content(store.as_ref(), &path).await, published);
+    let latest = success(
+        &config,
+        &["reader", "search", "fixture query", "--output", "content"],
+    );
+    assert_eq!(latest["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(latest["hits"][0]["content"], "fixture document 0");
     let retained: fyrr_core::connector::CursorState =
         fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
             .await
@@ -596,7 +738,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     reject.store(false, Ordering::Relaxed);
     let restarted = run(&config, &["writer", "sync"]);
     assert!(restarted.status.success(), "{}", report(&restarted));
-    assert!(String::from_utf8_lossy(&restarted.stdout).contains("\"upserts\":0"));
+    assert!(String::from_utf8_lossy(&restarted.stdout).contains("\"upserts\":1"));
     let recovered: fyrr_core::connector::CursorState =
         fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
             .await
@@ -604,18 +746,12 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     assert_eq!(recovered.sequence, before_applied.sequence + 1);
     std::fs::write(&file, "fixture document 0").unwrap();
     success(&config, &["writer", "sync"]);
-    let pending = fyrr_writer::commit::pending(
-        &loaded.config,
-        &fyrr_reader::storage::optional_head(&loaded.config)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].sequence, before_applied.sequence + 2);
-    assert_eq!(pending[0].cursor.start, recovered.cursor);
+    let pending = all_pending(&loaded.config).await;
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].sequence, before_applied.sequence + 1);
+    assert_eq!(pending[0].cursor.start, before_applied.cursor);
+    assert_eq!(pending[1].sequence, before_applied.sequence + 2);
+    assert_eq!(pending[1].cursor.start, recovered.cursor);
     success(&config, &["writer", "commit"]);
     let latest = success(
         &config,
@@ -741,7 +877,18 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     )
     .await
     .unwrap();
-    assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
+    assert_eq!(
+        dataset
+            .count_rows(Some("root_id = '0.txt'".into()))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        dataset.count_rows(None).await.unwrap(),
+        2,
+        "the document and the tombstone of 1.txt"
+    );
     let new_token = fyrr_reader::storage::hash_principal(&loaded.config, "tok", "grp:new").unwrap();
     assert_eq!(
         dataset
@@ -832,27 +979,32 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         !run(&unsafe_config, &["reader", "check"]).status.success(),
         "symlink mirror refused"
     );
-    // A stale cache can lag several applied envelopes, including reset lineage.
-    let latest_cursor: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
+    // The log stays authoritative for a listing, which no cursor confirms: a
+    // stale cursor of it catches up with several envelopes.
+    let listing_path = path.clone().join("cursors").join("allowed-reconcile.json");
+    let stale_listing: fyrr_core::connector::CursorState =
+        fyrr_reader::storage::read_contract(store.as_ref(), &listing_path)
             .await
             .unwrap();
+    let list = ["writer", "sync", "--kind", "reconcile"];
+    for _ in 0..2 {
+        let listed = run(&changed, &list);
+        assert!(listed.status.success(), "{}", report(&listed));
+    }
     store
         .put(
-            &cursor_path,
-            fyrr_core::write_contract(&before_applied).into(),
+            &listing_path,
+            fyrr_core::write_contract(&stale_listing).into(),
         )
         .await
         .unwrap();
-    let resumed = run(&changed, &["writer", "sync"]);
+    let resumed = run(&changed, &list);
     assert!(resumed.status.success(), "{}", report(&resumed));
-    assert!(String::from_utf8_lossy(&resumed.stdout).contains("\"upserts\":0"));
     let repaired: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
+        fyrr_reader::storage::read_contract(store.as_ref(), &listing_path)
             .await
             .unwrap();
-    assert_eq!(repaired.sequence, latest_cursor.sequence);
-    assert_eq!(repaired.cursor, latest_cursor.cursor);
+    assert_eq!(repaired.sequence, stale_listing.sequence + 3);
 
     // Conflicting applied/pending lineages at an old sequence are refused even
     // when the cached cursor is already ahead of them.
@@ -862,10 +1014,17 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         .try_collect()
         .await
         .unwrap();
-    let mut duplicate: fyrr_core::envelope::PreparedEnvelope =
-        fyrr_reader::storage::read_contract(store.as_ref(), &envelopes[0].location)
-            .await
-            .unwrap();
+    let mut listings = Vec::new();
+    for object in &envelopes {
+        let envelope: fyrr_core::envelope::PreparedEnvelope =
+            fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
+                .await
+                .unwrap();
+        if envelope.kind == fyrr_core::connector::SyncKind::Reconcile {
+            listings.push(envelope);
+        }
+    }
+    let mut duplicate = listings.swap_remove(0);
     duplicate.rejection_generation += 1;
     duplicate.envelope_id = fyrr_core::envelope::leased_envelope_id(
         &duplicate.namespace,
@@ -885,7 +1044,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     )
     .await
     .unwrap();
-    let conflict = run(&changed, &["writer", "sync"]);
+    let conflict = run(&changed, &list);
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stdout).contains("immutable_object_conflict"));
 }
