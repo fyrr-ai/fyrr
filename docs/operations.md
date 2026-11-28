@@ -247,7 +247,8 @@ and cursors; each step is idempotent, so an interrupted purge is run again.
 
 The content and the permission reads of a source each form a chain: its
 cursor names the newest envelope, each envelope names the one before, and the
-publication names the newest one applied. An envelope that no cursor confirmed
+publication names the newest one it took: applied (`chain_applied`), or refused
+while it was applied, such as a revision conflict (`chain_resolved`). An envelope that no cursor confirmed
 (a read that failed, or whose worker died before it wrote its cursor) is not on
 the chain and publishes none of its document changes: the next read redoes it,
 with no operator. The writes of the write API form a chain the same way
@@ -259,7 +260,7 @@ published before its envelope is written, and stays.
 Cursor objects (`cursors/SOURCE_ID-KIND.json`) and envelopes
 (`envelopes/ID.json`) are internal: never delete, copy, edit or restore them
 by hand. When a chain from a cursor does not reach the one the publication
-applied (an envelope of it was deleted), when the cursor is missing while the
+took (an envelope of it was deleted), when the cursor is missing while the
 log holds envelopes it chained, or when the cursor does not parse, the
 committer blocks the source, whether its configuration lists the source or
 not: a broken content chain holds its content; a broken permissions chain
@@ -272,7 +273,7 @@ is broken.
 
 A lost content cursor (of a connector, or `cursors/_api-content.json`) heals
 itself: the next content read or write makes a new cursor, under the
-namespace lease, that confirms what the publication applied and nothing after
+namespace lease, that confirms what the publication took and nothing after
 it, with a lease generation above the log's. The envelopes written after it
 and never published are not confirmed. A connector loses its position too and
 reads the source again from the start; content reads are idempotent, so

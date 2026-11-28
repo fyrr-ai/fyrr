@@ -729,6 +729,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   first time in a namespace could fail one of them. The object is now missing,
   as it was when the read looked.
 
+- An envelope that a commit refuses while it applies it (a revision conflict,
+  also of one document of several) is rejected only: the manifest no longer
+  lists it in `envelope_ids` too, and `chain_applied` names the link before
+  it. The new optional `chain_resolved` of content manifests names the refused
+  one while it is newer, and the committer walks the chain back to it, as
+  before. A build without it ignores it and walks on to the applied link.
 - `fyrr writer commit --receipt` answers `receipt_unpublished` for an envelope
   that a publication rejected, also one that publication lists as applied and
   as rejected: a revision conflict, or a write API `delete_where` over more

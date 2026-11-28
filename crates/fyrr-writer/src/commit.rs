@@ -143,7 +143,7 @@ pub(crate) struct Facts<'a> {
 
 /// What the walk of the chain of a source and kind found.
 pub(crate) enum Chain {
-    /// It reaches what the manifest applied: every link after that, and the
+    /// It reaches what a publication took: every link after that, and the
     /// lease generation of the cursor.
     Whole {
         ids: BTreeSet<String>,
@@ -234,16 +234,14 @@ pub(crate) async fn named_by(
             Err(WriterError::CursorInvalid) => None,
             Err(error) => return Err(error),
         };
-        let applied = manifest
-            .as_ref()
-            .and_then(|m| m.chain_applied.get(&source)?.get(&kind).cloned());
+        let end = manifest.as_ref().and_then(|m| m.chain_end(&source, kind));
         let (_, visited) = walk::<PreparedEnvelope>(
             config,
             store.as_ref(),
             &root,
             (&source, kind),
             last,
-            applied.as_ref(),
+            end,
             &BTreeMap::new(),
             &|_: &str| -> Result<bool> { Ok(true) },
         )
@@ -330,10 +328,10 @@ pub(crate) async fn confirmed(
 }
 
 /// Walks each chain of `keys` whose source is not retired, from the newest
-/// envelope its cursor confirmed back to the newest one the manifest records as
-/// applied: what each chain is, its links that `resolved` does not tell, oldest
-/// first, and every ID a walk named, the one it stopped at included. `listed`
-/// holds chained envelopes the caller has read.
+/// envelope its cursor confirmed back to the newest one a publication took
+/// ([`ContentManifest::chain_end`]): what each chain is, its links that
+/// `resolved` does not tell, oldest first, and every ID a walk named, the one
+/// it stopped at included. `listed` holds chained envelopes the caller has read.
 pub(crate) async fn chains<L: Link>(
     config: &Config,
     head: &ServingHead,
@@ -356,10 +354,7 @@ pub(crate) async fn chains<L: Link>(
         .filter(|(source, _)| !policy.retired_sources.contains_key(source))
     {
         let (source, kind) = (source, *kind);
-        let applied = manifest
-            .as_ref()
-            .and_then(|m| m.chain_applied.get(source))
-            .and_then(|kinds| kinds.get(&kind));
+        let end = manifest.as_ref().and_then(|m| m.chain_end(source, kind));
         let cursor = match crate::sync_lease::CursorLease::peek(config, source, kind).await {
             Ok(cursor) => cursor,
             // A cursor that does not parse confirms nothing: the source is
@@ -400,7 +395,7 @@ pub(crate) async fn chains<L: Link>(
                 &root,
                 (source, kind),
                 last,
-                applied,
+                end,
                 listed,
                 resolved,
             )
@@ -426,7 +421,7 @@ pub(crate) async fn chains<L: Link>(
     Ok((found, unresolved, named))
 }
 
-/// The links of a chain after `applied`, as one walk finds them.
+/// The links of a chain after its end, as one walk finds them.
 struct Walk<L> {
     /// Every link, resolved or not.
     ids: BTreeSet<String>,
@@ -463,8 +458,8 @@ impl Link for PreparedEnvelope {
 }
 
 /// Walks the chain of `source` and `kind` by ID from `last`, the newest
-/// envelope its cursor confirmed, back to `applied`: `None` when it does not
-/// reach it, or when `last` is missing while an envelope was applied. The
+/// envelope its cursor confirmed, back to `end`: `None` when it does not
+/// reach it, or when `last` is missing while there is an `end`. The
 /// source is then blocked, and nothing is skipped. A link that is not there is
 /// a broken chain; a storage error is an error, to be retried.
 #[allow(clippy::too_many_arguments)]
@@ -474,7 +469,7 @@ async fn walk<L: Link>(
     root: &Path,
     (source, kind): (&String, SyncKind),
     last: Option<String>,
-    applied: Option<&String>,
+    end: Option<&String>,
     listed: &BTreeMap<String, L>,
     resolved: &(dyn Fn(&str) -> Result<bool> + Sync),
 ) -> Result<(Option<Walk<L>>, BTreeSet<String>)> {
@@ -483,13 +478,13 @@ async fn walk<L: Link>(
         unresolved: Vec::new(),
     };
     let Some(last) = last else {
-        // No cursor, or one with no confirmed envelope, is whole only when the
-        // manifest has applied none: otherwise the chain it held is lost.
-        return Ok((applied.is_none().then_some(found), BTreeSet::new()));
+        // No cursor, or one with no confirmed envelope, is whole only when no
+        // publication took one: otherwise the chain it held is lost.
+        return Ok((end.is_none().then_some(found), BTreeSet::new()));
     };
     let mut next = Some(last);
     while let Some(id) = next.take() {
-        if applied == Some(&id) {
+        if end == Some(&id) {
             found.unresolved.reverse();
             let visited = found.ids.clone();
             return Ok((Some(found), visited));
@@ -531,8 +526,8 @@ async fn walk<L: Link>(
             found.unresolved.push(link);
         }
     }
-    // The chain starts here, so it is whole unless an applied envelope was expected.
-    if applied.is_some() {
+    // The chain starts here, so it is whole unless the publication names an end.
+    if end.is_some() {
         return Ok((None, found.ids));
     }
     found.unresolved.reverse();
@@ -571,7 +566,7 @@ pub(crate) async fn chain_log(config: &Config, source: &str, kind: SyncKind) -> 
     let (store, root) = namespace_store(config)?;
     let applied = previous_manifest(store.as_ref(), &root, &head)
         .await?
-        .and_then(|m| m.chain_applied.get(source)?.get(&kind).cloned());
+        .and_then(|m| m.chain_end(source, kind).cloned());
     log.left = applied.is_some();
     let (paths, resolved) = envelope_paths(config, &head).await?;
     let (read, unreadable) = read_envelopes(config, &paths).await?;
@@ -1020,10 +1015,10 @@ pub async fn receipt(config: &Config, envelope_id: &str) -> Result<CommitReceipt
         return Err(WriterError::PublicationNamespaceInvalid);
     }
     // The retained publications name the one that applied it. Applied means
-    // rejected by none, also by the publication that lists it as applied: a
-    // write refused during apply has no receipt. A rejection is in that
-    // publication, a newer one or the head, since no commit takes a rejected
-    // envelope again.
+    // rejected by none, also by the publication that lists it as applied: one
+    // of an older build lists a write refused during apply as both. A rejection
+    // is in that publication, a newer one or the head, since no commit takes a
+    // rejected envelope again.
     let mut rejected = head
         .rejected_envelope_ids
         .iter()

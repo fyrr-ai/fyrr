@@ -2075,9 +2075,9 @@ async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_s
 }
 
 /// A `delete_where` over more documents than one write may delete is answered
-/// 409: its envelope is listed as applied and as rejected, so it is rejected
-/// and its receipt is unpublished, while its manifest is retained and after
-/// maintenance deleted it. An envelope applied only keeps its receipt.
+/// 409: its envelope is rejected and its receipt is unpublished, while its
+/// manifest is retained and after maintenance deleted it. An applied envelope
+/// keeps its receipt.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_a_rejected_write_has_no_receipt_across_retention_on_storage() {
@@ -2187,6 +2187,117 @@ async fn identity_write_api_a_rejected_write_has_no_receipt_across_retention_on_
         (receipt(&rejected_id), receipt(&plain_id)),
         ("unpublished", "published"),
         "after maintenance deleted the manifests"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Refused writes of the API are answered 409 each time and end the walk of
+/// their chain, also after a rollback; the writes between them publish. The
+/// API's cursor put back to a refused write blocks the API's source, as
+/// `writer status` reports.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_refused_writes_end_the_chain_on_storage() {
+    use super::coordination::publication;
+    use fyrr_core::connector::{API_SOURCE_ID, SyncKind};
+    use fyrr_core::limits::write::MAX_FILTER_WRITE_DOCUMENTS as MAX;
+    use object_store::ObjectStoreExt;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let writer = Writer::start(&config, &root, address).await;
+    let namespace = "dense-fixture";
+    let row = |n: usize, team: &str| {
+        json!({"id": format!("d{n}"), "text": format!("text {n}"), "team": team,
+            "vector": vector(0, 16)})
+    };
+    let post = async |writer: &Writer, body: &Value| writer.post(ADMIN_KEY, namespace, body).await;
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let settings = json!({"embedding": {"dimensions": 16}, "attributes": {"team": "string"}});
+    let first = json!({"settings": settings, "upserts": [row(0, "keep")]});
+    assert_eq!(post(&writer, &first).await, one);
+    let rows: Vec<_> = (1..=MAX + 1).map(|n| row(n, "big")).collect();
+    assert_eq!(post(&writer, &json!({"upserts": rows})).await.0, 200);
+    let applied = publication(&config).await.1.envelope_ids[0].clone();
+    let big = json!({"field": "team", "op": "eq", "value": "big"});
+    let refused = json!({"delete_where": big});
+    let patch = json!({"patch_where": {"filter": big, "set": {"team": "moved"}}});
+    for body in [&refused, &refused, &patch] {
+        assert_eq!(
+            post(&writer, body).await,
+            (409, json!({"error": "rejected"}))
+        );
+    }
+    let api = |manifest: &fyrr_core::publication::ContentManifest| {
+        let named = |chains: &std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<SyncKind, String>,
+        >| chains.get(API_SOURCE_ID)?.get(&SyncKind::Content).cloned();
+        (
+            named(&manifest.chain_applied),
+            named(&manifest.chain_resolved),
+        )
+    };
+    let manifest = publication(&config).await.1;
+    let newest = manifest.rejected_envelope_ids[0].clone();
+    assert!(manifest.envelope_ids.is_empty());
+    assert_eq!(
+        api(&manifest),
+        (Some(applied.clone()), Some(newest.clone()))
+    );
+    let status = run_when_free(&config, &["writer", "status"]).await;
+    assert_eq!(status["blocked_sources"], json!([]), "{status}");
+
+    // A rollback publishes again and keeps where the walk ends.
+    assert_eq!(
+        post(&writer, &json!({"upserts": [row(0, "kept")]})).await,
+        one
+    );
+    assert_eq!(
+        post(&writer, &refused).await,
+        (409, json!({"error": "rejected"}))
+    );
+    let refused_end = api(&publication(&config).await.1);
+    assert!(refused_end.1.is_some() && refused_end.0 != Some(applied));
+    let restored = run_when_free(&config, &["writer", "rollback"]).await;
+    assert_eq!(restored["restored"], true);
+    assert_eq!(api(&publication(&config).await.1), refused_end);
+    assert_eq!(
+        post(&writer, &refused).await,
+        (409, json!({"error": "rejected"}))
+    );
+    drop(writer);
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let cursor = ns.join("cursors").join("_api-content.json");
+    let older = store.get(&cursor).await.unwrap().bytes().await.unwrap();
+
+    let writer = Writer::start(&config, &root, address).await;
+    for n in 1..=3 {
+        let body = json!({"upserts": [row(MAX + 1 + n, "late")]});
+        assert_eq!(post(&writer, &body).await, one);
+    }
+    assert_eq!(stored(&config, "team = 'late'").await.num_rows(), 3);
+    drop(writer);
+    let status = success(&config, &["writer", "status"]);
+    assert_eq!(status["blocked_sources"], json!([]), "{status}");
+    store.put(&cursor, older.into()).await.unwrap();
+    let status = success(&config, &["writer", "status"]);
+    assert_eq!(
+        status["blocked_sources"],
+        json!([API_SOURCE_ID]),
+        "{status}"
+    );
+    let published = publication(&config).await.0.content;
+    let writer = Writer::start(&config, &root, address).await;
+    let _ = post(&writer, &json!({"upserts": [row(0, "lost")]})).await;
+    drop(writer);
+    assert_eq!(publication(&config).await.0.content, published);
+    let status = success(&config, &["writer", "status"]);
+    assert_eq!(
+        status["blocked_sources"],
+        json!([API_SOURCE_ID]),
+        "{status}"
     );
     std::fs::remove_dir_all(root).unwrap();
 }

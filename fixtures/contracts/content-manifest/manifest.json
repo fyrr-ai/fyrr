@@ -136,5 +136,15 @@
     "rows": 18402,
     "logical_bytes": 73912041,
     "first_published_at": "2026-09-01T08:15:00Z"
+  },
+  "chain_applied": {
+    "handbook": {
+      "content": "env-ab0dc87cb67ccdbb62a36a806c0cd6c5"
+    }
+  },
+  "chain_resolved": {
+    "handbook": {
+      "content": "env-c0ffee00c0ffee00c0ffee00c0ffee00"
+    }
   }
 }

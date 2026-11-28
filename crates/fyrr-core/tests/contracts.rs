@@ -419,6 +419,8 @@ fn add_future_fields(value: &mut Value) {
                 "config_schema",
                 "fixed_grants",
                 "attributes",
+                "chain_applied",
+                "chain_resolved",
                 // Nested settings that a configuration file shares: a minor
                 // adds settings beside them, never inside them.
                 "analyzer",

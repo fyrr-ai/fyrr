@@ -5,8 +5,8 @@ use fyrr_core::attributes::{
 use lance::index::DatasetIndexInternalExt;
 use lance_index::metrics::NoOpMetricsCollector;
 
-/// The newest chained envelope resolved, by source and kind.
-pub(crate) type ChainApplied = BTreeMap<String, BTreeMap<SyncKind, String>>;
+/// The chained envelopes a commit took, by source, kind and ID, in sequence order.
+pub(crate) type ChainTaken = Vec<(String, SyncKind, String)>;
 
 /// Publish native work through the same immutable manifest and fenced head CAS.
 /// `carry` holds the options of the indexes that stand as they were built: the
@@ -20,7 +20,7 @@ pub(crate) async fn publish(
     mut head: ServingHead,
     lineage: CommitLineage,
     receipts: Vec<String>,
-    chained: ChainApplied,
+    chained: ChainTaken,
     acl_changed: bool,
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
@@ -57,7 +57,7 @@ pub(crate) async fn write_manifest(
     lineage: &CommitLineage,
     first_sequence: u64,
     receipts: Vec<String>,
-    chained: ChainApplied,
+    chained: ChainTaken,
     acl_changed: bool,
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
@@ -258,14 +258,22 @@ pub(crate) async fn write_manifest(
         sequence,
     )
     .await?;
-    // Carried forward, and moved on by the chained envelopes this one resolved.
-    let mut chain_applied = previous_manifest
+    // Carried forward, and moved on by the chained envelopes this one took.
+    let (mut chain_applied, mut chain_resolved) = previous_manifest
         .as_ref()
-        .map(|m| m.chain_applied.clone())
+        .map(|m| (m.chain_applied.clone(), m.chain_resolved.clone()))
         .unwrap_or_default();
-    for (source, kinds) in chained {
-        chain_applied.entry(source).or_default().extend(kinds);
+    for (source, kind, id) in chained {
+        if head.rejected_envelope_ids.contains(&id) {
+            chain_resolved.entry(source).or_default().insert(kind, id);
+            continue;
+        }
+        if let Some(kinds) = chain_resolved.get_mut(&source) {
+            kinds.remove(&kind);
+        }
+        chain_applied.entry(source).or_default().insert(kind, id);
     }
+    chain_resolved.retain(|_, kinds| !kinds.is_empty());
     let manifest = ContentManifest {
         schema_version: MANIFEST_CONTRACT_VERSION,
         namespace: config.namespace.name.clone(),
@@ -300,6 +308,7 @@ pub(crate) async fn write_manifest(
         envelope_evidence: evidence,
         stats,
         chain_applied,
+        chain_resolved,
     };
     let manifest_path = format!("publications/{publication_id}.json");
     put_immutable(

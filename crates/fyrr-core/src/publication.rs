@@ -312,10 +312,16 @@ pub struct ContentManifest {
     /// What the version holds.
     pub stats: PublicationStats,
     /// The newest chained envelope of each source and kind (content and
-    /// permissions) that this publication and every older one resolved. The
-    /// committer walks the chain of the cursor back to it.
+    /// permissions) that this publication and every older one applied. The
+    /// committer walks the chain of the cursor back to it, or to the newer one
+    /// that `chain_resolved` names.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chain_applied: BTreeMap<String, BTreeMap<crate::connector::SyncKind, String>>,
+    /// The newest chained envelope of each source and kind that this
+    /// publication and every older one took, applied or refused while they
+    /// applied it, where it is not the one `chain_applied` names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chain_resolved: BTreeMap<String, BTreeMap<crate::connector::SyncKind, String>>,
 }
 
 /// The size of a published version and when its namespace was first published.
@@ -402,6 +408,14 @@ fn check_unique(field: &str, ids: &[String]) -> Result<(), String> {
 }
 
 impl ContentManifest {
+    /// The newest envelope of the chain of `source` and `kind` that a
+    /// publication took, where a walk of the chain ends.
+    pub fn chain_end(&self, source: &str, kind: crate::connector::SyncKind) -> Option<&String> {
+        [&self.chain_resolved, &self.chain_applied]
+            .into_iter()
+            .find_map(|chains| chains.get(source)?.get(&kind))
+    }
+
     /// Whether this publication was built with the settings its namespace
     /// records. The built indexes are the manifest's own record.
     pub fn built_with(&self, settings: &NamespaceSettings) -> bool {

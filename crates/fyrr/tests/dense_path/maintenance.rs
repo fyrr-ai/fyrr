@@ -1710,9 +1710,9 @@ async fn maintenance_reads_a_pending_content_envelope_a_bounded_number_of_times(
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A revision conflict is applied and rejected by one publication: rejected,
-/// so its receipt is unpublished, while the manifest is retained and after
-/// maintenance deleted it.
+/// A revision conflict is rejected, never applied: its receipt is unpublished
+/// while the manifest is retained and after maintenance deleted it. A manifest
+/// of an older build that lists it as applied too answers the same.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_retention() {
@@ -1729,7 +1729,7 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_rete
         .rejected_envelope_ids
         .first()
         .expect("the writer rejected the conflict");
-    assert!(manifest.envelope_ids.contains(id));
+    assert!(!manifest.envelope_ids.contains(id));
     let unpublished = || {
         let output = host_command(&commit)
             .args(["writer", "commit", "--receipt", id])
@@ -1739,6 +1739,25 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_rete
             && String::from_utf8_lossy(&output.stderr).contains("receipt_unpublished")
     };
     assert!(unpublished(), "while the manifest is retained");
+    let config = fyrr_core::config::load(&commit).unwrap().config;
+    let (store, ns) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let path = ns
+        .join("publications")
+        .join(format!("{}.json", manifest.publication_id));
+    let mut older = manifest.clone();
+    older.chain_resolved.clear();
+    older.envelope_ids.push(id.clone());
+    older.envelope_evidence.applied_since.push(id.clone());
+    older
+        .chain_applied
+        .entry("incremental".into())
+        .or_default()
+        .insert(fyrr_core::connector::SyncKind::Content, id.clone());
+    store
+        .put(&path, fyrr_core::write_contract(&older).into())
+        .await
+        .unwrap();
+    assert!(unpublished(), "listed as applied and rejected");
     input(
         &root,
         json!({"epoch":2,"content":[[doc("b","r1","fixture document 1")]]}),
@@ -1749,11 +1768,6 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_rete
     fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
     command(&commit, &["writer", "maintain"]);
     command(&commit, &["writer", "maintain"]);
-    let config = fyrr_core::config::load(&commit).unwrap().config;
-    let (store, ns) = fyrr_reader::storage::namespace_store(&config).unwrap();
-    let path = ns
-        .join("publications")
-        .join(format!("{}.json", manifest.publication_id));
     assert!(matches!(
         store.head(&path).await,
         Err(object_store::Error::NotFound { .. })
