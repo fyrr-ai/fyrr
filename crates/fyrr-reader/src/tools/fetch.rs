@@ -1,9 +1,14 @@
 use super::*;
 
 impl PreparedReader {
+    /// A namespace deleted and created again reaches the same Lance versions,
+    /// so the MAC also covers the incarnation.
+    fn cursor_mac_input(&self, payload: &str) -> String {
+        format!("fyrr-fetch-2:{}:{payload}", self.manifest.incarnation)
+    }
     pub(super) fn encode_cursor(&self, cursor: &impl Serialize) -> Result<String> {
         let payload = serde_json::to_string(cursor).map_err(|_| StorageUnavailable)?;
-        let mac = hash_principal(&self.config, "cursor", &format!("fyrr-fetch-1:{payload}"))?;
+        let mac = hash_principal(&self.config, "cursor", &self.cursor_mac_input(&payload))?;
         let encoded = format!("{payload}.{}", &mac[7..]);
         if encoded.len() > fyrr_core::limits::mcp::MAX_CURSOR_BYTES {
             return Err(InvalidArgument);
@@ -15,7 +20,7 @@ impl PreparedReader {
         crate::storage::verify_hash(
             &self.config,
             "cursor",
-            &format!("fyrr-fetch-1:{payload}"),
+            &self.cursor_mac_input(payload),
             &hex::decode(signature).map_err(|_| StaleCursor)?,
         )?;
         let cursor: FetchCursor = serde_json::from_str(payload).map_err(|_| StaleCursor)?;

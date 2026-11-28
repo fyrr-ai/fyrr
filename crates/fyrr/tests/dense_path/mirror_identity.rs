@@ -358,6 +358,126 @@ async fn running_reader_serves_a_replaced_namespace_at_the_same_lance_version_on
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A fetch cursor pages one incarnation, in any reader process. A namespace
+/// created again at the same Lance version refuses it over stdio MCP, HTTP MCP
+/// and the JSON route.
+#[tokio::test]
+#[ignore = "real HTTP MCP executable and local storage; scripts/ci"]
+async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version_on_local_storage()
+{
+    use super::api_keys::{Key, key_http, writer};
+    use super::http_mcp::Reader;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let key = Key::new("cursor-key", "FYRR_TEST_CURSOR_KEY", 1, "grp:allow");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("[reader]", "[reader]\nversion_check_interval = '1s'");
+    std::fs::write(&config, format!("{text}{}", key.table())).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector.clone());
+    // More than one fetch page (64 KiB).
+    let publish = |text: &str| {
+        let text = text.repeat(4000);
+        for chunk in fyrr_writer::chunk::chunks(&text) {
+            root.embedding.insert_both(chunk, vector.clone());
+        }
+        let write = |args: &[&str]| {
+            let output = writer(&config, &[&key])
+                .arg("writer")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {}", report(&output));
+        };
+        write(&["namespace", "create"]);
+        sync_texts(&config, &root, &[("ledger.txt", &text)]);
+        write(&["commit"]);
+        write(&["keys"]);
+    };
+    publish("first ledger entry of 25 ");
+    let first = super::coordination::publication(&config).await.1;
+
+    let fetch = json!({"source_id":"allowed","root_id":"ledger.txt"});
+    let mut reader = Reader::start_appended(&config, &root, key_http).await;
+    let mut client = super::tools::Mcp::open(&config);
+    let next_page = |answer: Value| {
+        assert_eq!(answer["isError"], false, "{answer}");
+        let content = &answer["structuredContent"];
+        assert_eq!(content["metadata"]["publication_id"], first.publication_id);
+        json!({"cursor": content["next_cursor"].as_str().expect("a second page")})
+    };
+    let http_cursor = next_page(reader.call(&key.secret, 1, "fetch", fetch.clone()).await);
+    let stdio_cursor = next_page(client.call("fetch", fetch.clone()));
+    let json_fetch = async |reader: &Reader, body: &Value| {
+        let response = reader
+            .client
+            .post(format!("{}/v1/namespaces/dense-fixture/fetch", reader.base))
+            .bearer_auth(&key.secret)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap())
+    };
+    // The same incarnation serves them, in these processes and in others.
+    let mut other = Reader::start_appended(&config, &root, key_http).await;
+    for reader in [&reader, &other] {
+        let (status, page) = json_fetch(reader, &http_cursor).await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["documents"][0]["root_id"], "ledger.txt");
+    }
+    other.stop().await;
+    assert_eq!(
+        super::tools::Mcp::open(&config).call("fetch", stdio_cursor.clone())["isError"],
+        false
+    );
+
+    let quick = super::namespace_delete::quick_lease(&config);
+    success(
+        &quick,
+        &[
+            "writer",
+            "namespace",
+            "delete",
+            "--delete-data",
+            "dense-fixture",
+        ],
+    );
+    publish("other ledger entry of 25 ");
+    let second = super::coordination::publication(&config).await.1;
+    assert_eq!(second.lance_version, first.lance_version);
+    assert_ne!(second.incarnation, first.incarnation);
+    await_publication(&mut client, &second.publication_id, &["first"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let (status, page) = json_fetch(&reader, &fetch).await;
+        if status == 200 {
+            assert_eq!(page["metadata"]["publication_id"], second.publication_id);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never switched: {page}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+
+    let answers = json!([
+        json_fetch(&reader, &http_cursor).await.0,
+        json_fetch(&reader, &http_cursor).await.1["error"],
+        reader.call(&key.secret, 2, "fetch", http_cursor).await["structuredContent"]["code"],
+        client.call("fetch", stdio_cursor)["structuredContent"]["code"],
+    ]);
+    assert_eq!(
+        answers,
+        json!([409, "stale_cursor", "stale_cursor", "stale_cursor"])
+    );
+    reader.stop().await;
+    drop(client);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A namespace replaced between a version check's head read and the open of
 /// the version it found: the running reader serves the replacement only from
 /// its own indexes, as a reader started afterwards does.

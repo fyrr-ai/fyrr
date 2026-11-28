@@ -296,9 +296,10 @@ result, even for an out-of-range offset.
 
 Cursors are authenticated (HMAC-SHA256 under the identity hashing key), bound
 to the namespace, the subject, and the pinned content version, and expire
-after 15 minutes. Tampering, another subject or namespace, expiry or a changed
-content version yields `stale_cursor`. Policy and identity changes alone do
-not invalidate a cursor: its page is filtered under the new admission.
+after 15 minutes. Tampering, another subject or namespace (one deleted and
+created again is another), expiry or a changed content version yields
+`stale_cursor`. Policy and identity changes alone do not invalidate a cursor:
+its page is filtered under the new admission.
 
 ## `list_filters`
 
