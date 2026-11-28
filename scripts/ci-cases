@@ -44,6 +44,20 @@ PYTHON_PROJECTS = {
 }
 
 
+def check_test_modules(crates=ROOT / "crates"):
+    """A crate with `autotests = false` compiles only what its `integration.rs` declares."""
+    undeclared = []
+    for root in sorted(crates.glob("*/tests/integration.rs")):
+        declared = set(re.findall(r"^mod (\w+);", root.read_text(), re.MULTILINE))
+        # `support/` holds code that a declared module includes by path.
+        entries = {path.relative_to(root.parent).parts[0] for path in root.parent.rglob("*.rs")}
+        for name in sorted(entries - {"integration.rs", "support"}):
+            if name.removesuffix(".rs") not in declared:
+                undeclared.append(f"{root.parent}/{name}")
+    if undeclared:
+        raise ValueError(f"test modules that no integration.rs declares: {undeclared}")
+
+
 def selected_cases(cases):
     tier = os.environ.get("FYRR_CI_TIER", "full")
     if tier not in {"quick", "full"}:
@@ -675,6 +689,7 @@ def main():
         return
     manifest = json.loads(MANIFEST.read_text())
     if mode == "check":
+        check_test_modules()
         validate(manifest, inventory())
     elif mode == "metadata":
         for row, spec in manifest.items():

@@ -199,6 +199,8 @@ not create.
   in that row's `cases`. A new test in a mixed module takes the row and tier of
   the module's prefix, so check where it runs. `scripts/ci-cases check` fails
   on an unowned case, a stale entry, or an exact entry its prefix already covers.
+  It also fails on a file in `crates/*/tests/` that the `integration.rs` beside
+  it does not declare.
 - **Contracts.** `schemas/`, the SDK's schema copies and `fixtures/mcp/` are
   generated from the Rust types. Regenerate them with
   `FYRR_UPDATE_GOLDEN=1 cargo test --locked -p fyrr-core --test integration generated::`

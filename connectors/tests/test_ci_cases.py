@@ -47,15 +47,30 @@ def test_a_row_runs_every_python_project_it_owns_tests_from():
 
 
 def test_a_case_cannot_be_both_a_case_and_a_child_of_one_row():
-    case = "full:fyrr:test:dense_path/mod::parent"
+    prefix = "full:fyrr:test:integration/dense_path::mod::"
+    case = f"{prefix}parent"
     manifest = {
         "units": {
             "title": "units",
             "kind": "rust",
-            "owns": {"full:fyrr:test:dense_path/mod::": {"tier": "quick", "seconds": 0}},
+            "owns": {prefix: {"tier": "quick", "seconds": 0}},
             "cases": {case: {"tier": "full", "seconds": 0}},
             "children": {case: {"tier": "full", "parents": [case]}},
         }
     }
     with pytest.raises(ValueError, match="duplicate owner"):
         ci_cases.validate(manifest, {case: False})
+
+
+@pytest.mark.parametrize("undeclared", ["probe.rs", "probe/main.rs"])
+def test_every_test_file_is_declared_in_the_integration_root(tmp_path, undeclared):
+    tests = tmp_path / "fyrr/tests"
+    for name in ("cli.rs", "common/mod.rs", "support/shared.rs"):
+        (tests / name).parent.mkdir(parents=True, exist_ok=True)
+        (tests / name).touch()
+    (tests / "integration.rs").write_text("mod cli;\nmod common;\n")
+    ci_cases.check_test_modules(tmp_path)
+    (tests / undeclared).parent.mkdir(exist_ok=True)
+    (tests / undeclared).touch()
+    with pytest.raises(ValueError, match="fyrr/tests/probe"):
+        ci_cases.check_test_modules(tmp_path)
