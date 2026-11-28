@@ -1630,3 +1630,241 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// The `GET evidence/` of a writer service at each publication of the
+/// namespaces in `names`, one each per round. A service holds the evidence
+/// checkpoint of every namespace it published, so it reads one only at its
+/// first publication there.
+async fn checkpoint_reads_per_round(names: &[&str], rounds: usize) -> Vec<usize> {
+    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "");
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
+    let service = root.join("service.toml");
+    std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
+    let writer = Writer::start(&service, &root, address).await;
+    let texts: Vec<String> = (0..rounds).map(|i| format!("ledger entry {i}")).collect();
+    embed(&root, &texts.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut evidence = Vec::new();
+    for (round, text) in texts.iter().enumerate() {
+        let mark = seen.len();
+        let writer = &writer;
+        let replies = futures::future::join_all(names.iter().map(|name| {
+            let body = json!({"upserts": [{"id": round.to_string(), "text": text}]});
+            async move { writer.post(WRITE_KEY, name, &body).await }
+        }))
+        .await;
+        for reply in replies {
+            assert_eq!(reply, (200, json!({"upserted": 1, "deleted": 0})));
+        }
+        // The reads that follow the answer belong to this round too.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let requests = seen.all(mark);
+        evidence.push(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("GET evidence/"))
+                .count(),
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+    evidence
+}
+
+/// A writer service that publishes one namespace again and again reads its
+/// evidence checkpoint once, not at every publication.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_publishing_writer_service_reads_the_evidence_checkpoint_once() {
+    let evidence = checkpoint_reads_per_round(&["dense-fixture"], 8).await;
+    assert!(
+        evidence[1..].iter().all(|reads| *reads == 0),
+        "GET evidence/ per publication: {evidence:?}"
+    );
+}
+
+/// The same for a service that publishes four namespaces in turn.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_writer_service_publishing_four_namespaces_reads_each_checkpoint_once() {
+    let evidence = checkpoint_reads_per_round(&["shop-a", "shop-b", "shop-c", "shop-d"], 5).await;
+    assert!(
+        evidence[1..].iter().all(|reads| *reads == 0),
+        "GET evidence/ per round: {evidence:?}"
+    );
+}
+
+/// What `writer status` and `writer commit --receipt` read of the publication
+/// chain and its evidence, on a namespace with four retained publications.
+/// Each manifest is named by its place in the chain, `p0` the served one.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn status_and_receipts_read_the_chain_no_more_than_main() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "");
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
+    let proxied = root.join("proxied.toml");
+    std::fs::write(&proxied, text.replace(&endpoint, &observed)).unwrap();
+    let mut texts = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        texts.push((format!("{i}.txt"), format!("ledger entry {i}")));
+        let shown: Vec<_> = texts
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .collect();
+        sync_texts(&config, &root, &shown);
+        let committed = success(&config, &["writer", "commit"]);
+        ids.push(committed["envelope_ids"][0].as_str().unwrap().to_owned());
+    }
+    // Status walks the whole chain first, so it names every manifest.
+    let mut names = Vec::<String>::new();
+    let mut read = |args: &[&str]| {
+        let mark = seen.len();
+        let out = run(&proxied, args);
+        assert!(out.status.success(), "{}", super::report(&out));
+        seen.all(mark)
+            .into_iter()
+            .filter_map(|request| {
+                if let Some(path) = request.strip_prefix("GET publications/") {
+                    let at = names
+                        .iter()
+                        .position(|name| name == path)
+                        .unwrap_or_else(|| {
+                            names.push(path.to_owned());
+                            names.len() - 1
+                        });
+                    Some(format!("p{at}"))
+                } else {
+                    request
+                        .starts_with("GET evidence/")
+                        .then(|| "evidence".to_owned())
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let status = read(&["writer", "status"]);
+    let newest = read(&["writer", "commit", "--receipt", &ids[3]]);
+    let oldest = read(&["writer", "commit", "--receipt", &ids[0]]);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    // Main read for status p0 p1 p2 p3 p0 p0 p0 p1 p2 p3 p0, and for the
+    // receipts exactly this. Status: the walk of the chain, the cursors, then
+    // the purge check. A whole chain needs no evidence checkpoint.
+    assert_eq!(
+        [status.join(" "), newest.join(" "), oldest.join(" ")],
+        ["p0 p1 p2 p3 p0 p0 p1 p2 p3", "p0", "p0 p1 p2 p3"],
+        "writer status, the newest receipt, the oldest receipt"
+    );
+}
+
+/// What `writer status` reads of the publication chain, its cut and its
+/// evidence when no envelope is stored: there is nothing to resolve, so it
+/// does not walk the retained chain, whole or trimmed.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "");
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    let mut texts = Vec::new();
+    for i in 0..4 {
+        texts.push((format!("{i}.txt"), format!("ledger entry {i}")));
+        let shown: Vec<_> = texts
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .collect();
+        sync_texts(&config, &root, &shown);
+        success(&config, &["writer", "commit"]);
+    }
+    // A copy has the rows of its source and none of its envelopes.
+    let copy = super::namespace_copy::elsewhere(&config, "copy", None);
+    super::namespace_copy::copied(&config, &copy);
+    for _ in 0..2 {
+        success(&copy, &["writer", "maintain"]);
+    }
+    for source in ["allowed", "denied"] {
+        success(&config, &["writer", "source", "purge", source, "--confirm"]);
+    }
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
+    // GETs of one status: the served manifest, the most of any older one, the
+    // cut and evidence.
+    let read = |config: &Path| {
+        let mark = seen.len();
+        let status = success(
+            &super::corrections::proxied(config, &observed),
+            &["writer", "status"],
+        );
+        assert_eq!(status["envelopes"], 0);
+        assert_eq!(status["pending_envelopes"], 0);
+        let requests = seen.all(mark);
+        let mut manifests = std::collections::BTreeMap::<_, usize>::new();
+        let mut first = None;
+        for request in &requests {
+            if let Some(path) = request.strip_prefix("GET publications/") {
+                first.get_or_insert(path);
+                *manifests.entry(path).or_default() += 1;
+            }
+        }
+        // Status reads the served manifest first.
+        let served = manifests.remove(first.unwrap()).unwrap();
+        let older = manifests.into_values().max().unwrap_or(0);
+        let count = |part: &str| requests.iter().filter(|r| r.starts_with(part)).count();
+        let cut = count("GET history-cut.json");
+        [served, older, cut, count("GET evidence/")]
+    };
+    let intact = read(&copy);
+    let purged = read(&config);
+    fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
+    for config in [&copy, &config] {
+        for _ in 0..2 {
+            success(config, &["writer", "maintain"]);
+        }
+    }
+    let trimmed = read(&copy);
+    let trimmed_purged = read(&config);
+    for config in [&copy, &config] {
+        let loaded = fyrr_core::config::load(config).unwrap();
+        let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let cut = fyrr_reader::storage::history_cut(store.as_ref(), &namespace).await;
+        assert!(cut.unwrap().is_some(), "maintenance trimmed the chain");
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    // The chains, the cursors, then the purge check, which walks the chain
+    // once. Main read the served manifest once more for the served shape.
+    assert_eq!(
+        [intact, purged, trimmed, trimmed_purged],
+        [[3, 1, 1, 0]; 4],
+        "[served, an older one, cut, evidence] GETs: intact, purged, trimmed, trimmed and purged"
+    );
+}
