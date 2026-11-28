@@ -16,11 +16,13 @@ fn failed_worker(at: chrono::DateTime<chrono::Utc>, retry_at: chrono::DateTime<c
     let format = |time: chrono::DateTime<chrono::Utc>| {
         time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
     };
-    eprintln!(
-        "writer_service event=worker_failed at={} retry_at={}",
+    let line = format!(
+        "writer_service event=worker_failed at={} retry_at={}\n",
         format(at),
         format(retry_at)
     );
+    // One write, so a reader never sees part of the line.
+    eprint!("{line}");
 }
 
 /// Workers have their existing independent process deadlines even during commits.

@@ -195,7 +195,8 @@ struct Failure {
     retry_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// The service's failed workers so far, in the order it logged them.
+/// The service's failed workers so far, in the order it logged them. A line
+/// without its end is still being written.
 fn failures(log: &Path) -> Vec<Failure> {
     let time = |line: &str, key: &str| {
         let value = line
@@ -208,8 +209,8 @@ fn failures(log: &Path) -> Vec<Failure> {
     };
     std::fs::read_to_string(log)
         .unwrap()
-        .lines()
-        .filter(|line| line.contains("writer_service event=worker_failed "))
+        .split_inclusive('\n')
+        .filter(|line| line.contains("writer_service event=worker_failed ") && line.ends_with('\n'))
         .map(|line| Failure {
             at: time(line, "at="),
             retry_at: time(line, "retry_at="),
@@ -243,9 +244,8 @@ fn advance_to(time: chrono::DateTime<chrono::Utc>) {
 }
 
 /// Checks that failed worker `count` schedules its retry exactly `delay`
-/// seconds later, moves the test clock there, and returns the retry's failure,
-/// which must not come before it.
-fn retried_after(log: &Path, count: usize, failure: &Failure, delay: i64) -> Failure {
+/// seconds later, and moves the test clock there.
+fn hold_until_retry(count: usize, failure: &Failure, delay: i64) {
     assert_eq!(
         failure.retry_at - failure.at,
         chrono::TimeDelta::seconds(delay),
@@ -256,12 +256,19 @@ fn retried_after(log: &Path, count: usize, failure: &Failure, delay: i64) -> Fai
     advance_to(failure.retry_at - chrono::TimeDelta::seconds(10));
     std::thread::sleep(std::time::Duration::from_secs(3));
     advance_to(failure.retry_at);
+}
+
+/// Holds failed worker `count` until its retry, and returns the retry's
+/// failure. It must come at the retry time or up to 12 s later: the test may
+/// stop for 10 s, and the worker runs for a moment.
+fn retried_after(log: &Path, count: usize, failure: &Failure, delay: i64) -> Failure {
+    hold_until_retry(count, failure, delay);
     let retry = wait_for_failures(log, count + 1);
+    let late = retry.at - failure.retry_at;
     assert!(
-        retry.at >= failure.retry_at,
-        "worker {} failed at {}, before its retry at {}",
+        (chrono::TimeDelta::zero()..=chrono::TimeDelta::seconds(12)).contains(&late),
+        "worker {} failed {late} after its retry at {}",
         count + 1,
-        retry.at,
         failure.retry_at
     );
     retry
@@ -389,15 +396,10 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(failures(&log).len(), 2, "a new head made the source due");
     let failed = retried_after(&log, 2, &failed, 120);
-    assert_eq!(
-        failed.retry_at - failed.at,
-        chrono::TimeDelta::seconds(240),
-        "worker 3 retries after 240 s"
-    );
     // The source recovers for one worker only: the provider succeeds in the
     // run that removes this file, and fails in every other.
     fixture.sandbox.input("heal", "");
-    advance_to(failed.retry_at);
+    hold_until_retry(3, &failed, 240);
     let storage = fixture.sandbox.output().join("storage");
     let cursor = || saved_cursor(&storage).unwrap_or_default();
     wait_until("the recovered source never ran", || {
@@ -412,14 +414,17 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
         expires <= fyrr_core::clock::now()
     });
     assert_eq!(failures(&log).len(), 3, "a recovered source failed");
+    let read_at: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(cursor()["updated_at"].clone()).unwrap();
+    assert!(
+        read_at >= failed.retry_at,
+        "the source recovered at {read_at}, before its retry at {}",
+        failed.retry_at
+    );
     // The success reset the delay: when the source fails again after its
     // interval, the retry waits 60 s, not 480 s, and grows from there.
     fyrr_core::clock::advance(std::time::Duration::from_secs(11 * 60)).unwrap();
     let failed = wait_for_failures(&log, 4);
     let failed = retried_after(&log, 4, &failed, 60);
-    assert_eq!(
-        failed.retry_at - failed.at,
-        chrono::TimeDelta::seconds(120),
-        "worker 5 retries after 120 s"
-    );
+    retried_after(&log, 5, &failed, 120);
 }
