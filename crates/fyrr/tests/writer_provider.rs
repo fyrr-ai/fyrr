@@ -251,6 +251,10 @@ fn retried_after(log: &Path, count: usize, failure: &Failure, delay: i64) -> Fai
         chrono::TimeDelta::seconds(delay),
         "worker {count} retries after {delay} s"
     );
+    // A retry that comes 10 s early or more gets 3 s of real time to fail. Its
+    // logged time shows it, so a longer stop here does not fail a correct one.
+    advance_to(failure.retry_at - chrono::TimeDelta::seconds(10));
+    std::thread::sleep(std::time::Duration::from_secs(3));
     advance_to(failure.retry_at);
     let retry = wait_for_failures(log, count + 1);
     assert!(
