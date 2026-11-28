@@ -83,7 +83,9 @@ def build():
         # numeric features inherited from the writer's dependencies.
         args = ["--workspace", "--lib", "--bins", "--tests"]
         if variant == "reader":
-            args.append("--no-default-features")
+            # Only fyrr's integration cases and the CLI, which Cargo builds as
+            # their dependency, run in this variant.
+            args = ["--workspace", "--test", "integration", "--no-default-features"]
         messages = output(
             [
                 "mbx",
@@ -101,11 +103,7 @@ def build():
             target = item["target"]
             package = tomllib.loads(Path(item["manifest_path"]).read_text())["package"]["name"]
             if item["profile"]["test"]:
-                if variant == "reader" and (
-                    package != "fyrr"
-                    or target["kind"] != ["test"]
-                    or target["name"] != "integration"
-                ):
+                if variant == "reader" and package != "fyrr":
                     continue
                 group = f"{variant}:{package}:{target['kind'][0]}:{target['name']}"
                 result["tests"][group] = {
