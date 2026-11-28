@@ -1422,7 +1422,7 @@ async fn a_crowded_index_that_no_step_can_merge_makes_no_writes_on_storage() {
         .env("FYRR_TEST_STEP_ROWS", "15")
         .env(
             "VIRTUAL_ENV",
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors/.venv"),
+            crate::common::repo().join("connectors/.venv"),
         )
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(&log).unwrap())

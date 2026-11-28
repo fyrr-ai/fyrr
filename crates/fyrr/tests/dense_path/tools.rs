@@ -44,7 +44,7 @@ impl Mcp {
     ) -> Self {
         static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
         let stderr_log = log.map(Path::to_owned).unwrap_or_else(|| {
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            crate::common::target_tmp().join(format!(
                 "mcp-{}-{}.stderr",
                 std::process::id(),
                 NEXT_LOG.fetch_add(1, Ordering::Relaxed)

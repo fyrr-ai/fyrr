@@ -124,11 +124,8 @@ struct Heads {
 impl Heads {
     async fn new() -> Self {
         let head: fyrr_core::publication::ServingHead = parse_contract(
-            &std::fs::read(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../fixtures/contracts/serving-head/head.json"),
-            )
-            .unwrap(),
+            &std::fs::read(crate::repo().join("fixtures/contracts/serving-head/head.json"))
+                .unwrap(),
         )
         .unwrap();
         let heads = Self {

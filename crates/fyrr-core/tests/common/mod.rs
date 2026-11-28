@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-/// The repository root (two levels above this crate).
+/// The repository root (two levels above this crate), read at run time: a path
+/// compiled into the test executable would tie it to one checkout.
 pub fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .expect("CARGO_MANIFEST_DIR: set by Cargo and scripts/ci-cases");
+    Path::new(&manifest)
         .join("../..")
         .canonicalize()
         .expect("repository root exists")

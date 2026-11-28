@@ -173,8 +173,8 @@ fn rows(range: std::ops::Range<usize>) -> RecordBatch {
 /// not cover, then deletions in indexed and unindexed fragments.
 async fn fixture(name: &str, tail: bool) -> (Dataset, std::path::PathBuf) {
     use lance::index::DatasetIndexExt;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/lance-pin")
+    let root = crate::repo()
+        .join("target/lance-pin")
         .join(format!("filter-selection-{name}-{}", std::process::id()));
     let params = |mode| WriteParams {
         mode,

@@ -1682,8 +1682,7 @@ mod classify_tests {
     /// `source`, ID `on`, lease generation 1, beside the cursor's generation 2.
     #[test]
     fn every_state_of_every_kind() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/contracts/prepared-envelope/permissions.json");
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/permissions.json");
         let base: PreparedEnvelope =
             fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
         let set = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<BTreeSet<_>>();
@@ -2033,8 +2032,7 @@ mod evidence_tests {
     /// generation, consumes a marker; nothing else does.
     #[test]
     fn only_a_complete_newer_read_of_its_key_consumes_a_marker() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/contracts/prepared-envelope/permissions.json");
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/permissions.json");
         let mut read: PreparedEnvelope =
             fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
         read.source_id = "source".into();
@@ -2094,8 +2092,7 @@ mod chain_tests {
         sequence: u64,
         previous: Option<&PreparedEnvelope>,
     ) -> PreparedEnvelope {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/contracts/prepared-envelope/permissions.json");
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/permissions.json");
         let mut envelope: PreparedEnvelope =
             fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
         envelope.namespace.clone_from(&config.namespace.name);

@@ -91,8 +91,8 @@ async fn partitions(dataset: &Dataset) -> Vec<usize> {
 /// Builds with the writer's parameters, appends a delta and merges; returns
 /// the partitions per segment before and after the merge.
 async fn lifecycle(config: &Config, tag: &str) -> (Vec<usize>, Vec<usize>) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/lance-pin")
+    let path = crate::repo()
+        .join("target/lance-pin")
         .join(format!("fts-partition-{tag}-{}", std::process::id()));
     let mut dataset = write(&path, 0..BASE_ROWS, WriteMode::Create).await;
     dataset

@@ -11,8 +11,7 @@ use std::path::PathBuf;
 
 /// The connectors environment that `scripts/doctor` prepares.
 fn python() -> PathBuf {
-    let python =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../connectors/.venv/bin/python");
+    let python = crate::repo().join("connectors/.venv/bin/python");
     assert!(
         python.exists(),
         "{} is missing; run scripts/doctor",

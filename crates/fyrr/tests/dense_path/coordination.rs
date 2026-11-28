@@ -83,7 +83,7 @@ fn host_commit(config: &Path) -> Output {
 }
 
 pub(super) fn worker_command(config: &Path) -> Command {
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let checkout = crate::common::repo();
     let mut command = host_command(config);
     command
         .env("VIRTUAL_ENV", checkout.join("connectors/.venv"))
@@ -107,7 +107,7 @@ pub(super) fn earlier_release(config: &Path, patch: &str) -> String {
         ),
     )
     .unwrap();
-    let providers = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/providers");
+    let providers = crate::common::test_providers();
     format!("{}:{}", dir.display(), providers.display())
 }
 pub(super) fn command(config: &Path, args: &[&str]) -> Value {

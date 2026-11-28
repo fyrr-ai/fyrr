@@ -82,7 +82,7 @@ fn run(config: &Path, args: &[&str]) -> Output {
 }
 /// `run` with more environment, such as the debug builds' `FYRR_TEST_*` settings.
 fn run_with(config: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = crate::common::repo();
     Command::new("bash")
         .args(["-c", "umask 022; exec \"$@\"", "fyrr-test"])
         .arg(crate::common::binary())

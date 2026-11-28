@@ -184,11 +184,11 @@ fn source_files(path: &Path, files: &mut Vec<syn::File>) {
 
 #[test]
 fn catalog_covers_production_error_expressions() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates = crate::repo().join("crates");
     let mut files = Vec::new();
-    source_files(&root.join("src"), &mut files);
+    source_files(&crates.join("fyrr-writer/src"), &mut files);
     // Writer paths also propagate storage errors and the shared embedding catalog.
-    source_files(&root.join("../fyrr-reader/src/storage.rs"), &mut files);
+    source_files(&crates.join("fyrr-reader/src/storage.rs"), &mut files);
     let mut symbols = Symbols::default();
     for file in &files {
         symbols.visit_file(file);

@@ -1129,7 +1129,7 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
             .args(["writer", "serve", "--jobs", "1"])
             .env(
                 "VIRTUAL_ENV",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors/.venv"),
+                crate::common::repo().join("connectors/.venv"),
             )
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())
