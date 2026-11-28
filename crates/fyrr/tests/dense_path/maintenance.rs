@@ -1810,3 +1810,54 @@ async fn maintenance_status_refuses_a_missing_retained_manifest_near_the_purge_w
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// On a namespace with a short history, status and a retained receipt read the
+/// publications and no evidence checkpoint, as often as main at most.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn maintenance_status_and_a_receipt_read_no_evidence_checkpoint() {
+    let (worker, commit, root) =
+        incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8));
+    input(
+        &root,
+        json!({"epoch":1,"content":[[doc("a","r1","fixture document 1")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    let (_, manifest) = publication(&commit).await;
+    let id = manifest.envelope_ids.first().unwrap();
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let hook: corrections::BoundaryHook = Arc::new(move |request, _, after| {
+        if !after && request.starts_with("GET ") {
+            observed.lock().unwrap().push(request.to_owned());
+        }
+        false
+    });
+    let (endpoint, _proxy) = corrections::proxy_at_boundary(
+        "local-storage".into(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let observed = proxied(&commit, &endpoint);
+    // The GETs of publications and of evidence checkpoints since the last call.
+    let counts = || {
+        let reads = std::mem::take(&mut *reads.lock().unwrap());
+        ["/publications/", "/evidence/"]
+            .map(|part| reads.iter().filter(|read| read.contains(part)).count())
+    };
+    assert_eq!(
+        command(&observed, &["writer", "status"])["pending_envelopes"],
+        0
+    );
+    let status = counts();
+    let receipt = command(&observed, &["writer", "commit", "--receipt", id]);
+    assert_eq!(receipt["publication_id"], manifest.publication_id);
+    let receipt = counts();
+    std::fs::remove_dir_all(root).unwrap();
+    // Main: [7, 0] and [1, 0].
+    assert!(
+        status[0] <= 7 && status[1] == 0 && receipt == [1, 0],
+        "[publications, evidence] GETs: writer status {status:?}, receipt {receipt:?}"
+    );
+}

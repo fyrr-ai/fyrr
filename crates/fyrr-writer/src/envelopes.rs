@@ -122,10 +122,8 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     let (store, root) = namespace_store(config)?;
-    let resolved = crate::commit::resolved(config, &head).await?;
-    // The evidence is the served manifest's alone: a lost retained manifest is
-    // found by walking the chain.
-    crate::maintenance::verify_history(config, &head).await?;
+    // A lost retained manifest fails the walk.
+    let (served, resolved) = crate::commit::resolved_by_walk(config, &head).await?;
     let prefix = root.clone().join("envelopes");
     let mut listing = store.list(Some(&prefix)).fuse();
     let mut envelopes = 0;
@@ -202,18 +200,12 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     // And every chain a publication applied, of whatever source, listed in
     // this configuration or not: it breaks when its cursor goes, whatever is
     // pending, and `blocked_sources` names it.
-    let applied_chains = crate::commit::previous_manifest(store.as_ref(), &root, &head)
-        .await?
-        .map(|manifest| {
-            manifest
-                .chain_applied
-                .into_iter()
-                .flat_map(|(source, kinds)| {
-                    kinds.into_keys().map(move |kind| (source.clone(), kind))
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let applied_chains = served.iter().flat_map(|manifest| {
+        manifest
+            .chain_applied
+            .iter()
+            .flat_map(|(source, kinds)| kinds.keys().map(move |kind| (source.clone(), *kind)))
+    });
     let keys: BTreeSet<_> = walked.iter().cloned().chain(applied_chains).collect();
     let (all, links, named) = crate::commit::chains(
         config,
@@ -274,13 +266,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     // segments of each index, which the cost of a read and of a commit follows.
     let mut fragments = 0;
     let mut index_segments = BTreeMap::<String, u64>::new();
-    if let Some(pointer) = &head.content {
-        let manifest: fyrr_core::publication::ContentManifest =
-            fyrr_reader::storage::read_contract(
-                store.as_ref(),
-                &Path::from(format!("{root}/{}", pointer.manifest)),
-            )
-            .await?;
+    if let Some(manifest) = &served {
         fragments = manifest
             .files
             .iter()

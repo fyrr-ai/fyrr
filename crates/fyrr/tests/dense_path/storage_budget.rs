@@ -1703,3 +1703,77 @@ async fn a_writer_service_publishing_four_namespaces_reads_each_checkpoint_once(
         "GET evidence/ per round: {evidence:?}"
     );
 }
+
+/// What `writer status` and `writer commit --receipt` read of the publication
+/// chain and its evidence, on a namespace with four retained publications.
+/// Each manifest is named by its place in the chain, `p0` the served one.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn status_and_receipts_read_the_chain_no_more_than_main() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "");
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
+    let proxied = root.join("proxied.toml");
+    std::fs::write(&proxied, text.replace(&endpoint, &observed)).unwrap();
+    let mut texts = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        texts.push((format!("{i}.txt"), format!("ledger entry {i}")));
+        let shown: Vec<_> = texts
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .collect();
+        sync_texts(&config, &root, &shown);
+        let committed = success(&config, &["writer", "commit"]);
+        ids.push(committed["envelope_ids"][0].as_str().unwrap().to_owned());
+    }
+    // Status walks the whole chain first, so it names every manifest.
+    let mut names = Vec::<String>::new();
+    let mut read = |args: &[&str]| {
+        let mark = seen.len();
+        let out = run(&proxied, args);
+        assert!(out.status.success(), "{}", super::report(&out));
+        seen.all(mark)
+            .into_iter()
+            .filter_map(|request| {
+                if let Some(path) = request.strip_prefix("GET publications/") {
+                    let at = names
+                        .iter()
+                        .position(|name| name == path)
+                        .unwrap_or_else(|| {
+                            names.push(path.to_owned());
+                            names.len() - 1
+                        });
+                    Some(format!("p{at}"))
+                } else {
+                    request
+                        .starts_with("GET evidence/")
+                        .then(|| "evidence".to_owned())
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let status = read(&["writer", "status"]);
+    let newest = read(&["writer", "commit", "--receipt", &ids[3]]);
+    let oldest = read(&["writer", "commit", "--receipt", &ids[0]]);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    // Main read for status p0 p1 p2 p3 p0 p0 p0 p1 p2 p3 p0, and for the
+    // receipts exactly this. Status: the walk of the chain, the cursors, then
+    // the purge check. A whole chain needs no evidence checkpoint.
+    assert_eq!(
+        [status.join(" "), newest.join(" "), oldest.join(" ")],
+        ["p0 p1 p2 p3 p0 p0 p1 p2 p3", "p0", "p0 p1 p2 p3"],
+        "writer status, the newest receipt, the oldest receipt"
+    );
+}

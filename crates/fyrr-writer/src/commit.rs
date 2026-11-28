@@ -703,6 +703,15 @@ const PUBLISHED_MAX: usize = 16;
 /// since), and what the head rejected after it. The only reader of envelope
 /// evidence: no older manifest is read.
 pub async fn resolved(config: &Config, head: &ServingHead) -> Result<Resolved> {
+    resolved_of(config, head, None).await
+}
+
+/// As [`resolved`], from the served manifest when the caller has read it.
+pub(crate) async fn resolved_of(
+    config: &Config,
+    head: &ServingHead,
+    served: Option<&ContentManifest>,
+) -> Result<Resolved> {
     let head_rejected = head.rejected_envelope_ids.iter().cloned().collect();
     let Some(pointer) = &head.content else {
         return Ok(Resolved {
@@ -736,9 +745,14 @@ pub async fn resolved(config: &Config, head: &ServingHead) -> Result<Resolved> {
         });
     }
     let (store, root) = namespace_store(config)?;
-    let manifest =
-        fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
-    let evidence = manifest.envelope_evidence;
+    let evidence = match served {
+        Some(manifest) => manifest.envelope_evidence.clone(),
+        None => {
+            fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest)
+                .await?
+                .envelope_evidence
+        }
+    };
     let checkpoint = match held {
         Some((_, held, published)) if held == evidence.checkpoint => published.checkpoint.clone(),
         // Maintenance keeps the checkpoint of every retained manifest.
@@ -776,6 +790,44 @@ pub async fn resolved(config: &Config, head: &ServingHead) -> Result<Resolved> {
         published,
         head_rejected,
     })
+}
+
+/// As [`resolved`], with the served manifest, for a caller that walks the
+/// retained chain anyway. A whole chain lists every outcome itself, so the
+/// checkpoint is read only when maintenance cut the chain.
+pub(crate) async fn resolved_by_walk(
+    config: &Config,
+    head: &ServingHead,
+) -> Result<(Option<ContentManifest>, Resolved)> {
+    let (store, root) = namespace_store(config)?;
+    let mut chain = fyrr_reader::storage::manifest_chain(
+        store,
+        root,
+        head.content.as_ref().map(|p| p.manifest.clone()),
+    );
+    let mut served = None;
+    let mut cut = false;
+    let mut since = Ids::default();
+    while let Some(manifest) = chain.try_next().await? {
+        cut = manifest.previous_publication_id.is_some();
+        since.applied.extend(manifest.envelope_ids.iter().cloned());
+        since
+            .rejected
+            .extend(manifest.rejected_envelope_ids.iter().cloned());
+        served.get_or_insert(manifest);
+    }
+    let resolved = if cut {
+        resolved_of(config, head, served.as_ref()).await?
+    } else {
+        Resolved {
+            published: Arc::new(Published {
+                checkpoint: Arc::default(),
+                since,
+            }),
+            head_rejected: head.rejected_envelope_ids.iter().cloned().collect(),
+        }
+    };
+    Ok((served, resolved))
 }
 
 /// The checkpoint a manifest names. `None` when maintenance removed it as
@@ -949,12 +1001,16 @@ pub async fn receipt(config: &Config, envelope_id: &str) -> Result<CommitReceipt
     if head.namespace != config.namespace.name {
         return Err(WriterError::PublicationNamespaceInvalid);
     }
-    // Applied means rejected by none, also by the publication that lists it
-    // as applied: a write refused during apply has no receipt.
-    if !resolved(config, &head).await?.applied(envelope_id) {
-        return Err(WriterError::ReceiptUnpublished);
-    }
-    // The retained publications name the one that applied it.
+    // The retained publications name the one that applied it. Applied means
+    // rejected by none, also by the publication that lists it as applied: a
+    // write refused during apply has no receipt. A rejection is in that
+    // publication, a newer one or the head, since no commit takes a rejected
+    // envelope again.
+    let mut rejected = head
+        .rejected_envelope_ids
+        .iter()
+        .any(|id| id == envelope_id);
+    let mut served = None;
     let mut chain = fyrr_reader::storage::manifest_chain(
         store,
         root,
@@ -964,16 +1020,30 @@ pub async fn receipt(config: &Config, envelope_id: &str) -> Result<CommitReceipt
         if manifest.namespace != config.namespace.name {
             return Err(WriterError::PublicationNamespaceInvalid);
         }
+        rejected |= manifest
+            .rejected_envelope_ids
+            .iter()
+            .any(|id| id == envelope_id);
         if manifest.envelope_ids.iter().any(|id| id == envelope_id) {
+            if rejected {
+                return Err(WriterError::ReceiptUnpublished);
+            }
             return Ok(CommitReceipt {
                 lance_version: manifest.lance_version,
                 publication_id: Some(manifest.publication_id),
                 envelope_ids: manifest.envelope_ids,
             });
         }
+        served.get_or_insert(manifest);
     }
     // Maintenance deleted the publications outside the purge window; the
     // evidence still tells that the envelope was applied, not by which one.
+    if !resolved_of(config, &head, served.as_ref())
+        .await?
+        .applied(envelope_id)
+    {
+        return Err(WriterError::ReceiptUnpublished);
+    }
     Ok(CommitReceipt {
         lance_version: 0,
         publication_id: None,
