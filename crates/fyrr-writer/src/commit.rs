@@ -1301,6 +1301,11 @@ async fn commit_group_with_rejections(
             .into_iter()
             .partition(|e| e.kind.is_authorization());
         pending = rest;
+        // A listing finds no rows to delete before the first content: it waits
+        // for the content, and is only judged when there is none to choose.
+        if pending.iter().any(|e| e.kind == SyncKind::Content) {
+            pending.retain(|e| e.kind != SyncKind::Reconcile);
+        }
         waiting
     } else {
         Vec::new()

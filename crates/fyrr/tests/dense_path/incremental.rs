@@ -3305,11 +3305,7 @@ async fn incremental_bounded_member_groups_reach_the_newest_snapshot_before_firs
  {
     let (worker, commit, root) = fixture_host(768, false);
     drop_other_sources(&worker).await;
-    let config = std::fs::read_to_string(&commit).unwrap().replace(
-        "[reader]",
-        "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n[reader]",
-    );
-    std::fs::write(&commit, config).unwrap();
+    one_row_groups(&commit);
     for (epoch, id) in [(1, "old"), (2, "new")] {
         input(
             &root,
@@ -3392,6 +3388,167 @@ async fn incremental_deletes_behind_a_waiting_members_snapshot_are_published_on_
         command(&commit, &["writer", "status"])["pending_envelopes"],
         0
     );
+}
+
+/// The groups of one row, and envelopes of one, that the cases here commit with.
+fn one_row_groups(commit: &Path) {
+    let config = std::fs::read_to_string(commit).unwrap().replace(
+        "[reader]",
+        "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n[reader]",
+    );
+    std::fs::write(commit, config).unwrap();
+}
+
+/// Adds `id`, a source as `incremental` is, to the worker's configuration.
+fn add_source(worker: &Path, id: &str) {
+    let config = std::fs::read_to_string(worker).unwrap();
+    let source = config
+        .split("[[sources]]")
+        .last()
+        .unwrap()
+        .replace("id='incremental'", &format!("id='{id}'"));
+    std::fs::write(worker, format!("{config}\n[[sources]]{source}")).unwrap();
+}
+
+/// Before the first content a commit reads each waiting envelope twice (idle
+/// check and group), however many snapshots of however many sources wait, and
+/// an idle one once: only the newest snapshot of a source is assembled, from
+/// the group itself.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_waiting_members_snapshots_are_read_twice_per_commit_on_storage() {
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    let (worker, commit, root) = fixture_host(768, false);
+    drop_other_sources(&worker).await;
+    add_source(&worker, "second");
+    one_row_groups(&commit);
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = requests.clone();
+    let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+        if !after {
+            let line = request.lines().next().unwrap_or_default();
+            seen.lock().unwrap().push(line.to_owned());
+        }
+        false
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, guard) =
+        super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    let observed = commit.parent().unwrap().join("observed.toml");
+    let config = std::fs::read_to_string(&commit).unwrap();
+    std::fs::write(&observed, config.replace(&endpoint, &proxy)).unwrap();
+    let counted = || {
+        requests.lock().unwrap().clear();
+        assert!(publish(&observed)["publication_id"].is_null());
+        let seen = requests.lock().unwrap();
+        let reads = seen
+            .iter()
+            .filter(|r| r.starts_with("GET ") && r.contains("/envelopes/") && r.contains(".json "))
+            .count();
+        let writes = seen
+            .iter()
+            .filter(|r| !r.starts_with("GET ") && !r.starts_with("HEAD "))
+            .count();
+        (reads, writes)
+    };
+    let (mut commits, mut idle) = (Vec::new(), Vec::new());
+    let mut waiting = 0;
+    for (epoch, source) in [
+        (1, "incremental"),
+        (2, "incremental"),
+        (3, "second"),
+        (4, "incremental"),
+        (5, "second"),
+        (6, "second"),
+    ] {
+        input(
+            &root,
+            json!({"epoch":epoch,"members":[{"users":[{"id":format!("u{epoch}"),
+                "email":format!("u{epoch}@example.test"),"email_verification":"verified_corporate","active":true}]}]}),
+        );
+        worker_sync(&worker, &[source, "--kind", "members"]);
+        waiting += 1;
+        let (reads, writes) = counted();
+        assert!(writes > 0, "snapshot {epoch} is served");
+        commits.push((waiting, reads));
+        idle.push((waiting, counted()));
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(guard);
+    assert!(
+        commits.iter().all(|(n, reads)| reads <= &(2 * n)),
+        "(waiting, envelope GETs) per commit: {commits:?}"
+    );
+    assert!(
+        idle.iter().all(|(n, seen)| *seen == (*n, 0)),
+        "(waiting, (envelope GETs, writes)) per idle commit: {idle:?}"
+    );
+}
+
+/// A snapshot whose parts are applied by two groups is assembled whole: the
+/// first part is read from the log.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_members_snapshot_over_two_groups_is_whole_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    one_row_groups(&commit);
+    let parts = json!([
+        {"last":false,"users":[{"id":"žofie","email":"zofie@example.test","email_verification":"verified_corporate","active":true}]},
+        {"last":true,"users":[{"id":"new","email":"new@example.test","email_verification":"verified_corporate","active":true}]}]);
+    input(&root, json!({"epoch":2,"members":parts}));
+    worker_sync(&worker, &["incremental", "--kind", "members"]);
+    publish(&commit);
+    assert_eq!(
+        command(&commit, &["writer", "status"])["pending_envelopes"],
+        0
+    );
+    // The same read again writes nothing: the published snapshot equals it.
+    let read = json!({"epoch":3,"members":parts});
+    input(&root, read);
+    worker_sync(&worker, &["incremental", "--kind", "members"]);
+    assert_eq!(
+        command(&commit, &["writer", "status"])["pending_envelopes"],
+        0
+    );
+}
+
+/// Before the first content a listing of another source, which finds no rows
+/// to delete, keeps no content from being committed: deletes alone are
+/// published, with the waiting members snapshots, and the listing after them.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_deletes_behind_a_waiting_listing_are_published_on_storage() {
+    let (worker, commit, root) = fixture_host(768, false);
+    drop_other_sources(&worker).await;
+    add_source(&worker, "list-only");
+    input(
+        &root,
+        json!({"epoch":1,"listing":[{"last":true,"complete":true,"roots":[]}]}),
+    );
+    worker_sync(&worker, &["list-only", "--kind", "reconcile", "--full"]);
+    one_row_groups(&commit);
+    for epoch in [1, 2] {
+        input(
+            &root,
+            json!({"epoch":epoch,"members":[{"users":[{"id":format!("u{epoch}"),
+                "email":format!("u{epoch}@example.test"),"email_verification":"verified_corporate","active":true}]}]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "members"]);
+    }
+    input(
+        &root,
+        json!({"epoch":3,"content":[[{"id":"gone","delete":true,"revision":"r1"}]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let receipt = publish(&commit);
+    let pending = command(&commit, &["writer", "status"])["pending_envelopes"].clone();
+    assert!(
+        !receipt["publication_id"].is_null(),
+        "pending={pending}: {receipt}"
+    );
+    assert_eq!(pending, 0);
 }
 
 /// Before the first content, waiting permissions and a members snapshot change

@@ -743,8 +743,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   the namespace's tokenizer.
 
 - Before the first content of a namespace, members snapshots over the rows or
-  bytes of one commit group no longer keep a newer snapshot, or content that
-  only deletes, from being committed: every commit takes all that wait.
+  bytes of one commit group, or a waiting listing, no longer keep a newer
+  snapshot, or content that only deletes, from being committed: every commit
+  takes all the snapshots that wait, and assembles the newest of each source
+  without reading the envelope log again.
 - A root whose rows are over `writer.commit.group_max_rows` or
   `group_max_bytes` no longer fails `fyrr writer restore` or the commit of a
   content change that replaces it with `envelope_bounds_invalid`, nor does the
