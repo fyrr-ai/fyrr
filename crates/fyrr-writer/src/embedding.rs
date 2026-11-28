@@ -443,13 +443,11 @@ mod tests {
     struct Scratch(PathBuf);
     impl Scratch {
         fn new() -> Self {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/tmp")
-                .join(format!(
-                    "writer-cache-{}-{:?}",
-                    std::process::id(),
-                    std::thread::current().id()
-                ));
+            let root = crate::repo().join("target/tmp").join(format!(
+                "writer-cache-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)

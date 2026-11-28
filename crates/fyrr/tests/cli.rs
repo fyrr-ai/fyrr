@@ -21,8 +21,7 @@ const SECRETS: [&str; 6] = [
 ];
 
 fn temp_config(name: &str, text: &str) -> PathBuf {
-    let path =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}.toml", std::process::id()));
+    let path = common::target_tmp().join(format!("{name}-{}.toml", std::process::id()));
     std::fs::write(&path, text).expect("write temporary config");
     path
 }
@@ -139,7 +138,7 @@ fn config_check_rejects_unknown_fields_and_inline_secrets() {
         "{stderr}"
     );
 
-    let missing = Path::new(env!("CARGO_TARGET_TMPDIR")).join("does-not-exist.toml");
+    let missing = common::target_tmp().join("does-not-exist.toml");
     let output = fyrr(
         &["--config", &config_arg(&missing), "config", "check"],
         false,
@@ -191,7 +190,7 @@ fn reader_commands_require_configuration() {
 
 #[test]
 fn reader_search_requires_a_query_before_loading_config() {
-    let missing = config_arg(&Path::new(env!("CARGO_TARGET_TMPDIR")).join("does-not-exist.toml"));
+    let missing = config_arg(&common::target_tmp().join("does-not-exist.toml"));
     for args in [&[][..], &["--limit", "5"], &["--output", "metadata"]] {
         let mut command = vec!["--config", missing.as_str(), "reader", "search"];
         command.extend_from_slice(args);
@@ -204,7 +203,7 @@ fn reader_search_requires_a_query_before_loading_config() {
 
 #[test]
 fn reader_search_takes_a_query_that_starts_with_a_dash() {
-    let missing = config_arg(&Path::new(env!("CARGO_TARGET_TMPDIR")).join("does-not-exist.toml"));
+    let missing = config_arg(&common::target_tmp().join("does-not-exist.toml"));
     for args in [
         &["--no-ignore does not work"][..],
         &["-j1 is slow"],
@@ -237,7 +236,7 @@ fn usage_errors_exit_two() {
 #[cfg(feature = "writer")]
 #[test]
 fn writer_sync_rejects_dry_run_with_due_before_loading_config() {
-    let missing = config_arg(&Path::new(env!("CARGO_TARGET_TMPDIR")).join("does-not-exist.toml"));
+    let missing = config_arg(&common::target_tmp().join("does-not-exist.toml"));
     for flags in [["--dry-run", "--due"], ["--due", "--dry-run"]] {
         let [first, second] = flags;
         let output = fyrr(
@@ -257,7 +256,7 @@ fn writer_sync_rejects_dry_run_with_due_before_loading_config() {
 #[cfg(feature = "writer")]
 #[test]
 fn writer_directory_sync_rejects_connector_only_options() {
-    let missing = config_arg(&Path::new(env!("CARGO_TARGET_TMPDIR")).join("does-not-exist.toml"));
+    let missing = config_arg(&common::target_tmp().join("does-not-exist.toml"));
     for flags in [&["--full"][..], &["--jobs", "2"], &["--jobs", "4"]] {
         let mut command = vec!["--config", &missing, "writer", "sync", "--directory"];
         command.extend_from_slice(flags);

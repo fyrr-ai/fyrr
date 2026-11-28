@@ -274,8 +274,7 @@ async fn incremental_reader_refuses_a_policy_of_an_earlier_fyrr_by_name_on_stora
     let mut plain: Value = serde_json::from_slice(&current).unwrap();
     plain["schema_version"] = "3.1".into();
     let v011 = std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/contracts/compat/v0.1.1-policy-artifact.json"),
+        crate::common::repo().join("fixtures/contracts/compat/v0.1.1-policy-artifact.json"),
     )
     .unwrap();
     // Overwritten in place: the store keeps the version tag the files carry.

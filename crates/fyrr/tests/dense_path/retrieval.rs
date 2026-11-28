@@ -379,12 +379,9 @@ async fn retrieval_publication_authorization_cache_budget_on_storage() {
         .env("FYRR_TEST_CACHE_WRITER", crate::common::binary())
         .env(
             "VIRTUAL_ENV",
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors/.venv"),
+            crate::common::repo().join("connectors/.venv"),
         )
-        .env(
-            "PYTHONPATH",
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/providers"),
-        )
+        .env("PYTHONPATH", crate::common::test_providers())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);

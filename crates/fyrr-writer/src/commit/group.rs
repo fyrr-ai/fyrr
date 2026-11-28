@@ -970,8 +970,8 @@ mod tests {
             false,
         )]));
         let batch = RecordBatch::try_new(schema.clone(), vec![vectors]).unwrap();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/lance-pin")
+        let root = crate::repo()
+            .join("target/lance-pin")
             .join(format!("{tag}-{}", std::process::id()));
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch)], schema),
@@ -1049,9 +1049,7 @@ mod fences_tests {
     use super::*;
 
     fn envelope(kind: &str) -> PreparedEnvelope {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../fixtures/contracts/prepared-envelope/{kind}.json"
-        ));
+        let path = crate::repo().join(format!("fixtures/contracts/prepared-envelope/{kind}.json"));
         let mut envelope: PreparedEnvelope =
             fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
         envelope.source_id = "source".into();

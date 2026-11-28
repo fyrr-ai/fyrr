@@ -93,7 +93,7 @@ async fn revision_callback_thread_progress_measurement_on_local_storage() {
     .await
     .unwrap();
     let providers = root.join("measurement-providers");
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let checkout = crate::common::repo();
     copy_tree(&checkout.join("crates/fyrr/tests/providers"), &providers);
     let module = providers.join("fyrr_test_providers/incremental.py");
     let mut code = std::fs::read_to_string(&module).unwrap();

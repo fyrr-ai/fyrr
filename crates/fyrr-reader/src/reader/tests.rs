@@ -38,13 +38,11 @@ async fn lexical_mask_fixture() -> LexicalFixture {
         ],
     )
     .unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/lance-pin")
-        .join(format!(
-            "lexical-mask-{}-{}",
-            std::process::id(),
-            fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-        ));
+    let root = crate::repo().join("target/lance-pin").join(format!(
+        "lexical-mask-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
     let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
         root.to_str().unwrap(),
@@ -138,13 +136,11 @@ async fn an_unindexed_tail_is_scored_flat_and_never_returns_a_row_the_caller_may
         )
         .unwrap()
     };
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/lance-pin")
-        .join(format!(
-            "lexical-tail-{}-{}",
-            std::process::id(),
-            fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-        ));
+    let root = crate::repo().join("target/lance-pin").join(format!(
+        "lexical-tail-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
     let write = async |mode: WriteMode, rows: &[(&str, &[&str], &str)]| {
         Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch(rows))], schema.clone()),
@@ -285,13 +281,11 @@ async fn a_row_with_more_matching_elements_than_the_fetch_bound_is_reported() {
             ],
         )
         .unwrap();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/lance-pin")
-            .join(format!(
-                "lexical-bound-{elements}-{}-{}",
-                std::process::id(),
-                fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-            ));
+        let root = crate::repo().join("target/lance-pin").join(format!(
+            "lexical-bound-{elements}-{}-{}",
+            std::process::id(),
+            fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+        ));
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
             root.to_str().unwrap(),
@@ -542,13 +536,11 @@ async fn recall_at_10_accepts_authorized_boundary_ties_in_opposite_lane_order() 
             .collect::<Vec<_>>(),
     ));
     let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/lance-pin")
-        .join(format!(
-            "recall-ties-{}-{}",
-            std::process::id(),
-            fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-        ));
+    let path = crate::repo().join("target/lance-pin").join(format!(
+        "recall-ties-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
     let dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
         path.to_str().unwrap(),

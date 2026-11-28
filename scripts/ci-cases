@@ -395,6 +395,8 @@ def run(spec, compiled=None):
                 *names,
             ]
             cwd = ROOT / item["cwd"]
+            # Read at run time, as under Cargo: the executables name no checkout.
+            env["CARGO_MANIFEST_DIR"] = str(cwd)
             env["FYRR_GATE_BINARY"] = str(ROOT / compiled["binaries"][group.split(":")[0]])
             if spec.get("batch") and "FYRR_TEST_TMP" in env:
                 env["TMPDIR"] = env["FYRR_TEST_TMP"]

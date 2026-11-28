@@ -121,6 +121,18 @@ fn narrow_usize(value: u64) -> usize {
     value as usize
 }
 
+/// The repository root, read at run time: a path compiled into the test
+/// executable would tie it to one checkout.
+#[cfg(test)]
+fn repo() -> std::path::PathBuf {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .expect("CARGO_MANIFEST_DIR: set by Cargo and scripts/ci-cases");
+    std::path::Path::new(&manifest)
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
 #[cfg(test)]
 mod narrowing_tests {
     #[test]

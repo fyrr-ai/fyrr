@@ -49,9 +49,17 @@ use std::{
     sync::Arc,
 };
 
+/// The repository root, read at run time: a path compiled into the test
+/// executable would tie it to one checkout.
+fn repo() -> PathBuf {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .expect("CARGO_MANIFEST_DIR: set by Cargo and scripts/ci-cases");
+    Path::new(&manifest).join("../..").canonicalize().unwrap()
+}
+
 fn directory(name: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/lance-pin")
+    let path = repo()
+        .join("target/lance-pin")
         .join(format!("{}-{name}", std::process::id()));
     std::fs::create_dir_all(&path).unwrap();
     path
@@ -702,9 +710,7 @@ fn every_language_the_settings_offer_has_a_stemmer_and_stop_words_and_is_documen
         | Lance::Tamil
         | Lance::Turkish => {}
     };
-    let docs =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/tuning.md"))
-            .unwrap();
+    let docs = std::fs::read_to_string(repo().join("docs/tuning.md")).unwrap();
     for language in Language::ALL {
         let params = InvertedIndexParams::default()
             .language(&language.lance_name())

@@ -22,9 +22,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// The repository root.
+/// The repository root, read at run time: a path compiled into the test
+/// executable would tie it to one checkout.
 pub fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .expect("CARGO_MANIFEST_DIR: set by Cargo and scripts/ci-cases");
+    Path::new(&manifest)
         .join("../..")
         .canonicalize()
         .expect("repository root")
@@ -41,18 +44,27 @@ pub fn test_providers() -> PathBuf {
 }
 
 /// The fixture directory `scripts/ci` sets (`FYRR_TEST_TMP`), else Cargo's
-/// scratch directory, by its real path. Local storage refuses a root below a
-/// symlink, and `target/` may be a link to a build volume.
+/// scratch directory `<target>/tmp` beside this executable's
+/// `<target>/<profile>/deps`, by its real path. Local storage refuses a root
+/// below a symlink, and `target/` may be a link to a build volume.
 pub fn target_tmp() -> PathBuf {
     std::env::var_os("FYRR_TEST_TMP")
-        .map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from)
+        .map_or_else(
+            || {
+                let executable = std::env::current_exe().unwrap();
+                executable.parent().unwrap().join("../../tmp")
+            },
+            PathBuf::from,
+        )
         .canonicalize()
         .unwrap()
 }
 
 /// An immutable variant selected by CI, or Cargo's binary for a direct test run.
 pub fn binary() -> OsString {
-    std::env::var_os("FYRR_GATE_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_fyrr").into())
+    std::env::var_os("FYRR_GATE_BINARY")
+        .or_else(|| std::env::var_os("CARGO_BIN_EXE_fyrr"))
+        .expect("FYRR_GATE_BINARY: set by scripts/ci-cases; CARGO_BIN_EXE_fyrr: set by Cargo")
 }
 
 /// The `fyrr` binary under test with a controlled environment: no inherited

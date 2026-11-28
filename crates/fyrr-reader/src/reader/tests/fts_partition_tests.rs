@@ -68,8 +68,8 @@ fn batch(rows: std::ops::Range<usize>) -> (Arc<Schema>, RecordBatch) {
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/lance-pin")
+    crate::repo()
+        .join("target/lance-pin")
         .join(format!("fts-partitions-{name}-{}", std::process::id()))
 }
 

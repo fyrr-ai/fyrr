@@ -801,8 +801,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_batch_of_many_rows_is_written_in_steps_within_the_bounds_of_a_group() {
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
+        let directory = crate::repo()
+            .join("target")
             .canonicalize()
             .unwrap()
             .join(format!("apply-steps-{}", std::process::id()));

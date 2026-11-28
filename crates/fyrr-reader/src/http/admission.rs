@@ -215,15 +215,8 @@ mod tests {
         directory: std::path::PathBuf,
     }
     fn fixture<T: Contract>(path: &str) -> T {
-        parse_contract(
-            &std::fs::read(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../fixtures/contracts")
-                    .join(path),
-            )
-            .unwrap(),
-        )
-        .unwrap()
+        parse_contract(&std::fs::read(crate::repo().join("fixtures/contracts").join(path)).unwrap())
+            .unwrap()
     }
     impl Fixture {
         async fn new() -> Self {
@@ -242,8 +235,8 @@ mod tests {
                 principal: identity.principals[0].key.clone(),
             }];
             identity.principals[0].groups = vec![1];
-            let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-                "../../target/http-admission-{}-{}",
+            let directory = crate::repo().join(format!(
+                "target/http-admission-{}-{}",
                 std::process::id(),
                 fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
             ));
