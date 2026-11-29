@@ -8,7 +8,7 @@ use super::members::{
 use super::*;
 use crate::dense_path::corrections::{BoundaryHook, RequestGate, proxied, proxy_at_boundary};
 use crate::dense_path::identity::{applied, import, snapshot as directory, user};
-use fyrr_core::directory::DirectorySnapshot;
+use fyrr_core::directory::{DirectorySnapshot, DirectoryStatePointer};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -30,6 +30,17 @@ fn count(objects: &BTreeSet<String>) -> [usize; 3] {
 fn joined(objects: &BTreeSet<String>) -> BTreeSet<String> {
     let part = |o: &&String| o.starts_with("members/incremental-");
     objects.iter().filter(|o| !part(o)).cloned().collect()
+}
+
+/// The members parts that the envelopes of the log name.
+async fn log_parts(config: &Path) -> BTreeSet<String> {
+    let envelopes = parts(config).await.into_iter();
+    envelopes
+        .filter_map(|e| match e.payload {
+            EnvelopePayload::Members(p) => Some(p.snapshot_object),
+            _ => None,
+        })
+        .collect()
 }
 
 struct Fixture {
@@ -70,12 +81,28 @@ impl Fixture {
         input(&self.root, value);
         read_ok(&self.worker);
         worker_sync(&self.worker, &["incremental", "--kind", "permissions"]);
+        self.import();
+        publish(&self.commit);
+    }
+
+    /// A directory snapshot of one more user, with no content publication.
+    fn import(&mut self) {
         let email = format!("u{}@example.test", self.directory.users.len());
         let loaded = fyrr_core::config::load(&self.commit).unwrap();
         self.directory.users.push(user(&loaded.config, &email));
         self.directory.built_at = fyrr_core::clock::now();
         applied(&self.commit, &self.root, &self.directory);
-        publish(&self.commit);
+    }
+
+    /// A stored SCIM state, for a directory to name.
+    async fn state(&self, content: &str) -> DirectoryStatePointer {
+        let loaded = fyrr_core::config::load(&self.commit).unwrap();
+        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let digest = fyrr_reader::embedding::digest(content.as_bytes());
+        let object = format!("directory/state-1-{}.json", &digest[7..]);
+        let path = object_store::path::Path::from(format!("{ns}/{object}"));
+        store.put(&path, content.to_owned().into()).await.unwrap();
+        DirectoryStatePointer { object, digest }
     }
 
     fn maintain(&self) {
@@ -144,14 +171,7 @@ async fn incremental_maintain_deletes_superseded_identity_inputs_on_storage() {
     advance(25 * HOUR);
     fixture.maintain();
     let (objects, _) = named(&commit).await;
-    let log: BTreeSet<_> = parts(&commit)
-        .await
-        .into_iter()
-        .filter_map(|e| match e.payload {
-            EnvelopePayload::Members(p) => Some(p.snapshot_object),
-            _ => None,
-        })
-        .collect();
+    let log = log_parts(&commit).await;
     let left = input_objects(&commit).await;
     assert_eq!(count(&left), [1, 1, 32], "{left:?}");
     assert_eq!(left, &objects | &log);
@@ -207,6 +227,132 @@ async fn incremental_maintain_deletes_superseded_identity_inputs_on_storage() {
     };
     failed(&["writer", "rollback"], "restore_unsupported");
     fixture.serves(12).await;
+}
+
+/// A pass that ends at any of its deletes, and a head that is newer than the grace
+/// after it: the next one succeeds at once, though the snapshot of the newest older
+/// publication may be gone and its state not, and the last leaves what an
+/// uninterrupted pass does. The state that the head names stays, also if the one
+/// that is gone named it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_maintain_goes_on_after_a_pass_cut_at_any_delete_on_storage() {
+    let mut fixture = Fixture::new();
+    let commit = fixture.commit.clone();
+    let shared = fixture.state("shared").await;
+    let mut orphans = 0;
+    // The last is not cut, and its publication names the state of the head.
+    for (own, publishes, first) in [(true, false, 0), (true, true, 0), (false, false, 1000)] {
+        for cut in first.. {
+            // Publication, then a directory alone, then the grace.
+            if own {
+                fixture.directory.state = Some(fixture.state("published").await);
+            }
+            fixture.round(2 + cut % 2);
+            let (published, _) = named(&commit).await;
+            fixture.directory.state = Some(shared.clone());
+            fixture.import();
+            advance(25 * HOUR);
+            let seen = AtomicUsize::new(0);
+            let (run, proxy) = maintain_at(
+                &commit,
+                Arc::new(move |request, _, after| {
+                    let line = request.lines().next().unwrap_or_default();
+                    !after
+                        && PREFIXES.iter().any(|prefix| deletes(line, prefix))
+                        && seen.fetch_add(1, Ordering::SeqCst) >= cut as usize
+                }),
+            );
+            let whole = run.join().unwrap().status.success();
+            drop(proxy);
+            advance(Duration::from_secs(120));
+            let stored = input_objects(&commit).await;
+            let gone = published
+                .iter()
+                .any(|o| o.starts_with("directory/") && !stored.contains(o));
+            let states = stored.iter().filter(|o| o.starts_with("directory/state-"));
+            orphans += usize::from(gone && states.count() > 1);
+            if publishes {
+                fixture.round(4 + cut % 2);
+            } else {
+                fixture.import();
+            }
+            for age in [Duration::ZERO, HOUR / 2, 2 * HOUR] {
+                advance(age);
+                fixture.maintain();
+                let (mut objects, _) = named(&commit).await;
+                objects.insert(shared.object.clone());
+                let stored = input_objects(&commit).await;
+                assert!(
+                    objects.is_subset(&stored),
+                    "{cut}: {objects:?} of {stored:?}"
+                );
+                if age == 2 * HOUR {
+                    assert_eq!(stored, &objects | &log_parts(&commit).await, "{cut}");
+                }
+            }
+            if whole {
+                assert!(cut > 3, "{cut} deletes");
+                break;
+            }
+        }
+    }
+    assert!(orphans > 0);
+    fixture.serves(6).await;
+}
+
+/// A snapshot that a publication of the grace names is there. A pass that does not
+/// find it deletes nothing, also if an older publication names it as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_maintain_refuses_a_lost_snapshot_of_the_grace_on_storage() {
+    let mut fixture = Fixture::new();
+    let commit = fixture.commit.clone();
+    fixture.round(2);
+    fixture.directory.state = Some(fixture.state("kept").await);
+    fixture.round(3);
+    advance(2 * HOUR);
+    input(&fixture.root, snapshot(4, true));
+    read_ok(&fixture.worker);
+    publish(&commit);
+    let (objects, _) = named(&commit).await;
+    fixture.directory.state = None;
+    fixture.import();
+    let before = input_objects(&commit).await;
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let snapshot_path = |objects: &BTreeSet<String>| {
+        let snapshot = objects.iter().find(|o| o.starts_with("directory/"));
+        object_store::path::Path::from(format!("{ns}/{}", snapshot.unwrap()))
+    };
+    let path = snapshot_path(&objects);
+    let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+    store.delete(&path).await.unwrap();
+    let output = maintain(&commit);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("storage_unavailable"));
+    store.put(&path, bytes.into()).await.unwrap();
+    assert_eq!(input_objects(&commit).await, before);
+    fixture.maintain();
+    let left = input_objects(&commit).await;
+    assert!(objects.is_subset(&left), "{objects:?} of {left:?}");
+    assert!(left.len() < before.len());
+    let state = |objects: &BTreeSet<String>| objects.iter().any(|o| o.contains("/state-"));
+    assert!(state(&left));
+
+    // One of an older publication that is there but does not read is not gone.
+    fixture.directory.state = Some(fixture.state("kept").await);
+    fixture.round(5);
+    let path = snapshot_path(&named(&commit).await.0);
+    fixture.directory.state = None;
+    advance(2 * HOUR);
+    fixture.import();
+    let bytes = truncate(&commit, &path).await;
+    assert!(!maintain(&commit).status.success());
+    assert!(state(&input_objects(&commit).await));
+    store.put(&path, bytes.into()).await.unwrap();
+    fixture.maintain();
+    assert!(state(&input_objects(&commit).await));
+    fixture.serves(6).await;
 }
 
 /// A tick that loaded the head before the last publication reads the inputs of

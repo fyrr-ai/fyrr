@@ -1396,13 +1396,18 @@ async fn superseded_inputs(
     let old = |at| age(at).is_some_and(|age| age >= grace);
     let at = kept.iter().position(|m| old(m.committed_at));
     let [began, _] = heads;
-    let (epoch, recent) = match at {
+    let (epoch, recent, older) = match at {
         _ if old(began.updated_at)
             && at.is_none_or(|at| kept[at].committed_at <= began.updated_at) =>
         {
-            (lease.holder().epoch, &kept[..at.unwrap_or(kept.len())])
+            let recent = &kept[..at.unwrap_or(kept.len())];
+            (lease.holder().epoch, recent, None)
         }
-        Some(at) => (kept[at].lineage.epoch, &kept[..=at]),
+        Some(at) => (
+            kept[at].lineage.epoch,
+            &kept[..at],
+            Some(&kept[at].identity),
+        ),
         None => return Ok(Vec::new()),
     };
     let (store, root) = namespace_store(config)?;
@@ -1436,15 +1441,27 @@ async fn superseded_inputs(
         .chain(heads.map(|head| &head.identity))
         .map(|pointer| (&pointer.object, pointer))
         .collect();
+    // Last, so that what the others name as well is read for them.
+    let older = older.filter(|pointer| !identities.contains_key(&pointer.object));
+    let pointers = identities.into_values().map(|pointer| (pointer, false));
     let mut named = BTreeSet::new();
-    for pointer in identities.into_values() {
+    for (pointer, older) in pointers.chain(older.map(|pointer| (pointer, true))) {
         let identity: IdentityArtifact =
             fyrr_reader::storage::artifact(store.as_ref(), &root, pointer).await?;
         for input in identity.inputs {
             let path = Path::from(format!("{root}/{}", input.object));
             if named.insert(key(&path)) && states && input.kind == IdentityInputKind::Directory {
-                let snapshot: DirectorySnapshot =
-                    crate::secrets::read(config, store.as_ref(), &path).await?;
+                let read = crate::secrets::read(config, store.as_ref(), &path).await;
+                // An earlier pass deleted the snapshot, as no head of its grace named
+                // it, and ended before the state, which then nothing else names.
+                let gone = async || {
+                    let head = store.head(&path).await;
+                    matches!(head, Err(object_store::Error::NotFound { .. }))
+                };
+                if older && read.is_err() && gone().await {
+                    continue;
+                }
+                let snapshot: DirectorySnapshot = read?;
                 named.extend(
                     snapshot
                         .state
