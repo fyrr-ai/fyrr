@@ -93,19 +93,21 @@ pub(crate) async fn commit_one(
         .iter()
         .filter(|e| !matches!(e.payload, EnvelopePayload::Content(_)))
         .collect();
-    let mut receipts = envelopes.iter().map(|e| e.envelope_id.clone()).collect();
     work.apply_groups(&non_content, groups, sequence, &mut rejected)
         .await?;
+    // An envelope refused while it was applied is rejected, never applied.
+    let mut receipts = envelopes
+        .iter()
+        .map(|e| e.envelope_id.clone())
+        .filter(|id| !rejected.contains(id))
+        .collect();
     work.apply_non_content(&mut head, non_content, &mut receipts, sequence)
         .await?;
-    // The newest chained envelope of each source resolved, in sequence order.
-    let mut chained: super::publication::ChainApplied = BTreeMap::new();
-    for e in envelopes.iter().filter(|e| crate::commit::chained(e.kind)) {
-        chained
-            .entry(e.source_id.clone())
-            .or_default()
-            .insert(e.kind, e.envelope_id.clone());
-    }
+    let chained = envelopes
+        .iter()
+        .filter(|e| crate::commit::chained(e.kind))
+        .map(|e| (e.source_id.clone(), e.kind, e.envelope_id.clone()))
+        .collect();
     stage(stage_timings, "data_commit", data_start);
     let native::ContentWork {
         dataset,

@@ -201,9 +201,9 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
                 .flatten(),
         )
         .collect();
-    // And every chain a publication applied, of whatever source, listed in
-    // this configuration or not: it breaks when its cursor goes, whatever is
-    // pending, and `blocked_sources` names it.
+    // And every chain a publication took an envelope of, of whatever source,
+    // listed in this configuration or not: it breaks when its cursor goes,
+    // whatever is pending, and `blocked_sources` names it.
     let unwalked;
     let served = match walk.get() {
         Some((served, _)) => served.as_ref(),
@@ -216,6 +216,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         manifest
             .chain_applied
             .iter()
+            .chain(&manifest.chain_resolved)
             .flat_map(|(source, kinds)| kinds.keys().map(move |kind| (source.clone(), *kind)))
     });
     let keys: BTreeSet<_> = walked.iter().cloned().chain(applied_chains).collect();
@@ -251,7 +252,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
             pending += 1;
         }
     }
-    // A source whose chain does not reach what the manifest applied publishes
+    // A source whose chain does not reach what a publication took publishes
     // nothing of its permissions, content or listings until it is whole again.
     let blocked_sources: BTreeSet<&String> = chains
         .iter()
