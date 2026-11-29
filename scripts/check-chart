@@ -13,6 +13,9 @@ default="$("$helm" template fyrr "$chart")" || die "helm template failed with th
 options="$("$helm" template fyrr "$chart" --set metrics.port=9090 \
   --set={reader,writer}.{existingSecret=secret,serviceAccountName=account,'env[0].name=EXAMPLE','env[0].value=1',resources.limits.memory=1Gi})" ||
   die "helm template failed with the options set"
+# An existing Secret alone, without a service account.
+"$helm" template fyrr "$chart" --set={reader,writer}.existingSecret=secret >/dev/null ||
+  die "helm template failed with only the Secrets set"
 workspace_version="$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
 for key in version appVersion; do
   [[ "$(sed -n "s/^$key: \"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$chart/Chart.yaml")" == "$workspace_version" ]] ||
