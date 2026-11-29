@@ -2,10 +2,13 @@
 //! namespace that is being written, it finds the same documents with the same
 //! access, it is independent and writable, an interrupted copy leaves no
 //! namespace and the next run completes it, and a key that is not the source's
-//! is refused.
+//! is refused. A destination that overlaps the source's storage is refused, also
+//! on S3.
 use super::*;
+use futures::TryStreamExt;
 use fyrr_core::config::StorageBackend;
 use fyrr_core::connector::CursorState;
+use std::collections::BTreeSet;
 
 pub(super) fn storage_of(config: &Path) -> PathBuf {
     let loaded = fyrr_core::config::load(config).unwrap();
@@ -66,18 +69,19 @@ fn refused(output: &Output, code: &str) {
     assert!(report(output).contains(code), "{code}: {}", report(output));
 }
 
-/// Every object of a namespace with its size and time of change.
-fn objects(storage: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                out.push(path);
-            }
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            walk(&path, out);
+        } else {
+            out.push(path);
         }
     }
+}
+
+/// Every object of a namespace with its size and time of change.
+fn objects(storage: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
     let root = storage.join("namespaces/dense-fixture");
     let mut files = Vec::new();
     walk(&root, &mut files);
@@ -321,4 +325,100 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     }
     std::fs::remove_dir_all(storage).unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Copies a namespace to destinations that share its storage, and to ones that
+/// only share the start of its name.
+async fn overlapping_destinations_are_refused(backend: Backend) {
+    let (config, root) = setup_sized(backend, 8);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let base = fyrr_core::config::load(&config).unwrap().config.storage.uri;
+    let at = |path: &str, uri: &str| {
+        let path = root.join(path);
+        std::fs::write(
+            &path,
+            text.replace(&format!("\"{base}\""), &format!("\"{uri}\"")),
+        )
+        .unwrap();
+        path
+    };
+    let uri = format!("{base}/source");
+    let config = at("source.toml", &uri);
+    success(&config, &["writer", "namespace", "create"]);
+    sync(&config);
+    success(&config, &["writer", "commit"]);
+
+    // Every object of the fixture's storage, the source's and any other.
+    let loaded = fyrr_core::config::load(&at("base.toml", &base)).unwrap();
+    let stored = async || match loaded.config.storage.backend().unwrap() {
+        StorageBackend::Local { root } => {
+            let mut files = Vec::new();
+            walk(&root, &mut files);
+            BTreeSet::from_iter(files.iter().map(|file| file.display().to_string()))
+        }
+        StorageBackend::S3 { prefix, .. } => {
+            let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+            store
+                .list(Some(&prefix.into()))
+                .map_ok(|object| object.location.to_string())
+                .try_collect::<BTreeSet<_>>()
+                .await
+                .unwrap()
+        }
+    };
+    let before = stored().await;
+
+    let mut refusals = vec![
+        uri.clone(),
+        format!("{uri}/"),
+        format!("{uri}/nested"),
+        format!("{uri}/namespaces/dense-fixture/nested"),
+        base.clone(),
+        format!("{base}/"),
+    ];
+    if let Some(path) = uri.strip_prefix("file://") {
+        // A relative target, so that resolving it takes a `..` as well.
+        let target = Path::new("..").join(
+            path.strip_prefix(&format!("{}/", root.parent().unwrap().display()))
+                .unwrap(),
+        );
+        std::os::unix::fs::symlink(target, root.join("link")).unwrap();
+        let link = format!("file://{}", root.join("link").display());
+        refusals.extend([format!("{link}/nested"), link]);
+    }
+    let accepted: Vec<_> = refusals
+        .iter()
+        .map(|to| (to, report(&copy(&config, &at("to.toml", to)))))
+        .filter(|(_, report)| !report.contains("copy_same_storage"))
+        .collect();
+    assert!(accepted.is_empty(), "{accepted:#?}");
+    assert_eq!(stored().await, before, "a refused copy writes nothing");
+    if let Some(path) = uri.strip_prefix("file://") {
+        assert!(!Path::new(path).join("nested").exists(), "no directory");
+    }
+
+    // The same prefix of another bucket, which does not exist.
+    if uri.starts_with("s3://") {
+        let to = at("to.toml", &uri.replacen("s3://", "s3://other-", 1));
+        refused(&copy(&config, &to), "storage_unavailable");
+    }
+    // Other storages, although the one name starts with the other.
+    for to in [format!("{base}/source2"), format!("{base}/sourc")] {
+        assert_eq!(copied(&config, &at("to.toml", &to))["copied"], true);
+    }
+    if backend == Backend::Local {
+        std::fs::remove_dir_all(storage_of(&root.join("base.toml"))).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn overlapping_destinations_are_refused_on_local_storage() {
+    overlapping_destinations_are_refused(Backend::Local).await;
+}
+
+#[tokio::test]
+#[ignore = "real executable and RustFS fixture; scripts/ci"]
+async fn overlapping_destinations_are_refused_on_real_s3() {
+    overlapping_destinations_are_refused(Backend::S3).await;
 }

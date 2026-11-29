@@ -177,8 +177,10 @@ copies the namespace of `prod.toml`, as the one version its head serves when the
 command starts, into the `[storage]` of `backup.toml`: another bucket or region.
 The source is only read and can be written meanwhile. The copy has the same name:
 the keyed hashes in its rows are made with it, so a copy under another name, or
-in the same storage, is not supported yet. `identity.hashing_key` must be the same
-in both files; another key fails with `hashing_key_mismatch` and writes nothing.
+in the same storage, is not supported yet. A storage that contains the source's or
+lies inside it is refused as well, since removing the outer one removes both
+(`copy_same_storage`): put the copy beside it. `identity.hashing_key` must be the
+same in both files; another key fails with `hashing_key_mismatch` and writes nothing.
 The copy is a namespace of its own and writable: point a reader or writer at it
 with the storage of `backup.toml`, and it finds the same documents with the same
 access. It holds no history, so `writer restore` reaches nothing older than the

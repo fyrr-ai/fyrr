@@ -283,7 +283,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   (another bucket or region) under the same name. The copy is independent and
   writable and finds the same documents with the same access. A different
   `identity.hashing_key` fails with `hashing_key_mismatch`; a copy in the same
-  storage, which would need another name and so other hashes, is not supported
+  storage, which would need another name and so other hashes, or in one that
+  contains the source's storage or lies inside it is not supported
   (`copy_same_storage`); an interrupted copy leaves no namespace and the same
   command completes it. See [Backup and copy](docs/operations.md#backup-and-copy).
 - `filter` tests the text of a `string` with `starts_with`, `contains`,

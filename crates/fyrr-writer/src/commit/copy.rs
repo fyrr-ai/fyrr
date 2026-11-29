@@ -1,6 +1,7 @@
 use super::namespace::{new_head, remove};
 use super::publication::write_manifest;
 use super::*;
+use fyrr_core::config::{StorageBackend, StorageConfig};
 use fyrr_core::connector::CursorState;
 
 /// What a copy writes before its head exists. Whatever else lies under the
@@ -14,6 +15,41 @@ const DEBRIS: [&str; 6] = [
     "cursors/",
 ];
 
+/// Whether one storage is the other, contains it or lies inside it, so that
+/// removing the outer one removes both. The location only: the key does not
+/// make another storage.
+fn overlaps(from: &StorageConfig, to: &StorageConfig) -> bool {
+    match (from.backend(), to.backend()) {
+        (Some(StorageBackend::Local { root: from }), Some(StorageBackend::Local { root: to })) => {
+            let (from, to) = (resolved(&from), resolved(&to));
+            from.starts_with(&to) || to.starts_with(&from)
+        }
+        (
+            Some(StorageBackend::S3 { bucket, prefix }),
+            Some(StorageBackend::S3 {
+                bucket: to_bucket,
+                prefix: to_prefix,
+            }),
+        ) => {
+            let (prefix, to_prefix) = (Path::from(prefix), Path::from(to_prefix));
+            (&from.endpoint, bucket) == (&to.endpoint, to_bucket)
+                && (prefix.prefix_matches(&to_prefix) || to_prefix.prefix_matches(&prefix))
+        }
+        _ => false,
+    }
+}
+
+/// The path with the symlinks of its existing part resolved; the rest, which a
+/// copy would create, has none.
+fn resolved(root: &std::path::Path) -> std::path::PathBuf {
+    root.ancestors()
+        .find_map(|existing| {
+            let rest = root.strip_prefix(existing).ok()?;
+            Some(existing.canonicalize().ok()?.join(rest))
+        })
+        .unwrap_or_else(|| root.to_owned())
+}
+
 /// Copies the namespace `from` into the storage of `to`, under the same name:
 /// the hashes in its rows are keyed by the name, so no other name would find
 /// them.
@@ -24,8 +60,7 @@ const DEBRIS: [&str; 6] = [
 /// that stops earlier leaves no namespace, and the next run clears what it left
 /// and starts over.
 pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
-    // The location only: the key does not make another storage.
-    if (&from.storage.uri, &from.storage.endpoint) == (&to.storage.uri, &to.storage.endpoint) {
+    if overlaps(&from.storage, &to.storage) {
         return Err(WriterError::CopySameStorage);
     }
     let started = std::time::Instant::now();
