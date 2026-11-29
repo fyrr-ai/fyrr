@@ -892,70 +892,40 @@ async fn incremental_a_listing_read_sees_pending_content_and_lists_no_log_on_sto
     assert_eq!(documents(&worker).await, ["a", "b", "c", "d"]);
 }
 
-/// Members stay recovered from the log: a stale members cursor catches up with
-/// what the log holds, and two envelopes of one sequence are refused.
+/// A members cursor put back to an older state: the read that puts an envelope
+/// the lost state put fails, and the next one is published, not what was lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_stale_members_cursor_catches_up_with_the_log_on_storage() {
-    let (worker, _, root) = published();
-    let stale = cursor_of(&worker, SyncKind::Members).await;
-    for epoch in 2..4 {
+async fn incremental_a_stale_members_cursor_is_read_again_on_storage() {
+    let (worker, commit, root) = published();
+    let read = |epoch: u64| {
         input(
             &root,
             json!({"epoch":epoch,"members":[{"users":[],"groups":[{"id":format!("g{epoch}"),"members":[]}]}]}),
         );
-        worker_sync(&worker, &["incremental", "--kind", "members"]);
-    }
-    let members = || async {
-        let mut found: Vec<_> = envelopes(&worker)
-            .await
-            .into_iter()
-            .map(|(_, e)| e)
-            .filter(|e| e.source_id == "incremental" && e.kind == SyncKind::Members)
-            .collect();
-        found.sort_by_key(|e| e.sequence);
-        found
+        worker_command(&worker)
+            .args(["writer", "sync", "incremental", "--kind", "members"])
+            .output()
+            .unwrap()
     };
+    let stale = cursor_of(&worker, SyncKind::Members).await;
+    let mut lost = Vec::new();
+    for epoch in 2..4 {
+        assert!(read(epoch).status.success());
+        lost.extend(cursor_of(&worker, SyncKind::Members).await.last);
+    }
     put_cursor(&worker, &stale).await;
-    input(
-        &root,
-        json!({"epoch":4,"members":[{"users":[],"groups":[{"id":"g4","members":[]}]}]}),
-    );
-    worker_sync(&worker, &["incremental", "--kind", "members"]);
-    let found = members().await;
-    let sequences: Vec<_> = found.iter().map(|e| e.sequence).collect();
-    assert_eq!(*sequences.last().unwrap(), stale.sequence + 3);
-    assert_eq!(
-        sequences.iter().collect::<BTreeSet<_>>().len(),
-        sequences.len()
-    );
-    let mut duplicate = found[0].clone();
-    duplicate.rejection_generation += 1;
-    duplicate.envelope_id = fyrr_core::envelope::leased_envelope_id(
-        &duplicate.namespace,
-        &duplicate.source_id,
-        duplicate.kind,
-        duplicate.sequence,
-        duplicate.rejection_generation,
-        duplicate.cursor.start.as_deref(),
-        duplicate.lease_generation,
-    );
-    let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    store
-        .put(
-            &ns.join("envelopes")
-                .join(format!("{}.json", duplicate.envelope_id)),
-            write_contract(&duplicate).into(),
-        )
-        .await
-        .unwrap();
-    let conflict = worker_command(&worker)
-        .args(["writer", "sync", "incremental", "--kind", "members"])
-        .output()
-        .unwrap();
+    let conflict = read(4);
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stdout).contains("immutable_object_conflict"));
+    assert!(read(4).status.success());
+    let newest = cursor_of(&worker, SyncKind::Members).await.last.unwrap();
+    publish(&commit);
+    assert_eq!(resolved(&commit, &newest.id).await, (true, false));
+    for link in lost {
+        assert_eq!(resolved(&commit, &link.id).await, (false, false));
+    }
+    settled(&commit, json!([]));
 }
 
 /// `published`, and `ids` beside `a` and `b`.
