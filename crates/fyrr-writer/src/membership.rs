@@ -32,11 +32,29 @@ pub async fn build(
     inputs.retain(|input| {
         input.kind != IdentityInputKind::Source || !policy.retired_sources.contains_key(&input.id)
     });
+    // The newest complete snapshot of each source, in the order they apply: it
+    // replaces the older ones, which are not read.
+    let newest: BTreeMap<_, _> = envelopes
+        .iter()
+        .filter(|e| matches!(&e.payload, EnvelopePayload::Members(p) if p.last))
+        .map(|e| (&e.source_id, &e.envelope_id))
+        .collect();
     for envelope in envelopes {
         match &envelope.payload {
             EnvelopePayload::Members(payload) if payload.last => {
-                let input =
-                    member_input(config, store.as_ref(), &root, head, envelope, payload).await?;
+                if newest.get(&envelope.source_id) != Some(&&envelope.envelope_id) {
+                    continue;
+                }
+                let input = member_input(
+                    config,
+                    store.as_ref(),
+                    &root,
+                    head,
+                    envelopes,
+                    envelope,
+                    payload,
+                )
+                .await?;
                 inputs
                     .retain(|i| i.kind != IdentityInputKind::Source || i.id != envelope.source_id);
                 inputs.push(input);
@@ -143,34 +161,40 @@ async fn member_input(
     store: &dyn ObjectStore,
     root: &Path,
     head: &ServingHead,
+    group: &[PreparedEnvelope],
     envelope: &PreparedEnvelope,
     payload: &MembersPayload,
 ) -> Result<IdentityInput> {
-    let (paths, _) = crate::commit::envelope_paths(config, head).await?;
+    let part_of = |item: &PreparedEnvelope| match &item.payload {
+        EnvelopePayload::Members(p)
+            if item.source_id == envelope.source_id
+                && item.rejection_generation == envelope.rejection_generation
+                && item.sequence >= envelope.sequence.saturating_sub(payload.part as u64)
+                && item.sequence <= envelope.sequence
+                && p.snapshot_id == payload.snapshot_id
+                && p.part <= payload.part =>
+        {
+            Some(p.clone())
+        }
+        _ => None,
+    };
+    let mut found: Vec<_> = group.iter().filter_map(part_of).collect();
+    // An earlier group may have applied the first parts: the log holds them all.
+    if found.len() <= payload.part as usize {
+        found.clear();
+        let (paths, _) = crate::commit::envelope_paths(config, head).await?;
+        for path in paths {
+            // Another source's envelope that does not parse is not this
+            // snapshot's: a part of it that is missing fails below.
+            match fyrr_reader::storage::read_contract::<PreparedEnvelope>(store, &path).await {
+                Ok(item) => found.extend(part_of(&item)),
+                Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
     let mut parts = BTreeMap::new();
-    for path in paths {
-        // Another source's envelope that does not parse is not this
-        // snapshot's: a part of it that is missing fails below.
-        let item: PreparedEnvelope = match fyrr_reader::storage::read_contract(store, &path).await {
-            Ok(item) => item,
-            Err(fyrr_reader::storage::StorageError::PublicationInvalid) => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if item.source_id != envelope.source_id
-            || item.rejection_generation != envelope.rejection_generation
-        {
-            continue;
-        }
-        let EnvelopePayload::Members(p) = item.payload else {
-            continue;
-        };
-        if item.sequence < envelope.sequence.saturating_sub(payload.part as u64)
-            || item.sequence > envelope.sequence
-            || p.snapshot_id != payload.snapshot_id
-            || p.part > payload.part
-        {
-            continue;
-        }
+    for p in found {
         let batch: ConnectorBatch = crate::secrets::read(
             config,
             store,

@@ -16,6 +16,7 @@ pub(crate) async fn commit_one(
     stage_timings: bool,
     lease: &LeaseGuard,
     envelopes: Vec<PreparedEnvelope>,
+    read: &mut Markers,
 ) -> Result<u64> {
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;
@@ -24,7 +25,7 @@ pub(crate) async fn commit_one(
         return Err(WriterError::PublicationNamespaceInvalid);
     }
     let previous_manifest = previous_manifest(store.as_ref(), &root, &head).await?;
-    let markers = RejectionFences::new(&envelopes, &rejection_markers(config, &head).await?);
+    let markers = RejectionFences::new(&envelopes, &rejection_markers(config, &head, read).await?);
     let current_policy: PolicyArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
     // The namespace's settings change only by a schema request: a configuration
@@ -39,7 +40,7 @@ pub(crate) async fn commit_one(
     let mut rejection_head = head.clone();
     rejection_head.rejected_envelope_ids = rejected.clone();
     let blocked =
-        blocked_sources(&unconsumed_rejections(config, &rejection_head, &accepted).await?);
+        blocked_sources(&unconsumed_rejections(config, &rejection_head, &accepted, read).await?);
     let mut envelopes: Vec<_> = accepted
         .into_iter()
         .filter(|e| {
@@ -49,11 +50,7 @@ pub(crate) async fn commit_one(
     // Before the first content a permissions envelope has no rows to be checked
     // against: it waits, and none of its grants is prepared, while the rest of
     // the commit (its rejections, identity and policy) is published.
-    if head.content.is_none()
-        && !envelopes
-            .iter()
-            .any(|e| matches!(e.payload, EnvelopePayload::Content(_)))
-    {
+    if head.content.is_none() && !envelopes.iter().any(crate::commit::publishes) {
         envelopes.retain(|e| e.kind != SyncKind::Permissions);
     }
     stage(stage_timings, "envelopes", preparation_start);
@@ -504,6 +501,7 @@ pub(crate) async fn idle(
     config: &Config,
     head: &ServingHead,
     policy: &PolicyArtifact,
+    read: &mut Markers,
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let (identity, identity_changed) =
@@ -518,6 +516,7 @@ pub(crate) async fn idle(
             policy,
             &identity.inputs,
             &pending(config, head).await?,
+            read,
         )
         .await?
         || configured_policy(config, policy)?.is_some()
@@ -534,18 +533,20 @@ pub(crate) async fn idle(
 }
 
 /// Whether `pending` changes nothing a commit would publish: it is empty, or,
-/// before the first content, it is permissions, members and listing envelopes
-/// and the content of sources whose permissions were rejected, none of them to
-/// be rejected. Permissions and listings wait for rows to be checked against; a
-/// members snapshot has no manifest to be recorded as applied in, so it stays
-/// pending once its identity `inputs` are published; blocked content waits for
-/// a replacement of the rejected read.
+/// before the first content, it is permissions, members and listing envelopes,
+/// content that publishes nothing and the content of sources whose permissions
+/// were rejected, none of them to be rejected. Permissions and listings wait for
+/// rows to be checked against; a members snapshot and content that publishes
+/// nothing have no manifest to be recorded as applied in, so they stay pending,
+/// the snapshot once its identity `inputs` are published; blocked content waits
+/// for a replacement of the rejected read.
 async fn waits(
     config: &Config,
     head: &ServingHead,
     policy: &PolicyArtifact,
     inputs: &[IdentityInput],
     pending: &[PreparedEnvelope],
+    read: &mut Markers,
 ) -> Result<bool> {
     if pending.is_empty() {
         return Ok(true);
@@ -554,14 +555,14 @@ async fn waits(
         return Ok(false);
     }
     let blocked = if pending.iter().any(|e| e.kind == SyncKind::Content) {
-        blocked_sources(&unconsumed_rejections(config, head, pending).await?)
+        blocked_sources(&unconsumed_rejections(config, head, pending, read).await?)
     } else {
         BTreeSet::new()
     };
-    if pending.iter().any(|e| match e.kind {
-        SyncKind::Permissions | SyncKind::Members | SyncKind::Reconcile => false,
-        kind => kind != SyncKind::Content || !blocked.contains(&e.source_id),
-    }) {
+    if pending
+        .iter()
+        .any(|e| crate::commit::publishes(e) && !blocked.contains(&e.source_id))
+    {
         return Ok(false);
     }
     // The newest complete snapshot of each source is the one its input holds.
@@ -582,10 +583,13 @@ async fn waits(
     }) {
         return Ok(false);
     }
-    let fences = RejectionFences::new(pending, &rejection_markers(config, head).await?);
+    let fences = RejectionFences::new(pending, &rejection_markers(config, head, read).await?);
     // Content that is blocked here is none of the judgments below: a commit
     // leaves it as it is.
-    for envelope in pending.iter().filter(|e| e.kind != SyncKind::Content) {
+    for envelope in pending
+        .iter()
+        .filter(|e| e.kind != SyncKind::Content || !blocked.contains(&e.source_id))
+    {
         if refusal(config, head, policy, &fences, envelope)
             .await?
             .is_some()

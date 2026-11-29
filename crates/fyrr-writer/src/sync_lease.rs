@@ -165,7 +165,12 @@ impl CursorLease {
         let guard = crate::lease::LeaseGuard::acquire(config).await?;
         let built = async {
             let log = crate::commit::chain_log(config, source, kind).await?;
-            let markers = crate::commit::rejection_markers(config, &guard.head().await?).await?;
+            let markers = crate::commit::rejection_markers(
+                config,
+                &guard.head().await?,
+                &mut Default::default(),
+            )
+            .await?;
             let markers = markers
                 .iter()
                 .filter(|m| m.source_id == source && m.kind == kind);

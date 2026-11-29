@@ -41,7 +41,11 @@ impl CommandEvidence {
         }
         self.snapshot = None;
         let published = rt.block_on(crate::commit::resolved(config, head))?;
-        let markers = rt.block_on(crate::commit::markers(config, &published))?;
+        let markers = rt.block_on(crate::commit::markers(
+            config,
+            &published,
+            &mut Default::default(),
+        ))?;
         let index = crate::scratch::index::Index::command(config)?;
         self.snapshot = Some(Snapshot {
             identity,

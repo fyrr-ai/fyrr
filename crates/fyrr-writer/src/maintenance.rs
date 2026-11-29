@@ -345,7 +345,14 @@ async fn command_recover(
     drained: &mut commit::Drained,
 ) -> Result<ServingHead> {
     commit::drain_authorization(config, lease, drained).await?;
-    commit::commit_one(config, false, lease, Vec::new()).await?;
+    commit::commit_one(
+        config,
+        false,
+        lease,
+        Vec::new(),
+        &mut commit::Markers::new(),
+    )
+    .await?;
     lease.head().await
 }
 
@@ -393,7 +400,14 @@ async fn restore_held(
     // Damaged history fails before recovery writes a native version on it.
     retained(config, &lease.head().await?).await?;
     // Recover an unpublished native suffix, so the restore follows the head.
-    commit::commit_one(config, false, lease, Vec::new()).await?;
+    commit::commit_one(
+        config,
+        false,
+        lease,
+        Vec::new(),
+        &mut commit::Markers::new(),
+    )
+    .await?;
     let head = lease.head().await?;
     let retained = retained(config, &head).await?;
     let target = if let Some(id) = publication {
