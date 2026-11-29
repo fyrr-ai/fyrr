@@ -849,6 +849,24 @@ async fn incremental_an_unreadable_listing_blocks_only_its_source_on_storage() {
     ));
 }
 
+/// A purge reads the envelopes and the cursors of the namespace once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_purge_reads_the_source_once_on_storage() {
+    let (worker, commit, _root) = published();
+    let envelopes = envelopes(&worker).await.len();
+    let seen = counted(&commit, |config| {
+        crate::dense_path::coordination::host_command(config)
+            .args(["writer", "source", "purge", "incremental"])
+            .output()
+            .unwrap()
+    });
+    assert!(envelopes > 1);
+    assert_eq!(of(&seen, "LIST envelopes"), 1, "{seen:?}");
+    assert_eq!(of(&seen, "GET envelopes"), envelopes, "{seen:?}");
+    assert_eq!(of(&seen, "HEAD cursors"), 4, "{seen:?}");
+}
+
 /// A listing read sees the content of its source that its cursor confirmed and
 /// no publication applied, and lists and reads nothing else of the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
