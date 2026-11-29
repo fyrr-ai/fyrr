@@ -220,3 +220,107 @@ async fn history_order_case(command: &str, ancestor_sequence: u64) {
     assert!(super::coordination::publication(&config).await.1.sequence > template.sequence);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A refused restore or rollback publishes nothing, also after an interrupted
+/// native commit: it neither recovers the unpublished versions nor moves the
+/// head. One that is not refused recovers them and publishes its target, which
+/// for a rollback is the publication before the served one.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn a_refused_restore_publishes_nothing_on_storage() {
+    use super::coordination::{host_command, publication};
+    let (config, root) = setup_on(Backend::Local);
+    let address = free_address();
+    super::write_api::configure(&config, &address, "");
+    // Only the writes publish.
+    let text = std::fs::read_to_string(&config).unwrap().replace(
+        "[writer.serve.admin]",
+        "[writer.serve]\nmaintenance=false\n[writer.serve.admin]",
+    );
+    std::fs::write(&config, text).unwrap();
+    super::write_api::embed(&root, &["alpha", "bravo"]);
+    let write = async |id: &str, text: &str| {
+        let writer = super::write_api::Writer::start(&config, &root, address).await;
+        let body = json!({"upserts": [{"id": id, "text": text, "readers": ["grp:allow"]}]});
+        let key = super::write_api::WRITE_KEY;
+        assert_eq!(writer.post(key, "dense-fixture", &body).await.0, 200);
+    };
+    let loaded = fyrr_core::config::load(&config).unwrap().config;
+    let interrupted = async || {
+        let (head, _) = publication(&config).await;
+        let mut native = fyrr_reader::storage::pinned(&loaded, &head).await.unwrap();
+        native.delete("source_id IS NOT NULL").await.unwrap();
+        native
+    };
+    let refused = async |native: &lance::Dataset, args: &[&str]| {
+        let head = publication(&config).await.0;
+        let unpublished = native.latest_version_id().await.unwrap();
+        assert!(unpublished > head.content.as_ref().unwrap().lance_version);
+        let output = host_command(&config).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {}", report(&output));
+        assert!(
+            stderr.contains("restore_horizon_expired"),
+            "{args:?}: {stderr}"
+        );
+        let mut after = publication(&config).await.0;
+        // The refused command held the lease, which the head records.
+        after.lease = head.lease.clone();
+        assert_eq!(after, head, "{args:?}");
+        assert_eq!(
+            native.latest_version_id().await.unwrap(),
+            unpublished,
+            "{args:?}"
+        );
+    };
+
+    write("a", "alpha").await;
+    let (_, first) = publication(&config).await;
+    assert_eq!(first.previous_publication_id, None);
+    let native = interrupted().await;
+    let absent = format!("pub-{:032x}", 1);
+    refused(&native, &["writer", "restore", &absent]).await;
+    // Nothing precedes the served publication.
+    refused(&native, &["writer", "rollback"]).await;
+
+    write("b", "bravo").await;
+    let (_, second) = publication(&config).await;
+    interrupted().await;
+    let restored = success(&config, &["writer", "rollback"]);
+    assert_eq!(
+        restored["from_publication"],
+        json!(second.previous_publication_id)
+    );
+    assert_eq!(
+        super::write_api::stored(&config, "true").await.num_rows(),
+        1,
+        "the rows before the second write"
+    );
+    let (_, manifest) = publication(&config).await;
+    assert_eq!(
+        manifest.sequence,
+        second.sequence + 2,
+        "the recovery and the rollback"
+    );
+
+    // A retained publication whose version is gone.
+    let native = interrupted().await;
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let version = second
+        .files
+        .iter()
+        .find(|file| file.path.starts_with("_versions/"))
+        .unwrap();
+    let version = format!("{namespace}/dataset.lance/{}", version.path);
+    store
+        .delete(&object_store::path::Path::from(version))
+        .await
+        .unwrap();
+    refused(&native, &["writer", "restore", &second.publication_id]).await;
+
+    // Every publication is older than the purge window.
+    fyrr_core::clock::advance(std::time::Duration::from_secs(25 * 3600)).unwrap();
+    refused(&native, &["writer", "restore", &first.publication_id]).await;
+    refused(&native, &["writer", "rollback"]).await;
+    std::fs::remove_dir_all(root).unwrap();
+}
