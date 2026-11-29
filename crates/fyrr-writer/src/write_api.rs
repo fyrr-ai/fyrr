@@ -286,7 +286,7 @@ impl Conditions {
         let invalid = || ApiError(400, "condition_invalid");
         bind_row(&mut condition, row, attributes).ok_or_else(invalid)?;
         let filter: Filter = serde_json::from_value(condition).map_err(|_| invalid())?;
-        fyrr_reader::filter_sql(&filter, attributes).ok_or_else(invalid)?;
+        fyrr_reader::filter_sql(&filter, attributes).map_err(|_| invalid())?;
         self.bound.insert(id.to_owned(), filter);
         Ok(())
     }
@@ -796,7 +796,7 @@ fn checked_filter_writes(
     let compiles = |filter: &Filter| {
         fyrr_reader::filter_sql(filter, &config.namespace.settings.attributes)
             .map(drop)
-            .ok_or(ApiError(400, "filter_invalid"))
+            .map_err(|_| ApiError(400, "filter_invalid"))
     };
     let delete = body.delete_where.take();
     let patch = body.patch_where.take();

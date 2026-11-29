@@ -1,11 +1,10 @@
 //! Caps on the hits per value of an attribute: what each candidate holds of the
 //! attributes a request caps, read for the rows the caller may read.
 use crate::error::*;
-use crate::retrieval::{Candidate, Selection, ValueCap as Cap};
+use crate::retrieval::{Candidate, Selection, ValueCap as Cap, lane_row_ids};
 use crate::search::{PreparedReader, ids, strings};
 use fyrr_core::attributes::AttributeType;
 use fyrr_core::mcp::{SearchInput, ValueCap};
-use std::collections::BTreeSet;
 
 // shortcut: only text values can be capped; cap a number or a flag when a request needs it.
 /// The columns of a document, besides the declared `string` attributes, that a
@@ -47,13 +46,7 @@ pub(crate) async fn selection(
     let Some(caps) = args.members.caps.as_deref() else {
         return Ok(selection);
     };
-    let row_ids: Vec<u64> = lanes
-        .into_iter()
-        .flatten()
-        .map(|row| row.row_id)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let row_ids = lane_row_ids(lanes);
     if row_ids.is_empty() {
         return Ok(selection);
     }

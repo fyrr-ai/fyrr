@@ -79,16 +79,6 @@ enum DenseRefinement {
 }
 
 impl PreparedReader {
-    pub(crate) async fn dense(
-        &self,
-        vector: &[f32],
-        k: usize,
-        exact: bool,
-        telemetry: &mut Telemetry,
-    ) -> Result<Vec<Candidate>> {
-        Ok(self.dense_traced(vector, k, exact, telemetry).await?.0)
-    }
-
     /// The dimensions of the vectors of a vector attribute: `None` is the
     /// built-in `vector`. A name the namespace does not declare is refused.
     pub(super) fn vector_dimensions(&self, attribute: Option<&str>) -> Result<u32> {
@@ -148,7 +138,7 @@ impl PreparedReader {
         }
     }
 
-    /// [`Self::dense`] over a vector attribute: `None` is the built-in `vector`.
+    /// The nearest rows by a vector attribute: `None` is the built-in `vector`.
     pub(crate) async fn dense_attribute(
         &self,
         attribute: Option<&str>,
@@ -158,7 +148,7 @@ impl PreparedReader {
         telemetry: &mut Telemetry,
     ) -> Result<Vec<Candidate>> {
         match attribute {
-            None => self.dense(vector, k, exact, telemetry).await,
+            None => Ok(self.dense_traced(vector, k, exact, telemetry).await?.0),
             Some(name) => self.dense_named(name, vector, k, exact, telemetry).await,
         }
     }
@@ -225,7 +215,7 @@ impl PreparedReader {
         Ok(rows)
     }
 
-    /// As [`Self::dense`], and whether the vector index found the rows: not an
+    /// The nearest rows by the built-in vector, and whether the vector index found the rows: not an
     /// exact scan, which a selective filter or a missing index brings about.
     pub(crate) async fn dense_traced(
         &self,

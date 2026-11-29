@@ -2,12 +2,12 @@
 //! the candidates a query's lanes return, before the composition picks its
 //! slots.
 use crate::error::*;
-use crate::retrieval::{Bonus, Candidate};
+use crate::retrieval::{Bonus, Candidate, lane_row_ids};
 use crate::search::{PreparedReader, ids};
 use arrow_array::{ArrayRef, Float64Array, Int64Array, TimestampMicrosecondArray, UInt64Array};
 use fyrr_core::attributes::AttributeType;
 use fyrr_core::mcp::Boost;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The type of the attribute a boost names: a declared one, or `updated_at`.
 fn kind(reader: &PreparedReader, name: &str) -> Option<AttributeType> {
@@ -96,13 +96,7 @@ pub(crate) async fn bonuses(
     else {
         return Ok(Bonus::new());
     };
-    let row_ids: Vec<u64> = lanes
-        .into_iter()
-        .flatten()
-        .map(|row| row.row_id)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let row_ids = lane_row_ids(lanes);
     if row_ids.is_empty() {
         return Ok(Bonus::new());
     }

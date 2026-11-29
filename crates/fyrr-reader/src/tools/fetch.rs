@@ -311,22 +311,8 @@ impl PreparedReader {
             {
                 let start = Instant::now();
                 let counters = self.mirror.counters();
-                let mut scan = self.dataset.scan();
-                scan.project(&["source_id", "root_id", "record_id", "record_order"])
-                    .map_err(|_| IncompatibleIndex)?;
-                scan.filter(&self.request_predicate()?)
-                    .map_err(|_| IncompatibleIndex)?
-                    .with_row_id()
-                    .with_row_id_prefilter(lookup.clone())
-                    .use_scalar_index(false);
-                scan.order_by(Some(vec![
-                    ordering("source_id", true),
-                    ordering("root_id", true),
-                    ordering("record_order", true),
-                    ordering("record_id", true),
-                ]))
-                .map_err(|_| IncompatibleIndex)?;
-                let keys = scan
+                let keys = self
+                    .locator_scan(&self.request_predicate()?, lookup)?
                     .try_into_batch()
                     .await
                     .map_err(|_| StorageUnavailable)?;

@@ -2,6 +2,36 @@ use super::*;
 use std::fmt::Write as _;
 
 impl PreparedReader {
+    /// The keys of the rows among the `lookup` locators that meet `predicate`,
+    /// in document order.
+    pub(super) fn locator_scan(
+        &self,
+        predicate: &str,
+        lookup: &RowAddrMask,
+    ) -> Result<lance::dataset::scanner::Scanner> {
+        let mut scan = self.dataset.scan();
+        scan.project(&["source_id", "root_id", "record_id", "record_order"])
+            .map_err(|_| IncompatibleIndex)?;
+        scan.filter(predicate)
+            .map_err(|_| IncompatibleIndex)?
+            .with_row_id()
+            .with_row_id_prefilter(lookup.clone())
+            // The explicit locator mask supplies the scan input. Scalar
+            // planning would build broad grant/source index expressions that
+            // this masked scan later discards; retain the exact SQL refinement.
+            .use_scalar_index(false);
+        // Refine current grants, exact source/root/window and cursor over only
+        // admitted index locators; authorization still precedes sort and limits.
+        scan.order_by(Some(vec![
+            ordering("source_id", true),
+            ordering("root_id", true),
+            ordering("record_order", true),
+            ordering("record_id", true),
+        ]))
+        .map_err(|_| IncompatibleIndex)?;
+        Ok(scan)
+    }
+
     pub(super) async fn fetch_page(
         &self,
         args: &FetchInput,
@@ -63,26 +93,7 @@ impl PreparedReader {
             } else {
                 // Look ahead using identities only; full text is fetched for at most 32
                 // authorized rows.
-                let mut scan = self.dataset.scan();
-                scan.project(&["source_id", "root_id", "record_id", "record_order"])
-                    .map_err(|_| IncompatibleIndex)?;
-                scan.filter(&predicate)
-                    .map_err(|_| IncompatibleIndex)?
-                    .with_row_id()
-                    .with_row_id_prefilter(lookup.clone())
-                    // The explicit locator mask supplies the scan input. Scalar
-                    // planning would build broad grant/source index expressions that
-                    // this masked scan later discards; retain the exact SQL refinement.
-                    .use_scalar_index(false);
-                // Refine current grants, exact source/root/window and cursor over only
-                // admitted index locators; authorization still precedes sort and limits.
-                scan.order_by(Some(vec![
-                    ordering("source_id", true),
-                    ordering("root_id", true),
-                    ordering("record_order", true),
-                    ordering("record_id", true),
-                ]))
-                .map_err(|_| IncompatibleIndex)?;
+                let mut scan = self.locator_scan(&predicate, lookup)?;
                 scan.limit(Some((limits.records + 1) as i64), None)
                     .map_err(|_| IncompatibleIndex)?;
                 scan.try_into_batch()

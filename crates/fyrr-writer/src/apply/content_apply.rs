@@ -306,8 +306,7 @@ async fn condition_met(
     if !live {
         return Ok(Some(document.intent == DocumentIntent::Replace));
     }
-    let Some(sql) = fyrr_reader::filter_sql(condition, &config.namespace.settings.attributes)
-    else {
+    let Ok(sql) = fyrr_reader::filter_sql(condition, &config.namespace.settings.attributes) else {
         return Ok(None);
     };
     let count = dataset
@@ -438,8 +437,7 @@ async fn matching(
     filter: &fyrr_core::mcp::Filter,
 ) -> Result<std::result::Result<BTreeSet<String>, WriterError>> {
     use fyrr_core::limits::write::MAX_FILTER_WRITE_DOCUMENTS;
-    let Some(filter) = fyrr_reader::filter_sql(filter, &config.namespace.settings.attributes)
-    else {
+    let Ok(filter) = fyrr_reader::filter_sql(filter, &config.namespace.settings.attributes) else {
         return Ok(Err(WriterError::FilterInvalid));
     };
     // One document of the API is one record: a row past the bound is a document past it.

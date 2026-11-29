@@ -12,6 +12,22 @@ fn row(source: &str, root: &str, record: &str, score: f64) -> Candidate {
     }
 }
 #[test]
+fn the_lane_row_ids_are_those_of_both_lanes_once_in_ascending_order() {
+    let lane = |ids: &[u64]| {
+        ids.iter()
+            .map(|id| Candidate {
+                row_id: *id,
+                ..row("a", "x", "1", 0.0)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lane_row_ids([&lane(&[9, 3, 9]), &lane(&[5, 3, 1])]),
+        [1, 3, 5, 9]
+    );
+    assert!(lane_row_ids([&[], &[]]).is_empty());
+}
+#[test]
 fn a_search_without_text_keeps_the_order_by_distance_whatever_the_weights() {
     let dense = vec![
         row("a", "z", "1", 0.2),

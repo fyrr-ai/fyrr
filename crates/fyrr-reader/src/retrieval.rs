@@ -21,6 +21,16 @@ impl Candidate {
         (&self.source, &self.root, &self.record)
     }
 }
+/// The row ids of the lanes' candidates, each once, in ascending order.
+pub(crate) fn lane_row_ids(lanes: [&[Candidate]; 2]) -> Vec<u64> {
+    lanes
+        .into_iter()
+        .flatten()
+        .map(|row| row.row_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
 fn ranked(mut rows: Vec<Candidate>) -> Result<Vec<Candidate>> {
     if rows.iter().any(|r| !r.score.is_finite()) {
         return Err(StorageUnavailable);
