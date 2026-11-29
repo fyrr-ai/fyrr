@@ -728,7 +728,9 @@ pub async fn verify_publication(
                                     *source == envelope.source_id && *root == document.root_id
                                 })
                                 .count();
-                            if actual != document.records as usize {
+                            // Without records it wrote nothing: the rows are of
+                            // another change in this publication.
+                            if document.records != 0 && actual != document.records as usize {
                                 return Err(WriterError::ChangedRowsInvalid);
                             }
                         }

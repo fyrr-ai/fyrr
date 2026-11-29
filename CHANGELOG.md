@@ -739,6 +739,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A delivery of a document as it was served, when the document is deleted,
+  replaced or purged by the time it is applied, no longer fails the commit of
+  every source with `changed_rows_invalid`: the delivery is refused, and the
+  next read brings the document back. Nor does such a delivery fail the commit
+  when later reads in it replace the document and bring its revision back.
+
 - The configuration refuses an S3 `storage.uri` that fyrr and Lance read as two
   different prefixes: one with a `.`, `..` or empty segment, or with a character
   other than ASCII letters, digits, spaces and `!$&'()+,-.:;=@_` (so also one

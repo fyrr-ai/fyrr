@@ -170,7 +170,8 @@ Upsert(
   arrive out of sequence; omit it when timestamps cannot order them. When
   you set it, a change whose order is not above the published revision's is
   not applied, so a document rendered again without an upstream change
-  needs a higher order.
+  needs a higher order. An equal order is not applied after a delete
+  either: a document that returns needs a higher one or no order.
 - Under `permissions = "fixed"` the writer applies the configured readers;
   setting `context.readers` on an upsert is optional.
   Under `permissions = "sync"` content carries no readers, containers or

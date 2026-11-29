@@ -120,21 +120,26 @@ pub async fn content(
                 }
                 continue;
             }
-            if let (Some(incoming), Some(applied)) = (document.revision_order, old.revision_order) {
-                if incoming < applied || (incoming == applied && !old.content_purged) {
-                    if api {
-                        reject(config, envelope, "revision_conflict", rejected).await?;
-                        return Ok(refused);
-                    }
-                    continue;
-                }
-            } else if document.expected_prior_revision
-                != if old.deleted || old.content_purged {
-                    None
-                } else {
-                    old.revision.clone()
-                }
+            let orders = document.revision_order.zip(old.revision_order);
+            if let Some((incoming, applied)) = orders
+                && (incoming < applied || (incoming == applied && !old.content_purged))
             {
+                if api {
+                    reject(config, envelope, "revision_conflict", rejected).await?;
+                    return Ok(refused);
+                }
+                continue;
+            }
+            let prior = if old.deleted || old.content_purged {
+                None
+            } else {
+                old.revision.clone()
+            };
+            // A replacement without records states that the document is as it is
+            // served. One that is was skipped above, so this one does not hold, and
+            // there are no rows to write for it.
+            let rowless = document.intent == DocumentIntent::Replace && document.records == 0;
+            if rowless || (orders.is_none() && document.expected_prior_revision != prior) {
                 reject(config, envelope, "revision_conflict", rejected).await?;
                 if api {
                     return Ok(refused);
