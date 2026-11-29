@@ -148,14 +148,14 @@ pub(crate) async fn commit_one(
     )
     .await?;
     // What this publication took: applied, or refused while applied. A listing
-    // with deletes left is neither: the next commit goes on with it.
-    let direct = envelopes.iter().any(super::direct::is_direct);
-    let links = envelopes
+    // with deletes left is neither: the next commit goes on with it. A write of
+    // the API is on no chain.
+    let chained = envelopes
         .iter()
+        .filter(|e| e.source_id != fyrr_core::connector::API_SOURCE_ID)
         .filter(|e| receipts.contains(&e.envelope_id) || rejected.contains(&e.envelope_id))
         .map(|e| (e.source_id.clone(), e.kind, e.envelope_id.clone()))
         .collect();
-    let chained = super::publication::ChainTaken { links, direct };
     stage(stage_timings, "data_commit", data_start);
     let native::ContentWork {
         dataset,

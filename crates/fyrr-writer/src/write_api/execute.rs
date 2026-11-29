@@ -385,14 +385,7 @@ pub(super) async fn execute(
     .await?;
     drop(attributes);
     drop(slot);
-    let staged = staged_files(&envelope);
-    let served = publication(queue, config, head.incarnation, envelope).await;
-    if let Err(ApiError(409, "namespace_changed")) = served {
-        // No version names them, and the deletion of the namespace may have
-        // looked for its objects before they were written.
-        remove(config, &staged).await;
-    }
-    served?;
+    publication(queue, config, head.incarnation, envelope).await?;
     durable(config).await?;
     if request.guarded() == 0 {
         return Ok(request.answer(0, 0, 0));
@@ -446,8 +439,8 @@ fn staged_files(envelope: &PreparedEnvelope) -> Vec<String> {
     files.map(|file| file.path.clone()).collect()
 }
 
-/// Removes the data files `paths` of a write that is gone; maintenance removes
-/// what is left when that fails.
+/// Removes the data files `paths` of a write that was not published, which no
+/// version names; maintenance removes what is left when that fails.
 async fn remove(config: &Config, paths: &[String]) {
     let Ok((store, root)) = fyrr_reader::storage::namespace_store(config) else {
         return;
@@ -458,10 +451,26 @@ async fn remove(config: &Config, paths: &[String]) {
     }
 }
 
+/// Publishes `envelope`, or removes the data files of its rows, unless it is not
+/// known to be unpublished.
+async fn publication(
+    queue: &UnboundedSender<Write>,
+    config: &Config,
+    incarnation: String,
+    envelope: PreparedEnvelope,
+) -> Result<(), ApiError> {
+    let staged = staged_files(&envelope);
+    let published = publish(queue, config, incarnation, envelope).await;
+    if published.is_err_and(|ApiError(_, code)| code != "outcome_unknown") {
+        remove(config, &staged).await;
+    }
+    published
+}
+
 /// Hands `envelope` to the committer and waits for its publication. A write that
 /// the committer has not begun at the deadline, or when it stops, is withdrawn:
 /// nothing of it is written.
-async fn publication(
+async fn publish(
     queue: &UnboundedSender<Write>,
     config: &Config,
     incarnation: String,
@@ -491,15 +500,33 @@ async fn publication(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object_store::ObjectStoreExt;
 
-    /// What a request that nobody answers by its deadline is told, before and
-    /// after the committer began its write.
+    /// What a request that nobody answers by its deadline is told, and whether its
+    /// rows stay, before and after the committer began its write.
     #[tokio::test(start_paused = true)]
     async fn a_write_is_withdrawn_at_its_deadline_unless_it_was_begun() {
         let (config, _) = crate::lease::tests::local_config("deadline");
         for (begun, code) in [(false, "busy"), (true, "outcome_unknown")] {
             let (queue, mut writes) = tokio::sync::mpsc::unbounded_channel();
-            let envelope = crate::commit::direct::tests::envelope(&config);
+            let mut envelope = crate::commit::direct::tests::envelope(&config);
+            let (store, root) = fyrr_reader::storage::namespace_store(&config).unwrap();
+            let file =
+                object_store::path::Path::from(format!("{root}/dataset.lance/data/rows.lance"));
+            store.put(&file, "rows".into()).await.unwrap();
+            if let EnvelopePayload::Content(payload) = &mut envelope.payload {
+                let paths = ["data/rows.lance".to_owned()];
+                let bound = crate::prepare::bind_files(store.as_ref(), &root, &paths).await;
+                let (files, digest) = bound.unwrap();
+                payload
+                    .fragments
+                    .push(fyrr_core::envelope::PreparedFragment {
+                        digest,
+                        rows: 1,
+                        files,
+                        lance_fragment: serde_json::Value::Null,
+                    });
+            }
             let request = publication(&queue, &config, String::new(), envelope);
             let committer = async {
                 let write: Write = writes.recv().await.unwrap();
@@ -519,6 +546,7 @@ mod tests {
                 committer
             );
             assert_eq!(answer, Err((503, code)));
+            assert_eq!(store.head(&file).await.is_ok(), begun);
         }
     }
 }

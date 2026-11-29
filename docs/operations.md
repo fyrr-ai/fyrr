@@ -261,6 +261,13 @@ them from its chain, so a part of a read that failed is none of them. The write
 API stores no envelope and no cursor: a write whose process died before its
 publication is gone, and its client gets no answer and repeats it. An attribute
 that such a write added to the schema is published before its rows, and stays.
+The data files of its rows, which no version names, are removed by the first
+maintenance once they are 7 days old. An envelope of the write API that an
+unreleased build left unpublished is not looked at by the writes of this one, and
+blocks nothing: it counts in `pending_envelopes` until the next commit of its
+namespace (`fyrr writer commit`, or the `coalescing_timer` of the configured
+namespace) publishes it or, where a write changed one of its documents since,
+refuses it whole. Create such a namespace again.
 
 Cursor objects (`cursors/SOURCE_ID-KIND.json`) and envelopes
 (`envelopes/ID.json`) are internal: never delete, copy, edit or restore them

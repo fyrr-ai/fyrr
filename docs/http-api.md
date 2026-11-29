@@ -808,7 +808,8 @@ to `writer.commit.group_max_rows` and `group_max_bytes`. While another process
 holds the lease of the namespace (its maintenance, a restore, another writer), a
 request waits up to 10 minutes for it and is then `503 busy`, with nothing
 written. Two processes that write one namespace through the API take turns on the
-lease.
+lease: one whose clients never pause publishes for about 10 seconds and then
+leaves the lease for half a second, also when no other waits for it.
 
 The namespace is created by the first request, with its settings, and a
 request with only `settings` creates it. A row is one record: its text is at
@@ -925,7 +926,8 @@ the old text: it is `400 text_not_patchable` where an
 `writer.envelope_max_rows` is `413`; the body is counted as it arrives. More than `writer.commit.group_max_rows` records
 or `group_max_bytes` is `413 request_too_large`.
 
-A request is published whole or refused whole. The answer comes after the
+A request is published whole or refused whole, and the data files of one that is
+refused are removed. The answer comes after the
 publication that holds it is the served head, and nothing of a request is kept
 for later: one whose writer dies before that publication was never made, and the
 client, which got no answer, repeats it. An answer `503 outcome_unknown` or

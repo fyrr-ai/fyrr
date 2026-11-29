@@ -210,8 +210,6 @@ pub async fn run(
     let mut directory_timer =
         tokio::time::interval(loaded.config.identity.directory.sync_interval.as_duration());
     directory_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // How long the writes that wait do so before they are tried again.
-    let mut pause = Duration::ZERO;
     'serving: loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -222,8 +220,7 @@ pub async fn run(
             },
             // The timer commits the configured namespace; the writes of the API wait
             // for no timer.
-            timer_fired = round(&mut timer, &mut queue, pause), if loaded.config.writer.serve.committer => {
-                pause = Duration::ZERO;
+            timer_fired = round(&mut timer, &mut queue), if loaded.config.writer.serve.committer => {
                 let namespaces = if timer_fired {
                     vec![loaded.config.clone()]
                 } else {
@@ -236,6 +233,7 @@ pub async fn run(
                     } else {
                         crate::commit::direct(&config, &mut queue, &stop).await
                     };
+                    let failed = tick.is_err();
                     let mut maintenance = None;
                     let outcome = match tick {
                         Ok(tick) => {
@@ -249,12 +247,10 @@ pub async fn run(
                         }
                         Err(WriterError::CommitterBusy) => {
                             eprintln!("writer_service event=committer_busy");
-                            pause = RETRY;
                             "busy"
                         }
                         Err(error) => {
                             eprintln!("writer_service event=commit_failed code={}", error.as_str());
-                            pause = RETRY;
                             "failed"
                         }
                     };
@@ -280,6 +276,9 @@ pub async fn run(
                             break 'serving;
                         }
                     }
+                    if !timer_fired {
+                        queue.end(&config.namespace.name, failed);
+                    }
                 }
             }
         }
@@ -303,18 +302,11 @@ pub async fn run(
     Ok(serde_json::json!({"stopped":true}))
 }
 
-/// The pause when a publication failed or another holds the lease of a namespace.
-const RETRY: Duration = Duration::from_millis(500);
-
 /// The next commit round: at the coalescing timer (`true`), or of the writes.
-async fn round(
-    timer: &mut tokio::time::Interval,
-    queue: &mut crate::commit::Queue,
-    pause: Duration,
-) -> bool {
+async fn round(timer: &mut tokio::time::Interval, queue: &mut crate::commit::Queue) -> bool {
     tokio::select! {
         _ = timer.tick() => true,
-        () = queue.ready(pause) => false,
+        () = queue.ready() => false,
     }
 }
 

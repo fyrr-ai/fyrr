@@ -15,10 +15,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   writer dies before that is never published, and the client repeats it. While
   another process holds the namespace lease a write waits up to 10 minutes and is
   then `503 busy`, with nothing written, instead of `503 outcome_unknown`. Freezing
-  a namespace refuses the writes that were accepted and not published. A write
-  that an earlier build confirmed and did not publish is published before the
-  first write of this build. Stop a `fyrr writer serve` of an earlier build before
-  this one starts on the same namespace. See
+  a namespace refuses the writes that were accepted and not published. A refused
+  write leaves no data file. A process that always has a write for a namespace
+  leaves its lease to other processes after 10 seconds. Stop a `fyrr writer serve`
+  of an earlier build before this one starts on the same namespace. See
   [HTTP write API](docs/http-api.md#write-documents).
 
 - `writer restore` and `writer rollback` are a plain Lance restore under the
