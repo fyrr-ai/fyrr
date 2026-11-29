@@ -695,3 +695,36 @@ async fn incremental_a_listing_ends_the_rights_of_purged_documents_in_steps_on_s
     }
     assert_eq!(served(&rows, NEWER).unwrap().len(), 1);
 }
+
+/// A listing bounds what it deletes by the marker that stays, not by the rights
+/// the document held: one named by as many containers as a permissions read
+/// carries ends with the smallest bounds, live or purged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_ends_the_rights_of_many_containers_on_storage() {
+    for purged in [false, true] {
+        let mut run = Run::new(true);
+        run.content(json!([content(SYNCED, 5)]));
+        run.permissions(named([SYNCED], "p1", &["grp:group"]));
+        publish(&run.commit);
+        if purged {
+            run.permissions(named([SYNCED], "p2", &[]));
+            publish(&run.commit);
+            command(&run.commit, &["writer", "maintain"]);
+        }
+        let containers: Vec<String> = (0..16_384).map(|i| format!("c{i}")).collect();
+        run.permissions(vec![
+            json!({"id":SYNCED,"revision":"p3","readers":[],"containers":containers}),
+        ]);
+        let text = std::fs::read_to_string(&run.commit).unwrap();
+        let bounds = "[writer]\ndocument_max_bytes='64KiB'\nenvelope_max_bytes='1MiB'\n[writer.commit]\ngroup_max_bytes='1MiB'\n[reader]";
+        std::fs::write(&run.commit, text.replace("[reader]", bounds)).unwrap();
+        publish(&run.commit);
+        run.listing(&[]);
+        publish(&run.commit);
+        assert!(
+            source_roots(&run.worker, "incremental").await.is_empty(),
+            "purged {purged}"
+        );
+    }
+}

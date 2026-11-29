@@ -562,7 +562,7 @@ pub async fn reconcile(
     {
         for row in 0..batch.num_rows() {
             let root = strings(&batch, "root_id")?.value(row);
-            let current = state(&batch, row)?;
+            let mut current = state(&batch, row)?;
             if !current.deleted
                 && (current.content_purged
                     || strings(&batch, "source_id")?.value(row) == envelope.source_id)
@@ -573,6 +573,8 @@ pub async fn reconcile(
                 if selected.contains_key(root) {
                     continue;
                 }
+                // Without the rights it ends, whatever the document held.
+                current.delete(None, sequence);
                 let estimate = marker_row(
                     config.embedding.dimensions,
                     config.namespace.settings.dense_element,
@@ -605,8 +607,7 @@ pub async fn reconcile(
     }
     let mut changed = Vec::new();
     let mut rows = Vec::new();
-    for (root, mut current) in selected {
-        current.delete(None, sequence);
+    for (root, current) in selected {
         changed.push(keys_filter(
             &envelope.source_id,
             std::slice::from_ref(&root),
