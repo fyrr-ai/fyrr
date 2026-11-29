@@ -1532,7 +1532,7 @@ pub(crate) async fn apply_staged(
             Some(before),
             Some(store_params(config)?),
             None,
-            Arc::new(lance::session::Session::default()),
+            dataset.session(),
             false,
         ),
         WriterError::NativeUpdateFailed,

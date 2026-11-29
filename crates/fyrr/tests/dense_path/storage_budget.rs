@@ -1631,11 +1631,11 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// The `GET evidence/` of a writer service at each publication of the
-/// namespaces in `names`, one each per round. A service holds the evidence
-/// checkpoint of every namespace it published, so it reads one only at its
-/// first publication there.
-async fn checkpoint_reads_per_round(names: &[&str], rounds: usize) -> Vec<usize> {
+/// The `GET` of evidence and of index files of a writer service at each
+/// publication of the namespaces in `names`, one each per round. A service
+/// holds the evidence checkpoint of every namespace it published, so it reads
+/// one only at its first publication there.
+async fn reads_per_round(names: &[&str], rounds: usize) -> Vec<(usize, usize)> {
     use super::write_api::{WRITE_KEY, Writer, configure, embed};
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
@@ -1653,7 +1653,7 @@ async fn checkpoint_reads_per_round(names: &[&str], rounds: usize) -> Vec<usize>
     let writer = Writer::start(&service, &root, address).await;
     let texts: Vec<String> = (0..rounds).map(|i| format!("ledger entry {i}")).collect();
     embed(&root, &texts.iter().map(String::as_str).collect::<Vec<_>>());
-    let mut evidence = Vec::new();
+    let mut reads = Vec::new();
     for (round, text) in texts.iter().enumerate() {
         let mark = seen.len();
         let writer = &writer;
@@ -1668,40 +1668,50 @@ async fn checkpoint_reads_per_round(names: &[&str], rounds: usize) -> Vec<usize>
         // The reads that follow the answer belong to this round too.
         tokio::time::sleep(Duration::from_secs(3)).await;
         let requests = seen.all(mark);
-        evidence.push(
+        let count = |prefix| {
             requests
                 .iter()
-                .filter(|request| request.starts_with("GET evidence/"))
-                .count(),
-        );
+                .filter(|request| request.starts_with(prefix))
+                .count()
+        };
+        reads.push((count("GET evidence/"), count("GET dataset.lance/_indices/")));
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();
-    evidence
+    reads
+}
+
+/// Reads of index files by a write of one row: the segments of the last two
+/// publications (19 measured). Reading every older segment again would add
+/// about 20 for each publication since the segments were merged.
+const WRITE_INDEX_READS: usize = 20;
+
+/// A round after the first reads no evidence checkpoint, and of the indexes
+/// only the newest segments: the older ones stay in the namespace's session.
+fn assert_rounds(reads: &[(usize, usize)], namespaces: usize) {
+    assert!(
+        reads[1..].iter().all(|(evidence, indexes)| *evidence == 0
+            && *indexes <= WRITE_INDEX_READS * namespaces),
+        "GET evidence/ and GET _indices/ per round: {reads:?}"
+    );
 }
 
 /// A writer service that publishes one namespace again and again reads its
-/// evidence checkpoint once, not at every publication.
+/// evidence checkpoint once, not at every publication, and no index segment
+/// again and again.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_publishing_writer_service_reads_the_evidence_checkpoint_once() {
-    let evidence = checkpoint_reads_per_round(&["dense-fixture"], 8).await;
-    assert!(
-        evidence[1..].iter().all(|reads| *reads == 0),
-        "GET evidence/ per publication: {evidence:?}"
-    );
+    assert_rounds(&reads_per_round(&["dense-fixture"], 8).await, 1);
 }
 
 /// The same for a service that publishes four namespaces in turn.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_writer_service_publishing_four_namespaces_reads_each_checkpoint_once() {
-    let evidence = checkpoint_reads_per_round(&["shop-a", "shop-b", "shop-c", "shop-d"], 5).await;
-    assert!(
-        evidence[1..].iter().all(|reads| *reads == 0),
-        "GET evidence/ per round: {evidence:?}"
-    );
+    let reads = reads_per_round(&["shop-a", "shop-b", "shop-c", "shop-d"], 5).await;
+    assert_rounds(&reads, 4);
 }
 
 /// What `writer status` and `writer commit --receipt` read of the publication

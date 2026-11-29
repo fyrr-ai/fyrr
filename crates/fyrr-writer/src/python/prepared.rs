@@ -96,7 +96,8 @@ pub(super) fn prepared_kind(
         let mut pending = preparation.scan(evidence, &head)?;
         let dataset = if head.content.is_some() {
             Some(Arc::new(
-                rt.block_on(fyrr_reader::storage::pinned(&config, &head))?,
+                // Its runtime ends with this kind: no session is shared.
+                rt.block_on(fyrr_reader::storage::pinned_with(&config, &head, None))?,
             ))
         } else {
             None
