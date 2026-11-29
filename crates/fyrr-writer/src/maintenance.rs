@@ -5,7 +5,7 @@ pub(crate) mod local_staging;
 use crate::{apply, commit, lease::LeaseGuard, prepare};
 use arrow_array::Array;
 use chrono::Utc;
-use futures::TryStreamExt;
+use futures::{FutureExt, TryStreamExt};
 use fyrr_core::Contract;
 use fyrr_core::attributes::stale_analyzers;
 use fyrr_core::config::Config;
@@ -110,6 +110,23 @@ fn step_budget(config: &Config) -> f64 {
         },
         |rows| rows as f64,
     )
+}
+
+/// `work` as one step: it ends after `step_max_duration`.
+fn within_step<T>(
+    config: &Config,
+    work: impl Future<Output = Result<T>>,
+) -> impl Future<Output = Result<T>> {
+    tokio::time::timeout(
+        config.writer.maintenance.step_max_duration.as_duration(),
+        work,
+    )
+    .map(|result| result.unwrap_or(Err(WriterError::MaintenanceStepDeadline)))
+}
+
+/// The time since `at`; none if `at` is in the future.
+pub(crate) fn age(at: chrono::DateTime<Utc>) -> Option<std::time::Duration> {
+    (fyrr_core::clock::now() - at).to_std().ok()
 }
 
 /// Debug builds only: `FYRR_TEST_STEP_ROWS` fixes the rows a step encodes, so that a test of
@@ -309,11 +326,9 @@ pub(crate) fn due(config: &Config, manifest: &ContentManifest) -> bool {
         .files
         .iter()
         .any(|file| file.path.starts_with("_deletions/"));
-    manifest.maintenance_completed_at.is_none_or(|at| {
-        (fyrr_core::clock::now() - at)
-            .to_std()
-            .is_ok_and(|age| age >= grace && (deletions || age >= window))
-    })
+    manifest
+        .maintenance_completed_at
+        .is_none_or(|at| age(at).is_some_and(|age| age >= grace && (deletions || age >= window)))
 }
 
 pub(crate) fn lineage(lease: &LeaseGuard, head: &ServingHead) -> CommitLineage {
@@ -407,9 +422,7 @@ async fn restore_held(
         retained.get(1)
     }
     .filter(|m| {
-        (fyrr_core::clock::now() - m.committed_at)
-            .to_std()
-            .is_ok_and(|age| age < config.writer.purge_window.as_duration())
+        age(m.committed_at).is_some_and(|age| age < config.writer.purge_window.as_duration())
     })
     .ok_or(WriterError::RestoreHorizonExpired)?;
     let mut dataset = pinned(config, &head)
@@ -493,17 +506,13 @@ async fn maintain_held(
     let mut compacted = 0;
     let mut merged = 0;
     let mut vector_steps = 0;
-    let limit = config.writer.maintenance.step_max_duration.as_duration();
     loop {
         let head = boundary(config, lease, drained).await?;
         if head.content.is_none() {
             break;
         }
         let dataset = pinned(config, &head).await?;
-        if tokio::time::timeout(limit, purge_denied(config, lease, &head))
-            .await
-            .map_err(|_| WriterError::MaintenanceStepDeadline)??
-        {
+        if within_step(config, purge_denied(config, lease, &head)).await? {
             continue;
         }
         if !compact_one(config, lease, dataset, head).await? {
@@ -581,18 +590,15 @@ async fn maintain_held(
     // version files that this set protects.
     let head = boundary(config, lease, drained).await?;
     let kept = if head.content.is_some() {
-        tokio::time::timeout(limit, retained(config, &head))
-            .await
-            .map_err(|_| WriterError::MaintenanceStepDeadline)??
+        within_step(config, retained(config, &head)).await?
     } else {
         Vec::new()
     };
-    let (mut removed, protected, unverified_protected, cleaned) = tokio::time::timeout(
-        limit,
+    let (mut removed, protected, unverified_protected, cleaned) = within_step(
+        config,
         cleanup_versions(config, lease, drained, &head, &kept),
     )
-    .await
-    .map_err(|_| WriterError::MaintenanceStepDeadline)??;
+    .await?;
     let staging = local_staging::plan(config).await?;
     removed += local_staging::remove(config, lease, staging).await?;
     envelopes += crate::envelopes::cleanup_held(config, lease).await?;
@@ -977,12 +983,7 @@ async fn merge_index(
     head: ServingHead,
     name: String,
 ) -> Result<Option<(&'static str, u64)>> {
-    tokio::time::timeout(
-        config.writer.maintenance.step_max_duration.as_duration(),
-        merge_step(config, lease, dataset, head, name),
-    )
-    .await
-    .map_err(|_| WriterError::MaintenanceStepDeadline)?
+    within_step(config, merge_step(config, lease, dataset, head, name)).await
 }
 
 async fn merge_step(
@@ -1136,12 +1137,9 @@ async fn retained(config: &Config, head: &ServingHead) -> Result<Vec<ContentMani
     let mut keep = Vec::new();
     while let Some(manifest) = chain.try_next().await? {
         if retired.is_some_and(|at| {
-            (fyrr_core::clock::now() - at)
-                .to_std()
-                .is_ok_and(|age| age >= config.writer.version_grace.as_duration())
-                && (fyrr_core::clock::now() - manifest.committed_at)
-                    .to_std()
-                    .is_ok_and(|age| age >= config.writer.purge_window.as_duration())
+            age(at).is_some_and(|age| age >= config.writer.version_grace.as_duration())
+                && age(manifest.committed_at)
+                    .is_some_and(|age| age >= config.writer.purge_window.as_duration())
         }) {
             break;
         }
@@ -1160,8 +1158,11 @@ pub(crate) async fn verify_history(config: &Config, head: &ServingHead) -> Resul
         root,
         head.content.as_ref().map(|p| p.manifest.clone()),
     );
-    while chain.try_next().await?.is_some() {}
-    Ok(())
+    within_step(config, async {
+        while chain.try_next().await?.is_some() {}
+        Ok(())
+    })
+    .await
 }
 
 /// Delete the publication manifests and envelope checkpoints that no retained
@@ -1183,7 +1184,7 @@ async fn superseded_history(
 ) -> Result<usize> {
     let limit = config.writer.maintenance.step_max_duration.as_duration();
     let start = std::time::Instant::now();
-    tokio::time::timeout(limit, async {
+    within_step(config, async {
         if head.content.is_none() || kept.is_empty() {
             return Ok(0);
         }
@@ -1331,7 +1332,6 @@ async fn superseded_history(
         Ok(deleted)
     })
     .await
-    .map_err(|_| WriterError::MaintenanceStepDeadline)?
 }
 
 /// The generation of an object whose key is exactly what the writer gives a
@@ -1602,11 +1602,7 @@ pub(crate) async fn purge_warnings(
             .purge_window
             .as_duration()
             .saturating_sub(config.writer.version_grace.as_duration());
-        let old = |instant: chrono::DateTime<Utc>| {
-            (fyrr_core::clock::now() - instant)
-                .to_std()
-                .is_ok_and(|age| age >= threshold)
-        };
+        let old = |at: chrono::DateTime<Utc>| age(at).is_some_and(|age| age >= threshold);
         if old(current
             .maintenance_completed_at
             .unwrap_or(current.committed_at))
@@ -1807,7 +1803,6 @@ async fn compact_one(
     mut dataset: Dataset,
     head: ServingHead,
 ) -> Result<bool> {
-    let limit = config.writer.maintenance.step_max_duration.as_duration();
     // The rewritten rows are encoded again against the vector models.
     // Limit the actual source set, rather than asking the native planner to
     // discard an oversized bin. Deleted fragments take priority regardless of size.
@@ -1905,9 +1900,7 @@ async fn compact_one(
         )
         .await
     };
-    tokio::time::timeout(limit, step)
-        .await
-        .map_err(|_| WriterError::MaintenanceStepDeadline)??;
+    within_step(config, step).await?;
     crate::telemetry::compaction_done(rewritten, start.elapsed());
     Ok(true)
 }

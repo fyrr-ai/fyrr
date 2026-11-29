@@ -507,9 +507,8 @@ pub(crate) async fn cleanup_held(
                 ))
             });
         if (kept && !dead)
-            || (fyrr_core::clock::now() - envelope.created_at)
-                .to_std()
-                .is_ok_and(|age| age < config.writer.max_envelope_age.as_duration())
+            || crate::maintenance::age(envelope.created_at)
+                .is_some_and(|age| age < config.writer.max_envelope_age.as_duration())
         {
             continue;
         }
