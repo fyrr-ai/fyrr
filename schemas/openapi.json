@@ -522,8 +522,7 @@
             ],
             "format": "uint32",
             "minimum": 0,
-            "description": "Hits carrying text per query, before deduplication; default all.",
-            "maximum": 75
+            "description": "Hits carrying text, at most `limit`; default all. Per query before deduplication; with `sub_queries` per sub-query and unbounded; with `fusion` over the fused ranking. Not with output metadata."
           },
           "excerpt_chars": {
             "type": [
@@ -1327,7 +1326,29 @@
         "required": [
           "attribute"
         ],
-        "description": "One condition of the `contains` member of a JSON `query` request, on the\nfull-text index of a string or string array attribute, which is not built\nwith the `ngram` tokenizer. Exactly one of `all` and `any`."
+        "description": "One condition of the `contains` member of a JSON `query` request, on the\nfull-text index of a string or string array attribute, which is not built\nwith the `ngram` tokenizer. Exactly one of `all` and `any`, not blank.",
+        "oneOf": [
+          {
+            "required": [
+              "all"
+            ],
+            "properties": {
+              "all": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "required": [
+              "any"
+            ],
+            "properties": {
+              "any": {
+                "type": "string"
+              }
+            }
+          }
+        ]
       },
       "Boost": {
         "oneOf": [

@@ -36,7 +36,7 @@ class QueryRequest(TypedDict):
     vector_attribute: NotRequired[str | None]
     """Named vector attribute the dense search reads; default the built-in `vector`. Text needs an attribute with `from`, else send `vector`."""
     text_hits: NotRequired[int | None]
-    """Hits carrying text per query, before deduplication; default all."""
+    """Hits carrying text, at most `limit`; default all. Per query before deduplication; with `sub_queries` per sub-query and unbounded; with `fusion` over the fused ranking. Not with output metadata."""
     excerpt_chars: NotRequired[int | None]
     """Excerpt length in Unicode codepoints; default 1200; excerpt output only."""
     limit: NotRequired[int | None]
@@ -230,7 +230,7 @@ class QueryAttribute(TypedDict):
 class Contains(TypedDict):
     """One condition of the `contains` member of a JSON `query` request, on the
     full-text index of a string or string array attribute, which is not built
-    with the `ngram` tokenizer. Exactly one of `all` and `any`.
+    with the `ngram` tokenizer. Exactly one of `all` and `any`, not blank.
     """
     attribute: str
     """A string or string array attribute with a full-text index."""

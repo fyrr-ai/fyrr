@@ -73,7 +73,6 @@
               "integer",
               "null"
             ],
-            "maximum": 75,
             "minimum": 0
           },
           "excerpt_chars": {

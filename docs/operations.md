@@ -319,7 +319,13 @@ a publication already carries one of them.
 An envelope in the log that does not parse (corrupted or truncated on
 storage) blocks only the source whose chain names it: the committer and `fyrr
 writer status` walk every chain then, the walk that reaches it reports its
-source in `blocked_sources`, and the other sources go on. The committer logs
+source in `blocked_sources`, and the other sources go on, as long as their
+cursors are there: one that does not exist yet or is lost cannot be made while
+the log holds an unreadable envelope of any source, so the first content or
+permissions read of another source fails with `publication_invalid`, as does
+the first write through the write API, until the envelope is put back or
+purged. A first listing fails the same way only once a publication applied one
+of its source or while the namespace lease is held. The committer logs
 `telemetry envelope=unreadable id=ID`, and the worker of that source fails,
 except at a listing, until the envelope is put back or the source is purged; a
 purge deletes the unreadable envelopes that the source's chains name. Members envelopes are not
