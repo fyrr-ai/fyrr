@@ -101,8 +101,15 @@ pub(crate) async fn commit_one(
         .map(|e| e.envelope_id.clone())
         .filter(|id| !rejected.contains(id))
         .collect();
-    work.apply_non_content(&mut head, non_content, &mut receipts, sequence)
-        .await?;
+    work.apply_non_content(
+        &mut head,
+        &current_policy,
+        &markers,
+        non_content,
+        &mut receipts,
+        sequence,
+    )
+    .await?;
     // What this publication took: applied, or refused while applied. A listing
     // with deletes left is neither: the next commit goes on with it.
     let chained = envelopes
@@ -372,6 +379,47 @@ pub(super) fn part_before(envelope: &PreparedEnvelope) -> Option<&String> {
         EnvelopePayload::Reconcile(p) if p.part > 0 => envelope.previous.as_ref(),
         _ => None,
     }
+}
+
+/// Whether a listing of `waiting`, newer than the listing `envelope` of its
+/// source, replaces it: one that is complete, whole and not refused. The listings
+/// of a source are taken in sequence order, so every part of a newer one waits.
+async fn superseded(
+    config: &Config,
+    head: &ServingHead,
+    current_policy: &PolicyArtifact,
+    markers: &RejectionFences,
+    envelope: &PreparedEnvelope,
+    waiting: &[PreparedEnvelope],
+) -> Result<bool> {
+    for last in waiting
+        .iter()
+        .filter(|e| e.source_id == envelope.source_id && e.sequence > envelope.sequence)
+    {
+        let EnvelopePayload::Reconcile(listing) = &last.payload else {
+            continue;
+        };
+        if !listing.complete {
+            continue;
+        }
+        // Every part, back to the first, is there and not refused.
+        let (mut at, mut part) = (listing.part, Some(last));
+        while let Some(e) = part
+            && refusal(config, head, current_policy, markers, e)
+                .await?
+                .is_none()
+        {
+            if at == 0 {
+                return Ok(true);
+            }
+            at -= 1;
+            part = waiting.iter().find(|before| {
+                e.previous.as_ref() == Some(&before.envelope_id)
+                    && crate::apply::part_of(before, at, last).is_some()
+            });
+        }
+    }
+    Ok(false)
 }
 
 async fn accept_envelopes(

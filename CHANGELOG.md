@@ -778,6 +778,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   is judged for its age and bounds with its first part: one a publication applied
   a part of is finished, also after a crash between its deletes.
 
+- Of the complete listings of a source that wait for a commit only the newest
+  that is whole and not rejected deletes documents; the older ones are resolved
+  without deleting, also one that a crash stopped between its deletes. An older
+  listing deleted a document that a newer one named again.
+
 - Before the first content of a namespace, members snapshots and content reads
   that found nothing, over the rows or bytes of one commit group, or a waiting
   listing, no longer keep a newer snapshot, or content that only deletes, from

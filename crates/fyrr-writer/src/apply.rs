@@ -493,21 +493,19 @@ impl Steps {
 
 /// A complete listing stages at most one bounded delete group per publication.
 /// Receipting the final listing waits until every eligible root has been removed.
+/// The documents of the content in `waiting` are kept.
 pub async fn reconcile(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     sequence: u64,
-    head: &fyrr_core::publication::ServingHead,
+    waiting: Vec<PreparedEnvelope>,
 ) -> Result<(Vec<String>, Vec<serde_json::Value>, bool)> {
     let EnvelopePayload::Reconcile(listing) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
-    if !listing.last || !listing.complete {
-        return Ok((Vec::new(), Vec::new(), true));
-    }
     let mut pending = BTreeSet::new();
-    for item in crate::commit::pending(config, head).await? {
+    for item in waiting {
         if item.source_id == envelope.source_id
             && let EnvelopePayload::Content(p) = item.payload
         {
@@ -524,24 +522,14 @@ pub async fn reconcile(
         let Some(id) = previous else {
             return Ok((Vec::new(), Vec::new(), true));
         };
-        match crate::commit::stored_link(store.as_ref(), &root, &id).await? {
-            Some(PreparedEnvelope {
-                source_id,
-                rejection_generation,
-                previous: before,
-                payload: EnvelopePayload::Reconcile(p),
-                ..
-            }) if source_id == envelope.source_id
-                && rejection_generation == envelope.rejection_generation
-                && p.listing_id == listing.listing_id
-                && p.watermark == listing.watermark
-                && p.part == part =>
-            {
-                present.extend(p.root_ids);
-                previous = before;
-            }
-            _ => return Ok((Vec::new(), Vec::new(), true)),
-        }
+        let Some(before) = crate::commit::stored_link(store.as_ref(), &root, &id).await? else {
+            return Ok((Vec::new(), Vec::new(), true));
+        };
+        let Some(p) = part_of(&before, part, envelope) else {
+            return Ok((Vec::new(), Vec::new(), true));
+        };
+        present.extend(p.root_ids.iter().cloned());
+        previous = before.previous;
     }
     let mut scan = dataset.scan();
     scan.project(&["root_id", "source_revision", "metadata_json", "readers"])
@@ -621,6 +609,27 @@ pub async fn reconcile(
         )?);
     }
     Ok((changed, write_rows(config, rows).await?, false))
+}
+
+/// What `envelope` lists as part `at` of the listing that `last` ends: none when
+/// it is not that part.
+pub(crate) fn part_of<'a>(
+    envelope: &'a PreparedEnvelope,
+    at: u32,
+    last: &PreparedEnvelope,
+) -> Option<&'a ReconcilePayload> {
+    match (&envelope.payload, &last.payload) {
+        (EnvelopePayload::Reconcile(p), EnvelopePayload::Reconcile(listing))
+            if envelope.source_id == last.source_id
+                && envelope.rejection_generation == last.rejection_generation
+                && p.listing_id == listing.listing_id
+                && p.watermark == listing.watermark
+                && p.part == at =>
+        {
+            Some(p)
+        }
+        _ => None,
+    }
 }
 
 /// Before visibility, independently reread declared changed roots and check logical keys/state.
