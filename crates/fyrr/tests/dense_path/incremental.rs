@@ -13,6 +13,8 @@ use std::collections::BTreeSet;
 mod listings;
 #[path = "incremental/members.rs"]
 mod members;
+#[path = "incremental/redelivery.rs"]
+mod redelivery;
 
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]
