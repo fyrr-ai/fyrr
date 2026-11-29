@@ -166,6 +166,147 @@ async fn durable(config: &Config) -> Result<(), ApiError> {
         .map_err(|_| ApiError(503, "unavailable"))
 }
 
+/// A request whose rows passed their checks, before anything is embedded or
+/// written for it.
+struct CheckedRequest {
+    /// The settings the rows were checked against, and the process's
+    /// configuration with them.
+    settings: NamespaceSettings,
+    config: Config,
+    /// The attributes that the request adds to the schema.
+    added: AttributeSchema,
+    changes: Vec<ContentChange>,
+    /// The columns of the upserts, in the order of the table's.
+    attributes: Vec<(String, ArrayRef)>,
+    upserted: u64,
+    deleted: u64,
+    /// The documents of the patches and of the changes with a condition. They are
+    /// in the envelope: the committer tests each against the document as it is
+    /// then, in the order of publication, and what it did is counted.
+    patches: Vec<String>,
+    guarded_upserts: Vec<String>,
+    guarded_deletes: Vec<String>,
+    filtered: usize,
+}
+impl CheckedRequest {
+    fn guarded(&self) -> usize {
+        self.patches.len() + self.guarded_upserts.len() + self.guarded_deletes.len()
+    }
+    /// The answer when that many of the guarded changes were applied.
+    fn answer(&self, patched: u64, upserts: u64, deletes: u64) -> WriteResponse {
+        let guarded = self.guarded() as u64;
+        WriteResponse {
+            upserted: self.upserted - self.guarded_upserts.len() as u64 + upserts,
+            deleted: self.deleted - self.guarded_deletes.len() as u64 + deletes,
+            patched: (!self.patches.is_empty()).then_some(patched),
+            skipped: (guarded > 0).then_some(guarded - patched - upserts - deletes),
+        }
+    }
+}
+
+/// Checks the rows of `body` against `settings`, those of the namespace `head`
+/// serves or of the one the request creates.
+async fn check(
+    process: &Config,
+    head: Option<&ServingHead>,
+    mut settings: NamespaceSettings,
+    mut body: Payload,
+) -> Result<CheckedRequest, ApiError> {
+    // An attribute of a row that the namespace does not declare takes the type
+    // of its first value; it is added to the schema once the request is checked.
+    // A namespace without a publication keeps its schema until it has one.
+    let added = match head {
+        Some(head) if head.content.is_some() => inferred_attributes(&body, &settings)?,
+        _ => AttributeSchema::new(),
+    };
+    settings.namespace.attributes.extend(added.clone());
+    let config = process
+        .with_settings(&settings)
+        .ok_or(ApiError(503, "unavailable"))?;
+    let text_key = config
+        .namespace
+        .settings
+        .write_api
+        .as_ref()
+        .map_or("text", |api| api.text_attribute.as_str());
+    // Only an upsert builds a fragment, so only it needs the table's columns.
+    let table = head.filter(|_| !body.upserts.0.is_empty());
+    let order = attribute_order(&config, table).await?;
+    let (rows, attributes, patches, conditions) = checked(&mut body, &config, text_key, order)?;
+    let filter_writes = checked_filter_writes(&mut body, &config, text_key)?;
+    let (upserted, deleted) = (rows.len() as u64, body.deletes.0.len() as u64);
+    if upserted + deleted + patches.len() as u64 == 0
+        && filter_writes.is_none()
+        && body.settings.is_none()
+    {
+        return Err(ApiError(400, "empty_request"));
+    }
+    let ids_with_condition = |ids: Vec<&String>| -> Vec<String> {
+        ids.into_iter()
+            .filter(|id| conditions.contains_key(*id))
+            .cloned()
+            .collect()
+    };
+    Ok(CheckedRequest {
+        upserted,
+        deleted,
+        patches: patches.iter().map(|(id, _)| id.clone()).collect(),
+        guarded_upserts: ids_with_condition(rows.iter().map(|row| &row.id).collect()),
+        guarded_deletes: ids_with_condition(body.deletes.0.iter().collect()),
+        filtered: usize::from(filter_writes.is_some()),
+        changes: changes(
+            &config,
+            rows,
+            body.deletes.0,
+            patches,
+            conditions,
+            filter_writes,
+            &attributes,
+        )?,
+        settings,
+        config,
+        added,
+        attributes,
+    })
+}
+
+/// Publishes what the namespace needs before the request's envelope: itself, or
+/// the attributes the request adds, so that the column is there, null for every
+/// older row, when the envelope is applied. Returns the head that serves it.
+async fn publish_settings(
+    request: &CheckedRequest,
+    existing: Option<ServingHead>,
+) -> Result<ServingHead, ApiError> {
+    let config = &request.config;
+    let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+    match &existing {
+        Some(head) => add_inferred(config, head, &request.added).await?,
+        None => {
+            leftovers(store.as_ref(), &root).await?;
+            crate::commit::create_with(config, request.settings.clone()).await?;
+        }
+    }
+    let head = fyrr_reader::storage::optional_head(config)
+        .await?
+        .ok_or(ApiError(503, "unavailable"))?;
+    if let Some(checked) = &existing {
+        // It may have been deleted and created again since the lease was freed.
+        same_namespace(&head, &checked.incarnation)?;
+        if request.upserted > 0 {
+            let predicted = request.attributes.iter().map(|(name, _)| name.clone());
+            let actual = attribute_order(config, Some(&head)).await?;
+            columns_unchanged(&predicted.collect::<Vec<_>>(), &actual)?;
+        }
+    }
+    // The policy that is served decides, also when another creation or another
+    // schema change won.
+    let policy = writable_policy(store.as_ref(), &root, &head).await?;
+    if policy.settings != request.settings {
+        return Err(ApiError(409, "namespace_settings_fixed"));
+    }
+    Ok(head)
+}
+
 /// Creates or confirms the namespace, prepares the request's envelope and
 /// waits for the head to serve it. Returns the answer: the rows upserted and
 /// deleted, and with patches the ones patched and the ones skipped because
@@ -173,7 +314,7 @@ async fn durable(config: &Config) -> Result<(), ApiError> {
 pub(super) async fn execute(
     config: &Config,
     commits: &Commits,
-    mut body: Payload,
+    body: Payload,
     slot: OwnedMutexGuard<()>,
 ) -> Result<WriteResponse, ApiError> {
     let requested = match &body.settings {
@@ -186,58 +327,7 @@ pub(super) async fn execute(
                 .map_err(|_| ApiError(400, "settings_invalid"))?,
         ),
     };
-    let (store, root) = fyrr_reader::storage::namespace_store(config)?;
-    let existing = match fyrr_reader::storage::optional_head(config).await? {
-        Some(head) => {
-            let policy: PolicyArtifact =
-                fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
-            Some((head, policy))
-        }
-        None => None,
-    };
-    // The settings the request is checked against: the namespace's with the
-    // schema the request asks for, or those the request would create it with.
-    // Nothing is created or changed by a refused request.
-    let mut settings = match &existing {
-        Some((_, policy)) => {
-            if policy.settings.namespace.write_api.is_none() {
-                return Err(ApiError(409, "namespace_not_writable"));
-            }
-            changed_schema(&policy.settings, requested.as_ref())?
-        }
-        None => {
-            let settings = laid_over(
-                &crate::commit::namespace_settings(config),
-                requested.as_ref(),
-            )?;
-            // The settings of a new namespace are held to the bounds of a
-            // configuration before anything is built from them; `id` is the key
-            // of a row in the request.
-            if settings.validate().is_err()
-                || settings.namespace.attributes.contains_key("id")
-                || settings.namespace.vectors.contains_key("id")
-                || settings
-                    .namespace
-                    .write_api
-                    .as_ref()
-                    .is_some_and(|api| api.text_attribute == "id")
-            {
-                return Err(ApiError(400, "settings_invalid"));
-            }
-            settings
-        }
-    };
-    if settings.namespace.write_api.is_none() {
-        return Err(ApiError(409, "namespace_not_writable"));
-    }
-    // Refused before anything is embedded or written. The envelope is checked
-    // again, under the cursor lease, as it becomes durable.
-    if existing
-        .as_ref()
-        .is_some_and(|(_, policy)| policy.read_only)
-    {
-        return Err(ApiError(409, "namespace_read_only"));
-    }
+    let (existing, settings) = resolve_namespace(config, requested.as_ref()).await?;
     if let Some((head, policy)) = &existing
         && settings != policy.settings
     {
@@ -265,154 +355,56 @@ pub(super) async fn execute(
             skipped: None,
         });
     }
-    // An attribute of a row that the namespace does not declare takes the type
-    // of its first value; it is added to the schema once the request is checked.
-    // A namespace without a publication keeps its schema until it has one.
-    let added = match &existing {
-        Some((head, _)) if head.content.is_some() => inferred_attributes(&body, &settings)?,
-        _ => AttributeSchema::new(),
+    let existing = existing.map(|(head, _)| head);
+    let mut request = check(config, existing.as_ref(), settings, body).await?;
+    let head = match existing {
+        Some(head) if request.added.is_empty() => head,
+        existing => publish_settings(&request, existing).await?,
     };
-    settings.namespace.attributes.extend(added.clone());
-    let process = config;
-    let config = config
-        .with_settings(&settings)
-        .ok_or(ApiError(503, "unavailable"))?;
-    let text_key = config
-        .namespace
-        .settings
-        .write_api
-        .as_ref()
-        .map_or("text", |api| api.text_attribute.as_str());
-    // Only an upsert builds a fragment, so only it needs the table's columns.
-    let order = attribute_order(
-        &config,
-        existing
-            .as_ref()
-            .map(|(head, _)| head)
-            .filter(|_| !body.upserts.0.is_empty()),
-    )
-    .await?;
-    let predicted = (!body.upserts.0.is_empty()).then(|| order.clone());
-    let (rows, attributes, patches, conditions) = checked(&mut body, &config, text_key, order)?;
-    let filter_writes = checked_filter_writes(&mut body, &config, text_key)?;
-    let (upserted, deleted) = (rows.len() as u64, body.deletes.0.len() as u64);
-    if upserted + deleted + patches.len() as u64 == 0
-        && filter_writes.is_none()
-        && requested.is_none()
-    {
-        return Err(ApiError(400, "empty_request"));
-    }
-    // Every patch is in the envelope: the committer applies it, in the order
-    // of publication, to a document that exists then, and skips it otherwise.
-    let patch_ids: Vec<_> = patches.iter().map(|(id, _)| id.clone()).collect();
-    // So is every change with a condition, which the committer tests against the
-    // document as it is then.
-    let ids_with_condition = |ids: Vec<&String>| -> Vec<String> {
-        ids.into_iter()
-            .filter(|id| conditions.contains_key(*id))
-            .cloned()
-            .collect()
-    };
-    let guarded_upserts = ids_with_condition(rows.iter().map(|row| &row.id).collect());
-    let guarded_deletes = ids_with_condition(body.deletes.0.iter().collect());
-    let guarded = patch_ids.len() + guarded_upserts.len() + guarded_deletes.len();
-    let filtered = usize::from(filter_writes.is_some());
-    let changes = changes(
-        &config,
-        rows,
-        body.deletes.0,
-        patches,
-        conditions,
-        filter_writes,
-        &attributes,
-    )?;
-    let mut answer = WriteResponse {
-        upserted,
-        deleted,
-        patched: None,
-        skipped: None,
-    };
-    // The inferred attributes are published, under the lease, before the rows
-    // that hold them are prepared: the column is there, null for every older
-    // row, when the envelope is applied.
-    let existing = match existing {
-        Some((head, _)) if !added.is_empty() => {
-            Some(add_inferred(process, &config, &head, &added, predicted.as_deref()).await?)
-        }
-        other => other,
-    };
-    let (head, served) = match existing {
-        Some(existing) => existing,
-        None => {
-            leftovers(store.as_ref(), &root).await?;
-            crate::commit::create_with(&config, settings.clone()).await?;
-            let head = fyrr_reader::storage::optional_head(&config)
-                .await?
-                .ok_or(ApiError(503, "unavailable"))?;
-            // The policy that is served decides, also when another creation won.
-            let policy: PolicyArtifact =
-                fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
-            (head, policy)
-        }
-    };
-    if served.settings.namespace.write_api.is_none() {
-        return Err(ApiError(409, "namespace_not_writable"));
-    }
-    if served.settings != settings {
-        return Err(ApiError(409, "namespace_settings_fixed"));
-    }
+    let changes = std::mem::take(&mut request.changes);
+    let attributes = std::mem::take(&mut request.attributes);
+    let config = &request.config;
     // Patches, filters and deletes with a condition alone, with no document
     // published and no envelope waiting that could create one, change nothing:
     // there is nothing to publish.
-    let only_skipped = (guarded > 0 || filtered > 0)
-        && patch_ids.len() + guarded_deletes.len() + filtered == changes.len();
+    let skippable = request.patches.len() + request.guarded_deletes.len() + request.filtered;
     if changes.is_empty()
-        || (only_skipped
+        || (skippable == changes.len()
             && head.content.is_none()
-            && crate::commit::pending(&config, &head).await?.is_empty())
+            && crate::commit::pending(config, &head).await?.is_empty())
     {
-        durable(&config).await?;
-        if only_skipped {
-            answer.upserted = 0;
-            answer.deleted = 0;
-            answer.patched = (!patch_ids.is_empty()).then_some(0);
-            if guarded > 0 {
-                answer.skipped = Some(guarded as u64);
-            }
-        }
-        return Ok(answer);
+        durable(config).await?;
+        return Ok(request.answer(0, 0, 0));
     }
     let mut done = commits.done.subscribe();
-    let (id, revision) = prepare(&config, &head, changes, attributes, slot).await?;
+    let (id, revision) = prepare(config, &head, changes, attributes, slot).await?;
     let _waiting = commits.wait(&config.namespace.name);
     commits.requested.notify_one();
     let deadline = tokio::time::Instant::now() + ANSWER_DEADLINE;
     loop {
         // The published history decides, the refusal first. A refusal is
         // published only with the head that carries it.
-        let current = fyrr_reader::storage::optional_head(&config).await;
+        let current = fyrr_reader::storage::optional_head(config).await;
         if let Ok(Some(current)) = current
-            && let Ok(resolved) = crate::commit::resolved(&config, &current).await
+            && let Ok(resolved) = crate::commit::resolved(config, &current).await
         {
             if resolved.rejected(&id) {
                 return Err(ApiError(409, "rejected"));
             }
             if resolved.applied(&id) {
-                durable(&config).await?;
-                if guarded > 0 {
-                    // What the committer did, counted in what it published.
-                    let dataset = fyrr_reader::storage::pinned(&config, &current).await?;
-                    let patched = committed(&dataset, API_SOURCE_ID, &patch_ids, &revision).await?;
-                    let upserts =
-                        committed(&dataset, API_SOURCE_ID, &guarded_upserts, &revision).await?;
-                    let state = crate::apply::state_source(API_SOURCE_ID);
-                    let deletes = committed(&dataset, &state, &guarded_deletes, &revision).await?;
-                    answer.upserted = upserted - guarded_upserts.len() as u64 + upserts;
-                    answer.deleted = deleted - guarded_deletes.len() as u64 + deletes;
-                    answer.patched = (!patch_ids.is_empty()).then_some(patched);
-                    answer.skipped = Some(guarded as u64 - patched - upserts - deletes);
+                durable(config).await?;
+                if request.guarded() == 0 {
+                    return Ok(request.answer(0, 0, 0));
                 }
-                return Ok(answer);
+                // What the committer did, counted in what it published.
+                let dataset = fyrr_reader::storage::pinned(config, &current).await?;
+                let state = crate::apply::state_source(API_SOURCE_ID);
+                let count = |source, ids| committed(&dataset, source, ids, &revision);
+                return Ok(request.answer(
+                    count(API_SOURCE_ID, &request.patches).await?,
+                    count(API_SOURCE_ID, &request.guarded_upserts).await?,
+                    count(&state, &request.guarded_deletes).await?,
+                ));
             }
         }
         let now = tokio::time::Instant::now();
@@ -430,7 +422,7 @@ pub(super) async fn execute(
 /// envelope is durable.
 async fn prepare(
     config: &Config,
-    head: &fyrr_core::publication::ServingHead,
+    head: &ServingHead,
     changes: Vec<ContentChange>,
     attributes: Vec<(String, ArrayRef)>,
     slot: OwnedMutexGuard<()>,
@@ -449,20 +441,18 @@ async fn prepare(
 
 async fn write_envelope(
     config: &Config,
-    head: &fyrr_core::publication::ServingHead,
+    head: &ServingHead,
     lease: &CursorLease,
     mut changes: Vec<ContentChange>,
     attributes: Vec<(String, ArrayRef)>,
 ) -> Result<(String, String), ApiError> {
     let mut state = lease.state().await?;
-    // The namespace the request was checked against is the one it is written
-    // into: another may have taken its place since.
-    if fyrr_reader::storage::optional_head(config)
+    // A namespace deleted since the request was checked is not written into, and
+    // neither is the one that took its place.
+    let current = fyrr_reader::storage::optional_head(config)
         .await?
-        .is_none_or(|current| current.incarnation != head.incarnation)
-    {
-        return Err(ApiError(409, "namespace_changed"));
-    }
+        .ok_or(WriterError::NamespaceChanged)?;
+    same_namespace(&current, &head.incarnation)?;
     // An envelope that a crash left before the cursor confirmed it is not on
     // the chain: the next one takes its sequence under a new lease generation.
     let sequence = state

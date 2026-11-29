@@ -29,7 +29,7 @@ use fyrr_core::envelope::{
 use fyrr_core::http_api::WriteResponse;
 use fyrr_core::identity::ApiKeysArtifact;
 use fyrr_core::mcp::Filter;
-use fyrr_core::publication::{NamespaceSettings, PolicyArtifact};
+use fyrr_core::publication::{NamespaceSettings, PolicyArtifact, ServingHead};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
@@ -47,7 +47,10 @@ use parse::{
     Patches, Payload, ROWS_EXCEEDED, ROWS_LEFT, Upsert, checked, checked_filter_writes,
     inferred_attributes,
 };
-use schema::{add_inferred, attribute_order, change_schema_waiting, changed_schema, laid_over};
+use schema::{
+    add_inferred, attribute_order, change_schema_waiting, changed_schema, columns_unchanged,
+    resolve_namespace, same_namespace, writable_policy,
+};
 
 /// How long the body may stay silent while it is received.
 const BODY_IDLE: Duration = Duration::from_secs(30);
