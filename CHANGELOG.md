@@ -763,6 +763,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `cat`. The cut was judged by alphanumeric characters; it is now judged by
   the namespace's tokenizer.
 
+- A listing of several parts is applied whole or not at all. When a commit
+  rejects one of its parts (`envelope_expired`, for example), it rejects the
+  others with it (`listing_rewind_required`), also one that lands later, and the
+  worker lists again; documents were deleted by the parts left. A commit takes
+  the parts of a listing that wait together, not one per publication.
+
 - Before the first content of a namespace, members snapshots and content reads
   that found nothing, over the rows or bytes of one commit group, or a waiting
   listing, no longer keep a newer snapshot, or content that only deletes, from

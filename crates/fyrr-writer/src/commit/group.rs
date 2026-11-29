@@ -173,42 +173,76 @@ pub(crate) async fn commit_one(
 /// generation that no publication resolved is rejected in the same one: those outside the group and those accepted in it,
 /// held back with the content or not. A replacement then starts where the oldest
 /// of them did, never after one that is lost, and a read is never applied
-/// without one of its parts. `envelopes` are those of this pass, which lose what
-/// is rejected.
+/// without one of its parts. A listing is rejected whole the same way, and no
+/// other listing of its source is: its parts that wait are all in its group.
+/// `envelopes` are those of this pass, which lose what is rejected.
 async fn reject_rewound(
     config: &Config,
     head: &ServingHead,
-    rewinding: &BTreeMap<(String, SyncKind), u32>,
+    rewinding: &BTreeMap<Read, u32>,
     envelopes: &mut Vec<PreparedEnvelope>,
     rejected: &mut Vec<String>,
 ) -> Result<()> {
     if rewinding.is_empty() {
         return Ok(());
     }
-    for waiting in pending(config, head).await? {
+    let waiting = if rewinding.keys().any(|(_, kind, _)| kind.is_authorization()) {
+        pending(config, head).await?
+    } else {
+        envelopes.clone()
+    };
+    for waiting in waiting {
         if rewound(rewinding, &waiting) {
-            crate::apply::reject(config, &waiting, "authorization_rewind_required", rejected)
-                .await?;
+            crate::apply::reject(config, &waiting, rewind_reason(waiting.kind), rejected).await?;
         }
     }
     envelopes.retain(|e| !rejected.contains(&e.envelope_id));
     Ok(())
 }
 
-/// Whether `envelope` belongs to a read that a rejection of its source and kind
-/// rewinds: a replacement, of a newer rejection generation, is spared.
-fn rewound(rewinding: &BTreeMap<(String, SyncKind), u32>, envelope: &PreparedEnvelope) -> bool {
-    rewinding
-        .get(&(envelope.source_id.clone(), envelope.kind))
+/// What a rejection rewinds: a source and kind, and the sequence of the first
+/// part of the listing, which tells it from every other listing of its source
+/// (a connector may use a listing ID again). Authorization rewinds its whole
+/// source and kind: zero.
+pub(super) type Read = (String, SyncKind, u64);
+
+/// What a rejection of `envelope` rewinds: nothing, for content.
+pub(super) fn rewound_read(envelope: &PreparedEnvelope) -> Option<Read> {
+    let first = match &envelope.payload {
+        EnvelopePayload::Content(_) => return None,
+        EnvelopePayload::Permissions(_) | EnvelopePayload::Members(_) => 0,
+        EnvelopePayload::Reconcile(p) => envelope.sequence.saturating_sub(p.part.into()),
+    };
+    Some((envelope.source_id.clone(), envelope.kind, first))
+}
+
+/// Why an envelope of `kind` is rejected with another one of its read.
+fn rewind_reason(kind: SyncKind) -> &'static str {
+    if kind.is_authorization() {
+        "authorization_rewind_required"
+    } else {
+        "listing_rewind_required"
+    }
+}
+
+/// Whether `envelope` belongs to a read that a rejection rewinds: a
+/// replacement, of a newer rejection generation, is spared.
+fn rewound(rewinding: &BTreeMap<Read, u32>, envelope: &PreparedEnvelope) -> bool {
+    rewound_read(envelope)
+        .and_then(|read| rewinding.get(&read))
         .is_some_and(|generation| envelope.rejection_generation <= *generation)
 }
 
-/// The newest rejection generation of each source and kind of `candidates`
-/// that a marker rejected: an authorization envelope of no newer generation
-/// was prepared on a rewound cursor.
+/// What the markers of the sources and kinds of `candidates` rejected.
 #[derive(Debug)]
 pub(super) struct RejectionFences {
+    /// The newest rejection generation of each source and kind: an authorization
+    /// envelope of no newer generation was prepared on a rewound cursor.
     by_kind: BTreeMap<(String, SyncKind), u32>,
+    /// The sequence and rejection generation of each listing part, by source: a
+    /// later part of its listing, of no newer generation, belongs to a read
+    /// that was rejected.
+    listings: BTreeMap<String, Vec<(u64, u32)>>,
 }
 impl RejectionFences {
     pub(super) fn new(candidates: &[PreparedEnvelope], markers: &[RejectionMarker]) -> Self {
@@ -217,21 +251,36 @@ impl RejectionFences {
             .map(|e| (e.source_id.clone(), e.kind))
             .collect();
         let mut by_kind = BTreeMap::<_, u32>::new();
+        let mut listings = BTreeMap::<_, Vec<_>>::new();
         for marker in markers {
             let key = (marker.source_id.clone(), marker.kind);
             if wanted.contains(&key) {
+                if marker.kind == SyncKind::Reconcile {
+                    listings
+                        .entry(marker.source_id.clone())
+                        .or_default()
+                        .push((marker.sequence, marker.rejection_generation));
+                }
                 let fence = by_kind.entry(key).or_default();
                 *fence = (*fence).max(marker.rejection_generation);
             }
         }
-        Self { by_kind }
+        Self { by_kind, listings }
     }
     pub(super) fn refusal(&self, envelope: &PreparedEnvelope) -> Option<&'static str> {
-        let fence = self
-            .by_kind
-            .get(&(envelope.source_id.clone(), envelope.kind))?;
-        (envelope.kind.is_authorization() && envelope.rejection_generation <= *fence)
-            .then_some("authorization_rewind_required")
+        let (source, kind, first) = rewound_read(envelope)?;
+        let refused = if kind.is_authorization() {
+            *self.by_kind.get(&(source, kind))? >= envelope.rejection_generation
+        } else {
+            self.listings
+                .get(&source)?
+                .iter()
+                .any(|(sequence, generation)| {
+                    (first..envelope.sequence).contains(sequence)
+                        && envelope.rejection_generation <= *generation
+                })
+        };
+        refused.then_some(rewind_reason(kind))
     }
 }
 
@@ -371,30 +420,27 @@ async fn accept_envelopes(
     current_policy: &PolicyArtifact,
     markers: &RejectionFences,
     envelopes: Vec<PreparedEnvelope>,
-) -> Result<(
-    Vec<PreparedEnvelope>,
-    Vec<String>,
-    BTreeMap<(String, SyncKind), u32>,
-)> {
+) -> Result<(Vec<PreparedEnvelope>, Vec<String>, BTreeMap<Read, u32>)> {
     let mut rejected = head.rejected_envelope_ids.clone();
     let mut accepted = Vec::new();
-    // The sources and authorization kinds with an envelope rejected in this
-    // pass, with the newest rejection generation rejected.
+    // The reads with an envelope rejected in this pass, with the newest
+    // rejection generation rejected.
     let mut rewinding = BTreeMap::new();
     for envelope in envelopes {
         // An authorization envelope that follows a rejected one of its source
         // and kind was prepared on the cursor the rejected one moved, or is a
-        // later part of its read: it is rejected and read again.
+        // later part of its read, as a later part of a listing is: it is
+        // rejected and read again.
         let reason = if rewound(&rewinding, &envelope) {
-            Some("authorization_rewind_required")
+            Some(rewind_reason(envelope.kind))
         } else {
             refusal(config, head, current_policy, markers, &envelope).await?
         };
         if let Some(reason) = reason {
             crate::apply::reject(config, &envelope, reason, &mut rejected).await?;
-            if envelope.kind.is_authorization() {
+            if let Some(read) = rewound_read(&envelope) {
                 let generation = rewinding
-                    .entry((envelope.source_id.clone(), envelope.kind))
+                    .entry(read)
                     .or_insert(envelope.rejection_generation);
                 *generation = (*generation).max(envelope.rejection_generation);
             }
@@ -1067,12 +1113,16 @@ mod fences_tests {
 
     #[test]
     fn acceptance_fences_preserve_kind_and_generation_boundaries() {
-        for (kind, generation, expected) in [
-            ("content", 0, None),
-            ("permissions", 3, Some("authorization_rewind_required")),
-            ("permissions", 4, None),
-            ("members", 3, Some("authorization_rewind_required")),
-            ("reconcile", 0, None),
+        // The fixture listing is part 1, of sequence 3: its part 0 is sequence 2.
+        for (kind, generation, rejected, expected) in [
+            ("content", 0, 1, None),
+            ("permissions", 3, 1, Some("authorization_rewind_required")),
+            ("permissions", 4, 1, None),
+            ("members", 3, 1, Some("authorization_rewind_required")),
+            ("reconcile", 0, 1, None),
+            ("reconcile", 3, 2, Some("listing_rewind_required")),
+            ("reconcile", 4, 2, None),
+            ("reconcile", 0, 4, None),
         ] {
             let mut envelope = envelope(kind);
             envelope.rejection_generation = generation;
@@ -1081,14 +1131,18 @@ mod fences_tests {
                 envelope_id: "env-00000000000000000000000000000001".into(),
                 source_id: "source".into(),
                 kind: envelope.kind,
-                sequence: 1,
+                sequence: rejected,
                 rejection_generation: 3,
                 start_cursor: None,
                 reason: "fixture".into(),
             };
             let candidates = std::slice::from_ref(&envelope);
             let fences = RejectionFences::new(candidates, std::slice::from_ref(&marker));
-            assert_eq!(fences.refusal(&envelope), expected, "{kind}/{generation}");
+            assert_eq!(
+                fences.refusal(&envelope),
+                expected,
+                "{kind}/{generation}/{rejected}"
+            );
             marker.source_id = "other".into();
             let unrelated = RejectionFences::new(candidates, &[marker]);
             assert_eq!(unrelated.refusal(&envelope), None);

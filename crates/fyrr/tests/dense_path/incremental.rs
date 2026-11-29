@@ -8012,3 +8012,187 @@ async fn incremental_a_late_part_of_a_rejected_members_read_spares_its_replaceme
         "replacement (applied, rejected): {states:?}"
     );
 }
+
+/// The listing envelopes of the fixture source with their paths, in sequence order.
+async fn listing_envelopes(config: &Path) -> Vec<(object_store::path::Path, PreparedEnvelope)> {
+    let mut found: Vec<_> = envelopes(config)
+        .await
+        .into_iter()
+        .filter(|(_, e)| e.source_id == "incremental" && e.kind == SyncKind::Reconcile)
+        .collect();
+    found.sort_by_key(|(_, e)| e.sequence);
+    found
+}
+
+/// A listing of `parts`, the last of them complete, that names `a` alone.
+fn list_a_in_parts(worker: &Path, root: &Path, epoch: u64, parts: usize) {
+    let listing: Vec<_> = (0..parts)
+        .map(|part| {
+            let last = part + 1 == parts;
+            json!({"last":last,"complete":last,"roots":if part == 0 { vec!["a"] } else { vec![] }})
+        })
+        .collect();
+    input(root, json!({"epoch":epoch,"listing":listing}));
+    worker_sync(worker, &["incremental", "--kind", "reconcile"]);
+}
+
+/// A listing with a part over age, the first, a middle or the last one, is
+/// rejected whole in one commit and deletes nothing. A newer listing of the
+/// source that waits beside it, the content and the permissions are applied,
+/// and the replacement of the rejected listing deletes what it does not name.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_is_rejected_whole_when_one_of_its_parts_is_on_storage() {
+    use futures::TryStreamExt;
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    for (at, epoch) in [(0, 10), (1, 20), (2, 30)] {
+        let known = listing_envelopes(&worker).await.len();
+        list_a_in_parts(&worker, &root, epoch, 3);
+        let parts: Vec<_> = listing_envelopes(&worker).await.split_off(known);
+        assert_eq!(parts.len(), 3);
+        age(&worker, &parts[at].1.envelope_id, 4).await;
+        // One listing more waits, whole, and content and permissions beside it.
+        let revision = format!("r{epoch}");
+        input(
+            &root,
+            json!({"epoch":epoch + 1,
+                "listing":[{"last":true,"complete":true,"roots":["a","b"]}],
+                "content":[[doc("a",&revision,"fixture document 0")]],
+                "permissions":[[{"id":"b","revision":format!("p{epoch}"),"readers":["grp:group"]}]]}),
+        );
+        for kind in ["reconcile", "content", "permissions"] {
+            worker_sync(&worker, &["incremental", "--kind", kind]);
+        }
+        let beside: Vec<_> = pending_envelopes(&worker)
+            .await
+            .into_iter()
+            .map(|e| e.envelope_id)
+            .filter(|id| parts.iter().all(|(_, part)| part.envelope_id != *id))
+            .collect();
+        assert!(beside.len() >= 3, "{beside:?}");
+        publish(&commit);
+        for (_, part) in &parts {
+            assert_eq!(
+                resolved(&commit, &part.envelope_id).await,
+                (false, true),
+                "part {at} over age: {part:?}"
+            );
+        }
+        for id in &beside {
+            assert_eq!(resolved(&commit, id).await, (true, false), "{id}");
+        }
+        assert_eq!(source_roots(&worker, "incremental").await, ["a", "b"]);
+        // All parts in the same publication.
+        let loaded = fyrr_core::config::load(&worker).unwrap();
+        let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let served = publication(&commit).await.0.content.unwrap().manifest;
+        let manifests: Vec<_> =
+            fyrr_reader::storage::manifest_chain(store, namespace, Some(served))
+                .try_collect()
+                .await
+                .unwrap();
+        assert!(
+            manifests.iter().any(|manifest| parts
+                .iter()
+                .all(|(_, part)| manifest.rejected_envelope_ids.contains(&part.envelope_id))),
+            "part {at} over age"
+        );
+        // The worker reads again from where the listing started: the cursor of
+        // its first part, in a newer generation, and that listing is applied.
+        let known = listing_envelopes(&worker).await.len();
+        list_a_in_parts(&worker, &root, epoch + 2, 2);
+        let replacement: Vec<_> = listing_envelopes(&worker).await.split_off(known);
+        assert_eq!(replacement.len(), 2);
+        assert_eq!(
+            replacement[0].1.cursor.start, parts[0].1.cursor.start,
+            "part {at} over age"
+        );
+        assert!(
+            replacement[0].1.rejection_generation > parts[0].1.rejection_generation,
+            "part {at} over age"
+        );
+        publish(&commit);
+        for (_, part) in &replacement {
+            assert_eq!(resolved(&commit, &part.envelope_id).await, (true, false));
+        }
+        assert_eq!(source_roots(&worker, "incremental").await, ["a"]);
+        // `b` is back for the next listing.
+        input(
+            &root,
+            json!({"epoch":epoch + 3,"content":[[doc("b",&revision,"fixture document 1")]]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        publish(&commit);
+        assert_eq!(source_roots(&worker, "incremental").await, ["a", "b"]);
+    }
+}
+
+/// The last part of a listing lands after the commit that rejected its first one
+/// for its age, when `replaced` after the replacement listing too: it is refused
+/// and deletes nothing, and the replacement is applied.
+async fn late_listing_part(replaced: bool) {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    list_a_in_parts(&worker, &root, 2, 2);
+    let parts = listing_envelopes(&worker).await;
+    assert_eq!(parts.len(), 2);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (late_path, late) = parts[1].clone();
+    let late_bytes = store.get(&late_path).await.unwrap().bytes().await.unwrap();
+    store.delete(&late_path).await.unwrap();
+    age(&worker, &parts[0].1.envelope_id, 4).await;
+    publish(&commit);
+    assert_eq!(
+        resolved(&commit, &parts[0].1.envelope_id).await,
+        (false, true)
+    );
+    let replace = async || {
+        input(
+            &root,
+            json!({"epoch":3,"listing":[{"last":true,"complete":true,"roots":["a","b"]}]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "reconcile"]);
+        listing_envelopes(&worker).await.pop().unwrap().1
+    };
+    let mut replacement = None;
+    if replaced {
+        replacement = Some(replace().await);
+    }
+    store.put(&late_path, late_bytes.into()).await.unwrap();
+    publish(&commit);
+    assert_eq!(
+        resolved(&commit, &late.envelope_id).await,
+        (false, true),
+        "late part"
+    );
+    assert_eq!(source_roots(&worker, "incremental").await, ["a", "b"]);
+    let replacement = match replacement {
+        Some(replacement) => replacement,
+        None => {
+            let replacement = replace().await;
+            publish(&commit);
+            replacement
+        }
+    };
+    assert!(replacement.rejection_generation > late.rejection_generation);
+    assert_eq!(
+        resolved(&commit, &replacement.envelope_id).await,
+        (true, false),
+        "replacement"
+    );
+    assert_eq!(source_roots(&worker, "incremental").await, ["a", "b"]);
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_late_part_of_a_rejected_listing_deletes_nothing_on_storage() {
+    late_listing_part(false).await;
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_late_part_of_a_rejected_listing_spares_its_replacement_on_storage() {
+    late_listing_part(true).await;
+}

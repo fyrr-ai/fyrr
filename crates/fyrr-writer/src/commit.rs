@@ -1398,11 +1398,19 @@ async fn commit_group_with_rejections(
             break;
         }
         // A permission read is published whole: its oldest unpublished read,
-        // the parts and the envelope that ends it, is one unit of the group.
-        let unit = if kind == SyncKind::Permissions {
-            read_of(&pending, &pending[position].source_id)
-        } else {
-            vec![pending[position].envelope_id.clone()]
+        // the parts and the envelope that ends it, is one unit of the group. The
+        // parts of a listing are judged together the same way.
+        let unit = match kind {
+            SyncKind::Permissions => read_of(&pending, &pending[position].source_id),
+            SyncKind::Reconcile => {
+                let listing = group::rewound_read(&pending[position]);
+                pending
+                    .iter()
+                    .filter(|e| group::rewound_read(e) == listing)
+                    .map(|e| e.envelope_id.clone())
+                    .collect()
+            }
+            _ => vec![pending[position].envelope_id.clone()],
         };
         let (mut next_rows, mut next_bytes, mut over) = (0u64, 0u64, false);
         for envelope in pending
