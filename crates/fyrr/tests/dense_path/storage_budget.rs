@@ -1056,10 +1056,14 @@ async fn revoke_binds_a_request_two_intervals_later_while_the_version_check_wait
     let published = std::time::Instant::now();
     loop {
         let late = published.elapsed() >= 2 * INTERVAL;
-        let (_, hits) = served(&mut client).unwrap();
-        if late {
-            assert!(!reads(&hits, "allowed") && reads(&hits, "denied"), "{hits}");
-            break;
+        match served(&mut client) {
+            Ok((_, hits)) if late => {
+                assert!(!reads(&hits, "allowed") && reads(&hits, "denied"), "{hits}");
+                break;
+            }
+            Ok(_) => {}
+            // The request that meets the new head answers nothing.
+            Err(code) => assert_eq!(code, "authorization_unavailable"),
         }
         std::thread::sleep(Duration::from_millis(100));
     }
