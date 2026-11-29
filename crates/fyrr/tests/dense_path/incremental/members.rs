@@ -624,9 +624,9 @@ async fn input_objects(config: &Path) -> BTreeSet<String> {
     found
 }
 
-/// The keys of the objects that the published identity is built from, and its
-/// generation.
-async fn named(config: &Path) -> (BTreeSet<String>, u64) {
+/// The keys of the objects that the published identity is built from, and the
+/// head that names it.
+async fn named(config: &Path) -> (BTreeSet<String>, ServingHead) {
     let loaded = fyrr_core::config::load(config).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let head = fyrr_reader::storage::optional_head(&loaded.config)
@@ -638,7 +638,7 @@ async fn named(config: &Path) -> (BTreeSet<String>, u64) {
             .await
             .unwrap();
     let objects = identity.inputs.into_iter().map(|i| i.object).collect();
-    (objects, head.identity.generation)
+    (objects, head)
 }
 
 /// A storage that refuses every PUT of an object whose key holds `part`.
@@ -659,12 +659,24 @@ fn refusing(
     (config, proxy)
 }
 
+/// Deletes `objects`, as a delete does that lands after its sender's lease.
+async fn delete(config: &Path, objects: &BTreeSet<String>) {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    for object in objects {
+        store
+            .delete(&object_store::path::Path::from(format!("{ns}/{object}")))
+            .await
+            .unwrap();
+    }
+}
+
 /// What a dead worker, committer or directory import left is named by no later
-/// generation, which writes the same bytes under a key of its own: a late
-/// delete of what was left hits nothing that is served.
+/// holder of the lease, which writes the same bytes under a key of its own: a
+/// late delete of what was left hits nothing that is served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_generation_on_storage() {
+async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_holder_on_storage() {
     use crate::dense_path::identity::{applied, import, snapshot as directory, user};
     let (worker, commit, root) = published();
     let loaded = fyrr_core::config::load(&commit).unwrap();
@@ -718,7 +730,7 @@ async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_generation_
         .into_iter()
         .filter(|object| !before.contains(object) && !waiting.contains(object))
         .collect();
-    let generation = named(&commit).await.1;
+    let epoch = named(&commit).await.1.lease.unwrap().epoch;
     // Another identity generation is published before they are done again.
     for snapshot in [&other, &imported] {
         applied(&commit, &root, snapshot);
@@ -731,9 +743,9 @@ async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_generation_
     assert_eq!(
         (
             of("members/incremental-"),
-            of(&format!("members/{}-", generation + 1)),
-            of(&format!("grants/{}-", generation + 1)),
-            of(&format!("directory/{}-", generation + 1)),
+            of(&format!("members/{}-", epoch - 2)),
+            of(&format!("grants/{}-", epoch - 1)),
+            of(&format!("directory/{epoch}-")),
             dead.len(),
         ),
         (1, 1, 1, 1, 4),
@@ -746,18 +758,12 @@ async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_generation_
     assert_eq!(
         keys,
         BTreeSet::from([
-            format!("directory/{}", generation + 2),
-            format!("grants/{}", generation + 3),
-            format!("members/{}", generation + 4),
+            format!("directory/{}", epoch + 2),
+            format!("grants/{}", epoch + 3),
+            format!("members/{}", epoch + 3),
         ])
     );
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    for object in &dead {
-        store
-            .delete(&object_store::path::Path::from(format!("{ns}/{object}")))
-            .await
-            .unwrap();
-    }
+    delete(&commit, &dead).await;
     imported.built_at = fyrr_core::clock::now();
     imported
         .users
@@ -765,6 +771,60 @@ async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_generation_
     applied(&commit, &root, &imported);
     publish(&commit);
     assert!(reads(&worker));
+    settled(&commit, &[]);
+}
+
+/// A snapshot that comes back after another replaced it is another object, also
+/// when no identity generation lies between them: the older holder's delete of
+/// what the other one replaced, landing late, hits nothing that is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_late_delete_hits_no_members_snapshot_that_came_back_on_storage() {
+    let (worker, commit, root) = published();
+    let mut published = Vec::new();
+    let mut replaced = BTreeSet::new();
+    for (epoch, group) in [(2, "one"), (3, "two"), (2, "one")] {
+        // A group without members: the inputs change, and nothing they grant.
+        let mut value = snapshot(epoch, true);
+        value["members"][2]["groups"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":group,"members":[]}));
+        input(&root, value);
+        read_ok(&worker);
+        publish(&commit);
+        let (objects, head) = named(&commit).await;
+        let [object] = objects.into_iter().collect::<Vec<_>>().try_into().unwrap();
+        // What the holder that published the second snapshot finds superseded.
+        if published.len() == 1 {
+            replaced = input_objects(&commit).await;
+            assert!(replaced.remove(&object));
+        }
+        published.push((
+            object,
+            head.identity.generation,
+            head.lease.unwrap().epoch.to_string(),
+        ));
+    }
+    let of = |at: usize| {
+        let (object, generation, epoch) = &published[at];
+        let (number, hash) = object
+            .strip_prefix("members/")
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        assert_eq!(number, epoch, "{published:?}");
+        (hash, generation)
+    };
+    assert_eq!(of(0), of(2), "{published:?}");
+    assert_eq!(of(1).1, of(2).1, "{published:?}");
+    assert!(replaced.contains(&published[0].0), "{replaced:?}");
+    delete(&commit, &replaced).await;
+    assert!(reads(&worker));
+    input(&root, snapshot(4, false));
+    read_ok(&worker);
+    publish(&commit);
+    assert!(!reads(&worker));
     settled(&commit, &[]);
 }
 
@@ -780,7 +840,8 @@ async fn incremental_a_waiting_members_snapshot_keeps_its_object_on_storage() {
     input(&root, snapshot(1, true));
     read_ok(&worker);
     assert!(publish(&commit)["publication_id"].is_null());
-    let first = (named(&commit).await, input_objects(&worker).await);
+    let (objects, first) = named(&commit).await;
+    let stored = input_objects(&worker).await;
     let writes = observed_writes(&commit, 2);
     assert!(writes.is_empty(), "an idle commit wrote {writes:?}");
     initial(&root);
@@ -790,6 +851,9 @@ async fn incremental_a_waiting_members_snapshot_keeps_its_object_on_storage() {
     );
     publish(&commit);
     assert!(reads(&worker));
-    assert_eq!((named(&commit).await, input_objects(&worker).await), first);
+    let (named, last) = named(&commit).await;
+    assert!(last.lease.unwrap().epoch > first.lease.unwrap().epoch);
+    assert_eq!((named, last.identity), (objects, first.identity));
+    assert_eq!(input_objects(&worker).await, stored);
     settled(&commit, &[]);
 }

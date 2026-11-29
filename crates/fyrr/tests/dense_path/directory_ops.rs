@@ -488,12 +488,12 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
     let later = scim_state(&commit).await;
     assert_eq!(later.digest, empty.digest);
     assert_ne!(later.object, empty.object);
+    let epoch = state(&commit).await.lease.unwrap().epoch;
     assert!(
-        later.object.starts_with(&format!(
-            "directory/state-{}-",
-            state(&commit).await.identity.generation
-        )),
-        "{}",
+        later
+            .object
+            .starts_with(&format!("directory/state-{epoch}-")),
+        "{epoch}: {}",
         later.object
     );
     drop(client);

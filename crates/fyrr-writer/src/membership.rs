@@ -17,12 +17,17 @@ use fyrr_reader::storage::{
 use object_store::{ObjectStore, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// `epoch` is that of the namespace lease the caller holds, which is in the keys
+/// of the objects written here: the epoch grows with every holder, so a delete
+/// that an older one sent cannot hit them, whenever it lands. The identity's own
+/// generation does not: a change of the inputs alone leaves it where it is.
 pub async fn build(
     config: &Config,
     current: &IdentityArtifact,
     policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
     mut configured: IdentityArtifact,
+    epoch: u64,
 ) -> Result<IdentityArtifact> {
     let (store, root) = namespace_store(config)?;
     let mut inputs = current.inputs.clone();
@@ -51,7 +56,7 @@ pub async fn build(
                     envelope,
                     payload,
                     &inputs,
-                    configured.generation,
+                    epoch,
                 )
                 .await?;
                 inputs
@@ -59,15 +64,9 @@ pub async fn build(
                 inputs.push(input);
             }
             EnvelopePayload::Permissions(payload) if !payload.container_grants.is_empty() => {
-                let input = permission_input(
-                    store.as_ref(),
-                    &root,
-                    envelope,
-                    payload,
-                    &inputs,
-                    configured.generation,
-                )
-                .await?;
+                let input =
+                    permission_input(store.as_ref(), &root, envelope, payload, &inputs, epoch)
+                        .await?;
                 inputs.retain(|i| i.id != input.id);
                 inputs.push(input);
             }
@@ -162,10 +161,8 @@ pub async fn build(
     Ok(configured)
 }
 
-/// `generation` is the one after the published identity's, which is in the key
-/// of a joined snapshot: a late delete of an older generation's object cannot
-/// hit it. A snapshot that `inputs` hold keeps its object, so one that waits for
-/// the first content changes no identity at each commit.
+/// A snapshot that `inputs` hold keeps its object, so one that waits for the
+/// first content changes no identity at each commit.
 #[allow(clippy::too_many_arguments)]
 async fn member_input(
     config: &Config,
@@ -175,7 +172,7 @@ async fn member_input(
     envelope: &PreparedEnvelope,
     payload: &MembersPayload,
     inputs: &[IdentityInput],
-    generation: u64,
+    epoch: u64,
 ) -> Result<IdentityInput> {
     let input = |object, digest| IdentityInput {
         kind: IdentityInputKind::Source,
@@ -253,7 +250,7 @@ async fn member_input(
     {
         return Ok(input(held.object.clone(), hash));
     }
-    let object = format!("members/{generation}-{}.json", &hash[7..]);
+    let object = format!("members/{epoch}-{}.json", &hash[7..]);
     crate::secrets::put(
         config,
         store,
@@ -270,7 +267,7 @@ async fn permission_input(
     envelope: &PreparedEnvelope,
     payload: &PermissionsPayload,
     inputs: &[IdentityInput],
-    generation: u64,
+    epoch: u64,
 ) -> Result<IdentityInput> {
     let id = format!("permissions:{}", envelope.source_id);
     let mut grants = BTreeMap::new();
@@ -295,8 +292,7 @@ async fn permission_input(
     };
     p.documents.clear();
     p.container_grants = grants.into_values().collect();
-    let pointer =
-        crate::prepare::put_generation(store, root, "grants", generation, &snapshot).await?;
+    let pointer = crate::prepare::put_generation(store, root, "grants", epoch, &snapshot).await?;
     Ok(IdentityInput {
         kind: IdentityInputKind::Source,
         id,
