@@ -1158,11 +1158,8 @@ pub(crate) async fn verify_history(config: &Config, head: &ServingHead) -> Resul
         root,
         head.content.as_ref().map(|p| p.manifest.clone()),
     );
-    within_step(config, async {
-        while chain.try_next().await?.is_some() {}
-        Ok(())
-    })
-    .await
+    while chain.try_next().await?.is_some() {}
+    Ok(())
 }
 
 /// Delete the publication manifests and envelope checkpoints that no retained

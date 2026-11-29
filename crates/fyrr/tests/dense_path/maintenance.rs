@@ -968,44 +968,6 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
 
     // Past the window, but not past the age the envelopes are kept for.
     fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
-    // The walk of the whole history has the limit of a step. Only that walk
-    // reads the oldest manifest, and its first read outlasts the limit.
-    let oldest_manifest = format!("/{} ", path(&chain.last().unwrap().publication_id));
-    let held = AtomicBool::new(false);
-    let hook: corrections::BoundaryHook = Arc::new(move |request, _, after| {
-        if !after
-            && request.starts_with("GET ")
-            && request.contains(&oldest_manifest)
-            && !held.swap(true, Ordering::SeqCst)
-        {
-            std::thread::sleep(Duration::from_secs(20));
-        }
-        false
-    });
-    let (endpoint, guard) = corrections::proxy_at_boundary(
-        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
-        Arc::new(AtomicBool::new(false)),
-        hook,
-    );
-    let slow = proxied(&commit, &endpoint);
-    let mut text = std::fs::read_to_string(&slow).unwrap();
-    text.push_str("\n[writer.maintenance]\nstep_max_duration='5s'\n");
-    std::fs::write(&slow, text).unwrap();
-    let stopped = host_command(&slow)
-        .args(["writer", "maintain"])
-        .output()
-        .unwrap();
-    drop(guard);
-    let stderr = String::from_utf8_lossy(&stopped.stderr);
-    assert!(
-        !stopped.status.success() && stderr.contains("maintenance_step_deadline"),
-        "{} {stderr}",
-        stopped.status
-    );
-    for manifest in &chain {
-        store.head(&path(&manifest.publication_id)).await.unwrap();
-    }
-    // The next run walks the history again and deletes what the window lets go.
     command(&commit, &["writer", "maintain"]);
     command(&commit, &["writer", "maintain"]);
     // Every maintenance step publishes, so those manifests are retained.
