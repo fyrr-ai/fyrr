@@ -492,3 +492,67 @@ async fn namespaces_are_listed_in_name_order_within_every_prefix_up_to_the_limit
         StorageError::TooManyNamespaces
     );
 }
+
+/// fyrr takes the prefix of an S3 `storage.uri` as `object_store` spells it;
+/// Lance takes the path of the dataset's URI as `url` parses it and
+/// `object_store` decodes it (`ObjectStoreProvider::extract_path`). The
+/// configuration accepts exactly the prefixes both read as the same key; its
+/// pattern copies the rules of both crates, and either can change them.
+#[test]
+fn the_configuration_accepts_an_s3_prefix_both_parsers_read_alike() {
+    let mut segments: Vec<String> = (0..=0x7f_u8)
+        .map(char::from)
+        .flat_map(|c| {
+            [
+                format!("{c}"),
+                format!("{c}x"),
+                format!("x{c}"),
+                format!("x{c}x"),
+            ]
+        })
+        .collect();
+    for segment in [
+        "", ".", "..", "...", "....", ".x", "x.", "..x", "x..", ". ", " .", "x/", "/x", "x//x",
+        "%", "%2", "%2e", "%2E%2e", ".%2e", "%2f", "%41", "%20", "%zz", "%25", "%ff", "%C5%BE",
+        "ü", "xžx", "中文", "e\u{301}", "\u{a0}", "\u{85}", "\u{feff}", "\u{ff0f}", "😀",
+    ] {
+        segments.push(segment.to_owned());
+    }
+    let mut loaded = fyrr_core::config::parse(concat!(
+        "[namespace]\nname='acme'\n",
+        "[storage]\nuri='s3://prefixes'\n",
+        "[embedding]\nendpoint='https://embed.invalid'\n",
+    ))
+    .unwrap();
+    let mut wrong = Vec::new();
+    for segment in &segments {
+        for prefix in [
+            segment.clone(),
+            format!("{segment}/x"),
+            format!("x/{segment}"),
+            format!("x/{segment}/x"),
+            format!("{segment}/"),
+            format!("{segment}//"),
+            format!("x/{segment}///"),
+        ] {
+            loaded.config.storage.uri = format!("s3://prefixes/{prefix}");
+            let accepts = !loaded
+                .validate()
+                .iter()
+                .any(|issue| issue.to_string().starts_with("error: storage.uri"));
+            let ours = Path::from(prefix.as_str())
+                .join("namespaces")
+                .join("acme")
+                .join("dataset.lance");
+            let lances = url::Url::parse(&dataset_uri(&loaded.config))
+                .ok()
+                .and_then(|uri| Path::from_url_path(uri.path()).ok());
+            if accepts != (lances.as_ref() == Some(&ours)) {
+                wrong.push(format!(
+                    "{prefix:?}: accepts {accepts}, {ours:?}, {lances:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
