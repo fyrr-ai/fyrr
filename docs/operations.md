@@ -304,8 +304,7 @@ nothing is lost but the time of the rescan. A connector that replays an old log
 can bring a deleted document back; under `permissions = "sync"` it is hidden
 until a permissions read names its readers
 ([Deletes and returns](connectors/authoring.md#deletes-and-returns)). Until the
-next read, the source's
-content waits.
+next read, the source's content waits.
 
 A lost listing cursor heals itself the same way, at the next listing: what the
 lost cursor confirmed and no publication applied deletes nothing, and the new

@@ -541,11 +541,13 @@ pub async fn reconcile(
         previous = before.previous;
     }
     let mut scan = dataset.scan();
-    scan.project(&["root_id", "source_revision", "metadata_json", "readers"])
+    scan.project(&["source_id", "root_id", "metadata_json"])
         .map_err(|_| WriterError::ListingInvalid)?
-        .filter(&format!("source_id = {}", sql(&envelope.source_id)))
+        .filter(&crate::source::rows_filter(&envelope.source_id))
         .map_err(|_| WriterError::ListingInvalid)?;
     // Listing necessarily visits all IDs, but projects no text/vector and bounds the delete output.
+    // Of the markers only a purged document's holds rights that a delete ends: a permissions
+    // read may name a document before its first content.
     let mut stream = scan
         .try_into_stream()
         .await
@@ -562,6 +564,8 @@ pub async fn reconcile(
             let root = strings(&batch, "root_id")?.value(row);
             let current = state(&batch, row)?;
             if !current.deleted
+                && (current.content_purged
+                    || strings(&batch, "source_id")?.value(row) == envelope.source_id)
                 && current.publication_sequence <= listing.watermark
                 && !present.contains(root)
                 && !pending.contains(root)

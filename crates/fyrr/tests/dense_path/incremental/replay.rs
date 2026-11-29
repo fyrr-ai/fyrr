@@ -332,6 +332,9 @@ async fn incremental_a_delete_ends_the_rights_published_before_it_on_storage() {
             None,
             "its text is purged"
         );
+        // Its marker holds the grant; the document does not come back.
+        run.permissions(named([PURGED], "p3", &["grp:group"]));
+        publish(&run.commit);
         // A permissions read and the delete wait for one commit.
         run.permissions(named([SYNCED, STATED], "p3", &["grp:group"]));
         run.gone(gone, &DOCUMENTS);
@@ -342,11 +345,6 @@ async fn incremental_a_delete_ends_the_rights_published_before_it_on_storage() {
         publish(&run.commit);
         run.content(json!([delete(NEVER_NAMED)]));
         publish(&run.commit);
-        if gone == Gone::Listing {
-            // A listing leaves the marker of a purged document as it is.
-            run.content(json!([delete(PURGED)]));
-            publish(&run.commit);
-        }
         run.content(contents(6));
         run.hidden("the return").await;
         let rows = run.rows().await;
@@ -518,4 +516,182 @@ async fn incremental_a_returned_document_purged_before_its_rights_is_read_again_
     run.run(&["content"], true);
     publish(&run.commit);
     assert_eq!(served(&run.rows().await, SYNCED).unwrap().len(), 1);
+}
+
+/// How the text of a document was purged before the permissions read that its
+/// marker holds.
+#[derive(Clone, Copy, Debug)]
+enum Purged {
+    /// A permissions read took its readers.
+    Revoked,
+    /// It returned after a delete and waited for its readers.
+    Returned,
+}
+
+/// `SYNCED` and `STATED` are purged and their markers hold a reader.
+async fn purged(how: Purged) -> Run {
+    const BOTH: [&str; 2] = [SYNCED, STATED];
+    let mut run = Run::new(true);
+    run.content(json!([content(SYNCED, 5), content(STATED, 5)]));
+    run.permissions(named(BOTH, "p1", &["grp:group"]));
+    publish(&run.commit);
+    match how {
+        Purged::Revoked => run.permissions(named(BOTH, "p2", &[])),
+        Purged::Returned => {
+            run.gone(Gone::Listing, &BOTH);
+            publish(&run.commit);
+            run.content(json!([content(SYNCED, 6), content(STATED, 6)]));
+        }
+    }
+    publish(&run.commit);
+    for id in BOTH {
+        assert_eq!(served(&run.rows().await, id), Some(Vec::new()), "{id}");
+    }
+    command(&run.commit, &["writer", "maintain"]);
+    run.permissions(named(BOTH, "p3", &["grp:group"]));
+    publish(&run.commit);
+    assert!(
+        roots(&run.rows().await).is_empty(),
+        "granted, not read again"
+    );
+    run
+}
+
+/// A delete of a document whose text is purged ends the rights its marker holds,
+/// also by a listing, and the marker is as that of any deleted document.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_purged_document_that_is_gone_returns_hidden_on_storage() {
+    for (how, gone, again) in [
+        (Purged::Revoked, Gone::Log, Return),
+        (Purged::Revoked, Gone::Listing, Return),
+        (Purged::Revoked, Gone::Listing, Full),
+        (Purged::Returned, Gone::Listing, Full),
+        (Purged::Revoked, Gone::Listing, Copied),
+    ] {
+        let mut run = purged(how).await;
+        let case = format!("{how:?} {gone:?} {again:?}");
+        run.gone(gone, &[SYNCED]);
+        publish(&run.commit);
+        // Maintenance and the next listing leave the marker of a deleted document.
+        command(&run.commit, &["writer", "maintain"]);
+        run.gone(Gone::Listing, &[SYNCED]);
+        publish(&run.commit);
+        command(&run.commit, &["writer", "verify"]);
+        match again {
+            Return => run.content(json!([content(SYNCED, 7), content(STATED, 7)])),
+            Full => {
+                run.input(json!({}));
+                run.run(&["content"], true);
+            }
+            Copied => {
+                let to = super::super::namespace_copy::elsewhere(&run.worker, "copy", None);
+                super::super::namespace_copy::copied(&run.worker, &to);
+                run.worker.clone_from(&to);
+                run.commit = to;
+                run.content(None);
+            }
+            other => unreachable!("{other:?}"),
+        }
+        publish(&run.commit);
+        let rows = run.rows().await;
+        assert_eq!(served(&rows, SYNCED), Some(Vec::new()), "{case}");
+        // The listing names this one: the rights that its marker holds count.
+        assert_eq!(served(&rows, STATED).unwrap().len(), 1, "{case}");
+        run.permissions(named([SYNCED], "p3", &["grp:group"]));
+        publish(&run.commit);
+        let rows = run.rows().await;
+        assert_eq!(served(&rows, SYNCED).unwrap().len(), 1, "{case}");
+        command(&run.commit, &["writer", "verify"]);
+    }
+    // A purge of the source takes the marker too.
+    let mut run = purged(Purged::Revoked).await;
+    run.gone(Gone::Listing, &[SYNCED]);
+    publish(&run.commit);
+    let markers = fyrr_writer::apply::state_source("incremental");
+    assert_eq!(source_rows(&run.worker, &markers).await.num_rows(), 2);
+    command(
+        &run.commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    assert_eq!(source_rows(&run.worker, &markers).await.num_rows(), 0);
+}
+
+/// A permissions read that names a document before its first content is no purged
+/// document: a listing without it leaves its readers.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_ends_no_rights_of_a_document_not_read_yet_on_storage() {
+    let mut run = Run::new(true);
+    run.content(json!([doc("a", "r1", "fixture document 0")]));
+    run.permissions(named(["a", SYNCED], "p1", &["grp:group"]));
+    publish(&run.commit);
+    run.listing(&["a"]);
+    publish(&run.commit);
+    run.content(json!([content(SYNCED, 5)]));
+    publish(&run.commit);
+    assert_eq!(served(&run.rows().await, SYNCED).unwrap().len(), 1);
+}
+
+/// A listing ends the rights of purged documents in its bounded steps, and not of
+/// one that newer content followed after the listing was read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_ends_the_rights_of_purged_documents_in_steps_on_storage() {
+    use crate::dense_path::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    const GONE: [&str; 3] = [SYNCED, STATED, REVOKED_AFTER];
+    const NEWER: &str = REVOKED_BEFORE;
+    let mut run = Run::new(true);
+    run.content(GONE.iter().map(|id| content(id, 5)).collect::<Value>());
+    run.permissions(named(GONE, "p1", &["grp:group"]));
+    publish(&run.commit);
+    run.permissions(named(GONE, "p2", &[]));
+    publish(&run.commit);
+    command(&run.commit, &["writer", "maintain"]);
+    run.permissions(named(GONE, "p3", &["grp:group"]));
+    run.content(json!([content(NEWER, 5)]));
+    publish(&run.commit);
+    command(&run.commit, &["writer", "maintain"]);
+    assert!(roots(&run.rows().await).is_empty(), "purged");
+    let text = std::fs::read_to_string(&run.commit).unwrap();
+    let bounds = "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]";
+    std::fs::write(&run.commit, text.replace("[reader]", bounds)).unwrap();
+    // Content and its rights are published while the listing is read.
+    let (gate, hook) = RequestGate::new(|request, _, after| {
+        !after && request.starts_with("PUT ") && request.contains("/envelopes/")
+    });
+    let (endpoint, proxy) = proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    run.input(json!({"listing":[{"last":true,"complete":true,"roots":[]}]}));
+    let reading = proxied(&run.worker, &endpoint);
+    let listing = std::thread::spawn(move || {
+        worker_sync(&reading, &["incremental", "--kind", "reconcile"]);
+    });
+    gate.entered();
+    let mut change = content(NEWER, 6);
+    change["revision"] = json!("r2");
+    run.content(json!([change]));
+    publish(&run.commit);
+    run.permissions(named([NEWER], "p1", &["grp:group"]));
+    publish(&run.commit);
+    assert!(roots(&run.rows().await).is_empty(), "purged");
+    gate.release();
+    listing.join().unwrap();
+    drop((gate, proxy));
+    publish(&run.commit);
+    std::fs::write(&run.commit, text).unwrap();
+    let mut change = content(NEWER, 7);
+    change["revision"] = json!("r3");
+    run.content(json!([change]));
+    run.content(GONE.iter().map(|id| content(id, 6)).collect::<Value>());
+    publish(&run.commit);
+    let rows = run.rows().await;
+    for id in GONE {
+        assert_eq!(served(&rows, id), Some(Vec::new()), "{id}");
+    }
+    assert_eq!(served(&rows, NEWER).unwrap().len(), 1);
 }
