@@ -824,18 +824,7 @@ pub enum DenseElement {
     F32,
 }
 
-impl DenseMetric {
-    /// Whether this is the metric of a namespace that records none.
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-}
 impl DenseElement {
-    /// Whether this is the element type of a namespace that records none.
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
     /// Bytes of one stored element.
     pub fn bytes(self) -> u64 {
         match self {
