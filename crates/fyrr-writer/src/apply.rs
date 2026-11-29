@@ -499,7 +499,7 @@ pub async fn reconcile(
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     sequence: u64,
-    waiting: &[PreparedEnvelope],
+    waiting: Vec<PreparedEnvelope>,
 ) -> Result<(Vec<String>, Vec<serde_json::Value>, bool)> {
     let EnvelopePayload::Reconcile(listing) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
@@ -507,9 +507,9 @@ pub async fn reconcile(
     let mut pending = BTreeSet::new();
     for item in waiting {
         if item.source_id == envelope.source_id
-            && let EnvelopePayload::Content(p) = &item.payload
+            && let EnvelopePayload::Content(p) = item.payload
         {
-            pending.extend(p.documents.iter().map(|d| d.root_id.as_str()));
+            pending.extend(p.documents.into_iter().map(|d| d.root_id));
         }
     }
     // The parts of a listing are the links before its last one on the chain its

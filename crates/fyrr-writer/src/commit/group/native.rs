@@ -268,7 +268,7 @@ impl<'a> ContentWork<'a> {
                             continue;
                         }
                         let (keys, fragments, finished) =
-                            crate::apply::reconcile(config, ds, envelope, sequence, &waiting)
+                            crate::apply::reconcile(config, ds, envelope, sequence, waiting)
                                 .await?;
                         self.acl_changed |= !keys.is_empty();
                         apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
