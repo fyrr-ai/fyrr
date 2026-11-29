@@ -980,6 +980,41 @@ async fn incremental_read_only_namespace_publishes_a_revoke_and_refuses_content_
     assert_eq!(source_roots(&worker, "incremental").await, ["a", "b"]);
 }
 
+/// A permission read that takes the last reader off a row refuses the running
+/// session pinned to the publication before it (`row_acl_sequence`), although
+/// the identity did not change, until its next version check, up to 30 s later.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_row_revoke_refuses_the_session_pinned_before_it_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let mut client = super::tools::Mcp::open(&worker);
+    let fetch = json!({"source_id":"incremental","root_id":"a"});
+    let before = client.call("fetch", fetch.clone());
+    assert_eq!(
+        before["structuredContent"]["documents"][0]["root_id"], "a",
+        "{before}"
+    );
+    let (head, _) = publication(&commit).await;
+
+    input(
+        &root,
+        json!({"epoch":2,"permissions":[[{"id":"a","revision":"p2","readers":[]},{"id":"b","revision":"p1","readers":["grp:group"]}]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    publish(&commit);
+    let answer = client.call("fetch", fetch);
+    let (after, manifest) = publication(&commit).await;
+    assert_eq!(after.identity, head.identity);
+    let content = &answer["structuredContent"];
+    // A check that came due meanwhile has switched the session.
+    let switched = content["metadata"]["publication_id"] == manifest.publication_id;
+    assert!(
+        content["code"] == "authorization_unavailable" || switched,
+        "{answer}"
+    );
+}
+
 /// A member read that repeats the published snapshot writes no envelope and
 /// publishes nothing.
 #[tokio::test]

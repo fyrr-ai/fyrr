@@ -682,6 +682,71 @@ async fn a_namespace_report_reads_at_most_the_head_and_one_manifest() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Warming fills the files of the vector index, which the first query of a
+/// subject reads whole, before it asks storage for any other file: the last of
+/// them has arrived when the first other one is asked for. No request runs, and
+/// the HTTP reader admits no subject before one, so warming alone reads them.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn warming_fills_the_vector_index_files_before_the_others() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let text = format!(
+        "{}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nreaders=['usr:budget']\n",
+        std::fs::read_to_string(&config).unwrap()
+    );
+    std::fs::write(&config, &text).unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
+    success(&config, &["writer", "commit"]);
+    let (_, manifest) = super::coordination::publication(&config).await;
+    let vector = manifest
+        .indexes
+        .iter()
+        .find(|index| index.name == "vector_idx")
+        .map(|index| format!("dataset.lance/_indices/{}/", index.uuid))
+        .unwrap();
+
+    let seen = Seen::default();
+    let files = Arc::new(Mutex::new(Vec::new()));
+    let hook: BoundaryHook = {
+        let (observe, files) = (seen.hook(), files.clone());
+        Arc::new(move |request, body, after| {
+            if request.starts_with("GET ") {
+                files.lock().unwrap().push((request.to_owned(), after));
+            }
+            observe(request, body, after)
+        })
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    let observed_config = root.join("observed.toml");
+    std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
+    let mut reader =
+        super::http_mcp::Reader::start_appended(&observed_config, &root, |address, base| {
+            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+        })
+        .await;
+    seen.settle();
+    let files = files.lock().unwrap().clone();
+    let last = files
+        .iter()
+        .rposition(|(request, after)| *after && request.contains(&vector))
+        .unwrap();
+    // Opening the reader reads parts of the other indexes, never these files.
+    let other = files
+        .iter()
+        .position(|(request, _)| {
+            request.contains("/page_data.lance ") || request.contains("/dataset.lance/data/")
+        })
+        .unwrap();
+    assert!(last < other, "{files:#?}");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    reader.stop().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// `GET /v1/namespaces` is one delimited listing of `namespaces/`, 1 LIST
 /// request per 1,000 names, and nothing else: no head, no manifest.
 const LIST_REQUESTS: usize = 1;
@@ -929,6 +994,79 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
 
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     reader.stop().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A published revocation binds every request that starts two version check
+/// intervals later, also when no version check has read a head since: here the
+/// check waits for storage, and the request reads the head itself.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn revoke_binds_a_request_two_intervals_later_while_the_version_check_waits() {
+    use std::sync::atomic::Ordering;
+    let (config, root) = setup_on(Backend::Local);
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
+    success(&config, &["writer", "commit"]);
+
+    let seen = Seen::default();
+    let held = Arc::new(AtomicBool::new(false));
+    let (gate, hook) = super::corrections::RequestGate::new({
+        let held = held.clone();
+        move |request, _, after| {
+            !after && request.contains("/head.json ") && held.load(Ordering::SeqCst)
+        }
+    });
+    let observe = seen.hook();
+    let hook: BoundaryHook = Arc::new(move |request, body, after| {
+        observe(request, body, after) || hook(request, body, after)
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let (endpoint, proxy) = proxy_at_boundary("local-storage".into(), stop.clone(), hook);
+    let gate = gate;
+    let observed = root.join("observed.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &observed,
+        text.replace("local-storage", &endpoint)
+            .replace("# fyrr-test-head-check = every", "")
+            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+    )
+    .unwrap();
+    let mut client = super::tools::Mcp::open(&observed);
+    let reads = |hits: &str, source: &str| hits.contains(&format!("\"source_id\":\"{source}\""));
+    assert!(reads(&served(&mut client).unwrap().1, "allowed"));
+
+    // Once warming has ended, the next head read without a request is the check's.
+    seen.settle();
+    held.store(true, Ordering::SeqCst);
+    gate.entered();
+    let revoked = root.join("revoked.toml");
+    std::fs::write(
+        &revoked,
+        text.replace(
+            "stdio_readers = [\"grp:allow\"]",
+            "stdio_readers = [\"grp:deny\"]",
+        ),
+    )
+    .unwrap();
+    success(&revoked, &["writer", "commit"]);
+    let published = std::time::Instant::now();
+    loop {
+        let late = published.elapsed() >= 2 * INTERVAL;
+        let (_, hits) = served(&mut client).unwrap();
+        if late {
+            assert!(!reads(&hits, "allowed") && reads(&hits, "denied"), "{hits}");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop.store(true, Ordering::SeqCst);
+    drop(client);
+    drop(gate);
+    drop(proxy);
     std::fs::remove_dir_all(root).unwrap();
 }
 
