@@ -2426,3 +2426,119 @@ async fn identity_write_api_refused_writes_end_the_chain_on_storage() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A writer killed while it publishes a request, at the boundaries of
+/// `coordination_crash_boundaries_on_storage`, sends no answer, and the
+/// namespace serves the old head, or the whole request once the head was
+/// written. The repeat is answered 200 and leaves the documents of the request,
+/// once each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on_storage() {
+    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+    let cases = [
+        ("lance-not-sent", "/_versions/", false, false),
+        ("lance-applied-without-response", "/_versions/", true, false),
+        ("manifest-not-sent", "/publications/", false, false),
+        ("head-not-sent", "/head.json", false, false),
+        // The head of the attribute that the request adds, before its rows.
+        ("policy-head-not-sent", "/head.json", false, false),
+        ("head-response-lost", "/head.json", true, true),
+    ];
+    for (name, boundary, after, published) in cases {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "open = true");
+        // Maintenance would publish too.
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+        embed(&root, &["blue shirt", "red hat", "green coat"]);
+        let namespace = "dense-fixture";
+        let attributes = match name {
+            "policy-head-not-sent" => json!({}),
+            _ => json!({"price": "float"}),
+        };
+        let writer = Writer::start(&config, &root, address).await;
+        let first = json!({"settings": {"attributes": attributes}, "upserts": [
+            {"id": "kept", "text": "blue shirt"}, {"id": "gone", "text": "red hat"}]});
+        assert_eq!(
+            writer.post(WRITE_KEY, namespace, &first).await,
+            (200, json!({"upserted": 2, "deleted": 0}))
+        );
+        drop(writer);
+        // The served documents: all, those before the request, those after it.
+        let served = async || {
+            let rows = async |filter| stored(&config, filter).await.num_rows();
+            (
+                rows("true").await,
+                rows("searchable_text IN ('blue shirt', 'red hat')").await,
+                rows("root_id IN ('kept', 'new') AND searchable_text = 'green coat'").await,
+            )
+        };
+        let (before, whole) = ((2, 2, 0), (2, 0, 2));
+        assert_eq!(served().await, before, "{name}");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (gate, hook) = RequestGate::rejecting(move |request, body, response| {
+            request.starts_with("PUT ")
+                && request.contains(boundary)
+                && response == after
+                && (boundary != "/head.json"
+                    || serde_json::from_slice::<Value>(body)
+                        .is_ok_and(|head| head["content"]["sequence"] == 2))
+        });
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        let (proxy, proxy_guard) = proxy_at_boundary(endpoint, stop.clone(), hook);
+        let gate = gate; // Release a blocked request before joining the proxy on unwind.
+        let mut writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+        let request = json!({"deletes": ["gone"], "upserts": [
+            {"id": "kept", "text": "green coat", "price": 1.5}, {"id": "new", "text": "green coat"}]});
+        let unanswered = tokio::spawn(
+            writer
+                .client
+                .post(format!(
+                    "{}/v1/namespaces/{namespace}/documents",
+                    writer.base
+                ))
+                .bearer_auth(secret(WRITE_KEY))
+                .json(&request)
+                .send(),
+        );
+        gate.entered();
+        stop.store(true, Ordering::SeqCst);
+        writer.child.kill().unwrap();
+        let answer = unanswered.await.unwrap();
+        assert!(answer.is_err(), "{name}: {answer:?}");
+        drop(writer);
+        gate.release();
+        drop(proxy_guard);
+        assert_eq!(
+            served().await,
+            if published { whole } else { before },
+            "{name}"
+        );
+
+        // The killed writer cannot release its lease: advance past its deadline.
+        let (held, _) = super::coordination::publication(&config).await;
+        let remaining = held.lease.unwrap().expires_at - fyrr_core::clock::now();
+        fyrr_core::clock::advance(
+            remaining.to_std().unwrap_or_default() + Duration::from_millis(50),
+        )
+        .unwrap();
+        let writer = Writer::start(&config, &root, address).await;
+        assert_eq!(
+            writer.post(WRITE_KEY, namespace, &request).await,
+            (200, json!({"upserted": 2, "deleted": 1})),
+            "{name}"
+        );
+        drop(writer);
+        assert_eq!(served().await, whole, "{name}");
+        assert_eq!(
+            success(&config, &["writer", "verify"])["verified"],
+            true,
+            "{name}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
