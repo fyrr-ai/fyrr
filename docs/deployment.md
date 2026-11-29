@@ -287,9 +287,9 @@ default image tag is the `appVersion`: the release that ships this chart.
 Before that release is published, build the images with `scripts/images`
 and set `reader.image.tag` and `writer.image.tag`.
 
-`scripts/images` lints and renders the chart (`helm lint --strict` and
-`helm template`, with helm pinned in `scripts/pins.env`) before it builds
-the images.
+`scripts/check-chart` lints and renders the chart (`helm lint --strict` and
+`helm template`, with helm pinned in `scripts/pins.env`). `scripts/ci` runs
+it, and so does `scripts/images` before it builds the images.
 
 ## Many namespaces behind a load balancer
 

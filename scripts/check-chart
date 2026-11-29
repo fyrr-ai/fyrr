@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Lints and renders the Helm chart and checks what it promises. Needs no
+# image, Docker or cluster, only the helm pinned in scripts/pins.env.
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+cd "$ROOT"
+
+ensure_tool helm
+helm="$TOOLS_DIR/helm/helm"
+chart=deploy/helm/fyrr
+"$helm" lint --strict "$chart" || die "helm lint failed"
+default="$("$helm" template fyrr "$chart")" || die "helm template failed with the default values"
+# These values render every optional block of the templates.
+options="$("$helm" template fyrr "$chart" --set metrics.port=9090 \
+  --set={reader,writer}.{existingSecret=secret,serviceAccountName=account,'env[0].name=EXAMPLE','env[0].value=1',resources.limits.memory=1Gi})" ||
+  die "helm template failed with the options set"
+workspace_version="$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+for key in version appVersion; do
+  [[ "$(sed -n "s/^$key: \"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$chart/Chart.yaml")" == "$workspace_version" ]] ||
+    die "chart: $key in $chart/Chart.yaml is not the workspace version $workspace_version"
+done
+grep -q 'path: /readyz' <<<"$default" || die "chart: readers have no /readyz readiness probe"
+# One writer: the writer Deployment is the only one with a fixed replica count of 1.
+grep -A8 'name: fyrr-writer' <<<"$default" | grep -q 'replicas: 1' || die "chart: the writer is not a single replica"
+grep -q 'containerPort: 9090' <<<"$options" || die "chart: metrics.port opens no metrics port"
+! grep -q 'containerPort: 9090' <<<"$default" || die "chart: the metrics port is not opt-in"
+echo "ok   helm chart lints and renders"
