@@ -397,17 +397,8 @@ async fn restore_held(
     lease: &LeaseGuard,
     publication: Option<&str>,
 ) -> Result<serde_json::Value> {
-    // Damaged history fails before recovery writes a native version on it.
-    retained(config, &lease.head().await?).await?;
-    // Recover an unpublished native suffix, so the restore follows the head.
-    commit::commit_one(
-        config,
-        false,
-        lease,
-        Vec::new(),
-        &mut commit::Markers::new(),
-    )
-    .await?;
+    // Damaged history and a target that cannot come back are refused before
+    // recovery writes a native version or publishes.
     let head = lease.head().await?;
     let retained = retained(config, &head).await?;
     let target = if let Some(id) = publication {
@@ -421,14 +412,24 @@ async fn restore_held(
             .is_ok_and(|age| age < config.writer.purge_window.as_duration())
     })
     .ok_or(WriterError::RestoreHorizonExpired)?;
-    let current = pinned(config, &head).await?;
-    let mut dataset = current
+    let mut dataset = pinned(config, &head)
+        .await?
         .checkout_version(target.lance_version)
         .await
         .map_err(|_| WriterError::RestoreHorizonExpired)?;
+    // Recover an unpublished native suffix, so the restore follows the head.
+    let recovered = commit::commit_one(
+        config,
+        false,
+        lease,
+        Vec::new(),
+        &mut commit::Markers::new(),
+    )
+    .await?;
+    let head = lease.head().await?;
     let mut work = lineage(lease, &head);
     commit::native_step(lease, dataset.restore(), WriterError::RestoreCommitFailed).await?;
-    commit::record_transaction(&dataset, &mut work, current.version().version).await?;
+    commit::record_transaction(&dataset, &mut work, recovered).await?;
     // The settings hold the attributes of now: a version from before one was
     // added has no column for it, and gets one that reads null.
     Box::pin(commit::add_attribute_columns(

@@ -729,6 +729,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A refused `writer restore` or `writer rollback` publishes nothing, as
+  documented: after an interrupted commit it published the recovery of the
+  served version first. A rollback that recovers one restores the publication
+  before the served one; it restored the served one again.
+
 - A fetch cursor belongs to one incarnation of its namespace. One issued before
   a namespace was deleted and created again answered with text of the new
   namespace at the same Lance version; it is now `stale_cursor`. A cursor
