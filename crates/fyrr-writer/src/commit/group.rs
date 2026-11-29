@@ -49,11 +49,7 @@ pub(crate) async fn commit_one(
     // Before the first content a permissions envelope has no rows to be checked
     // against: it waits, and none of its grants is prepared, while the rest of
     // the commit (its rejections, identity and policy) is published.
-    if head.content.is_none()
-        && !envelopes
-            .iter()
-            .any(|e| matches!(e.payload, EnvelopePayload::Content(_)))
-    {
+    if head.content.is_none() && !envelopes.iter().any(crate::commit::publishes) {
         envelopes.retain(|e| e.kind != SyncKind::Permissions);
     }
     stage(stage_timings, "envelopes", preparation_start);
@@ -534,12 +530,13 @@ pub(crate) async fn idle(
 }
 
 /// Whether `pending` changes nothing a commit would publish: it is empty, or,
-/// before the first content, it is permissions, members and listing envelopes
-/// and the content of sources whose permissions were rejected, none of them to
-/// be rejected. Permissions and listings wait for rows to be checked against; a
-/// members snapshot has no manifest to be recorded as applied in, so it stays
-/// pending once its identity `inputs` are published; blocked content waits for
-/// a replacement of the rejected read.
+/// before the first content, it is permissions, members and listing envelopes,
+/// content that publishes nothing and the content of sources whose permissions
+/// were rejected, none of them to be rejected. Permissions and listings wait for
+/// rows to be checked against; a members snapshot and content that publishes
+/// nothing have no manifest to be recorded as applied in, so they stay pending,
+/// the snapshot once its identity `inputs` are published; blocked content waits
+/// for a replacement of the rejected read.
 async fn waits(
     config: &Config,
     head: &ServingHead,
@@ -558,10 +555,10 @@ async fn waits(
     } else {
         BTreeSet::new()
     };
-    if pending.iter().any(|e| match e.kind {
-        SyncKind::Permissions | SyncKind::Members | SyncKind::Reconcile => false,
-        kind => kind != SyncKind::Content || !blocked.contains(&e.source_id),
-    }) {
+    if pending
+        .iter()
+        .any(|e| crate::commit::publishes(e) && !blocked.contains(&e.source_id))
+    {
         return Ok(false);
     }
     // The newest complete snapshot of each source is the one its input holds.
@@ -585,7 +582,10 @@ async fn waits(
     let fences = RejectionFences::new(pending, &rejection_markers(config, head).await?);
     // Content that is blocked here is none of the judgments below: a commit
     // leaves it as it is.
-    for envelope in pending.iter().filter(|e| e.kind != SyncKind::Content) {
+    for envelope in pending
+        .iter()
+        .filter(|e| e.kind != SyncKind::Content || !blocked.contains(&e.source_id))
+    {
         if refusal(config, head, policy, &fences, envelope)
             .await?
             .is_some()

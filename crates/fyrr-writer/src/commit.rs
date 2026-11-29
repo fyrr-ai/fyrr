@@ -190,6 +190,15 @@ pub(crate) fn chained(kind: SyncKind) -> bool {
     matches!(kind, SyncKind::Content | SyncKind::Permissions)
 }
 
+/// Whether the first publication can come of `envelope`: content with rows,
+/// deletes or writes of a filter. A read that found nothing, or only documents
+/// to quarantine, has none of them: before the first content it waits as
+/// authorization does, and the first publication applies it.
+pub(crate) fn publishes(envelope: &PreparedEnvelope) -> bool {
+    matches!(&envelope.payload, EnvelopePayload::Content(p)
+        if !p.documents.is_empty() || !p.fragments.is_empty() || p.filter_writes.is_some())
+}
+
 /// The chains the committer walks for an envelope of `kind`: its own, when
 /// the kind is chained, and the permissions chain of its source for content
 /// and a listing, so that they never publish while its tail is missing. The
@@ -1291,21 +1300,22 @@ async fn commit_group_with_rejections(
     if first {
         return Ok(pending);
     } // Only the empty namespace's first IVF training.
-    // Before the first content no manifest records the permissions and members
-    // envelopes as applied: they stay pending, so a group never fills with
-    // them and they never keep another kind from being chosen. They are judged
-    // with what is, so that the newest members snapshot is served, a rejection
-    // is recorded at once and a commit with nothing else to do writes nothing.
+    // Without content to publish no manifest records an envelope as applied, so
+    // all stay pending. They are judged at once, so that the newest members
+    // snapshot is served, every rejection is recorded and a commit with nothing
+    // else to do writes nothing.
+    if head.content.is_none() && !pending.iter().any(publishes) {
+        return Ok(pending);
+    }
+    // Content that only deletes is bounded: the authorization that waits never
+    // fills its group and is committed with it. A listing finds no rows to
+    // delete yet: it waits for the content.
     let waiting: Vec<_> = if head.content.is_none() {
         let (waiting, rest) = std::mem::take(&mut pending)
             .into_iter()
+            .filter(|e| e.kind != SyncKind::Reconcile)
             .partition(|e| e.kind.is_authorization());
         pending = rest;
-        // A listing finds no rows to delete before the first content: it waits
-        // for the content, and is only judged when there is none to choose.
-        if pending.iter().any(|e| e.kind == SyncKind::Content) {
-            pending.retain(|e| e.kind != SyncKind::Reconcile);
-        }
         waiting
     } else {
         Vec::new()

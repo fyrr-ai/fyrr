@@ -746,7 +746,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   bytes of one commit group, or a waiting listing, no longer keep a newer
   snapshot, or content that only deletes, from being committed: every commit
   takes all the snapshots that wait, and assembles the newest of each source
-  without reading the envelope log again.
+  without reading the envelope log again. A content read that found nothing
+  waits with them, and commits beside it write nothing.
 - A root whose rows are over `writer.commit.group_max_rows` or
   `group_max_bytes` no longer fails `fyrr writer restore` or the commit of a
   content change that replaces it with `envelope_bounds_invalid`, nor does the

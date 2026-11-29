@@ -3551,6 +3551,148 @@ async fn incremental_deletes_behind_a_waiting_listing_are_published_on_storage()
     assert_eq!(pending, 0);
 }
 
+/// The envelopes that wait at `config`, in sequence order.
+async fn pending_envelopes(config: &Path) -> Vec<PreparedEnvelope> {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let head = fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut found = fyrr_writer::commit::pending(&loaded.config, &head)
+        .await
+        .unwrap();
+    found.sort_by_key(|e| e.sequence);
+    found
+}
+
+/// A content read that finds nothing writes an envelope that publishes nothing:
+/// before the first content it waits as permissions do. The newest members
+/// snapshot is served beside both, the commits after write nothing, and the
+/// first publication, of deletes alone, applies the empty envelope before them.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_empty_content_and_permissions_keep_no_members_snapshot_back_on_storage() {
+    let (worker, commit, root) = fixture_host(768, false);
+    drop_other_sources(&worker).await;
+    one_row_groups(&commit);
+    let user = |id: &str| {
+        json!([{"users":[{"id":id,"email":format!("{id}@example.test"),
+            "email_verification":"verified_corporate","active":true}]}])
+    };
+    let mut read = json!({"epoch":1,"members":user("old"),"content":[[]],
+        "permissions":[[{"id":"a","revision":"p1","readers":["grp:group"]}]]});
+    input(&root, read.clone());
+    worker_sync(
+        &worker,
+        &["incremental", "--kind", "members", "--kind", "permissions"],
+    );
+    assert!(publish(&commit)["publication_id"].is_null());
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    read["epoch"] = json!(2);
+    read["members"] = user("new");
+    input(&root, read);
+    worker_sync(&worker, &["incremental", "--kind", "members"]);
+    let waiting = pending_envelopes(&commit).await;
+    let newest = waiting
+        .iter()
+        .rfind(|e| e.kind == SyncKind::Members)
+        .unwrap()
+        .created_at;
+    let empty = waiting
+        .iter()
+        .find(|e| matches!(&e.payload, EnvelopePayload::Content(p) if p.documents.is_empty()))
+        .unwrap();
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let mut served = Vec::new();
+    for _ in 0..3 {
+        assert!(publish(&commit)["publication_id"].is_null());
+        let head = fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .unwrap();
+        let identity: fyrr_core::identity::IdentityArtifact =
+            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.identity)
+                .await
+                .unwrap();
+        served.push(
+            identity
+                .inputs
+                .iter()
+                .any(|i| i.id == "incremental" && i.read_at == newest),
+        );
+    }
+    assert_eq!(served, [true; 3], "the newest snapshot is served");
+    let writes = observed_writes(&commit, 2);
+    assert!(writes.is_empty(), "an idle commit wrote {writes:?}");
+    input(
+        &root,
+        json!({"epoch":3,"content":[[{"id":"gone","delete":true,"revision":"r1"}]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let deletes = cursor_of(&worker, SyncKind::Content).await.last.unwrap();
+    let receipt = publish(&commit);
+    assert!(!receipt["publication_id"].is_null(), "{receipt}");
+    for id in [&empty.envelope_id, &deletes.id] {
+        assert_eq!(resolved(&commit, id).await, (true, false));
+    }
+    assert_eq!(
+        command(&commit, &["writer", "status"])["pending_envelopes"],
+        0
+    );
+    // The chain goes on from the deletes.
+    input(
+        &root,
+        json!({"epoch":4,"content":[[doc("a","r1","fixture document 0")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(
+        command(&commit, &["writer", "status"])["pending_envelopes"],
+        0
+    );
+}
+
+/// Before the first content, envelopes over the age are rejected in the first
+/// commit beside a content envelope that publishes nothing: a listing, and then
+/// that envelope itself. The commits after write nothing.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_empty_content_keeps_no_rejection_back_before_first_content_on_storage() {
+    let (worker, commit, root) = fixture_host(768, false);
+    drop_other_sources(&worker).await;
+    add_source(&worker, "list-only");
+    input(
+        &root,
+        json!({"epoch":1,"listing":[{"last":true,"complete":true,"roots":[]}],"content":[[]]}),
+    );
+    worker_sync(&worker, &["list-only", "--kind", "reconcile", "--full"]);
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let waiting = pending_envelopes(&commit).await;
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    for kind in [SyncKind::Reconcile, SyncKind::Content] {
+        let mut aged = waiting.iter().find(|e| e.kind == kind).unwrap().clone();
+        aged.created_at = fyrr_core::clock::now() - chrono::Duration::days(4);
+        let path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", aged.envelope_id));
+        store
+            .put(&path, write_contract(&aged).into())
+            .await
+            .unwrap();
+        publish(&commit);
+        assert_eq!(
+            resolved(&commit, &aged.envelope_id).await,
+            (false, true),
+            "{kind:?} over the age"
+        );
+        let writes = observed_writes(&commit, 2);
+        assert!(writes.is_empty(), "an idle commit wrote {writes:?}");
+    }
+}
+
 /// Before the first content, waiting permissions and a members snapshot change
 /// nothing a commit publishes once the identity is: the commits after the
 /// first take no lease and write nothing, and the envelopes stay pending.
