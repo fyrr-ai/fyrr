@@ -213,41 +213,86 @@ pub(crate) fn chains_of(
     found
 }
 
-/// Every envelope ID that the chains of `source` name, walked from its cursors
-/// whether it is retired or not: what a purge of it deletes of the envelopes
-/// that do not parse.
-pub(crate) async fn named_by(
+/// The envelopes of `unreadable`, which do not parse, that a purge of `source`
+/// deletes: those its chains name, walked from its cursors whether it is retired
+/// or not, and, when one of them is broken, the unresolved ones behind the break,
+/// which nothing names. Those are known by what they are not: while the chain of
+/// every other cursor is whole, no other chain holds one that no walk names.
+pub(crate) async fn unreadable_of(
     config: &Config,
     head: &ServingHead,
+    resolved: &Resolved,
     source: &str,
+    unreadable: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
     let (store, root) = namespace_store(config)?;
-    let manifest = previous_manifest(store.as_ref(), &root, head).await?;
-    let ends = manifest.map(|m| m.chain_ends()).unwrap_or_default();
-    let source = source.to_owned();
-    let mut named = BTreeSet::new();
-    for kind in crate::source::KINDS {
-        // A cursor that does not parse names nothing: the purge deletes it.
-        let last = match crate::sync_lease::CursorLease::peek(config, &source, kind).await {
+    let ends = resolved.chain_ends();
+    // Whether a chain is whole, and what its walk names.
+    let walked = async |source: &String, kind| {
+        let last = match crate::sync_lease::CursorLease::peek(config, source, kind).await {
             Ok(cursor) => cursor.and_then(|state| state.last).map(|last| last.id),
-            Err(WriterError::CursorInvalid) => None,
+            // A cursor that does not parse names nothing: the purge deletes it.
+            Err(WriterError::CursorInvalid) => return Ok((false, BTreeSet::new())),
             Err(error) => return Err(error),
         };
-        let end = ends.get(&source).and_then(|kinds| kinds.get(&kind));
-        let (_, visited) = walk::<PreparedEnvelope>(
+        let (walk, visited) = walk::<PreparedEnvelope>(
             config,
             store.as_ref(),
             &root,
-            (&source, kind),
+            (source, kind),
             last,
-            end,
+            ends.get(source).and_then(|kinds| kinds.get(&kind)),
             &BTreeMap::new(),
             &|_: &str| -> Result<bool> { Ok(true) },
         )
         .await?;
+        Ok((walk.is_some(), visited))
+    };
+    let source = source.to_owned();
+    let mut broken = false;
+    let mut named = BTreeSet::new();
+    for kind in crate::source::KINDS {
+        let (whole, visited) = walked(&source, kind).await?;
+        broken |= !whole;
         named.extend(visited);
     }
-    Ok(named)
+    let mut found = unreadable & &named;
+    let behind = unreadable.difference(&named);
+    let behind: Vec<_> = behind.filter(|id| !resolved.contains(id)).collect();
+    if !broken || behind.is_empty() {
+        return Ok(found);
+    }
+    let policy: PolicyArtifact =
+        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let purged = |id: &String| {
+        let entry = policy.retired_sources.get(id);
+        entry.is_some_and(|entry| entry.purged_at.is_some())
+    };
+    let cursors: Vec<_> = store
+        .list(Some(&root.clone().join("cursors")))
+        .try_collect()
+        .await?;
+    let cursors = cursors.iter().filter_map(|object| {
+        let (source, kind) = object
+            .location
+            .filename()?
+            .strip_suffix(".json")?
+            .rsplit_once('-')?;
+        let kinds = crate::source::KINDS.into_iter();
+        let mut kind = kinds.filter(|k| k.as_str() == kind);
+        Some((source.to_owned(), kind.next()?))
+    });
+    let taken = ends
+        .iter()
+        .flat_map(|(source, kinds)| kinds.keys().map(move |kind| (source.clone(), *kind)));
+    let others: BTreeSet<_> = cursors.chain(taken).collect();
+    for (other, kind) in &others {
+        if *other != source && !purged(other) && !walked(other, *kind).await?.0 {
+            return Ok(found);
+        }
+    }
+    found.extend(behind.into_iter().cloned());
+    Ok(found)
 }
 
 /// Fails unless a walked chain names every envelope of `unreadable`.

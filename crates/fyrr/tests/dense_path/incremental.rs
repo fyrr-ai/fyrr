@@ -822,6 +822,168 @@ async fn incremental_a_purge_of_the_blocked_source_deletes_its_unreadable_envelo
     assert!(source_roots(&worker, "incremental").await.is_empty());
 }
 
+/// A purge deletes every unreadable envelope of its source, also the one behind
+/// another that no chain names (#425), and the namespace commits after one run. One
+/// that the chain of another blocked source may hold stays until that source is
+/// whole again, and the purge is run again, or it is purged too.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_purge_deletes_the_unreadable_envelope_behind_another_on_storage() {
+    for case in [
+        "alone",
+        "cursor lost",
+        "cursor invalid",
+        "other blocked",
+        "other lost",
+        "other new",
+        "other purged",
+    ] {
+        let (worker, commit, root) = fixture();
+        publish_initial(&worker, &commit, &root);
+        let loaded = fyrr_core::config::load(&worker).unwrap();
+        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let cursor = |name: &str| ns.clone().join("cursors").join(format!("{name}.json"));
+        let last = async |name: &str| {
+            let state: fyrr_core::connector::CursorState =
+                fyrr_reader::storage::read_contract(store.as_ref(), &cursor(name))
+                    .await
+                    .unwrap();
+            ns.clone()
+                .join("envelopes")
+                .join(format!("{}.json", state.last.unwrap().id))
+        };
+        let truncate = async |path: &object_store::path::Path| {
+            let bytes = store.get(path).await.unwrap().bytes().await.unwrap();
+            store
+                .put(path, bytes.slice(..bytes.len() / 2).into())
+                .await
+                .unwrap();
+            bytes
+        };
+        let purge = |source: &str| {
+            let purged = command(&commit, &["writer", "source", "purge", source, "--confirm"]);
+            assert_eq!(purged["purged"], true, "{case}: {purged}");
+        };
+        let allowed = |text: &str| {
+            std::fs::write(root.join("sources/0.txt"), text).unwrap();
+            worker_sync(&worker, &["allowed", "--kind", "content"]);
+        };
+        // An applied envelope of the other source, and one of it that waits.
+        allowed("fixture document 3");
+        publish(&commit);
+        let applied = last("allowed-content").await;
+        allowed("fixture document 2");
+        let other = last("allowed-content").await;
+        assert_ne!(applied, other);
+        let mut paths = Vec::new();
+        for epoch in 2..4 {
+            input(
+                &root,
+                json!({"epoch":epoch,"permissions":[[{"id":"a","revision":format!("p{epoch}"),"readers":[]},{"id":"b","revision":"p1","readers":["grp:group"]}]]}),
+            );
+            worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+            paths.push(last("incremental-permissions").await);
+        }
+        // A source whose chains are whole purges nothing that no chain names.
+        let plan = || command(&commit, &["writer", "source", "purge", "incremental"]);
+        let whole = plan();
+        let stray = ns.clone().join("envelopes").join("env-0.json");
+        store.put(&stray, "{".into()).await.unwrap();
+        assert_eq!(plan(), whole);
+        store.delete(&stray).await.unwrap();
+
+        for path in paths.iter().chain([&applied]) {
+            truncate(path).await;
+        }
+        match case {
+            "cursor lost" => store
+                .delete(&cursor("incremental-permissions"))
+                .await
+                .unwrap(),
+            "cursor invalid" => {
+                truncate(&cursor("incremental-permissions")).await;
+            }
+            _ => {}
+        }
+        if case.starts_with("other") {
+            // Of a source that no publication took anything of.
+            let new = (
+                cursor("new-content"),
+                ns.clone().join("envelopes").join("env-0.json"),
+            );
+            let mut kept = Vec::new();
+            if case == "other new" {
+                let mut state =
+                    fyrr_writer::prepare::initial_cursor(&loaded.config, "new", SyncKind::Content);
+                state.sequence = 1;
+                state.last = Some(fyrr_core::connector::LastEnvelope {
+                    sequence: 1,
+                    id: "env-0".into(),
+                });
+                let state = fyrr_core::write_contract(&state);
+                store.put(&new.0, state.into()).await.unwrap();
+                store.put(&new.1, "{".into()).await.unwrap();
+            } else {
+                kept.push((other.clone(), truncate(&other).await));
+            }
+            if case == "other lost" {
+                let path = cursor("allowed-content");
+                let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+                store.delete(&path).await.unwrap();
+                kept.push((path, bytes));
+            }
+            purge("incremental");
+            if case != "other lost" {
+                assert!(store.head(&paths[1]).await.is_err(), "{case}");
+            }
+            assert!(
+                store.head(&paths[0]).await.is_ok(),
+                "{case}: the chain of `allowed` may hold it"
+            );
+            assert!(store.head(&other).await.is_ok(), "{case}");
+            if case == "other new" {
+                store.delete(&new.0).await.unwrap();
+                store.delete(&new.1).await.unwrap();
+            }
+            if case == "other purged" {
+                purge("allowed");
+                assert!(store.head(&other).await.is_err());
+            } else {
+                for (path, bytes) in kept {
+                    store.put(&path, bytes.into()).await.unwrap();
+                }
+                purge("incremental");
+            }
+        } else {
+            purge("incremental");
+        }
+        for path in &paths {
+            assert!(store.head(path).await.is_err(), "{case}: {path}");
+        }
+        if case != "other purged" {
+            assert!(
+                store.head(&applied).await.is_ok(),
+                "{case}: it is of `allowed`"
+            );
+        }
+        publish(&commit);
+        let status = command(&commit, &["writer", "status"]);
+        assert_eq!(status["blocked_sources"], json!([]), "{case}: {status}");
+        assert_eq!(status["pending_envelopes"], 0, "{case}: {status}");
+        assert!(source_roots(&worker, "incremental").await.is_empty());
+        if case != "other purged" {
+            let others = source_rows(&worker, "allowed").await;
+            let row = roots(&others).iter().position(|id| id == "0.txt").unwrap();
+            assert_eq!(
+                fyrr_writer::apply::strings(&others, "searchable_text")
+                    .unwrap()
+                    .value(row),
+                "fixture document 2"
+            );
+        }
+    }
+}
+
 /// An unreadable envelope of one source does not stop the members snapshot nor
 /// the complete listing of another (#370).
 #[tokio::test]

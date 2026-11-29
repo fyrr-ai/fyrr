@@ -66,19 +66,19 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
     } else {
         0
     };
-    let (paths, _) = commit::envelope_paths(config, head).await?;
+    let (paths, resolved) = commit::envelope_paths(config, head).await?;
     let (read, unreadable) = commit::read_envelopes(config, &paths).await?;
     let mut envelopes: Vec<_> = read
         .into_iter()
         .filter(|(_, envelope)| envelope.source_id == source)
         .map(|(path, _)| path)
         .collect();
-    // One that does not parse is the source's when its chains name it.
+    // One that does not parse is the source's by its chains.
     if !unreadable.is_empty() {
-        let named = commit::named_by(config, head, source).await?;
+        let found = commit::unreadable_of(config, head, &resolved, source, &unreadable).await?;
         envelopes.extend(
-            unreadable
-                .intersection(&named)
+            found
+                .iter()
                 .map(|id| root.clone().join("envelopes").join(format!("{id}.json"))),
         );
     }

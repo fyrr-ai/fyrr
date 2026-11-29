@@ -342,7 +342,10 @@ of its source or while the namespace lease is held. The committer logs
 `telemetry envelope=unreadable id=ID`, and the worker of that source fails,
 except at a members read or a listing, until the envelope is put back or the
 source is purged; a purge deletes the unreadable envelopes that the source's
-chains name. An unreadable envelope that no chain names, which no cursor
+chains name, and when one of them is broken also those no chain names, which lie
+behind the break. While the chain of another source is broken too, such an envelope may
+be of either and stays: purge that source as well, or put its envelope back and
+run the first purge again. An unreadable envelope that no chain names, which no cursor
 confirmed, publishes nothing either way, but for now `fyrr writer commit` and
 `fyrr writer status` fail with `publication_invalid` for every source until it is
 put back ([#399](https://github.com/fyrr-ai/fyrr/issues/399)).
