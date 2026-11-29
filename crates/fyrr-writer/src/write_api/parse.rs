@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::value::RawValue;
 
 thread_local! {
     /// Rows the body may still hold while it is parsed, and whether it held more.
@@ -47,14 +48,14 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Rows<T> {
 pub(super) struct Payload {
     /// Settings of a new namespace, laid over the process defaults.
     #[serde(default)]
-    pub(super) settings: Option<Box<serde_json::value::RawValue>>,
+    pub(super) settings: Option<Box<RawValue>>,
     #[serde(default)]
-    pub(super) upserts: Rows<Box<serde_json::value::RawValue>>,
+    pub(super) upserts: Rows<Box<RawValue>>,
     #[serde(default)]
     pub(super) deletes: Rows<String>,
     /// Rows that write some attributes of a document that exists.
     #[serde(default)]
-    pub(super) patches: Rows<Box<serde_json::value::RawValue>>,
+    pub(super) patches: Rows<Box<RawValue>>,
     /// A filter by the `id` of an upsert, a patch or a delete of the request,
     /// which the stored document with that id must meet for the change to apply.
     #[serde(default)]
@@ -147,9 +148,61 @@ pub(super) struct Upsert {
     pub(super) vector: Option<Vec<f32>>,
 }
 
-/// The vector of a row, of the namespace's dimension.
-fn vector_of(value: Value, config: &Config) -> Result<Vec<f32>, ApiError> {
-    vector_in(value, config.embedding.dimensions, config)
+impl From<fyrr_core::attributes::AttributeError> for ApiError {
+    fn from(error: fyrr_core::attributes::AttributeError) -> Self {
+        Self(400, error.code())
+    }
+}
+
+/// A row as `T`. It is read only when it is of a size a row can be.
+fn read<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T, ApiError> {
+    if raw.get().len() > ROW_MAX_BYTES {
+        return Err(ApiError(413, "row_too_large"));
+    }
+    serde_json::from_str(raw.get()).map_err(|_| ApiError(400, "body_invalid"))
+}
+
+/// What an upsert, a patch or the `set` of a `patch_where` brings. A fault of a
+/// value is kept with it: which one of several answers is the caller's order.
+struct Row {
+    readers: Result<Option<Vec<String>>, ApiError>,
+    text: Result<Option<String>, ApiError>,
+    vector: Result<Option<Vec<f32>>, ApiError>,
+    /// The rest, in the order that taking the others out leaves.
+    attributes: Map<String, Value>,
+}
+impl Row {
+    fn new(mut attributes: Map<String, Value>, config: &Config, text_key: &str) -> Self {
+        let readers = attributes.remove("readers").map(|value| {
+            serde_json::from_value(value).map_err(|_| ApiError(400, "readers_invalid"))
+        });
+        let vector = attributes
+            .remove("vector")
+            .map(|value| vector_in(value, config.embedding.dimensions, config));
+        let text = attributes.remove(text_key).map(|value| match value {
+            Value::String(text) if !text.is_empty() => Ok(text),
+            _ => Err(ApiError(400, "text_missing")),
+        });
+        Self {
+            readers: readers.transpose(),
+            text: text.transpose(),
+            vector: vector.transpose(),
+            attributes,
+        }
+    }
+    /// A row of the body and its `id`. Its JSON is gone when its values are made.
+    fn keyed(
+        raw: Box<RawValue>,
+        config: &Config,
+        text_key: &str,
+    ) -> Result<(String, Self), ApiError> {
+        let mut row: Map<String, Value> = read(&raw)?;
+        drop(raw);
+        let Some(Value::String(id)) = row.remove("id") else {
+            return Err(ApiError(400, "id_missing"));
+        };
+        Ok((id, Self::new(row, config, text_key)))
+    }
 }
 
 /// The vectors of a row of a multi-vector attribute, one after the other: a
@@ -169,86 +222,28 @@ fn vectors_in(value: Value, dimensions: u32, config: &Config) -> Result<Vec<f32>
 // A vector is stored as float32: the numbers of a JSON body narrow to it.
 #[allow(clippy::cast_possible_truncation)]
 fn vector_in(value: Value, dimensions: u32, config: &Config) -> Result<Vec<f32>, ApiError> {
-    match value {
-        Value::Array(list) => list
-            .iter()
-            .map(|n| n.as_f64().map(|n| n as f32))
-            .collect::<Option<Vec<_>>>()
-            .filter(|vector| {
-                fyrr_reader::embedding::validate(
-                    vector,
-                    dimensions,
-                    config.namespace.settings.dense_element,
-                )
-                .is_ok()
-            })
-            .ok_or(ApiError(400, "vector_invalid")),
-        _ => Err(ApiError(400, "vector_invalid")),
-    }
+    let Value::Array(list) = value else {
+        return Err(ApiError(400, "vector_invalid"));
+    };
+    list.iter()
+        .map(|n| n.as_f64().map(|n| n as f32))
+        .collect::<Option<Vec<_>>>()
+        .filter(|vector| {
+            fyrr_reader::embedding::validate(
+                vector,
+                dimensions,
+                config.namespace.settings.dense_element,
+            )
+            .is_ok()
+        })
+        .ok_or(ApiError(400, "vector_invalid"))
 }
 
-/// The readers of a row: a list of strings.
-fn reader_list(value: Value) -> Result<Vec<String>, ApiError> {
-    match value {
-        Value::Array(list) => list
-            .into_iter()
-            .map(|v| match v {
-                Value::String(reader) => Some(reader),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or(ApiError(400, "readers_invalid")),
-        _ => Err(ApiError(400, "readers_invalid")),
-    }
-}
-
-/// The checked patches of the request: what each row writes, by the id of its
-/// document. A patch keeps the stored vector. It may change the text only
-/// with the vector of that text, which it then replaces, so that the two never
-/// disagree. The ids join the ones `ids` holds.
-fn checked_patches(
-    body: &mut Payload,
-    config: &Config,
-    text_key: &str,
-    ids: &mut std::collections::HashSet<String>,
-    conditions: &mut Conditions,
-) -> Result<Patches, ApiError> {
-    let mut patches = Vec::with_capacity(body.patches.0.len());
-    for raw in std::mem::take(&mut body.patches.0) {
-        if raw.get().len() > ROW_MAX_BYTES {
-            return Err(ApiError(413, "row_too_large"));
-        }
-        let Ok(mut row) = serde_json::from_str::<Map<String, Value>>(raw.get()) else {
-            return Err(ApiError(400, "body_invalid"));
-        };
-        drop(raw);
-        let Some(Value::String(id)) = row.remove("id") else {
-            return Err(ApiError(400, "id_missing"));
-        };
-        // The check that the envelope makes of every id, made before anything is
-        // published for the request.
-        fyrr_core::limits::check_id("id", &id).map_err(|_| ApiError(400, "document_invalid"))?;
-        if !ids.insert(id.clone()) {
-            return Err(ApiError(400, "duplicate_id"));
-        }
-        let patch = patch_values(row, config, text_key)?;
-        conditions.bind(
-            &id,
-            Some(&patch.attributes),
-            &config.namespace.settings.attributes,
-        )?;
-        patches.push((id, patch));
-    }
-    Ok(patches)
-}
-
-/// What a patch row writes, once its `id` is taken off: the readers, the text
-/// with the vector of that text, and the attributes it names.
-fn patch_values(
-    mut row: Map<String, Value>,
-    config: &Config,
-    text_key: &str,
-) -> Result<DocumentPatch, ApiError> {
+/// What a patch `row` writes: the readers, the text with the vector of that
+/// text, and the attributes it names. A patch keeps the stored vector. It may
+/// change the text only with the vector of that text, which it then replaces, so
+/// that the two never disagree.
+fn patch_values(row: Row, config: &Config) -> Result<DocumentPatch, ApiError> {
     let open = config
         .namespace
         .settings
@@ -257,9 +252,7 @@ fn patch_values(
         .is_some_and(|api| api.open);
     // An open namespace ignores readers, as an upsert does.
     let readers = row
-        .remove("readers")
-        .map(reader_list)
-        .transpose()?
+        .readers?
         .filter(|_| !open)
         .map(|raw| -> Result<_, ApiError> {
             // The check an upsert's readers get in its change.
@@ -273,23 +266,14 @@ fn patch_values(
             )?)
         })
         .transpose()?;
-    let vector = row
-        .remove("vector")
-        .map(|value| vector_of(value, config))
-        .transpose()?;
-    let text = match row.remove(text_key) {
-        None => None,
-        Some(Value::String(text)) if !text.is_empty() => Some(text),
-        Some(_) => return Err(ApiError(400, "text_missing")),
-    };
-    if text.as_ref().is_some_and(|t| t.contains('\0')) {
-        return Err(ApiError(400, "document_invalid"));
-    }
-    if text
-        .as_ref()
-        .is_some_and(|t| t.len() > crate::chunk::MAX_BYTES)
-    {
-        return Err(ApiError(413, "text_too_large"));
+    let (vector, text, attributes) = (row.vector?, row.text?, row.attributes);
+    if let Some(text) = &text {
+        if text.contains('\0') {
+            return Err(ApiError(400, "document_invalid"));
+        }
+        if text.len() > crate::chunk::MAX_BYTES {
+            return Err(ApiError(413, "text_too_large"));
+        }
     }
     // The vector goes with the text it stands for; a text without one would
     // need embedding, which a patch does not do.
@@ -304,7 +288,7 @@ fn patch_values(
     // The stored vectors of the named vector attributes are kept as they are:
     // a patch brings none, and one that changes the attribute a vector was
     // embedded from would leave the two disagreeing.
-    for name in row.keys() {
+    for name in attributes.keys() {
         let vectors = &config.namespace.settings.vectors;
         if vectors.contains_key(name) {
             return Err(ApiError(400, "vector_not_patchable"));
@@ -314,18 +298,17 @@ fn patch_values(
         }
     }
     let mut schema = config.namespace.settings.attributes.clone();
-    for (name, value) in &row {
+    for (name, value) in &attributes {
         if !schema.contains_key(name) {
             return Err(ApiError(400, "attribute_undeclared"));
         }
-        fyrr_core::attributes::resolve(&mut schema, name, value)
-            .map_err(|error| ApiError(400, error.code()))?;
+        fyrr_core::attributes::resolve(&mut schema, name, value)?;
     }
     Ok(DocumentPatch {
         readers,
         text,
         vector,
-        attributes: row,
+        attributes,
     })
 }
 
@@ -354,7 +337,7 @@ pub(super) fn checked_filter_writes(
     let patch = patch
         .map(|patch| -> Result<_, ApiError> {
             compiles(&patch.filter)?;
-            let values = patch_values(patch.set, config, text_key)?;
+            let values = patch_values(Row::new(patch.set, config, text_key), config)?;
             // A text needs the vector of its own for each document.
             if values.text.is_some() {
                 return Err(ApiError(400, "text_not_patchable"));
@@ -397,11 +380,12 @@ pub(super) fn checked(
         bound: BTreeMap::new(),
     };
     let mut ids = std::collections::HashSet::new();
-    for id in &body.deletes.0 {
-        if !ids.insert(id.clone()) {
-            return Err(ApiError(400, "duplicate_id"));
-        }
-    }
+    let mut unique = |id: &String| {
+        ids.insert(id.clone())
+            .then_some(())
+            .ok_or(ApiError(400, "duplicate_id"))
+    };
+    body.deletes.0.iter().try_for_each(&mut unique)?;
     let mut rows = Vec::with_capacity(body.upserts.0.len());
     let vectors = &config.namespace.settings.vectors;
     // One column of rows for each vector attribute, in name order.
@@ -415,41 +399,20 @@ pub(super) fn checked(
             .collect(),
     );
     for raw in std::mem::take(&mut body.upserts.0) {
-        // A row is read one at a time, as a tree only when it is of a size a row can be.
-        if raw.get().len() > ROW_MAX_BYTES {
-            return Err(ApiError(413, "row_too_large"));
-        }
-        let Ok(mut row) = serde_json::from_str::<Map<String, Value>>(raw.get()) else {
-            return Err(ApiError(400, "body_invalid"));
-        };
-        drop(raw);
-        let Some(Value::String(id)) = row.remove("id") else {
-            return Err(ApiError(400, "id_missing"));
-        };
-        if !ids.insert(id.clone()) {
-            return Err(ApiError(400, "duplicate_id"));
-        }
-        let readers = row
-            .remove("readers")
-            .map(reader_list)
-            .transpose()?
-            .unwrap_or_default();
-        let text = match row.remove(text_key) {
-            Some(Value::String(text)) if !text.is_empty() => text,
-            _ => return Err(ApiError(400, "text_missing")),
-        };
+        let (id, row) = Row::keyed(raw, config, text_key)?;
+        unique(&id)?;
+        let readers = row.readers?.unwrap_or_default();
+        let text = row.text?.ok_or(ApiError(400, "text_missing"))?;
         if text.len() > crate::chunk::MAX_BYTES {
             // A row is one record: no chunking.
             return Err(ApiError(413, "text_too_large"));
         }
         // The row's own vector, or the provider's embedding of its text.
-        let vector = row
-            .remove("vector")
-            .map(|value| vector_of(value, config))
-            .transpose()?;
+        let vector = row.vector?;
         if vector.is_none() && config.embedding.endpoint.is_empty() {
             return Err(ApiError(400, "embedding_not_configured"));
         }
+        let mut row = row.attributes;
         // A vector attribute left out or `null` is null. One that names the
         // attribute it is embedded from takes the embedding of its value,
         // which the writer makes, unless the row brings the vector.
@@ -472,9 +435,7 @@ pub(super) fn checked(
             return Err(ApiError(400, "attribute_undeclared"));
         }
         conditions.bind(&id, Some(&row), attributes)?;
-        columns
-            .push(&row)
-            .map_err(|error| ApiError(400, error.code()))?;
+        columns.push(&row)?;
         rows.push(Upsert {
             id,
             readers,
@@ -482,7 +443,17 @@ pub(super) fn checked(
             vector,
         });
     }
-    let patches = checked_patches(body, config, text_key, &mut ids, &mut conditions)?;
+    let mut patches = Vec::with_capacity(body.patches.0.len());
+    for raw in std::mem::take(&mut body.patches.0) {
+        let (id, row) = Row::keyed(raw, config, text_key)?;
+        // The check that the envelope makes of every id, made before anything is
+        // published for the request.
+        fyrr_core::limits::check_id("id", &id).map_err(|_| ApiError(400, "document_invalid"))?;
+        unique(&id)?;
+        let patch = patch_values(row, config)?;
+        conditions.bind(&id, Some(&patch.attributes), attributes)?;
+        patches.push((id, patch));
+    }
     // A delete has no row to refer to, and a condition names an id of the request.
     for id in &body.deletes.0 {
         conditions.bind(id, None, attributes)?;
@@ -543,34 +514,103 @@ pub(super) fn inferred_attributes(
         .as_ref()
         .map_or("text", |api| api.text_attribute.as_str());
     let mut schema = settings.namespace.attributes.clone();
-    let infer = |schema: &mut AttributeSchema, name: &str, value: &Value| {
-        fyrr_core::attributes::resolve(schema, name, value)
-            .map(drop)
-            .map_err(|error| ApiError(400, error.code()))
-    };
-    let undeclared = |schema: &AttributeSchema, name: &str| {
-        !matches!(name, "id" | "readers" | "vector")
-            && name != text_key
-            && !settings.namespace.vectors.contains_key(name)
-            && !schema.contains_key(name)
+    let reserved = |name: &str| {
+        matches!(name, "id" | "readers" | "vector")
+            || name == text_key
+            || settings.namespace.vectors.contains_key(name)
     };
     for raw in body.upserts.0.iter().chain(&body.patches.0) {
-        if raw.get().len() > ROW_MAX_BYTES {
-            continue;
-        }
-        let Ok(row) =
-            serde_json::from_str::<BTreeMap<String, &serde_json::value::RawValue>>(raw.get())
-        else {
+        let Ok(row) = read::<BTreeMap<String, &RawValue>>(raw) else {
             continue;
         };
         for (name, value) in row {
-            if undeclared(&schema, &name) {
+            if !reserved(&name) && !schema.contains_key(&name) {
                 let value =
                     serde_json::from_str(value.get()).map_err(|_| ApiError(400, "body_invalid"))?;
-                infer(&mut schema, &name, &value)?;
+                fyrr_core::attributes::resolve(&mut schema, &name, &value)?;
             }
         }
     }
     schema.retain(|name, _| !settings.namespace.attributes.contains_key(name));
     Ok(schema)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An upsert and a patch read the same values, and each names the first fault
+    /// of its own order.
+    #[test]
+    fn a_row_with_several_faults_is_refused_for_the_first_of_its_kind() {
+        let (mut config, _) = crate::lease::tests::local_config("row-faults");
+        config.namespace.settings.write_api =
+            Some(serde_json::from_value(json!({})).expect("settings"));
+        let answer = |kind: &str, rows: &[&str]| {
+            ROWS_LEFT.set(10);
+            let body = format!(r#"{{"{kind}":[{}]}}"#, rows.join(","));
+            let mut body: Payload = serde_json::from_str(&body).expect("body");
+            checked(&mut body, &config, "text", Vec::new())
+                .map(drop)
+                .map_err(|ApiError(status, code)| (status, code))
+        };
+        let large = "ř".repeat(crate::chunk::MAX_BYTES / 2 + 1);
+        // Of one row: each step puts right what the one before it was refused for.
+        let steps = |kind: &str, steps: &[(&str, Value, (u16, &str))]| {
+            let mut row = json!({
+                "id": "ž", "readers": "grp:x", "text": "", "vector": [1], "other": 1
+            });
+            for (name, value, refused) in steps {
+                row[name] = value.clone();
+                let row = row.to_string();
+                assert_eq!(answer(kind, &[&row]), Err(*refused), "{kind} {row}");
+            }
+        };
+        let vector = json!(vec![1.0; config.embedding.dimensions as usize]);
+        steps(
+            "upserts",
+            &[
+                ("readers", json!([1]), (400, "readers_invalid")),
+                ("readers", json!([]), (400, "text_missing")),
+                ("text", json!(large), (413, "text_too_large")),
+                ("text", json!("ř"), (400, "vector_invalid")),
+                ("vector", Value::Null, (400, "vector_invalid")),
+                ("vector", vector.clone(), (400, "attribute_undeclared")),
+            ],
+        );
+        steps(
+            "patches",
+            &[
+                ("readers", json!([1]), (400, "readers_invalid")),
+                ("readers", json!(["ž"]), (400, "document_invalid")),
+                ("readers", json!([]), (400, "vector_invalid")),
+                ("vector", Value::Null, (400, "vector_invalid")),
+                ("vector", vector.clone(), (400, "text_missing")),
+                (
+                    "text",
+                    json!(format!("{large}\0")),
+                    (400, "document_invalid"),
+                ),
+                ("text", json!(large), (413, "text_too_large")),
+                ("text", json!("ř"), (400, "attribute_undeclared")),
+            ],
+        );
+        for kind in ["upserts", "patches"] {
+            let long = format!(r#"{{"text":"{}"}}"#, "x".repeat(ROW_MAX_BYTES));
+            for (row, refused) in [
+                (long.as_str(), (413, "row_too_large")),
+                (r#"["id"]"#, (400, "body_invalid")),
+                (r#"{"text":1e999}"#, (400, "body_invalid")),
+                (r#"{"id":1,"readers":1}"#, (400, "id_missing")),
+            ] {
+                assert_eq!(answer(kind, &[row]), Err(refused), "{kind}");
+            }
+        }
+        let patch = r#"{"id":"ž"}"#;
+        assert_eq!(answer("patches", &[patch]), Ok(()));
+        assert_eq!(
+            answer("patches", &[patch, r#"{"id":"ž","readers":1}"#]),
+            Err((400, "duplicate_id"))
+        );
+    }
 }
