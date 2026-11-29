@@ -17,7 +17,7 @@ fn members(root: &Path, epoch: u64, member: bool) {
     input(root, value);
 }
 
-fn snapshot(epoch: u64, member: bool) -> Value {
+pub(super) fn snapshot(epoch: u64, member: bool) -> Value {
     let child = if member { json!(["usr:u"]) } else { json!([]) };
     json!({"epoch":epoch,"members":[
         {"last":false,"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}]},
@@ -25,14 +25,14 @@ fn snapshot(epoch: u64, member: bool) -> Value {
         {"last":true,"groups":[{"id":"group","members":["grp:child"]}]}]})
 }
 
-fn sync(worker: &Path, kind: &str) -> std::process::Output {
+pub(super) fn sync(worker: &Path, kind: &str) -> std::process::Output {
     worker_command(worker)
         .args(["writer", "sync", "incremental", "--kind", kind])
         .output()
         .unwrap()
 }
 
-fn read_ok(worker: &Path) {
+pub(super) fn read_ok(worker: &Path) {
     let output = sync(worker, "members");
     assert!(
         output.status.success(),
@@ -42,7 +42,7 @@ fn read_ok(worker: &Path) {
 }
 
 /// Whether `u` reads `a`.
-fn reads(worker: &Path) -> bool {
+pub(super) fn reads(worker: &Path) -> bool {
     crate::dense_path::tools::Mcp::open(worker)
         .call("fetch", json!({"source_id":"incremental","root_id":"a"}))["structuredContent"]["documents"]
         .as_array()
@@ -50,7 +50,7 @@ fn reads(worker: &Path) -> bool {
 }
 
 /// The members envelopes of `incremental`, oldest first.
-async fn parts(config: &Path) -> Vec<PreparedEnvelope> {
+pub(super) async fn parts(config: &Path) -> Vec<PreparedEnvelope> {
     let mut found: Vec<_> = envelopes(config)
         .await
         .into_iter()
@@ -63,7 +63,7 @@ async fn parts(config: &Path) -> Vec<PreparedEnvelope> {
 
 /// What `fyrr writer status` says is blocked and, when nothing is, that nothing
 /// waits.
-fn settled(commit: &Path, blocked: &[&str]) {
+pub(super) fn settled(commit: &Path, blocked: &[&str]) {
     let status = command(commit, &["writer", "status"]);
     assert_eq!(status["blocked_sources"], json!(blocked), "{status}");
     if blocked.is_empty() {
@@ -74,7 +74,7 @@ fn settled(commit: &Path, blocked: &[&str]) {
 /// Runs `command` at `config` on a storage that refuses every write after the
 /// first `writes`, as one that died there leaves it, and the time of its leases
 /// passes.
-fn dies(
+pub(super) fn dies(
     config: &Path,
     writes: usize,
     command: impl FnOnce(&Path) -> std::process::Output,
@@ -94,7 +94,7 @@ fn dies(
     output
 }
 
-async fn lose_cursor(config: &Path) {
+pub(super) async fn lose_cursor(config: &Path) {
     let loaded = fyrr_core::config::load(config).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     store
@@ -104,7 +104,7 @@ async fn lose_cursor(config: &Path) {
 }
 
 /// Truncates the object at `path`, and gives what it held.
-async fn truncate(config: &Path, path: &object_store::path::Path) -> Vec<u8> {
+pub(super) async fn truncate(config: &Path, path: &object_store::path::Path) -> Vec<u8> {
     let loaded = fyrr_core::config::load(config).unwrap();
     let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let bytes = store.get(path).await.unwrap().bytes().await.unwrap();
@@ -604,7 +604,7 @@ async fn incremental_a_members_read_reads_no_log_on_storage() {
 }
 
 /// The keys of the `members/`, `grants/` and `directory/` objects of the namespace.
-async fn input_objects(config: &Path) -> BTreeSet<String> {
+pub(super) async fn input_objects(config: &Path) -> BTreeSet<String> {
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
@@ -626,7 +626,7 @@ async fn input_objects(config: &Path) -> BTreeSet<String> {
 
 /// The keys of the objects that the published identity is built from, and the
 /// head that names it.
-async fn named(config: &Path) -> (BTreeSet<String>, ServingHead) {
+pub(super) async fn named(config: &Path) -> (BTreeSet<String>, ServingHead) {
     let loaded = fyrr_core::config::load(config).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let head = fyrr_reader::storage::optional_head(&loaded.config)
@@ -642,7 +642,7 @@ async fn named(config: &Path) -> (BTreeSet<String>, ServingHead) {
 }
 
 /// A storage that refuses every PUT of an object whose key holds `part`.
-fn refusing(
+pub(super) fn refusing(
     config: &Path,
     part: &'static str,
 ) -> (PathBuf, crate::dense_path::corrections::ProxyGuard) {

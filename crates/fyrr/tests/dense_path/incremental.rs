@@ -10,6 +10,8 @@ use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope};
 use object_store::ObjectStoreExt;
 use std::collections::BTreeSet;
 
+#[path = "incremental/inputs.rs"]
+mod inputs;
 #[path = "incremental/listings.rs"]
 mod listings;
 #[path = "incremental/members.rs"]

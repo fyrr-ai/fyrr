@@ -39,6 +39,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   namespace lease (`{epoch}-{hash}`), a worker's `members/` part its source and
   that of the source's members cursor (`{source}-{epoch}-{hash}`). Objects under
   the old keys stay readable.
+- `fyrr writer maintain` deletes the `grants/`, `directory/` and `members/`
+  objects that no head of the last `writer.version_grace` names and, for the
+  parts of a members read, no envelope in the log, so these prefixes no longer
+  grow with the number of commits. It deletes nothing that the lease of a live
+  worker or of a later writer may still name, and no object under an older key.
 
 - An index entry of a content manifest holds the name, UUID and partitions of
   the index. Its `kind` and `column` are gone; Lance records both.

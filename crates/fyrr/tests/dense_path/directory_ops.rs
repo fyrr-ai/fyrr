@@ -496,6 +496,86 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         "{epoch}: {}",
         later.object
     );
+    // Maintenance keeps the snapshot and the state it names. A delete of what came
+    // before that lands after its lease hits no state that has come back.
+    let directory = async || {
+        use futures::TryStreamExt;
+        let loaded = fyrr_core::config::load(&commit).unwrap();
+        let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let listed: Vec<_> = store
+            .list(Some(&root.clone().join("directory")))
+            .try_collect()
+            .await
+            .unwrap();
+        listed
+            .iter()
+            .map(|o| fyrr_reader::storage::relative_path(&o.location, &root))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let stored = directory().await;
+    assert!(stored.len() > 20, "{stored:?}");
+    super::coordination::command(&commit, &["writer", "maintain"]);
+    assert_eq!(directory().await, stored);
+    fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
+    let (gate, hook) = super::corrections::RequestGate::new(|request, _, after| {
+        !after && request.starts_with("DELETE ") && request.contains("/directory/state-")
+    });
+    let (endpoint, proxy) = super::corrections::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hook,
+    );
+    let late = super::corrections::proxied(&commit, &endpoint);
+    let late = std::thread::spawn(move || {
+        host_command(&late)
+            .args(["writer", "maintain"])
+            .output()
+            .unwrap()
+    });
+    gate.entered();
+    let third = user("third@example.test");
+    service
+        .request(Method::POST, "/scim/v2/Users", third.clone(), None, 503)
+        .await;
+    fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
+    let third = service
+        .request(Method::POST, "/scim/v2/Users", third, None, 201)
+        .await;
+    service
+        .request(
+            Method::DELETE,
+            &path(&third, true),
+            Value::Null,
+            Some(version(&third)),
+            204,
+        )
+        .await;
+    let back = scim_state(&commit).await;
+    assert_eq!(back.digest, empty.digest);
+    gate.release();
+    assert!(!late.join().unwrap().status.success());
+    drop(gate);
+    drop(proxy);
+    assert!(directory().await.contains(&back.object));
+    fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
+    super::coordination::command(&commit, &["writer", "maintain"]);
+    let stored = directory().await;
+    assert!(
+        stored.len() == 2 && stored.contains(&back.object),
+        "{stored:?}"
+    );
+    service
+        .request(Method::GET, "/scim/v2/Users", Value::Null, None, 200)
+        .await;
+    service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("fourth@example.test"),
+            None,
+            201,
+        )
+        .await;
     drop(client);
     drop(service);
     let logs = std::fs::read_to_string(root.join("service.stderr")).unwrap();

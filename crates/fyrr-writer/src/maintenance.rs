@@ -5,11 +5,14 @@ pub(crate) mod local_staging;
 use crate::{apply, commit, lease::LeaseGuard, prepare};
 use arrow_array::Array;
 use chrono::Utc;
-use futures::{FutureExt, TryStreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use fyrr_core::Contract;
 use fyrr_core::attributes::stale_analyzers;
 use fyrr_core::config::Config;
+use fyrr_core::connector::SyncKind;
+use fyrr_core::directory::DirectorySnapshot;
 use fyrr_core::envelope::EnvelopePayload;
+use fyrr_core::identity::{IdentityArtifact, IdentityInputKind};
 use fyrr_core::publication::{
     CommitLineage, ContentManifest, HISTORY_CUT_OBJECT, HistoryCut, PolicyArtifact, ServingHead,
 };
@@ -26,7 +29,7 @@ use lance::index::optimize::{
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
-use object_store::{ObjectStoreExt, PutMode, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Bound catalog-wide index opens.
@@ -497,7 +500,8 @@ async fn maintain_held(
     lease: &LeaseGuard,
     drained: &mut commit::Drained,
 ) -> Result<serde_json::Value> {
-    let mut envelopes = crate::envelopes::cleanup_held(config, lease).await?;
+    let began = lease.head().await?;
+    let (mut envelopes, _) = crate::envelopes::cleanup_held(config, lease).await?;
     // Recover the previous command's private suffix and reconcile configuration
     // once. Quiet native boundaries need only fresh authorization discovery.
     command_recover(config, lease, drained).await?;
@@ -601,11 +605,23 @@ async fn maintain_held(
     .await?;
     let staging = local_staging::plan(config).await?;
     removed += local_staging::remove(config, lease, staging).await?;
-    envelopes += crate::envelopes::cleanup_held(config, lease).await?;
+    // Before the cleanup lists the log: what a members cursor confirmed under an
+    // epoch that it has left is then in it.
+    let inputs = within_step(
+        config,
+        superseded_inputs(config, lease, &[&began, &head], &kept),
+    )
+    .await?;
+    let (deleted, waiting) = crate::envelopes::cleanup_held(config, lease).await?;
+    envelopes += deleted;
     // A manifest is the proof that its version's files were removed: it goes
     // only once the version cleanup of this run has left none behind.
     if cleaned && protected == 0 {
         removed += superseded_history(config, lease, drained, &head, &kept).await?;
+    }
+    if let Some(waiting) = waiting {
+        let inputs = inputs.into_iter().filter(|key| !waiting.contains(key));
+        removed += delete_inputs(config, lease, drained, &head, inputs.collect()).await?;
     }
     let head = boundary(config, lease, drained).await?;
     if head.content.is_some() {
@@ -1179,7 +1195,6 @@ async fn superseded_history(
     head: &ServingHead,
     kept: &[ContentManifest],
 ) -> Result<usize> {
-    let limit = config.writer.maintenance.step_max_duration.as_duration();
     let start = std::time::Instant::now();
     within_step(config, async {
         if head.content.is_none() || kept.is_empty() {
@@ -1284,7 +1299,6 @@ async fn superseded_history(
                     )
                 }),
         );
-        let served = head.content.as_ref().map(|p| p.publication_id.clone());
         let mut deleted = 0;
         for (prefix, floor) in [
             ("publications", None),
@@ -1292,37 +1306,30 @@ async fn superseded_history(
             ("policy", Some(policy_floor)),
             ("identity", Some(identity_floor)),
         ] {
-            let mut listing = store.list(Some(&root.clone().join(prefix)));
-            while let Some(object) = listing.try_next().await? {
-                let relative = fyrr_reader::storage::relative_path(&object.location, &root);
-                let superseded = match floor {
-                    None => !named.contains(&relative),
-                    Some(floor) => {
-                        !named.contains(&relative)
-                            && generation_of(&relative, prefix).is_some_and(|g| g < floor)
-                    }
-                };
-                if !superseded {
-                    continue;
-                }
-                if start.elapsed() >= limit {
-                    break;
-                }
-                let current = if deleted % 64 == 0 {
-                    boundary(config, lease, drained).await?
-                } else {
-                    lease.head().await?
-                };
-                // The references above are those of the head this pass began with.
-                if current.content.as_ref().map(|p| &p.publication_id) != served.as_ref() {
-                    durability.finish().await?;
-                    return Ok(deleted);
-                }
-                match store.delete(&object.location).await {
-                    Ok(()) => deleted += 1,
-                    Err(object_store::Error::NotFound { .. }) => {}
-                    Err(_) => return Err(WriterError::StorageUnavailable),
-                }
+            let objects = store
+                .list(Some(&root.clone().join(prefix)))
+                .map_err(WriterError::from)
+                .try_filter_map(|object| {
+                    let relative = fyrr_reader::storage::relative_path(&object.location, &root);
+                    let superseded = !named.contains(&relative)
+                        && floor.is_none_or(|floor| {
+                            matches!(generation_of(&relative, prefix), Some((None, g)) if g < floor)
+                        });
+                    std::future::ready(Ok(superseded.then_some(object.location)))
+                });
+            if !delete_each(
+                config,
+                lease,
+                drained,
+                head,
+                &store,
+                start,
+                objects,
+                &mut deleted,
+            )
+            .await?
+            {
+                break;
             }
         }
         durability.finish().await?;
@@ -1331,19 +1338,196 @@ async fn superseded_history(
     .await
 }
 
-/// The generation of an object whose key is exactly what the writer gives a
-/// generation, `<prefix>/<generation>-<64 hex digits>.json`; any other key has
-/// none, and is kept.
-fn generation_of(relative: &str, prefix: &str) -> Option<u64> {
+/// Deletes `objects` within the step that began at `start`, and counts them in
+/// `deleted`; false once the head published, since `objects` are superseded by
+/// what the publication of `head` names.
+#[allow(clippy::too_many_arguments)]
+async fn delete_each(
+    config: &Config,
+    lease: &LeaseGuard,
+    drained: &mut commit::Drained,
+    head: &ServingHead,
+    store: &dyn ObjectStore,
+    start: std::time::Instant,
+    objects: impl Stream<Item = Result<Path>>,
+    deleted: &mut usize,
+) -> Result<bool> {
+    let served = |head: &ServingHead| head.content.as_ref().map(|p| p.publication_id.clone());
+    let mut objects = std::pin::pin!(objects);
+    while let Some(object) = objects.try_next().await? {
+        if start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration() {
+            break;
+        }
+        let current = if deleted.is_multiple_of(64) {
+            boundary(config, lease, drained).await?
+        } else {
+            lease.head().await?
+        };
+        if served(&current) != served(head) {
+            return Ok(false);
+        }
+        match store.delete(&object).await {
+            Ok(()) => *deleted += 1,
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(_) => return Err(WriterError::StorageUnavailable),
+        }
+    }
+    Ok(true)
+}
+
+/// The keys of the `grants/`, `directory/` and `members/` objects that nothing
+/// names any more but, for a members part, an envelope of the log. They are read
+/// through the identity of the head that the reader loaded, so what a head of the
+/// last `version_grace` names is kept: that of `heads`, the one this run began with
+/// and the one it has now, and of the retained publications that are newer than
+/// the grace. If the run began with a newer head, so is what the newest older
+/// publication names, and what is written since, under its epoch or a later one.
+/// An older object that they do not name is never named again: a holder of the
+/// namespace lease names what it wrote itself or what the identity already names.
+/// A worker's part is named first by an envelope that its cursor confirms, which no
+/// worker does whose epoch the cursor has left.
+async fn superseded_inputs(
+    config: &Config,
+    lease: &LeaseGuard,
+    heads: &[&ServingHead; 2],
+    kept: &[ContentManifest],
+) -> Result<Vec<String>> {
+    let grace = config.writer.version_grace.as_duration();
+    let old = |at| age(at).is_some_and(|age| age >= grace);
+    let at = kept.iter().position(|m| old(m.committed_at));
+    let [began, _] = heads;
+    let (epoch, recent) = match at {
+        _ if old(began.updated_at)
+            && at.is_none_or(|at| kept[at].committed_at <= began.updated_at) =>
+        {
+            (lease.holder().epoch, &kept[..at.unwrap_or(kept.len())])
+        }
+        Some(at) => (kept[at].lineage.epoch, &kept[..=at]),
+        None => return Ok(Vec::new()),
+    };
+    let (store, root) = namespace_store(config)?;
+    let key = |path: &Path| fyrr_reader::storage::relative_path(path, &root);
+    let mut superseded = Vec::new();
+    let mut parts = BTreeMap::<_, Vec<_>>::new();
+    for prefix in ["grants", "directory", "members"] {
+        let mut listing = store.list(Some(&root.clone().join(prefix)));
+        while let Some(object) = listing.try_next().await? {
+            let key = key(&object.location);
+            match (prefix, generation_of(&key, prefix)) {
+                ("members", Some((Some(source), of))) => {
+                    parts.entry(source.to_owned()).or_default().push((of, key));
+                }
+                (_, Some((None, of))) | ("directory", Some((Some("state"), of))) if of < epoch => {
+                    superseded.push(key);
+                }
+                _ => {}
+            }
+        }
+    }
+    if superseded.is_empty() && parts.is_empty() {
+        return Ok(superseded);
+    }
+    let states = superseded
+        .iter()
+        .any(|key| key.starts_with("directory/state-"));
+    let identities: BTreeMap<_, _> = recent
+        .iter()
+        .map(|manifest| &manifest.identity)
+        .chain(heads.map(|head| &head.identity))
+        .map(|pointer| (&pointer.object, pointer))
+        .collect();
+    let mut named = BTreeSet::new();
+    for pointer in identities.into_values() {
+        let identity: IdentityArtifact =
+            fyrr_reader::storage::artifact(store.as_ref(), &root, pointer).await?;
+        for input in identity.inputs {
+            let path = Path::from(format!("{root}/{}", input.object));
+            if named.insert(key(&path)) && states && input.kind == IdentityInputKind::Directory {
+                let snapshot: DirectorySnapshot =
+                    crate::secrets::read(config, store.as_ref(), &path).await?;
+                named.extend(
+                    snapshot
+                        .state
+                        .map(|state| key(&Path::from(format!("{root}/{}", state.object)))),
+                );
+            }
+        }
+    }
+    superseded.retain(|key| !named.contains(key));
+    for (source, mut parts) in parts {
+        parts.retain(|(_, key)| !named.contains(key));
+        if parts.is_empty() {
+            continue;
+        }
+        let cursor = crate::sync_lease::CursorLease::peek(config, &source, SyncKind::Members);
+        let epoch = match cursor.await {
+            Ok(Some(cursor)) => cursor.lease.map_or(0, |lease| lease.epoch),
+            // Nothing of a retired source is named again.
+            Ok(None) if crate::source::retired(config, &source).await? => u64::MAX,
+            // A lost cursor starts again at an epoch that may be older than a part.
+            Ok(None) | Err(WriterError::CursorInvalid) => 0,
+            Err(error) => return Err(error),
+        };
+        superseded.extend(
+            parts
+                .into_iter()
+                .filter(|(part, _)| *part < epoch)
+                .map(|(_, key)| key),
+        );
+    }
+    Ok(superseded)
+}
+
+/// Deletes the identity inputs at `keys` in one step, as `superseded_history`
+/// deletes what precedes the window.
+async fn delete_inputs(
+    config: &Config,
+    lease: &LeaseGuard,
+    drained: &mut commit::Drained,
+    head: &ServingHead,
+    keys: Vec<String>,
+) -> Result<usize> {
+    let start = std::time::Instant::now();
+    within_step(config, async {
+        let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+        let objects =
+            futures::stream::iter(keys).map(|key| Ok(Path::from(format!("{root}/{key}"))));
+        let mut deleted = 0;
+        delete_each(
+            config,
+            lease,
+            drained,
+            head,
+            &store,
+            start,
+            objects,
+            &mut deleted,
+        )
+        .await?;
+        durability.finish().await?;
+        Ok(deleted)
+    })
+    .await
+}
+
+/// The generation or epoch of an object whose key is exactly what the writer
+/// gives one, `<prefix>/<number>-<64 hex digits>.json`, with the name before the
+/// number, if there is one (`<name>-<number>-<64 hex digits>.json`); any other key
+/// has none, and is kept.
+fn generation_of<'a>(relative: &'a str, prefix: &str) -> Option<(Option<&'a str>, u64)> {
     let name = relative.strip_prefix(prefix)?.strip_prefix('/')?;
-    let (generation, digest) = name.strip_suffix(".json")?.split_once('-')?;
+    let (name, digest) = name.strip_suffix(".json")?.rsplit_once('-')?;
+    let (name, generation) = match name.rsplit_once('-') {
+        Some((name, generation)) => (Some(name), generation),
+        None => (None, name),
+    };
     let number: u64 = generation.parse().ok()?;
     (number.to_string() == generation
         && digest.len() == 64
         && digest
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-    .then_some(number)
+    .then_some((name, number))
 }
 
 #[cfg(test)]
@@ -1355,11 +1539,18 @@ mod generation_key_tests {
         let hex = "0123456789abcdef".repeat(4);
         assert_eq!(
             generation_of(&format!("policy/9-{hex}.json"), "policy"),
-            Some(9)
+            Some((None, 9))
         );
+        for (name, scope) in [("a-1-9", "a-1"), ("7-9", "7"), ("-9", "")] {
+            assert_eq!(
+                generation_of(&format!("members/{name}-{hex}.json"), "members"),
+                Some((Some(scope), 9))
+            );
+        }
         for key in [
             "policy/1-backup.json".to_owned(),
             format!("policy/09-{hex}.json"),
+            format!("policy/{hex}.json"),
             format!("policy/+9-{hex}.json"),
             format!("policy/9-{}.json", hex.to_uppercase()),
             format!("policy/9-{hex}.bak"),
@@ -1398,6 +1589,7 @@ async fn cleanup_versions(
         resolved,
         unresolved,
         envelopes,
+        ..
     } = commit::cleanup_evidence(config, head).await?;
     let mut protected = BTreeSet::new();
     for (_, envelope) in envelopes {

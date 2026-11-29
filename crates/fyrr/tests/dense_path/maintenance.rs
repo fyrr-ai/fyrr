@@ -12,7 +12,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-fn reader_config(worker: &Path, root: &Path, mode: &str) -> PathBuf {
+pub(super) fn reader_config(worker: &Path, root: &Path, mode: &str) -> PathBuf {
     let host = root.join(format!("reader-{mode}"));
     std::fs::create_dir(&host).unwrap();
     let config = host.join("fyrr.toml");
