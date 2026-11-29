@@ -174,9 +174,9 @@ fn content_bytes_of(payload: &fyrr_core::envelope::ContentPayload) -> u64 {
 
 pub(super) struct Pending {
     pub(super) paths: Vec<Path>,
-    /// Whether an envelope of the source, of any kind, is in the log and no
-    /// publication applied or rejected it. A members read or a listing reads no
-    /// log to tell.
+    /// Whether an envelope of the source, of any kind but members, which change
+    /// no row, is in the log and no publication applied or rejected it. A
+    /// members read or a listing reads no log to tell.
     pub(super) source_pending: bool,
     pub(super) content_paths: Vec<Path>,
     /// Whether no publication took the newest envelope the cursor confirmed.
@@ -285,7 +285,10 @@ impl Preparation<'_> {
                 content_count += 1;
                 content_bytes += bytes;
             }
-            if envelope.source_id == self.source.id && !resolved {
+            if envelope.source_id == self.source.id
+                && envelope.kind != SyncKind::Members
+                && !resolved
+            {
                 source_pending = true;
             }
         }

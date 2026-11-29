@@ -173,6 +173,12 @@ async fn incremental_a_members_read_counts_once_its_cursor_write_confirmed_it_on
         );
         settled(&commit, &[]);
     }
+    // What is left does not make a read of the published rights write.
+    let left = envelopes(&worker).await.len();
+    let published = ["a", "b"].map(|id| json!({"id":id,"revision":"p1","readers":["grp:group"]}));
+    input(&root, json!({"epoch":1,"permissions":[published]}));
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    assert_eq!(envelopes(&worker).await.len(), left);
     // All of the read is there, but for the write that gives the lease back.
     read(false);
     dies(&worker, 8, |config| sync(config, "members"));
@@ -458,37 +464,84 @@ async fn incremental_a_members_read_follows_a_removal_that_waits_on_storage() {
     settled(&commit, &[]);
 }
 
-/// A copy has no members chain: the first read there is whole and is published.
-/// A namespace with members that were published is not copied.
+/// A copy has no members chain: the first read there is whole and is published,
+/// and one that dies before it holds nothing, whatever became of the cursor that
+/// was copied. A cursor lost in the copy holds its source until a read there has
+/// completed. A namespace with members that were published is not copied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_copy_reads_its_members_again_on_storage() {
-    let setup = setup_sized(Backend::selected(), 8);
-    let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
-    initial(&root);
-    worker_sync(
-        &worker,
-        &["incremental", "--kind", "content", "--kind", "permissions"],
-    );
-    publish(&commit);
-    input(&root, snapshot(2, true));
-    read_ok(&worker);
-    let to = crate::dense_path::namespace_copy::elsewhere(&worker, "members-copy", None);
-    crate::dense_path::namespace_copy::copied(&worker, &to);
-    assert!(cursor_of(&to, SyncKind::Members).await.last.is_none());
-    settled(&to, &[]);
-    let waiting = parts(&worker).await;
-    worker_sync(&to, &["incremental", "--kind", "members"]);
-    publish(&to);
-    settled(&to, &[]);
-    let copied = parts(&to).await;
-    assert_eq!(copied.len(), 3);
-    assert!(copied[0].sequence > waiting.last().unwrap().sequence);
-    for part in copied {
-        assert_eq!(resolved(&to, &part.envelope_id).await, (true, false));
+    // The cursor that is copied: never lost, or lost, with a read that then
+    // completed or died.
+    for lost in [None, Some(true), Some(false)] {
+        let setup = setup_sized(Backend::selected(), 8);
+        let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
+        initial(&root);
+        worker_sync(
+            &worker,
+            &["incremental", "--kind", "content", "--kind", "permissions"],
+        );
+        publish(&commit);
+        input(&root, snapshot(2, true));
+        read_ok(&worker);
+        if let Some(completes) = lost {
+            lose_cursor(&worker).await;
+            input(&root, snapshot(3, true));
+            let read = dies(&worker, if completes { 20 } else { 6 }, |config| {
+                sync(config, "members")
+            });
+            assert_eq!(read.status.success(), completes);
+        }
+        let from = cursor_of(&worker, SyncKind::Members).await;
+        assert_eq!(from.rejection_generation > 0, lost.is_some());
+        assert_eq!(from.completed_generation > 0, lost == Some(true));
+        let to = crate::dense_path::namespace_copy::elsewhere(&worker, "members-copy", None);
+        crate::dense_path::namespace_copy::copied(&worker, &to);
+        assert!(cursor_of(&to, SyncKind::Members).await.last.is_none());
+        settled(&to, &[]);
+        let content = |epoch: u64, change: Value| {
+            input(&root, json!({"epoch":epoch,"content":[[change]]}));
+            worker_sync(&to, &["incremental", "--kind", "content"]);
+            publish(&to);
+        };
+        input(&root, snapshot(4, true));
+        assert!(
+            !dies(&to, 4, |config| sync(config, "members"))
+                .status
+                .success()
+        );
+        assert_eq!(parts(&to).await.len(), 1);
+        content(5, doc("c", "r5", "fixture document 2"));
+        assert_eq!(source_roots(&to, "incremental").await, ["a", "b", "c"]);
+        settled(&to, &[]);
+        // The cursor of the copy is lost, and a read under the new one dies.
+        lose_cursor(&to).await;
+        content(6, json!({"id":"c","revision":"gone","delete":true}));
+        assert_eq!(source_roots(&to, "incremental").await, ["a", "b", "c"]);
+        input(&root, snapshot(7, true));
+        assert!(
+            !dies(&to, 6, |config| sync(config, "members"))
+                .status
+                .success()
+        );
+        assert!(cursor_of(&to, SyncKind::Members).await.rejection_generation > 0);
+        publish(&to);
+        assert_eq!(source_roots(&to, "incremental").await, ["a", "b", "c"]);
+        settled(&to, &["incremental"]);
+        input(&root, snapshot(8, true));
+        read_ok(&to);
+        publish(&to);
+        assert_eq!(source_roots(&to, "incremental").await, ["a", "b"]);
+        assert!(reads(&to));
+        settled(&to, &[]);
+        let applied = cursor_of(&to, SyncKind::Members).await.last.unwrap();
+        assert!(applied.sequence > from.sequence);
+        assert_eq!(resolved(&to, &applied.id).await, (true, false));
+        input(&root, snapshot(9, true));
+        read_ok(&worker);
+        publish(&commit);
+        assert!(reads(&worker));
     }
-    publish(&commit);
-    assert!(reads(&worker));
 }
 
 /// A members read reads no log, whatever is retained; the commit of a snapshot

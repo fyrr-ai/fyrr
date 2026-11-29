@@ -399,7 +399,7 @@ pub(crate) async fn chains<L: Link>(
         let mut lost = false;
         if cursor.as_ref().is_none_or(|state| {
             kind == SyncKind::Members
-                && state.rejection_generation > 0
+                && state.rejection_generation > state.completed_generation
                 && state.updated_at == chrono::DateTime::UNIX_EPOCH
         }) {
             for link in listed.values().filter(|link| {
@@ -1244,6 +1244,10 @@ async fn drain(
     mut markers: Markers,
     (pointer, policy): (GenerationPointer, PolicyArtifact),
 ) -> Result<(CommitReceipt, bool)> {
+    let waiting = async |head: ServingHead| {
+        let policy = (head.policy == pointer).then_some(&policy);
+        pending_of(config, &head, policy, None).await
+    };
     let mut next = None;
     loop {
         crate::envelopes::discard_purged(config, lease).await?;
@@ -1254,10 +1258,7 @@ async fn drain(
         } else {
             let envelopes = match next.take() {
                 Some(envelopes) => envelopes,
-                None => {
-                    let policy = (head.policy == pointer).then_some(&policy);
-                    pending_of(config, &head, policy, None).await?
-                }
+                None => waiting(head.clone()).await?,
             };
             commit_group(config, envelopes, &head, &mut markers).await?
         };
@@ -1270,7 +1271,7 @@ async fn drain(
             || empty
             || lease.head().await?.content.is_none()
             || {
-                next = Some(pending(config, &lease.head().await?).await?);
+                next = Some(waiting(lease.head().await?).await?);
                 next.as_ref().is_some_and(Vec::is_empty)
             }
         {

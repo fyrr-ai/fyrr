@@ -403,6 +403,7 @@ pub(crate) async fn cleanup_held(
         .collect();
     let keys = listed
         .values()
+        .filter(|e| !resolved.contains(&e.envelope_id))
         .map(|e| (e.source_id.clone(), e.kind))
         .collect();
     let (chains, _, _) = crate::commit::chains(
