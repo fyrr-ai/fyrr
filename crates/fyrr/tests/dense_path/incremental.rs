@@ -8196,3 +8196,127 @@ async fn incremental_a_late_part_of_a_rejected_listing_deletes_nothing_on_storag
 async fn incremental_a_late_part_of_a_rejected_listing_spares_its_replacement_on_storage() {
     late_listing_part(true).await;
 }
+
+/// The committer of a listing of two parts, whose deletes are over the rows of a
+/// group, dies after `at` and the parts are over age when it runs again. With its
+/// first part `published` the listing was accepted before the crash and is
+/// finished; before that it is rejected whole and deletes nothing.
+async fn interrupted_listing(at: &'static str, published: bool) {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("c","r1","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    one_row_groups(&commit);
+    list_a_in_parts(&worker, &root, 3, 2);
+    let parts = listing_envelopes(&worker).await;
+    let before = publication(&commit).await.1.sequence;
+    // A head before that of the first publication only takes or renews the lease.
+    let (gate, hook) = super::corrections::RequestGate::new(move |request, body, after| {
+        after
+            && request.starts_with("PUT ")
+            && request.contains(at)
+            && (at != "/head.json "
+                || serde_json::from_slice::<Value>(body)
+                    .is_ok_and(|head| head["content"]["sequence"].as_u64() == Some(before + 1)))
+    });
+    let (proxy, guard) = super::corrections::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let gate = gate;
+    let mut committer = super::coordination::CommitProcess::spawn_command(
+        &super::corrections::proxied(&commit, &proxy),
+        &["writer", "commit"],
+        Arc::new(AtomicBool::new(false)),
+    );
+    gate.entered();
+    committer.child().kill().unwrap();
+    assert!(!committer.finish_bounded().status.success());
+    gate.release();
+    drop(guard);
+    fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
+    let served = source_roots(&worker, "incremental").await;
+    assert_eq!(served.len(), if published { 2 } else { 3 }, "{served:?}");
+    publish(&commit);
+    let mut states = Vec::new();
+    for (_, part) in &parts {
+        states.push(resolved(&commit, &part.envelope_id).await);
+    }
+    let roots = source_roots(&worker, "incremental").await;
+    let expected: (_, &[&str]) = if published {
+        ((true, false), &["a"])
+    } else {
+        ((false, true), &["a", "b", "c"])
+    };
+    assert_eq!(
+        (states, roots),
+        (
+            vec![expected.0; 2],
+            expected.1.iter().map(|id| id.to_string()).collect()
+        ),
+        "(applied, rejected) of the parts and the documents after {at}"
+    );
+    list_a_in_parts(&worker, &root, 4, 2);
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "incremental").await, ["a"], "{at}");
+}
+
+/// Killed after the first delete, and after the manifest that no head names.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_interrupted_before_its_first_publication_deletes_nothing_on_storage()
+{
+    interrupted_listing("/_versions/", false).await;
+    interrupted_listing("/publications/", false).await;
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_interrupted_between_its_publications_is_finished_on_storage() {
+    interrupted_listing("/head.json ", true).await;
+}
+
+/// The last part of a listing lands after a commit applied the first one, over
+/// age or over the bounds of a group: the listing is finished.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_late_part_of_a_begun_listing_is_finished_on_storage() {
+    for aged in [true, false] {
+        let (worker, commit, root) = fixture();
+        publish_initial(&worker, &commit, &root);
+        input(
+            &root,
+            json!({"epoch":2,"listing":[
+                {"last":false,"complete":false,"roots":["a"]},
+                {"last":true,"complete":true,"roots":["x","y"]}]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "reconcile"]);
+        let parts = listing_envelopes(&worker).await;
+        let loaded = fyrr_core::config::load(&worker).unwrap();
+        let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let late = store.get(&parts[1].0).await.unwrap().bytes().await.unwrap();
+        store.delete(&parts[1].0).await.unwrap();
+        publish(&commit);
+        store.put(&parts[1].0, late.into()).await.unwrap();
+        if aged {
+            age(&worker, &parts[1].1.envelope_id, 4).await;
+        } else {
+            one_row_groups(&commit);
+        }
+        publish(&commit);
+        for (_, part) in &parts {
+            assert_eq!(
+                resolved(&commit, &part.envelope_id).await,
+                (true, false),
+                "aged: {aged}, {part:?}"
+            );
+        }
+        assert_eq!(source_roots(&worker, "incremental").await, ["a"]);
+    }
+}

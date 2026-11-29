@@ -34,13 +34,14 @@ pub(crate) async fn commit_one(
     if current_policy.settings != namespace_settings(config) {
         return Err(WriterError::NamespaceSettingsFixed);
     }
-    let (mut accepted, mut rejected, rewinding) =
+    let (mut accepted, mut rejected, rewinding, applied) =
         accept_envelopes(config, &head, &current_policy, &markers, envelopes).await?;
     reject_rewound(config, &head, &rewinding, &mut accepted, &mut rejected).await?;
     let mut rejection_head = head.clone();
     rejection_head.rejected_envelope_ids = rejected.clone();
-    let blocked =
-        blocked_sources(&unconsumed_rejections(config, &rejection_head, &accepted, read).await?);
+    let blocked = blocked_sources(
+        &unconsumed_rejections(config, &rejection_head, &accepted, applied, read).await?,
+    );
     let mut envelopes: Vec<_> = accepted
         .into_iter()
         .filter(|e| {
@@ -420,22 +421,45 @@ async fn accept_envelopes(
     current_policy: &PolicyArtifact,
     markers: &RejectionFences,
     envelopes: Vec<PreparedEnvelope>,
-) -> Result<(Vec<PreparedEnvelope>, Vec<String>, BTreeMap<Read, u32>)> {
+) -> Result<(
+    Vec<PreparedEnvelope>,
+    Vec<String>,
+    BTreeMap<Read, u32>,
+    Option<Vec<PreparedEnvelope>>,
+)> {
     let mut rejected = head.rejected_envelope_ids.clone();
     let mut accepted = Vec::new();
     // The reads with an envelope rejected in this pass, with the newest
     // rejection generation rejected.
     let mut rewinding = BTreeMap::new();
+    let mut applied = None;
     for envelope in envelopes {
         // An authorization envelope that follows a rejected one of its source
         // and kind was prepared on the cursor the rejected one moved, or is a
         // later part of its read, as a later part of a listing is: it is
         // rejected and read again.
-        let reason = if rewound(&rewinding, &envelope) {
+        let mut reason = if rewound(&rewinding, &envelope) {
             Some(rewind_reason(envelope.kind))
         } else {
             refusal(config, head, current_policy, markers, &envelope).await?
         };
+        // The age and the bounds of a listing are judged with its first part: one
+        // that a publication applied a part of is finished.
+        if envelope.kind == SyncKind::Reconcile
+            && matches!(
+                reason,
+                Some("envelope_expired" | "envelope_bounds_exceeded")
+            )
+        {
+            if applied.is_none() {
+                applied = Some(applied_envelopes(config, head).await?);
+            }
+            let part = (rewound_read(&envelope), envelope.rejection_generation);
+            let mut log = applied.iter().flatten();
+            if log.any(|e| (rewound_read(e), e.rejection_generation) == part) {
+                reason = None;
+            }
+        }
         if let Some(reason) = reason {
             crate::apply::reject(config, &envelope, reason, &mut rejected).await?;
             if let Some(read) = rewound_read(&envelope) {
@@ -448,7 +472,7 @@ async fn accept_envelopes(
             accepted.push(envelope);
         }
     }
-    Ok((accepted, rejected, rewinding))
+    Ok((accepted, rejected, rewinding, applied))
 }
 
 /// The identity the configuration and the inputs give, and whether the head
@@ -606,7 +630,7 @@ async fn waits(
         return Ok(false);
     }
     let blocked = if pending.iter().any(|e| e.kind == SyncKind::Content) {
-        blocked_sources(&unconsumed_rejections(config, head, pending, read).await?)
+        blocked_sources(&unconsumed_rejections(config, head, pending, None, read).await?)
     } else {
         BTreeSet::new()
     };

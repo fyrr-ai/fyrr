@@ -965,11 +965,12 @@ fn replacement_matches(
 
 /// The rejections that neither `applying` nor an applied envelope still in the
 /// log consumed. Cleanup keeps the latest applied complete read, so this proof
-/// survives it.
+/// survives it. `applied` are those of the log, when the caller has read them.
 pub(crate) async fn unconsumed_rejections(
     config: &Config,
     head: &ServingHead,
     applying: &[PreparedEnvelope],
+    applied: Option<Vec<PreparedEnvelope>>,
     read: &mut Markers,
 ) -> Result<Vec<RejectionMarker>> {
     let resolved = resolved(config, head).await?;
@@ -977,13 +978,27 @@ pub(crate) async fn unconsumed_rejections(
     if resolved.rejected_ids().next().is_none() {
         return Ok(Vec::new());
     }
-    let (store, root) = namespace_store(config)?;
-    let paths: Vec<_> = store
-        .list(Some(&root.join("envelopes")))
-        .try_collect()
-        .await?;
-    let mut reads = applying.to_vec();
-    for path in paths.into_iter().map(|object| object.location) {
+    let applied = match applied {
+        Some(applied) => applied,
+        None => applied_envelopes(config, head).await?,
+    };
+    let reads: Vec<_> = applying.iter().chain(&applied).collect();
+    Ok(markers(config, &resolved, read)
+        .await?
+        .into_iter()
+        .filter(|marker| !consumed(marker, &reads))
+        .collect())
+}
+
+/// The applied envelopes still in the log.
+pub(crate) async fn applied_envelopes(
+    config: &Config,
+    head: &ServingHead,
+) -> Result<Vec<PreparedEnvelope>> {
+    let (store, _) = namespace_store(config)?;
+    let (paths, resolved) = envelope_paths(config, head).await?;
+    let mut applied = Vec::new();
+    for path in paths {
         if path
             .filename()
             .and_then(|n| n.strip_suffix(".json"))
@@ -991,18 +1006,13 @@ pub(crate) async fn unconsumed_rejections(
         {
             // One that does not parse is attributed by its chain, not here.
             match fyrr_reader::storage::read_contract(store.as_ref(), &path).await {
-                Ok(envelope) => reads.push(envelope),
+                Ok(envelope) => applied.push(envelope),
                 Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {}
                 Err(error) => return Err(error.into()),
             }
         }
     }
-    let reads: Vec<_> = reads.iter().collect();
-    Ok(markers(config, &resolved, read)
-        .await?
-        .into_iter()
-        .filter(|marker| !consumed(marker, &reads))
-        .collect())
+    Ok(applied)
 }
 
 /// One operation-scoped discovery for envelope retention and native-file protection.
@@ -1210,7 +1220,8 @@ pub(crate) async fn drain_authorization(
         }
         // Authorization only, so no content waits on what `remaining` replaces.
         let mut markers = Markers::new();
-        let unresolved = unconsumed_rejections(config, &head, &remaining, &mut markers).await?;
+        let unresolved =
+            unconsumed_rejections(config, &head, &remaining, None, &mut markers).await?;
         let group = commit_group_with_rejections(config, remaining, &head, unresolved).await?;
         if group.is_empty() {
             return Ok(groups);
@@ -1265,7 +1276,7 @@ pub(crate) async fn commit_group(
     head: &ServingHead,
     markers: &mut Markers,
 ) -> Result<Vec<PreparedEnvelope>> {
-    let published = unconsumed_rejections(config, head, &[], markers).await?;
+    let published = unconsumed_rejections(config, head, &[], None, markers).await?;
     commit_group_with_rejections(config, pending, head, published).await
 }
 /// `published` are the rejections that no published read replaces.
