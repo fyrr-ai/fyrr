@@ -460,7 +460,7 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
 }
 
 /// `POST /v1/namespaces/dense-fixture/query` as the read key.
-async fn ask(reader: &super::http_mcp::Reader, body: Value) -> (u16, Value) {
+pub(super) async fn ask(reader: &super::http_mcp::Reader, body: Value) -> (u16, Value) {
     let response = reader
         .client
         .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))

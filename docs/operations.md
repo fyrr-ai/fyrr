@@ -159,8 +159,9 @@ Only a namespace written through the [write API](http-api.md) is restored.
 Both publish the Lance version of the chosen publication again, as a new
 version under the namespace lease: its documents come back as they were then,
 **with the readers they had then**. The namespace's current settings, policy and
-identity stay, and a write the API accepts during the restore is applied after
-it. A namespace of connector sources is a derived index and fails with
+identity stay: an attribute index that the settings have switched off since is
+dropped with the restore, and one switched on since is built by the next
+maintenance. A write the API accepts during the restore is applied after it. A namespace of connector sources is a derived index and fails with
 `restore_unsupported`: sync it again, or copy a backup back (see below). A copy
 of one fails the same way, and so does a namespace with a retired source, whose
 purged rows a restore would bring back. `fyrr

@@ -112,7 +112,7 @@ pub(crate) async fn change_schema(
 }
 
 /// Drops the indexes of the attributes that the settings no longer ask for.
-async fn drop_attribute_indexes(
+pub(crate) async fn drop_attribute_indexes(
     config: &Config,
     lease: &LeaseGuard,
     dataset: &mut Dataset,

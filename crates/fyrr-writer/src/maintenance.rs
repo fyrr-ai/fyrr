@@ -452,6 +452,8 @@ async fn restore_held(
         &mut work,
     ))
     .await?;
+    // An index that the settings have switched off since does not come back.
+    commit::drop_attribute_indexes(config, lease, &mut dataset, &mut work).await?;
     let version = commit::publish(
         config,
         lease,
