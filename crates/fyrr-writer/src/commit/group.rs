@@ -34,19 +34,46 @@ pub(crate) async fn commit_one(
     if current_policy.settings != namespace_settings(config) {
         return Err(WriterError::NamespaceSettingsFixed);
     }
-    let (mut accepted, mut rejected, rewinding) =
-        accept_envelopes(config, &head, &current_policy, &markers, envelopes).await?;
-    reject_rewound(config, &head, &rewinding, &mut accepted, &mut rejected).await?;
+    let (authorization, mut others): (Vec<_>, Vec<_>) = envelopes
+        .into_iter()
+        .partition(|e| e.kind.is_authorization());
+    let mut envelopes = Vec::new();
+    let mut rejected = head.rejected_envelope_ids.clone();
+    let rewinding = accept_envelopes(
+        config,
+        &head,
+        &current_policy,
+        &markers,
+        authorization,
+        &mut envelopes,
+        &mut rejected,
+    )
+    .await?;
+    reject_rewound(config, &head, &rewinding, &mut envelopes, &mut rejected).await?;
     let mut rejection_head = head.clone();
     rejection_head.rejected_envelope_ids = rejected.clone();
-    let blocked =
-        blocked_sources(&unconsumed_rejections(config, &rejection_head, &accepted, read).await?);
-    let mut envelopes: Vec<_> = accepted
-        .into_iter()
-        .filter(|e| {
-            e.kind != fyrr_core::connector::SyncKind::Content || !blocked.contains(&e.source_id)
+    let unconsumed = unconsumed_rejections(config, &rejection_head, &envelopes, read).await?;
+    let blocked = blocked_sources(&unconsumed, &current_policy);
+    // Content that is held back is not judged: none of it is refused past one
+    // that waits.
+    others.retain(|e| e.kind != SyncKind::Content || !blocked.contains(&e.source_id));
+    let judged: Vec<_> = others
+        .iter()
+        .map(|e| {
+            let key = (e.source_id.clone(), e.kind);
+            (key, e.sequence, e.envelope_id.clone())
         })
         .collect();
+    accept_envelopes(
+        config,
+        &head,
+        &current_policy,
+        &markers,
+        others,
+        &mut envelopes,
+        &mut rejected,
+    )
+    .await?;
     // Before the first content a permissions envelope has no rows to be checked
     // against: it waits, and none of its grants is prepared, while the rest of
     // the commit (its rejections, identity and policy) is published.
@@ -148,8 +175,22 @@ pub(crate) async fn commit_one(
         }
         None => false,
     };
-    rejected.sort();
     let (Some(mut dataset), true) = (dataset, verified) else {
+        // What is accepted waits, but never behind a rejected one of its chain:
+        // it is rejected with it, and read again.
+        let mut newest = BTreeMap::new();
+        for (key, sequence, _) in judged.iter().filter(|(.., id)| rejected.contains(id)) {
+            let newest = newest.entry(key).or_insert(*sequence);
+            *newest = (*newest).max(*sequence);
+        }
+        for envelope in &envelopes {
+            let key = (envelope.source_id.clone(), envelope.kind);
+            if newest.get(&key).is_some_and(|n| *n > envelope.sequence) {
+                let reason = "chain_rewind_required";
+                crate::apply::reject(config, envelope, reason, &mut rejected).await?;
+            }
+        }
+        rejected.sort();
         // No content publishes, only the rejections. A permissions envelope
         // has no rows to be checked against before the first content: it
         // waits, and its container grants are not published without them.
@@ -163,6 +204,7 @@ pub(crate) async fn commit_one(
         lease.publish(head).await?;
         return Ok(0);
     };
+    rejected.sort();
     build_indexes(
         config,
         lease,
@@ -443,21 +485,18 @@ async fn superseded(
     Ok(false)
 }
 
+/// Judges `envelopes`: each goes into `accepted`, or is rejected into
+/// `rejected`. Returns the sources and authorization kinds with an envelope
+/// rejected in this pass, with the newest rejection generation rejected.
 async fn accept_envelopes(
     config: &Config,
     head: &ServingHead,
     current_policy: &PolicyArtifact,
     markers: &RejectionFences,
     envelopes: Vec<PreparedEnvelope>,
-) -> Result<(
-    Vec<PreparedEnvelope>,
-    Vec<String>,
-    BTreeMap<(String, SyncKind), u32>,
-)> {
-    let mut rejected = head.rejected_envelope_ids.clone();
-    let mut accepted = Vec::new();
-    // The sources and authorization kinds with an envelope rejected in this
-    // pass, with the newest rejection generation rejected.
+    accepted: &mut Vec<PreparedEnvelope>,
+    rejected: &mut Vec<String>,
+) -> Result<BTreeMap<(String, SyncKind), u32>> {
     let mut rewinding = BTreeMap::new();
     // The listing parts after one that a publication applied.
     let mut begun = BTreeSet::new();
@@ -486,7 +525,7 @@ async fn accept_envelopes(
                 })
         };
         if let Some(reason) = reason {
-            crate::apply::reject(config, &envelope, reason, &mut rejected).await?;
+            crate::apply::reject(config, &envelope, reason, rejected).await?;
             // A listing is rejected whole: so are its parts before this one.
             let mut before = before.cloned();
             while let Some(at) = accepted
@@ -494,8 +533,7 @@ async fn accept_envelopes(
                 .position(|e: &PreparedEnvelope| Some(&e.envelope_id) == before.as_ref())
             {
                 let part = accepted.remove(at);
-                crate::apply::reject(config, &part, "listing_rewind_required", &mut rejected)
-                    .await?;
+                crate::apply::reject(config, &part, "listing_rewind_required", rejected).await?;
                 before = part_before(&part).cloned();
             }
             if envelope.kind.is_authorization() {
@@ -508,7 +546,7 @@ async fn accept_envelopes(
             accepted.push(envelope);
         }
     }
-    Ok((accepted, rejected, rewinding))
+    Ok(rewinding)
 }
 
 /// The identity the configuration and the inputs give, and whether the head
@@ -664,14 +702,14 @@ pub(crate) async fn idle(
     })
 }
 
-/// Whether `pending` changes nothing a commit would publish: it is empty, or,
-/// before the first content, it is permissions, members and listing envelopes,
-/// content that publishes nothing and the content of sources whose permissions
-/// were rejected, none of them to be rejected. Permissions and listings wait for
-/// rows to be checked against; a members snapshot and content that publishes
+/// Whether `pending` changes nothing a commit would publish: it is only content
+/// that a commit holds back and does not judge, of sources with a rejected
+/// authorization read that no published one replaced; or, before the first
+/// content, also permissions, members and listing envelopes and content that
+/// publishes nothing, none of them to be rejected. Permissions and listings wait
+/// for rows to be checked against; a members snapshot and content that publishes
 /// nothing have no manifest to be recorded as applied in, so they stay pending,
-/// the snapshot once its identity `inputs` are published; blocked content waits
-/// for a replacement of the rejected read.
+/// the snapshot once its identity `inputs` are published.
 async fn waits(
     config: &Config,
     head: &ServingHead,
@@ -683,14 +721,21 @@ async fn waits(
     if pending.is_empty() {
         return Ok(true);
     }
-    if head.content.is_some() {
+    let published = head.content.is_some();
+    if published && pending.iter().any(|e| e.kind != SyncKind::Content) {
         return Ok(false);
     }
     let blocked = if pending.iter().any(|e| e.kind == SyncKind::Content) {
-        blocked_sources(&unconsumed_rejections(config, head, pending, read).await?)
+        blocked_sources(
+            &unconsumed_rejections(config, head, pending, read).await?,
+            policy,
+        )
     } else {
         BTreeSet::new()
     };
+    if published {
+        return Ok(pending.iter().all(|e| blocked.contains(&e.source_id)));
+    }
     if pending
         .iter()
         .any(|e| crate::commit::publishes(e) && !blocked.contains(&e.source_id))

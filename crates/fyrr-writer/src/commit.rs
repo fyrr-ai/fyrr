@@ -749,6 +749,16 @@ struct Held {
     manifest: String,
     checkpoint: GenerationPointer,
     published: Arc<Published>,
+    unconsumed: Option<Unconsumed>,
+}
+
+/// The rejections that no applied envelope in the log consumed. A cleanup keeps
+/// the proof, and a purge, which deletes it, changes the policy: what the log
+/// holds of one manifest, policy and rejections of the head proves the same.
+struct Unconsumed {
+    policy: GenerationPointer,
+    head_rejected: Vec<String>,
+    markers: Vec<RejectionMarker>,
 }
 static PUBLISHED: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
 const PUBLISHED_MAX: usize = 16;
@@ -843,6 +853,7 @@ pub(crate) async fn resolved_of(
         manifest: pointer.manifest.clone(),
         checkpoint: evidence.checkpoint,
         published: published.clone(),
+        unconsumed: None,
     });
     Ok(Resolved {
         published,
@@ -985,12 +996,57 @@ pub(crate) async fn unconsumed_rejections(
     if resolved.rejected_ids().next().is_none() {
         return Ok(Vec::new());
     }
+    let published = match held_unconsumed(config, head, |held| {
+        held.as_ref()
+            .filter(|u| u.policy == head.policy && u.head_rejected == head.rejected_envelope_ids)
+            .map(|u| u.markers.clone())
+    })? {
+        Some(markers) => markers,
+        None => unconsumed_by_log(config, head, &resolved, read).await?,
+    };
+    let applying: Vec<_> = applying.iter().collect();
+    Ok(published
+        .into_iter()
+        .filter(|marker| !consumed(marker, &applying))
+        .collect())
+}
+
+/// Hands `take` what this process holds for the served publication of `head`:
+/// none before the first content.
+fn held_unconsumed<T: Default>(
+    config: &Config,
+    head: &ServingHead,
+    take: impl FnOnce(&mut Option<Unconsumed>) -> T,
+) -> Result<T> {
+    let namespace = (dataset_uri(config), head.incarnation.clone());
+    let mut cache = PUBLISHED
+        .lock()
+        .map_err(|_| WriterError::RuntimeUnavailable)?;
+    let held = cache.iter_mut().find(|held| {
+        held.namespace == namespace
+            && head
+                .content
+                .as_ref()
+                .is_some_and(|p| p.manifest == held.manifest)
+    });
+    Ok(held
+        .map(|held| take(&mut held.unconsumed))
+        .unwrap_or_default())
+}
+
+async fn unconsumed_by_log(
+    config: &Config,
+    head: &ServingHead,
+    resolved: &Resolved,
+    read: &mut Markers,
+) -> Result<Vec<RejectionMarker>> {
     let (store, root) = namespace_store(config)?;
     let paths: Vec<_> = store
         .list(Some(&root.join("envelopes")))
         .try_collect()
         .await?;
-    let mut reads = applying.to_vec();
+    let mut reads: Vec<PreparedEnvelope> = Vec::new();
+    let mut whole = true;
     for path in paths.into_iter().map(|object| object.location) {
         if path
             .filename()
@@ -1000,17 +1056,25 @@ pub(crate) async fn unconsumed_rejections(
             // One that does not parse is attributed by its chain, not here.
             match fyrr_reader::storage::read_contract(store.as_ref(), &path).await {
                 Ok(envelope) => reads.push(envelope),
-                Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {}
+                Err(fyrr_reader::storage::StorageError::PublicationInvalid) => whole = false,
                 Err(error) => return Err(error.into()),
             }
         }
     }
     let reads: Vec<_> = reads.iter().collect();
-    Ok(markers(config, &resolved, read)
-        .await?
-        .into_iter()
-        .filter(|marker| !consumed(marker, &reads))
-        .collect())
+    let mut unconsumed = markers(config, resolved, read).await?;
+    unconsumed.retain(|marker| !consumed(marker, &reads));
+    // One that does not parse may be read later.
+    if whole {
+        held_unconsumed(config, head, |held| {
+            *held = Some(Unconsumed {
+                policy: head.policy.clone(),
+                head_rejected: head.rejected_envelope_ids.clone(),
+                markers: unconsumed.clone(),
+            });
+        })?;
+    }
+    Ok(unconsumed)
 }
 
 /// One operation-scoped discovery for envelope retention and native-file protection.
@@ -1219,7 +1283,7 @@ pub(crate) async fn drain_authorization(
         if remaining.is_empty() {
             return Ok(groups);
         }
-        crate::envelopes::discard_purged(config, lease).await?;
+        let policy = crate::envelopes::discard_purged(config, lease).await?;
         let head = lease.head().await?;
         if head.content.is_none() {
             return Ok(groups);
@@ -1227,7 +1291,8 @@ pub(crate) async fn drain_authorization(
         // Authorization only, so no content waits on what `remaining` replaces.
         let mut markers = Markers::new();
         let unresolved = unconsumed_rejections(config, &head, &remaining, &mut markers).await?;
-        let group = commit_group_with_rejections(config, remaining, &head, unresolved).await?;
+        let group =
+            commit_group_with_rejections(config, remaining, &head, &policy, unresolved).await?;
         if group.is_empty() {
             return Ok(groups);
         }
@@ -1250,7 +1315,7 @@ async fn drain(
     };
     let mut next = None;
     loop {
-        crate::envelopes::discard_purged(config, lease).await?;
+        let current = crate::envelopes::discard_purged(config, lease).await?;
         let head = lease.head().await?;
         let stopped = stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire));
         let group = if stopped {
@@ -1260,7 +1325,7 @@ async fn drain(
                 Some(envelopes) => envelopes,
                 None => waiting(head.clone()).await?,
             };
-            commit_group(config, envelopes, &head, &mut markers).await?
+            commit_group(config, envelopes, &head, &current, &mut markers).await?
         };
         let empty = group.is_empty();
         if !stopped {
@@ -1284,16 +1349,18 @@ pub(crate) async fn commit_group(
     config: &Config,
     pending: Vec<PreparedEnvelope>,
     head: &ServingHead,
+    policy: &PolicyArtifact,
     markers: &mut Markers,
 ) -> Result<Vec<PreparedEnvelope>> {
     let published = unconsumed_rejections(config, head, &[], markers).await?;
-    commit_group_with_rejections(config, pending, head, published).await
+    commit_group_with_rejections(config, pending, head, policy, published).await
 }
 /// `published` are the rejections that no published read replaces.
 async fn commit_group_with_rejections(
     config: &Config,
     mut pending: Vec<PreparedEnvelope>,
     head: &ServingHead,
+    policy: &PolicyArtifact,
     published: Vec<RejectionMarker>,
 ) -> Result<Vec<PreparedEnvelope>> {
     // A replacement that is pending consumes a rejection for the order of its key.
@@ -1307,11 +1374,12 @@ async fn commit_group_with_rejections(
     // authorization read, as `commit_one` holds it back. A group holds one kind,
     // except before the first content, when the authorization waits in every group:
     // the replacement is committed with the content, or rejected and it waits again.
-    let blocked = blocked_sources(if head.content.is_none() {
+    let held_by = if head.content.is_none() {
         &unresolved
     } else {
         &published
-    });
+    };
+    let blocked = blocked_sources(held_by, policy);
     pending.retain(|e| {
         e.kind != fyrr_core::connector::SyncKind::Content || !blocked.contains(&e.source_id)
     });
@@ -1754,10 +1822,14 @@ pub(crate) async fn read_envelopes(
     Ok((envelopes, unreadable))
 }
 
-fn blocked_sources(rejections: &[RejectionMarker]) -> BTreeSet<String> {
+/// The sources whose content a commit holds back, unjudged, until a read
+/// replaces the authorization read that was rejected. None replaces one of a
+/// retired source: its content is not held back, but refused as the rest is.
+fn blocked_sources(rejections: &[RejectionMarker], policy: &PolicyArtifact) -> BTreeSet<String> {
     rejections
         .iter()
         .filter(|marker| marker.kind.is_authorization())
+        .filter(|marker| !policy.retired_sources.contains_key(&marker.source_id))
         .map(|marker| marker.source_id.clone())
         .collect()
 }

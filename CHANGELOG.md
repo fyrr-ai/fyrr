@@ -814,6 +814,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   without deleting, also one that a crash stopped between its deletes. An older
   listing deleted a document that a newer one named again.
 
+- A commit rejects no content or listing past an older one of its source that
+  waits. Content held back by a permissions read that the same commit rejects is
+  judged once the read is replaced, and before the first content a read that found
+  nothing is rejected with a later one of its source and read again with it.
+  While only held-back content waits, a commit takes no lease and writes nothing.
+  Content of a retired source is never held back: the next commit rejects it.
+
 - Before the first content of a namespace, members snapshots and content reads
   that found nothing, over the rows or bytes of one commit group, or a waiting
   listing, no longer keep a newer snapshot, or content that only deletes, from

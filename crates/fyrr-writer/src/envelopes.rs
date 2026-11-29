@@ -319,17 +319,18 @@ pub(crate) async fn purged_envelopes(
 
 /// Purged sources cannot leave unpublished worker payloads in the log.
 /// Applied fragments remain pinned by retained publications and age out normally.
+/// Returns the policy of the head.
 pub(crate) async fn discard_purged(
     config: &Config,
     lease: &crate::lease::LeaseGuard,
-) -> Result<usize> {
+) -> Result<fyrr_core::publication::PolicyArtifact> {
     let head = lease.head().await?;
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
     let policy: fyrr_core::publication::PolicyArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
     let purged = purged_envelopes(config, &head, &policy).await?;
     if purged.is_empty() {
-        return Ok(0);
+        return Ok(policy);
     }
     let resolved = crate::commit::resolved(config, &head).await?;
     let mut retired = Vec::new();
@@ -365,17 +366,16 @@ pub(crate) async fn discard_purged(
         retired.push(path);
     }
     let deletion_store = store.as_ref();
-    let deleted = crate::io::bounded(retired, |path| async move {
+    crate::io::bounded(retired, |path| async move {
         lease.head().await?;
         match deletion_store.delete(&path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(_) => Err(WriterError::StorageUnavailable),
         }
     })
-    .await?
-    .len();
+    .await?;
     durability.finish().await?;
-    Ok(deleted)
+    Ok(policy)
 }
 
 pub(crate) async fn cleanup_held(

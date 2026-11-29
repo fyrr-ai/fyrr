@@ -2,6 +2,7 @@
 use super::coordination::{
     command, committer_host, host_command, publication, worker_command, worker_sync,
 };
+use super::storage_budget::writes_storage;
 use super::*;
 use arrow_array::{Array, StringArray};
 use fyrr_core::connector::SyncKind;
@@ -3113,43 +3114,46 @@ async fn incremental_a_read_with_long_cursors_is_split_as_it_encodes_on_storage(
     assert_eq!(row_readers(&batch, "b").len(), 1500);
 }
 
-/// The requests of `rounds` commits of `commit` that write to storage, as an
-/// observer between the committer and its storage sees them.
+/// The requests of `rounds` commits of `commit` that write to storage, before the
+/// first publication.
 fn observed_writes(commit: &Path, rounds: usize) -> Vec<String> {
-    use std::sync::{Arc, Mutex, atomic::AtomicBool};
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let writes = Arc::new(Mutex::new(Vec::new()));
-    let seen = writes.clone();
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
-        let line = request.lines().next().unwrap_or_default();
-        if !after
-            && ["PUT ", "POST ", "DELETE ", "PATCH "]
-                .iter()
-                .any(|m| line.starts_with(m))
-        {
-            seen.lock().unwrap().push(line.to_owned());
-        }
-        false
-    });
-    let stop = Arc::new(AtomicBool::new(false));
-    let (proxy, guard) =
-        super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
-    let proxied = commit.parent().unwrap().join("observed.toml");
-    std::fs::write(
-        &proxied,
-        std::fs::read_to_string(commit)
-            .unwrap()
-            .replace(&endpoint, &proxy),
-    )
-    .unwrap();
+    let (proxied, requests, _proxy) = observed(commit);
     for _ in 0..rounds {
         let receipt = publish(&proxied);
         assert!(receipt["publication_id"].is_null(), "{receipt}");
     }
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    drop(guard);
-    writes.lock().unwrap().clone()
+    let mut writes = requests.lock().unwrap().clone();
+    writes.retain(|request| writes_storage(request));
+    writes
+}
+
+/// The configuration `commit` behind an observer between the committer and its
+/// storage, and the requests that the observer sees.
+fn observed(
+    commit: &Path,
+) -> (
+    PathBuf,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    super::corrections::ProxyGuard,
+) {
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+        let line = request.lines().next().unwrap_or_default();
+        if !after {
+            seen.lock().unwrap().push(line.to_owned());
+        }
+        false
+    });
+    let (proxy, guard) = super::corrections::proxy_at_boundary(
+        endpoint.clone(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    (super::corrections::proxied(commit, &proxy), requests, guard)
 }
 
 /// Before the first content, permissions envelopes wait for rows to be checked
@@ -3782,8 +3786,9 @@ async fn incremental_deletes_after_empty_content_over_group_bytes_are_published_
     }
 }
 
-/// A commit reads each rejection marker at most once, the idle check before it
-/// included: here empty content of two sources over the age, one after the other.
+/// A commit reads each rejection marker of the head once, the idle check before
+/// it included, and none that it writes: here empty content of three sources over
+/// the age, one after the other.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_commit_reads_each_rejection_marker_once_on_storage() {
@@ -3791,6 +3796,7 @@ async fn incremental_a_commit_reads_each_rejection_marker_once_on_storage() {
     let (worker, commit, root) = fixture_host(768, false);
     drop_other_sources(&worker).await;
     add_source(&worker, "second");
+    add_source(&worker, "third");
     let reads = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = reads.clone();
     let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
@@ -3807,8 +3813,8 @@ async fn incremental_a_commit_reads_each_rejection_marker_once_on_storage() {
     let observed = commit.parent().unwrap().join("observed.toml");
     let config = std::fs::read_to_string(&commit).unwrap();
     std::fs::write(&observed, config.replace(&endpoint, &proxy)).unwrap();
-    for (markers, source) in [(1, "incremental"), (2, "second")] {
-        input(&root, json!({"epoch":markers,"content":[[]]}));
+    for (markers, source) in ["incremental", "second", "third"].into_iter().enumerate() {
+        input(&root, json!({"epoch":markers + 1,"content":[[]]}));
         worker_sync(&worker, &[source, "--kind", "content"]);
         let waiting = pending_envelopes(&commit).await;
         expire(&commit, &waiting[0]).await;
@@ -4776,14 +4782,14 @@ async fn identity_inputs_of(config: &Path) -> Vec<String> {
 }
 
 /// Readers that, as the row of `a` states them, are over the bytes of a group.
-fn many_readers() -> Vec<String> {
+pub(super) fn many_readers() -> Vec<String> {
     (0..4000).map(|n| format!("grp:reader-{n:05}")).collect()
 }
 
 /// The configuration that makes `many_readers` a row over the bytes of a group,
 /// for the committer: the worker, under the default bounds, writes the envelope
 /// that the committer refuses, as one prepared under larger bounds.
-fn small_groups(configs: &[&PathBuf]) {
+pub(super) fn small_groups(configs: &[&PathBuf]) {
     for config in configs {
         let text = std::fs::read_to_string(config).unwrap().replace(
             "[reader]",
@@ -4908,60 +4914,386 @@ async fn put_marker(config: &Path, envelope: &PreparedEnvelope) {
         .unwrap();
 }
 
-/// No publication rejected an authorization envelope and left an older one of its
-/// source and kind to be resolved by a later one: the worker may read between them, from
-/// the start of the one that was rejected, and the older read would be lost.
-async fn assert_rejections_whole(config: &Path) {
+/// What each publication, and the head after the last one, resolved of each
+/// chain, applied and refused alike, is a prefix of it: no link was resolved
+/// before an older one, which a worker that reads from the start of the rejected
+/// one would lose, and none waits behind one that is resolved.
+async fn assert_prefixes(config: &Path) {
+    use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let head = fyrr_reader::storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
-    let mut chain: Vec<_> =
-        futures::TryStreamExt::try_collect(fyrr_reader::storage::manifest_chain(
-            store.clone(),
-            ns.clone(),
-            head.content.as_ref().map(|p| p.manifest.clone()),
-        ))
+    let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
         .await
         .unwrap();
-    chain.reverse();
-    let mut resolved_at = std::collections::BTreeMap::new();
-    for (index, manifest) in chain.iter().enumerate() {
+    let manifests: Vec<_> = fyrr_reader::storage::manifest_chain(
+        store.clone(),
+        ns.clone(),
+        head.content.as_ref().map(|p| p.manifest.clone()),
+    )
+    .try_collect()
+    .await
+    .unwrap();
+    // The sequence of the publication that resolved each envelope: what the head
+    // rejected comes after them all, what maintenance cut before them all.
+    let mut resolved_at: std::collections::BTreeMap<_, _> = head
+        .rejected_envelope_ids
+        .iter()
+        .map(|id| (id.clone(), u64::MAX))
+        .collect();
+    for manifest in manifests {
         for id in manifest
             .envelope_ids
-            .iter()
-            .chain(&manifest.rejected_envelope_ids)
+            .into_iter()
+            .chain(manifest.rejected_envelope_ids)
         {
-            resolved_at.entry(id.clone()).or_insert(index);
+            resolved_at.insert(id, manifest.sequence);
         }
     }
-    for id in &head.rejected_envelope_ids {
-        resolved_at.entry(id.clone()).or_insert(chain.len());
-    }
-    for (index, manifest) in chain.iter().enumerate() {
-        for id in &manifest.rejected_envelope_ids {
-            let Ok(rejected) = fyrr_reader::storage::read_contract::<PreparedEnvelope>(
-                store.as_ref(),
-                &ns.clone().join("envelopes").join(format!("{id}.json")),
-            )
-            .await
+    let cursors: Vec<_> = store
+        .list(Some(&ns.clone().join("cursors")))
+        .try_collect()
+        .await
+        .unwrap();
+    for object in cursors {
+        let cursor: fyrr_core::connector::CursorState =
+            fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
+                .await
+                .unwrap();
+        let mut newer: Option<u64> = None;
+        let mut next = cursor.last.map(|last| last.id);
+        while let Some(id) = next.take() {
+            let at = resolved
+                .contains(&id)
+                .then(|| resolved_at.get(&id).copied().unwrap_or(0));
+            assert!(
+                newer.is_none_or(|newer| at.is_some_and(|at| at <= newer)),
+                "{id} of the {} chain of {} is resolved at {at:?}, a newer link at {newer:?}",
+                cursor.kind.as_str(),
+                cursor.source_id
+            );
+            newer = at;
+            // Cleanup deletes the links that are resolved, the oldest first.
+            let path = ns.clone().join("envelopes").join(format!("{id}.json"));
+            let Ok(link) =
+                fyrr_reader::storage::read_contract::<PreparedEnvelope>(store.as_ref(), &path)
+                    .await
             else {
-                continue;
+                break;
             };
-            if !rejected.kind.is_authorization() {
-                continue;
-            }
-            // Its older links were resolved before, by construction, or here.
-            if let Some(older) = &rejected.previous
-                && resolved_at.get(older).is_some_and(|at| *at > index)
-            {
-                panic!(
-                    "{older} was left behind the rejected {id}: resolved later than the publication that rejected it"
-                );
-            }
+            next = link.previous;
         }
+    }
+}
+
+/// Two content envelopes of `incremental` that wait before the first publication:
+/// `first`, then one whose data file is gone, which a commit refuses.
+async fn content_before_a_refused_one(
+    worker: &Path,
+    root: &Path,
+    first: Value,
+) -> [PreparedEnvelope; 2] {
+    let second = json!([doc("c", "r1", "fixture document 2")]);
+    for (epoch, page) in [(1, first), (2, second)] {
+        input(root, json!({"epoch":epoch,"content":[page]}));
+        worker_sync(worker, &["incremental", "--kind", "content"]);
+    }
+    let mut waiting = pending_envelopes(worker).await;
+    waiting.retain(|e| e.source_id == "incremental" && e.kind == SyncKind::Content);
+    let [older, refused] = waiting.try_into().unwrap();
+    assert_eq!(refused.previous.as_ref(), Some(&older.envelope_id));
+    let EnvelopePayload::Content(payload) = &refused.payload else {
+        unreachable!()
+    };
+    let loaded = fyrr_core::config::load(worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    store
+        .delete(&object_store::path::Path::from(format!(
+            "{ns}/dataset.lance/{}",
+            payload.fragments[0].files[0].path
+        )))
+        .await
+        .unwrap();
+    [older, refused]
+}
+
+/// A permissions read of `incremental` that the committer refuses: the content
+/// of the source then waits for a replacement.
+fn refused_permissions(worker: &Path, commit: &PathBuf, root: &Path) {
+    small_groups(&[commit]);
+    input(
+        root,
+        json!({"epoch":3,"permissions":[[{"id":"a","revision":"p1","readers":many_readers()}]]}),
+    );
+    worker_sync(worker, &["incremental", "--kind", "permissions"]);
+}
+
+/// The replacement of that read, and what it lets publish.
+fn replaced_permissions(worker: &Path, commit: &Path, root: &Path) {
+    input(
+        root,
+        json!({"epoch":6,"permissions":[[{"id":"a","revision":"p2","readers":["grp:group"]}]]}),
+    );
+    worker_sync(worker, &["incremental", "--kind", "permissions"]);
+    publish(commit);
+}
+
+/// The first publication is of other sources: a permissions read of this one is
+/// refused in it, which holds back its content, and none of that is refused past
+/// the one that waits, also when a commit died before its head. The replacement
+/// publishes the content, and the refused one is rejected then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_the_first_publication_refuses_no_content_past_one_it_holds_back_on_storage() {
+    for killed in [false, true] {
+        let (worker, commit, root) = fixture_host(768, false);
+        let first = json!([
+            doc("a", "r1", "fixture document 0"),
+            doc("b", "r1", "fixture document 1")
+        ]);
+        let [held, refused] = content_before_a_refused_one(&worker, &root, first).await;
+        refused_permissions(&worker, &commit, &root);
+        if killed {
+            killed_commit(&commit, "/publications/").await;
+            assert_prefixes(&commit).await;
+        }
+        publish(&commit);
+        assert!(!source_roots(&worker, "allowed").await.is_empty());
+        assert!(source_roots(&worker, "incremental").await.is_empty());
+        assert_prefixes(&commit).await;
+        for e in [&held, &refused] {
+            assert_eq!(resolved(&commit, &e.envelope_id).await, (false, false));
+        }
+        replaced_permissions(&worker, &commit, &root);
+        assert_eq!(resolved(&commit, &held.envelope_id).await, (true, false));
+        assert_eq!(resolved(&commit, &refused.envelope_id).await, (false, true));
+        assert_eq!(source_roots(&worker, "incremental").await, ["a", "b"]);
+        assert_prefixes(&commit).await;
+    }
+}
+
+/// Content that a commit holds back is no work: while the authorization of its
+/// source is refused, or cannot be read, a tick takes no lease and writes nothing,
+/// whether the content is valid or one that would be refused. Content of another
+/// source and the members of this one are published meanwhile, and the next commit
+/// after the authorization is there takes what was held back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_tick_with_only_held_back_content_writes_nothing_on_storage() {
+    for (unread, valid) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (worker, commit, root) = fixture();
+        publish_initial(&worker, &commit, &root);
+        let readers = if unread {
+            vec!["grp:group".to_owned()]
+        } else {
+            small_groups(&[&commit]);
+            many_readers()
+        };
+        input(
+            &root,
+            json!({"epoch":2,"permissions":[[{"id":"a","revision":"p2","readers":readers}]]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+        let loaded = fyrr_core::config::load(&worker).unwrap();
+        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let read = permission_envelopes(&worker).await.pop().unwrap();
+        let path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", read.envelope_id));
+        let stored = store.get(&path).await.unwrap().bytes().await.unwrap();
+        if unread {
+            store.delete(&path).await.unwrap();
+        } else {
+            publish(&commit);
+            assert_eq!(resolved(&commit, &read.envelope_id).await, (false, true));
+        }
+        let (proxied, requests, _proxy) = observed(&commit);
+        let tick = || {
+            requests.lock().unwrap().clear();
+            publish(&proxied);
+            let requests = requests.lock().unwrap();
+            let writes: Vec<_> = requests.iter().filter(|r| writes_storage(r)).collect();
+            assert!(writes.is_empty(), "an idle commit wrote {writes:?}");
+        };
+        input(
+            &root,
+            json!({"epoch":3,"content":[[doc("c","r1","fixture document 2")]]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        let held = newest_content(&worker).await;
+        if !valid {
+            let EnvelopePayload::Content(payload) = &held.payload else {
+                unreachable!()
+            };
+            store
+                .delete(&object_store::path::Path::from(format!(
+                    "{ns}/dataset.lance/{}",
+                    payload.fragments[0].files[0].path
+                )))
+                .await
+                .unwrap();
+        }
+        tick();
+        std::fs::write(root.join("sources/0.txt"), "fixture document 3").unwrap();
+        worker_sync(&worker, &["allowed", "--kind", "content"]);
+        let mut other = pending_envelopes(&worker).await;
+        other.retain(|e| e.source_id == "allowed");
+        publish(&commit);
+        assert_eq!(
+            resolved(&commit, &other[0].envelope_id).await,
+            (true, false)
+        );
+        input(
+            &root,
+            json!({"epoch":4,"members":[{"users":[{"id":"v","email":"other@example.test","email_verification":"verified_corporate","active":true}]}]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "members"]);
+        let members = cursor_of(&worker, SyncKind::Members).await.last.unwrap();
+        publish(&commit);
+        assert_eq!(resolved(&commit, &members.id).await, (true, false));
+        assert_eq!(resolved(&commit, &held.envelope_id).await, (false, false));
+        tick();
+        if unread {
+            store.put(&path, stored.into()).await.unwrap();
+            publish(&commit);
+        } else {
+            replaced_permissions(&worker, &commit, &root);
+        }
+        assert_eq!(resolved(&commit, &held.envelope_id).await, (valid, !valid));
+        assert_prefixes(&commit).await;
+    }
+}
+
+/// No read replaces a rejected one of a retired source, so nothing holds back its
+/// content: the next commit rejects all that waits of it, before the first content
+/// and after it, whether its permissions are refused in that commit or were before
+/// the source was retired, and the tick after it writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_commit_rejects_all_that_waits_of_a_retired_source_on_storage() {
+    let authorized = ["permissions", "content"].as_slice();
+    let others = ["members", "reconcile"].as_slice();
+    for (published, alone, held_before, kinds) in [
+        (false, false, false, authorized),
+        (false, true, false, authorized),
+        (false, true, true, authorized),
+        (true, false, false, authorized),
+        (true, false, true, authorized),
+        (false, true, false, others),
+        (true, false, false, others),
+    ] {
+        let (worker, commit, root) = fixture_host(768, false);
+        if alone {
+            drop_other_sources(&worker).await;
+        }
+        if published {
+            publish(&commit);
+        }
+        if held_before {
+            refused_permissions(&worker, &commit, &root);
+            publish(&commit);
+        }
+        input(
+            &root,
+            json!({"epoch":4,"content":[[doc("a","r1","fixture document 0")]],"permissions":[[{"id":"a","revision":"p1","readers":["grp:group"]}]],"members":[{"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}]}]}),
+        );
+        for kind in kinds.iter().filter(|k| !held_before || **k == "content") {
+            worker_sync(&worker, &["incremental", "--kind", kind]);
+        }
+        let mut waiting = pending_envelopes(&worker).await;
+        waiting.retain(|e| e.source_id == "incremental");
+        assert!(!waiting.is_empty());
+        let case = format!("{published} {alone} {held_before} {kinds:?}");
+        if held_before {
+            publish(&commit);
+            let held = resolved(&commit, &waiting[0].envelope_id).await;
+            assert_eq!(held, (false, false), "{case}");
+        }
+        command(&worker, &["writer", "source", "retire", "incremental"]);
+        publish(&commit);
+        for e in &waiting {
+            let resolved = resolved(&commit, &e.envelope_id).await;
+            assert_eq!(resolved, (false, true), "{case}: {:?}", e.kind);
+        }
+        let status = command(&commit, &["writer", "status"]);
+        assert_eq!(status["pending_envelopes"], 0, "{case}: {status}");
+        assert_prefixes(&commit).await;
+        let (proxied, requests, _proxy) = observed(&commit);
+        publish(&proxied);
+        let requests = requests.lock().unwrap();
+        let writes: Vec<_> = requests.iter().filter(|r| writes_storage(r)).collect();
+        assert!(writes.is_empty(), "{case}: an idle commit wrote {writes:?}");
+    }
+}
+
+/// Before the first content an empty content read waits, and a refused one after
+/// it is rejected: the empty one is rejected with it, the next link and those of
+/// other sources are not, also by a commit after one that died between the
+/// markers, and nothing is written again. The first publication, of another source
+/// while the content of this one is held back, takes no link past one that waits,
+/// and the source is read again from where the empty read started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_content_refused_behind_empty_content_before_the_first_content_takes_it_along_on_storage()
+ {
+    for killed in [false, true] {
+        let (worker, commit, root) = fixture_host(768, false);
+        drop_other_sources(&worker).await;
+        let [empty, refused] = content_before_a_refused_one(&worker, &root, json!([])).await;
+        add_source(&worker, "second");
+        input(&root, json!({"epoch":3,"content":[[]]}));
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        worker_sync(&worker, &["second", "--kind", "content"]);
+        let mut others = pending_envelopes(&worker).await;
+        others.retain(|e| ![&empty.envelope_id, &refused.envelope_id].contains(&&e.envelope_id));
+        assert_eq!(others.len(), 2, "the next link, and that of another source");
+        if killed {
+            killed_commit(&commit, "/rejections/").await;
+            assert_prefixes(&commit).await;
+            assert_eq!(
+                resolved(&commit, &refused.envelope_id).await,
+                (false, false)
+            );
+        }
+        publish(&commit);
+        assert_eq!(resolved(&commit, &refused.envelope_id).await, (false, true));
+        assert_prefixes(&commit).await;
+        assert_eq!(resolved(&commit, &empty.envelope_id).await, (false, true));
+        for e in &others {
+            assert_eq!(resolved(&commit, &e.envelope_id).await, (false, false));
+        }
+        let writes = observed_writes(&commit, 2);
+        assert!(writes.is_empty(), "an idle commit wrote {writes:?}");
+
+        refused_permissions(&worker, &commit, &root);
+        input(
+            &root,
+            json!({"epoch":4,"content":[[doc("s","r1","fixture document 3")]]}),
+        );
+        worker_sync(&worker, &["second", "--kind", "content"]);
+        publish(&commit);
+        assert_eq!(source_roots(&worker, "second").await, ["s"]);
+        assert_prefixes(&commit).await;
+
+        input(
+            &root,
+            json!({"epoch":5,"content":[[doc("a","r1","fixture document 0")]]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        let replacement = envelopes(&worker)
+            .await
+            .into_iter()
+            .map(|(_, e)| e)
+            .find(|e| e.kind == SyncKind::Content && e.rejection_generation == 1)
+            .unwrap();
+        assert_eq!(replacement.cursor.start, empty.cursor.start);
+        replaced_permissions(&worker, &commit, &root);
+        assert_eq!(source_roots(&worker, "incremental").await, ["a"]);
+        assert_prefixes(&commit).await;
     }
 }
 
@@ -5001,7 +5333,7 @@ async fn incremental_a_newer_read_rejected_for_its_age_never_goes_before_the_old
     publish(&commit);
     assert_eq!(resolved(&commit, &older.envelope_id).await, (true, false));
     assert_eq!(resolved(&commit, &newer.envelope_id).await, (false, true));
-    assert_rejections_whole(&commit).await;
+    assert_prefixes(&commit).await;
     input(
         &root,
         json!({"epoch":4,"permissions":[[{"id":"a","revision":"p3","readers":[]}],[{"id":"b","revision":"p3","readers":[]}]]}),
@@ -6969,13 +7301,10 @@ impl Run {
                 .cloned(),
             None => None,
         };
-        // No envelope is both applied and rejected, and no read waits behind a
-        // newer one that was rejected: the replacement would start after it.
         let resolved_ids = fyrr_writer::commit::resolved(&loaded.config, &head)
             .await
             .unwrap();
         let mut next = cursor.last.map(|last| last.id);
-        let mut dropped = false;
         while let Some(id) = next.take() {
             if applied.as_ref() == Some(&id) {
                 break;
@@ -6986,12 +7315,6 @@ impl Run {
             )
             .await
             .unwrap_or_else(|_| panic!("the link {id} of the chain is not in the log"));
-            let resolved = resolved_ids.contains(&id);
-            assert!(
-                !dropped || resolved,
-                "the read {id} waits behind a newer one that was rejected"
-            );
-            dropped |= resolved_ids.rejected(&id);
             next = link.previous;
         }
         // The members served are those of the newest read that was confirmed.
@@ -7067,7 +7390,8 @@ impl Run {
                 && recorded.contains(&envelope.envelope_id);
             assert!(!both, "{} is applied and rejected", envelope.envelope_id);
         }
-        assert_rejections_whole(&self.commit).await;
+        // No link of any chain was resolved before an older one.
+        assert_prefixes(&self.commit).await;
         // 4. `writer status` counts what the committer has pending.
         let status = command(&self.commit, &["writer", "status"]);
         let pending = fyrr_writer::commit::pending(&loaded.config, &head)
@@ -7759,6 +8083,7 @@ impl ApiRun {
             .unwrap_or_else(|_| panic!("the link {id} of the chain is not in the log"));
             next = link.previous;
         }
+        assert_prefixes(&self.config).await;
         // 3. `writer status` counts what the committer has pending: nothing, as
         // what no cursor confirmed is not.
         let pending = fyrr_writer::commit::pending(&loaded.config, &head)
@@ -8290,7 +8615,12 @@ async fn incremental_a_late_part_of_a_rejected_listing_spares_its_replacement_on
 /// first publication. Its lease is over.
 async fn killed_commit(commit: &Path, at: &'static str) {
     use std::sync::{Arc, atomic::AtomicBool};
-    let before = publication(commit).await.1.sequence;
+    let head = async || {
+        let loaded = fyrr_core::config::load(commit).unwrap();
+        let head = fyrr_reader::storage::optional_head(&loaded.config).await;
+        head.unwrap().unwrap()
+    };
+    let before = head().await.content.map_or(0, |p| p.sequence);
     // A head before that of the first publication only takes or renews the lease.
     let (gate, hook) = super::corrections::RequestGate::new(move |request, body, after| {
         after
@@ -8316,7 +8646,7 @@ async fn killed_commit(commit: &Path, at: &'static str) {
     assert!(!committer.finish_bounded().status.success());
     gate.release();
     drop(guard);
-    let lease = publication(commit).await.0.lease.unwrap();
+    let lease = head().await.lease.unwrap();
     let remaining = (lease.expires_at - fyrr_core::clock::now())
         .to_std()
         .unwrap_or_default();
