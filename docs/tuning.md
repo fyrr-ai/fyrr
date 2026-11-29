@@ -214,10 +214,13 @@ model embeds one text into one vector. A search takes
 [`vectors`](mcp-tools.md#search), 1 to 32 vectors of the attribute's dimensions,
 instead of `vector`, and Lance scores it as one query: a row's score is the sum,
 over the query vectors, of the best cosine similarity to any vector of the row.
-The index is built as the others, but Lance scores a list from its quantized
-codes and reads no stored vector back, so a score is approximate: the order of
-rows whose scores are close may differ from the exact one, and `exact: true`
-scans instead of probing. A namespace with fewer vectors than Lance trains an
+The index is built as the others. Lance picks candidate rows by their quantized
+codes, then reads the stored vectors of the best of them, about as many rows as the
+[refinement](#namespaceretrieval-refinement) rescores, and scores those exactly:
+a returned score is exact, but a row whose codes score it too low can be
+missing, and `exact: true` scans instead of probing. A query therefore reads
+every vector of each rescored row (2 bytes per dimension, or 4 with
+`dense_element = "f32"`), so its cost grows with the vectors per row. A namespace with fewer vectors than Lance trains an
 index from (a few hundred) is scanned. The partitions of the index are sized by
 the rows that hold vectors, not by the vectors in them.
 

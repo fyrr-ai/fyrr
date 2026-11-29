@@ -101,9 +101,8 @@ pub struct SearchInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 128))]
     pub vector_attribute: Option<String>,
-    /// Hits carrying text per query, before deduplication; default all.
+    /// Hits carrying text, at most `limit`; default all. Per query before deduplication; with `sub_queries` per sub-query and unbounded; with `fusion` over the fused ranking. Not with output metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(max = 75))]
     pub text_hits: Option<u32>,
     /// Excerpt length in Unicode codepoints; default 1200; excerpt output only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,9 +218,13 @@ pub enum TermMatch {
 
 /// One condition of the `contains` member of a JSON `query` request, on the
 /// full-text index of a string or string array attribute, which is not built
-/// with the `ngram` tokenizer. Exactly one of `all` and `any`.
+/// with the `ngram` tokenizer. Exactly one of `all` and `any`, not blank.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("oneOf" = [
+    {"required": ["all"], "properties": {"all": {"type": "string"}}},
+    {"required": ["any"], "properties": {"any": {"type": "string"}}},
+]))]
 pub struct Contains {
     /// A string or string array attribute with a full-text index.
     #[schemars(length(min = 1, max = 128))]

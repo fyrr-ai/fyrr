@@ -170,9 +170,16 @@ The check and the write of an envelope are not atomic with the switch: a
 request whose check ran before the switch was published can still write its
 envelope after it, and the committer publishes it, as a request that came
 before the switch. So the answer of the switch does not mean that the namespace
-is quiet. To copy a stable namespace, freeze it, wait until `fyrr writer status`
-shows nothing pending and until `writer.commit.lease_ttl` has passed (the
-longest a writer holds its cursor lease without renewing it), then copy.
+is quiet, and freezing does not make it so: permission and member syncs and
+maintenance go on publishing.
+
+A copy does not need it to be: [`fyrr writer namespace copy`](operations.md#backup-and-copy)
+copies the one published version that the head names when it starts, whatever
+is published meanwhile. For that version to hold every content write accepted
+before the switch, wait until `writer.commit.lease_ttl` has passed (the longest
+a writer holds its cursor lease without renewing it) and then until `fyrr
+writer status` shows no pending envelopes, and copy. To stop every change, stop
+the writers too.
 
 ## Listing namespaces
 
@@ -294,7 +301,7 @@ one number per sub-query.
 `output`, `text_hits`, `excerpt_chars`, `fields`, `rerank`, `deadline_ms` and
 `consistency` apply to the whole request, and the deadline to the sum of
 the sub-queries. `text_hits` counts per sub-query, or with `fusion` over the
-fused ranking. A sub-query without text is
+fused ranking, and no `limit` bounds it. A sub-query without text is
 reranked only when `rerank.query` names the text. `query`, `queries`,
 `vector`, `vectors`, `vector_attribute`, `exact`, `order`, `order_by` and `offset` are refused with
 `sub_queries`, and so is a request `limit` without `fusion`.
@@ -461,6 +468,12 @@ invalid_argument`. Positions make the full-text index larger: the
 [measured growth](tuning.md#the-size-of-the-positions) is in the tuning guide.
 The phrase reads `searchable_text` only; an attribute's index has no positions.
 
+A stop word that the analyzer removes keeps its place, so it stands for any one
+token: with the stop words of `english`, `alpha the beta` finds `alpha the beta`
+and `alpha gamma beta`, and `alpha beta` finds neither; at the start of
+a phrase it requires nothing. A phrase of which the analyzer leaves no token
+(only stop words, or only punctuation) is accepted and finds no document.
+
 ```sh
 curl https://fyrr.example.com/v1/namespaces/main/query \
   -H "Authorization: Bearer $ACCESS_TOKEN" \
@@ -578,7 +591,7 @@ except `consistency`, and answers the same.
 
 | Member | Meaning |
 | --- | --- |
-| `aggregations` | 1–16 aggregates `{ "op": ..., "field": ... }`. `op` is `count`, `sum`, `avg`, `min` or `max`. `count` without `field` counts documents; with one it counts the documents that have a value. The others need a `field`: `sum` and `avg` of an `int`, `uint` or `float`, `min` and `max` of any scalar. |
+| `aggregations` | 1–16 aggregates `{ "op": ..., "field": ... }`. `op` is `count`, `sum`, `avg`, `min` or `max`. `count` without `field` counts documents; with one it counts the documents that have a value; an empty array is a value, and `null` is none. The others need a `field`: `sum` and `avg` of an `int`, `uint` or `float`, `min` and `max` of any scalar. |
 | `group_by` | 1–4 scalar fields (built-in or declared attributes, not the labels, an array or `bytes`). Without it the whole selection is one group, present even over no document. |
 | `filter` | A [filter](mcp-tools.md#filters) tree, as for `search`. |
 | `deadline_ms` | 1–300000; default 10 s. |

@@ -30,7 +30,7 @@ export interface QueryRequest {
   exact?: boolean | null;
   /** Named vector attribute the dense search reads; default the built-in `vector`. Text needs an attribute with `from`, else send `vector`. */
   vector_attribute?: string | null;
-  /** Hits carrying text per query, before deduplication; default all. */
+  /** Hits carrying text, at most `limit`; default all. Per query before deduplication; with `sub_queries` per sub-query and unbounded; with `fusion` over the fused ranking. Not with output metadata. */
   text_hits?: number | null;
   /** Excerpt length in Unicode codepoints; default 1200; excerpt output only. */
   excerpt_chars?: number | null;
@@ -278,7 +278,7 @@ export interface QueryAttribute {
 /**
  * One condition of the `contains` member of a JSON `query` request, on the
  * full-text index of a string or string array attribute, which is not built
- * with the `ngram` tokenizer. Exactly one of `all` and `any`.
+ * with the `ngram` tokenizer. Exactly one of `all` and `any`, not blank.
  */
 export interface Contains {
   /** A string or string array attribute with a full-text index. */
