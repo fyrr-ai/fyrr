@@ -12,7 +12,6 @@ pub(super) async fn content_page(
     cache: &mut WriterEmbedding,
     advances_cursor: bool,
     permission_stream: bool,
-    attributes: &[(String, ArrayRef)],
 ) -> Result<u64> {
     let (store, root) = namespace_store(config)?;
     let sequence = state
@@ -30,7 +29,8 @@ pub(super) async fn content_page(
         &base_head,
         cache,
         permission_stream,
-        attributes,
+        &[],
+        &Arc::default(),
     )
     .await?;
     let quarantined_count = payload.quarantined.len() as u64;
@@ -69,7 +69,8 @@ pub(super) async fn content_page(
 }
 
 /// Embeds the rows of `changes` and writes them as data files that no version
-/// of the table names yet.
+/// of the table names yet, which are in `staged` also when that fails.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn stage(
     config: &Config,
     source: &fyrr_core::config::SourceConfig,
@@ -78,6 +79,7 @@ pub(super) async fn stage(
     cache: &mut WriterEmbedding,
     permission_stream: bool,
     attributes: &[(String, ArrayRef)],
+    staged: &Arc<Staged>,
 ) -> Result<ContentPayload> {
     let (store, root) = namespace_store(config)?;
     for change in &changes {
@@ -131,6 +133,7 @@ pub(super) async fn stage(
         base_head,
         permission_stream,
         attributes,
+        staged,
     };
     let mut rows = PageRows::default();
     for change in changes {
@@ -159,6 +162,7 @@ struct Page<'a> {
     /// columns: a fragment names its columns by position, so another order
     /// would store each value under another attribute.
     attributes: &'a [(String, ArrayRef)],
+    staged: &'a Arc<Staged>,
 }
 #[derive(Default)]
 struct PageRows {
@@ -572,29 +576,29 @@ impl RowColumns {
                 .map_err(|_| WriterError::PreparedRowsInvalid)?;
             let params = WriteParams {
                 store_params: Some(store_params(config)?),
+                progress: page.staged.clone(),
                 ..Default::default()
             };
             let uri = dataset_uri(config);
-            for fragment in FragmentCreateBuilder::new(&uri)
+            // One fragment: only then is the file named before it is written.
+            let fragment = FragmentCreateBuilder::new(&uri)
                 .write_params(&params)
-                .write_fragments(RecordBatchIterator::new(vec![Ok(rows)], schema))
+                .write(RecordBatchIterator::new(vec![Ok(rows)], schema), None)
                 .await
-                .map_err(|_| WriterError::FragmentWriteFailed)?
-            {
-                let paths: Vec<_> = fragment
-                    .files
-                    .iter()
-                    .map(|file| format!("data/{}", file.path))
-                    .collect();
-                let (files, binding) = bind_files(store.as_ref(), root, &paths).await?;
-                fragments.push(PreparedFragment {
-                    digest: binding,
-                    rows: fragment.physical_rows.unwrap_or(0) as u64,
-                    files,
-                    lance_fragment: serde_json::to_value(fragment)
-                        .map_err(|_| WriterError::PreparedFragmentInvalid)?,
-                });
-            }
+                .map_err(|_| WriterError::FragmentWriteFailed)?;
+            let paths: Vec<_> = fragment
+                .files
+                .iter()
+                .map(|file| format!("data/{}", file.path))
+                .collect();
+            let (files, binding) = bind_files(store.as_ref(), root, &paths).await?;
+            fragments.push(PreparedFragment {
+                digest: binding,
+                rows: fragment.physical_rows.unwrap_or(0) as u64,
+                files,
+                lance_fragment: serde_json::to_value(fragment)
+                    .map_err(|_| WriterError::PreparedFragmentInvalid)?,
+            });
         }
         Ok(fragments)
     }

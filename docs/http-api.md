@@ -809,7 +809,11 @@ holds the lease of the namespace (its maintenance, a restore, another writer), a
 request waits up to 10 minutes for it and is then `503 busy`, with nothing
 written. Two processes that write one namespace through the API take turns on the
 lease: one whose clients never pause publishes for about 10 seconds and then
-leaves the lease for half a second, also when no other waits for it.
+leaves the lease for half a second, also when no other waits for it. A process
+with writes for several namespaces publishes one group of one, then of the next.
+It asks for a lease that another process holds every half second, and more often
+once it waits for longer than a turn, whatever it publishes meanwhile, so a write waits for about 10 seconds for each process that
+has the namespace before it, besides a publication or maintenance in progress.
 
 The namespace is created by the first request, with its settings, and a
 request with only `settings` creates it. A row is one record: its text is at
@@ -927,7 +931,7 @@ the old text: it is `400 text_not_patchable` where an
 or `group_max_bytes` is `413 request_too_large`.
 
 A request is published whole or refused whole, and the data files of one that is
-refused are removed. The answer comes after the
+refused are removed beside its answer. The answer comes after the
 publication that holds it is the served head, and nothing of a request is kept
 for later: one whose writer dies before that publication was never made, and the
 client, which got no answer, repeats it. An answer `503 outcome_unknown` or

@@ -314,6 +314,7 @@ async fn publish_settings(
 pub(super) async fn execute(
     config: &Config,
     queue: &UnboundedSender<Write>,
+    removals: &Removals,
     body: Payload,
     slot: OwnedMutexGuard<()>,
 ) -> Result<WriteResponse, ApiError> {
@@ -374,18 +375,24 @@ pub(super) async fn execute(
     let envelope_id = new_id()?;
     let revision = format!("rev-{}", &envelope_id[4..20]);
     let mut embedding = WriterEmbedding::open(config, API_SOURCE_ID).await?;
-    let envelope = crate::prepare::atomic(
-        config,
-        &api_source(),
-        envelope_id,
-        with_revision(changes, &revision),
-        &mut embedding,
-        &attributes,
-    )
-    .await?;
-    drop(attributes);
-    drop(slot);
-    publication(queue, config, head.incarnation, envelope).await?;
+    let staged = Arc::<Staged>::default();
+    let published = async {
+        let envelope = crate::prepare::atomic(
+            config,
+            &api_source(),
+            envelope_id,
+            with_revision(changes, &revision),
+            &mut embedding,
+            &attributes,
+            &staged,
+        )
+        .await?;
+        drop(attributes);
+        drop(slot);
+        publish(queue, config, head.incarnation, envelope).await
+    }
+    .await;
+    settle(removals, config, published, staged)?;
     durable(config).await?;
     if request.guarded() == 0 {
         return Ok(request.answer(0, 0, 0));
@@ -431,38 +438,16 @@ fn with_revision(mut changes: Vec<ContentChange>, revision: &str) -> Vec<Content
     changes
 }
 
-fn staged_files(envelope: &PreparedEnvelope) -> Vec<String> {
-    let EnvelopePayload::Content(payload) = &envelope.payload else {
-        return Vec::new();
-    };
-    let files = payload.fragments.iter().flat_map(|f| &f.files);
-    files.map(|file| file.path.clone()).collect()
-}
-
-/// Removes the data files `paths` of a write that was not published, which no
-/// version names; maintenance removes what is left when that fails.
-async fn remove(config: &Config, paths: &[String]) {
-    let Ok((store, root)) = fyrr_reader::storage::namespace_store(config) else {
-        return;
-    };
-    for path in paths {
-        let path = object_store::path::Path::from(format!("{root}/dataset.lance/{path}"));
-        let _ = object_store::ObjectStoreExt::delete(store.as_ref(), &path).await;
-    }
-}
-
-/// Publishes `envelope`, or removes the data files of its rows, unless it is not
-/// known to be unpublished.
-async fn publication(
-    queue: &UnboundedSender<Write>,
+/// Removes the data files of a write that failed, unless it is not known to be
+/// unpublished.
+fn settle(
+    removals: &Removals,
     config: &Config,
-    incarnation: String,
-    envelope: PreparedEnvelope,
+    published: Result<(), ApiError>,
+    staged: Arc<Staged>,
 ) -> Result<(), ApiError> {
-    let staged = staged_files(&envelope);
-    let published = publish(queue, config, incarnation, envelope).await;
     if published.is_err_and(|ApiError(_, code)| code != "outcome_unknown") {
-        remove(config, &staged).await;
+        removals.spawn(config.clone(), staged);
     }
     published
 }
@@ -509,25 +494,18 @@ mod tests {
         let (config, _) = crate::lease::tests::local_config("deadline");
         for (begun, code) in [(false, "busy"), (true, "outcome_unknown")] {
             let (queue, mut writes) = tokio::sync::mpsc::unbounded_channel();
-            let mut envelope = crate::commit::direct::tests::envelope(&config);
+            let envelope = crate::commit::direct::tests::envelope(&config);
             let (store, root) = fyrr_reader::storage::namespace_store(&config).unwrap();
             let file =
                 object_store::path::Path::from(format!("{root}/dataset.lance/data/rows.lance"));
             store.put(&file, "rows".into()).await.unwrap();
-            if let EnvelopePayload::Content(payload) = &mut envelope.payload {
-                let paths = ["data/rows.lance".to_owned()];
-                let bound = crate::prepare::bind_files(store.as_ref(), &root, &paths).await;
-                let (files, digest) = bound.unwrap();
-                payload
-                    .fragments
-                    .push(fyrr_core::envelope::PreparedFragment {
-                        digest,
-                        rows: 1,
-                        files,
-                        lance_fragment: serde_json::Value::Null,
-                    });
-            }
-            let request = publication(&queue, &config, String::new(), envelope);
+            let staged = Arc::<Staged>::default();
+            staged.add(["rows.lance"].into_iter());
+            let removals = Removals::default();
+            let request = async {
+                let published = publish(&queue, &config, String::new(), envelope).await;
+                settle(&removals, &config, published, staged)
+            };
             let committer = async {
                 let write: Write = writes.recv().await.unwrap();
                 write.taken.store(begun, Ordering::Release);
@@ -546,6 +524,7 @@ mod tests {
                 committer
             );
             assert_eq!(answer, Err((503, code)));
+            removals.finish().await;
             assert_eq!(store.head(&file).await.is_ok(), begun);
         }
     }

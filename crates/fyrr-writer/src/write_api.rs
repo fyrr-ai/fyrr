@@ -3,7 +3,7 @@
 //! once; the answer is sent when the served head holds it or has refused it.
 use crate::commit::Write;
 use crate::embedding::WriterEmbedding;
-use crate::prepare::ContentChange;
+use crate::prepare::{ContentChange, Staged};
 use crate::{Result, WriterError};
 use arrow_array::ArrayRef;
 use axum::{
@@ -21,7 +21,7 @@ use fyrr_core::config::{
 };
 use fyrr_core::connector::{API_SOURCE_ID, ChangeOp, DocumentChange, DocumentMetadata, Section};
 use fyrr_core::envelope::{
-    DocumentIntent, DocumentPatch, EnvelopeDocument, EnvelopePayload, FilterPatch, FilterWrites,
+    DocumentIntent, DocumentPatch, EnvelopeDocument, FilterPatch, FilterWrites,
 };
 use fyrr_core::http_api::WriteResponse;
 use fyrr_core::identity::ApiKeysArtifact;
@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
+use tokio::task::JoinSet;
 
 mod execute;
 mod parse;
@@ -57,7 +58,11 @@ const BODY_IDLE: Duration = Duration::from_secs(30);
 pub(crate) const ROW_MAX_BYTES: usize = 1 << 20;
 const SETTINGS_MAX_BYTES: usize = 64 << 10;
 /// Requests the write API holds at once, waiting for their turn or their answer.
-const IN_FLIGHT: usize = 8;
+const IN_FLIGHT: u32 = 8;
+
+/// How long a writer that stops waits for the files of refused requests to be
+/// removed.
+const REMOVAL_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The configuration of the namespace `name`: the process's, which holds the
 /// defaults of a namespace that is created.
@@ -77,14 +82,48 @@ pub(crate) struct WriteApi {
     /// Its own capacity: a request that waits for its answer for minutes does
     /// not take the listener's, which SCIM and administration share.
     capacity: Arc<Semaphore>,
+    removals: Arc<Removals>,
+}
+
+/// What removes the data files of refused requests, beside their answers.
+#[derive(Debug, Default)]
+struct Removals(std::sync::Mutex<JoinSet<()>>);
+impl Removals {
+    fn lock(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn spawn(&self, config: Config, staged: Arc<Staged>) {
+        let mut running = self.lock();
+        while running.try_join_next().is_some() {}
+        running.spawn(async move { staged.remove(&config).await });
+    }
+
+    async fn finish(&self) {
+        let running = std::mem::take(&mut *self.lock());
+        running.join_all().await;
+    }
 }
 impl WriteApi {
     pub(crate) fn new(queue: UnboundedSender<Write>) -> Self {
         Self {
             queue,
             slot: Arc::new(Mutex::new(())),
-            capacity: Arc::new(Semaphore::new(IN_FLIGHT)),
+            capacity: Arc::new(Semaphore::new(IN_FLIGHT as usize)),
+            removals: Arc::default(),
         }
+    }
+
+    /// Waits, for a while, for the requests whose callers went away and for the
+    /// removals.
+    pub(crate) async fn finish(&self) {
+        let finished = async {
+            let _requests = self.capacity.acquire_many(IN_FLIGHT).await;
+            self.removals.finish().await;
+        };
+        let _ = tokio::time::timeout(REMOVAL_DEADLINE, finished).await;
     }
 }
 
@@ -225,9 +264,10 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     // The work outlives a caller that goes away: a write that was begun is
     // finished, and the capacity is held until then.
     let (config, queue) = (config.clone(), api.queue.clone());
+    let removals = api.removals.clone();
     let done = tokio::spawn(async move {
         let _permit = permit;
-        execute(&config, &queue, body, slot).await
+        execute(&config, &queue, &removals, body, slot).await
     })
     .await
     .map_err(|_| ApiError(503, "unavailable"))??;

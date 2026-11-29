@@ -283,8 +283,7 @@ pub async fn run(
             }
         }
     }
-    // A write that was not begun is answered: nothing of it is written.
-    drop(queue);
+    queue.close().await;
     stop.store(true, Ordering::Release);
     if let Some(metrics) = metrics {
         metrics.abort();

@@ -150,6 +150,38 @@ async fn free_head(
     Ok((store, path, expected, head))
 }
 
+/// A lease that is renewed until it is released.
+pub(crate) struct Held {
+    lease: Arc<LeaseGuard>,
+    keepalive: Renewal,
+}
+impl Held {
+    pub(crate) async fn acquire(config: &Config) -> Result<Self> {
+        let lease = LeaseGuard::acquire(config).await?;
+        let keepalive = lease.keepalive();
+        Ok(Self { lease, keepalive })
+    }
+
+    pub(crate) async fn release(self) -> Result<()> {
+        self.keepalive.stop().await?;
+        self.lease.release().await
+    }
+
+    pub(crate) async fn with<T, E, F, Fut>(self, body: F) -> Result<T, E>
+    where
+        E: From<WriterError>,
+        F: FnOnce(Arc<LeaseGuard>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        let result = body(self.lease.clone()).await;
+        let release = self.release().await;
+        if result.is_ok() {
+            release.map_err(E::from)?;
+        }
+        result
+    }
+}
+
 /// A process-local handle to the S3 authority, not another durable state store.
 #[derive(Debug)]
 pub struct LeaseGuard {
@@ -168,17 +200,8 @@ impl LeaseGuard {
         F: FnOnce(Arc<Self>) -> Fut,
         Fut: std::future::Future<Output = Result<T, E>>,
     {
-        let lease = Self::acquire(config).await.map_err(E::from)?;
-        let keepalive = lease.keepalive();
-        let result = body(lease.clone()).await;
-        let release = match keepalive.stop().await {
-            Ok(()) => lease.release().await,
-            Err(error) => Err(error),
-        };
-        if result.is_ok() {
-            release.map_err(E::from)?;
-        }
-        result
+        let held = Held::acquire(config).await.map_err(E::from)?;
+        held.with(body).await
     }
 
     /// The head, read without taking the lease: a committer that has nothing

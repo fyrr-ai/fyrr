@@ -458,14 +458,19 @@ pub(crate) async fn start(
         .await
         .map_err(|_| WriterError::AdminListenUnavailable)?;
     let task = tokio::spawn(async move {
-        axum::serve(listener, Router::new().fallback(handle).with_state(state))
+        let router = Router::new().fallback(handle).with_state(state.clone());
+        let served = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 while !stop.load(Ordering::Acquire) {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
             })
             .await
-            .map_err(|_| WriterError::AdminServiceFailed)
+            .map_err(|_| WriterError::AdminServiceFailed);
+        if let Some(api) = &state.write {
+            api.finish().await;
+        }
+        served
     });
     Ok(Some(task))
 }

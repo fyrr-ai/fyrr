@@ -22,7 +22,9 @@ use fyrr_reader::embedding::{digest, identity};
 use fyrr_reader::storage::{dataset_uri, namespace_store};
 use lance::dataset::WriteParams;
 use lance::dataset::fragment::write::FragmentCreateBuilder;
+use lance::dataset::progress::WriteFragmentProgress;
 use lance::io::{ObjectStoreParams, StorageOptionsAccessor};
+use lance_table::format::Fragment;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, path::Path};
 use std::sync::Arc;
 
@@ -463,6 +465,45 @@ pub fn check_atomic(
     Ok(())
 }
 
+/// The data files that are written for a page, from before storage has them: an
+/// error does not tell whether it does.
+#[derive(Debug, Default)]
+pub(crate) struct Staged(std::sync::Mutex<Vec<String>>);
+#[async_trait::async_trait]
+impl WriteFragmentProgress for Staged {
+    async fn begin(&self, fragment: &Fragment) -> lance::Result<()> {
+        self.add(fragment.files.iter().map(|file| file.path.as_str()));
+        Ok(())
+    }
+    async fn complete(&self, _: &Fragment) -> lance::Result<()> {
+        Ok(())
+    }
+}
+impl Staged {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn add<'a>(&self, names: impl Iterator<Item = &'a str>) {
+        self.lock().extend(names.map(|name| format!("data/{name}")));
+    }
+
+    /// Removes the files, which no version names; maintenance removes what is left
+    /// when that fails.
+    pub(crate) async fn remove(&self, config: &Config) {
+        let Ok((store, root)) = namespace_store(config) else {
+            return;
+        };
+        let files = self.lock().split_off(0);
+        for file in files {
+            let path = Path::from(format!("{root}/dataset.lance/{file}"));
+            let _ = store.delete(&path).await;
+        }
+    }
+}
+
 /// One envelope for all of `changes`, which [`check_atomic`] holds to the
 /// bounds of a single page: a request that does not fit is refused, never
 /// split, so that it stays atomic. It is never stored: the committer that
@@ -474,8 +515,12 @@ pub(crate) async fn atomic(
     changes: Vec<ContentChange>,
     cache: &mut WriterEmbedding,
     attributes: &[(String, ArrayRef)],
+    staged: &Arc<Staged>,
 ) -> Result<PreparedEnvelope> {
-    let payload = page::stage(config, source, changes, &None, cache, false, attributes).await?;
+    let payload = page::stage(
+        config, source, changes, &None, cache, false, attributes, staged,
+    )
+    .await?;
     Ok(PreparedEnvelope {
         schema_version: ENVELOPE_CONTRACT_VERSION,
         envelope_id,
@@ -559,7 +604,6 @@ pub async fn content(
             cache,
             last,
             permission_stream,
-            &[],
         )
         .await?;
     }

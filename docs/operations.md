@@ -266,8 +266,10 @@ maintenance once they are 7 days old. An envelope of the write API that an
 unreleased build left unpublished is not looked at by the writes of this one, and
 blocks nothing: it counts in `pending_envelopes` until the next commit of its
 namespace (`fyrr writer commit`, or the `coalescing_timer` of the configured
-namespace) publishes it or, where a write changed one of its documents since,
-refuses it whole. Create such a namespace again.
+namespace) takes it. Where a write changed a document of it since, an upsert of
+that document refuses it whole, and a patch, or a change with a condition, of that
+document is skipped or applied by its own rules, with the rest of the envelope
+published. Create such a namespace again.
 
 Cursor objects (`cursors/SOURCE_ID-KIND.json`) and envelopes
 (`envelopes/ID.json`) are internal: never delete, copy, edit or restore them

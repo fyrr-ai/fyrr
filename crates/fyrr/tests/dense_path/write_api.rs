@@ -208,6 +208,27 @@ async fn staged(config: &Path, before: usize, count: usize) {
     }
 }
 
+/// Waits until no other data files than `before` are left: those of a refused
+/// request are removed beside its answer.
+async fn removed(config: &Path, before: &std::collections::BTreeSet<String>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !objects(config, "dataset.lance/data").is_subset(before) {
+        assert!(Instant::now() < deadline, "the rows are not removed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Another process on the storage of the one that listens on `address`.
+async fn another(config: &Path, root: &Path, address: std::net::SocketAddr, name: &str) -> Writer {
+    let own = free_address();
+    let text = std::fs::read_to_string(config).unwrap();
+    let path = config.with_file_name(format!("{name}.toml"));
+    std::fs::write(&path, text.replace(&address.to_string(), &own.to_string())).unwrap();
+    let logs = root.join(name);
+    std::fs::create_dir_all(&logs).unwrap();
+    Writer::start(&path, &logs, own).await
+}
+
 /// The lease of the namespace, which keeps the committer from publishing.
 async fn held_lease(config: &Path) -> std::sync::Arc<fyrr_writer::lease::LeaseGuard> {
     let loaded = fyrr_core::config::load(config).unwrap();
@@ -1274,9 +1295,9 @@ async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_publ
     // the lease before the request is.
     let loaded = fyrr_core::config::load(&config).unwrap();
     let lease = held_lease(&config).await;
-    let before = objects(&config, "dataset.lance/data").len();
+    let before = objects(&config, "dataset.lance/data");
     let switch = async {
-        staged(&config, before, 1).await;
+        staged(&config, before.len(), 1).await;
         assert!(
             fyrr_writer::commit::set_read_only_held(&loaded.config, &lease, true)
                 .await
@@ -1289,7 +1310,7 @@ async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_publ
     let (accepted, ()) = tokio::join!(writer.post(WRITE_KEY, namespace, &request), switch);
     assert_eq!(accepted, refused);
     assert_eq!(stored(&config, "root_id = 'd2'").await.num_rows(), 0);
-    assert_eq!(objects(&config, "dataset.lance/data").len(), before);
+    removed(&config, &before).await;
 
     // From now on the namespace is frozen: a write, with or without settings,
     // is refused with one error, and nothing is written for it.
@@ -2362,7 +2383,7 @@ async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
     for body in [&refused, &refused, &patch, &upsert] {
         assert_eq!(post(body).await, rejected);
     }
-    assert!(objects(&config, "dataset.lance/data").is_subset(&data));
+    removed(&config, &data).await;
     assert!(publication(&config).await.1.envelope_ids.is_empty());
     assert_eq!(post(&json!({"upserts": [row(0, "kept")]})).await, one);
     assert_eq!(post(&refused).await, rejected);
@@ -2557,19 +2578,9 @@ async fn identity_write_api_two_processes_take_turns_on_storage() {
     let address = free_address();
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config).unwrap();
-    let text = text + "[writer.serve]\nmaintenance=false\n";
-    std::fs::write(&config, &text).unwrap();
-    let other = free_address();
-    let second = config.with_file_name("second.toml");
-    std::fs::write(
-        &second,
-        text.replace(&address.to_string(), &other.to_string()),
-    )
-    .unwrap();
-    let logs = root.join("second");
-    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
     let writer = Writer::start(&config, &root, address).await;
-    let second = Writer::start(&second, &logs, other).await;
+    let second = another(&config, &root, address, "second").await;
     let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
     let one = (200, json!({"upserted": 1, "deleted": 0}));
     let first = row("first");
@@ -2604,9 +2615,10 @@ async fn identity_write_api_two_processes_take_turns_on_storage() {
     let ((), waited) = tokio::join!(async { drop(clients.await) }, waiting);
     assert!(waited < LIMIT, "the other process waited {waited:?}");
     drop((writer, second));
-    let log = std::fs::read_to_string(logs.join("service.stderr")).unwrap();
-    let tries = log.matches("event=committer_busy").count() as u128;
-    assert!(tries <= waited.as_millis() / 500 + 1, "{tries} tries");
+    let log = std::fs::read_to_string(root.join("second/service.stderr")).unwrap();
+    let tries = log.matches("writer_busy holder=").count() as u128;
+    assert!(tries > 2, "{tries} tries");
+    assert!(tries <= waited.as_millis() / 250 + 1, "{tries} tries");
     let rows = async |filter| stored(&config, filter).await.num_rows();
     assert_eq!(
         rows("root_id LIKE 'c%'").await,
@@ -2615,6 +2627,205 @@ async fn identity_write_api_two_processes_take_turns_on_storage() {
     assert_eq!(rows("root_id LIKE 'second-%'").await, 2);
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Each process writes a namespace of its own without a pause, and one that has a
+/// request for the namespace of the process before it waits for that one's lease
+/// no longer than when it has nothing else to write. A write to another namespace
+/// of the same process waits for no turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_processes_take_turns_beside_their_other_namespaces_on_storage() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    const CLIENTS: usize = 2;
+    // The turn of 10 s, the gap, and the publications in progress, on a busy host.
+    const LIMIT: Duration = Duration::from_secs(25);
+    let names = ["dense-fixture", "shop-b", "shop-c"];
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let mut writers = vec![Arc::new(Writer::start(&config, &root, address).await)];
+    for name in names {
+        assert_eq!(writers[0].post(WRITE_KEY, name, &row("first")).await, one);
+    }
+    let (begun, done) = (Instant::now(), AtomicBool::new(false));
+    tokio::join!(
+        async {
+            futures::future::join_all((0..2 * CLIENTS).map(async |n| {
+                // Not in step: one always waits as the others are answered.
+                tokio::time::sleep(Duration::from_millis(50 * n as u64)).await;
+                while !done.load(Ordering::Relaxed) {
+                    let body = row(&format!("alone-{n}"));
+                    assert_eq!(writers[0].post(WRITE_KEY, names[0], &body).await, one);
+                }
+            }))
+            .await;
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let other = writers[0].post(WRITE_KEY, names[1], &row("other")).await;
+            assert_eq!(other, one);
+            let waited = begun.elapsed();
+            assert!(waited < Duration::from_secs(9), "{waited:?}");
+            done.store(true, Ordering::Relaxed);
+        }
+    );
+    for name in ["second", "third"] {
+        writers.push(Arc::new(another(&config, &root, address, name).await));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut clients = Vec::new();
+        for (at, writer) in writers.iter().enumerate() {
+            for n in 0..CLIENTS {
+                let (writer, stop, one) = (writer.clone(), stop.clone(), one.clone());
+                clients.push(tokio::spawn(async move {
+                    for m in 0.. {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let body = row(&format!("c{n}-{m}"));
+                        assert_eq!(writer.post(WRITE_KEY, names[at], &body).await, one);
+                    }
+                }));
+            }
+            // The processes are not in step.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        futures::future::join_all((1..writers.len()).map(|at| {
+            let (writer, one, body) = (&writers[at], &one, row(&format!("waits-{name}-{at}")));
+            async move {
+                let answer = writer.post(WRITE_KEY, names[at - 1], &body);
+                let answer = tokio::time::timeout(LIMIT, answer).await;
+                assert_eq!(answer.as_ref(), Ok(one), "process {at} of {name}");
+            }
+        }))
+        .await;
+        stop.store(true, Ordering::Relaxed);
+        for client in clients {
+            client.await.unwrap();
+        }
+    }
+    drop(writers);
+    let waited = stored(&config, "root_id LIKE 'waits-%'").await.num_rows();
+    assert_eq!(waited, 2);
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A request that storage fails while its rows are written leaves no data file,
+/// whether or not storage has one by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_removes_the_rows_that_storage_failed_to_take_on_storage() {
+    use super::corrections::{BoundaryHook, proxied, proxy_at_boundary};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let fault = Arc::new(Mutex::new(None::<(&str, bool)>));
+    let armed = fault.clone();
+    let hook: BoundaryHook = Arc::new(move |request: &str, _: &[u8], after: bool| {
+        request.contains("/dataset.lance/data/")
+            && armed
+                .lock()
+                .unwrap()
+                .take_if(|(method, at)| request.starts_with(*method) && *at == after)
+                .is_some()
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    let first = row("first");
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+    let before = objects(&config, "dataset.lance/data");
+    // The file is refused, written without an answer, and not read back.
+    for boundary in [("PUT ", false), ("PUT ", true), ("GET ", false)] {
+        *fault.lock().unwrap() = Some(boundary);
+        let answer = writer.post(WRITE_KEY, "dense-fixture", &row("lost")).await;
+        assert_eq!(answer, (503, json!({"error": "unavailable"})));
+        assert_eq!(*fault.lock().unwrap(), None);
+        removed(&config, &before).await;
+    }
+    assert_eq!(stored(&config, "root_id = 'lost'").await.num_rows(), 0);
+    let repeat = writer.post(WRITE_KEY, "dense-fixture", &row("lost")).await;
+    assert_eq!(repeat.0, 200);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A refused request is answered, and the writer stops, while storage does not
+/// answer the removal of the request's data file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_answers_before_the_rows_of_a_refused_write_are_removed_on_storage() {
+    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    for answered in [true, false] {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "open = true");
+        let (gate, hook) = RequestGate::new(|request, _, after| {
+            !after && request.starts_with("DELETE ") && request.contains("/dataset.lance/data/")
+        });
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+        let gate = gate; // Released before the proxy is joined.
+        let mut writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+        let row =
+            |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+        let first = row("first");
+        assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+        let lease = held_lease(&config).await;
+        let before = objects(&config, "dataset.lance/data").len();
+        let body = row("frozen");
+        let answer = async {
+            let answer = writer.post(WRITE_KEY, "dense-fixture", &body);
+            tokio::time::timeout(Duration::from_secs(60), answer).await
+        };
+        let (answer, ()) = tokio::join!(answer, async {
+            staged(&config, before, 1).await;
+            let loaded = fyrr_core::config::load(&config).unwrap();
+            fyrr_writer::commit::set_read_only_held(&loaded.config, &lease, true)
+                .await
+                .unwrap();
+            lease.release().await.unwrap();
+        });
+        assert_eq!(
+            answer,
+            Ok((409, json!({"error": "namespace_read_only"}))),
+            "the answer waits"
+        );
+        tokio::task::block_in_place(|| gate.entered());
+        let stopping = Instant::now();
+        Command::new("kill")
+            .args(["-TERM", &writer.child.id().to_string()])
+            .status()
+            .unwrap();
+        let mut held = true;
+        while writer.child.try_wait().unwrap().is_none() {
+            assert!(stopping.elapsed() < Duration::from_secs(20), "it stops");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if answered && held && stopping.elapsed() > Duration::from_secs(1) {
+                gate.release();
+                held = false;
+            }
+        }
+        // A writer that stops waits for the removal, but not for long.
+        assert_eq!(held, !answered);
+        gate.release();
+        if answered {
+            assert_eq!(objects(&config, "dataset.lance/data").len(), before);
+        }
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// A publication whose head was written and whose answer was lost is not made
@@ -2748,6 +2959,7 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
             replace().await;
             gate.release();
             let answer = answer.await;
+            removed(&config, &Default::default()).await;
             drop(writer);
             answer
         };
@@ -2763,7 +2975,7 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
             .unwrap()
             .unwrap();
         assert_eq!(head.content, None);
-        assert!(objects(&config, "dataset.lance/data").is_empty());
+        removed(&config, &Default::default()).await;
         std::fs::remove_dir_all(root).unwrap();
     }
 }
