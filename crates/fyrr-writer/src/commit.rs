@@ -872,22 +872,30 @@ pub(crate) async fn read_checkpoint(
 pub(crate) async fn rejection_markers(
     config: &Config,
     head: &ServingHead,
+    read: &mut Markers,
 ) -> Result<Vec<RejectionMarker>> {
-    markers(config, &resolved(config, head).await?).await
+    markers(config, &resolved(config, head).await?, read).await
 }
 
-/// The markers of what `resolved` rejected.
-pub(crate) async fn markers(config: &Config, resolved: &Resolved) -> Result<Vec<RejectionMarker>> {
+/// The markers one operation has read, by envelope ID. A marker never changes,
+/// so an operation that judges rejections more than once reads each one once.
+pub(crate) type Markers = BTreeMap<String, RejectionMarker>;
+
+/// The markers of what `resolved` rejected; those in `read` are not read again.
+pub(crate) async fn markers(
+    config: &Config,
+    resolved: &Resolved,
+    read: &mut Markers,
+) -> Result<Vec<RejectionMarker>> {
     let (store, root) = namespace_store(config)?;
     let mut markers = Vec::new();
     for id in resolved.rejected_ids() {
-        markers.push(
-            fyrr_reader::storage::read_contract(
-                store.as_ref(),
-                &root.clone().join("rejections").join(format!("{id}.json")),
-            )
-            .await?,
-        );
+        if !read.contains_key(id) {
+            let path = root.clone().join("rejections").join(format!("{id}.json"));
+            let marker = fyrr_reader::storage::read_contract(store.as_ref(), &path).await?;
+            read.insert(id.clone(), marker);
+        }
+        markers.push(read[id].clone());
     }
     Ok(markers)
 }
@@ -916,10 +924,11 @@ fn replacement_matches(
 /// The rejections that neither `applying` nor an applied envelope still in the
 /// log consumed. Cleanup keeps the latest applied complete read, so this proof
 /// survives it.
-pub async fn unconsumed_rejections(
+pub(crate) async fn unconsumed_rejections(
     config: &Config,
     head: &ServingHead,
     applying: &[PreparedEnvelope],
+    read: &mut Markers,
 ) -> Result<Vec<RejectionMarker>> {
     let resolved = resolved(config, head).await?;
     // Without a marker nothing is unconsumed, and the log need not be listed.
@@ -947,7 +956,7 @@ pub async fn unconsumed_rejections(
         }
     }
     let reads: Vec<_> = reads.iter().collect();
-    Ok(markers(config, &resolved)
+    Ok(markers(config, &resolved, read)
         .await?
         .into_iter()
         .filter(|marker| !consumed(marker, &reads))
@@ -977,7 +986,7 @@ pub(crate) async fn cleanup_evidence(
         })
         .map(|(_, envelope)| envelope)
         .collect();
-    let unresolved = markers(config, &resolved)
+    let unresolved = markers(config, &resolved, &mut Markers::new())
         .await?
         .into_iter()
         .filter(|marker| !consumed(marker, &reads))
@@ -1092,7 +1101,8 @@ pub async fn commit_until_stopped(
     if config.namespace.settings.write_api.is_some() && !config.sources.is_empty() {
         return Err(WriterError::ApiNamespaceHasSources);
     }
-    if group::idle(config, &head, &policy).await? {
+    let mut markers = Markers::new();
+    if group::idle(config, &head, &policy, &mut markers).await? {
         let (receipt, maintenance_due) = served_receipt(config, &head).await?;
         let tick = Tick {
             published: false,
@@ -1101,7 +1111,7 @@ pub async fn commit_until_stopped(
         return Ok((receipt, tick));
     }
     let (receipt, maintenance_due) = crate::lease::LeaseGuard::with(config, |lease| async move {
-        drain(config, stage_timings, &lease, stop).await
+        drain(config, stage_timings, &lease, stop, markers).await
     })
     .await?;
     let tick = Tick {
@@ -1157,12 +1167,13 @@ pub(crate) async fn drain_authorization(
             return Ok(groups);
         }
         // Authorization only, so no content waits on what `remaining` replaces.
-        let unresolved = unconsumed_rejections(config, &head, &remaining).await?;
+        let mut markers = Markers::new();
+        let unresolved = unconsumed_rejections(config, &head, &remaining, &mut markers).await?;
         let group = commit_group_with_rejections(config, remaining, &head, unresolved).await?;
         if group.is_empty() {
             return Ok(groups);
         }
-        Box::pin(commit_one(config, false, lease, group)).await?;
+        Box::pin(commit_one(config, false, lease, group, &mut markers)).await?;
         groups += 1;
     }
 }
@@ -1172,6 +1183,7 @@ async fn drain(
     stage_timings: bool,
     lease: &LeaseGuard,
     stop: Option<&std::sync::atomic::AtomicBool>,
+    mut markers: Markers,
 ) -> Result<(CommitReceipt, bool)> {
     let mut next = None;
     loop {
@@ -1185,11 +1197,11 @@ async fn drain(
                 Some(envelopes) => envelopes,
                 None => pending(config, &head).await?,
             };
-            commit_group(config, envelopes, &head).await?
+            commit_group(config, envelopes, &head, &mut markers).await?
         };
         let empty = group.is_empty();
         if !stopped {
-            commit_one(config, stage_timings, lease, group).await?;
+            commit_one(config, stage_timings, lease, group, &mut markers).await?;
         }
         if stopped
             || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
@@ -1209,8 +1221,9 @@ pub(crate) async fn commit_group(
     config: &Config,
     pending: Vec<PreparedEnvelope>,
     head: &ServingHead,
+    markers: &mut Markers,
 ) -> Result<Vec<PreparedEnvelope>> {
-    let published = unconsumed_rejections(config, head, &[]).await?;
+    let published = unconsumed_rejections(config, head, &[], markers).await?;
     commit_group_with_rejections(config, pending, head, published).await
 }
 /// `published` are the rejections that no published read replaces.
@@ -1307,9 +1320,10 @@ async fn commit_group_with_rejections(
     if head.content.is_none() && !pending.iter().any(publishes) {
         return Ok(pending);
     }
-    // Content that only deletes is bounded: the authorization that waits never
-    // fills its group and is committed with it. A listing finds no rows to
-    // delete yet: it waits for the content.
+    // Content that only deletes is bounded: the authorization that waits and
+    // content that publishes nothing never fill its group and are committed with
+    // it, so that the group always takes an envelope that publishes. A listing
+    // finds no rows to delete yet: it waits for the content.
     let waiting: Vec<_> = if head.content.is_none() {
         let (waiting, rest) = std::mem::take(&mut pending)
             .into_iter()
@@ -1320,6 +1334,7 @@ async fn commit_group_with_rejections(
     } else {
         Vec::new()
     };
+    let weighs = |e: &PreparedEnvelope| head.content.is_some() || publishes(e);
     let mut group: Vec<PreparedEnvelope> = Vec::new();
     let mut rows = 0u64;
     let mut bytes = 0u64;
@@ -1348,7 +1363,10 @@ async fn commit_group_with_rejections(
             vec![pending[position].envelope_id.clone()]
         };
         let (mut next_rows, mut next_bytes, mut over) = (0u64, 0u64, false);
-        for envelope in pending.iter().filter(|e| unit.contains(&e.envelope_id)) {
+        for envelope in pending
+            .iter()
+            .filter(|e| unit.contains(&e.envelope_id) && weighs(e))
+        {
             let (work, size) = envelope_work(config, envelope)?;
             over |= work > config.writer.commit.group_max_rows
                 || size > config.writer.commit.group_max_bytes.as_u64();
@@ -1360,8 +1378,8 @@ async fn commit_group_with_rejections(
             // rejected (envelope_bounds_exceeded), with the rest of its read; its source
             // re-fetches it through the current bounded preparer. The group applies no
             // content; CAS publishes the rejection.
-            if group.is_empty() {
-                group = take(&mut pending, &unit);
+            if !group.iter().any(weighs) {
+                group.extend(take(&mut pending, &unit));
             }
             break;
         }
@@ -1373,7 +1391,7 @@ async fn commit_group_with_rejections(
                 .is_some_and(|n| n <= config.writer.commit.group_max_bytes.as_u64());
         // A read over the bounds of a group, each of its envelopes within them,
         // is the group alone: each envelope is applied as its own step.
-        if !fits && !group.is_empty() {
+        if !fits && group.iter().any(weighs) {
             break;
         }
         rows = rows.saturating_add(next_rows);

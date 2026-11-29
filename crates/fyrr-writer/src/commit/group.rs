@@ -16,6 +16,7 @@ pub(crate) async fn commit_one(
     stage_timings: bool,
     lease: &LeaseGuard,
     envelopes: Vec<PreparedEnvelope>,
+    read: &mut Markers,
 ) -> Result<u64> {
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;
@@ -24,7 +25,7 @@ pub(crate) async fn commit_one(
         return Err(WriterError::PublicationNamespaceInvalid);
     }
     let previous_manifest = previous_manifest(store.as_ref(), &root, &head).await?;
-    let markers = RejectionFences::new(&envelopes, &rejection_markers(config, &head).await?);
+    let markers = RejectionFences::new(&envelopes, &rejection_markers(config, &head, read).await?);
     let current_policy: PolicyArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
     // The namespace's settings change only by a schema request: a configuration
@@ -39,7 +40,7 @@ pub(crate) async fn commit_one(
     let mut rejection_head = head.clone();
     rejection_head.rejected_envelope_ids = rejected.clone();
     let blocked =
-        blocked_sources(&unconsumed_rejections(config, &rejection_head, &accepted).await?);
+        blocked_sources(&unconsumed_rejections(config, &rejection_head, &accepted, read).await?);
     let mut envelopes: Vec<_> = accepted
         .into_iter()
         .filter(|e| {
@@ -500,6 +501,7 @@ pub(crate) async fn idle(
     config: &Config,
     head: &ServingHead,
     policy: &PolicyArtifact,
+    read: &mut Markers,
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let (identity, identity_changed) =
@@ -514,6 +516,7 @@ pub(crate) async fn idle(
             policy,
             &identity.inputs,
             &pending(config, head).await?,
+            read,
         )
         .await?
         || configured_policy(config, policy)?.is_some()
@@ -543,6 +546,7 @@ async fn waits(
     policy: &PolicyArtifact,
     inputs: &[IdentityInput],
     pending: &[PreparedEnvelope],
+    read: &mut Markers,
 ) -> Result<bool> {
     if pending.is_empty() {
         return Ok(true);
@@ -551,7 +555,7 @@ async fn waits(
         return Ok(false);
     }
     let blocked = if pending.iter().any(|e| e.kind == SyncKind::Content) {
-        blocked_sources(&unconsumed_rejections(config, head, pending).await?)
+        blocked_sources(&unconsumed_rejections(config, head, pending, read).await?)
     } else {
         BTreeSet::new()
     };
@@ -579,7 +583,7 @@ async fn waits(
     }) {
         return Ok(false);
     }
-    let fences = RejectionFences::new(pending, &rejection_markers(config, head).await?);
+    let fences = RejectionFences::new(pending, &rejection_markers(config, head, read).await?);
     // Content that is blocked here is none of the judgments below: a commit
     // leaves it as it is.
     for envelope in pending
