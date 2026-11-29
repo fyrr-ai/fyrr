@@ -1,0 +1,551 @@
+//! A members read counts once the cursor write that completes it confirmed it
+//! (#331): it is published whole or not at all, and a removal it confirmed is
+//! never passed over.
+use super::listings::{Requests, commit_at, counted, of, published, put_unconfirmed, status_at};
+use super::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+/// The snapshot `epoch` of the source, in three parts: `u` reads `a` and `b`
+/// through `group`, when it is a member.
+fn members(root: &Path, epoch: u64, member: bool) {
+    let mut value = snapshot(epoch, member);
+    value["content"] = json!([[doc("c", &format!("r{epoch}"), "fixture document 2")]]);
+    value["permissions"] = json!([[{"id":"b","revision":format!("p{epoch}"),"readers":["grp:group",format!("grp:g{epoch}")]}]]);
+    input(root, value);
+}
+
+fn snapshot(epoch: u64, member: bool) -> Value {
+    let child = if member { json!(["usr:u"]) } else { json!([]) };
+    json!({"epoch":epoch,"members":[
+        {"last":false,"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}]},
+        {"last":false,"groups":[{"id":"child","members":child}]},
+        {"last":true,"groups":[{"id":"group","members":["grp:child"]}]}]})
+}
+
+fn sync(worker: &Path, kind: &str) -> std::process::Output {
+    worker_command(worker)
+        .args(["writer", "sync", "incremental", "--kind", kind])
+        .output()
+        .unwrap()
+}
+
+fn read_ok(worker: &Path) {
+    let output = sync(worker, "members");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+/// Whether `u` reads `a`.
+fn reads(worker: &Path) -> bool {
+    crate::dense_path::tools::Mcp::open(worker)
+        .call("fetch", json!({"source_id":"incremental","root_id":"a"}))["structuredContent"]["documents"]
+        .as_array()
+        .is_some_and(|d| !d.is_empty())
+}
+
+/// The members envelopes of `incremental`, oldest first.
+async fn parts(config: &Path) -> Vec<PreparedEnvelope> {
+    let mut found: Vec<_> = envelopes(config)
+        .await
+        .into_iter()
+        .map(|(_, envelope)| envelope)
+        .filter(|e| e.source_id == "incremental" && e.kind == SyncKind::Members)
+        .collect();
+    found.sort_by_key(|e| (e.lease_generation, e.sequence));
+    found
+}
+
+/// What `fyrr writer status` says is blocked and, when nothing is, that nothing
+/// waits.
+fn settled(commit: &Path, blocked: &[&str]) {
+    let status = command(commit, &["writer", "status"]);
+    assert_eq!(status["blocked_sources"], json!(blocked), "{status}");
+    if blocked.is_empty() {
+        assert_eq!(status["pending_envelopes"], 0, "{status}");
+    }
+}
+
+/// Runs `command` at `config` on a storage that refuses every write after the
+/// first `writes`, as one that died there leaves it, and the time of its leases
+/// passes.
+fn dies(
+    config: &Path,
+    writes: usize,
+    command: impl FnOnce(&Path) -> std::process::Output,
+) -> std::process::Output {
+    let seen = AtomicUsize::new(0);
+    let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+        !after && request.starts_with("PUT ") && seen.fetch_add(1, Ordering::SeqCst) >= writes
+    });
+    let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let output = command(&crate::dense_path::corrections::proxied(config, &endpoint));
+    drop(proxy);
+    fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
+    output
+}
+
+async fn lose_cursor(config: &Path) {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    store
+        .delete(&ns.join("cursors").join("incremental-members.json"))
+        .await
+        .unwrap();
+}
+
+/// Truncates the object at `path`, and gives what it held.
+async fn truncate(config: &Path, path: &object_store::path::Path) -> Vec<u8> {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let bytes = store.get(path).await.unwrap().bytes().await.unwrap();
+    store
+        .put(path, bytes.slice(..bytes.len() / 2).into())
+        .await
+        .unwrap();
+    bytes.to_vec()
+}
+
+/// The source's content, rights and members that wait: none of it is published,
+/// and another source is.
+async fn held(worker: &Path, commit: &Path, root: &FixtureRoot, other: usize) {
+    let before = publication(commit).await.0;
+    let rights = row_readers(&rows(worker).await, "b");
+    for kind in ["content", "permissions"] {
+        worker_sync(worker, &["incremental", "--kind", kind]);
+    }
+    let text = format!("fixture document other {other}");
+    std::fs::write(root.join("sources/0.txt"), &text).unwrap();
+    root.embedding
+        .insert_both(&text, root.embedding.vector("fixture document 0"));
+    worker_sync(worker, &["allowed", "--kind", "content"]);
+    publish(commit);
+    assert_eq!(source_roots(worker, "incremental").await, ["a", "b"]);
+    assert_eq!(row_readers(&rows(worker).await, "b"), rights);
+    let after = publication(commit).await.0;
+    assert_eq!(after.identity, before.identity, "no identity is published");
+    let control = source_rows(worker, "allowed").await;
+    let row = roots(&control).iter().position(|id| id == "0.txt").unwrap();
+    assert_eq!(
+        fyrr_writer::apply::strings(&control, "searchable_text")
+            .unwrap()
+            .value(row),
+        text,
+        "the other source publishes"
+    );
+    settled(commit, &["incremental"]);
+}
+
+/// A worker that dies at any write of a members read before the one that
+/// completes it leaves a read that counts for nothing, whole or in part; the
+/// next read is published. A committer that dies at any write of the commit
+/// leaves the old members or the new ones, and the next commit finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_members_read_counts_once_its_cursor_write_confirmed_it_on_storage() {
+    let (worker, commit, root) = published();
+    let mut epoch = 1;
+    let mut read = |member| {
+        epoch += 1;
+        input(&root, snapshot(epoch, member));
+    };
+    // The lease, three parts with their objects, and the write that completes.
+    for writes in 1..8 {
+        read(false);
+        let known = parts(&worker).await.len();
+        let died = dies(&worker, writes, |config| sync(config, "members"));
+        assert!(!died.status.success(), "{writes} writes");
+        let left = parts(&worker).await.len() - known;
+        assert_eq!(left, (writes - 1) / 2, "{writes} writes");
+        publish(&commit);
+        assert!(
+            reads(&worker),
+            "{writes} writes: nothing confirmed the read"
+        );
+        settled(&commit, &[]);
+    }
+    // All of the read is there, but for the write that gives the lease back.
+    read(false);
+    dies(&worker, 8, |config| sync(config, "members"));
+    let confirmed = cursor_of(&worker, SyncKind::Members).await;
+    assert_eq!(
+        confirmed.last.unwrap().id,
+        parts(&worker).await.last().unwrap().envelope_id
+    );
+    publish(&commit);
+    assert!(!reads(&worker), "the removal is confirmed");
+    settled(&commit, &[]);
+    let mut writes = 0;
+    loop {
+        let member = writes % 2 == 0;
+        read(member);
+        read_ok(&worker);
+        let killed = dies(&commit, writes, commit_at);
+        assert!(reads(&worker) == member || !killed.status.success());
+        publish(&commit);
+        assert_eq!(reads(&worker), member, "{writes} writes of the commit");
+        settled(&commit, &[]);
+        if killed.status.success() {
+            break;
+        }
+        writes += 1;
+    }
+    assert!(writes > 3, "{writes} writes of a commit");
+    // Cleanup removes what nothing confirms.
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let dead: Vec<_> = parts(&worker).await;
+    fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
+    command(&commit, &["writer", "maintain"]);
+    let head = fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap()
+        .unwrap();
+    let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
+        .await
+        .unwrap();
+    assert!(dead.iter().any(|e| !resolved.contains(&e.envelope_id)));
+    let left = parts(&worker).await;
+    assert!(!left.is_empty());
+    assert!(left.iter().all(|e| resolved.contains(&e.envelope_id)));
+}
+
+/// A worker whose lease another took over puts a snapshot late: it is not on the
+/// chain, and is not published, whether it was put under the sequence and the
+/// predecessor of the newest read or after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_members_snapshot_put_late_is_not_published_on_storage() {
+    let (worker, commit, root) = published();
+    input(&root, snapshot(2, false));
+    read_ok(&worker);
+    publish(&commit);
+    let cursor = cursor_of(&worker, SyncKind::Members).await;
+    let newest = parts(&worker).await.pop().unwrap();
+    assert_eq!(newest.envelope_id, cursor.last.clone().unwrap().id);
+    // The snapshot that names `u` a member, as the old worker held it.
+    let old = parts(&worker).await.remove(0);
+    for (sequence, previous) in [
+        (newest.sequence, newest.previous.clone()),
+        (cursor.sequence + 1, cursor.last.map(|last| last.id)),
+    ] {
+        let mut late = old.clone();
+        late.sequence = sequence;
+        late.previous = previous;
+        late.lease_generation = cursor.lease.as_ref().unwrap().epoch - 1;
+        let late = put_unconfirmed(&worker, late).await;
+        publish(&commit);
+        assert_eq!(resolved(&commit, &late).await, (false, false));
+        assert!(!reads(&worker));
+        settled(&commit, &[]);
+    }
+    input(&root, snapshot(3, true));
+    read_ok(&worker);
+    publish(&commit);
+    assert!(reads(&worker));
+    settled(&commit, &[]);
+}
+
+/// The cursor is lost while a removal it confirmed waits, before and after a
+/// members read was ever applied. Nothing of the source is published until a
+/// read has completed under the new cursor, also when a read under it failed;
+/// then the removal is, by that read, and the lost one never is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_lost_members_cursor_passes_over_no_removal_on_storage() {
+    for applied in [false, true] {
+        let setup = setup_sized(Backend::selected(), 8);
+        let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
+        initial(&root);
+        let mut kinds = vec!["incremental", "--kind", "content", "--kind", "permissions"];
+        if applied {
+            kinds.extend(["--kind", "members"]);
+        }
+        worker_sync(&worker, &kinds);
+        publish(&commit);
+        assert_eq!(reads(&worker), applied);
+        members(&root, 2, !applied);
+        read_ok(&worker);
+        let lost = parts(&worker).await.pop().unwrap().envelope_id;
+        lose_cursor(&worker).await;
+        held(&worker, &commit, &root, 1).await;
+        // A read that fails leaves a new cursor, and its first part.
+        members(&root, 3, !applied);
+        let died = dies(&worker, 4, |config| sync(config, "members"));
+        assert!(!died.status.success());
+        let new = cursor_of(&worker, SyncKind::Members).await;
+        assert!(new.rejection_generation > 0);
+        held(&worker, &commit, &root, 2).await;
+        // So does one that finds no snapshot.
+        input(&root, json!({"epoch":3}));
+        let empty = sync(&worker, "members");
+        assert!(
+            String::from_utf8_lossy(&empty.stdout).contains("membership_snapshot_incomplete"),
+            "{}",
+            String::from_utf8_lossy(&empty.stdout)
+        );
+        members(&root, 3, !applied);
+        held(&worker, &commit, &root, 3).await;
+        members(&root, 4, !applied);
+        read_ok(&worker);
+        publish(&commit);
+        assert_eq!(reads(&worker), !applied, "applied before: {applied}");
+        assert_eq!(resolved(&commit, &lost).await, (false, false));
+        assert_eq!(source_roots(&worker, "incremental").await, ["a", "b", "c"]);
+        settled(&commit, &[]);
+        // Lost with no envelope that waits, once cleanup removed the dead ones, it
+        // holds nothing, and the next read makes it.
+        fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
+        command(&commit, &["writer", "maintain"]);
+        lose_cursor(&worker).await;
+        settled(&commit, &[]);
+        members(&root, 5, applied);
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        publish(&commit);
+        settled(&commit, &[]);
+        read_ok(&worker);
+        publish(&commit);
+        assert_eq!(reads(&worker), applied);
+        settled(&commit, &[]);
+    }
+}
+
+/// A members cursor lost while a publication is in flight is made again only
+/// once it is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_lost_members_cursor_waits_for_a_publication_in_flight_on_storage() {
+    use crate::dense_path::corrections::{RequestGate, proxied, proxy_at_boundary};
+    let (worker, commit, root) = published();
+    input(&root, snapshot(2, false));
+    read_ok(&worker);
+    let (gate, hook) = RequestGate::new(|request, _, after| {
+        after && request.starts_with("PUT /local/") && request.contains("/publications/")
+    });
+    let (endpoint, proxy) = proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let paused = proxied(&commit, &endpoint);
+    let committer = std::thread::spawn(move || command(&paused, &["writer", "commit"]));
+    gate.entered();
+    lose_cursor(&worker).await;
+    let refused = sync(&worker, "members");
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("committer_busy"),
+        "{}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    gate.release();
+    committer.join().unwrap();
+    drop(gate);
+    drop(proxy);
+    read_ok(&worker);
+    publish(&commit);
+    assert!(!reads(&worker));
+    settled(&commit, &[]);
+}
+
+/// A confirmed members envelope that does not parse, the first, the middle or
+/// the last of its read, or a cursor that does not parse, holds its source: the
+/// removal is never passed over, and the other sources go on. Put back, it is
+/// published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_an_unreadable_members_envelope_holds_its_source_on_storage() {
+    let (worker, commit, root) = published();
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    for broken in 0..5 {
+        let epoch = 2 * broken as u64 + 2;
+        members(&root, epoch, false);
+        // One of a read of one part leaves no other envelope that waits.
+        if broken == 4 {
+            let mut value: Value =
+                serde_json::from_slice(&std::fs::read(root.join("input.json")).unwrap()).unwrap();
+            value["members"] = json!([{"users":value["members"][0]["users"],
+                "groups":[{"id":"child","members":[]},{"id":"group","members":["grp:child"]}]}]);
+            input(&root, value);
+        }
+        read_ok(&worker);
+        let mut read = parts(&worker).await;
+        let path = if broken == 3 {
+            ns.clone().join("cursors").join("incremental-members.json")
+        } else {
+            let part = if broken == 4 {
+                read.pop().unwrap()
+            } else {
+                read.swap_remove(read.len() - 3 + broken)
+            };
+            ns.clone()
+                .join("envelopes")
+                .join(format!("{}.json", part.envelope_id))
+        };
+        let kept = truncate(&worker, &path).await;
+        held(&worker, &commit, &root, broken).await;
+        assert!(reads(&worker), "the old members are served");
+        if broken == 3 {
+            let refused = sync(&worker, "members");
+            assert!(String::from_utf8_lossy(&refused.stdout).contains("cursor_invalid"));
+        }
+        command(&commit, &["writer", "maintain"]);
+        settled(&commit, &["incremental"]);
+        store.put(&path, kept.into()).await.unwrap();
+        publish(&commit);
+        assert!(!reads(&worker), "the removal is published");
+        assert_eq!(source_roots(&worker, "incremental").await, ["a", "b", "c"]);
+        settled(&commit, &[]);
+        input(
+            &root,
+            json!({"epoch":epoch + 1,"members":snapshot(epoch + 1, true)["members"],
+                "content":[[{"id":"c","revision":"gone","delete":true}]]}),
+        );
+        worker_sync(
+            &worker,
+            &["incremental", "--kind", "members", "--kind", "content"],
+        );
+        publish(&commit);
+        assert!(reads(&worker));
+    }
+    // A retired source is refused its members, and a purge deletes what its
+    // chain names.
+    input(&root, snapshot(20, false));
+    read_ok(&worker);
+    let last = parts(&worker).await.pop().unwrap().envelope_id;
+    let path = ns.join("envelopes").join(format!("{last}.json"));
+    let kept = truncate(&worker, &path).await;
+    settled(&commit, &["incremental"]);
+    let purged = command(
+        &commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    assert_eq!(purged["purged"], true, "{purged}");
+    assert!(store.head(&path).await.is_err());
+    assert!(!reads(&worker));
+    publish(&commit);
+    settled(&commit, &[]);
+    // A late put of the purged source is discarded, never published.
+    store.put(&path, kept.into()).await.unwrap();
+    publish(&commit);
+    assert!(store.head(&path).await.is_err());
+    settled(&commit, &[]);
+}
+
+/// A read that equals the published members is written while a removal that was
+/// confirmed before it waits: the newest read is the one published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_members_read_follows_a_removal_that_waits_on_storage() {
+    let (worker, commit, root) = published();
+    for (epoch, member) in [(2, true), (3, false), (4, true)] {
+        input(&root, snapshot(epoch, member));
+        read_ok(&worker);
+        if epoch == 2 {
+            publish(&commit);
+        }
+    }
+    publish(&commit);
+    assert!(reads(&worker));
+    settled(&commit, &[]);
+}
+
+/// A copy has no members chain: the first read there is whole and is published.
+/// A namespace with members that were published is not copied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_copy_reads_its_members_again_on_storage() {
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
+    initial(&root);
+    worker_sync(
+        &worker,
+        &["incremental", "--kind", "content", "--kind", "permissions"],
+    );
+    publish(&commit);
+    input(&root, snapshot(2, true));
+    read_ok(&worker);
+    let to = crate::dense_path::namespace_copy::elsewhere(&worker, "members-copy", None);
+    crate::dense_path::namespace_copy::copied(&worker, &to);
+    assert!(cursor_of(&to, SyncKind::Members).await.last.is_none());
+    settled(&to, &[]);
+    let waiting = parts(&worker).await;
+    worker_sync(&to, &["incremental", "--kind", "members"]);
+    publish(&to);
+    settled(&to, &[]);
+    let copied = parts(&to).await;
+    assert_eq!(copied.len(), 3);
+    assert!(copied[0].sequence > waiting.last().unwrap().sequence);
+    for part in copied {
+        assert_eq!(resolved(&to, &part.envelope_id).await, (true, false));
+    }
+    publish(&commit);
+    assert!(reads(&worker));
+}
+
+/// A members read reads no log, whatever is retained; the commit of a snapshot
+/// reads its cursor and nothing else that it did not read before members were
+/// chained, and `writer status` reads it only while a snapshot waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_members_read_reads_no_log_on_storage() {
+    let (worker, commit, root) = published();
+    let total = |requests: &Requests| requests.values().sum::<usize>();
+    let status = counted(&commit, status_at);
+    let read = |config: &Path| sync(config, "members");
+    input(&root, json!({"epoch":2,"members":[{}]}));
+    let one = counted(&worker, read);
+    input(&root, snapshot(3, false));
+    let three = counted(&worker, read);
+    let unchanged = {
+        publish(&commit);
+        counted(&worker, read)
+    };
+    for seen in [&one, &three, &unchanged] {
+        assert_eq!(of(seen, "LIST envelopes"), 0, "{seen:?}");
+        assert_eq!(of(seen, "GET envelopes"), 0, "{seen:?}");
+        assert_eq!(of(seen, "PUT cursors"), 3, "{seen:?}");
+    }
+    let idle = counted(&commit, commit_at);
+    assert!(total(&idle) <= 16, "{idle:?}");
+    let after = counted(&commit, status_at);
+    assert_eq!(of(&status, "GET cursors"), of(&after, "GET cursors"));
+    input(&root, json!({"epoch":4,"members":[{"users":[]}]}));
+    read_ok(&worker);
+    let committed = counted(&commit, commit_at);
+    assert_eq!(of(&committed, "GET cursors"), 2, "{committed:?}");
+    assert!(total(&committed) <= 45, "{committed:?}");
+    // A kind whose replacement is complete takes no lease until it is due.
+    input(&root, snapshot(5, true));
+    read_ok(&worker);
+    fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
+    publish(&commit);
+    let due = |config: &Path| {
+        worker_command(config)
+            .args([
+                "writer",
+                "sync",
+                "incremental",
+                "--kind",
+                "members",
+                "--due",
+            ])
+            .output()
+            .unwrap()
+    };
+    let replacement = counted(&worker, due);
+    assert!(of(&replacement, "PUT envelopes") == 4, "{replacement:?}");
+    let idle = counted(&worker, due);
+    assert_eq!(of(&idle, "PUT cursors"), 0, "{idle:?}");
+    publish(&commit);
+    assert!(reads(&worker));
+    settled(&commit, &[]);
+}

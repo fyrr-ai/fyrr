@@ -214,40 +214,6 @@ pub async fn put_immutable<T: Contract>(
     }
 }
 
-/// The durable envelope log is authoritative for members; repair their cached
-/// cursor before acquisition.
-pub async fn recover_cursor(
-    lease: &crate::sync_lease::CursorLease,
-    state: &mut CursorState,
-    durable_cursors: &[(u64, Option<String>)],
-) -> Result<()> {
-    let mut sequences = std::collections::BTreeSet::new();
-    if durable_cursors
-        .iter()
-        .any(|(sequence, _)| !sequences.insert(*sequence))
-    {
-        return Err(WriterError::ImmutableObjectConflict);
-    }
-    loop {
-        let sequence = state
-            .sequence
-            .checked_add(1)
-            .ok_or(WriterError::CursorSequenceOverflow)?;
-        let Some((sequence, end)) = durable_cursors
-            .iter()
-            .filter(|(s, _)| *s >= sequence)
-            .min_by_key(|(s, _)| s)
-        else {
-            return Ok(());
-        };
-        state.sequence = *sequence;
-        // A durable --full envelope starts at None even if S3 retained the
-        // preceding nonempty cursor. Sequence, rather than start, is authoritative.
-        state.cursor.clone_from(end);
-        lease.write(state.clone()).await?;
-    }
-}
-
 /// One document-level decision shared by quota admission and fragment preparation.
 pub fn quarantine_reason(
     config: &Config,
@@ -1059,7 +1025,8 @@ fn permission_envelope(
 }
 
 /// A members part or a listing part, as one envelope that moves the cursor,
-/// unless it ends a read.
+/// unless it ends a read. The cursor write after a listing part confirms it;
+/// no part of a members read is confirmed before the write that completes it.
 pub async fn non_content(
     config: &Config,
     source: &str,
@@ -1113,12 +1080,13 @@ pub async fn non_content(
         state,
         base,
     )?;
-    put_envelope(config, envelope, true, state, lease).await
+    let confirmed = envelope.kind == SyncKind::Reconcile;
+    put_envelope(config, envelope, confirmed, state, lease).await
 }
 
-/// The envelope that is not content that `state` puts next: a chained
-/// envelope follows the one before it in the chain, and carries the
-/// generation of the lease it is written under.
+/// The envelope that is not content that `state` puts next: it follows the one
+/// before it in the chain, and carries the generation of the lease it is
+/// written under.
 #[allow(clippy::too_many_arguments)]
 fn build_envelope(
     config: &Config,
@@ -1134,7 +1102,7 @@ fn build_envelope(
         .sequence
         .checked_add(1)
         .ok_or(WriterError::CursorSequenceOverflow)?;
-    let (lease_generation, previous) = link(state, kind);
+    let (lease_generation, previous) = link(state);
     Ok(PreparedEnvelope {
         schema_version: ENVELOPE_CONTRACT_VERSION,
         envelope_id: next_id(config, state, kind, source)?,
@@ -1153,12 +1121,9 @@ fn build_envelope(
     })
 }
 
-/// The lease generation and the predecessor of the envelope of `kind` that
-/// `state` puts next: none unless the kind is chained.
-fn link(state: &CursorState, kind: SyncKind) -> (u64, Option<String>) {
-    if !crate::commit::chained(kind) {
-        return (0, None);
-    }
+/// The lease generation and the predecessor of the envelope that `state` puts
+/// next.
+fn link(state: &CursorState) -> (u64, Option<String>) {
     (
         state.lease.as_ref().map_or(0, |lease| lease.epoch),
         state.last.as_ref().map(|last| last.id.clone()),
@@ -1178,28 +1143,26 @@ fn next_id(config: &Config, state: &CursorState, kind: SyncKind, source: &str) -
         sequence,
         state.rejection_generation,
         state.cursor.as_deref(),
-        link(state, kind).0,
+        link(state).0,
     ))
 }
 
-/// Records in `state` that `envelope` is put: a chained one is the newest
-/// link that the cursor write confirms.
+/// Records in `state` that `envelope` is put: it is the newest link that the
+/// cursor write confirms.
 fn record(state: &mut CursorState, envelope: &PreparedEnvelope) {
     state.sequence = envelope.sequence;
     if envelope.advances_cursor {
         state.cursor = Some(envelope.cursor.end.clone());
     }
-    if crate::commit::chained(envelope.kind) {
-        state.last = Some(fyrr_core::connector::LastEnvelope {
-            sequence: envelope.sequence,
-            id: envelope.envelope_id.clone(),
-        });
-    }
+    state.last = Some(fyrr_core::connector::LastEnvelope {
+        sequence: envelope.sequence,
+        id: envelope.envelope_id.clone(),
+    });
 }
 
 /// Puts `envelope` and records it in `state`. `confirmed` writes the cursor
-/// after it; a part of a permission read is put without, and the envelope that
-/// ends the read confirms it.
+/// after it; a part of a permission or members read is put without, and the
+/// write that ends the read confirms it.
 async fn put_envelope(
     config: &Config,
     envelope: PreparedEnvelope,
@@ -1220,7 +1183,7 @@ async fn put_envelope(
     )
     .await?;
     record(state, &envelope);
-    if envelope.kind == SyncKind::Permissions && crate::apply::complete_read(&envelope) {
+    if envelope.kind.is_authorization() && crate::apply::complete_read(&envelope) {
         state.completed_generation = state.completed_generation.max(state.rejection_generation);
     }
     if !confirmed {

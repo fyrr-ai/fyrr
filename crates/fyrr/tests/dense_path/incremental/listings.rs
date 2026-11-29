@@ -7,7 +7,7 @@ use std::sync::{
 };
 
 /// `a` and `b` of `incremental`, published.
-fn published() -> (PathBuf, PathBuf, FixtureRoot) {
+pub(super) fn published() -> (PathBuf, PathBuf, FixtureRoot) {
     let setup = setup_sized(Backend::selected(), 8);
     let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
     publish_initial(&worker, &commit, &root);
@@ -107,7 +107,6 @@ pub(super) async fn put_listing(
     roots: &[&str],
 ) -> String {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let mut envelope: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
         "../../../../../fixtures/contracts/prepared-envelope/reconcile.json"
     ))
@@ -124,6 +123,13 @@ pub(super) async fn put_listing(
     payload.part = 0;
     payload.watermark = u64::MAX;
     payload.root_ids = roots.iter().map(|r| (*r).to_owned()).collect();
+    put_unconfirmed(config, envelope).await
+}
+
+/// Puts `envelope`, under the ID of what it holds, without a cursor write.
+pub(super) async fn put_unconfirmed(config: &Path, mut envelope: PreparedEnvelope) -> String {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
         &envelope.namespace,
         &envelope.source_id,
@@ -181,10 +187,10 @@ fn settled(commit: &Path, blocked: Value) {
     }
 }
 
-type Requests = std::collections::BTreeMap<String, usize>;
+pub(super) type Requests = std::collections::BTreeMap<String, usize>;
 
 /// The requests of a command run at `config`, by method and kind of object.
-fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Output) -> Requests {
+pub(super) fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Output) -> Requests {
     let requests = Arc::new(Mutex::new(Requests::new()));
     let seen = requests.clone();
     let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
@@ -222,18 +228,18 @@ fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Output) -> Re
     requests.lock().unwrap().clone()
 }
 
-fn of(requests: &Requests, name: &str) -> usize {
+pub(super) fn of(requests: &Requests, name: &str) -> usize {
     requests.get(name).copied().unwrap_or_default()
 }
 
-fn commit_at(config: &Path) -> std::process::Output {
+pub(super) fn commit_at(config: &Path) -> std::process::Output {
     host_command(config)
         .args(["writer", "commit"])
         .output()
         .unwrap()
 }
 
-fn status_at(config: &Path) -> std::process::Output {
+pub(super) fn status_at(config: &Path) -> std::process::Output {
     host_command(config)
         .args(["writer", "status"])
         .output()

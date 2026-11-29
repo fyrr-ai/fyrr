@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 
 #[path = "incremental/listings.rs"]
 mod listings;
+#[path = "incremental/members.rs"]
+mod members;
 
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]
@@ -766,60 +768,6 @@ async fn incremental_status_names_a_lost_cursor_of_an_unlisted_source_on_storage
     );
 }
 
-/// An unreadable members envelope is named by no chain and could hide a revoke:
-/// the commit and `writer status` fail closed, nothing is published, and once
-/// it is put back the revoke is (#370).
-#[tokio::test]
-#[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_an_unreadable_members_envelope_fails_the_commit_on_storage() {
-    let (worker, commit, root) = fixture();
-    publish_initial(&worker, &commit, &root);
-    let fetch = || {
-        super::tools::Mcp::open(&worker)
-            .call("fetch", json!({"source_id":"incremental","root_id":"a"}))["structuredContent"]
-            ["documents"]
-            .as_array()
-            .is_some_and(|d| !d.is_empty())
-    };
-    assert!(fetch(), "a is readable before the revoke");
-    let before = publication(&commit).await.0;
-    // The snapshot removes `u` from `child`, and its envelope is truncated.
-    input(
-        &root,
-        json!({"epoch":2,"members":[{"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}],"groups":[{"id":"child","members":[]},{"id":"group","members":["grp:child"]}]}]}),
-    );
-    worker_sync(&worker, &["incremental", "--kind", "members"]);
-    let (path, _) = envelopes(&worker)
-        .await
-        .into_iter()
-        .filter(|(_, e)| e.source_id == "incremental" && e.kind == SyncKind::Members)
-        .max_by_key(|(_, e)| e.sequence)
-        .unwrap();
-    let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
-    store
-        .put(&path, bytes.slice(..bytes.len() / 2).into())
-        .await
-        .unwrap();
-    for args in [["writer", "commit"], ["writer", "status"]] {
-        let refused = host_command(&commit).args(args).output().unwrap();
-        assert!(!refused.status.success(), "{args:?} fails closed");
-        assert!(
-            String::from_utf8_lossy(&refused.stderr).contains("publication_invalid"),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&refused.stderr)
-        );
-    }
-    let after = publication(&commit).await.0;
-    assert_eq!(after.content, before.content, "nothing is published");
-    assert_eq!(after.identity, before.identity, "no identity is published");
-    // Put back, the snapshot publishes, and `u` loses `a`.
-    store.put(&path, bytes.into()).await.unwrap();
-    publish(&commit);
-    assert!(!fetch(), "the revoke is published");
-}
-
 /// Purging the source that an unreadable envelope blocks deletes that envelope
 /// too, which its chain names: the namespace commits again (#370).
 #[tokio::test]
@@ -873,7 +821,7 @@ async fn incremental_a_purge_of_the_blocked_source_deletes_its_unreadable_envelo
 }
 
 /// An unreadable envelope of one source does not stop the members snapshot nor
-/// the complete listing of another, which read the whole log (#370).
+/// the complete listing of another (#370).
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_an_unreadable_envelope_leaves_members_and_listings_of_others_on_storage() {
@@ -1650,8 +1598,8 @@ async fn rejected_authorization(kind: SyncKind) {
             partial_ids.push(envelope.envelope_id);
         }
     }
-    // The cursor does not hold the permissions terminal yet: the chain ends at the
-    // link before it. A members terminal is simply not in the log.
+    // The cursor does not hold the terminal yet: the chain ends at the link before
+    // it.
     let cursor_path = ns
         .clone()
         .join("cursors")
@@ -1660,7 +1608,7 @@ async fn rejected_authorization(kind: SyncKind) {
         fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
             .await
             .unwrap();
-    if let (SyncKind::Permissions, Some(previous)) = (kind, tip) {
+    if let Some(previous) = tip {
         let mut held = confirmed.clone();
         held.last = match previous {
             Some(id) => {
@@ -1824,12 +1772,8 @@ async fn rejected_authorization(kind: SyncKind) {
     let resolved = fyrr_writer::commit::resolved(&loaded.config, &publication(&worker).await.0)
         .await
         .unwrap();
-    if kind == SyncKind::Permissions {
-        // No cursor confirmed it: it is neither applied nor rejected, and inert.
-        assert!(!resolved.applied(&late.envelope_id) && !resolved.rejected(&late.envelope_id));
-    } else {
-        assert!(resolved.rejected(&late.envelope_id));
-    }
+    // No cursor confirmed it: it is neither applied nor rejected, and inert.
+    assert!(!resolved.applied(&late.envelope_id) && !resolved.rejected(&late.envelope_id));
     let denied = super::tools::Mcp::open(&worker)
         .call("fetch", json!({"source_id":"incremental","root_id":"a"}));
     assert_eq!(denied["structuredContent"]["documents"], json!([]));
@@ -3524,8 +3468,8 @@ async fn incremental_waiting_members_snapshots_are_read_twice_per_commit_on_stor
     );
 }
 
-/// A snapshot whose parts are applied by two groups is assembled whole: the
-/// first part is read from the log.
+/// A snapshot whose parts are over the rows of a group is applied whole, in one
+/// group.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_members_snapshot_over_two_groups_is_whole_on_storage() {
@@ -3537,7 +3481,12 @@ async fn incremental_a_members_snapshot_over_two_groups_is_whole_on_storage() {
         {"last":true,"users":[{"id":"new","email":"new@example.test","email_verification":"verified_corporate","active":true}]}]);
     input(&root, json!({"epoch":2,"members":parts}));
     worker_sync(&worker, &["incremental", "--kind", "members"]);
-    publish(&commit);
+    let receipt = publish(&commit);
+    assert_eq!(
+        receipt["envelope_ids"].as_array().map(Vec::len),
+        Some(2),
+        "{receipt}"
+    );
     assert_eq!(
         command(&commit, &["writer", "status"])["pending_envelopes"],
         0
@@ -4957,8 +4906,8 @@ async fn put_marker(config: &Path, envelope: &PreparedEnvelope) {
         .unwrap();
 }
 
-/// No publication rejected a permissions envelope and left an older one of its
-/// source to be resolved by a later one: the worker may read between them, from
+/// No publication rejected an authorization envelope and left an older one of its
+/// source and kind to be resolved by a later one: the worker may read between them, from
 /// the start of the one that was rejected, and the older read would be lost.
 async fn assert_rejections_whole(config: &Path) {
     let loaded = fyrr_core::config::load(config).unwrap();
@@ -4999,7 +4948,7 @@ async fn assert_rejections_whole(config: &Path) {
             else {
                 continue;
             };
-            if rejected.kind != SyncKind::Permissions {
+            if !rejected.kind.is_authorization() {
                 continue;
             }
             // Its older links were resolved before, by construction, or here.
@@ -6276,6 +6225,14 @@ enum Step {
     ListingCrashAfterPut,
     /// The same put late, by a worker whose lease another took over.
     ListingLatePut,
+    /// A members read, in two parts, published.
+    MembersRead,
+    /// A members read whose worker dies before the cursor write that confirms
+    /// it: it changes no rights.
+    MembersCrashAfterPut,
+    /// The first part of one, put late by a worker whose lease another took over,
+    /// as a whole snapshot.
+    MembersLatePut,
 }
 
 const STEPS: [(Step, u64); 13] = [
@@ -6324,9 +6281,11 @@ struct Run {
     /// The documents maintenance purged, until their content is fetched again.
     purged: [bool; 2],
     held: Option<fyrr_core::connector::CursorState>,
-    /// The content and listing envelopes that no cursor confirmed: no
+    /// The content, listing and members envelopes that no cursor confirmed: no
     /// publication names them.
     lost: Vec<String>,
+    /// The snapshot ID of the newest members read that was confirmed.
+    members: Option<String>,
     /// The parts of the listing the source gives.
     listing: Value,
     /// Whether the next content read repeats the revisions of a lost one.
@@ -6375,6 +6334,9 @@ impl Run {
                 {"id":"a","revision":&revision,"texts":["fixture document 0"],"readers":(0..5).map(|n| format!("grp:ra{n}")).collect::<Vec<_>>()},
                 {"id":"b","revision":&revision,"texts":["fixture document 1"],"readers":(0..5).map(|n| format!("grp:rb{n}")).collect::<Vec<_>>()}]],
             "permission_log":log,
+            "members":[
+                {"last":false,"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}]},
+                {"last":true,"groups":[{"id":format!("g{}", self.epoch),"members":["usr:u"]}]}],
             "listing":self.listing});
         if let Some(at) = fail_at {
             value["fail_permissions_at"] = json!(at);
@@ -6737,11 +6699,111 @@ impl Run {
                 );
                 self.publish().await;
             }
+            Step::MembersRead => {
+                self.trace.push("members_read".into());
+                self.input(None, None);
+                worker_sync(&self.worker, &["incremental", "--kind", "members"]);
+                self.members = Some(self.epoch.to_string());
+                self.publish().await;
+                assert_eq!(self.served_members().await, self.members);
+            }
+            Step::MembersCrashAfterPut => {
+                self.trace
+                    .push("members_crash_after_put_before_cursor".into());
+                self.input(None, None);
+                // The worker takes its lease before it puts the snapshot.
+                let loaded = fyrr_core::config::load(&self.worker).unwrap();
+                fyrr_writer::sync_lease::CursorLease::acquire(
+                    &loaded.config,
+                    "incremental",
+                    SyncKind::Members,
+                )
+                .await
+                .unwrap()
+                .release()
+                .await
+                .unwrap();
+                let before = cursor_of(&self.worker, SyncKind::Members).await;
+                let known = envelope_ids(&self.worker).await;
+                worker_sync(&self.worker, &["incremental", "--kind", "members"]);
+                let after = cursor_of(&self.worker, SyncKind::Members).await;
+                let written: Vec<_> = envelope_ids(&self.worker)
+                    .await
+                    .into_iter()
+                    .filter(|id| !known.contains(id))
+                    .collect();
+                assert_eq!(written.len(), 2, "the read wrote its snapshot");
+                self.lost.extend(written);
+                put_cursor(
+                    &self.worker,
+                    &fyrr_core::connector::CursorState {
+                        lease: after.lease,
+                        ..before
+                    },
+                )
+                .await;
+                self.publish().await;
+            }
+            Step::MembersLatePut => {
+                self.trace.push("late_members_of_the_old_worker".into());
+                let cursor = cursor_of(&self.worker, SyncKind::Members).await;
+                let mut late = envelopes(&self.worker)
+                    .await
+                    .into_iter()
+                    .map(|(_, e)| e)
+                    .find(|e| {
+                        matches!(&e.payload, EnvelopePayload::Members(p) if p.part == 0)
+                            && e.source_id == "incremental"
+                    })
+                    .unwrap();
+                let EnvelopePayload::Members(payload) = &mut late.payload else {
+                    unreachable!()
+                };
+                payload.last = true;
+                late.sequence = cursor.sequence + 1;
+                late.previous = cursor.last.map(|last| last.id);
+                late.lease_generation = cursor.lease.unwrap().epoch - 1;
+                late.created_at = fyrr_core::clock::now();
+                self.lost
+                    .push(listings::put_unconfirmed(&self.worker, late).await);
+                self.publish().await;
+            }
             Step::Publish | Step::AgeAndClean | Step::Copy | Step::OtherContent => {
                 self.trace.push("publish".into());
                 self.publish().await;
             }
         }
+    }
+
+    /// The ID of the members snapshot that the served identity holds of the source.
+    async fn served_members(&self) -> Option<String> {
+        let loaded = fyrr_core::config::load(&self.commit).unwrap();
+        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let head = fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .unwrap();
+        let identity: fyrr_core::identity::IdentityArtifact =
+            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.identity)
+                .await
+                .unwrap();
+        let input = identity.inputs.iter().find(|i| i.id == "incremental")?;
+        let batch: fyrr_core::connector::ConnectorBatch = fyrr_writer::secrets::read(
+            &loaded.config,
+            store.as_ref(),
+            &object_store::path::Path::from(format!("{ns}/{}", input.object)),
+        )
+        .await
+        .unwrap();
+        let fyrr_core::connector::BatchBody::PrincipalSnapshot(snapshot) = batch.body else {
+            panic!("a members snapshot")
+        };
+        assert_eq!(
+            (snapshot.users.len(), snapshot.groups.len()),
+            (1, 1),
+            "the snapshot is whole"
+        );
+        Some(snapshot.snapshot_id)
     }
 
     /// An envelope no cursor confirmed, that grants `a` nine readers.
@@ -6930,8 +6992,10 @@ impl Run {
             dropped |= resolved_ids.rejected(&id);
             next = link.previous;
         }
-        // So is every link of the content chain and of the listings.
-        for kind in [SyncKind::Content, SyncKind::Reconcile] {
+        // The members served are those of the newest read that was confirmed.
+        assert_eq!(self.served_members().await, self.members);
+        // So is every link of the content chain, of the members and of the listings.
+        for kind in [SyncKind::Content, SyncKind::Members, SyncKind::Reconcile] {
             let applied = match &head.content {
                 Some(_) => publication(&self.commit)
                     .await
@@ -6996,7 +7060,7 @@ impl Run {
                 fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
                     .await
                     .unwrap();
-            let both = envelope.kind == SyncKind::Permissions
+            let both = envelope.kind.is_authorization()
                 && resolved_ids.rejected(&envelope.envelope_id)
                 && recorded.contains(&envelope.envelope_id);
             assert!(!both, "{} is applied and rejected", envelope.envelope_id);
@@ -7138,6 +7202,7 @@ async fn schedule(seed: u64, genesis: bool, steps: &[Step], purge: bool) {
         purged: [false; 2],
         held: None,
         lost: Vec::new(),
+        members: None,
         listing: both_listed(),
         redo: false,
     };
@@ -7212,7 +7277,7 @@ async fn incremental_scheduled_reads_faults_cleanup_and_copy_keep_the_rights_exa
 
 /// The sequences each fault of the log needs, as one short schedule each.
 #[rustfmt::skip]
-const SCRIPTS: [(u64, bool, &[Step], bool); 14] = [
+const SCRIPTS: [(u64, bool, &[Step], bool); 17] = [
     // A revoke waits when a read after it is refused for a row over the group.
     (101, false, &[Step::ReadOk, Step::Oversize, Step::Publish], false),
     (102, true, &[Step::ReadOk, Step::Oversize, Step::Publish], false),
@@ -7235,6 +7300,10 @@ const SCRIPTS: [(u64, bool, &[Step], bool); 14] = [
     (113, false, &[Step::ListingCrashAfterPut, Step::ListingRead, Step::ListingLatePut, Step::ListingCrashAfterPut, Step::ReadOk, Step::ListingRead], false),
     (114, true, &[Step::ListingCrashAfterPut, Step::ListingRead, Step::ReadOk, Step::Publish, Step::ListingLatePut, Step::ListingRead], false),
     (115, false, &[Step::ListingRead, Step::ListingCrashAfterPut, Step::ListingLatePut, Step::AgeAndClean, Step::ListingRead, Step::ContentRead], true),
+    // Members that no cursor confirmed, then a read of the same sequence (#331).
+    (116, false, &[Step::MembersCrashAfterPut, Step::MembersRead, Step::MembersLatePut, Step::MembersCrashAfterPut, Step::ReadOk, Step::MembersRead], false),
+    (117, true, &[Step::MembersCrashAfterPut, Step::MembersRead, Step::ReadOk, Step::Publish, Step::MembersLatePut, Step::MembersRead], false),
+    (118, false, &[Step::MembersRead, Step::MembersCrashAfterPut, Step::MembersLatePut, Step::AgeAndClean, Step::MembersRead, Step::ContentRead, Step::ListingRead], true),
 ];
 
 const SCHEDULES: [(u64, bool); 4] = [(2, false), (3, false), (4, false), (5, true)];
@@ -7932,12 +8001,12 @@ async fn incremental_a_members_part_over_age_rejects_the_rest_of_its_read_beside
     members_part_over_age(true).await;
 }
 
-/// A members part of a rejected read that lands after the rejection (a worker
-/// still writing it) is refused by the fence, and the replacement read, of a
-/// newer rejection generation, is still applied.
+/// A part of a members read that is not there holds the read whole, also when the
+/// other is over age: nothing of it is rejected or applied without the rest. Once
+/// it is there the read is rejected whole, and its replacement is applied.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_late_part_of_a_rejected_members_read_spares_its_replacement_on_storage() {
+async fn incremental_a_members_read_waits_for_its_late_part_and_is_rejected_whole_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let members = async || {
@@ -7949,11 +8018,7 @@ async fn incremental_a_late_part_of_a_rejected_members_read_spares_its_replaceme
         found.sort_by_key(|(_, e)| (e.rejection_generation, e.sequence));
         found
     };
-    let known: BTreeSet<_> = members()
-        .await
-        .into_iter()
-        .map(|(_, e)| e.envelope_id)
-        .collect();
+    let known = members().await.len();
     input(
         &root,
         json!({"epoch":2,"members":[
@@ -7962,55 +8027,42 @@ async fn incremental_a_late_part_of_a_rejected_members_read_spares_its_replaceme
         {"last":true,"groups":[{"id":"group","members":["grp:child"]}]}]}),
     );
     worker_sync(&worker, &["incremental", "--kind", "members"]);
-    let read: Vec<_> = members()
-        .await
-        .into_iter()
-        .filter(|(_, e)| !known.contains(&e.envelope_id))
-        .collect();
+    let read = members().await.split_off(known);
     assert_eq!(read.len(), 2, "{read:?}");
-    // The last part is not stored yet when the commit lists: hide it.
     let loaded = fyrr_core::config::load(&worker).unwrap();
     let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let (late_path, late) = read[1].clone();
-    let late_bytes = store.get(&late_path).await.unwrap().bytes().await.unwrap();
-    store.delete(&late_path).await.unwrap();
     age(&worker, &read[0].1.envelope_id, 4).await;
-    publish(&commit);
-    assert_eq!(
-        resolved(&commit, &read[0].1.envelope_id).await,
-        (false, true)
-    );
-    let known: BTreeSet<_> = members()
-        .await
-        .into_iter()
-        .map(|(_, e)| e.envelope_id)
-        .collect();
-    worker_sync(&worker, &["incremental", "--kind", "members"]);
-    let replacement: Vec<_> = members()
-        .await
-        .into_iter()
-        .map(|(_, e)| e)
-        .filter(|e| !known.contains(&e.envelope_id))
-        .collect();
-    assert!(!replacement.is_empty());
-    assert!(
-        replacement
-            .iter()
-            .all(|e| e.rejection_generation > late.rejection_generation)
-    );
-    // The late part lands now.
-    store.put(&late_path, late_bytes.into()).await.unwrap();
-    publish(&commit);
-    let late_state = resolved(&commit, &late.envelope_id).await;
-    let mut states = Vec::new();
-    for e in &replacement {
-        states.push(resolved(&commit, &e.envelope_id).await);
+    for (late, _) in &read {
+        let bytes = store.get(late).await.unwrap().bytes().await.unwrap();
+        store.delete(late).await.unwrap();
+        publish(&commit);
+        for (_, part) in &read {
+            assert_eq!(
+                resolved(&commit, &part.envelope_id).await,
+                (false, false),
+                "{late} is not there"
+            );
+        }
+        let status = command(&commit, &["writer", "status"]);
+        assert_eq!(
+            status["blocked_sources"],
+            json!(["incremental"]),
+            "{status}"
+        );
+        store.put(late, bytes.into()).await.unwrap();
     }
-    assert_eq!(late_state, (false, true), "late part");
-    assert!(
-        states.iter().all(|s| *s == (true, false)),
-        "replacement (applied, rejected): {states:?}"
-    );
+    publish(&commit);
+    for (_, part) in &read {
+        assert_eq!(resolved(&commit, &part.envelope_id).await, (false, true));
+    }
+    worker_sync(&worker, &["incremental", "--kind", "members"]);
+    let replacement = members().await.split_off(known + 2);
+    assert!(!replacement.is_empty());
+    publish(&commit);
+    for (_, part) in &replacement {
+        assert!(part.rejection_generation > read[1].1.rejection_generation);
+        assert_eq!(resolved(&commit, &part.envelope_id).await, (true, false));
+    }
 }
 
 /// The listing envelopes of the fixture source with their paths, in sequence order.

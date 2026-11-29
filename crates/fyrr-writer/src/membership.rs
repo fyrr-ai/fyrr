@@ -8,7 +8,7 @@ use fyrr_core::envelope::{EnvelopePayload, MembersPayload, PermissionsPayload, P
 use fyrr_core::identity::{
     IdentityArtifact, IdentityInput, IdentityInputKind, Principal, SubjectBinding,
 };
-use fyrr_core::publication::ServingHead;
+use fyrr_core::publication::PolicyArtifact;
 use fyrr_core::write_contract;
 use fyrr_reader::embedding::digest;
 use fyrr_reader::storage::{
@@ -20,15 +20,13 @@ use std::collections::{BTreeMap, BTreeSet};
 pub async fn build(
     config: &Config,
     current: &IdentityArtifact,
-    head: &ServingHead,
+    policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
     mut configured: IdentityArtifact,
 ) -> Result<IdentityArtifact> {
     let (store, root) = namespace_store(config)?;
     let mut inputs = current.inputs.clone();
     // A retired source's principal snapshot is no identity input.
-    let policy: fyrr_core::publication::PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
     inputs.retain(|input| {
         input.kind != IdentityInputKind::Source || !policy.retired_sources.contains_key(&input.id)
     });
@@ -45,16 +43,9 @@ pub async fn build(
                 if newest.get(&envelope.source_id) != Some(&&envelope.envelope_id) {
                     continue;
                 }
-                let input = member_input(
-                    config,
-                    store.as_ref(),
-                    &root,
-                    head,
-                    envelopes,
-                    envelope,
-                    payload,
-                )
-                .await?;
+                let input =
+                    member_input(config, store.as_ref(), &root, envelopes, envelope, payload)
+                        .await?;
                 inputs
                     .retain(|i| i.kind != IdentityInputKind::Source || i.id != envelope.source_id);
                 inputs.push(input);
@@ -160,41 +151,57 @@ async fn member_input(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
-    head: &ServingHead,
     group: &[PreparedEnvelope],
     envelope: &PreparedEnvelope,
     payload: &MembersPayload,
 ) -> Result<IdentityInput> {
-    let part_of = |item: &PreparedEnvelope| match &item.payload {
-        EnvelopePayload::Members(p)
-            if item.source_id == envelope.source_id
-                && item.rejection_generation == envelope.rejection_generation
-                && item.sequence >= envelope.sequence.saturating_sub(payload.part as u64)
-                && item.sequence <= envelope.sequence
-                && p.snapshot_id == payload.snapshot_id
-                && p.part <= payload.part =>
-        {
-            Some(p.clone())
-        }
-        _ => None,
+    let input = |object, digest| IdentityInput {
+        kind: IdentityInputKind::Source,
+        id: envelope.source_id.clone(),
+        object,
+        digest,
+        read_at: envelope.created_at,
     };
-    let mut found: Vec<_> = group.iter().filter_map(part_of).collect();
-    // An earlier group may have applied the first parts: the log holds them all.
-    if found.len() <= payload.part as usize {
-        found.clear();
-        let (paths, _) = crate::commit::envelope_paths(config, head).await?;
-        for path in paths {
-            // Another source's envelope that does not parse is not this
-            // snapshot's: a part of it that is missing fails below.
-            match fyrr_reader::storage::read_contract::<PreparedEnvelope>(store, &path).await {
-                Ok(item) => found.extend(part_of(&item)),
-                Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {}
-                Err(error) => return Err(error.into()),
+    // A snapshot of one part is stored whole, and checked as every input is read.
+    if payload.part == 0 {
+        return Ok(input(
+            payload.snapshot_object.clone(),
+            payload.snapshot_digest.clone(),
+        ));
+    }
+    // The parts of a snapshot are the links before its last one on the chain its
+    // cursor confirmed: one a worker left unconfirmed is never a part.
+    let mut parts = vec![payload.clone()];
+    let mut previous = envelope.previous.clone();
+    for part in (0..payload.part).rev() {
+        let id = previous.ok_or(WriterError::MembershipSnapshotIncomplete)?;
+        let link = match group.iter().find(|item| item.envelope_id == id) {
+            Some(link) => link.clone(),
+            None => crate::commit::stored_link(store, root, &id)
+                .await?
+                .ok_or(WriterError::MembershipSnapshotIncomplete)?,
+        };
+        match link.payload {
+            EnvelopePayload::Members(p)
+                if link.source_id == envelope.source_id
+                    && link.rejection_generation == envelope.rejection_generation
+                    && p.snapshot_id == payload.snapshot_id
+                    && p.part == part =>
+            {
+                parts.push(p);
+                previous = link.previous;
             }
+            _ => return Err(WriterError::MembershipSnapshotIncomplete),
         }
     }
-    let mut parts = BTreeMap::new();
-    for p in found {
+    let mut snapshot = PrincipalSnapshotPart {
+        snapshot_id: payload.snapshot_id.clone(),
+        part: 0,
+        last: true,
+        users: Vec::new(),
+        groups: Vec::new(),
+    };
+    for p in parts.into_iter().rev() {
         let batch: ConnectorBatch = crate::secrets::read(
             config,
             store,
@@ -207,23 +214,6 @@ async fn member_input(
         let BatchBody::PrincipalSnapshot(part) = batch.body else {
             return Err(WriterError::MembershipSnapshotInvalid);
         };
-        if parts.insert(part.part, part).is_some() {
-            return Err(WriterError::MembershipSnapshotInvalid);
-        }
-    }
-    if parts.len() != payload.part as usize + 1
-        || (0..=payload.part).any(|p| !parts.contains_key(&p))
-    {
-        return Err(WriterError::MembershipSnapshotIncomplete);
-    }
-    let mut snapshot = PrincipalSnapshotPart {
-        snapshot_id: payload.snapshot_id.clone(),
-        part: 0,
-        last: true,
-        users: Vec::new(),
-        groups: Vec::new(),
-    };
-    for part in parts.into_values() {
         snapshot.users.extend(part.users);
         snapshot.groups.extend(part.groups);
     }
@@ -243,13 +233,7 @@ async fn member_input(
         &batch,
     )
     .await?;
-    Ok(IdentityInput {
-        kind: IdentityInputKind::Source,
-        id: envelope.source_id.clone(),
-        object,
-        digest: hash,
-        read_at: envelope.created_at,
-    })
+    Ok(input(object, hash))
 }
 
 async fn permission_input(

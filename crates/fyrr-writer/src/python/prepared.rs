@@ -334,10 +334,10 @@ impl Preparation<'_> {
             {
                 return Err(code);
             }
+            // A read that replaces one that may hold a removal is a whole snapshot too.
             if self.kind == SyncKind::Members
-                && ((checker.stats.batches > 0 && !checker.stats.members_complete)
-                    || (checker.stats.batches == 0
-                        && pending.members_tail.is_some_and(|(_, last)| !last)))
+                && (checker.stats.batches > 0 || replaces_rejection)
+                && !checker.stats.members_complete
             {
                 return Err(WriterError::MembershipSnapshotIncomplete);
             }
@@ -356,9 +356,7 @@ impl Preparation<'_> {
             // replaces a rejected generation: it alone consumes the rejection
             // markers. Any other members read writes nothing beyond its parts.
             if !held.is_empty() {
-                // Only a whole snapshot read here, parts 0 to last, can be
-                // compared; a read resumed after an earlier part was written
-                // writes its parts.
+                // Only a whole snapshot, parts 0 to last, can be compared.
                 let parts: Vec<_> = held
                     .iter()
                     .filter_map(|batch| match &batch.body {
@@ -374,7 +372,7 @@ impl Preparation<'_> {
                     });
                 let unchanged = !replaces_rejection
                     && whole
-                    && pending.paths.is_empty()
+                    && !pending.confirmed_waits
                     && self
                         .rt
                         .block_on(crate::membership::published_members_equal(

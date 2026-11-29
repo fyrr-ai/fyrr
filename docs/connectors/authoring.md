@@ -92,9 +92,10 @@ connector, so call them while your `content` iterator is producing a batch
 
 fyrr calls one method per kind with the last durable cursor (`None` for a
 first or reset sync). Each yielded batch carries the opaque cursor *after*
-it. For `content`, `listing` and `members`, fyrr stores that cursor once the
-batch's envelope is durable. For `permissions`, fyrr holds the batches of a
-read and stores the cursor after each completed read. Its roots are written
+it. For `content` and `listing`, fyrr stores that cursor once the
+batch's envelope is durable. For `permissions` and `members`, fyrr holds the
+batches of a read and stores the cursor after each completed read. The roots of a
+permission read are written
 in parts of at most as many roots as a batch may hold
 (`writer.envelope_max_rows`, at most 256) and `writer.envelope_max_bytes`,
 then an envelope that ends the read, with its cursors and no root; the

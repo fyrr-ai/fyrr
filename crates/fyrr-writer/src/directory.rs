@@ -231,7 +231,8 @@ pub(crate) async fn publish_held(
         .checked_add(1)
         .ok_or(WriterError::IdentityGenerationOverflow)?;
     let configured = crate::commit::configured_identity(config, generation)?;
-    let next = crate::membership::build(config, &inputs, &head, &[], configured).await?;
+    let policy = fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let next = crate::membership::build(config, &inputs, &policy, &[], configured).await?;
     if next.principals == current.principals
         && next.tokens == current.tokens
         && next.subjects == current.subjects

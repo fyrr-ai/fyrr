@@ -57,7 +57,7 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0,
-      "description": "The generation of the cursor lease its worker held; part of the ID of\nevery envelope but a members one, so two workers never write the same\none. Zero for members, which are not chained."
+      "description": "The generation of the cursor lease its worker held; part of its ID, so\ntwo workers never write the same one."
     },
     "previous": {
       "type": [

@@ -247,14 +247,16 @@ and cursors; each step is idempotent, so an interrupted purge is run again.
 
 ### Blocked sources
 
-The content, the permission reads and the listings of a source each form a
-chain: its cursor names the newest envelope, each envelope names the one
+The content, the permission reads, the members reads and the listings of a
+source each form a chain: its cursor names the newest envelope, each envelope names the one
 before, and the publication names the newest one it took: applied
 (`chain_applied`), or refused while it was applied, such as a revision conflict
 (`chain_resolved`). An envelope that no cursor confirmed
 (a read that failed, or whose worker died before it wrote its cursor) is not on
-the chain and publishes none of its document changes, and a listing deletes
-nothing: the next read redoes it, with no operator. A listing in parts takes
+the chain and publishes none of its document changes, a members read none of
+its removals or additions, and a listing deletes
+nothing: the next read redoes it, with no operator. A listing or a members
+snapshot in parts takes
 them from its chain, so a part of a read that failed is none of them. The writes of the write API form a chain the same way
 (`cursors/_api-content.json`): a write whose process died before its cursor
 write publishes none of its document changes, and its client gets no answer
@@ -270,13 +272,15 @@ committer blocks the source, whether its configuration lists the source or
 not: a broken content chain holds its content (its listings are read and
 applied), a broken listing chain holds its listings, so that none deletes a
 document; a broken permissions chain
-holds its permissions, content and listings, so no revocation is skipped. The
+holds its permissions, content and listings, so no revocation is skipped; a
+broken members chain, while a members envelope of it waits or one does not parse,
+holds everything of its source, so nothing is published past a removal. The
 other sources go on.
 `fyrr writer status` lists it in `blocked_sources`, and the committer logs
 `telemetry chain=blocked source=SOURCE_ID kind=KIND`. `fyrr writer status`
 also lists a source that the configuration does not list when a chain of it
-is broken. A broken listing chain holds nothing, and is not listed, until a
-listing of its source waits.
+is broken. A broken members or listing chain holds nothing, and is not listed,
+until an envelope of it waits.
 
 A lost content cursor (of a connector, or `cursors/_api-content.json`) heals
 itself: the next content read or write makes a new cursor, under the
@@ -299,12 +303,21 @@ first envelope in the log. Each failed read takes the next generation, so the
 reads go on with no operator. While a publication is in flight the read fails
 with `committer_busy`; one that outlasts its lease does not land after it.
 
+A lost members cursor heals itself too, at the next members read: every members
+read is a whole snapshot of the source, so the one that follows holds each removal
+that the lost cursor confirmed and no publication applied. While envelopes that
+no publication applied are in the log, the source is held until a read has
+completed under the new cursor, however many fail before: its content, permissions
+and listings wait with it, and readers keep the members last published. A members
+cursor that does not parse fails its reads with `cursor_invalid`, and holds the
+source while a members envelope waits.
+
 A lost permissions cursor does not heal: a worker does not make a new one for
 a source whose chain is left, it fails the read with `permission_cursor_lost`
 and writes nothing, so the block holds however often it tries. Alert on a
 non-empty `blocked_sources`.
 
-The only recovery from a broken chain is to purge the source (`fyrr writer source purge SOURCE_ID
+Otherwise the only recovery from a broken chain is to purge the source (`fyrr writer source purge SOURCE_ID
 --confirm`), which is final, and configure it again under a new source ID: it
 reads its content and rights from the start. Putting back an older copy of a
 cursor is not supported and is not detected: the reads after the copy are
@@ -317,24 +330,22 @@ after the copy that left the next envelope, and the listings stay blocked when
 a publication already carries one of them.
 
 An envelope in the log that does not parse (corrupted or truncated on
-storage) blocks only the source whose chain names it: the committer and `fyrr
-writer status` walk every chain then, the walk that reaches it reports its
+storage) blocks only the source whose chain names it, a members envelope
+included: the committer and `fyrr writer status` walk every chain then, the walk that reaches it reports its
 source in `blocked_sources`, and the other sources go on, as long as their
 cursors are there: one that does not exist yet or is lost cannot be made while
-the log holds an unreadable envelope of any source, so the first content or
-permissions read of another source fails with `publication_invalid`, as does
+the log holds an unreadable envelope of any source, so the first content,
+permissions or members read of another source fails with `publication_invalid`, as does
 the first write through the write API, until the envelope is put back or
 purged. A first listing fails the same way only once a publication applied one
 of its source or while the namespace lease is held. The committer logs
 `telemetry envelope=unreadable id=ID`, and the worker of that source fails,
-except at a listing, until the envelope is put back or the source is purged; a
-purge deletes the unreadable envelopes that the source's chains name. Members envelopes are not
-chained: an unreadable envelope that no chain names, such as a members
-snapshot, could hide a revoke, so `fyrr writer commit` and `fyrr writer
-status` fail with `publication_invalid` for every source until it is put back.
-So does, for now, an unreadable envelope of another kind that no cursor
-confirmed, which publishes nothing either way
-([#399](https://github.com/fyrr-ai/fyrr/issues/399)).
+except at a members read or a listing, until the envelope is put back or the
+source is purged; a purge deletes the unreadable envelopes that the source's
+chains name. An unreadable envelope that no chain names, which no cursor
+confirmed, publishes nothing either way, but for now `fyrr writer commit` and
+`fyrr writer status` fail with `publication_invalid` for every source until it is
+put back ([#399](https://github.com/fyrr-ai/fyrr/issues/399)).
 
 ## Upgrades
 

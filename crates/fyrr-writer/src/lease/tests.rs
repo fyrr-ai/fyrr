@@ -231,6 +231,8 @@ pub(crate) async fn put_head(config: &Config) -> ServingHead {
     .unwrap();
     head.namespace = config.namespace.name.clone();
     head.lease = None;
+    // The manifest it names is not there.
+    head.content = None;
     let (store, root) = namespace_store(config).unwrap();
     let path = root.join("head.json");
     cas_put(store.as_ref(), &path, &head, PutMode::Create)

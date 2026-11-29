@@ -311,15 +311,14 @@ pub struct ContentManifest {
     pub envelope_evidence: EnvelopeEvidence,
     /// What the version holds.
     pub stats: PublicationStats,
-    /// The newest chained envelope of each source and kind (content,
-    /// permissions and listings) that this publication and every older one
-    /// applied. The committer walks the chain of the cursor back to it, or to
-    /// the newer one that `chain_resolved` names.
+    /// The newest envelope of each source and kind that this publication and
+    /// every older one applied. The committer walks the chain of the cursor back
+    /// to it, or to the newer one that `chain_resolved` names.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chain_applied: BTreeMap<String, BTreeMap<crate::connector::SyncKind, String>>,
-    /// The newest chained envelope of each source and kind that this
-    /// publication and every older one took, applied or refused while they
-    /// applied it, where it is not the one `chain_applied` names.
+    /// The newest envelope of each source and kind that this publication and
+    /// every older one took, applied or refused while they applied it, where
+    /// it is not the one `chain_applied` names.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chain_resolved: BTreeMap<String, BTreeMap<crate::connector::SyncKind, String>>,
 }

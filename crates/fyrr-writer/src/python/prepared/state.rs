@@ -1,4 +1,4 @@
-//! Pending envelope discovery, cursor recovery and preparation gates.
+//! Pending envelope discovery and preparation gates.
 use super::*;
 use futures::TryStreamExt;
 use fyrr_core::envelope::RejectionMarker;
@@ -111,6 +111,13 @@ fn within_interval(state: &CursorState, interval: Option<std::time::Duration>) -
     })
 }
 
+/// Whether a permission or members read that replaces a rejected generation is
+/// unfinished, also after an earlier attempt failed: no complete read has ended
+/// it, and the schedule never delays it.
+fn recovering(kind: SyncKind, state: &CursorState) -> bool {
+    kind.is_authorization() && state.rejection_generation > state.completed_generation
+}
+
 /// When the schedule makes `kind` due, from its stored cursor.
 pub(super) fn next_due(
     source: &fyrr_core::config::SourceConfig,
@@ -141,22 +148,14 @@ pub(super) fn idle_until(
     else {
         return Ok(None);
     };
-    // shortcut: whether a permission or member recovery is unfinished is known
-    // from the envelopes, which are not listed here; such a kind after any
-    // rejection takes the lease to decide. Upgrade: record the completed
-    // generation in the cursor.
-    if matches!(kind, SyncKind::Permissions | SyncKind::Members) && state.rejection_generation > 0 {
-        return Ok(None);
-    }
-    // A cursor behind its envelopes (a worker that died after publishing one)
-    // has the lower generation: it can only find more markers, never fewer.
-    if !unconsumed(
-        evidence.markers(config, rt, &head)?,
-        &source.id,
-        kind,
-        &state,
-    )
-    .is_empty()
+    if recovering(kind, &state)
+        || !unconsumed(
+            evidence.markers(config, rt, &head)?,
+            &source.id,
+            kind,
+            &state,
+        )
+        .is_empty()
         || !within_interval(&state, interval(source, kind))
     {
         return Ok(None);
@@ -176,14 +175,12 @@ fn content_bytes_of(payload: &fyrr_core::envelope::ContentPayload) -> u64 {
 pub(super) struct Pending {
     pub(super) paths: Vec<Path>,
     /// Whether an envelope of the source, of any kind, is in the log and no
-    /// publication applied or rejected it. A listing reads no log to tell.
+    /// publication applied or rejected it. A members read or a listing reads no
+    /// log to tell.
     pub(super) source_pending: bool,
     pub(super) content_paths: Vec<Path>,
-    pub(super) cursors: Vec<(u64, Option<String>)>,
-    pub(super) generation: u32,
-    /// The newest rejection generation that a complete-read envelope ended.
-    pub(super) completed_generation: u32,
-    pub(super) members_tail: Option<(u64, bool)>,
+    /// Whether no publication took the newest envelope the cursor confirmed.
+    pub(super) confirmed_waits: bool,
     pub(super) store: Arc<dyn ObjectStore>,
     content_count: u64,
     content_bytes: u64,
@@ -198,10 +195,6 @@ impl Preparation<'_> {
     ) -> Result<Pending> {
         let mut paths = Vec::new();
         let mut content_paths = Vec::new();
-        let mut durable_cursors = Vec::new();
-        let mut durable_generation = 0;
-        let mut members_tail = None;
-        let mut completed_generation = 0;
         let mut source_pending = false;
         evidence.refresh(self.config, self.rt, head)?;
         let Snapshot {
@@ -213,19 +206,14 @@ impl Preparation<'_> {
             .snapshot
             .as_ref()
             .ok_or(WriterError::PublicationInvalid)?;
-        // The worker walks no chain: a permissions envelope that no publication
-        // resolved is unconfirmed to it.
-        let (retired, chains) = (Default::default(), Default::default());
-        let facts = crate::commit::Facts {
-            resolved: published,
-            retired: &retired,
-            chains: &chains,
-        };
+        let cursor = self.rt.block_on(self.lease.state())?;
         let (store, root) = fyrr_reader::storage::namespace_store(self.config)?;
         // Always discover new envelopes; only immutable, fingerprinted bodies are
-        // reused. A listing needs none of them: its cursor holds what it needs of
-        // its own, and the chain of the content its provider sees is read by ID.
-        let objects: Vec<_> = if self.kind == SyncKind::Reconcile {
+        // reused. A members read or a listing needs none of them: its cursor holds
+        // what it needs of its own, and the chain of the content its provider sees
+        // is read by ID.
+        let unlisted = matches!(self.kind, SyncKind::Members | SyncKind::Reconcile);
+        let objects: Vec<_> = if unlisted {
             Vec::new()
         } else {
             self.rt.block_on(
@@ -275,10 +263,7 @@ impl Preparation<'_> {
                 }
                 envelope
             };
-            let resolved = matches!(
-                crate::commit::classify(&envelope, &facts),
-                crate::commit::State::Applied | crate::commit::State::Rejected
-            );
+            let resolved = published.contains(&envelope.envelope_id);
             if envelope.namespace != self.config.namespace.name {
                 return Err(WriterError::EnvelopeNamespaceInvalid);
             }
@@ -303,50 +288,20 @@ impl Preparation<'_> {
             if envelope.source_id == self.source.id && !resolved {
                 source_pending = true;
             }
-            // A chained envelope counts only once the cursor confirmed it: the
-            // cursor holds what a read needs of them, and the committer reads
-            // their chain.
-            if envelope.source_id == self.source.id
-                && envelope.kind == self.kind
-                && !crate::commit::chained(envelope.kind)
-            {
-                durable_generation = durable_generation.max(envelope.rejection_generation);
-                if crate::apply::complete_read(&envelope) {
-                    completed_generation = completed_generation.max(envelope.rejection_generation);
-                }
-                if let EnvelopePayload::Members(part) = &envelope.payload
-                    && !part.complete_read
-                    && members_tail.is_none_or(|(sequence, _)| envelope.sequence > sequence)
-                {
-                    members_tail = Some((envelope.sequence, part.last));
-                }
-                durable_cursors.push((
-                    envelope.sequence,
-                    if envelope.advances_cursor {
-                        Some(envelope.cursor.end)
-                    } else {
-                        envelope.cursor.start
-                    },
-                ));
-                if !resolved {
-                    paths.push(path);
-                }
-            }
         }
         // Content of this source counts only on the chain from its cursor: an
         // envelope that no cursor write confirmed never publishes.
-        if self.kind == SyncKind::Reconcile || own_content.iter().any(|(.., resolved)| !resolved) {
-            let listing = self.kind == SyncKind::Reconcile;
+        if unlisted || own_content.iter().any(|(.., resolved)| !resolved) {
             let state = if self.kind == SyncKind::Content {
-                Some(self.rt.block_on(self.lease.state())?)
+                Some(cursor.clone())
             } else {
                 match self.rt.block_on(crate::sync_lease::CursorLease::peek(
                     self.config,
                     &self.source.id,
                     SyncKind::Content,
                 )) {
-                    // A broken content chain holds its content, not a listing.
-                    Err(WriterError::CursorInvalid) if listing => None,
+                    // A broken content chain holds its content, not another read.
+                    Err(WriterError::CursorInvalid) if unlisted => None,
                     state => state?,
                 }
             };
@@ -379,7 +334,7 @@ impl Preparation<'_> {
                     )) {
                         Ok(Some(envelope)) => envelope,
                         Ok(None) => break,
-                        Err(WriterError::PublicationInvalid) if listing => break,
+                        Err(WriterError::PublicationInvalid) if unlisted => break,
                         Err(error) => return Err(error),
                     },
                 };
@@ -412,10 +367,9 @@ impl Preparation<'_> {
             paths,
             source_pending,
             content_paths,
-            cursors: durable_cursors,
-            generation: durable_generation,
-            completed_generation,
-            members_tail,
+            confirmed_waits: cursor
+                .last
+                .is_some_and(|last| !published.contains(&last.id)),
             store,
             content_count,
             content_bytes,
@@ -431,13 +385,6 @@ impl Preparation<'_> {
         due: bool,
     ) -> Result<(CursorState, bool, bool)> {
         let mut state = self.rt.block_on(self.lease.state())?;
-        state.rejection_generation = state.rejection_generation.max(durable.generation);
-        // Repair the cache from every durable envelope before checking due time.
-        self.rt.block_on(crate::prepare::recover_cursor(
-            self.lease,
-            &mut state,
-            &durable.cursors,
-        ))?;
         let interval = interval(self.source, self.kind);
         let markers = unconsumed(&durable.markers, &self.source.id, self.kind, &state);
         if let Some(oldest) = markers.iter().min_by_key(|m| m.sequence) {
@@ -451,17 +398,8 @@ impl Preparation<'_> {
                 .ok_or(WriterError::RejectionGenerationOverflow)?;
             self.rt.block_on(self.lease.write(state.clone()))?;
         }
-        // A generation no complete-read envelope has ended is a replacement of a
-        // rejection, also after an earlier attempt failed; the schedule never
-        // delays an unfinished permission or member recovery.
-        let completed = if self.kind == SyncKind::Permissions {
-            state.completed_generation
-        } else {
-            durable.completed_generation
-        };
-        let replaces = state.rejection_generation > completed;
-        let recovering = replaces && matches!(self.kind, SyncKind::Permissions | SyncKind::Members);
-        if due && markers.is_empty() && !recovering && within_interval(&state, interval) {
+        let replaces = recovering(self.kind, &state);
+        if due && markers.is_empty() && !replaces && within_interval(&state, interval) {
             return Ok((state, true, false));
         }
         Ok((state, false, replaces))
