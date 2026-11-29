@@ -951,3 +951,198 @@ async fn incremental_a_stale_members_cursor_catches_up_with_the_log_on_storage()
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stdout).contains("immutable_object_conflict"));
 }
+
+/// `published`, and `ids` beside `a` and `b`.
+fn published_with(ids: &[&str]) -> (PathBuf, PathBuf, FixtureRoot) {
+    let (worker, commit, root) = published();
+    send(&worker, &root, 2, ids);
+    publish(&commit);
+    (worker, commit, root)
+}
+
+/// Sends the content of `ids`, in the revision `epoch`.
+fn send(worker: &Path, root: &Path, epoch: u64, ids: &[&str]) {
+    let content: Vec<_> = ids
+        .iter()
+        .map(|id| doc(id, &format!("r{epoch}"), "fixture document 2"))
+        .collect();
+    input(root, json!({"epoch":epoch,"content":[content]}));
+    worker_sync(worker, &["incremental", "--kind", "content"]);
+}
+
+/// Reads a listing of `parts` and gives its envelopes.
+async fn listed(worker: &Path, root: &Path, epoch: u64, parts: Value) -> Vec<PreparedEnvelope> {
+    let known = listings(worker).await.len();
+    listing(root, epoch, parts);
+    read_ok(worker);
+    listings(worker).await.split_off(known)
+}
+
+fn two_parts(first: &[&str], last: &[&str]) -> Value {
+    json!([
+        {"last":false,"complete":false,"roots":first},
+        {"last":true,"complete":true,"roots":last},
+    ])
+}
+
+/// Of the listings that wait only the newest deletes, the others are resolved:
+/// a document that only the newest names is kept, and one that it does not name
+/// is deleted. The listings of another source supersede nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_the_newest_waiting_listing_applies_on_storage() {
+    let (worker, commit, root) = published_with(&["c"]);
+    let mut older = listed(&worker, &root, 3, complete(&["a"])).await;
+    older.extend(listed(&worker, &root, 4, two_parts(&["c"], &[])).await);
+    let newest = listed(&worker, &root, 5, two_parts(&["a"], &["b"])).await;
+    publish(&commit);
+    for envelope in older.iter().chain(&newest) {
+        assert_eq!(
+            resolved(&commit, &envelope.envelope_id).await,
+            (true, false)
+        );
+    }
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!([]));
+
+    add_source(&worker, "second");
+    let last = listed(&worker, &root, 6, complete(&["a"])).await.remove(0);
+    for epoch in 7..14 {
+        listing(&root, epoch, complete(&["a", "b"]));
+        worker_sync(&worker, &["second", "--kind", "reconcile"]);
+    }
+    let newer = envelopes(&worker).await;
+    assert!(
+        newer
+            .iter()
+            .any(|(_, e)| e.source_id == "second" && e.sequence > last.sequence)
+    );
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a"]);
+}
+
+/// A newer listing that is not complete, not whole, over age or over the bounds
+/// supersedes nothing: the newest of the others applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_that_does_not_apply_supersedes_none_on_storage() {
+    type Change = fn(&mut fyrr_core::envelope::ReconcilePayload);
+    let (worker, commit, root) = published_with(&["c"]);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let whole = || two_parts(&["a", "b"], &["c"]);
+    let over = || complete(&["a", "b", "c"]);
+    let incomplete = json!([{"last":true,"complete":false,"roots":["a","b","c"]}]);
+    let unfinished = json!([{"last":false,"complete":false,"roots":["a","b","c"]}]);
+    let keep: Change = |_| {};
+    let cases: [(&str, Value, Option<usize>, Change); 8] = [
+        ("incomplete", incomplete, None, keep),
+        ("its last part not there", unfinished, None, keep),
+        ("its first part over age", whole(), Some(0), keep),
+        ("its last part over age", whole(), Some(1), keep),
+        ("no second part of three", whole(), None, |part| {
+            part.part = 2
+        }),
+        ("a part of another head", whole(), None, |part| {
+            part.watermark += 1
+        }),
+        ("a part of another listing", whole(), None, |part| {
+            part.listing_id.push('x');
+        }),
+        ("over the bounds of a group", over(), None, keep),
+    ];
+    for ((name, parts, aged, change), epoch) in cases.into_iter().zip((10..).step_by(5)) {
+        if name.starts_with("over the bounds") {
+            let text = std::fs::read_to_string(&commit).unwrap();
+            let bounds =
+                "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]";
+            std::fs::write(&commit, text.replace("[reader]", bounds)).unwrap();
+        }
+        let mut older = listed(&worker, &root, epoch, complete(&["a"])).await;
+        older.extend(listed(&worker, &root, epoch + 1, complete(&["a", "b"])).await);
+        let newest = listed(&worker, &root, epoch + 2, parts).await;
+        if let Some(at) = aged {
+            age(&worker, &newest[at].envelope_id, 4).await;
+        }
+        let mut last = newest.last().unwrap().clone();
+        let EnvelopePayload::Reconcile(payload) = &mut last.payload else {
+            unreachable!()
+        };
+        let before = payload.clone();
+        change(payload);
+        if *payload != before {
+            let path = ns
+                .clone()
+                .join("envelopes")
+                .join(format!("{}.json", last.envelope_id));
+            store
+                .put(&path, write_contract(&last).into())
+                .await
+                .unwrap();
+        }
+        publish(&commit);
+        assert_eq!(documents(&worker).await, ["a", "b"], "{name}");
+        for envelope in older {
+            assert_eq!(
+                resolved(&commit, &envelope.envelope_id).await,
+                (true, false),
+                "{name}"
+            );
+        }
+        settled(&commit, json!([]));
+        send(&worker, &root, epoch + 3, &["c"]);
+        publish(&commit);
+        assert_eq!(documents(&worker).await, ["a", "b", "c"], "{name}");
+    }
+}
+
+/// A listing whose committer died with some of its deletes published, or with
+/// none, makes no more of them when a newer one waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_superseded_listing_stops_its_deletes_on_storage() {
+    for (at, served) in [("/_versions/", 5), ("/head.json ", 3)] {
+        let (worker, commit, root) = published_with(&["c", "d", "e"]);
+        let text = std::fs::read_to_string(&commit).unwrap();
+        let bounds = "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]";
+        std::fs::write(&commit, text.replace("[reader]", bounds)).unwrap();
+        let older = listed(&worker, &root, 3, complete(&["a"])).await.remove(0);
+        killed_commit(&commit, at).await;
+        let left = documents(&worker).await;
+        assert_eq!(left.len(), served, "{at}: {left:?}");
+        assert_eq!(resolved(&commit, &older.envelope_id).await, (false, false));
+        let kept = ["a", &left[1]];
+        listed(&worker, &root, 4, complete(&kept)).await;
+        publish(&commit);
+        assert_eq!(documents(&worker).await, kept, "{at}");
+        assert_eq!(resolved(&commit, &older.envelope_id).await, (true, false));
+        settled(&commit, json!([]));
+    }
+}
+
+/// The newer listing is rejected after the older one was resolved for it: nothing
+/// is deleted until the replacement is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_deletes_wait_for_the_replacement_of_a_rejected_newer_listing_on_storage() {
+    let (worker, commit, root) = published_with(&["c"]);
+    let older = listed(&worker, &root, 3, complete(&["a"])).await.remove(0);
+    let newer = listed(&worker, &root, 4, complete(&["a", "b"]))
+        .await
+        .remove(0);
+    killed_commit(&commit, "/head.json ").await;
+    assert_eq!(resolved(&commit, &older.envelope_id).await, (true, false));
+    assert_eq!(documents(&worker).await, ["a", "b", "c"]);
+    age(&worker, &newer.envelope_id, 4).await;
+    publish(&commit);
+    assert_eq!(resolved(&commit, &newer.envelope_id).await, (false, true));
+    assert_eq!(documents(&worker).await, ["a", "b", "c"]);
+    settled(&commit, json!([]));
+    let replacement = listed(&worker, &root, 5, complete(&["a", "b"]))
+        .await
+        .remove(0);
+    assert!(replacement.rejection_generation > newer.rejection_generation);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!([]));
+}

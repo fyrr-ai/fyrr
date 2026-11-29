@@ -8232,24 +8232,11 @@ async fn incremental_a_late_part_of_a_rejected_listing_spares_its_replacement_on
     late_listing_part(true).await;
 }
 
-/// The committer of a listing of two parts, whose deletes are over the rows of a
-/// group, dies after `at` and the parts are over age when it runs again. With its
-/// first part `published` the listing was accepted before the crash and is
-/// finished; before that it is rejected whole and deletes nothing.
-async fn interrupted_listing(at: &'static str, published: bool) {
+/// A commit killed after its first write of `at`; of `/head.json ` the one of its
+/// first publication. Its lease is over.
+async fn killed_commit(commit: &Path, at: &'static str) {
     use std::sync::{Arc, atomic::AtomicBool};
-    let (worker, commit, root) = fixture();
-    publish_initial(&worker, &commit, &root);
-    input(
-        &root,
-        json!({"epoch":2,"content":[[doc("c","r1","fixture document 2")]]}),
-    );
-    worker_sync(&worker, &["incremental", "--kind", "content"]);
-    publish(&commit);
-    one_row_groups(&commit);
-    list_a_in_parts(&worker, &root, 3, 2);
-    let parts = listing_envelopes(&worker).await;
-    let before = publication(&commit).await.1.sequence;
+    let before = publication(commit).await.1.sequence;
     // A head before that of the first publication only takes or renews the lease.
     let (gate, hook) = super::corrections::RequestGate::new(move |request, body, after| {
         after
@@ -8266,7 +8253,7 @@ async fn interrupted_listing(at: &'static str, published: bool) {
     );
     let gate = gate;
     let mut committer = super::coordination::CommitProcess::spawn_command(
-        &super::corrections::proxied(&commit, &proxy),
+        &super::corrections::proxied(commit, &proxy),
         &["writer", "commit"],
         Arc::new(AtomicBool::new(false)),
     );
@@ -8275,6 +8262,30 @@ async fn interrupted_listing(at: &'static str, published: bool) {
     assert!(!committer.finish_bounded().status.success());
     gate.release();
     drop(guard);
+    let lease = publication(commit).await.0.lease.unwrap();
+    let remaining = (lease.expires_at - fyrr_core::clock::now())
+        .to_std()
+        .unwrap_or_default();
+    fyrr_core::clock::advance(remaining + std::time::Duration::from_millis(50)).unwrap();
+}
+
+/// The committer of a listing of two parts, whose deletes are over the rows of a
+/// group, dies after `at` and the parts are over age when it runs again. With its
+/// first part `published` the listing was accepted before the crash and is
+/// finished; before that it is rejected whole and deletes nothing.
+async fn interrupted_listing(at: &'static str, published: bool) {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("c","r1","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    one_row_groups(&commit);
+    list_a_in_parts(&worker, &root, 3, 2);
+    let parts = listing_envelopes(&worker).await;
+    killed_commit(&commit, at).await;
     fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
     let served = source_roots(&worker, "incremental").await;
     assert_eq!(served.len(), if published { 2 } else { 3 }, "{served:?}");

@@ -238,6 +238,8 @@ impl<'a> ContentWork<'a> {
     pub(super) async fn apply_non_content(
         &mut self,
         head: &mut ServingHead,
+        current_policy: &PolicyArtifact,
+        markers: &RejectionFences,
         non_content: Vec<&PreparedEnvelope>,
         receipts: &mut Vec<String>,
         sequence: u64,
@@ -255,10 +257,19 @@ impl<'a> ContentWork<'a> {
                         apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
                     }
                 }
-                EnvelopePayload::Reconcile(_) => {
+                EnvelopePayload::Reconcile(listing) if listing.complete => {
                     if let Some(ds) = &mut self.dataset {
+                        let waiting = crate::commit::pending(config, head).await?;
+                        // The newest listing deletes what is gone: an older one
+                        // is resolved, also when some of its deletes are left.
+                        if superseded(config, head, current_policy, markers, envelope, &waiting)
+                            .await?
+                        {
+                            continue;
+                        }
                         let (keys, fragments, finished) =
-                            crate::apply::reconcile(config, ds, envelope, sequence, head).await?;
+                            crate::apply::reconcile(config, ds, envelope, sequence, &waiting)
+                                .await?;
                         self.acl_changed |= !keys.is_empty();
                         apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
                         if !finished {
