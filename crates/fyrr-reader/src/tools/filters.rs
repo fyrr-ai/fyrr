@@ -247,10 +247,25 @@ fn literal(kind: AttributeType, value: &Value) -> Result<String> {
     }
 }
 
-/// The SQL of a filter tree as a stored document is tested against it, or
-/// `None` when it does not hold for the schema: the check of a write condition.
-pub fn filter_sql(filter: &Filter, attributes: &AttributeSchema) -> Option<String> {
-    PreparedReader::filter_sql(filter, attributes).ok()
+/// The SQL of a filter tree. Every comparison names a built-in field or an
+/// attribute of the namespace and holds values of that field's type, or the
+/// request is `invalid_argument`. A comparison with a missing (null) value
+/// is never true, `ne` and `not_in` included, and `not` keeps it that way:
+/// SQL three-valued logic, which Lance's scalar indexes follow.
+pub fn filter_sql(filter: &Filter, attributes: &AttributeSchema) -> Result<String> {
+    let joined = |nodes: &[Filter], keyword: &str| -> Result<String> {
+        let parts = nodes
+            .iter()
+            .map(|node| filter_sql(node, attributes).map(|sql| format!("({sql})")))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(parts.join(keyword))
+    };
+    match filter {
+        Filter::And { and } => joined(and, " AND "),
+        Filter::Or { or } => joined(or, " OR "),
+        Filter::Not { not } => Ok(format!("NOT ({})", filter_sql(not, attributes)?)),
+        Filter::Compare(comparison) => comparison_sql(comparison, attributes),
+    }
 }
 
 impl PreparedReader {
@@ -330,26 +345,6 @@ impl PreparedReader {
             .with_row_id();
         Ok(scan)
     }
-    /// The SQL of a filter tree. Every comparison names a built-in field or an
-    /// attribute of the namespace and holds values of that field's type, or the
-    /// request is `invalid_argument`. A comparison with a missing (null) value
-    /// is never true, `ne` and `not_in` included, and `not` keeps it that way:
-    /// SQL three-valued logic, which Lance's scalar indexes follow.
-    pub(crate) fn filter_sql(filter: &Filter, attributes: &AttributeSchema) -> Result<String> {
-        let joined = |nodes: &[Filter], keyword: &str| -> Result<String> {
-            let parts = nodes
-                .iter()
-                .map(|node| Self::filter_sql(node, attributes).map(|sql| format!("({sql})")))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(parts.join(keyword))
-        };
-        match filter {
-            Filter::And { and } => joined(and, " AND "),
-            Filter::Or { or } => joined(or, " OR "),
-            Filter::Not { not } => Ok(format!("NOT ({})", Self::filter_sql(not, attributes)?)),
-            Filter::Compare(comparison) => comparison_sql(comparison, attributes),
-        }
-    }
     /// `present` is a declared vector attribute whose rows alone may be
     /// selected: a text query of it must not find, through its lexical lane,
     /// a row that has no vector to rank it by.
@@ -361,13 +356,11 @@ impl PreparedReader {
         // Backticks make the name a column whatever it spells (`null`, `order`).
         let filter = match (tree, present) {
             (None, None) => return Ok(()),
-            (Some(tree), None) => {
-                Self::filter_sql(tree, &self.manifest.settings.namespace.attributes)?
-            }
+            (Some(tree), None) => filter_sql(tree, &self.manifest.settings.namespace.attributes)?,
             (None, Some(name)) => format!("`{name}` IS NOT NULL"),
             (Some(tree), Some(name)) => format!(
                 "({}) AND `{name}` IS NOT NULL",
-                Self::filter_sql(tree, &self.manifest.settings.namespace.attributes)?
+                filter_sql(tree, &self.manifest.settings.namespace.attributes)?
             ),
         };
         let predicate = format!("({}) AND ({filter})", self.admission_predicate()?);

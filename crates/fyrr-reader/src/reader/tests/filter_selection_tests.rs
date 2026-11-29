@@ -99,7 +99,7 @@ fn note(row: usize) -> Option<String> {
 /// The SQL the reader compiles a filter tree to, for the fixture's attributes.
 fn compiled(tree: serde_json::Value) -> String {
     let tree: Filter = serde_json::from_value(tree).unwrap();
-    PreparedReader::filter_sql(&tree, &attributes()).unwrap()
+    crate::filter_sql(&tree, &attributes()).unwrap()
 }
 
 fn rows(range: std::ops::Range<usize>) -> RecordBatch {
@@ -622,7 +622,7 @@ async fn the_search_arguments_select_the_rows_of_their_former_sql() {
         arguments["query"] = json!("x");
         let arguments: SearchInput = serde_json::from_value(arguments).unwrap();
         let tree = arguments.filter_tree().unwrap();
-        let sql = PreparedReader::filter_sql(&tree, &attributes()).unwrap();
+        let sql = crate::filter_sql(&tree, &attributes()).unwrap();
         let select = |filter: &str| {
             let predicate = format!("({admission_predicate}) AND ({filter})");
             let eligible = &eligible;
@@ -791,7 +791,7 @@ async fn a_text_test_selects_the_rows_whose_text_it_names() {
 fn a_text_test_compiles_to_one_call_and_refuses_what_it_cannot_bound() {
     let compile = |field: &str, op: &str, value: serde_json::Value| {
         let tree = json!({"field":field,"op":op,"value":value});
-        PreparedReader::filter_sql(&serde_json::from_value(tree).unwrap(), &attributes())
+        crate::filter_sql(&serde_json::from_value(tree).unwrap(), &attributes())
     };
     for (field, op, value, sql) in [
         (
@@ -1005,7 +1005,7 @@ async fn a_missing_attribute_matches_only_a_null_test() {
 #[test]
 fn a_value_of_the_wrong_type_or_field_is_invalid_argument() {
     let compile = |tree: serde_json::Value| {
-        PreparedReader::filter_sql(&serde_json::from_value(tree).unwrap(), &attributes())
+        crate::filter_sql(&serde_json::from_value(tree).unwrap(), &attributes())
     };
     let on = |field: &str, op: &str, value: serde_json::Value| json!({"field":field,"op":op,"value":value});
     for (field, op, value) in [

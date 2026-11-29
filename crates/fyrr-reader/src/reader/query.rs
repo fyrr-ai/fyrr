@@ -333,7 +333,7 @@ impl PreparedReader {
         // An unknown field or a mistyped value is refused even when nothing matches.
         for sub in subs {
             if let Some(tree) = args.sub_query_filter(sub) {
-                Self::filter_sql(&tree, &self.manifest.settings.namespace.attributes)?;
+                crate::filter_sql(&tree, &self.manifest.settings.namespace.attributes)?;
             }
         }
         let cfg = &self.config.namespace.settings.retrieval;

@@ -462,7 +462,7 @@ impl EmbeddingClient {
         let mut vectors = vec![None; texts.len()];
         for item in response.data {
             // The element type is the namespace's: a reader process serves
-            // several. Its check follows, on the search path in `dense`.
+            // several. Its check follows, on the search path in `dense_traced`.
             validate(&item.embedding, self.config.dimensions, DenseElement::F32)?;
             let entry = vectors
                 .get_mut(item.index)

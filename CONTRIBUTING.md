@@ -70,6 +70,14 @@ annotations; PyArrow's untyped API remains covered by Arrow contract tests.
 | `deploy/helm/fyrr` | Helm chart: readers and one writer. Rendered and linted by `scripts/check-chart`. |
 | `deny.toml` | License and advisory policy. |
 
+The storage layer both halves use (`crates/fyrr-reader/src/storage*`) stays in
+`fyrr-reader`. The writer also uses the reader's embedding client, index list
+and index check, filter compiler and metrics, so a separate crate would remove
+no dependency and save no rebuild: a change of either still rebuilds the
+writer. The layer is no leaf: it opens datasets through the reader's mirror,
+which takes its tags from the layer, so the mirror and the metrics it reports
+would have to move too, and the reader's private caches become public.
+
 ## Verifying
 
 ```sh
