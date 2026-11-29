@@ -2,7 +2,7 @@
 
 use std::path::{Component, PathBuf};
 
-use super::{Config, StorageConfig};
+use super::{Config, STORAGE_URI, StorageConfig};
 
 /// Where a namespace lives, parsed from `storage.uri`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +17,9 @@ impl StorageConfig {
     /// The backend this URI names; `None` for a URI `config check` refuses.
     pub fn backend(&self) -> Option<StorageBackend<'_>> {
         if let Some(rest) = self.uri.strip_prefix("s3://") {
+            if !STORAGE_URI.is_match(&self.uri) {
+                return None;
+            }
             let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
             return Some(StorageBackend::S3 { bucket, prefix });
         }
@@ -59,19 +62,21 @@ fn local_root(uri: &str) -> Option<PathBuf> {
         .then_some(root)
 }
 
-/// For a `file://` URI, `[storage]` holds only `uri`: every other key
-/// configures S3 access.
-pub(super) fn local(config: &Config, raw: &toml::Table, error: &mut impl FnMut(&str, String)) {
-    if !config.storage.uri.starts_with("file:") {
-        return;
-    }
-    if !matches!(config.storage.backend(), Some(StorageBackend::Local { .. })) {
+/// The URI names a backend, and for a `file://` URI, `[storage]` holds only
+/// `uri`: every other key configures S3 access.
+pub(super) fn validate(config: &Config, raw: &toml::Table, error: &mut impl FnMut(&str, String)) {
+    if config.storage.backend().is_none() {
         error(
             "storage.uri",
-            "must be a canonical absolute file URI such as file:///var/lib/fyrr \
-             (no host, query, `.`, `..` or empty segments; percent-encode spaces)"
+            "must be s3://bucket[/prefix] (a lowercase bucket name; a prefix without `.`, `..` or \
+             empty segments, of ASCII letters, digits, spaces and !$&'()+,-.:;=@_) or a canonical \
+             absolute file URI such as file:///var/lib/fyrr (no host, query, `.`, `..` or empty \
+             segments; percent-encode spaces)"
                 .into(),
         );
+    }
+    if !config.storage.uri.starts_with("file:") {
+        return;
     }
     for key in raw
         .get("storage")

@@ -392,6 +392,8 @@ async fn overlapping_destinations_are_refused(backend: Backend) {
         .filter(|(_, report)| !report.contains("copy_same_storage"))
         .collect();
     assert!(accepted.is_empty(), "{accepted:#?}");
+    let dots = at("to.toml", &format!("{base}/other/../source/nested"));
+    refused(&copy(&config, &dots), "storage.uri");
     assert_eq!(stored().await, before, "a refused copy writes nothing");
     if let Some(path) = uri.strip_prefix("file://") {
         assert!(!Path::new(path).join("nested").exists(), "no directory");

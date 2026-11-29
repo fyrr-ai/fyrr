@@ -44,9 +44,14 @@ pub const CONFIG_SCHEMA_VERSION: crate::SchemaVersion = crate::SchemaVersion::ne
 /// Namespace IDs: lowercase letters, digits and `-`, at most 63 bytes.
 pub const NAMESPACE_PATTERN: &str = r"^[a-z0-9][a-z0-9-]{0,62}$";
 /// Storage is S3 (`s3://bucket[/prefix]`) or a local directory
-/// (`file:///absolute/path`).
-pub const STORAGE_URI_PATTERN: &str =
-    r"^(s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9](/.*)?|file:///[^?#]+)$";
+/// (`file:///absolute/path`). An S3 prefix is one that `object_store::Path`
+/// and Lance's URL parser read as the same key: no `.`, `..` or empty segment
+/// and no character that either of them encodes, decodes or drops.
+pub const STORAGE_URI_PATTERN: &str = concat!(
+    r"^(s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]",
+    r"(/(\.{0,2}[ !$&'()+,0-9:;=@A-Z_a-z-]|\.{3})[ !$&'()+,.0-9:;=@A-Z_a-z-]*)*/*",
+    r"|file:///[^?#]+)$",
+);
 /// A KMS key by ID, ARN or alias (`alias/name`): the characters those use, at
 /// most 2048 bytes, so the value is a valid request header.
 pub const KMS_KEY_ID_PATTERN: &str = r"^[A-Za-z0-9:/_.+=@-]{1,2048}$";

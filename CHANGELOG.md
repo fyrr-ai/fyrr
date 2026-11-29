@@ -729,6 +729,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The configuration refuses an S3 `storage.uri` that fyrr and Lance read as two
+  different prefixes: one with a `.`, `..` or empty segment, or with a character
+  other than ASCII letters, digits, spaces and `!$&'()+,-.:;=@_` (so also one
+  with percent-encoding, `?` or `#`). No namespace could be published to such a
+  prefix, and what a command left of it could lie inside another namespace's
+  storage.
+
 - A refused `writer restore` or `writer rollback` publishes nothing, as
   documented: after an interrupted commit it published the recovery of the
   served version first. A rollback that recovers one restores the publication

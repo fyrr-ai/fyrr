@@ -19,7 +19,7 @@ impl LoadedConfig {
         embedding(config, &mut error);
         ranges(config, &mut error);
         storage(config, &mut error);
-        storage::local(config, &self.raw, &mut error);
+        storage::validate(config, &self.raw, &mut error);
         embedding_endpoint(config, &mut error);
         reader(config, &mut error);
         writer_bounds(config, &mut error);
@@ -208,18 +208,11 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
 
 fn patterns(config: &Config, error: &mut impl FnMut(&str, String)) {
     // The schema's patterns and ranges (same constants as the attributes).
-    let mut patterns = vec![
-        (
-            "namespace.name".to_owned(),
-            config.namespace.name.as_str(),
-            &*NAMESPACE,
-        ),
-        (
-            "storage.uri".to_owned(),
-            config.storage.uri.as_str(),
-            &*STORAGE_URI,
-        ),
-    ];
+    let mut patterns = vec![(
+        "namespace.name".to_owned(),
+        config.namespace.name.as_str(),
+        &*NAMESPACE,
+    )];
     if let Some(key) = &config.storage.kms_key_id {
         patterns.push(("storage.kms_key_id".to_owned(), key.as_str(), &*KMS_KEY_ID));
     }
