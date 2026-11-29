@@ -252,15 +252,6 @@ pub(crate) async fn named_by(
     Ok(named)
 }
 
-/// Fails unless a walked chain names every envelope of `unreadable`.
-pub(crate) fn attributed(unreadable: &BTreeSet<String>, named: &BTreeSet<String>) -> Result<()> {
-    if unreadable.is_subset(named) {
-        Ok(())
-    } else {
-        Err(WriterError::PublicationInvalid)
-    }
-}
-
 /// The content and permissions chains of each configured source.
 pub(crate) fn every_chain(config: &Config) -> Vec<(String, SyncKind)> {
     config
@@ -278,8 +269,8 @@ pub(crate) fn every_chain(config: &Config) -> Vec<(String, SyncKind)> {
 /// or rejected; every one of `pending` is unresolved. `unreadable` holds the
 /// IDs of listed envelopes that do not parse: every chain is walked then, so
 /// that the source whose chain names one is blocked, and only that one. One
-/// that no chain names could hide a revoke: the commit fails as
-/// `publication_invalid`.
+/// that no chain names and no broken chain can hold could hide a revoke: the
+/// commit fails as `publication_invalid`.
 pub(crate) async fn confirmed(
     config: &Config,
     head: &ServingHead,
@@ -311,7 +302,7 @@ pub(crate) async fn confirmed(
         .into_iter()
         .map(|e| (e.envelope_id.clone(), e))
         .collect();
-    let (chains, links, named) = chains(
+    let (chains, links) = chains(
         config,
         resolved.chain_ends(),
         policy,
@@ -321,7 +312,6 @@ pub(crate) async fn confirmed(
         &|id: &str| -> Result<bool> { Ok(resolved.contains(id)) },
     )
     .await?;
-    attributed(unreadable, &named)?;
     let mut kept: Vec<_> = links
         .into_iter()
         .filter(|link| !listed.contains_key(&link.envelope_id))
@@ -338,11 +328,13 @@ pub(crate) async fn confirmed(
 
 /// Walks each chain of `keys` whose source is not retired, from the newest
 /// envelope its cursor confirmed back to the newest one a publication took
-/// ([`ContentManifest::chain_ends`]): what each chain is, its links that
-/// `resolved` does not tell, oldest first, and every ID a walk named, the one
-/// it stopped at included. `listed` holds envelopes the caller has read. While
-/// these name not all of `unreadable`, the members and listing chains are walked
-/// too.
+/// ([`ContentManifest::chain_ends`]): what each chain is, and its links that
+/// `resolved` does not tell, oldest first. `listed` holds envelopes the caller
+/// has read. While these name not all of `unreadable`, the members and listing
+/// chains and those of the retired sources not yet purged are walked too. An
+/// envelope of `unreadable` is none of a whole chain's: one that no walk names,
+/// the link it stopped at included, lies behind a broken chain, whose source is
+/// blocked or retired. [`WriterError::PublicationInvalid`] when none is broken.
 pub(crate) async fn chains<L: Link>(
     config: &Config,
     chain_ends: &ChainEnds,
@@ -351,25 +343,25 @@ pub(crate) async fn chains<L: Link>(
     unreadable: &BTreeSet<String>,
     listed: &BTreeMap<String, L>,
     resolved: &(dyn Fn(&str) -> Result<bool> + Sync),
-) -> Result<(
-    BTreeMap<(String, SyncKind), Chain>,
-    Vec<L>,
-    BTreeSet<String>,
-)> {
+) -> Result<(BTreeMap<(String, SyncKind), Chain>, Vec<L>)> {
     let (store, root) = namespace_store(config)?;
+    let retired = |source: &str| policy.retired_sources.contains_key(source);
+    let keys: BTreeSet<_> = keys.iter().filter(|(s, _)| !retired(s)).cloned().collect();
     let mut found = BTreeMap::new();
     let mut unresolved = Vec::new();
     let mut named = BTreeSet::new();
-    let sources = config.sources.iter();
-    let others = sources.flat_map(|source| {
-        [SyncKind::Members, SyncKind::Reconcile].map(|kind| (source.id.clone(), kind))
-    });
-    let others: BTreeSet<_> = others.collect();
-    for key in keys
-        .iter()
-        .chain(others.difference(keys))
-        .filter(|(source, _)| !policy.retired_sources.contains_key(source))
-    {
+    let sources = config.sources.iter().map(|source| source.id.as_str());
+    let sources = sources.chain(listed.values().map(Link::source_id));
+    let others = sources
+        .filter(|source| !retired(source))
+        .flat_map(|source| {
+            [SyncKind::Members, SyncKind::Reconcile].map(|kind| (source.to_owned(), kind))
+        });
+    let kept = policy.retired_sources.iter();
+    let kept = kept.filter(|(_, entry)| entry.purged_at.is_none());
+    let kept = kept.flat_map(|(source, _)| crate::source::KINDS.map(|kind| (source.clone(), kind)));
+    let others: BTreeSet<_> = others.chain(kept).collect();
+    for key in keys.iter().chain(others.difference(&keys)) {
         if !keys.contains(key) && unreadable.is_subset(&named) {
             break;
         }
@@ -444,7 +436,13 @@ pub(crate) async fn chains<L: Link>(
         };
         found.insert((source.clone(), kind), chain);
     }
-    Ok((found, unresolved, named))
+    let broken = found.values().any(|chain| matches!(chain, Chain::Broken));
+    if !broken && !unreadable.is_subset(&named) {
+        return Err(WriterError::PublicationInvalid);
+    }
+    // The committer rejects what waits of a retired source, whatever its chains.
+    found.retain(|(source, _), _| !retired(source));
+    Ok((found, unresolved))
 }
 
 /// Where the walk of each chain ends, by source and kind.
@@ -1792,8 +1790,8 @@ const INDEXES: &[(&str, &str, IndexType)] = &[
 /// The envelopes at `paths`, and the IDs of those that do not parse: an
 /// envelope is attributed to its source only by the chain that names it, and
 /// the walk of that chain, which reads it by ID, blocks that source alone. A
-/// caller that needs every envelope fails on one that no chain names
-/// ([`attributed`]).
+/// caller that needs every envelope fails on one that no chain can hold
+/// ([`chains`]).
 pub(crate) async fn read_envelopes(
     config: &Config,
     paths: &[Path],

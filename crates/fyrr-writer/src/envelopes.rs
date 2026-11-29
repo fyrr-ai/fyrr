@@ -216,7 +216,9 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         .flat_map(|(source, kinds)| kinds.keys().map(move |kind| (source.clone(), *kind)))
         .filter(|(_, kind)| !matches!(kind, SyncKind::Members | SyncKind::Reconcile));
     let keys: BTreeSet<_> = walked.iter().cloned().chain(taken_chains).collect();
-    let (all, links, named) = crate::commit::chains(
+    // An unreadable one that no chain can hold fails `writer status`, as it
+    // fails the commit.
+    let (all, links) = crate::commit::chains(
         config,
         &chain_ends,
         &policy,
@@ -226,8 +228,6 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         &|_: &str| -> Result<bool> { Ok(false) },
     )
     .await?;
-    // One that no chain names fails `writer status`, as it fails the commit.
-    crate::commit::attributed(&unreadable, &named)?;
     let (chains, applied_only): (BTreeMap<_, _>, BTreeMap<_, _>) =
         all.into_iter().partition(|(key, _)| walked.contains(key));
     let none = crate::commit::Resolved::default();
@@ -406,7 +406,7 @@ pub(crate) async fn cleanup_held(
         .filter(|e| !resolved.contains(&e.envelope_id))
         .map(|e| (e.source_id.clone(), e.kind))
         .collect();
-    let (chains, _, _) = crate::commit::chains(
+    let (chains, _) = crate::commit::chains(
         config,
         resolved.chain_ends(),
         &policy,
