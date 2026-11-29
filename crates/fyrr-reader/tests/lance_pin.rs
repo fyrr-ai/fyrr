@@ -572,6 +572,44 @@ async fn bm25_global_statistics_deletions_merge_and_rebuild() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// An append and a merge cut the rows they index with the stop words the index
+/// was created with: `the`, which Lance's default English list removes, is a
+/// token of every row, and `needle`, the one stop word here, of none. A row of
+/// `needle the hay` so has two tokens, and the score of `the` counts them.
+#[tokio::test]
+async fn custom_stop_words_survive_an_append_and_a_merge() {
+    let root = directory("stop-words");
+    let path = root.join("rows.lance");
+    let row = |id| [(id, "needle the hay".to_owned())];
+    let analyzer = fyrr_core::attributes::analyzer::Analyzer {
+        stop_words: Some(vec!["needle".into()]),
+        ..Default::default()
+    };
+    let mut dataset = write(&path, &row(0), WriteMode::Create).await;
+    index(
+        &mut dataset,
+        fyrr_reader::analyzer_params(&analyzer).unwrap(),
+        false,
+    )
+    .await;
+    dataset = write(&path, &row(1), WriteMode::Append).await;
+    for (options, segments) in [
+        (OptimizeOptions::append(), 2),
+        (OptimizeOptions::merge(usize::MAX), 1),
+    ] {
+        dataset.optimize_indices(&options).await.unwrap();
+        assert_eq!(dataset.load_indices().await.unwrap().len(), segments);
+        let found = scores(&dataset, FullTextSearchQuery::new("the".into()), None).await;
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [0, 1]);
+        for score in found.values() {
+            assert!((score - bm25(2.0, 2.0, 4.0)).abs() < 1e-5, "{found:?}");
+        }
+        let stopped = scores(&dataset, FullTextSearchQuery::new("needle".into()), None).await;
+        assert!(stopped.is_empty(), "{stopped:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn configurable_max_token_length_default_40_and_override_128() {
     let root = directory("token-length");
