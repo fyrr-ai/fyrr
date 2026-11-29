@@ -77,8 +77,8 @@ pub async fn run(
         ),
         None => None,
     };
-    let commits = Arc::new(crate::write_api::Commits::new());
-    let admin = crate::admin::start(&loaded.config, stop.clone(), commits.clone()).await?;
+    let (writes, mut queue) = crate::commit::Queue::new();
+    let admin = crate::admin::start(&loaded.config, stop.clone(), writes).await?;
     let stopped = stop.clone();
     let config = loaded.config.clone();
     let path = path.to_owned();
@@ -218,21 +218,25 @@ pub async fn run(
                     eprintln!("writer_service event=directory_pull_failed");
                 }
             },
-            // The timer, or a request of the write API that wants its envelope published now.
-            () = round(&mut timer, &commits), if loaded.config.writer.serve.committer => {
-                // The configured namespace, then those with a request that waits.
-                let waiting = commits.waiting();
-                let namespaces = std::iter::once(loaded.config.clone()).chain(
-                    waiting
-                        .iter()
-                        .filter(|name| **name != loaded.config.namespace.name)
-                        .map(|name| crate::write_api::named(&loaded.config, name)),
-                );
+            // The timer commits the configured namespace; the writes of the API wait
+            // for no timer.
+            timer_fired = round(&mut timer, &mut queue), if loaded.config.writer.serve.committer => {
+                let namespaces = if timer_fired {
+                    vec![loaded.config.clone()]
+                } else {
+                    queue.namespaces().iter().map(|name| crate::write_api::named(&loaded.config, name)).collect()
+                };
                 for config in namespaces {
-                    let mut maintenance = None;
                     let began = std::time::Instant::now();
-                    let outcome = match crate::commit::commit_until_stopped(&config, false, Some(&stop)).await {
-                        Ok((_, tick)) => {
+                    let tick = if timer_fired {
+                        crate::commit::commit_until_stopped(&config, false, Some(&stop)).await.map(|(_, tick)| tick)
+                    } else {
+                        crate::commit::direct(&config, &mut queue, &stop).await
+                    };
+                    let failed = tick.is_err();
+                    let mut maintenance = None;
+                    let outcome = match tick {
+                        Ok(tick) => {
                             let outcome = if tick.published { "published" } else { "idle" };
                             eprintln!("writer_service event={outcome}");
                             maintenance = tick.maintenance;
@@ -251,7 +255,6 @@ pub async fn run(
                         }
                     };
                     fyrr_reader::metrics::add(&crate::telemetry::COMMIT_ROUNDS, &[("outcome", outcome)], 1);
-                    commits.done.send_modify(|rounds| *rounds += 1);
                     if stop.load(Ordering::Acquire) {
                         break 'serving;
                     }
@@ -273,10 +276,14 @@ pub async fn run(
                             break 'serving;
                         }
                     }
+                    if !timer_fired {
+                        queue.end(&config.namespace.name, failed);
+                    }
                 }
             }
         }
     }
+    queue.close().await;
     stop.store(true, Ordering::Release);
     if let Some(metrics) = metrics {
         metrics.abort();
@@ -294,11 +301,11 @@ pub async fn run(
     Ok(serde_json::json!({"stopped":true}))
 }
 
-/// The next commit round: at the coalescing timer, or when a write request asks.
-async fn round(timer: &mut tokio::time::Interval, commits: &crate::write_api::Commits) {
+/// The next commit round: at the coalescing timer (`true`), or of the writes.
+async fn round(timer: &mut tokio::time::Interval, queue: &mut crate::commit::Queue) -> bool {
     tokio::select! {
-        _ = timer.tick() => {},
-        () = commits.requested.notified() => {},
+        _ = timer.tick() => true,
+        () = queue.ready() => false,
     }
 }
 

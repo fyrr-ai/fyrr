@@ -9,6 +9,18 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A document write of the HTTP API goes straight to the committer of the process
+  that took it: it stores no envelope and no `_api` cursor, and nothing of it is
+  kept for later. It is answered `200` after its publication, as before. One whose
+  writer dies before that is never published, and the client repeats it. While
+  another process holds the namespace lease a write waits up to 10 minutes and is
+  then `503 busy`, with nothing written, instead of `503 outcome_unknown`. Freezing
+  a namespace refuses the writes that were accepted and not published. A refused
+  write leaves no data file. A process that always has a write for a namespace
+  leaves its lease to other processes after 10 seconds. Stop a `fyrr writer serve`
+  of an earlier build before this one starts on the same namespace. See
+  [HTTP write API](docs/http-api.md#write-documents).
+
 - `writer restore` and `writer rollback` are a plain Lance restore under the
   namespace lease, for a namespace written through the write API only: its
   documents come back with the readers they had then. A namespace of connector
@@ -118,10 +130,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   and members, and commits them, so a revoke is published while it is frozen.
   Content, listings, schema changes and API writes stay refused with
   `namespace_read_only`. See [Freezing a namespace](docs/http-api.md#freezing-a-namespace).
-- Content envelopes, of connectors and of the write API, count only once the
-  cursor write confirmed them, as permission envelopes do: a page or a write
-  whose worker died before its cursor write never publishes, and the next read
-  or write redoes it. `blocked_sources` also lists a source whose content chain
+- Content envelopes count only once the cursor write confirmed them, as
+  permission envelopes do: a page whose worker died before its cursor write
+  never publishes, and the next read redoes it. `blocked_sources` also lists a source whose content chain
   is broken, and the committer logs `telemetry chain=blocked source=SOURCE_ID
   kind=KIND` in place of `telemetry permissions=blocked`. A lost content
   cursor makes a new one that confirms what was published, and the connector

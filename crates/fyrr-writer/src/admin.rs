@@ -403,7 +403,7 @@ async fn process_request(
 pub(crate) async fn start(
     config: &Config,
     stop: Arc<AtomicBool>,
-    commits: Arc<crate::write_api::Commits>,
+    writes: tokio::sync::mpsc::UnboundedSender<crate::commit::Write>,
 ) -> Result<Option<tokio::task::JoinHandle<Result<(), WriterError>>>> {
     if config.namespace.settings.write_api.is_some() && !config.writer.serve.committer {
         return Err(WriterError::WriteApiNeedsCommitter);
@@ -452,20 +452,25 @@ pub(crate) async fn start(
             .settings
             .write_api
             .is_some()
-            .then(|| crate::write_api::WriteApi::new(commits)),
+            .then(|| crate::write_api::WriteApi::new(writes)),
     });
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|_| WriterError::AdminListenUnavailable)?;
     let task = tokio::spawn(async move {
-        axum::serve(listener, Router::new().fallback(handle).with_state(state))
+        let router = Router::new().fallback(handle).with_state(state.clone());
+        let served = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 while !stop.load(Ordering::Acquire) {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
             })
             .await
-            .map_err(|_| WriterError::AdminServiceFailed)
+            .map_err(|_| WriterError::AdminServiceFailed);
+        if let Some(api) = &state.write {
+            api.finish().await;
+        }
+        served
     });
     Ok(Some(task))
 }

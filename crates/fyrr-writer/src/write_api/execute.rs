@@ -1,10 +1,10 @@
 use super::*;
+use fyrr_core::envelope::PreparedEnvelope;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::oneshot;
 
 /// How long a request waits for its publication before the outcome is unknown.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(600);
-/// How often a waiting request looks at the published history again, and asks
-/// the committer for a round when its envelope is not in it.
-const RECHECK: Duration = Duration::from_millis(500);
 
 fn api_source() -> SourceConfig {
     SourceConfig {
@@ -23,7 +23,7 @@ fn api_source() -> SourceConfig {
 }
 
 /// How many of the documents `ids` the committer applied a change to: their
-/// rows of `source` carry the revision of the envelope. A patch or a condition
+/// rows of `source` carry the revision of the request. A patch or a condition
 /// the stored document did not meet leaves them as they were; a delete leaves
 /// the marker of the document in the source of its state.
 async fn committed(
@@ -307,13 +307,14 @@ async fn publish_settings(
     Ok(head)
 }
 
-/// Creates or confirms the namespace, prepares the request's envelope and
-/// waits for the head to serve it. Returns the answer: the rows upserted and
+/// Creates or confirms the namespace, writes the request's rows, hands it to the
+/// committer and waits for the head to serve it. Returns the answer: the rows upserted and
 /// deleted, and with patches the ones patched and the ones skipped because
 /// their document is not there.
 pub(super) async fn execute(
     config: &Config,
-    commits: &Commits,
+    queue: &UnboundedSender<Write>,
+    removals: &Removals,
     body: Payload,
     slot: OwnedMutexGuard<()>,
 ) -> Result<WriteResponse, ApiError> {
@@ -365,150 +366,166 @@ pub(super) async fn execute(
     let attributes = std::mem::take(&mut request.attributes);
     let config = &request.config;
     // Patches, filters and deletes with a condition alone, with no document
-    // published and no envelope waiting that could create one, change nothing:
-    // there is nothing to publish.
+    // published, change nothing: there is nothing to publish.
     let skippable = request.patches.len() + request.guarded_deletes.len() + request.filtered;
-    if changes.is_empty()
-        || (skippable == changes.len()
-            && head.content.is_none()
-            && crate::commit::pending(config, &head).await?.is_empty())
-    {
+    if changes.is_empty() || (skippable == changes.len() && head.content.is_none()) {
         durable(config).await?;
         return Ok(request.answer(0, 0, 0));
     }
-    let mut done = commits.done.subscribe();
-    let (id, revision) = prepare(config, &head, changes, attributes, slot).await?;
-    let _waiting = commits.wait(&config.namespace.name);
-    commits.requested.notify_one();
-    let deadline = tokio::time::Instant::now() + ANSWER_DEADLINE;
-    loop {
-        // The published history decides, the refusal first. A refusal is
-        // published only with the head that carries it.
-        let current = fyrr_reader::storage::optional_head(config).await;
-        if let Ok(Some(current)) = current
-            && let Ok(resolved) = crate::commit::resolved(config, &current).await
-        {
-            if resolved.rejected(&id) {
-                return Err(ApiError(409, "rejected"));
-            }
-            if resolved.applied(&id) {
-                durable(config).await?;
-                if request.guarded() == 0 {
-                    return Ok(request.answer(0, 0, 0));
-                }
-                // What the committer did, counted in what it published.
-                let dataset = fyrr_reader::storage::pinned(config, &current).await?;
-                let state = crate::apply::state_source(API_SOURCE_ID);
-                let count = |source, ids| committed(&dataset, source, ids, &revision);
-                return Ok(request.answer(
-                    count(API_SOURCE_ID, &request.patches).await?,
-                    count(API_SOURCE_ID, &request.guarded_upserts).await?,
-                    count(&state, &request.guarded_deletes).await?,
-                ));
-            }
-        }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            // The envelope is durable: the committer may still publish it.
-            return Err(ApiError(503, "outcome_unknown"));
-        }
-        commits.requested.notify_one();
-        let _ = tokio::time::timeout(RECHECK.min(deadline - now), done.changed()).await;
-    }
-}
-
-/// Writes the request's envelope under the source's cursor lease and returns
-/// its ID and the revision of its documents. The slot is released when the
-/// envelope is durable.
-async fn prepare(
-    config: &Config,
-    head: &ServingHead,
-    changes: Vec<ContentChange>,
-    attributes: Vec<(String, ArrayRef)>,
-    slot: OwnedMutexGuard<()>,
-) -> Result<(String, String), ApiError> {
-    let lease = CursorLease::acquire(config, API_SOURCE_ID, SyncKind::Content).await?;
-    let renewal = lease.keepalive();
-    let result = write_envelope(config, head, &lease, changes, attributes).await;
-    let stopped = renewal.stop().await;
-    let released = lease.release().await;
-    drop(slot);
-    let written = result?;
-    stopped?;
-    released?;
-    Ok(written)
-}
-
-async fn write_envelope(
-    config: &Config,
-    head: &ServingHead,
-    lease: &CursorLease,
-    mut changes: Vec<ContentChange>,
-    attributes: Vec<(String, ArrayRef)>,
-) -> Result<(String, String), ApiError> {
-    let mut state = lease.state().await?;
-    // A namespace deleted since the request was checked is not written into, and
-    // neither is the one that took its place.
-    let current = fyrr_reader::storage::optional_head(config)
-        .await?
-        .ok_or(WriterError::NamespaceChanged)?;
-    same_namespace(&current, &head.incarnation)?;
-    // An envelope that a crash left before the cursor confirmed it is not on
-    // the chain: the next one takes its sequence under a new lease generation.
-    let sequence = state
-        .sequence
-        .checked_add(1)
-        .ok_or(WriterError::CursorSequenceOverflow)?;
-    // Every revision of the source is newer than the one before it.
-    let revision = i64::try_from(sequence).map_err(|_| WriterError::CursorSequenceOverflow)?;
-    for change in &mut changes {
-        match change {
-            ContentChange::Write(change, _) => {
-                change.revision_order = Some(revision);
-                // A delete states it too: its marker tells that this request wrote it.
-                change.source_revision = Some(format!("rev-{sequence}"));
-            }
-            ContentChange::Where(writes) => {
-                writes.revision_order = revision;
-                writes.source_revision = format!("rev-{sequence}");
-            }
-            // The only unchanged observations of this source are its patches.
-            ContentChange::Present(document) => {
-                document.revision_order = Some(revision);
-                document.source_revision = Some(format!("rev-{sequence}"));
-            }
-        }
-    }
-    let batch = ConnectorBatch {
-        schema_version: CONNECTOR_CONTRACT_VERSION,
-        source_id: API_SOURCE_ID.into(),
-        kind: SyncKind::Content,
-        cursor: CursorStep {
-            start: None,
-            end: "api".into(),
-        },
-        body: BatchBody::DocumentChanges {
-            changes: Vec::new(),
-        },
-    };
-    let base = head.content.as_ref().map(|p| BaseHead {
-        content_publication_id: p.publication_id.clone(),
-        content_sequence: p.sequence,
-        lance_version: p.lance_version,
-    });
+    let envelope_id = new_id()?;
+    let revision = format!("rev-{}", &envelope_id[4..20]);
     let mut embedding = WriterEmbedding::open(config, API_SOURCE_ID).await?;
-    crate::prepare::atomic(
-        config,
-        &api_source(),
-        &batch,
-        changes,
-        &mut state,
-        lease,
-        base,
-        &mut embedding,
-        attributes,
-    )
-    .await?;
-    let id = state.last.ok_or(WriterError::EnvelopeInvalid)?.id;
-    Ok((id, format!("rev-{sequence}")))
+    let staged = Arc::<Staged>::default();
+    let published = async {
+        let envelope = crate::prepare::atomic(
+            config,
+            &api_source(),
+            envelope_id,
+            with_revision(changes, &revision),
+            &mut embedding,
+            &attributes,
+            &staged,
+        )
+        .await?;
+        drop(attributes);
+        drop(slot);
+        publish(queue, config, head.incarnation, envelope).await
+    }
+    .await;
+    settle(removals, config, published, staged)?;
+    durable(config).await?;
+    if request.guarded() == 0 {
+        return Ok(request.answer(0, 0, 0));
+    }
+    // What the committer did, counted in what it published.
+    let head = fyrr_reader::storage::optional_head(config)
+        .await?
+        .ok_or(ApiError(503, "unavailable"))?;
+    let dataset = fyrr_reader::storage::pinned(config, &head).await?;
+    let state = crate::apply::state_source(API_SOURCE_ID);
+    let count = |source, ids| committed(&dataset, source, ids, &revision);
+    Ok(request.answer(
+        count(API_SOURCE_ID, &request.patches).await?,
+        count(API_SOURCE_ID, &request.guarded_upserts).await?,
+        count(&state, &request.guarded_deletes).await?,
+    ))
+}
+
+/// The ID of a write, which no other has.
+fn new_id() -> Result<String> {
+    let mut id = [0; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
+        .map_err(|_| WriterError::RuntimeUnavailable)?;
+    Ok(format!("env-{}", hex::encode(id)))
+}
+
+/// `changes` with the revision of their request, which every document it writes
+/// carries. The committer sets their order.
+fn with_revision(mut changes: Vec<ContentChange>, revision: &str) -> Vec<ContentChange> {
+    for change in &mut changes {
+        let stated = match change {
+            // A delete states it too: its marker tells that this request wrote it.
+            ContentChange::Write(change, _) => &mut change.source_revision,
+            // The only unchanged observations of this source are its patches.
+            ContentChange::Present(document) => &mut document.source_revision,
+            ContentChange::Where(writes) => {
+                revision.clone_into(&mut writes.source_revision);
+                continue;
+            }
+        };
+        *stated = Some(revision.to_owned());
+    }
+    changes
+}
+
+/// Removes the data files of a write that failed, unless it is not known to be
+/// unpublished.
+fn settle(
+    removals: &Removals,
+    config: &Config,
+    published: Result<(), ApiError>,
+    staged: Arc<Staged>,
+) -> Result<(), ApiError> {
+    if published.is_err_and(|ApiError(_, code)| code != "outcome_unknown") {
+        removals.spawn(config.clone(), staged);
+    }
+    published
+}
+
+/// Hands `envelope` to the committer and waits for its publication. A write that
+/// the committer has not begun at the deadline, or when it stops, is withdrawn:
+/// nothing of it is written.
+async fn publish(
+    queue: &UnboundedSender<Write>,
+    config: &Config,
+    incarnation: String,
+    envelope: PreparedEnvelope,
+) -> Result<(), ApiError> {
+    let taken = Arc::new(AtomicBool::new(false));
+    let (reply, answer) = oneshot::channel();
+    let write = Write {
+        namespace: config.namespace.name.clone(),
+        incarnation,
+        envelope,
+        taken: taken.clone(),
+        reply,
+    };
+    queue
+        .send(write)
+        .map_err(|_| ApiError(503, "unavailable"))?;
+    let waited = tokio::time::timeout(ANSWER_DEADLINE, answer).await;
+    match waited {
+        Ok(Ok(published)) => published,
+        _ if taken.swap(true, Ordering::AcqRel) => Err(ApiError(503, "outcome_unknown")),
+        Ok(Err(_)) => Err(ApiError(503, "unavailable")),
+        Err(_) => Err(ApiError(503, "busy")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::ObjectStoreExt;
+
+    /// What a request that nobody answers by its deadline is told, and whether its
+    /// rows stay, before and after the committer began its write.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_is_withdrawn_at_its_deadline_unless_it_was_begun() {
+        let (config, _) = crate::lease::tests::local_config("deadline");
+        for (begun, code) in [(false, "busy"), (true, "outcome_unknown")] {
+            let (queue, mut writes) = tokio::sync::mpsc::unbounded_channel();
+            let envelope = crate::commit::direct::tests::envelope(&config);
+            let (store, root) = fyrr_reader::storage::namespace_store(&config).unwrap();
+            let file =
+                object_store::path::Path::from(format!("{root}/dataset.lance/data/rows.lance"));
+            store.put(&file, "rows".into()).await.unwrap();
+            let staged = Arc::<Staged>::default();
+            staged.add(["rows.lance"].into_iter());
+            let removals = Removals::default();
+            let request = async {
+                let published = publish(&queue, &config, String::new(), envelope).await;
+                settle(&removals, &config, published, staged)
+            };
+            let committer = async {
+                let write: Write = writes.recv().await.unwrap();
+                write.taken.store(begun, Ordering::Release);
+                tokio::time::sleep(ANSWER_DEADLINE * 2).await;
+                // The committer sees that the request gave up.
+                assert!(write.reply.is_closed());
+                assert!(write.taken.load(Ordering::Acquire));
+            };
+            let started = tokio::time::Instant::now();
+            let (answer, ()) = tokio::join!(
+                async {
+                    let answer = request.await;
+                    assert_eq!(started.elapsed().as_secs(), ANSWER_DEADLINE.as_secs());
+                    answer.map_err(|ApiError(status, code)| (status, code))
+                },
+                committer
+            );
+            assert_eq!(answer, Err((503, code)));
+            removals.finish().await;
+            assert_eq!(store.head(&file).await.is_ok(), begun);
+        }
+    }
 }

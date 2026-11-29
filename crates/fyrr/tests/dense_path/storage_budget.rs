@@ -1923,20 +1923,15 @@ async fn a_writer_service_publishing_four_namespaces_reads_each_checkpoint_once(
 }
 
 /// The storage requests of one warm API write of one row by method and kind of
-/// object, as measured: to the configured namespace, and to another, which adds
-/// the idle commit of the configured one. A kind that is not here is not asked
-/// for. The writes are exact; the reads are upper bounds.
-const API_WRITE_REQUESTS: [(&str, usize, usize); 10] = [
-    ("PUT cursors/", 3, 3),
-    ("PUT envelopes/", 1, 1),
-    ("PUT head.json", 3, 3),
-    ("PUT other", 29, 29),
-    ("GET cursors/", 5, 5),
-    ("GET envelopes/", 2, 2),
-    ("GET head.json", 11, 14),
-    ("GET other", 67, 79),
-    ("HEAD other", 27, 37),
-    ("LIST envelopes/", 4, 6),
+/// object, as measured, to the configured namespace or to another. A kind that
+/// is not here, a cursor or an envelope, is not asked for. The writes are exact;
+/// the reads are upper bounds.
+const API_WRITE_REQUESTS: [(&str, usize); 5] = [
+    ("PUT head.json", 3),
+    ("PUT other", 29),
+    ("GET head.json", 3),
+    ("GET other", 52),
+    ("HEAD other", 22),
 ];
 
 /// One warm API write of one row stays within its requests, and the idle window
@@ -1969,8 +1964,7 @@ async fn one_api_write_stays_within_its_storage_request_budget() {
         // A loaded host adds polls of the waiting request and lease renewals to
         // a write: the least of three counts.
         let writes: Vec<_> = writes.iter().skip(at).step_by(2).collect();
-        for (kind, configured, other) in API_WRITE_REQUESTS {
-            let measured = [configured, other][at];
+        for (kind, measured) in API_WRITE_REQUESTS {
             let least = writes.iter().map(|counts| *counts.get(kind).unwrap_or(&0));
             let least = least.min().unwrap();
             assert!(

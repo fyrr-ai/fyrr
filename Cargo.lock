@@ -2621,6 +2621,7 @@ dependencies = [
  "jsonschema",
  "lance",
  "lance-index",
+ "lance-table",
  "object_store 0.14.2",
  "proc-macro2",
  "regex",

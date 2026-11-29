@@ -190,7 +190,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         .flat_map(|e| crate::commit::chains_of(e.kind, &e.source_id, &head))
         .chain(
             (!unreadable.is_empty())
-                .then(|| crate::commit::every_chain(config, &policy))
+                .then(|| crate::commit::every_chain(config))
                 .into_iter()
                 .flatten(),
         )

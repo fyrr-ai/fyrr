@@ -25,11 +25,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 mod copy;
+pub(crate) mod direct;
 mod group;
 mod namespace;
 mod publication;
 
 pub use copy::copy;
+pub(crate) use direct::{Queue, Write, direct};
 pub(crate) use group::{
     VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, change_schema,
     check_schema_change, commit_one,
@@ -259,23 +261,15 @@ pub(crate) fn attributed(unreadable: &BTreeSet<String>, named: &BTreeSet<String>
     }
 }
 
-/// The content and permissions chains of each configured source, and the
-/// content of the write API.
-pub(crate) fn every_chain(config: &Config, policy: &PolicyArtifact) -> Vec<(String, SyncKind)> {
-    let mut keys: Vec<_> = config
+/// The content and permissions chains of each configured source.
+pub(crate) fn every_chain(config: &Config) -> Vec<(String, SyncKind)> {
+    config
         .sources
         .iter()
         .flat_map(|source| {
             [SyncKind::Content, SyncKind::Permissions].map(|kind| (source.id.clone(), kind))
         })
-        .collect();
-    if policy.settings.namespace.write_api.is_some() {
-        keys.push((
-            fyrr_core::connector::API_SOURCE_ID.to_owned(),
-            SyncKind::Content,
-        ));
-    }
-    keys
+        .collect()
 }
 
 /// The envelopes of `pending` that [`classify`] finds pending, with the links
@@ -311,7 +305,7 @@ pub(crate) async fn confirmed(
         }
     };
     if !unreadable.is_empty() {
-        keys.extend(every_chain(config, policy));
+        keys.extend(every_chain(config));
     }
     let listed: BTreeMap<_, _> = pending
         .into_iter()
@@ -1864,7 +1858,6 @@ mod classify_tests {
                 .unwrap_or_default()
         };
         use SyncKind::{Content, Members, Permissions, Reconcile};
-        use fyrr_core::connector::API_SOURCE_ID as API;
         let broken = |kind| Some((kind, Chain::Broken));
         let on = |kind, ids: &[&str], generation| Some((kind, whole(ids, generation)));
         // kind, source, applied, rejected, the chain walked, state
@@ -2032,11 +2025,6 @@ mod classify_tests {
                 on(Permissions, &["other"], 2),
                 Dead,
             ),
-            (Content, API, &["on"], &[], broken(Content), Applied),
-            (Content, API, &[], &[], on(Content, &["on"], 2), Pending),
-            (Content, API, &[], &[], broken(Content), Blocked),
-            (Content, API, &[], &[], None, Unconfirmed),
-            (Content, API, &[], &[], on(Content, &["other"], 2), Dead),
         ];
         for (kind, source, applied, rejected, chain, state) in cases {
             let mut envelope = base.clone();

@@ -257,11 +257,19 @@ the chain and publishes none of its document changes, a members read none of
 its removals or additions, and a listing deletes
 nothing: the next read redoes it, with no operator. A listing or a members
 snapshot in parts takes
-them from its chain, so a part of a read that failed is none of them. The writes of the write API form a chain the same way
-(`cursors/_api-content.json`): a write whose process died before its cursor
-write publishes none of its document changes, and its client gets no answer
-and retries it. An attribute that such a write added to the schema is
-published before its envelope is written, and stays.
+them from its chain, so a part of a read that failed is none of them. The write
+API stores no envelope and no cursor: a write whose process died before its
+publication is gone, and its client gets no answer and repeats it. An attribute
+that such a write added to the schema is published before its rows, and stays.
+The data files of its rows, which no version names, are removed by the first
+maintenance once they are 7 days old. An envelope of the write API that an
+unreleased build left unpublished is not looked at by the writes of this one, and
+blocks nothing: it counts in `pending_envelopes` until the next commit of its
+namespace (`fyrr writer commit`, or the `coalescing_timer` of the configured
+namespace) takes it. Where a write changed a document of it since, an upsert of
+that document refuses it whole, and a patch, or a change with a condition, of that
+document is skipped or applied by its own rules, with the rest of the envelope
+published. Create such a namespace again.
 
 Cursor objects (`cursors/SOURCE_ID-KIND.json`) and envelopes
 (`envelopes/ID.json`) are internal: never delete, copy, edit or restore them
@@ -282,16 +290,12 @@ also lists a source that the configuration does not list when a chain of it
 is broken. A broken members or listing chain holds nothing, and is not listed,
 until an envelope of it waits.
 
-A lost content cursor (of a connector, or `cursors/_api-content.json`) heals
-itself: the next content read or write makes a new cursor, under the
-namespace lease, that confirms what the publication took and nothing after
-it, with a lease generation above the log's. The envelopes written after it
-and never published are not confirmed. A connector loses its position too and
-reads the source again from the start; content reads are idempotent, so
-nothing is lost but the time of the rescan. The write API has no rescan: a
-write that its cursor confirmed but no publication applied before the cursor
-was lost never publishes, and its client, which got `503 outcome_unknown` or
-no answer, must write it again. Until the next read or write, the source's
+A lost content cursor heals itself: the next content read makes a new cursor,
+under the namespace lease, that confirms what the publication took and nothing
+after it, with a lease generation above the log's. The envelopes written after
+it and never published are not confirmed. The connector loses its position too
+and reads the source again from the start; content reads are idempotent, so
+nothing is lost but the time of the rescan. Until the next read, the source's
 content waits.
 
 A lost listing cursor heals itself the same way, at the next listing: what the
@@ -335,9 +339,8 @@ included: the committer and `fyrr writer status` walk every chain then, the walk
 source in `blocked_sources`, and the other sources go on, as long as their
 cursors are there: one that does not exist yet or is lost cannot be made while
 the log holds an unreadable envelope of any source, so the first content,
-permissions or members read of another source fails with `publication_invalid`, as does
-the first write through the write API, until the envelope is put back or
-purged. A first listing fails the same way only once a publication applied one
+permissions or members read of another source fails with `publication_invalid`
+until the envelope is put back or purged. A first listing fails the same way only once a publication applied one
 of its source or while the namespace lease is held. The committer logs
 `telemetry envelope=unreadable id=ID`, and the worker of that source fails,
 except at a members read or a listing, until the envelope is put back or the

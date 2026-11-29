@@ -85,7 +85,7 @@ the server gives a read before it answers `408 deadline_exceeded`
 (`deadline_ms`), and it applies to each attempt. A request with a longer
 `deadline_ms` (at most 300,000) needs a larger `timeoutMs`. A write is answered
 when readers serve it, and the server may take up to 10 minutes for that before
-it answers `503 outcome_unknown`; and `deleteNamespace` waits until the lease of
+it answers `503 busy` or `503 outcome_unknown`; and `deleteNamespace` waits until the lease of
 the namespace's writer has expired, a minute by default. A client that writes
 large batches or deletes namespaces should set a larger `timeoutMs`. A timeout
 of a write is raised, not retried (below).

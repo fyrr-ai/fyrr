@@ -72,7 +72,7 @@ use it in a `with` block. The default `timeout` is **30 seconds**, above the
 `408 deadline_exceeded` (`deadline_ms`). A request with a longer `deadline_ms`
 (at most 300,000) needs a larger `timeout`. A write is answered when readers
 serve it, and the server may take up to 10 minutes for that before it answers
-`503 outcome_unknown`: a client that writes large batches should set a larger
+`503 busy` or `503 outcome_unknown`: a client that writes large batches should set a larger
 `timeout`. A timeout of a write is raised, not retried (below).
 
 ## Retries
