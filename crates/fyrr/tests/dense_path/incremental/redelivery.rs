@@ -1,5 +1,6 @@
 //! A delivery of a document "as it is served" is prepared without rows. One that
-//! no longer holds when it is applied is refused, and stops no commit.
+//! no longer holds when it is applied is refused, and stops no commit. Nor does
+//! one revision that is delivered with several row counts.
 use super::*;
 
 /// What happens to the document of a case before the commit, in order.
@@ -81,19 +82,23 @@ struct Run {
     number: usize,
 }
 impl Run {
-    /// The documents of all cases are published.
-    fn new(cases: &[Case]) -> Self {
+    /// The two sources in a namespace, `published` or before its first content.
+    fn start(published: bool) -> Self {
         let setup = setup_sized(Backend::selected(), 8);
-        let (worker, commit, root) = fixture_host_at(8, true, "redelivery", setup);
+        let (worker, commit, root) = fixture_host_at(8, published, "redelivery", setup);
         add_source(&worker, "second");
         add_source(&commit, "second");
-        let mut run = Self {
+        Self {
             worker,
             commit,
             root,
             epoch: 0,
             number: 0,
-        };
+        }
+    }
+    /// The documents of all cases are published.
+    fn new(cases: &[Case]) -> Self {
+        let mut run = Self::start(true);
         let logs: Vec<_> = cases.iter().map(|case| vec![log(case).remove(0)]).collect();
         run.input(json!({
             "content":batches(&logs),
@@ -108,6 +113,20 @@ impl Run {
         }
         publish(&run.commit);
         run
+    }
+    /// Documents of more than one chunk are taken.
+    fn long_documents(&self) {
+        for config in [&self.worker, &self.commit] {
+            let text = std::fs::read_to_string(config).unwrap();
+            std::fs::write(config, text.replace("'64B'", "'128KiB'")).unwrap();
+        }
+    }
+    /// The embedding of a text without spaces, by chunk.
+    fn embed(&self, text: &str) {
+        for chunk in text.as_bytes().chunks(16_384) {
+            let chunk = std::str::from_utf8(chunk).unwrap();
+            self.root.embedding.insert_both(chunk, vec![1.0; 1024]);
+        }
     }
     fn document(&self) -> String {
         format!("d{}", self.number)
@@ -494,4 +513,339 @@ async fn incremental_a_delivery_without_rows_that_does_not_hold_stops_no_commit_
         };
     }
     assert!(failed.is_empty(), "cases {failed:?}");
+}
+
+/// `revision` in as many rows as `texts`, each a section of its own.
+fn rows_of(revision: &str, order: Option<i64>, texts: &[&str]) -> Value {
+    let readers = vec![["grp:group"]; texts.len()];
+    change(
+        json!({"id":"","revision":revision,"texts":texts,"section_readers":readers}),
+        order,
+    )
+}
+
+/// The texts of `rows` that each document has, in the order of its rows.
+fn texts_of(rows: &arrow_array::RecordBatch) -> std::collections::BTreeMap<String, Vec<String>> {
+    use arrow_array::cast::AsArray;
+    let texts = fyrr_writer::apply::strings(rows, "searchable_text").unwrap();
+    let orders = rows
+        .column_by_name("record_order")
+        .unwrap()
+        .as_primitive::<arrow_array::types::UInt64Type>();
+    let mut sorted: Vec<_> = roots(rows)
+        .into_iter()
+        .enumerate()
+        .map(|(row, root)| (root, orders.value(row), texts.value(row).to_owned()))
+        .collect();
+    sorted.sort();
+    let mut documents = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (root, _, text) in sorted {
+        documents.entry(root).or_default().push(text);
+    }
+    documents
+}
+
+/// A source delivers one revision of a document with two row counts in one commit:
+/// what is served when it is applied is not replaced, and no commit stops.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_one_revision_with_two_row_counts_stops_no_commit_on_storage() {
+    let long = "x".repeat(40_000);
+    let one = |revision, order| rows_of(revision, order, &["one"]);
+    let two = |revision, order| rows_of(revision, order, &["first", "second"]);
+    // The deliveries of a document, and the rows it is served with.
+    let cases: Vec<(Vec<Value>, Vec<&str>)> = vec![
+        // The revision is served already.
+        (vec![one("r1", None), two("r1", None)], vec!["one"]),
+        (
+            vec![two("r1", None), one("r1", None)],
+            vec!["first", "second"],
+        ),
+        (vec![one("r1", Some(5)), two("r1", Some(6))], vec!["one"]),
+        // Another one, or a delete, is between: the last one is applied.
+        (
+            vec![one("r1", None), one("r2", None), two("r1", None)],
+            vec!["first", "second"],
+        ),
+        (
+            vec![two("r1", None), one("r2", None), one("r1", None)],
+            vec!["one"],
+        ),
+        (
+            vec![one("r1", Some(5)), one("r2", Some(6)), two("r1", Some(7))],
+            vec!["first", "second"],
+        ),
+        (
+            vec![one("r1", None), gone(None), two("r1", None)],
+            vec!["first", "second"],
+        ),
+        // An order below the applied one is skipped.
+        (
+            vec![one("r1", Some(5)), one("r2", Some(7)), two("r1", Some(6))],
+            vec!["one"],
+        ),
+        // The count of each delivery holds.
+        (
+            vec![two("r1", None), one("r2", None), two("r1", None)],
+            vec!["first", "second"],
+        ),
+        // A section that is split into chunks, and one that is not.
+        (
+            vec![
+                rows_of("r1", None, &["short"]),
+                rows_of("r2", None, &["short"]),
+                rows_of("r1", None, &[&long]),
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                rows_of("r1", None, &[&long]),
+                rows_of("r1", None, &["short"]),
+            ],
+            vec![],
+        ),
+    ];
+    let logs: Vec<_> = cases.iter().map(|case| case.0.clone()).collect();
+    // One read compares all its batches with what was before it: they need orders.
+    let ordered: Vec<Vec<_>> = logs
+        .iter()
+        .map(|log| {
+            let changes = log.iter().enumerate();
+            changes
+                .map(|(n, change)| {
+                    let mut change = change.clone();
+                    if change.get("revision_order").is_none() {
+                        change["revision_order"] = json!(n);
+                    }
+                    change
+                })
+                .collect()
+        })
+        .collect();
+    for published in [true, false] {
+        let mut run = Run::start(published);
+        run.long_documents();
+        for text in ["one", "first", "second", "short", &long] {
+            run.embed(text);
+        }
+        std::fs::write(run.root.join("sources/new.txt"), "fixture document 9").unwrap();
+        run.sync("allowed", "content", false);
+        run.input(json!({"content":batches(&ordered)}));
+        run.sync("incremental", "content", false);
+        // The other source reads each delivery alone.
+        for batch in batches(&logs).as_array().unwrap() {
+            run.input(json!({"content":[batch]}));
+            run.sync("second", "content", false);
+        }
+        for replayed in [false, true] {
+            if replayed {
+                run.input(json!({"content":batches(&ordered)}));
+                run.sync("incremental", "content", true);
+            }
+            publish(&run.commit);
+            let allowed = source_roots(&run.worker, "allowed").await;
+            assert!(
+                allowed.iter().any(|root| root == "new.txt"),
+                "another source publishes"
+            );
+            for source in ["incremental", "second"] {
+                let served = texts_of(&source_rows(&run.worker, source).await);
+                for (number, (_, texts)) in cases.iter().enumerate() {
+                    let served = &served[&format!("d{number}")];
+                    if texts.is_empty() {
+                        assert!(served.len() > 2, "{published} {source} {number}");
+                        assert_eq!(served.concat(), long, "{published} {source} {number}");
+                    } else {
+                        assert_eq!(served, texts, "{published} {source} {number} {replayed}");
+                    }
+                }
+            }
+            assert_eq!(run.rejections().await, 0, "nothing is refused");
+        }
+        healthy(&run.commit);
+    }
+}
+
+/// Deliveries of two sources, drawn from a seed, and what they may publish.
+struct Deliveries {
+    run: Run,
+    dice: Dice,
+    seed: u64,
+    trace: Vec<String>,
+    /// The source, the document and the texts of each delivery, which are its own.
+    delivered: Vec<(&'static str, String, Vec<String>)>,
+    texts: u64,
+}
+impl Deliveries {
+    fn document(&mut self) -> String {
+        format!("d{}", self.dice.below(2))
+    }
+    /// A delivery of `id`: an upsert of up to three rows or of a long section, a
+    /// delete, or one that is refused when it is applied. Half carry no order; the
+    /// orders of the others rise, with some out of sequence.
+    fn delivery(&mut self, source: &'static str, id: String) -> Value {
+        self.texts += 1;
+        let order = (self.dice.below(2) > 0).then(|| (self.texts + self.dice.below(4)) as i64);
+        let mut delivery = if self.dice.below(6) == 0 {
+            gone(order)
+        } else {
+            let revision = format!("r{}", self.dice.below(2));
+            let rows = self.dice.below(4);
+            let text = self.texts;
+            let sections: Vec<_> = if rows == 0 {
+                vec![format!("{text}-").repeat(10_000)]
+            } else {
+                (0..rows).map(|row| format!("{text}-{row}")).collect()
+            };
+            for section in &sections {
+                self.run.embed(section);
+            }
+            let delivery = rows_of(
+                &revision,
+                order,
+                &sections.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            self.delivered.push((source, id.clone(), sections));
+            delivery
+        };
+        if self.dice.below(8) == 0 {
+            delivery["expected_prior_revision"] = json!("never");
+        }
+        delivery["id"] = json!(id);
+        delivery
+    }
+    fn batches(&mut self, source: &'static str) -> Vec<Vec<Value>> {
+        (0..=self.dice.below(3))
+            .map(|_| {
+                let mut ids: Vec<_> = (0..=self.dice.below(2)).map(|_| self.document()).collect();
+                ids.sort();
+                ids.dedup();
+                ids.into_iter()
+                    .map(|id| self.delivery(source, id))
+                    .collect()
+            })
+            .collect()
+    }
+    /// The command succeeds: nothing but storage may stop it.
+    fn command(&mut self, config: &Path, args: &[&str]) {
+        self.trace.push(format!("{args:?}"));
+        let output = super::coordination::worker_command(config)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "seed {}: {}; trace:\n  {}",
+            self.seed,
+            String::from_utf8_lossy(&output.stderr),
+            self.trace.join("\n  ")
+        );
+    }
+    fn sync(&mut self, source: &str, kind: &str, full: bool) {
+        let worker = self.run.worker.clone();
+        let mut args = vec!["writer", "sync", source, "--kind", kind];
+        args.extend(full.then_some("--full"));
+        self.command(&worker, &args);
+    }
+    fn commit(&mut self) {
+        let commit = self.run.commit.clone();
+        self.command(&commit, &["writer", "commit"]);
+    }
+    fn input(&mut self, value: Value) {
+        let mut shown = value.to_string();
+        shown.truncate(600);
+        self.trace.push(shown);
+        self.run.input(value);
+    }
+    fn step(&mut self) {
+        let source = ["incremental", "second"][self.dice.below(2) as usize];
+        match self.dice.below(10) {
+            0 | 1 => self.commit(),
+            2 => {
+                let id = self.document();
+                let readers: Vec<_> = (0..self.dice.below(2)).map(|_| "grp:group").collect();
+                let revision = format!("p{}", self.run.epoch);
+                self.input(json!({"permissions":[[
+                    {"id":id,"revision":revision,"readers":readers}]]}));
+                self.sync(source, "permissions", false);
+                if self.dice.below(2) == 0 && self.published() {
+                    let commit = self.run.commit.clone();
+                    self.command(&commit, &["writer", "maintain"]);
+                }
+            }
+            3 => {
+                let listed = [self.document()];
+                self.input(json!({"listing":[{"last":true,"complete":true,"roots":listed}]}));
+                self.sync(source, "reconcile", false);
+            }
+            n => {
+                let batches = self.batches(source);
+                self.input(json!({"content":batches}));
+                self.sync(source, "content", n == 4);
+            }
+        }
+    }
+    fn published(&self) -> bool {
+        command(&self.run.commit, &["writer", "status"])["content_sequence"]
+            .as_u64()
+            .is_some()
+    }
+    /// Every document is served as one delivery had it, and both sources publish.
+    async fn check(&mut self) {
+        let control = "control";
+        self.run.embed("control");
+        for source in ["incremental", "second"] {
+            self.input(json!({
+                "content":[[{"id":control,"revision":"control","texts":["control"]}]],
+                "permissions":[[{"id":control,"revision":"control","readers":["grp:group"]}]],
+            }));
+            self.sync(source, "permissions", false);
+            self.sync(source, "content", false);
+        }
+        self.commit();
+        self.commit();
+        for source in ["incremental", "second"] {
+            let served = texts_of(&source_rows(&self.run.worker, source).await);
+            let trace = self.trace.join("\n  ");
+            assert_eq!(
+                served.get(control),
+                Some(&vec!["control".to_owned()]),
+                "seed {} {source}:\n  {trace}",
+                self.seed
+            );
+            for (id, texts) in served.iter().filter(|(id, _)| *id != control) {
+                assert!(
+                    self.delivered.iter().any(|(of, root, sections)| {
+                        *of == source && root == id && sections.concat() == texts.concat()
+                    }),
+                    "seed {} {source} {id}: {texts:?}:\n  {trace}",
+                    self.seed
+                );
+            }
+        }
+    }
+}
+
+/// Short schedules of deliveries of two sources, in a namespace that is published or before
+/// its first content: no commit fails, and no document is served in rows of two deliveries.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_scheduled_deliveries_of_two_sources_stop_no_commit_on_storage() {
+    for (published, seed) in [(true, 5), (false, 1005)] {
+        let run = Run::start(published);
+        run.long_documents();
+        let mut schedule = Deliveries {
+            run,
+            dice: Dice(seed),
+            seed,
+            trace: Vec::new(),
+            delivered: Vec::new(),
+            texts: 0,
+        };
+        for _ in 0..6 {
+            schedule.step();
+        }
+        schedule.check().await;
+    }
 }

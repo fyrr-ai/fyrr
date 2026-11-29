@@ -4,6 +4,10 @@ use futures::TryStreamExt;
 mod content_apply;
 mod row_state;
 
+/// The rows that each document, by source and root, was last replaced with in a
+/// publication.
+pub type Written = BTreeMap<(String, String), u32>;
+
 pub use content_apply::content;
 pub use row_state::{
     DocumentState, PermissionState, container_token, keys_filter, permission_readers, reader_token,
@@ -639,6 +643,7 @@ pub async fn verify_publication(
     envelopes: &[PreparedEnvelope],
     sequence: u64,
     rejected: &[String],
+    written: &Written,
 ) -> Result<()> {
     for envelope in envelopes {
         let roots = match &envelope.payload {
@@ -716,7 +721,6 @@ pub async fn verify_publication(
                     match states.get(document.root_id.as_str()) {
                         Some(state)
                             if state.publication_sequence == sequence
-                                && state.revision == document.source_revision
                                 && !state.deleted
                                 // A purged document stays its marker, whatever
                                 // the stale content says: it has no rows to count.
@@ -728,9 +732,13 @@ pub async fn verify_publication(
                                     *source == envelope.source_id && *root == document.root_id
                                 })
                                 .count();
-                            // Without records it wrote nothing: the rows are of
-                            // another change in this publication.
-                            if document.records != 0 && actual != document.records as usize {
+                            // The rows are of the last change that wrote any,
+                            // whatever the others of this publication said.
+                            let key = (envelope.source_id.clone(), document.root_id.clone());
+                            if written
+                                .get(&key)
+                                .is_some_and(|rows| *rows as usize != actual)
+                            {
                                 return Err(WriterError::ChangedRowsInvalid);
                             }
                         }

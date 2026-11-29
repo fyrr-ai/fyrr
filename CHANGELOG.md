@@ -745,6 +745,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   next read brings the document back. Nor does such a delivery fail the commit
   when later reads in it replace the document and bring its revision back.
 
+- A source that delivers one revision of a document with different row counts
+  no longer fails the commit of every source with `changed_rows_invalid`. A
+  delivery of the revision that is served is skipped, whatever its rows, as it
+  already was when the revision was published before; after another revision or
+  a delete, the last delivery is applied. Before the first publication such
+  deliveries had the content of every source rejected at each commit.
+
 - The configuration refuses an S3 `storage.uri` that fyrr and Lance read as two
   different prefixes: one with a `.`, `..` or empty segment, or with a character
   other than ASCII letters, digits, spaces and `!$&'()+,-.:;=@_` (so also one

@@ -2,13 +2,15 @@ use super::*;
 
 /// Stage one bounded envelope against the actual currently published/locally rebased pin.
 /// Old fragments are not copied; native delete vectors and new fragments share one Update.
-/// A refusal of the envelope adds its ID to `rejected`.
+/// A refusal of the envelope adds its ID to `rejected`; the documents it replaces
+/// are added to `written`.
 pub async fn content(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     sequence: u64,
     rejected: &mut Vec<String>,
+    written: &mut Written,
 ) -> Result<(Vec<String>, Vec<serde_json::Value>, bool)> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
@@ -70,6 +72,7 @@ pub async fn content(
     let mut output = Vec::new();
     let mut rows = Vec::new();
     let mut taken = Vec::new();
+    let mut replaced = Written::new();
     // The rows and bytes of the stored rows a patch loads, held until they are
     // written.
     let mut held = (0u64, 0u64);
@@ -257,6 +260,10 @@ pub async fn content(
             // The request states the document's readers whole; it narrows nothing.
             next.permission = None;
         }
+        replaced.insert(
+            (envelope.source_id.clone(), document.root_id.clone()),
+            document.records,
+        );
         for row in 0..staged.num_rows() {
             if strings(&staged, "root_id")?.value(row) != document.root_id {
                 continue;
@@ -293,6 +300,7 @@ pub async fn content(
                 filter == &keys_filter(&envelope.source_id, std::slice::from_ref(root))
             })
     });
+    written.append(&mut replaced);
     Ok((changed, write_rows(config, output).await?, acl_changed))
 }
 
