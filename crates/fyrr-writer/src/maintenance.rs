@@ -236,16 +236,16 @@ fn skip_merge(namespace: &str, index: &str, version: u64) {
         .insert((namespace.to_owned(), index.to_owned()), version);
 }
 
-/// Whether `name` is a vector index: the one that `merge_tier` packs, as against the scalar
+/// The column of the vector index `name`: the one that `merge_tier` packs, as against the scalar
 /// ones, which Lance merges in one step.
-fn is_vector_index(config: &Config, name: &str) -> bool {
-    name == "vector_idx"
-        || config
-            .namespace
-            .settings
-            .vectors
-            .keys()
-            .any(|vector| fyrr_core::attributes::vector_index_name(vector) == name)
+pub(crate) fn vector_column<'a>(config: &'a Config, name: &str) -> Option<&'a str> {
+    if name == "vector_idx" {
+        return Some("vector");
+    }
+    let mut vectors = config.namespace.settings.vectors.keys();
+    vectors
+        .find(|vector| fyrr_core::attributes::vector_index_name(vector) == name)
+        .map(String::as_str)
 }
 
 /// For a vector index of more segments than `INDEX_SEGMENT_LIMIT`, from each live segment's first
@@ -997,7 +997,7 @@ async fn merge_step(
     let mut options = OptimizeOptions::merge(usize::MAX);
     options.index_names = Some(vec![name.clone()]);
     options.retrain = false;
-    let rows = if is_vector_index(config, &name) {
+    let rows = if vector_column(config, &name).is_some() {
         commit::native_step(
             lease,
             Box::pin(vector_step(config, &mut dataset, &name, options)),
@@ -1770,10 +1770,8 @@ mod merge_run_tests {
             &config.namespace.settings.attributes,
             &config.namespace.settings.attribute_indexes,
         )
-        .map(|(column, name, _)| fyrr_core::publication::IndexIdentity {
+        .map(|(_, name, _)| fyrr_core::publication::IndexIdentity {
             name,
-            kind: "btree".into(),
-            column,
             uuid: "00000000-0000-0000-0000-000000000000".into(),
             partitions: None,
         })

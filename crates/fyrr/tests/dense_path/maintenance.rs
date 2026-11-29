@@ -1172,7 +1172,7 @@ async fn maintenance_repartitions_the_vector_index_of_a_growing_namespace_on_sto
             .1
             .indexes
             .into_iter()
-            .filter(|index| index.kind == "ivf_rq")
+            .filter(|index| index.name == "vector_idx")
             .map(|index| index.partitions)
             .collect::<Vec<_>>()
     };
@@ -1456,7 +1456,7 @@ async fn vector_partitions(config: &Path) -> Vec<Option<u32>> {
         .1
         .indexes
         .into_iter()
-        .filter(|index| index.kind == "ivf_rq")
+        .filter(|index| index.name == "vector_idx")
         .map(|index| index.partitions)
         .collect()
 }

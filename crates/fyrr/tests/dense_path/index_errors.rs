@@ -184,22 +184,21 @@ async fn declared_attributes_are_nullable_columns_with_an_index_each_on_storage(
             ("title", "btree"),
         ]
     );
-    for (name, kind) in &manifest.settings.namespace.attributes {
-        let index = manifest
-            .indexes
-            .iter()
-            .find(|index| index.name == format!("attr_{name}_idx"))
-            .unwrap_or_else(|| panic!("no index for {name}"));
-        assert_eq!(
-            (index.column.as_str(), index.kind.as_str()),
-            (name.as_str(), kind.index_kind().unwrap())
-        );
-    }
-
     // Every attribute is a nullable column of its own type, null for the rows
     // that carry no value, and its index answers a comparison.
     let loaded = fyrr_core::config::load(&config).unwrap();
     let dataset = open(&loaded.config, head.content.as_ref().unwrap().lance_version).await;
+    let described = super::coordination::described_indexes(&dataset).await;
+    for (name, kind) in kinds {
+        let index = format!("attr_{name}_idx");
+        assert!(manifest.indexes.iter().any(|i| i.name == index), "{name}");
+        let kind = match kind {
+            "btree" => "BTree",
+            "bitmap" => "Bitmap",
+            _ => "LabelList",
+        };
+        assert_eq!(described[&index], (name.to_owned(), kind.to_owned()));
+    }
     let rows = dataset.count_rows(None).await.unwrap();
     assert!(rows > 0);
     for (name, arrow) in [

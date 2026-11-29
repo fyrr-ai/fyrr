@@ -1690,34 +1690,19 @@ pub(crate) async fn native_step<T>(
     result.map_err(|_| error)
 }
 
-const INDEXES: &[(&str, &str, IndexType, &str)] = &[
-    ("vector", "vector_idx", IndexType::Vector, "ivf_rq"),
-    ("readers", "readers_idx", IndexType::LabelList, "label_list"),
-    ("record_id", "record_id_idx", IndexType::BTree, "btree"),
-    ("root_id", "root_id_idx", IndexType::BTree, "btree"),
-    ("source_id", "source_id_idx", IndexType::Bitmap, "bitmap"),
-    ("source_uri", "source_uri_idx", IndexType::BTree, "btree"),
-    (
-        "source_type",
-        "source_type_idx",
-        IndexType::Bitmap,
-        "bitmap",
-    ),
-    ("project", "project_idx", IndexType::Bitmap, "bitmap"),
-    ("author", "author_idx", IndexType::Bitmap, "bitmap"),
-    ("updated_at", "updated_at_idx", IndexType::BTree, "btree"),
-    (
-        "attributes",
-        "attributes_idx",
-        IndexType::LabelList,
-        "label_list",
-    ),
-    (
-        "searchable_text",
-        "fts_idx",
-        IndexType::Inverted,
-        "inverted",
-    ),
+const INDEXES: &[(&str, &str, IndexType)] = &[
+    ("vector", "vector_idx", IndexType::Vector),
+    ("readers", "readers_idx", IndexType::LabelList),
+    ("record_id", "record_id_idx", IndexType::BTree),
+    ("root_id", "root_id_idx", IndexType::BTree),
+    ("source_id", "source_id_idx", IndexType::Bitmap),
+    ("source_uri", "source_uri_idx", IndexType::BTree),
+    ("source_type", "source_type_idx", IndexType::Bitmap),
+    ("project", "project_idx", IndexType::Bitmap),
+    ("author", "author_idx", IndexType::Bitmap),
+    ("updated_at", "updated_at_idx", IndexType::BTree),
+    ("attributes", "attributes_idx", IndexType::LabelList),
+    ("searchable_text", "fts_idx", IndexType::Inverted),
 ];
 
 /// The envelopes at `paths`, and the IDs of those that do not parse: an

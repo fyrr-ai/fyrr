@@ -239,6 +239,24 @@ pub(super) async fn publication(config: &Path) -> (ServingHead, ContentManifest)
     (head, manifest)
 }
 
+/// The column and the type of each index of `dataset` by its name, as Lance
+/// describes them.
+pub(super) async fn described_indexes(
+    dataset: &lance::Dataset,
+) -> std::collections::BTreeMap<String, (String, String)> {
+    use lance::index::DatasetIndexExt;
+    let described = dataset.describe_indices(None).await.unwrap();
+    described
+        .iter()
+        .map(|index| {
+            let field = i32::try_from(index.field_ids()[0]).unwrap();
+            let column = dataset.schema().field_by_id(field).unwrap().name.clone();
+            let kind = index.index_type().to_owned();
+            (index.name().to_owned(), (column, kind))
+        })
+        .collect()
+}
+
 pub(super) async fn pinned_count(config: &Path) -> usize {
     let loaded = fyrr_core::config::load(config).unwrap();
     let (head, _) = publication(config).await;

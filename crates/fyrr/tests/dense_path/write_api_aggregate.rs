@@ -914,17 +914,16 @@ async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_
             .unwrap(),
         1
     );
-    let (_, manifest) = super::coordination::publication(&config).await;
-    let kinds: std::collections::BTreeMap<_, _> = manifest
-        .indexes
-        .iter()
-        .map(|index| (index.column.as_str(), index.kind.as_str()))
+    let described = super::coordination::described_indexes(&dataset).await;
+    let kinds: std::collections::BTreeMap<_, _> = described
+        .values()
+        .map(|(column, kind)| (column.as_str(), kind.as_str()))
         .collect();
     assert!(!kinds.contains_key("blob"), "bytes is not indexed");
-    assert_eq!(kinds["big"], "btree");
-    assert_eq!(kinds["owner"], "btree");
+    assert_eq!(kinds["big"], "BTree");
+    assert_eq!(kinds["owner"], "BTree");
     for (name, ..) in &arrays {
-        assert_eq!(kinds[*name], "label_list", "{name}");
+        assert_eq!(kinds[*name], "LabelList", "{name}");
     }
 
     let mut client = Mcp::open(&config);

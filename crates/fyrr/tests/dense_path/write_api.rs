@@ -62,19 +62,24 @@ impl Drop for Writer {
         let _ = self.child.wait();
     }
 }
+/// Publishes the keys of [`configure`].
+fn publish_keys(config: &Path) {
+    let keys = host_command(config)
+        .args(["writer", "keys"])
+        .env("FYRR_TEST_WRITE_KEY", secret(WRITE_KEY))
+        .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
+        .env("FYRR_TEST_SCOPED_KEY", secret(SCOPED_KEY))
+        .env("FYRR_TEST_ADMIN_KEY", secret(ADMIN_KEY))
+        .env("FYRR_TEST_RECALL_KEY", secret(RECALL_KEY))
+        .output()
+        .unwrap();
+    assert!(keys.status.success(), "{}", report(&keys));
+}
+
 impl Writer {
     /// Publishes the keys, then serves.
     pub(super) async fn start(config: &Path, root: &Path, address: std::net::SocketAddr) -> Self {
-        let keys = host_command(config)
-            .args(["writer", "keys"])
-            .env("FYRR_TEST_WRITE_KEY", secret(WRITE_KEY))
-            .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
-            .env("FYRR_TEST_SCOPED_KEY", secret(SCOPED_KEY))
-            .env("FYRR_TEST_ADMIN_KEY", secret(ADMIN_KEY))
-            .env("FYRR_TEST_RECALL_KEY", secret(RECALL_KEY))
-            .output()
-            .unwrap();
-        assert!(keys.status.success(), "{}", report(&keys));
+        publish_keys(config);
         let child = worker_command(config)
             .args(["writer", "serve", "--jobs", "1"])
             .env("FYRR_TEST_WRITE_KEY", secret(WRITE_KEY))
@@ -2545,7 +2550,8 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
 
 /// Asserts that each publication of the chain records the files of each of its
 /// index segments as storage lists them, and that Lance's index metadata does
-/// too. Returns the kinds of the indexes and the number of their segments.
+/// too, and no more of an index than its name, UUID and partitions. Returns the
+/// types of the indexes and the number of their segments.
 async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<String>, usize) {
     use futures::TryStreamExt;
     use lance::index::DatasetIndexExt;
@@ -2559,13 +2565,12 @@ async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<Str
         .unwrap();
     let (mut kinds, mut segments) = (BTreeSet::new(), BTreeSet::new());
     loop {
-        let native = dataset
+        let version = dataset
             .checkout_version(manifest.lance_version)
             .await
-            .unwrap()
-            .load_indices()
-            .await
             .unwrap();
+        let native = version.load_indices().await.unwrap();
+        let described = super::coordination::described_indexes(&version).await;
         for index in &manifest.indexes {
             let prefix = format!("_indices/{}/", index.uuid);
             let listed: BTreeMap<String, u64> = store
@@ -2595,7 +2600,13 @@ async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<Str
             assert!(!listed.is_empty(), "{index:?}");
             assert_eq!(recorded, listed, "manifest, {index:?}");
             assert_eq!(listed, named, "Lance, {index:?}");
-            kinds.insert(index.kind.clone());
+            let entry = serde_json::to_value(index).unwrap();
+            let mut keys: Vec<_> = entry.as_object().unwrap().keys().cloned().collect();
+            keys.retain(|key| key != "partitions");
+            assert_eq!(keys, ["name", "uuid"], "{index:?}");
+            let kind = described[&index.name].1.clone();
+            assert_eq!(index.partitions.is_some(), kind == "IVF_RQ", "{index:?}");
+            kinds.insert(kind);
             segments.insert(index.uuid.clone());
         }
         let Some(previous) = &manifest.previous_publication_id else {
@@ -2677,15 +2688,34 @@ async fn identity_write_api_records_the_index_files_that_storage_lists_on_storag
     drop(writer);
     let (kinds, segments) = index_files_as_listed(&config).await;
     let expected = [
-        "bitmap",
-        "btree",
-        "inverted",
-        "ivf_rq",
-        "label_list",
-        "ngram",
+        "BTree",
+        "Bitmap",
+        "IVF_RQ",
+        "Inverted",
+        "LabelList",
+        "NGram",
     ];
     assert!(kinds.iter().eq(expected), "{kinds:?}");
     assert!(segments > 100, "{segments} segments");
-    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+
+    // The namespace and a copy of it are verified, searched and reported.
+    embed(&root, &["bare"]);
+    let copy = super::namespace_copy::elsewhere(&config, "copy", None);
+    super::namespace_copy::copied(&config, &copy);
+    publish_keys(&copy);
+    for config in [&config, &copy] {
+        assert_eq!(success(config, &["writer", "verify"])["verified"], true);
+        let found = hits(config, "bare");
+        assert!(found.contains(&"r8".to_owned()), "{found:?}");
+        let reader = super::http_mcp::Reader::start_appended(config, &root, |address, base| {
+            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+        })
+        .await;
+        let url = format!("{}/v1/namespaces/dense-fixture", reader.base);
+        let answer = reader.client.get(url).bearer_auth(secret(ADMIN_KEY)).send();
+        let answer: Value = answer.await.unwrap().json().await.unwrap();
+        assert_eq!(answer["rows"], 7, "{answer}");
+        assert_eq!(answer["unindexed"]["rows"], 0, "{answer}");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }

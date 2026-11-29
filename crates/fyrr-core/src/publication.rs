@@ -452,12 +452,9 @@ pub struct LineageTransaction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IndexIdentity {
     pub name: String,
-    /// `ivf_rq`, `fts`, `btree`, `bitmap` or `label_list`.
-    pub kind: String,
-    pub column: String,
     pub uuid: String,
-    /// The IVF partitions of the model of a vector index segment
-    /// (`ivf_rq`); absent for every other kind.
+    /// The IVF partitions of the model of a vector index segment; absent for
+    /// every other kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partitions: Option<u32>,
 }
@@ -532,7 +529,7 @@ impl Contract for ContentManifest {
         )?;
         check_digest("chunk_profile.digest", &self.chunk_profile.digest)?;
         self.settings.validate()?;
-        if !self.indexes.iter().any(|index| index.column == "readers") {
+        if !self.indexes.iter().any(|index| index.name == "readers_idx") {
             // A publication lacking the readers index is refused.
             return Err("the readers index is missing".into());
         }

@@ -208,7 +208,7 @@ async fn incremental_connector_title_has_a_full_text_index_on_storage() {
         manifest
             .indexes
             .iter()
-            .any(|index| index.name == "attrfts_title_idx" && index.column == "title"),
+            .any(|index| index.name == "attrfts_title_idx"),
         "the title has a full-text index"
     );
 
