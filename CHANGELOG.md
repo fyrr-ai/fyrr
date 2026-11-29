@@ -20,6 +20,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   codes `restore_authorization_changed` and `restore_verification_failed` are
   gone. A namespace of an earlier build is not upgraded; recreate it.
 
+- An index entry of a content manifest holds the name, UUID and partitions of
+  the index. Its `kind` and `column` are gone; Lance records both.
+
 - A namespace's settings are one type. `NamespaceConfig` embeds what the policy
   artifact stores, and each content manifest holds the settings it was built
   with in one `settings` object instead of copying them field by field, so the

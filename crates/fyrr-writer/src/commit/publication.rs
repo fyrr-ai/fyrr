@@ -1,7 +1,5 @@
 use super::*;
-use fyrr_core::attributes::{
-    AttributeIndexes, attribute_index_kind, indexes_present, possible_indexes,
-};
+use fyrr_core::attributes::{AttributeIndexes, indexes_present, possible_indexes};
 use lance::index::DatasetIndexInternalExt;
 use lance::table::format::IndexMetadata;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -76,28 +74,16 @@ pub(crate) async fn write_manifest(
     let mut vector_segments: std::collections::BTreeMap<String, Vec<(u32, u64)>> =
         std::collections::BTreeMap::new();
     for index in actual.iter() {
-        let (column, kind) = if let Some(&(column, _, _, kind)) =
-            INDEXES.iter().find(|(_, name, _, _)| *name == index.name)
+        let vector = crate::maintenance::vector_column(config, &index.name);
+        if vector.is_none()
+            && !INDEXES.iter().any(|(_, name, _)| *name == index.name)
+            && !possible_indexes(&config.namespace.settings.attributes)
+                .any(|(_, _, _, name)| name == index.name)
         {
-            (column, kind)
-        } else if let Some((column, kind, option, _)) =
-            possible_indexes(&config.namespace.settings.attributes)
-                .find(|(_, _, _, name)| *name == index.name)
-        {
-            (column, attribute_index_kind(kind, option))
-        } else if let Some(name) = config
-            .namespace
-            .settings
-            .vectors
-            .keys()
-            .find(|name| fyrr_core::attributes::vector_index_name(name) == index.name)
-        {
-            (name.as_str(), "ivf_rq")
-        } else {
             continue;
-        };
+        }
         let uuid = index.uuid.to_string();
-        let partitions = if kind == "ivf_rq" {
+        let partitions = if let Some(column) = vector {
             // A segment's partitions never change, so the previous manifest's
             // count stands; only a segment it does not know is read from Lance.
             let known = previous_manifest.as_ref().and_then(|m| {
@@ -123,7 +109,7 @@ pub(crate) async fn write_manifest(
         } else {
             None
         };
-        if kind == "ivf_rq" {
+        if vector.is_some() {
             let covered = index
                 .fragment_bitmap
                 .iter()
@@ -139,8 +125,6 @@ pub(crate) async fn write_manifest(
         }
         indexes.push(IndexIdentity {
             name: index.name.clone(),
-            column: column.into(),
-            kind: kind.into(),
             uuid,
             partitions,
         });

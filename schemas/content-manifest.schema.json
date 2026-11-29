@@ -902,13 +902,6 @@
         "name": {
           "type": "string"
         },
-        "kind": {
-          "type": "string",
-          "description": "`ivf_rq`, `fts`, `btree`, `bitmap` or `label_list`."
-        },
-        "column": {
-          "type": "string"
-        },
         "uuid": {
           "type": "string"
         },
@@ -919,13 +912,11 @@
           ],
           "format": "uint32",
           "minimum": 0,
-          "description": "The IVF partitions of the model of a vector index segment\n(`ivf_rq`); absent for every other kind."
+          "description": "The IVF partitions of the model of a vector index segment; absent for\nevery other kind."
         }
       },
       "required": [
         "name",
-        "kind",
-        "column",
         "uuid"
       ],
       "description": "One index of the published version."

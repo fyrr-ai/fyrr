@@ -903,7 +903,7 @@ fn semantic_violations_are_refused_without_echoing_values() {
     manifest["indexes"]
         .as_array_mut()
         .expect("array")
-        .retain(|index| index["column"] != "readers");
+        .retain(|index| index["name"] != "readers_idx");
     assert!(
         parse::<ContentManifest>(&manifest).is_err(),
         "publication without a readers index"

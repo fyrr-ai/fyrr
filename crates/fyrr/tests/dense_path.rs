@@ -331,12 +331,7 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
             .unwrap()
             .is_empty()
     );
-    assert!(
-        manifest
-            .indexes
-            .iter()
-            .any(|i| i.name == "fts_idx" && i.kind == "inverted")
-    );
+    assert!(manifest.indexes.iter().any(|i| i.name == "fts_idx"));
     assert!(!manifest.settings.namespace.fts_positions);
     assert!(hits.iter().all(|h| h["source_id"] == "allowed"));
     let mirror_directory = root.join("mirror").join(digest(
@@ -457,7 +452,7 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     }
     // A fresh policy generation without a readers index cannot become ready.
     let mut missing = manifest.clone();
-    missing.indexes.retain(|index| index.column != "readers");
+    missing.indexes.retain(|index| index.name != "readers_idx");
     assert!(parse_contract::<ContentManifest>(&write_contract(&missing)).is_err());
     let rejected = path
         .clone()

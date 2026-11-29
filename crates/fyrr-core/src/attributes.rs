@@ -239,15 +239,6 @@ pub fn attribute_index_name(attribute: &str, option: IndexOption) -> String {
     }
 }
 
-/// The kind of an index as a manifest records it.
-pub fn attribute_index_kind(kind: AttributeType, option: IndexOption) -> &'static str {
-    match option {
-        IndexOption::Scalar => kind.index_kind().unwrap_or("none"),
-        IndexOption::FullText => "inverted",
-        IndexOption::Ngram => "ngram",
-    }
-}
-
 /// Every index an attribute of the schema can have, whether it has it or not:
 /// attribute, its type, the index and the index's name.
 pub fn possible_indexes(

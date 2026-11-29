@@ -769,7 +769,7 @@ async fn build_indexes(
     );
     let scalar = ScalarIndexParams::default();
     let fts = fts_params(config)?;
-    for &(column, name, kind, _) in INDEXES {
+    for &(column, name, kind) in INDEXES {
         if (name == "fts_idx" && !fts_changed) || (name != "fts_idx" && !first) {
             continue;
         }
