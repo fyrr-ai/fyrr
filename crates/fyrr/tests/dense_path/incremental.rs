@@ -823,6 +823,170 @@ async fn incremental_a_purge_of_the_blocked_source_deletes_its_unreadable_envelo
     assert!(source_roots(&worker, "incremental").await.is_empty());
 }
 
+/// A source that is retired while an envelope of it is unreadable, or its chain
+/// is lost behind one, stops no other source, and its purge works (#425).
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_retired_source_with_an_unreadable_envelope_stops_no_other_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let mut paths = Vec::new();
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    for epoch in 2..4 {
+        input(
+            &root,
+            json!({"epoch":epoch,"permissions":[[{"id":"a","revision":format!("p{epoch}"),"readers":[]},{"id":"b","revision":"p1","readers":["grp:group"]}]]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+        let last = cursor_of(&worker, SyncKind::Permissions).await.last;
+        paths.push(
+            ns.clone()
+                .join("envelopes")
+                .join(format!("{}.json", last.unwrap().id)),
+        );
+    }
+    let cursor = ns
+        .clone()
+        .join("cursors")
+        .join("incremental-permissions.json");
+    let truncate = async |path: &object_store::path::Path| {
+        let bytes = store.get(path).await.unwrap().bytes().await.unwrap();
+        store
+            .put(path, bytes.slice(..bytes.len() / 2).into())
+            .await
+            .unwrap();
+        bytes
+    };
+    // The last link, then the one before it too, which the walk cannot reach,
+    // then the cursor, which nothing replaces.
+    truncate(&paths[1]).await;
+    command(&commit, &["writer", "source", "retire", "incremental"]);
+    let mut kept = Vec::new();
+    for (damage, text) in [
+        "fixture document 2",
+        "fixture document 3",
+        "fixture document 4",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if damage == 1 {
+            kept.push((paths[0].clone(), truncate(&paths[0]).await));
+        } else if damage == 2 {
+            let bytes = store.get(&cursor).await.unwrap().bytes().await.unwrap();
+            kept.push((cursor.clone(), bytes));
+            store.delete(&cursor).await.unwrap();
+        }
+        std::fs::write(root.join("sources/0.txt"), text).unwrap();
+        worker_sync(&worker, &["allowed", "--kind", "content"]);
+        publish(&commit);
+        let others = source_rows(&worker, "allowed").await;
+        let row = roots(&others).iter().position(|id| id == "0.txt").unwrap();
+        assert_eq!(
+            fyrr_writer::apply::strings(&others, "searchable_text")
+                .unwrap()
+                .value(row),
+            text,
+            "the other source publishes, damage {damage}"
+        );
+        command(&commit, &["writer", "maintain"]);
+        let status = command(&commit, &["writer", "status"]);
+        assert_eq!(status["blocked_sources"], json!([]), "{damage}: {status}");
+        assert_eq!(status["pending_envelopes"], 0, "{damage}: {status}");
+    }
+    for (path, bytes) in kept {
+        store.put(&path, bytes.into()).await.unwrap();
+    }
+    let purged = command(
+        &commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    assert_eq!(purged["purged"], true, "{purged}");
+    assert!(store.head(&paths[1]).await.is_err());
+    publish(&commit);
+    let status = command(&commit, &["writer", "status"]);
+    assert_eq!(status["blocked_sources"], json!([]), "{status}");
+    // One that no chain can hold, of a purged source neither, still fails.
+    let stray = ns.join("envelopes").join("env-0.json");
+    store.put(&stray, "{".into()).await.unwrap();
+    for command in ["commit", "status"] {
+        let refused = host_command(&commit)
+            .args(["writer", command])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "{command}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("publication_invalid"));
+    }
+}
+
+/// An unreadable members envelope holds its source, which the configuration does
+/// not list, also while a retired source has a broken chain that could hold it.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_an_unreadable_removal_holds_its_source_beside_a_retired_one_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let text = std::fs::read_to_string(&commit).unwrap();
+    let block = format!(
+        "[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\ndocument_max_bytes='64B'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n",
+        root.join("input.json").display()
+    );
+    assert!(text.contains(&block));
+    std::fs::write(&commit, text.replace(&block, "")).unwrap();
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("c","r1","fixture document 2")]],
+            "members":[{"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}],"groups":[{"id":"child","members":[]},{"id":"group","members":["grp:child"]}]}]}),
+    );
+    worker_sync(
+        &worker,
+        &["incremental", "--kind", "members", "--kind", "content"],
+    );
+    std::fs::write(root.join("sources/0.txt"), "fixture document 3").unwrap();
+    worker_sync(&worker, &["allowed", "--kind", "content"]);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    for (cursor, cut) in [
+        ("incremental-members.json", true),
+        // The retired source's chain is broken and names nothing unreadable.
+        ("allowed-content.json", false),
+    ] {
+        let cursor: fyrr_core::connector::CursorState = fyrr_reader::storage::read_contract(
+            store.as_ref(),
+            &ns.clone().join("cursors").join(cursor),
+        )
+        .await
+        .unwrap();
+        let path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", cursor.last.unwrap().id));
+        if cut {
+            let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+            store
+                .put(&path, bytes.slice(..bytes.len() / 2).into())
+                .await
+                .unwrap();
+        } else {
+            store.delete(&path).await.unwrap();
+        }
+    }
+    command(&commit, &["writer", "source", "retire", "allowed"]);
+    publish(&commit);
+    assert_eq!(
+        source_roots(&worker, "incremental").await,
+        ["a", "b"],
+        "no content is published past the removal"
+    );
+    let status = command(&commit, &["writer", "status"]);
+    assert_eq!(
+        status["blocked_sources"],
+        json!(["incremental"]),
+        "{status}"
+    );
+}
+
 /// An unreadable envelope of one source does not stop the members snapshot nor
 /// the complete listing of another (#370).
 #[tokio::test]
