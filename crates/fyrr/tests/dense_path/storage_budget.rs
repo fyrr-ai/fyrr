@@ -1098,7 +1098,7 @@ const PUBLICATIONS: usize = 4;
 const RESPAWN_WINDOW_SECS: u64 = 70;
 /// Whether a request changes storage: an idle service takes no lease and
 /// writes nothing, not even the head.
-fn writes_storage(request: &str) -> bool {
+pub(super) fn writes_storage(request: &str) -> bool {
     !["GET ", "HEAD ", "LIST "]
         .iter()
         .any(|read| request.starts_with(read))
@@ -1200,9 +1200,9 @@ fn watch_idle(
     }
 }
 
-/// The budget of an idle window of `ticks`: no write, the ticks' reads, and
-/// one manifest read per tick.
-fn assert_idle_window(requests: Vec<String>, ticks: usize, published: usize) {
+/// The budget of an idle window of `ticks`: no write, the ticks' reads, `held`
+/// more of each, and one manifest read per tick.
+fn assert_idle_window(requests: Vec<String>, ticks: usize, published: usize, held: usize) {
     let (manifests, rest): (Vec<_>, Vec<_>) = requests
         .into_iter()
         .partition(|request| request.starts_with("GET publications/"));
@@ -1221,7 +1221,7 @@ fn assert_idle_window(requests: Vec<String>, ticks: usize, published: usize) {
     within(
         "idle writer, other requests",
         (0, rest),
-        IDLE_TICK_BUDGET * ticks,
+        (IDLE_TICK_BUDGET + held) * ticks,
         0,
     );
 }
@@ -1318,7 +1318,66 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
         0,
     );
 
-    assert_idle_window(requests, ticks, published);
+    assert_idle_window(requests, ticks, published, 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// What one idle tick adds to `IDLE_TICK_BUDGET` while one content envelope is
+/// held back by a permissions read of two parts that was rejected: the envelope,
+/// the two cursors and the two parts (5 measured), and one more read of a dataset
+/// with many versions. It does not follow what the log holds.
+const HELD_BACK_TICK_BUDGET: usize = 6;
+
+/// Content that a commit holds back is no work for a service: it takes no lease,
+/// and of the log it reads the chains of that content, not what was applied.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn an_idle_writer_service_with_held_back_content_stays_within_its_storage_request_budget() {
+    use super::coordination::worker_sync;
+    use super::incremental::{
+        doc, fixture, input, many_readers, publish, publish_initial, small_groups,
+    };
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    small_groups(&[&commit]);
+    let refused = json!([{"id":"a","revision":"p2","readers":many_readers()}]);
+    input(&root, json!({"epoch":2,"permissions":[refused]}));
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    publish(&commit);
+    input(
+        &root,
+        json!({"epoch":3,"content":[[doc("c","r1","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
+    // A committer without workers.
+    let text = std::fs::read_to_string(&commit).unwrap();
+    let text = text.split("[[sources]]").next().unwrap().replace(
+        "[writer.commit]\n",
+        "[writer.serve]\nmaintenance=false\n[writer.commit]\ncoalescing_timer='1s'\n",
+    );
+    let service = root.join("service.toml");
+    std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
+    let log = root.join("service.log");
+    let mut service = Service(
+        Command::new(crate::common::binary())
+            .arg("--config")
+            .arg(&service)
+            .args(["writer", "serve", "--jobs", "1"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        stop.clone(),
+    );
+    let (_, _, requests, ticks, published) = watch_idle(&mut service.0, &seen, &log);
+    drop(service);
+    let status = success(&commit, &["writer", "status"]);
+    assert_eq!(status["pending_envelopes"], 1, "{status}");
+    assert_idle_window(requests, ticks, published, HELD_BACK_TICK_BUDGET);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1365,7 +1424,7 @@ async fn an_idle_writer_service_that_wrote_to_many_namespaces_stays_within_the_b
 
     let log = root.join("service.stderr");
     let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
-    assert_idle_window(requests, ticks, published);
+    assert_idle_window(requests, ticks, published, 0);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();
