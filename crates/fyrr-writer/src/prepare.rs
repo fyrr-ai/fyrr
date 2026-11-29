@@ -214,7 +214,8 @@ pub async fn put_immutable<T: Contract>(
     }
 }
 
-/// The durable envelope log is authoritative; repair its cached cursor before acquisition.
+/// The durable envelope log is authoritative for members; repair their cached
+/// cursor before acquisition.
 pub async fn recover_cursor(
     lease: &crate::sync_lease::CursorLease,
     state: &mut CursorState,

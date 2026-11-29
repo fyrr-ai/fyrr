@@ -211,6 +211,8 @@ class Incremental(Connector):
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
         data = self.data()
+        if "record_revisions" in data:
+            self.record_revisions(data)
         for index, part in enumerate(data.get("listing", [])):
             yield ListingBatch(
                 listing_id=str(data["epoch"]),

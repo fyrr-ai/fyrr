@@ -142,24 +142,43 @@ impl CursorLease {
         Ok(state)
     }
 
-    /// The new content cursor of `source`, whose cursor was not there, and the
-    /// namespace lease it is written under when it replaces a lost one. A
-    /// source with nothing in the log starts new. Otherwise the new cursor
-    /// confirms what the publication applied and nothing after it, read under
-    /// the namespace lease so that no publication moves it meanwhile: the
-    /// envelopes a worker left unconfirmed are dead, and the connector reads
-    /// from the start again, which content may. It follows every lease
+    /// The new content or listing cursor of `source`, whose cursor was not
+    /// there, and the namespace lease it is written under when it replaces a
+    /// lost one. A source with nothing in the log starts new. So does a listing,
+    /// with no read of the log, while no publication applied one of its source
+    /// and none is in flight, as the last holder of the namespace lease gave it
+    /// back: an envelope of a lost cursor that has the ID of its first part
+    /// fails one read, and the next takes another lease generation. Otherwise
+    /// the new cursor confirms what the publication applied and nothing after
+    /// it, read under the namespace lease so that no publication moves it
+    /// meanwhile: the envelopes a worker left unconfirmed are dead, and the
+    /// connector reads from the start again, which both kinds may. It follows every lease
     /// generation and sequence of the log, and a rejection generation above
     /// every one of the log and its markers, so that no marker rewinds the
     /// read it starts.
-    pub(crate) async fn new_content_cursor(
+    pub(crate) async fn new_reread_cursor(
         config: &Config,
         source: &str,
+        kind: SyncKind,
     ) -> Result<(CursorState, Option<Arc<crate::lease::LeaseGuard>>)> {
-        let kind = SyncKind::Content;
         let mut state = crate::prepare::initial_cursor(config, source, kind);
-        let log = crate::commit::chain_log(config, source, kind).await?;
-        if log.sequence == 0 && log.applied.is_none() {
+        let new = if kind == SyncKind::Reconcile
+            && let Some(head) = fyrr_reader::storage::optional_head(config).await?
+            && head
+                .lease
+                .as_ref()
+                .is_none_or(|lease| lease.expires_at == chrono::DateTime::UNIX_EPOCH)
+        {
+            crate::commit::resolved(config, &head)
+                .await?
+                .chain_ends()
+                .get(source)
+                .is_none_or(|kinds| !kinds.contains_key(&kind))
+        } else {
+            let log = crate::commit::chain_log(config, source, kind).await?;
+            log.sequence == 0 && log.applied.is_none()
+        };
+        if new {
             return Ok((state, None));
         }
         let guard = crate::lease::LeaseGuard::acquire(config).await?;
@@ -210,8 +229,8 @@ impl CursorLease {
                     Self::new_permissions_cursor(config, store.as_ref(), &path, source).await?,
                     PutMode::Create,
                 ),
-                None if kind == SyncKind::Content => {
-                    let (state, guard) = Self::new_content_cursor(config, source).await?;
+                None if kind != SyncKind::Members => {
+                    let (state, guard) = Self::new_reread_cursor(config, source, kind).await?;
                     namespace = guard;
                     (state, PutMode::Create)
                 }

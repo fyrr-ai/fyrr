@@ -440,8 +440,8 @@ fn ids(envelopes: &[fyrr_core::envelope::PreparedEnvelope]) -> BTreeSet<String> 
     envelopes.iter().map(|e| e.envelope_id.clone()).collect()
 }
 
-/// The content envelopes the publications name as applied.
-async fn published_content(
+/// The envelopes the publications name as applied.
+async fn published_envelopes(
     store: &dyn object_store::ObjectStore,
     namespace: &object_store::path::Path,
 ) -> BTreeSet<String> {
@@ -457,8 +457,25 @@ async fn published_content(
                 .unwrap();
         applied.extend(manifest.envelope_ids);
     }
+    applied
+}
+
+/// The content envelopes the publications name as applied.
+async fn published_content(
+    store: &dyn object_store::ObjectStore,
+    namespace: &object_store::path::Path,
+) -> BTreeSet<String> {
+    let applied = published_envelopes(store, namespace).await;
     let content = ids(&stored_content(store, namespace).await);
     applied.intersection(&content).cloned().collect()
+}
+
+async fn pending_listings(
+    config: &fyrr_core::config::Config,
+) -> Vec<fyrr_core::envelope::PreparedEnvelope> {
+    let mut pending = all_pending(config).await;
+    pending.retain(|e| e.kind == fyrr_core::connector::SyncKind::Reconcile);
+    pending
 }
 
 fn root_ids(envelope: &fyrr_core::envelope::PreparedEnvelope) -> Vec<&str> {
@@ -979,18 +996,23 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         !run(&unsafe_config, &["reader", "check"]).status.success(),
         "symlink mirror refused"
     );
-    // The log stays authoritative for a listing, which no cursor confirms: a
-    // stale cursor of it catches up with several envelopes.
+    // A listing counts once its cursor confirmed it: a cursor put back as it was
+    // before two listings that nothing published confirms none of them, and the
+    // listing read after it neither follows them nor counts them.
     let listing_path = path.clone().join("cursors").join("allowed-reconcile.json");
+    success(&config, &["writer", "commit"]);
     let stale_listing: fyrr_core::connector::CursorState =
         fyrr_reader::storage::read_contract(store.as_ref(), &listing_path)
             .await
             .unwrap();
+    let listed = served(&config);
     let list = ["writer", "sync", "--kind", "reconcile"];
     for _ in 0..2 {
         let listed = run(&changed, &list);
         assert!(listed.status.success(), "{}", report(&listed));
     }
+    let lost = pending_listings(&loaded.config).await;
+    assert_eq!(lost.len(), 2);
     store
         .put(
             &listing_path,
@@ -998,33 +1020,25 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         )
         .await
         .unwrap();
+    assert!(pending_listings(&loaded.config).await.is_empty());
+    // The cursor takes a lease generation the first lost listing has: that read
+    // meets its ID and fails, and the next one takes another generation.
+    let met = run(&changed, &list);
+    assert!(!met.status.success());
+    assert!(String::from_utf8_lossy(&met.stdout).contains("immutable_object_conflict"));
     let resumed = run(&changed, &list);
     assert!(resumed.status.success(), "{}", report(&resumed));
-    let repaired: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &listing_path)
-            .await
-            .unwrap();
-    assert_eq!(repaired.sequence, stale_listing.sequence + 3);
+    let pending = pending_listings(&loaded.config).await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].sequence, stale_listing.sequence + 1);
+    assert_eq!(
+        pending[0].previous,
+        stale_listing.last.as_ref().map(|last| last.id.clone())
+    );
+    assert!(ids(&pending).is_disjoint(&ids(&lost)));
 
-    // Conflicting applied/pending lineages at an old sequence are refused even
-    // when the cached cursor is already ahead of them.
-    use futures::TryStreamExt;
-    let envelopes: Vec<_> = store
-        .list(Some(&path.clone().join("envelopes")))
-        .try_collect()
-        .await
-        .unwrap();
-    let mut listings = Vec::new();
-    for object in &envelopes {
-        let envelope: fyrr_core::envelope::PreparedEnvelope =
-            fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
-                .await
-                .unwrap();
-        if envelope.kind == fyrr_core::connector::SyncKind::Reconcile {
-            listings.push(envelope);
-        }
-    }
-    let mut duplicate = listings.swap_remove(0);
+    // An envelope at an old sequence that no cursor confirmed is none of it.
+    let mut duplicate = lost[0].clone();
     duplicate.rejection_generation += 1;
     duplicate.envelope_id = fyrr_core::envelope::leased_envelope_id(
         &duplicate.namespace,
@@ -1038,15 +1052,23 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     fyrr_writer::prepare::put_immutable(
         store.as_ref(),
         &path
+            .clone()
             .join("envelopes")
             .join(format!("{}.json", duplicate.envelope_id)),
         &duplicate,
     )
     .await
     .unwrap();
-    let conflict = run(&changed, &list);
-    assert!(!conflict.status.success());
-    assert!(String::from_utf8_lossy(&conflict.stdout).contains("immutable_object_conflict"));
+    let again = run(&changed, &list);
+    assert!(again.status.success(), "{}", report(&again));
+    let expected: BTreeSet<_> = ids(&pending_listings(&loaded.config).await);
+    assert_eq!(expected.len(), 2);
+    success(&config, &["writer", "commit"]);
+    let applied = published_envelopes(store.as_ref(), &path).await;
+    assert!(expected.is_subset(&applied));
+    assert!(applied.is_disjoint(&ids(&lost)));
+    assert!(!applied.contains(&duplicate.envelope_id));
+    assert_eq!(served(&config), listed, "no listing deleted a document");
 }
 
 #[test]

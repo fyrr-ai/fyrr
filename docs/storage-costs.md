@@ -104,7 +104,7 @@ envelope listing.
 | Per worker, estimated from the code | Requests |
 | --- | --- |
 | Each kind not due | 4 `GET` outside the history: head and policy (retirement check), head and cursor (scheduler) |
-| Each kind due, nothing changed | at least 3 `PUT` (lease take, cursor write, lease release), 1 `LIST`, about 9 `GET` |
+| Each kind due, nothing changed | at least 3 `PUT` (lease take, cursor write, lease release), 1 `LIST`, about 9 `GET`; a listing (`reconcile`) makes no `LIST`, reads no retained envelope, and reads the content cursor and the content that waits |
 | History, once per worker | 1 `GET` per publication of the namespace, plus the rejection records they carry |
 | First due pass of a worker | also 1 `GET` per retained envelope, applied ones included |
 | Each kind with changes | the above, plus the envelopes it writes |

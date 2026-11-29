@@ -88,11 +88,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   Before, such a committer did not walk that permissions chain and published
   the content.
 - An envelope in the log that does not parse blocks only the source whose
-  content or permissions chain names it, which `fyrr writer status` lists in
+  chain names it, which `fyrr writer status` lists in
   `blocked_sources`; the other sources go on publishing. Before, `writer
   commit` and `writer status` failed with `publication_invalid` for every
   source; they still do for an unreadable envelope that no chain names, such
-  as a members snapshot or a listing. See
+  as a members snapshot. See
   [operations](docs/operations.md#blocked-sources).
 - A cursor that does not parse blocks only its source, as an unreadable
   envelope does: `fyrr writer status` lists it in `blocked_sources`, the other
@@ -116,6 +116,15 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   kind=KIND` in place of `telemetry permissions=blocked`. A lost content
   cursor makes a new one that confirms what was published, and the connector
   reads the source again from the start. See
+  [operations](docs/operations.md#blocked-sources).
+- A listing (`reconcile`) counts only once the cursor write confirmed it, as
+  content and permission envelopes do: one whose worker died before its cursor
+  write deletes nothing, and the next listing redoes it. `blocked_sources` also
+  lists a source whose listing chain is broken, which holds its listings only,
+  and an unreadable listing blocks only its source. A lost listing cursor makes
+  a new one that confirms what was published. A listing that an earlier build
+  left unpublished is not applied; the next one is. A listing read no longer
+  lists and reads the envelope log. See
   [operations](docs/operations.md#blocked-sources).
 - A permission read is published whole, in one publication, or not at all:
   its roots are written in parts and an envelope without roots ends the read

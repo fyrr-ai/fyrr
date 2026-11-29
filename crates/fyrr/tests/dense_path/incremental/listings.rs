@@ -1,0 +1,953 @@
+//! A listing counts once its cursor write confirmed it (#331). An unconfirmed
+//! one deletes nothing, and neither does one its chain does not hold whole.
+use super::*;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+/// `a` and `b` of `incremental`, published.
+fn published() -> (PathBuf, PathBuf, FixtureRoot) {
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
+    publish_initial(&worker, &commit, &root);
+    (worker, commit, root)
+}
+
+fn complete(roots: &[&str]) -> Value {
+    json!([{"last":true,"complete":true,"roots":roots}])
+}
+
+/// The listing parts of the source, under the listing ID `epoch`.
+fn listing(root: &Path, epoch: u64, parts: Value) {
+    input(root, json!({"epoch":epoch,"listing":parts}));
+}
+
+fn read(worker: &Path) -> std::process::Output {
+    worker_command(worker)
+        .args(["writer", "sync", "incremental", "--kind", "reconcile"])
+        .output()
+        .unwrap()
+}
+
+fn read_ok(worker: &Path) {
+    let output = read(worker);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+/// A read that storage refuses every write of its cursor after the first
+/// `writes`: the first takes the lease, and each part is confirmed by one.
+fn read_dies(worker: &Path, writes: usize) {
+    let seen = AtomicUsize::new(0);
+    let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+        !after
+            && request.starts_with("PUT ")
+            && request.contains("/cursors/incremental-reconcile.json")
+            && seen.fetch_add(1, Ordering::SeqCst) >= writes
+    });
+    let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let output = read(&crate::dense_path::corrections::proxied(worker, &endpoint));
+    drop(proxy);
+    assert!(!output.status.success(), "the cursor write was to fail");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("sync_lease_lost"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    expire(worker);
+}
+
+/// Ends the cursor lease of a worker that died, as its time would.
+fn expire(worker: &Path) {
+    let loaded = fyrr_core::config::load(worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async {
+            let path = ns.join("cursors").join("incremental-reconcile.json");
+            let mut state: fyrr_core::connector::CursorState =
+                fyrr_reader::storage::read_contract(store.as_ref(), &path)
+                    .await
+                    .unwrap();
+            state.lease.as_mut().unwrap().expires_at = chrono::DateTime::UNIX_EPOCH;
+            store
+                .put(&path, write_contract(&state).into())
+                .await
+                .unwrap();
+        });
+    });
+}
+
+/// The listing envelopes of `incremental`, oldest first.
+async fn listings(config: &Path) -> Vec<PreparedEnvelope> {
+    let mut found: Vec<_> = envelopes(config)
+        .await
+        .into_iter()
+        .map(|(_, envelope)| envelope)
+        .filter(|e| e.source_id == "incremental" && e.kind == SyncKind::Reconcile)
+        .collect();
+    found.sort_by_key(|e| (e.sequence, e.lease_generation));
+    found
+}
+
+/// A complete listing of `roots`, put as a worker would put it, that no cursor
+/// confirmed. Without `lease_generation` it is one of an earlier release.
+pub(super) async fn put_listing(
+    config: &Path,
+    sequence: u64,
+    previous: Option<String>,
+    lease_generation: u64,
+    roots: &[&str],
+) -> String {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let mut envelope: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+        "../../../../../fixtures/contracts/prepared-envelope/reconcile.json"
+    ))
+    .unwrap();
+    envelope.namespace.clone_from(&loaded.config.namespace.name);
+    envelope.source_id = "incremental".into();
+    envelope.sequence = sequence;
+    envelope.created_at = fyrr_core::clock::now();
+    envelope.previous = previous;
+    envelope.lease_generation = lease_generation;
+    let EnvelopePayload::Reconcile(payload) = &mut envelope.payload else {
+        unreachable!()
+    };
+    payload.part = 0;
+    payload.watermark = u64::MAX;
+    payload.root_ids = roots.iter().map(|r| (*r).to_owned()).collect();
+    envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
+        &envelope.namespace,
+        &envelope.source_id,
+        envelope.kind,
+        envelope.sequence,
+        envelope.rejection_generation,
+        envelope.cursor.start.as_deref(),
+        envelope.lease_generation,
+    );
+    store
+        .put(
+            &ns.join("envelopes")
+                .join(format!("{}.json", envelope.envelope_id)),
+            write_contract(&envelope).into(),
+        )
+        .await
+        .unwrap();
+    envelope.envelope_id
+}
+
+async fn lose_cursor(config: &Path) {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    store
+        .delete(&ns.join("cursors").join("incremental-reconcile.json"))
+        .await
+        .unwrap();
+}
+
+async fn pending_listings(config: &Path) -> Vec<String> {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let head = fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap()
+        .unwrap();
+    fyrr_writer::commit::pending(&loaded.config, &head)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == SyncKind::Reconcile)
+        .map(|e| e.envelope_id)
+        .collect()
+}
+
+async fn documents(config: &Path) -> Vec<String> {
+    source_roots(config, "incremental").await
+}
+
+/// What `fyrr writer status` says of the source and what waits.
+fn settled(commit: &Path, blocked: Value) {
+    let status = command(commit, &["writer", "status"]);
+    assert_eq!(status["blocked_sources"], blocked, "{status}");
+    if blocked == json!([]) {
+        assert_eq!(status["pending_envelopes"], 0, "{status}");
+    }
+}
+
+type Requests = std::collections::BTreeMap<String, usize>;
+
+/// The requests of a command run at `config`, by method and kind of object.
+fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Output) -> Requests {
+    let requests = Arc::new(Mutex::new(Requests::new()));
+    let seen = requests.clone();
+    let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+        let line = request.lines().next().unwrap_or_default();
+        if !after {
+            let method = if line.contains("list-type=2") {
+                "LIST"
+            } else {
+                line.split(' ').next().unwrap_or_default()
+            };
+            let kind = match line.split_once("/namespaces/listings/") {
+                Some((_, path)) => path.split(['/', ' ', '?', '&']).next().unwrap(),
+                None => "other",
+            };
+            *seen
+                .lock()
+                .unwrap()
+                .entry(format!("{method} {kind}"))
+                .or_default() += 1;
+        }
+        false
+    });
+    let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let output = run(&crate::dense_path::corrections::proxied(config, &endpoint));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    drop(proxy);
+    requests.lock().unwrap().clone()
+}
+
+fn of(requests: &Requests, name: &str) -> usize {
+    requests.get(name).copied().unwrap_or_default()
+}
+
+fn commit_at(config: &Path) -> std::process::Output {
+    host_command(config)
+        .args(["writer", "commit"])
+        .output()
+        .unwrap()
+}
+
+fn status_at(config: &Path) -> std::process::Output {
+    host_command(config)
+        .args(["writer", "status"])
+        .output()
+        .unwrap()
+}
+
+/// A worker that died before the cursor write leaves a listing that deletes
+/// nothing, also when the listing read again has the same ID and parts; one that
+/// died after it leaves a listing that counts. Cleanup removes the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_counts_once_its_cursor_write_confirmed_it_on_storage() {
+    let (worker, commit, root) = published();
+    // Every document is missing from the listing that is not confirmed.
+    listing(&root, 2, complete(&[]));
+    read_dies(&worker, 1);
+    let dead = listings(&worker).await[0].envelope_id.clone();
+    assert!(pending_listings(&worker).await.is_empty());
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!([]));
+    // The same listing read again: the same ID, sequence and position.
+    listing(&root, 2, complete(&["a", "b"]));
+    read_ok(&worker);
+    let read = listings(&worker).await;
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0].sequence, read[1].sequence);
+    assert_eq!(
+        pending_listings(&worker).await,
+        [read[1].envelope_id.clone()]
+    );
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    assert_eq!(resolved(&commit, &dead).await, (false, false));
+    assert_eq!(resolved(&commit, &read[1].envelope_id).await, (true, false));
+    // The worker dies after the write that confirms it, before the one that
+    // stamps the read.
+    listing(&root, 3, complete(&["a"]));
+    read_dies(&worker, 2);
+    assert_eq!(pending_listings(&worker).await.len(), 1);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a"]);
+    // The next listing follows it, and a document that is back is not deleted.
+    input(
+        &root,
+        json!({"epoch":4,"content":[[doc("b","r2","fixture document 1")]],"listing":complete(&["a","b"])}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    read_ok(&worker);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!([]));
+    fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
+    command(&commit, &["writer", "maintain"]);
+    let left: Vec<_> = listings(&worker)
+        .await
+        .into_iter()
+        .map(|e| e.envelope_id)
+        .collect();
+    assert!(
+        !left.contains(&dead),
+        "cleanup removes what nothing confirms"
+    );
+}
+
+/// A listing in two parts whose last part was not confirmed deletes nothing.
+/// Read again under the same listing ID, it takes its parts from its own chain,
+/// never the parts of the read that failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_takes_its_parts_from_its_chain_on_storage() {
+    let (worker, commit, root) = published();
+    let parts = |first: &[&str], last: &[&str]| {
+        json!([
+            {"last":false,"complete":false,"roots":first},
+            {"last":true,"complete":true,"roots":last},
+        ])
+    };
+    // The first part is put and not confirmed, then confirmed without the last.
+    listing(&root, 2, parts(&["a"], &[]));
+    read_dies(&worker, 1);
+    read_dies(&worker, 2);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"], "a partial listing");
+    listing(&root, 2, parts(&["b"], &["a"]));
+    read_ok(&worker);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!([]));
+    // A part that is published before the last one is read is still a part.
+    listing(&root, 3, parts(&["a"], &[]));
+    read_ok(&worker);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a"]);
+    settled(&commit, json!([]));
+    // A last part that does not follow the part before it, of its own listing
+    // and head, deletes nothing.
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let changes: [fn(&mut fyrr_core::envelope::ReconcilePayload); 3] = [
+        |part| part.part = 1,
+        |part| part.watermark += 1,
+        |part| part.listing_id.push('x'),
+    ];
+    for (epoch, change) in (4..).zip(changes) {
+        listing(&root, epoch, parts(&["a"], &[]));
+        read_ok(&worker);
+        let read = listings(&worker).await;
+        let [.., first, last] = &read[..] else {
+            unreachable!()
+        };
+        let mut first = first.clone();
+        let EnvelopePayload::Reconcile(payload) = &mut first.payload else {
+            unreachable!()
+        };
+        payload.root_ids = Vec::new();
+        change(payload);
+        store
+            .put(
+                &ns.clone()
+                    .join("envelopes")
+                    .join(format!("{}.json", first.envelope_id)),
+                write_contract(&first).into(),
+            )
+            .await
+            .unwrap();
+        publish(&commit);
+        assert_eq!(documents(&worker).await, ["a"], "listing {epoch}");
+        assert_eq!(resolved(&commit, &last.envelope_id).await, (true, false));
+        settled(&commit, json!([]));
+    }
+}
+
+/// A listing over the deletes of one publication stays pending until it has
+/// made them all: the publication records it as the newest applied link then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_over_a_group_deletes_everything_in_steps_on_storage() {
+    let (worker, commit, root) = published();
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("c","r1","fixture document 2"),doc("d","r1","fixture document 3")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    let text = std::fs::read_to_string(&commit).unwrap();
+    std::fs::write(
+        &commit,
+        text.replace(
+            "[reader]",
+            "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]",
+        ),
+    )
+    .unwrap();
+    listing(&root, 3, complete(&["a"]));
+    read_ok(&worker);
+    for _ in 0..4 {
+        publish(&commit);
+    }
+    assert_eq!(documents(&worker).await, ["a"]);
+    settled(&commit, json!([]));
+    let applied =
+        publication(&commit).await.1.chain_applied["incremental"][&SyncKind::Reconcile].clone();
+    assert_eq!(
+        Some(applied),
+        cursor_of(&worker, SyncKind::Reconcile)
+            .await
+            .last
+            .map(|last| last.id)
+    );
+}
+
+/// A confirmed listing over the age of an envelope is rejected and deletes
+/// nothing; the next read follows it and counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_confirmed_listing_rejected_for_its_age_deletes_nothing_on_storage() {
+    let (worker, commit, root) = published();
+    listing(&root, 2, complete(&[]));
+    read_ok(&worker);
+    let old = listings(&worker).await.pop().unwrap();
+    age(&worker, &old.envelope_id, 4).await;
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    assert_eq!(resolved(&commit, &old.envelope_id).await, (false, true));
+    settled(&commit, json!([]));
+    listing(&root, 3, complete(&["a"]));
+    read_ok(&worker);
+    let new = listings(&worker).await.pop().unwrap();
+    assert!(new.rejection_generation > old.rejection_generation);
+    assert_eq!(new.previous.as_ref(), Some(&old.envelope_id));
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a"]);
+    settled(&commit, json!([]));
+}
+
+/// Of two workers on one source one reads, and a late put of the one whose
+/// lease was taken over is never confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_late_listing_of_a_worker_that_lost_its_lease_deletes_nothing_on_storage() {
+    let (worker, commit, root) = published();
+    listing(&root, 2, complete(&["a", "b"]));
+    read_ok(&worker);
+    publish(&commit);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let old = fyrr_writer::sync_lease::CursorLease::acquire(
+        &loaded.config,
+        "incremental",
+        SyncKind::Reconcile,
+    )
+    .await
+    .unwrap();
+    let held = old.state().await.unwrap();
+    let busy = read(&worker);
+    assert!(!busy.status.success());
+    assert!(
+        String::from_utf8_lossy(&busy.stdout).contains("sync_busy"),
+        "{}",
+        String::from_utf8_lossy(&busy.stdout)
+    );
+    expire(&worker);
+    listing(&root, 3, complete(&["a", "b"]));
+    read_ok(&worker);
+    let late = put_listing(
+        &worker,
+        held.sequence + 1,
+        held.last.clone().map(|last| last.id),
+        held.lease.as_ref().unwrap().epoch,
+        &[],
+    )
+    .await;
+    let mut state = held;
+    state.last = Some(fyrr_core::connector::LastEnvelope {
+        sequence: state.sequence + 1,
+        id: late.clone(),
+    });
+    assert!(
+        old.write(state).await.is_err(),
+        "the worker that lost its lease confirms nothing"
+    );
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    assert_eq!(resolved(&commit, &late).await, (false, false));
+    settled(&commit, json!([]));
+}
+
+/// A cursor put back as it was before a listing that a publication applied
+/// does not reach it: the listings of its source wait, so that none deletes,
+/// and the content and the rest of the source go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_cursor_moved_back_deletes_nothing_on_storage() {
+    let (worker, commit, root) = published();
+    listing(&root, 2, complete(&["a", "b"]));
+    read_ok(&worker);
+    let before = cursor_of(&worker, SyncKind::Reconcile).await;
+    publish(&commit);
+    listing(&root, 3, complete(&["a", "b"]));
+    read_ok(&worker);
+    publish(&commit);
+    put_cursor(&worker, &before).await;
+    listing(&root, 4, complete(&[]));
+    // The first read can meet the ID of a listing of the cursor's later state.
+    if !read(&worker).status.success() {
+        read_ok(&worker);
+    }
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!(["incremental"]));
+    input(
+        &root,
+        json!({"epoch":5,"content":[[doc("c","r1","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b", "c"]);
+}
+
+/// A cursor that does not parse holds the listings of its source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_an_invalid_listing_cursor_holds_the_listings_of_its_source_on_storage() {
+    let (worker, commit, root) = published();
+    listing(&root, 2, complete(&[]));
+    read_ok(&worker);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let path = ns.join("cursors").join("incremental-reconcile.json");
+    let kept = store.get(&path).await.unwrap().bytes().await.unwrap();
+    store
+        .put(&path, kept.slice(..kept.len() / 2).into())
+        .await
+        .unwrap();
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!(["incremental"]));
+    let refused = read(&worker);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("cursor_invalid"));
+    store.put(&path, kept.into()).await.unwrap();
+    publish(&commit);
+    assert!(documents(&worker).await.is_empty());
+}
+
+/// A content chain that is broken, by its cursor or by an envelope that waits,
+/// holds no listing of its source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_broken_content_chain_holds_no_listing_on_storage() {
+    for waits in [false, true] {
+        let (worker, commit, root) = published();
+        let loaded = fyrr_core::config::load(&worker).unwrap();
+        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let path = if waits {
+            input(
+                &root,
+                json!({"epoch":2,"content":[[doc("c","r1","fixture document 2")]]}),
+            );
+            worker_sync(&worker, &["incremental", "--kind", "content"]);
+            let id = newest_content(&worker).await.envelope_id;
+            ns.join("envelopes").join(format!("{id}.json"))
+        } else {
+            ns.join("cursors").join("incremental-content.json")
+        };
+        store.put(&path, "{".into()).await.unwrap();
+        listing(&root, 3, complete(&["a"]));
+        read_ok(&worker);
+        publish(&commit);
+        assert_eq!(documents(&worker).await, ["a"]);
+        settled(&commit, json!(["incremental"]));
+    }
+}
+
+/// A lost cursor makes a new one that confirms what a publication applied: a
+/// listing confirmed by the lost one is never applied, and the next one is read
+/// from the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_lost_listing_cursor_reads_again_and_deletes_nothing_else_on_storage() {
+    let (worker, commit, root) = published();
+    // Lost before any publication applied a listing, after two lease
+    // generations put a first envelope.
+    listing(&root, 2, complete(&[]));
+    read_dies(&worker, 1);
+    read_ok(&worker);
+    let first = listings(&worker).await.pop().unwrap().envelope_id;
+    lose_cursor(&worker).await;
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!(["incremental"]));
+    listing(&root, 2, complete(&["a", "b"]));
+    for _ in 0..2 {
+        let met = read(&worker);
+        assert!(
+            String::from_utf8_lossy(&met.stdout).contains("immutable_object_conflict"),
+            "{}",
+            String::from_utf8_lossy(&met.stdout)
+        );
+    }
+    read_ok(&worker);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    assert_eq!(resolved(&commit, &first).await, (false, false));
+    settled(&commit, json!([]));
+    // Lost after one, with a listing that it confirmed and nothing applied.
+    listing(&root, 3, complete(&[]));
+    read_ok(&worker);
+    let second = listings(&worker).await.pop().unwrap().envelope_id;
+    let applied = cursor_of(&worker, SyncKind::Reconcile).await;
+    lose_cursor(&worker).await;
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!(["incremental"]));
+    listing(&root, 4, complete(&["a"]));
+    read_ok(&worker);
+    let new = cursor_of(&worker, SyncKind::Reconcile).await;
+    assert!(new.sequence > applied.sequence);
+    assert!(new.lease.unwrap().epoch > applied.lease.unwrap().epoch);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a"], "b is gone in the source");
+    assert_eq!(resolved(&commit, &second).await, (false, false));
+    settled(&commit, json!([]));
+}
+
+/// A listing cursor lost while the first publication of a listing is in flight
+/// is made again only once it is published: the new cursor confirms what that
+/// publication applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_lost_listing_cursor_waits_for_a_publication_in_flight_on_storage() {
+    use crate::dense_path::corrections::{RequestGate, proxied, proxy_at_boundary};
+    let (worker, commit, root) = published();
+    listing(&root, 2, complete(&["a", "b"]));
+    read_ok(&worker);
+    let (gate, hook) = RequestGate::new(|request, _, after| {
+        after && request.starts_with("PUT /local/") && request.contains("/publications/")
+    });
+    let (endpoint, proxy) = proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let paused = proxied(&commit, &endpoint);
+    let committer = std::thread::spawn(move || command(&paused, &["writer", "commit"]));
+    gate.entered();
+    lose_cursor(&worker).await;
+    listing(&root, 3, complete(&["a"]));
+    let refused = read(&worker);
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("committer_busy"),
+        "{}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    gate.release();
+    committer.join().unwrap();
+    drop(gate);
+    drop(proxy);
+    read_ok(&worker);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a"]);
+    settled(&commit, json!([]));
+}
+
+/// A listing cursor lost while the first publication of a listing is in flight
+/// for longer than its lease: the read that makes the cursor again takes the
+/// namespace lease, so that the publication does not land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_lost_listing_cursor_fences_a_publication_that_outlasts_its_lease_on_storage()
+{
+    use crate::dense_path::corrections::{RequestGate, proxied, proxy_at_boundary};
+    let (worker, commit, root) = published();
+    listing(&root, 2, complete(&["a", "b"]));
+    read_ok(&worker);
+    // The first write of the head takes the lease, the second publishes.
+    let writes = AtomicUsize::new(0);
+    let (gate, hook) = RequestGate::new(move |request, _, after| {
+        !after
+            && request.starts_with("PUT ")
+            && request.contains("/head.json")
+            && writes.fetch_add(1, Ordering::SeqCst) == 1
+    });
+    let (endpoint, proxy) = proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let paused = proxied(&commit, &endpoint);
+    let committer = std::thread::spawn(move || commit_at(&paused));
+    gate.entered();
+    fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
+    lose_cursor(&worker).await;
+    listing(&root, 3, complete(&["a"]));
+    read_ok(&worker);
+    gate.release();
+    assert!(!committer.join().unwrap().status.success());
+    drop(gate);
+    drop(proxy);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a"]);
+    settled(&commit, json!([]));
+}
+
+/// The cursor of a listing is read in place of a manifest: the commit of a
+/// partial listing, and the idle commit while its source is blocked, read no
+/// more cursors and manifests than before listings were chained. `writer
+/// status` reads no cursor of a listing that does not wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_adds_no_read_to_commit_and_status_on_storage() {
+    let (worker, commit, root) = published();
+    let chains =
+        |requests: &Requests| of(requests, "GET cursors") + of(requests, "GET publications");
+    let before = counted(&commit, status_at);
+    listing(
+        &root,
+        2,
+        json!([{"last":true,"complete":false,"roots":["a"]}]),
+    );
+    read_ok(&worker);
+    let partial = counted(&commit, commit_at);
+    assert!(of(&partial, "PUT publications") > 0, "{partial:?}");
+    assert_eq!(chains(&partial), 9, "{partial:?}");
+    let after = counted(&commit, status_at);
+    assert!(of(&before, "GET cursors") > 0, "{before:?}");
+    assert_eq!(of(&before, "GET cursors"), of(&after, "GET cursors"));
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    store
+        .delete(&ns.join("cursors").join("incremental-permissions.json"))
+        .await
+        .unwrap();
+    listing(&root, 3, complete(&["a"]));
+    read_ok(&worker);
+    let blocked = counted(&commit, commit_at);
+    assert_eq!(of(&blocked, "PUT publications"), 0, "{blocked:?}");
+    assert_eq!(chains(&blocked), 4, "{blocked:?}");
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+}
+
+/// Before the first content, listings of two sources wait: an idle commit reads
+/// one cursor for each, as it read one permissions cursor before listings were
+/// chained.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_waiting_listings_cost_one_cursor_read_each_on_storage() {
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, false, "listings", setup);
+    drop_other_sources(&worker).await;
+    add_source(&worker, "second");
+    listing(&root, 2, complete(&["a", "b"]));
+    for source in ["incremental", "second"] {
+        worker_sync(&worker, &[source, "--kind", "reconcile"]);
+    }
+    publish(&commit);
+    let idle = counted(&commit, commit_at);
+    assert_eq!(of(&idle, "GET envelopes"), 2, "{idle:?}");
+    assert_eq!(of(&idle, "GET cursors"), 2, "{idle:?}");
+    assert_eq!(of(&idle, "PUT head.json"), 0, "{idle:?}");
+    assert_eq!(pending_listings(&worker).await.len(), 2);
+    input(
+        &root,
+        json!({"epoch":4,"content":[[doc("a","r1","fixture document 0"),doc("b","r1","fixture document 1")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!([]));
+}
+
+/// A listing of an earlier release, which no cursor confirmed as a link, is
+/// never applied; cleanup removes it, and the next listing counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_of_an_earlier_release_deletes_nothing_on_storage() {
+    let (worker, commit, root) = published();
+    listing(&root, 2, complete(&["a", "b"]));
+    read_ok(&worker);
+    publish(&commit);
+    let state = cursor_of(&worker, SyncKind::Reconcile).await;
+    let old = put_listing(&worker, state.sequence + 1, None, 0, &[]).await;
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!([]));
+    listing(&root, 3, complete(&["a"]));
+    read_ok(&worker);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a"]);
+    age(&worker, &old, 4).await;
+    command(&commit, &["writer", "maintain"]);
+    assert!(
+        !listings(&worker).await.iter().any(|e| e.envelope_id == old),
+        "cleanup removes it"
+    );
+    // So is one whose cursor, of that release, names no link.
+    lose_cursor(&worker).await;
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let mut blank =
+        fyrr_writer::prepare::initial_cursor(&loaded.config, "incremental", SyncKind::Reconcile);
+    blank.sequence = state.sequence + 1;
+    put_cursor(&worker, &blank).await;
+    put_listing(&worker, state.sequence + 1, None, 0, &[]).await;
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a"]);
+}
+
+/// An unreadable listing that its cursor confirmed blocks the listings of its
+/// source, and no other source; a purge of the source deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_an_unreadable_listing_blocks_only_its_source_on_storage() {
+    let (worker, commit, root) = published();
+    listing(&root, 2, complete(&[]));
+    read_ok(&worker);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let id = listings(&worker).await.pop().unwrap().envelope_id;
+    let path = ns.join("envelopes").join(format!("{id}.json"));
+    let kept = store.get(&path).await.unwrap().bytes().await.unwrap();
+    store
+        .put(&path, kept.slice(..kept.len() / 2).into())
+        .await
+        .unwrap();
+    std::fs::write(root.join("sources/0.txt"), "fixture document 2").unwrap();
+    worker_sync(&worker, &["allowed", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b"]);
+    settled(&commit, json!(["incremental"]));
+    let others = source_rows(&worker, "allowed").await;
+    let row = roots(&others).iter().position(|id| id == "0.txt").unwrap();
+    assert_eq!(
+        fyrr_writer::apply::strings(&others, "searchable_text")
+            .unwrap()
+            .value(row),
+        "fixture document 2"
+    );
+    command(
+        &commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    publish(&commit);
+    settled(&commit, json!([]));
+    assert!(matches!(
+        store.get(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+}
+
+/// A listing read sees the content of its source that its cursor confirmed and
+/// no publication applied, and lists and reads nothing else of the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_read_sees_pending_content_and_lists_no_log_on_storage() {
+    let (worker, commit, root) = published();
+    listing(&root, 2, complete(&["a", "b"]));
+    read_ok(&worker);
+    publish(&commit);
+    listing(&root, 3, complete(&["a", "b"]));
+    let idle = counted(&worker, read);
+    assert!(
+        of(&idle, "GET cursors") > 0,
+        "the observer saw nothing: {idle:?}"
+    );
+    assert_eq!(of(&idle, "LIST envelopes"), 0, "{idle:?}");
+    assert_eq!(of(&idle, "GET envelopes"), 0, "{idle:?}");
+    publish(&commit);
+    // Two pages that wait, each a link of the content chain.
+    input(
+        &root,
+        json!({"epoch":4,"content":[[doc("c","r1","fixture document 2")],[doc("d","r1","fixture document 3")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    input(
+        &root,
+        json!({"epoch":5,"record_revisions":["c","d"],"listing":complete(&["a","b","c","d"])}),
+    );
+    let waiting = counted(&worker, read);
+    assert_eq!(of(&waiting, "LIST envelopes"), 0, "{waiting:?}");
+    let seen: Value =
+        serde_json::from_slice(&std::fs::read(root.join("revisions-seen.json")).unwrap()).unwrap();
+    for id in ["c", "d"] {
+        assert!(
+            seen["lookup"].to_string().contains("r1")
+                && seen["next"].to_string().contains(&format!("\"{id}\"")),
+            "the pending {id} is part of the view: {seen}"
+        );
+    }
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a", "b", "c", "d"]);
+}
+
+/// Members stay recovered from the log: a stale members cursor catches up with
+/// what the log holds, and two envelopes of one sequence are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_stale_members_cursor_catches_up_with_the_log_on_storage() {
+    let (worker, _, root) = published();
+    let stale = cursor_of(&worker, SyncKind::Members).await;
+    for epoch in 2..4 {
+        input(
+            &root,
+            json!({"epoch":epoch,"members":[{"users":[],"groups":[{"id":format!("g{epoch}"),"members":[]}]}]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "members"]);
+    }
+    let members = || async {
+        let mut found: Vec<_> = envelopes(&worker)
+            .await
+            .into_iter()
+            .map(|(_, e)| e)
+            .filter(|e| e.source_id == "incremental" && e.kind == SyncKind::Members)
+            .collect();
+        found.sort_by_key(|e| e.sequence);
+        found
+    };
+    put_cursor(&worker, &stale).await;
+    input(
+        &root,
+        json!({"epoch":4,"members":[{"users":[],"groups":[{"id":"g4","members":[]}]}]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "members"]);
+    let found = members().await;
+    let sequences: Vec<_> = found.iter().map(|e| e.sequence).collect();
+    assert_eq!(*sequences.last().unwrap(), stale.sequence + 3);
+    assert_eq!(
+        sequences.iter().collect::<BTreeSet<_>>().len(),
+        sequences.len()
+    );
+    let mut duplicate = found[0].clone();
+    duplicate.rejection_generation += 1;
+    duplicate.envelope_id = fyrr_core::envelope::leased_envelope_id(
+        &duplicate.namespace,
+        &duplicate.source_id,
+        duplicate.kind,
+        duplicate.sequence,
+        duplicate.rejection_generation,
+        duplicate.cursor.start.as_deref(),
+        duplicate.lease_generation,
+    );
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    store
+        .put(
+            &ns.join("envelopes")
+                .join(format!("{}.json", duplicate.envelope_id)),
+            write_contract(&duplicate).into(),
+        )
+        .await
+        .unwrap();
+    let conflict = worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--kind", "members"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stdout).contains("immutable_object_conflict"));
+}

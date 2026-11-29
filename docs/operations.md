@@ -245,13 +245,15 @@ and cursors; each step is idempotent, so an interrupted purge is run again.
 
 ### Blocked sources
 
-The content and the permission reads of a source each form a chain: its
-cursor names the newest envelope, each envelope names the one before, and the
-publication names the newest one it took: applied (`chain_applied`), or refused
-while it was applied, such as a revision conflict (`chain_resolved`). An envelope that no cursor confirmed
+The content, the permission reads and the listings of a source each form a
+chain: its cursor names the newest envelope, each envelope names the one
+before, and the publication names the newest one it took: applied
+(`chain_applied`), or refused while it was applied, such as a revision conflict
+(`chain_resolved`). An envelope that no cursor confirmed
 (a read that failed, or whose worker died before it wrote its cursor) is not on
-the chain and publishes none of its document changes: the next read redoes it,
-with no operator. The writes of the write API form a chain the same way
+the chain and publishes none of its document changes, and a listing deletes
+nothing: the next read redoes it, with no operator. A listing in parts takes
+them from its chain, so a part of a read that failed is none of them. The writes of the write API form a chain the same way
 (`cursors/_api-content.json`): a write whose process died before its cursor
 write publishes none of its document changes, and its client gets no answer
 and retries it. An attribute that such a write added to the schema is
@@ -263,13 +265,16 @@ by hand. When a chain from a cursor does not reach the one the publication
 took (an envelope of it was deleted), when the cursor is missing while the
 log holds envelopes it chained, or when the cursor does not parse, the
 committer blocks the source, whether its configuration lists the source or
-not: a broken content chain holds its content; a broken permissions chain
+not: a broken content chain holds its content (its listings are read and
+applied), a broken listing chain holds its listings, so that none deletes a
+document; a broken permissions chain
 holds its permissions, content and listings, so no revocation is skipped. The
 other sources go on.
 `fyrr writer status` lists it in `blocked_sources`, and the committer logs
 `telemetry chain=blocked source=SOURCE_ID kind=KIND`. `fyrr writer status`
 also lists a source that the configuration does not list when a chain of it
-is broken.
+is broken. A broken listing chain holds nothing, and is not listed, until a
+listing of its source waits.
 
 A lost content cursor (of a connector, or `cursors/_api-content.json`) heals
 itself: the next content read or write makes a new cursor, under the
@@ -283,6 +288,15 @@ was lost never publishes, and its client, which got `503 outcome_unknown` or
 no answer, must write it again. Until the next read or write, the source's
 content waits.
 
+A lost listing cursor heals itself the same way, at the next listing: what the
+lost cursor confirmed and no publication applied deletes nothing, and the new
+listing reads every document again. When it was lost before any listing of the
+source was applied, a read can meet an envelope of the lost cursor and fail
+with `immutable_object_conflict`: once for each lease generation that left a
+first envelope in the log. Each failed read takes the next generation, so the
+reads go on with no operator. While a publication is in flight the read fails
+with `committer_busy`; one that outlasts its lease does not land after it.
+
 A lost permissions cursor does not heal: a worker does not make a new one for
 a source whose chain is left, it fails the read with `permission_cursor_lost`
 and writes nothing, so the block holds however often it tries. Alert on a
@@ -294,21 +308,25 @@ reads its content and rights from the start. Putting back an older copy of a
 cursor is not supported and is not detected: the reads after the copy are
 lost, so their rights changes, revocations included, are published only when
 the connector reports them again, and when a publication already carries one
-of them the source stays blocked until it is purged.
+of them the source stays blocked until it is purged. A listing cursor put back
+never deletes a document: the listings after the copy do not count, a read
+after it can fail with `immutable_object_conflict` for each lease generation
+after the copy that left the next envelope, and the listings stay blocked when
+a publication already carries one of them.
 
 An envelope in the log that does not parse (corrupted or truncated on
 storage) blocks only the source whose chain names it: the committer and `fyrr
 writer status` walk every chain then, the walk that reaches it reports its
 source in `blocked_sources`, and the other sources go on. The committer logs
-`telemetry envelope=unreadable id=ID`, and the worker of that source fails
-until the envelope is put back or the source is purged; a purge deletes the
-unreadable envelopes that the source's chains name. Only content and
-permissions envelopes are chained: an unreadable envelope that no chain names,
-such as a members snapshot or a listing, could hide a revoke, so `fyrr writer
-commit` and `fyrr writer status` fail with `publication_invalid` for every
-source until it is put back. So does, for now, an unreadable content or
-permissions envelope that no cursor confirmed, which publishes nothing either
-way ([#399](https://github.com/fyrr-ai/fyrr/issues/399)).
+`telemetry envelope=unreadable id=ID`, and the worker of that source fails,
+except at a listing, until the envelope is put back or the source is purged; a
+purge deletes the unreadable envelopes that the source's chains name. Members envelopes are not
+chained: an unreadable envelope that no chain names, such as a members
+snapshot, could hide a revoke, so `fyrr writer commit` and `fyrr writer
+status` fail with `publication_invalid` for every source until it is put back.
+So does, for now, an unreadable envelope of another kind that no cursor
+confirmed, which publishes nothing either way
+([#399](https://github.com/fyrr-ai/fyrr/issues/399)).
 
 ## Upgrades
 

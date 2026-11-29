@@ -164,10 +164,19 @@ pub(super) fn idle_until(
     Ok(next_due(source, kind, &state))
 }
 
+fn content_bytes_of(payload: &fyrr_core::envelope::ContentPayload) -> u64 {
+    payload
+        .fragments
+        .iter()
+        .flat_map(|f| &f.files)
+        .map(|f| f.size_bytes)
+        .sum()
+}
+
 pub(super) struct Pending {
     pub(super) paths: Vec<Path>,
     /// Whether an envelope of the source, of any kind, is in the log and no
-    /// publication applied or rejected it.
+    /// publication applied or rejected it. A listing reads no log to tell.
     pub(super) source_pending: bool,
     pub(super) content_paths: Vec<Path>,
     pub(super) cursors: Vec<(u64, Option<String>)>,
@@ -213,12 +222,18 @@ impl Preparation<'_> {
             chains: &chains,
         };
         let (store, root) = fyrr_reader::storage::namespace_store(self.config)?;
-        // Always discover new envelopes; only immutable, fingerprinted bodies are reused.
-        let objects: Vec<_> = self.rt.block_on(
-            store
-                .list(Some(&root.clone().join("envelopes")))
-                .try_collect(),
-        )?;
+        // Always discover new envelopes; only immutable, fingerprinted bodies are
+        // reused. A listing needs none of them: its cursor holds what it needs of
+        // its own, and the chain of the content its provider sees is read by ID.
+        let objects: Vec<_> = if self.kind == SyncKind::Reconcile {
+            Vec::new()
+        } else {
+            self.rt.block_on(
+                store
+                    .list(Some(&root.clone().join("envelopes")))
+                    .try_collect(),
+            )?
+        };
         let mut content_count = 0;
         let mut content_bytes = 0;
         // The content of this source, decided once the chain its cursor
@@ -268,12 +283,7 @@ impl Preparation<'_> {
                 return Err(WriterError::EnvelopeNamespaceInvalid);
             }
             let bytes = match &envelope.payload {
-                EnvelopePayload::Content(payload) => payload
-                    .fragments
-                    .iter()
-                    .flat_map(|f| &f.files)
-                    .map(|f| f.size_bytes)
-                    .sum::<u64>(),
+                EnvelopePayload::Content(payload) => content_bytes_of(payload),
                 _ => 0,
             };
             if envelope.source_id == self.source.id && envelope.kind == SyncKind::Content {
@@ -301,11 +311,7 @@ impl Preparation<'_> {
                 && !crate::commit::chained(envelope.kind)
             {
                 durable_generation = durable_generation.max(envelope.rejection_generation);
-                if matches!(
-                    envelope.payload,
-                    EnvelopePayload::Permissions(_) | EnvelopePayload::Members(_)
-                ) && crate::apply::complete_read(&envelope)
-                {
+                if crate::apply::complete_read(&envelope) {
                     completed_generation = completed_generation.max(envelope.rejection_generation);
                 }
                 if let EnvelopePayload::Members(part) = &envelope.payload
@@ -329,15 +335,20 @@ impl Preparation<'_> {
         }
         // Content of this source counts only on the chain from its cursor: an
         // envelope that no cursor write confirmed never publishes.
-        if own_content.iter().any(|(.., resolved)| !resolved) {
+        if self.kind == SyncKind::Reconcile || own_content.iter().any(|(.., resolved)| !resolved) {
+            let listing = self.kind == SyncKind::Reconcile;
             let state = if self.kind == SyncKind::Content {
                 Some(self.rt.block_on(self.lease.state())?)
             } else {
-                self.rt.block_on(crate::sync_lease::CursorLease::peek(
+                match self.rt.block_on(crate::sync_lease::CursorLease::peek(
                     self.config,
                     &self.source.id,
                     SyncKind::Content,
-                ))?
+                )) {
+                    // A broken content chain holds its content, not a listing.
+                    Err(WriterError::CursorInvalid) if listing => None,
+                    state => state?,
+                }
             };
             let links: BTreeMap<_, _> = own_content
                 .iter()
@@ -346,50 +357,41 @@ impl Preparation<'_> {
             let mut on_chain = std::collections::BTreeSet::new();
             let mut next = state.and_then(|state| state.last).map(|last| last.id);
             while let Some(id) = next.take() {
-                if !on_chain.insert(id.clone()) {
+                // Nothing before one that a publication applied is pending.
+                if published.applied(&id) || !on_chain.insert(id.clone()) {
                     break;
                 }
                 if let Some(previous) = links.get(&id) {
                     next.clone_from(previous);
                     continue;
                 }
-                // A link the cursor confirmed after the listing is read by ID,
-                // as the committer reads it.
+                // A link that no listing showed is read by ID, as the committer
+                // reads it, unless this command read it before.
                 let path = root.clone().join("envelopes").join(format!("{id}.json"));
-                let bytes = match self.rt.block_on(async {
-                    object_store::ObjectStoreExt::get(store.as_ref(), &path)
-                        .await?
-                        .bytes()
-                        .await
-                }) {
-                    Ok(bytes) => bytes,
-                    Err(object_store::Error::NotFound { .. }) => break,
-                    Err(_) => return Err(WriterError::StorageUnavailable),
+                let cached: Option<(String, PreparedEnvelope)> =
+                    index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
+                let envelope = match cached {
+                    Some((_, envelope)) => envelope,
+                    None => match self.rt.block_on(crate::commit::stored_link(
+                        store.as_ref(),
+                        &root,
+                        &id,
+                    )) {
+                        Ok(Some(envelope)) => envelope,
+                        Ok(None) => break,
+                        Err(WriterError::PublicationInvalid) if listing => break,
+                        Err(error) => return Err(error),
+                    },
                 };
-                let envelope: PreparedEnvelope = fyrr_core::parse_contract(&bytes)
-                    .map_err(|_| WriterError::PublicationInvalid)?;
-                if envelope.envelope_id != id
-                    || matches!(
-                        crate::commit::classify(&envelope, &facts),
-                        crate::commit::State::Applied | crate::commit::State::Rejected
-                    )
-                {
-                    break;
-                }
                 let EnvelopePayload::Content(payload) = &envelope.payload else {
                     break;
                 };
                 own_content.push((
                     path,
-                    id,
+                    id.clone(),
                     envelope.previous.clone(),
-                    payload
-                        .fragments
-                        .iter()
-                        .flat_map(|f| &f.files)
-                        .map(|f| f.size_bytes)
-                        .sum::<u64>(),
-                    false,
+                    content_bytes_of(payload),
+                    published.contains(&id),
                 ));
                 next = envelope.previous;
             }
