@@ -769,18 +769,19 @@ pub async fn open_version(
     version: u64,
     shared: Option<(
         Arc<lance::session::Session>,
-        Arc<crate::mirror::MirrorStore>,
+        Option<Arc<crate::mirror::MirrorStore>>,
     )>,
 ) -> lance::Result<Dataset> {
-    let wrapper = shared
-        .as_ref()
-        .map(|(_, mirror)| mirror.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>);
+    let (session, mirror) = shared.unzip();
+    let wrapper = mirror
+        .flatten()
+        .map(|mirror| mirror as Arc<dyn lance_io::object_store::WrappingObjectStore>);
     let mut builder = DatasetBuilder::from_uri(uri)
         .with_store_params(native_store_params(wrapper))
         .with_storage_options(options.into_map().into_iter().collect())
         .with_version(version);
-    if let Some((session, _)) = &shared {
-        builder = builder.with_session(session.clone());
+    if let Some(session) = session {
+        builder = builder.with_session(session);
     }
     builder.load().await
 }
@@ -873,9 +874,53 @@ pub fn directory_published(
             .any(|i| i.kind == fyrr_core::identity::IdentityInputKind::Directory)
 }
 
+/// The Lance session of each namespace this process writes, by dataset URI,
+/// least recently used first, with the incarnation it belongs to. Lance keys
+/// index metadata by dataset URI and version, which a namespace created again
+/// at the same URI reuses for other rows, so a session never serves another
+/// incarnation.
+type HeldSession = (String, String, Arc<lance::session::Session>);
+static SESSIONS: std::sync::Mutex<Vec<HeldSession>> = std::sync::Mutex::new(Vec::new());
+const SESSIONS_MAX: usize = 4;
+const SESSION_INDEX_BYTES: usize = 32 * 1024 * 1024;
+const SESSION_METADATA_BYTES: usize = 16 * 1024 * 1024;
+
+/// The session that every open and commit of `incarnation` at `uri` shares.
+/// The indexes it caches hold I/O tasks of the runtime that opened them, so a
+/// process that drops its runtime opens with [`pinned_with`] instead.
+pub fn session(uri: &str, incarnation: &str) -> Result<Arc<lance::session::Session>, StorageError> {
+    let mut held = SESSIONS
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    let at = held.iter().position(|(held, ..)| held == uri);
+    let session = match at.map(|at| held.remove(at)) {
+        Some((_, of, session)) if of == incarnation => session,
+        _ => Arc::new(lance::session::Session::new(
+            SESSION_INDEX_BYTES,
+            SESSION_METADATA_BYTES,
+            Arc::default(),
+        )),
+    };
+    if held.len() >= SESSIONS_MAX {
+        held.remove(0);
+    }
+    held.push((uri.to_owned(), incarnation.to_owned(), session.clone()));
+    Ok(session)
+}
+
 pub async fn pinned(
     config: &Config,
     head: &fyrr_core::publication::ServingHead,
+) -> Result<Dataset, StorageError> {
+    let session = session(&dataset_uri(config), &head.incarnation)?;
+    pinned_with(config, head, Some(session)).await
+}
+
+/// [`pinned`] with `session`, or with one of its own.
+pub async fn pinned_with(
+    config: &Config,
+    head: &fyrr_core::publication::ServingHead,
+    session: Option<Arc<lance::session::Session>>,
 ) -> Result<Dataset, StorageError> {
     open_version(
         &dataset_uri(config),
@@ -887,7 +932,7 @@ pub async fn pinned(
             .as_ref()
             .ok_or(StorageError::PublicationUnavailable)?
             .lance_version,
-        None,
+        session.map(|session| (session, None)),
     )
     .await
     .map_err(|_| StorageError::StorageUnavailable)

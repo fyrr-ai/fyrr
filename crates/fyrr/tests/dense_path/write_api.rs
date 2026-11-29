@@ -371,7 +371,7 @@ pub(super) async fn stored(config: &Path, filter: &str) -> arrow_array::RecordBa
         .await
         .unwrap()
         .unwrap();
-    let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
+    let dataset = fyrr_reader::storage::pinned_with(&loaded.config, &head, None)
         .await
         .unwrap();
     dataset
@@ -1404,6 +1404,131 @@ async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() 
     assert!(published(&own).await);
     assert_eq!(stored(&own, "root_id = 'd2'").await.num_rows(), 1);
     assert_eq!(stored(&own, "root_id = 'd1'").await.num_rows(), 0);
+}
+
+/// A writer service writes a namespace that was deleted and created again at
+/// the same URI, with other rows at the same Lance versions, as if it had never
+/// seen the old one: its Lance session belongs to one incarnation. First the
+/// service replaces the namespace itself, then another service does, so that no
+/// commit of its own refreshed what the session holds of those versions. The
+/// session also survives a commit that failed before its publication and the
+/// versions that another process published meanwhile.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_versions_on_storage()
+{
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const WRITES: usize = 4;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    // Maintenance in its own time would shift the versions.
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace(
+            "[writer.serve.admin]",
+            "[writer.serve]\nmaintenance=false\n[writer.serve.admin]",
+        )
+        // A namespace that was deleted is created again once the deleter's lease is over.
+        .replace("coalescing_timer", "lease_ttl='15s'\ncoalescing_timer");
+    let texts: Vec<String> = (0..6).map(|n| format!("entry {n}")).collect();
+    embed(&root, &texts.iter().map(String::as_str).collect::<Vec<_>>());
+    let (refuse, stop) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let hook = {
+        let refuse = refuse.clone();
+        Arc::new(move |request: &str, _: &[u8], after: bool| {
+            !after
+                && request.starts_with("PUT ")
+                && request.contains("/shop-again/publications/")
+                && refuse.swap(false, Ordering::SeqCst)
+        })
+    };
+    let (observed, _observer) =
+        super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    let service = root.join("service.toml");
+    std::fs::write(
+        &service,
+        text.replace(&endpoint, &observed)
+            .replace("coalescing_timer='10m'", "coalescing_timer='1s'"),
+    )
+    .unwrap();
+    let writer = Writer::start(&service, &root, address).await;
+    let (other, elsewhere) = (root.join("other.toml"), free_address());
+    std::fs::write(
+        &other,
+        text.replace(&address.to_string(), &elsewhere.to_string()),
+    )
+    .unwrap();
+    let logs = root.join("other");
+    std::fs::create_dir(&logs).unwrap();
+    let replacing = Writer::start(&other, &logs, elsewhere).await;
+    let name = "shop-again";
+    let own = root.join("again.toml");
+    std::fs::write(
+        &own,
+        text.replace("name = \"dense-fixture\"", &format!("name = \"{name}\"")),
+    )
+    .unwrap();
+    let write = async |writer: &Writer, ids: &[String]| {
+        let upserts: Vec<_> = ids
+            .iter()
+            .zip(&texts)
+            .map(|(id, text)| json!({"id": id, "text": text}))
+            .collect();
+        assert_eq!(
+            writer
+                .post(WRITE_KEY, name, &json!({"upserts": upserts}))
+                .await,
+            (200, json!({"upserted": ids.len(), "deleted": 0})),
+            "{ids:?}"
+        );
+        for id in ids {
+            let rows = stored(&own, &format!("root_id = '{id}'")).await;
+            assert_eq!(rows.num_rows(), 1, "{id}");
+        }
+    };
+    let mut versions = Vec::new();
+    for (incarnation, writer) in [&writer, &writer, &replacing].into_iter().enumerate() {
+        if incarnation > 0 {
+            assert_eq!(
+                writer.delete(ADMIN_KEY, name).await,
+                (200, json!({"deleted": true}))
+            );
+        }
+        for n in 0..WRITES {
+            // A later incarnation's documents have other ids and come more at a
+            // time; each write replaces those of the one before, which it finds
+            // through the indexes.
+            let ids: Vec<_> = (n.saturating_sub(1)..=n)
+                .flat_map(|n| (0..=incarnation).map(move |row| format!("i{incarnation}-{n}-{row}")))
+                .collect();
+            write(writer, &ids).await;
+        }
+        versions.push(super::coordination::publication(&own).await.1.lance_version);
+        success(&own, &["writer", "verify"]);
+    }
+    write(&writer, &["i2-3-0".into()]).await;
+    success(&own, &["writer", "verify"]);
+    let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    assert!(!log.contains("duplicate_changed_rows"), "{log}");
+    assert_eq!(versions, [versions[0]; 3], "the versions are used again");
+
+    refuse.store(true, Ordering::SeqCst);
+    write(&writer, &["after-a-failed-commit".into()]).await;
+    assert!(!refuse.load(Ordering::SeqCst), "no publication was refused");
+    for command in ["maintain", "rollback"] {
+        success(&own, &["writer", command]);
+        write(&writer, &[format!("after-{command}")]).await;
+        success(&own, &["writer", "verify"]);
+    }
+    stop.store(true, Ordering::SeqCst);
+    drop((writer, replacing));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A patch that changes the text brings the vector of the new text, and a

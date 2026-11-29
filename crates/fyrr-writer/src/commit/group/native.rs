@@ -154,7 +154,7 @@ impl<'a> ContentWork<'a> {
         let config = self.config;
         let lease = self.lease;
         let uri = dataset_uri(config);
-        lease.head().await?;
+        let head = lease.head().await?;
         // A failed first bulk has no serving version to Restore. Overwrite
         // from its latest version explicitly discards all unpublished rows.
         let before = {
@@ -224,7 +224,7 @@ impl<'a> ContentWork<'a> {
                     Some(before),
                     Some(store_params(config)?),
                     None,
-                    Arc::new(lance::session::Session::default()),
+                    fyrr_reader::storage::session(&uri, &head.incarnation)?,
                     false,
                 ),
                 WriterError::StorageUnavailable,

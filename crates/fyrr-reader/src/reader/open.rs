@@ -319,7 +319,7 @@ impl PreparedReader {
             manifest.lance_version,
             Some((
                 Arc::new(lance::session::Session::new(0, 0, Arc::default())),
-                mirror.clone(),
+                Some(mirror.clone()),
             )),
         )
         .await
@@ -379,7 +379,7 @@ impl PreparedReader {
                 &dataset_uri(config),
                 options,
                 manifest.lance_version,
-                Some((native_session.session.clone(), mirror.clone())),
+                Some((native_session.session.clone(), Some(mirror.clone()))),
             )
             .await
             .map_err(|_| StorageUnavailable)?,
