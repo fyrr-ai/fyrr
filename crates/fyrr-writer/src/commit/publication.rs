@@ -4,8 +4,15 @@ use lance::index::DatasetIndexInternalExt;
 use lance::table::format::IndexMetadata;
 use lance_index::metrics::NoOpMetricsCollector;
 
-/// The chained envelopes a commit took, by source, kind and ID, in sequence order.
-pub(crate) type ChainTaken = Vec<(String, SyncKind, String)>;
+/// The chained envelopes a commit took.
+#[derive(Default)]
+pub(crate) struct ChainTaken {
+    /// By source, kind and ID, in sequence order.
+    pub(crate) links: Vec<(String, SyncKind, String)>,
+    /// It took writes of the API, which are on no chain and follow the last one
+    /// that was.
+    pub(crate) direct: bool,
+}
 
 /// Publish native work through the same immutable manifest and fenced head CAS.
 /// `carry` holds the options of the indexes that stand as they were built: the
@@ -249,7 +256,7 @@ pub(crate) async fn write_manifest(
         .as_ref()
         .map(|m| (m.chain_applied.clone(), m.chain_resolved.clone()))
         .unwrap_or_default();
-    for (source, kind, id) in chained {
+    for (source, kind, id) in chained.links {
         if head.rejected_envelope_ids.contains(&id) {
             chain_resolved.entry(source).or_default().insert(kind, id);
             continue;
@@ -260,6 +267,10 @@ pub(crate) async fn write_manifest(
         chain_applied.entry(source).or_default().insert(kind, id);
     }
     chain_resolved.retain(|_, kinds| !kinds.is_empty());
+    if chained.direct {
+        chain_applied.remove(fyrr_core::connector::API_SOURCE_ID);
+        chain_resolved.remove(fyrr_core::connector::API_SOURCE_ID);
+    }
     let manifest = ContentManifest {
         schema_version: MANIFEST_CONTRACT_VERSION,
         namespace: config.namespace.name.clone(),

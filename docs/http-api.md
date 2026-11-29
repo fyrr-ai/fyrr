@@ -158,25 +158,26 @@ While the namespace is frozen it stays readable, and:
   still work.
 
 The switch is a new policy generation published under the namespace lease. A
-writer judges it against the published head when an envelope is about to become
-durable, not only when its request arrived, so a request that was accepted
-before the switch but had not written its envelope yet is refused too. An
-envelope that was durable before the switch is still committed, also after it.
-The committer holds the namespace lease while it publishes, so a switch made
-then answers `503 busy` and is repeated. `PATCH` and `DELETE` of a namespace answer
-errors as the [write route](#write-documents) does, `{"error":"<code>"}`.
+document write is judged under that lease, as it is published: one that was
+accepted before the switch and not published is refused too, and once the switch
+is answered no document write is published. The committer holds the namespace
+lease while it publishes, so a switch made then answers `503 busy` and is
+repeated. `PATCH` and `DELETE` of a namespace answer errors as the
+[write route](#write-documents) does, `{"error":"<code>"}`.
 
-The check and the write of an envelope are not atomic with the switch: a
-request whose check ran before the switch was published can still write its
-envelope after it, and the committer publishes it, as a request that came
-before the switch. So the answer of the switch does not mean that the namespace
-is quiet, and freezing does not make it so: permission and member syncs and
+A connector sync is judged against the published head when its envelope is about
+to become durable, not only when it started. An envelope that was durable before
+the switch is still committed, also after it. The check and the write of an
+envelope are not atomic with the switch: a sync whose check ran before the switch
+was published can still write its envelope after it, and the committer publishes
+it. So the answer of the switch does not mean that the namespace of a connector
+is quiet, and freezing makes no namespace so: permission and member syncs and
 maintenance go on publishing.
 
 A copy does not need it to be: [`fyrr writer namespace copy`](operations.md#backup-and-copy)
 copies the one published version that the head names when it starts, whatever
-is published meanwhile. For that version to hold every content write accepted
-before the switch, wait until `writer.commit.lease_ttl` has passed (the longest
+is published meanwhile. For that version to hold all content that connectors
+read before the switch, wait until `writer.commit.lease_ttl` has passed (the longest
 a writer holds its cursor lease without renewing it) and then until `fyrr
 writer status` shows no pending envelopes, and copy. To stop every change, stop
 the writers too.
@@ -798,10 +799,16 @@ vectors makes 0 embedding calls and needs no `[embedding]` table. The profile `s
 that is created. The committer looks at a namespace besides the configured one
 only while a request for it waits for its publication, so the namespaces that a
 process has written cost an idle process nothing; the configured namespace is
-looked at on every coalescing period as before. The writer keeps the history
-evidence of the 16 namespaces it published to most recently. A restart forgets
-which namespaces had an envelope waiting: an envelope whose request ended
-without an answer is published with the next request for its namespace.
+looked at on every coalescing period. The writer keeps the history
+evidence of the 16 namespaces it published to most recently.
+
+The process that takes a request publishes it. The requests for a namespace that
+wait at once share one publication, in the order they came to the committer, up
+to `writer.commit.group_max_rows` and `group_max_bytes`. While another process
+holds the lease of the namespace (its maintenance, a restore, another writer), a
+request waits up to 10 minutes for it and is then `503 busy`, with nothing
+written. Two processes that write one namespace through the API take turns on the
+lease.
 
 The namespace is created by the first request, with its settings, and a
 request with only `settings` creates it. A row is one record: its text is at
@@ -915,16 +922,25 @@ replaces the stored one; nothing is embedded. A `vector` without the text is
 the old text: it is `400 text_not_patchable` where an
 [`[embedding]`](configuration.md#embedding) provider is configured and
 `400 embedding_not_configured` where none is. A patch keeps the stored vectors of the vector attributes, and brings none: a vector attribute in a patch is `400 vector_not_patchable`, and the `string` attribute a vector attribute is embedded from is `400 text_not_patchable`, because the stored vector would then disagree with it. Replace the document with an upsert instead. A body over `writer.envelope_max_bytes` or with more rows than
-`writer.envelope_max_rows` is `413`; the body is counted as it arrives. A
-request holds one envelope: more than `writer.commit.group_max_rows` records
+`writer.envelope_max_rows` is `413`; the body is counted as it arrives. More than `writer.commit.group_max_rows` records
 or `group_max_bytes` is `413 request_too_large`.
 
 A request is published whole or refused whole. The answer comes after the
-publication that holds it is the served head. An answer `503 outcome_unknown`
-or `503 unavailable` says nothing about the outcome: the request may still be
-published, and repeating it upserts and deletes the same documents again. Requests
-are applied in the order they are published, the last one wins: a repeat can
-overwrite a later change to the same IDs. A
+publication that holds it is the served head, and nothing of a request is kept
+for later: one whose writer dies before that publication was never made, and the
+client, which got no answer, repeats it. An answer `503 outcome_unknown` or
+`503 unavailable`, a timeout or a lost connection says nothing about the outcome:
+the request was published whole, or it was not and will not be, except that one
+whose publication was under way can still appear. `503 busy` says that nothing
+was written.
+
+Repeating a request upserts and deletes the same documents again and leaves the
+same documents as sending it once. Requests are applied in the order they are
+published, the last one wins: a repeat can overwrite a later change to the same
+IDs, and evaluates `delete_where` and `patch_where` against newer documents. A
+client that cannot accept that sends [conditions](#conditions), which are tested
+against what is stored when the repeat is applied. The shipped clients never
+repeat such a write by themselves. A
 request that was answered `200` is never refused later. A key revoked after a
 request was accepted does not cancel it.
 
@@ -941,4 +957,4 @@ request was accepted does not cancel it.
 | `namespace_read_only`, `namespace_settings_fixed`, `namespace_not_writable`, `namespace_not_empty`, `namespace_changed`, `rejected` | `409` | The namespace is [frozen](#freezing-a-namespace), has other settings, takes its documents from connectors, is to be created over envelopes that a deleted namespace left, was replaced by another while the request was prepared, or the committer refused the request (nothing of it is applied). |
 | `namespace_layout_old`, `storage_root_old` | `409` | The namespace or the local storage root was written under an older contract major; recreate it ([upgrades](operations.md#upgrades)). Not retried: no `Retry-After`. |
 | `attribute_type_change_refused`, `attribute_removal_refused`, `namespace_not_published` | `409` | The settings give an attribute of the namespace another type, or remove it, or change the schema of a namespace that has no publication yet. |
-| `busy`, `unavailable`, `outcome_unknown` | `503` | The writer is busy, storage or the published keys cannot be read, or the answer did not come within 10 minutes; `Retry-After` is 1. |
+| `busy`, `unavailable`, `outcome_unknown` | `503` | The writer is busy, storage or the published keys cannot be read, or the answer did not come within 10 minutes: `busy` when the request was withdrawn, with nothing written, and `outcome_unknown` when its publication had begun; `Retry-After` is 1. |

@@ -41,6 +41,8 @@ fyrr-core = { workspace = true, features = ["test-clock"] }
 syn = { version = "=3.0.10", features = ["full", "visit"] }
 proc-macro2 = "1"
 async-trait.workspace = true
+# `tokio::time::pause` for the test of the write API's deadline.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

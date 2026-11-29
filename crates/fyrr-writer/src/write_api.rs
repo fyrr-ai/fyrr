@@ -1,9 +1,9 @@
 //! `POST /v1/namespaces/{namespace}/documents`: upserts, patches and deletes of one
-//! request become one prepared envelope, which the committer publishes at once;
-//! the answer is sent when the served head holds it or has refused it.
+//! request become one write, which the committer of the process publishes at
+//! once; the answer is sent when the served head holds it or has refused it.
+use crate::commit::Write;
 use crate::embedding::WriterEmbedding;
 use crate::prepare::ContentChange;
-use crate::sync_lease::CursorLease;
 use crate::{Result, WriterError};
 use arrow_array::ArrayRef;
 use axum::{
@@ -19,12 +19,9 @@ use fyrr_core::config::{
     ApiKeyRole, Config, PermissionsMode, SourceConfig, SourceIntervals, is_api_key_secret,
     is_namespace_name, prefix_allows,
 };
-use fyrr_core::connector::{
-    API_SOURCE_ID, BatchBody, CONNECTOR_CONTRACT_VERSION, ChangeOp, ConnectorBatch, CursorStep,
-    DocumentChange, DocumentMetadata, Section, SyncKind,
-};
+use fyrr_core::connector::{API_SOURCE_ID, ChangeOp, DocumentChange, DocumentMetadata, Section};
 use fyrr_core::envelope::{
-    BaseHead, DocumentIntent, DocumentPatch, EnvelopeDocument, FilterPatch, FilterWrites,
+    DocumentIntent, DocumentPatch, EnvelopeDocument, EnvelopePayload, FilterPatch, FilterWrites,
 };
 use fyrr_core::http_api::WriteResponse;
 use fyrr_core::identity::ApiKeysArtifact;
@@ -36,7 +33,8 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard, Semaphore, watch};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 
 mod execute;
 mod parse;
@@ -61,57 +59,6 @@ const SETTINGS_MAX_BYTES: usize = 64 << 10;
 /// Requests the write API holds at once, waiting for their turn or their answer.
 const IN_FLIGHT: usize = 8;
 
-/// The committer's side of the API: a request wakes a round, and each round's
-/// end is counted. The namespaces whose requests wait for their publication
-/// are the ones a round commits besides the configured one; each has a request
-/// in flight, so they are never more than `IN_FLIGHT`, and a namespace with
-/// nothing to publish is not looked at.
-// shortcut: a restart forgets which namespaces had an envelope waiting, and an
-// envelope whose request gave up waits for the next request of its namespace;
-// list the envelopes of the namespaces at startup if that must not be.
-#[derive(Debug)]
-pub(crate) struct Commits {
-    pub(crate) requested: Notify,
-    pub(crate) done: watch::Sender<u64>,
-    waiting: std::sync::Mutex<BTreeMap<String, usize>>,
-}
-impl Commits {
-    pub(crate) fn new() -> Self {
-        Self {
-            requested: Notify::new(),
-            done: watch::channel(0).0,
-            waiting: std::sync::Mutex::default(),
-        }
-    }
-    /// The namespaces with a request that waits for its publication.
-    pub(crate) fn waiting(&self) -> Vec<String> {
-        self.waiting
-            .lock()
-            .map(|waiting| waiting.keys().cloned().collect())
-            .unwrap_or_default()
-    }
-    fn wait(&self, name: &str) -> Waiting<'_> {
-        if let Ok(mut waiting) = self.waiting.lock() {
-            *waiting.entry(name.to_owned()).or_default() += 1;
-        }
-        Waiting(self, name.to_owned())
-    }
-}
-/// A request that waits for its publication, until it is answered or gives up.
-struct Waiting<'a>(&'a Commits, String);
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut waiting) = self.0.waiting.lock()
-            && let Some(count) = waiting.get_mut(&self.1)
-        {
-            *count -= 1;
-            if *count == 0 {
-                waiting.remove(&self.1);
-            }
-        }
-    }
-}
-
 /// The configuration of the namespace `name`: the process's, which holds the
 /// defaults of a namespace that is created.
 pub(crate) fn named(config: &Config, name: &str) -> Config {
@@ -122,24 +69,26 @@ pub(crate) fn named(config: &Config, name: &str) -> Config {
 
 #[derive(Debug)]
 pub(crate) struct WriteApi {
-    pub(crate) commits: Arc<Commits>,
-    /// One request receives its body and prepares its envelope at a time, so
-    /// that one body is in memory and the source's sequence is single.
+    /// To the committer. It holds a write of each request in flight at most.
+    queue: UnboundedSender<Write>,
+    /// One request receives its body and writes its rows at a time, so that one
+    /// body is in memory.
     slot: Arc<Mutex<()>>,
     /// Its own capacity: a request that waits for its answer for minutes does
     /// not take the listener's, which SCIM and administration share.
     capacity: Arc<Semaphore>,
 }
 impl WriteApi {
-    pub(crate) fn new(commits: Arc<Commits>) -> Self {
+    pub(crate) fn new(queue: UnboundedSender<Write>) -> Self {
         Self {
-            commits,
+            queue,
             slot: Arc::new(Mutex::new(())),
             capacity: Arc::new(Semaphore::new(IN_FLIGHT)),
         }
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ApiError(pub(crate) u16, pub(crate) &'static str);
 impl ApiError {
     pub(crate) fn response(self) -> Response {
@@ -216,7 +165,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         return Err(ApiError(405, "method_not_allowed"));
     }
     // The key is checked as the request arrives; a key revoked afterwards does
-    // not cancel an envelope that was already accepted.
+    // not cancel a write that was already accepted.
     let admin = authorize(config, namespace, request.headers()).await?;
     let permit = api
         .capacity
@@ -273,12 +222,12 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     {
         return Err(ApiError(403, "forbidden"));
     }
-    // The work outlives a caller that goes away: an envelope that was begun is
+    // The work outlives a caller that goes away: a write that was begun is
     // finished, and the capacity is held until then.
-    let (config, commits) = (config.clone(), api.commits.clone());
+    let (config, queue) = (config.clone(), api.queue.clone());
     let done = tokio::spawn(async move {
         let _permit = permit;
-        execute(&config, &commits, body, slot).await
+        execute(&config, &queue, body, slot).await
     })
     .await
     .map_err(|_| ApiError(503, "unavailable"))??;

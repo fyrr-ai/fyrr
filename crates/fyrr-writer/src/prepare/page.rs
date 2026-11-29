@@ -23,6 +23,63 @@ pub(super) async fn content_page(
     let (lease_generation, previous) = link(state);
     let envelope_path = root.clone().join("envelopes").join(format!("{id}.json"));
     lease.state().await?;
+    let payload = stage(
+        config,
+        source,
+        changes,
+        &base_head,
+        cache,
+        permission_stream,
+        attributes,
+    )
+    .await?;
+    let quarantined_count = payload.quarantined.len() as u64;
+    fyrr_reader::storage::persist_native_files(
+        config,
+        payload
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter().cloned())
+            .collect(),
+    )
+    .await?;
+    let envelope = PreparedEnvelope {
+        schema_version: ENVELOPE_CONTRACT_VERSION,
+        envelope_id: id,
+        namespace: config.namespace.name.clone(),
+        source_id: source.id.clone(),
+        kind: SyncKind::Content,
+        sequence,
+        rejection_generation: state.rejection_generation,
+        cursor: batch.cursor.clone(),
+        advances_cursor,
+        base_head,
+        created_at: fyrr_core::clock::now(),
+        lease_generation,
+        previous,
+        payload: EnvelopePayload::Content(payload),
+    };
+    lease.state().await?;
+    lease.persist_observed().await?;
+    crate::commit::ensure_writable(config, SyncKind::Content).await?;
+    put_immutable(store.as_ref(), &envelope_path, &envelope).await?;
+    record(state, &envelope);
+    lease.write(state.clone()).await?;
+    Ok(quarantined_count)
+}
+
+/// Embeds the rows of `changes` and writes them as data files that no version
+/// of the table names yet.
+pub(super) async fn stage(
+    config: &Config,
+    source: &fyrr_core::config::SourceConfig,
+    changes: Vec<ContentChange>,
+    base_head: &Option<BaseHead>,
+    cache: &mut WriterEmbedding,
+    permission_stream: bool,
+    attributes: &[(String, ArrayRef)],
+) -> Result<ContentPayload> {
+    let (store, root) = namespace_store(config)?;
     for change in &changes {
         let ContentChange::Write(change, _) = change else {
             continue;
@@ -71,7 +128,7 @@ pub(super) async fn content_page(
         source,
         store: &store,
         root: &root,
-        base_head: &base_head,
+        base_head,
         permission_stream,
         attributes,
     };
@@ -80,49 +137,15 @@ pub(super) async fn content_page(
         rows.append(&page, change, &mut embedded)?;
     }
     let fragments = rows.columns.fragments(&page).await?;
-    let quarantined_count = rows.quarantined.len() as u64;
-    let envelope = PreparedEnvelope {
-        schema_version: ENVELOPE_CONTRACT_VERSION,
-        envelope_id: id,
-        namespace: config.namespace.name.clone(),
-        source_id: source.id.clone(),
-        kind: SyncKind::Content,
-        sequence,
-        rejection_generation: state.rejection_generation,
-        cursor: batch.cursor.clone(),
-        advances_cursor,
-        base_head,
-        created_at: fyrr_core::clock::now(),
-        lease_generation,
-        previous,
-        payload: EnvelopePayload::Content(ContentPayload {
-            embedding: identity(&config.embedding),
-            chunk_profile: chunk_identity(),
-            table_schema_version: fyrr_core::envelope::TABLE_SCHEMA_VERSION,
-            documents: rows.documents,
-            fragments,
-            quarantined: rows.quarantined,
-            filter_writes: rows.filter_writes,
-        }),
-    };
-    if let EnvelopePayload::Content(payload) = &envelope.payload {
-        fyrr_reader::storage::persist_native_files(
-            config,
-            payload
-                .fragments
-                .iter()
-                .flat_map(|fragment| fragment.files.iter().cloned())
-                .collect(),
-        )
-        .await?;
-    }
-    lease.state().await?;
-    lease.persist_observed().await?;
-    crate::commit::ensure_writable(config, SyncKind::Content).await?;
-    put_immutable(store.as_ref(), &envelope_path, &envelope).await?;
-    record(state, &envelope);
-    lease.write(state.clone()).await?;
-    Ok(quarantined_count)
+    Ok(ContentPayload {
+        embedding: identity(&config.embedding),
+        chunk_profile: chunk_identity(),
+        table_schema_version: fyrr_core::envelope::TABLE_SCHEMA_VERSION,
+        documents: rows.documents,
+        fragments,
+        quarantined: rows.quarantined,
+        filter_writes: rows.filter_writes,
+    })
 }
 
 struct Page<'a> {

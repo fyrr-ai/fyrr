@@ -180,6 +180,45 @@ impl Writer {
     }
 }
 
+/// The objects of the configured namespace under `prefix`, on local storage.
+fn objects(config: &Path, prefix: &str) -> std::collections::BTreeSet<String> {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let storage = PathBuf::from(loaded.config.storage.uri.strip_prefix("file://").unwrap());
+    std::fs::read_dir(
+        storage
+            .join("namespaces")
+            .join(&loaded.config.namespace.name)
+            .join(prefix),
+    )
+    .into_iter()
+    .flatten()
+    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+    // A file that is being written has a temporary name.
+    .filter(|name| !name.contains('#'))
+    .collect()
+}
+
+/// Waits until `count` requests wrote the data files of their rows, which a
+/// request does before it waits for its publication.
+async fn staged(config: &Path, before: usize, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while objects(config, "dataset.lance/data").len() < before + count {
+        assert!(Instant::now() < deadline, "the rows are not written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The lease of the namespace, which keeps the committer from publishing.
+async fn held_lease(config: &Path) -> std::sync::Arc<fyrr_writer::lease::LeaseGuard> {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    loop {
+        match fyrr_writer::lease::LeaseGuard::acquire(&loaded.config).await {
+            Ok(lease) => return lease,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
 /// Embeddings of the texts the fixture will be asked for.
 pub(super) fn embed(root: &FixtureRoot, texts: &[&str]) {
     for (n, text) in texts.iter().enumerate() {
@@ -1116,7 +1155,8 @@ async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_st
 
 /// Requests that wait unpublished, all prepared against the same stored
 /// document, cannot all apply a change that only one of them may: the committer
-/// tests each condition against what the requests before it left.
+/// tests each condition against what the requests before it left. They share a
+/// publication.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condition_on_storage() {
@@ -1138,38 +1178,21 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
             .await,
         (200, json!({"upserted": 1, "deleted": 0}))
     );
-    let loaded = fyrr_core::config::load(&config).unwrap();
     // The committer finds the lease taken and publishes nothing until it is
     // released, so the requests below are all prepared against the same document.
-    let lease = loop {
-        match fyrr_writer::lease::LeaseGuard::acquire(&loaded.config).await {
-            Ok(lease) => break lease,
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    };
+    let lease = held_lease(&config).await;
+    let before = objects(&config, "dataset.lance/data").len();
+    let sequence = super::coordination::publication(&config).await.1.sequence;
     let owners = ["ann", "bob", "cy"];
     let release = async {
-        loop {
-            let head = fyrr_reader::storage::optional_head(&loaded.config)
-                .await
-                .unwrap()
-                .unwrap();
-            if fyrr_writer::commit::pending(&loaded.config, &head)
-                .await
-                .unwrap()
-                .len()
-                == owners.len()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        // All three are durable and none is published.
+        staged(&config, before, owners.len()).await;
+        // All three wait and none is published.
         lease.release().await.unwrap();
     };
     let (replies, ()) = tokio::join!(
         futures::future::join_all(owners.iter().map(|owner| {
             let request = json!({
+                "upserts": [{"id": owner, "text": "blue shirt"}],
                 "patches": [{"id": "d1", "owner": owner}],
                 "conditions": {"d1": {"field": "owner", "op": "eq", "value": null}},
             });
@@ -1177,6 +1200,10 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
             async move { writer.post(ADMIN_KEY, "dense-fixture", &request).await }
         })),
         release,
+    );
+    assert_eq!(
+        super::coordination::publication(&config).await.1.sequence,
+        sequence + 1
     );
     let applied: Vec<_> = owners
         .iter()
@@ -1192,7 +1219,7 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
         let patched = reply.1["patched"].as_u64().unwrap();
         assert_eq!(
             reply.1,
-            json!({"upserted": 0, "deleted": 0, "patched": patched, "skipped": 1 - patched})
+            json!({"upserted": 1, "deleted": 0, "patched": patched, "skipped": 1 - patched})
         );
     }
     assert_eq!(
@@ -1207,11 +1234,11 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
 }
 
 /// A frozen namespace refuses writes and stays readable. A request that was
-/// accepted before the switch, with its envelope durable but not published, is
-/// committed after it; a request that comes after it is refused.
+/// accepted before the switch and not published is refused as one that comes
+/// after it, and nothing of it is written.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
-async fn identity_write_api_freezes_a_namespace_and_commits_what_it_accepted_before_on_storage() {
+async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_published_on_storage() {
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
@@ -1243,30 +1270,13 @@ async fn identity_write_api_freezes_a_namespace_and_commits_what_it_accepted_bef
     );
 
     // The committer finds the lease taken and publishes nothing until it is
-    // released: the request below is accepted, its envelope durable, and the
-    // switch is published under the lease before the envelope is.
+    // released: the request below is accepted, and the switch is published under
+    // the lease before the request is.
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let lease = loop {
-        match fyrr_writer::lease::LeaseGuard::acquire(&loaded.config).await {
-            Ok(lease) => break lease,
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    };
+    let lease = held_lease(&config).await;
+    let before = objects(&config, "dataset.lance/data").len();
     let switch = async {
-        loop {
-            let head = fyrr_reader::storage::optional_head(&loaded.config)
-                .await
-                .unwrap()
-                .unwrap();
-            if !fyrr_writer::commit::pending(&loaded.config, &head)
-                .await
-                .unwrap()
-                .is_empty()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        staged(&config, before, 1).await;
         assert!(
             fyrr_writer::commit::set_read_only_held(&loaded.config, &lease, true)
                 .await
@@ -1274,14 +1284,14 @@ async fn identity_write_api_freezes_a_namespace_and_commits_what_it_accepted_bef
         );
         lease.release().await.unwrap();
     };
+    let refused = (409, json!({"error": "namespace_read_only"}));
     let request = json!({"upserts": [{"id": "d2", "text": "red hat"}]});
     let (accepted, ()) = tokio::join!(writer.post(WRITE_KEY, namespace, &request), switch);
-    assert_eq!(accepted, (200, json!({"upserted": 1, "deleted": 0})));
-    assert_eq!(stored(&config, "root_id = 'd2'").await.num_rows(), 1);
+    assert_eq!(accepted, refused);
+    assert_eq!(stored(&config, "root_id = 'd2'").await.num_rows(), 0);
 
     // From now on the namespace is frozen: a write, with or without settings,
     // is refused with one error, and nothing is written for it.
-    let refused = (409, json!({"error": "namespace_read_only"}));
     for request in [
         json!({"upserts": [{"id": "d3", "text": "green coat"}]}),
         json!({"deletes": ["d1"]}),
@@ -1294,7 +1304,7 @@ async fn identity_write_api_freezes_a_namespace_and_commits_what_it_accepted_bef
     assert_eq!(stored(&config, "root_id = 'd3'").await.num_rows(), 0);
     assert_eq!(stored(&config, "root_id = 'd1'").await.num_rows(), 1);
     // It stays readable.
-    assert_eq!(hits(&config, "red hat")[0], "d2");
+    assert_eq!(hits(&config, "blue shirt")[0], "d1");
     let policy = {
         let (store, namespace_root) =
             fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
@@ -1972,13 +1982,11 @@ async fn identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_
     assert!(body.len() as u64 <= loaded.config.writer.envelope_max_bytes.as_u64());
     eprintln!("body {} MiB", body.len() >> 20);
 
-    // The peak from the first byte of the body to its envelope being durable:
+    // The peak from the first byte of the body to its rows being in storage:
     // the part of a request that the body's size decides. The publication that
     // follows (indexes of the rows) is the committer's, as for any connector.
-    let envelopes =
-        std::path::PathBuf::from(loaded.config.storage.uri.strip_prefix("file://").unwrap())
-            .join("namespaces/dense-fixture/envelopes");
-    let count = move || std::fs::read_dir(&envelopes).map_or(0, Iterator::count);
+    let fixture = config.clone();
+    let count = move || objects(&fixture, "dataset.lance/data").len();
     let before = count();
     let pid = writer.child.id();
     let prepared = tokio::spawn(async move {
@@ -2018,7 +2026,7 @@ async fn identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_
     let received = prepared.await.unwrap();
     let published = peak_memory(writer.child.id());
     eprintln!(
-        "peak {} MiB until the envelope, {} MiB with its publication, of {} MiB",
+        "peak {} MiB until the rows are stored, {} MiB with its publication, of {} MiB",
         received >> 20,
         published >> 20,
         limit >> 20
@@ -2026,7 +2034,7 @@ async fn identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_
     // Kept with the fixture (`FYRR_CI_KEEP_FIXTURES=1`) for the record.
     std::fs::write(
         root.join("peak.txt"),
-        format!("{received} bytes until the envelope, {published} with its publication\n"),
+        format!("{received} bytes until the rows, {published} with their publication\n"),
     )
     .unwrap();
     assert!(received < limit, "peak {received} bytes");
@@ -2321,17 +2329,13 @@ async fn identity_write_api_a_rejected_write_has_no_receipt_across_retention_on_
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Refused writes of the API are answered 409 each time and end the walk of
-/// their chain, also after a rollback; the writes between them publish. The
-/// API's cursor put back to a refused write blocks the API's source, as
-/// `writer status` reports.
+/// Refused writes of the API are answered 409 each time, also after a rollback;
+/// the writes between them publish, and none leaves a chain.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
-async fn identity_write_api_refused_writes_end_the_chain_on_storage() {
+async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
     use super::coordination::publication;
-    use fyrr_core::connector::{API_SOURCE_ID, SyncKind};
     use fyrr_core::limits::write::MAX_FILTER_WRITE_DOCUMENTS as MAX;
-    use object_store::ObjectStoreExt;
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
@@ -2341,94 +2345,514 @@ async fn identity_write_api_refused_writes_end_the_chain_on_storage() {
         json!({"id": format!("d{n}"), "text": format!("text {n}"), "team": team,
             "vector": vector(0, 16)})
     };
-    let post = async |writer: &Writer, body: &Value| writer.post(ADMIN_KEY, namespace, body).await;
+    let post = async |body: &Value| writer.post(ADMIN_KEY, namespace, body).await;
     let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let rejected = (409, json!({"error": "rejected"}));
     let settings = json!({"embedding": {"dimensions": 16}, "attributes": {"team": "string"}});
     let first = json!({"settings": settings, "upserts": [row(0, "keep")]});
-    assert_eq!(post(&writer, &first).await, one);
+    assert_eq!(post(&first).await, one);
     let rows: Vec<_> = (1..=MAX + 1).map(|n| row(n, "big")).collect();
-    assert_eq!(post(&writer, &json!({"upserts": rows})).await.0, 200);
-    let applied = publication(&config).await.1.envelope_ids[0].clone();
+    assert_eq!(post(&json!({"upserts": rows})).await.0, 200);
     let big = json!({"field": "team", "op": "eq", "value": "big"});
     let refused = json!({"delete_where": big});
     let patch = json!({"patch_where": {"filter": big, "set": {"team": "moved"}}});
     for body in [&refused, &refused, &patch] {
-        assert_eq!(
-            post(&writer, body).await,
-            (409, json!({"error": "rejected"}))
-        );
+        assert_eq!(post(body).await, rejected);
     }
-    let api = |manifest: &fyrr_core::publication::ContentManifest| {
-        let named = |chains: &std::collections::BTreeMap<
-            String,
-            std::collections::BTreeMap<SyncKind, String>,
-        >| chains.get(API_SOURCE_ID)?.get(&SyncKind::Content).cloned();
-        (
-            named(&manifest.chain_applied),
-            named(&manifest.chain_resolved),
-        )
-    };
-    let manifest = publication(&config).await.1;
-    let newest = manifest.rejected_envelope_ids[0].clone();
-    assert!(manifest.envelope_ids.is_empty());
-    assert_eq!(
-        api(&manifest),
-        (Some(applied.clone()), Some(newest.clone()))
-    );
-    let status = run_when_free(&config, &["writer", "status"]).await;
-    assert_eq!(status["blocked_sources"], json!([]), "{status}");
-
-    // A rollback publishes again and keeps where the walk ends.
-    assert_eq!(
-        post(&writer, &json!({"upserts": [row(0, "kept")]})).await,
-        one
-    );
-    assert_eq!(
-        post(&writer, &refused).await,
-        (409, json!({"error": "rejected"}))
-    );
-    let refused_end = api(&publication(&config).await.1);
-    assert!(refused_end.1.is_some() && refused_end.0 != Some(applied));
+    assert!(publication(&config).await.1.envelope_ids.is_empty());
+    assert_eq!(post(&json!({"upserts": [row(0, "kept")]})).await, one);
+    assert_eq!(post(&refused).await, rejected);
     let restored = run_when_free(&config, &["writer", "rollback"]).await;
     assert_eq!(restored["restored"], true);
-    assert_eq!(api(&publication(&config).await.1), refused_end);
-    assert_eq!(
-        post(&writer, &refused).await,
-        (409, json!({"error": "rejected"}))
-    );
-    drop(writer);
-    let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let cursor = ns.join("cursors").join("_api-content.json");
-    let older = store.get(&cursor).await.unwrap().bytes().await.unwrap();
-
-    let writer = Writer::start(&config, &root, address).await;
+    assert_eq!(post(&refused).await, rejected);
     for n in 1..=3 {
-        let body = json!({"upserts": [row(MAX + 1 + n, "late")]});
-        assert_eq!(post(&writer, &body).await, one);
+        assert_eq!(
+            post(&json!({"upserts": [row(MAX + 1 + n, "late")]})).await,
+            one
+        );
     }
     assert_eq!(stored(&config, "team = 'late'").await.num_rows(), 3);
+    let manifest = publication(&config).await.1;
+    assert!(manifest.chain_applied.is_empty() && manifest.chain_resolved.is_empty());
     drop(writer);
     let status = success(&config, &["writer", "status"]);
     assert_eq!(status["blocked_sources"], json!([]), "{status}");
-    store.put(&cursor, older.into()).await.unwrap();
-    let status = success(&config, &["writer", "status"]);
-    assert_eq!(
-        status["blocked_sources"],
-        json!([API_SOURCE_ID]),
-        "{status}"
-    );
-    let published = publication(&config).await.0.content;
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Writers that come at once share publications, in the order they came, and no
+/// write leaves an envelope or a cursor in storage.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
+    use super::coordination::publication;
+    const WRITERS: usize = 8;
+    const REQUESTS: usize = 4;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
     let writer = Writer::start(&config, &root, address).await;
-    let _ = post(&writer, &json!({"upserts": [row(0, "lost")]})).await;
-    drop(writer);
-    assert_eq!(publication(&config).await.0.content, published);
-    let status = success(&config, &["writer", "status"]);
+    let one = (200, json!({"upserted": 2, "deleted": 0}));
+    // Every request also writes `shared`.
+    let request = |id: &str| {
+        let row = |id: &str, text: &str| json!({"id": id, "text": text, "owner": text, "vector": vector(0, 1024)});
+        json!({"upserts": [row(id, id), row("shared", id)]})
+    };
+    let first = json!({"settings": {"attributes": {"owner": "string"}},
+        "upserts": request("first")["upserts"]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await, one);
+
+    // All eight wait for the lease: one publication takes them.
+    let lease = held_lease(&config).await;
+    let before = objects(&config, "dataset.lance/data").len();
+    let sequence = publication(&config).await.1.sequence;
+    let posts = (0..WRITERS).map(|n| {
+        let body = request(&format!("held-{n}"));
+        let (config, writer) = (&config, &writer);
+        async move {
+            // After the request before it.
+            staged(config, before, n).await;
+            writer.post(WRITE_KEY, "dense-fixture", &body).await
+        }
+    });
+    let (replies, ()) = tokio::join!(futures::future::join_all(posts), async {
+        staged(&config, before, WRITERS).await;
+        lease.release().await.unwrap();
+    });
+    assert_eq!(replies, vec![one.clone(); WRITERS]);
+    assert_eq!(publication(&config).await.1.sequence, sequence + 1);
     assert_eq!(
-        status["blocked_sources"],
-        json!([API_SOURCE_ID]),
-        "{status}"
+        stored(&config, "root_id LIKE 'held-%'").await.num_rows(),
+        WRITERS
     );
+    let last = format!("root_id = 'shared' AND owner = 'held-{}'", WRITERS - 1);
+    assert_eq!(stored(&config, &last).await.num_rows(), 1);
+
+    // Eight clients, each with its next request as soon as the last is answered.
+    futures::future::join_all((0..WRITERS).map(|n| {
+        let (writer, one, request) = (&writer, &one, &request);
+        async move {
+            for m in 0..REQUESTS {
+                let body = request(&format!("loop-{n}-{m}"));
+                assert_eq!(&writer.post(WRITE_KEY, "dense-fixture", &body).await, one);
+            }
+        }
+    }))
+    .await;
+    let published = publication(&config).await.1.sequence - sequence - 1;
+    assert!(
+        published < (WRITERS * REQUESTS) as u64,
+        "{published} publications for {} requests",
+        WRITERS * REQUESTS
+    );
+    assert_eq!(
+        stored(&config, "root_id LIKE 'loop-%'").await.num_rows(),
+        WRITERS * REQUESTS
+    );
+    drop(writer);
+    for prefix in ["envelopes", "cursors"] {
+        assert!(objects(&config, prefix).is_empty(), "{prefix}");
+    }
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// While another process holds the lease of a namespace, its writes wait with
+/// nothing written but the rows that no version names, and the other namespaces
+/// are served. A caller that goes away does not withdraw its write. A writer
+/// that stops withdraws what it has not begun, and says so.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let mut writer = Writer::start(&config, &root, address).await;
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    let first = row("first");
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await, one);
+    let count = async |id: &str| {
+        stored(&config, &format!("root_id = '{id}'"))
+            .await
+            .num_rows()
+    };
+    let url = format!("{}/v1/namespaces/dense-fixture/documents", writer.base);
+    let send = |id: &str| {
+        writer
+            .client
+            .post(&url)
+            .bearer_auth(secret(WRITE_KEY))
+            .json(&row(id))
+            .send()
+    };
+
+    let lease = held_lease(&config).await;
+    let written = || {
+        let of = |prefix| objects(&config, prefix);
+        (of("envelopes"), of("cursors"), of("publications"))
+    };
+    let before = (written(), objects(&config, "dataset.lance/_versions"));
+    let data = objects(&config, "dataset.lance/data").len();
+    let waiting = tokio::spawn(send("held"));
+    staged(&config, data, 1).await;
+    let gone = tokio::spawn(send("gone"));
+    staged(&config, data, 2).await;
+    gone.abort();
+    assert_eq!(writer.post(WRITE_KEY, "shop-a", &row("a")).await, one);
+    // Longer than a schema change waits for the lease.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(!waiting.is_finished());
+    assert_eq!(
+        before,
+        (written(), objects(&config, "dataset.lance/_versions"))
+    );
+    lease.release().await.unwrap();
+    let answer = waiting.await.unwrap().unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!((count("held").await, count("gone").await), (1, 1));
+
+    let lease = held_lease(&config).await;
+    let data = objects(&config, "dataset.lance/data").len();
+    let waiting = tokio::spawn(send("stopped"));
+    staged(&config, data, 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stopping = Instant::now();
+    Command::new("kill")
+        .args(["-TERM", &writer.child.id().to_string()])
+        .status()
+        .unwrap();
+    let answer = waiting.await.unwrap().unwrap();
+    assert_eq!(answer.status(), 503);
+    assert_eq!(
+        answer.json::<Value>().await.unwrap(),
+        json!({"error": "unavailable"})
+    );
+    while writer.child.try_wait().unwrap().is_none() {
+        assert!(stopping.elapsed() < Duration::from_secs(30), "it stops");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    lease.release().await.unwrap();
+    drop(writer);
+    assert_eq!(count("stopped").await, 0);
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A publication whose head was written and whose answer was lost is not made
+/// again: the request is answered from it, with what it changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_storage() {
+    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    // Maintenance would publish too.
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let (gate, hook) = RequestGate::rejecting(|request, body, after| {
+        after
+            && request.starts_with("PUT ")
+            && request.contains("/head.json")
+            && serde_json::from_slice::<Value>(body)
+                .is_ok_and(|head| head["content"]["sequence"] == 2)
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let gate = gate; // Released before the proxy is joined.
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    let first = json!({"settings": {"attributes": {"owner": "string"}},
+        "upserts": [{"id": "d", "text": "d", "vector": vector(0, 1024)}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+    let patch = json!({"patches": [{"id": "d", "owner": "ann"}],
+        "conditions": {"d": {"field": "owner", "op": "eq", "value": null}}});
+    let (answer, ()) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &patch), async {
+        tokio::task::block_in_place(|| gate.entered());
+        gate.release();
+    });
+    assert_eq!(
+        answer,
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0, "patched": 1, "skipped": 0})
+        )
+    );
+    assert_eq!(
+        super::coordination::publication(&config).await.1.sequence,
+        2
+    );
+    drop(writer);
+    let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    assert!(log.contains("code=head_cas_failed"), "{log}");
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A namespace that is deleted and created again while a request for it is
+/// queued, or while the request writes its rows, takes nothing of the request:
+/// `409 namespace_changed`, and no row of it stays in storage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwhile_on_storage() {
+    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    for queued in [true, false] {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "open = true");
+        // A deletion waits for the lease to run out, twice.
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replace("coalescing_timer", "lease_ttl='5s'\ncoalescing_timer"),
+        )
+        .unwrap();
+        let namespace = "dense-fixture";
+        let row =
+            |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+        let mut writer = Writer::start(&config, &root, address).await;
+        assert_eq!(writer.post(WRITE_KEY, namespace, &row("old")).await.0, 200);
+        let replace = async || {
+            let loaded = fyrr_core::config::load(&config).unwrap();
+            fyrr_writer::commit::delete(&loaded.config, None, Some(namespace))
+                .await
+                .unwrap();
+            fyrr_writer::commit::create(&loaded.config).await.unwrap();
+        };
+        let post = |writer: &Writer| {
+            tokio::spawn(
+                writer
+                    .client
+                    .post(format!(
+                        "{}/v1/namespaces/{namespace}/documents",
+                        writer.base
+                    ))
+                    .bearer_auth(secret(WRITE_KEY))
+                    .json(&row("new"))
+                    .send(),
+            )
+        };
+        let answer = if queued {
+            let lease = held_lease(&config).await;
+            let data = objects(&config, "dataset.lance/data").len();
+            let answer = post(&writer);
+            staged(&config, data, 1).await;
+            let signal = |name: &str| {
+                let pid = writer.child.id().to_string();
+                assert!(
+                    Command::new("kill")
+                        .args([name, &pid])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            // The writer takes no lease while the namespace is replaced.
+            signal("-STOP");
+            lease.release().await.unwrap();
+            replace().await;
+            signal("-CONT");
+            answer.await
+        } else {
+            drop(writer);
+            let (gate, hook) = RequestGate::new(|request, _, after| {
+                !after && request.starts_with("PUT ") && request.contains("/dataset.lance/data/")
+            });
+            let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+            let (proxy, _guard) =
+                proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+            let gate = gate; // Released before the proxy is joined.
+            writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+            let answer = post(&writer);
+            gate.entered();
+            replace().await;
+            gate.release();
+            let answer = answer.await;
+            drop(writer);
+            answer
+        };
+        let answer = answer.unwrap().unwrap();
+        assert_eq!(answer.status(), 409, "queued: {queued}");
+        assert_eq!(
+            answer.json::<Value>().await.unwrap(),
+            json!({"error": "namespace_changed"})
+        );
+        let loaded = fyrr_core::config::load(&config).unwrap();
+        let head = fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.content, None);
+        assert!(objects(&config, "dataset.lance/data").is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A write that an earlier build confirmed and did not publish is published
+/// before the first direct one, at its own low order, also on a namespace whose
+/// rows hold higher cursor orders than it has publications. The chain ends there.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_publishes_what_an_earlier_build_left_pending_first_on_storage() {
+    use super::coordination::publication;
+    use fyrr_core::connector::{API_SOURCE_ID, CursorState, CursorStep, LastEnvelope, SyncKind};
+    use fyrr_core::envelope::*;
+    use object_store::ObjectStoreExt;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let namespace = "dense-fixture";
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+
+    // The envelope of one delete of `id` and the cursor that confirms it, as the
+    // build before wrote them.
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let leave = async |id: &str, sequence: u64, previous: Option<&String>| {
+        let envelope_id = leased_envelope_id(
+            namespace,
+            API_SOURCE_ID,
+            SyncKind::Content,
+            sequence,
+            0,
+            None,
+            7,
+        );
+        let envelope = PreparedEnvelope {
+            schema_version: ENVELOPE_CONTRACT_VERSION,
+            envelope_id: envelope_id.clone(),
+            namespace: namespace.into(),
+            source_id: API_SOURCE_ID.into(),
+            kind: SyncKind::Content,
+            sequence,
+            rejection_generation: 0,
+            cursor: CursorStep {
+                start: None,
+                end: "api".into(),
+            },
+            advances_cursor: false,
+            base_head: None,
+            created_at: fyrr_core::clock::now(),
+            lease_generation: 7,
+            previous: previous.cloned(),
+            payload: EnvelopePayload::Content(ContentPayload {
+                embedding: fyrr_reader::embedding::identity(&loaded.config.embedding),
+                chunk_profile: fyrr_writer::prepare::chunk_identity(),
+                table_schema_version: TABLE_SCHEMA_VERSION,
+                documents: vec![EnvelopeDocument {
+                    root_id: id.into(),
+                    intent: DocumentIntent::Delete,
+                    source_revision: Some(format!("rev-{sequence}")),
+                    revision_order: Some(sequence as i64),
+                    expected_prior_revision: None,
+                    permission_revision: None,
+                    records: 0,
+                    patch: None,
+                    condition: None,
+                }],
+                fragments: Vec::new(),
+                quarantined: Vec::new(),
+                filter_writes: None,
+            }),
+        };
+        let cursor = CursorState {
+            sequence,
+            last: Some(LastEnvelope {
+                sequence,
+                id: envelope_id.clone(),
+            }),
+            lease: Some(fyrr_core::publication::Lease {
+                holder: format!("holder-{}", "0".repeat(32)),
+                epoch: 7,
+                expires_at: fyrr_core::clock::now() - chrono::Duration::hours(1),
+            }),
+            ..fyrr_writer::prepare::initial_cursor(&loaded.config, API_SOURCE_ID, SyncKind::Content)
+        };
+        let envelopes = ns.clone().join("envelopes");
+        store
+            .put(
+                &envelopes.join(format!("{envelope_id}.json")),
+                write_contract(&envelope).into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &ns.clone().join("cursors").join("_api-content.json"),
+                write_contract(&cursor).into(),
+            )
+            .await
+            .unwrap();
+        envelope_id
+    };
+    let chained = |manifest: &fyrr_core::publication::ContentManifest| {
+        let end = manifest.chain_applied.get(API_SOURCE_ID);
+        end.and_then(|kinds| kinds.get(&SyncKind::Content)).cloned()
+    };
+    let settle = async |id: &str| {
+        let head = publication(&config).await.0;
+        let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
+            .await
+            .unwrap();
+        assert!(resolved.applied(id), "{id} is published");
+        let pending = fyrr_writer::commit::pending(&loaded.config, &head).await;
+        assert!(pending.unwrap().is_empty());
+        let status = run_when_free(&config, &["writer", "status"]).await;
+        assert_eq!(status["blocked_sources"], json!([]), "{status}");
+    };
+
+    // Before the first publication of the namespace: the delete is of nothing yet.
+    fyrr_writer::commit::create(&loaded.config).await.unwrap();
+    let genesis = leave("a", 5000, None).await;
+    let writer = Writer::start(&config, &root, address).await;
+    assert_eq!(writer.post(WRITE_KEY, namespace, &row("a")).await, one);
+    settle(&genesis).await;
+    assert_eq!(stored(&config, "root_id = 'a'").await.num_rows(), 1);
+    assert_eq!(chained(&publication(&config).await.1), None);
+    drop(writer);
+
+    // After a publication that names the chain, as the build before left it.
+    let storage = super::namespace_copy::storage_of(&config);
+    std::fs::remove_dir_all(storage.join("namespaces").join(namespace)).unwrap();
+    fyrr_writer::commit::create(&loaded.config).await.unwrap();
+    let first = leave("a", 5000, None).await;
+    let commit = || {
+        let output = host_command(&config)
+            .args(["writer", "commit"])
+            .env("FYRR_TEST_WRITE_KEY", secret(WRITE_KEY))
+            .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
+            .env("FYRR_TEST_SCOPED_KEY", secret(SCOPED_KEY))
+            .env("FYRR_TEST_ADMIN_KEY", secret(ADMIN_KEY))
+            .env("FYRR_TEST_RECALL_KEY", secret(RECALL_KEY))
+            .env("FYRR_TEST_OPERATOR", OPERATOR)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", report(&output));
+    };
+    commit();
+    assert_eq!(
+        chained(&publication(&config).await.1).as_ref(),
+        Some(&first)
+    );
+    let second = leave("b", 5001, Some(&first)).await;
+    let writer = Writer::start(&config, &root, address).await;
+    for id in ["b", "a"] {
+        assert_eq!(writer.post(WRITE_KEY, namespace, &row(id)).await, one);
+        assert_eq!(
+            stored(&config, &format!("root_id = '{id}'"))
+                .await
+                .num_rows(),
+            1
+        );
+    }
+    settle(&second).await;
+    assert_eq!(chained(&publication(&config).await.1), None);
+    drop(writer);
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
     std::fs::remove_dir_all(root).unwrap();
 }
 

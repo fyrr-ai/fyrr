@@ -10,6 +10,8 @@ mod schema;
 
 pub(crate) use schema::{change_schema, check_schema_change};
 
+/// Publishes `envelopes` in one publication. Returns the Lance version it serves
+/// and the IDs of the envelopes it refused.
 #[allow(clippy::print_stderr)]
 pub(crate) async fn commit_one(
     config: &Config,
@@ -17,7 +19,7 @@ pub(crate) async fn commit_one(
     lease: &LeaseGuard,
     envelopes: Vec<PreparedEnvelope>,
     read: &mut Markers,
-) -> Result<u64> {
+) -> Result<(u64, Vec<String>)> {
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;
     let mut head = lease.head().await?;
@@ -116,7 +118,7 @@ pub(crate) async fn commit_one(
             head.updated_at = fyrr_core::clock::now();
             lease.publish(head.clone()).await?;
         }
-        return Ok(head.content.map_or(0, |p| p.lance_version));
+        return Ok((head.content.map_or(0, |p| p.lance_version), rejected));
     }
     let sequence = head.content.as_ref().map_or(Ok(1), |p| {
         p.sequence
@@ -147,11 +149,13 @@ pub(crate) async fn commit_one(
     .await?;
     // What this publication took: applied, or refused while applied. A listing
     // with deletes left is neither: the next commit goes on with it.
-    let chained = envelopes
+    let direct = envelopes.iter().any(super::direct::is_direct);
+    let links = envelopes
         .iter()
         .filter(|e| receipts.contains(&e.envelope_id) || rejected.contains(&e.envelope_id))
         .map(|e| (e.source_id.clone(), e.kind, e.envelope_id.clone()))
         .collect();
+    let chained = super::publication::ChainTaken { links, direct };
     stage(stage_timings, "data_commit", data_start);
     let native::ContentWork {
         dataset,
@@ -199,10 +203,10 @@ pub(crate) async fn commit_one(
         } else {
             head
         };
-        head.rejected_envelope_ids = rejected;
+        head.rejected_envelope_ids = rejected.clone();
         head.updated_at = fyrr_core::clock::now();
         lease.publish(head).await?;
-        return Ok(0);
+        return Ok((0, rejected));
     };
     rejected.sort();
     build_indexes(
@@ -215,7 +219,7 @@ pub(crate) async fn commit_one(
         stage_timings,
     )
     .await?;
-    head.rejected_envelope_ids = rejected;
+    head.rejected_envelope_ids = rejected.clone();
     let publication_start = std::time::Instant::now();
     let version = publish(
         config,
@@ -231,7 +235,7 @@ pub(crate) async fn commit_one(
     )
     .await?;
     stage(stage_timings, "publication", publication_start);
-    Ok(version)
+    Ok((version, rejected))
 }
 
 /// When an authorization envelope (permissions or members) of a source is

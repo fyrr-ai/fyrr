@@ -431,7 +431,7 @@ async fn restore_held(
         .await
         .map_err(|_| WriterError::RestoreHorizonExpired)?;
     // Recover an unpublished native suffix, so the restore follows the head.
-    let recovered = commit::commit_one(
+    let (recovered, _) = commit::commit_one(
         config,
         false,
         lease,

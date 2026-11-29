@@ -463,37 +463,38 @@ pub fn check_atomic(
     Ok(())
 }
 
-/// One envelope for all of `changes`, which must fit the bounds of a single
-/// page: a request that does not is refused, never split, so that it stays
-/// atomic. The cursor does not advance; the source has none.
-#[allow(clippy::too_many_arguments)]
-pub async fn atomic(
+/// One envelope for all of `changes`, which [`check_atomic`] holds to the
+/// bounds of a single page: a request that does not fit is refused, never
+/// split, so that it stays atomic. It is never stored: the committer that
+/// publishes it gives it its place in the order.
+pub(crate) async fn atomic(
     config: &Config,
     source: &fyrr_core::config::SourceConfig,
-    batch: &ConnectorBatch,
+    envelope_id: String,
     changes: Vec<ContentChange>,
-    state: &mut CursorState,
-    lease: &crate::sync_lease::CursorLease,
-    base_head: Option<BaseHead>,
     cache: &mut WriterEmbedding,
-    attributes: Vec<(String, ArrayRef)>,
-) -> Result<()> {
-    check_atomic(config, &changes, &attributes)?;
-    content_page(
-        config,
-        source,
-        batch,
-        changes,
-        state,
-        lease,
-        base_head,
-        cache,
-        false,
-        false,
-        &attributes,
-    )
-    .await
-    .map(|_| ())
+    attributes: &[(String, ArrayRef)],
+) -> Result<PreparedEnvelope> {
+    let payload = page::stage(config, source, changes, &None, cache, false, attributes).await?;
+    Ok(PreparedEnvelope {
+        schema_version: ENVELOPE_CONTRACT_VERSION,
+        envelope_id,
+        namespace: config.namespace.name.clone(),
+        source_id: source.id.clone(),
+        kind: SyncKind::Content,
+        sequence: 0,
+        rejection_generation: 0,
+        cursor: fyrr_core::connector::CursorStep {
+            start: None,
+            end: "api".into(),
+        },
+        advances_cursor: false,
+        base_head: None,
+        created_at: fyrr_core::clock::now(),
+        lease_generation: 0,
+        previous: None,
+        payload: EnvelopePayload::Content(payload),
+    })
 }
 
 /// Split provider batches by actual inserted-record/delete-intent work, without

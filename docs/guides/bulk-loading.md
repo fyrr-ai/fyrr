@@ -92,7 +92,7 @@ curl -fsS "$READER/v1/namespaces/bulk/aggregate" \
 ## 4. Repeat a batch safely
 
 A request that ends in `503 outcome_unknown` or `503 unavailable` says nothing
-about its outcome: it may still be published. Because a row is keyed by its
+about its outcome: it may have been published. Because a row is keyed by its
 `id`, sending the batch again writes the same documents again:
 
 ```sh

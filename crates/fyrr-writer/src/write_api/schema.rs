@@ -129,8 +129,8 @@ pub(super) async fn resolve_namespace(
     let (store, root) = fyrr_reader::storage::namespace_store(config)?;
     let policy = writable_policy(store.as_ref(), &root, &head).await?;
     let settings = changed_schema(&policy.settings, requested)?;
-    // Refused before anything is embedded or written. The envelope is checked
-    // again, under the cursor lease, as it becomes durable.
+    // Refused before anything is embedded or written. The committer judges it
+    // again, under the namespace lease, as it publishes the write.
     if policy.read_only {
         return Err(WriterError::NamespaceReadOnly.into());
     }

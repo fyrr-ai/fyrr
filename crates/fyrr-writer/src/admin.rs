@@ -403,7 +403,7 @@ async fn process_request(
 pub(crate) async fn start(
     config: &Config,
     stop: Arc<AtomicBool>,
-    commits: Arc<crate::write_api::Commits>,
+    writes: tokio::sync::mpsc::UnboundedSender<crate::commit::Write>,
 ) -> Result<Option<tokio::task::JoinHandle<Result<(), WriterError>>>> {
     if config.namespace.settings.write_api.is_some() && !config.writer.serve.committer {
         return Err(WriterError::WriteApiNeedsCommitter);
@@ -452,7 +452,7 @@ pub(crate) async fn start(
             .settings
             .write_api
             .is_some()
-            .then(|| crate::write_api::WriteApi::new(commits)),
+            .then(|| crate::write_api::WriteApi::new(writes)),
     });
     let listener = tokio::net::TcpListener::bind(address)
         .await

@@ -694,7 +694,7 @@ def check_guarantees():
             for test in tests:
                 path, _, name = test.partition("::")
                 file = ROOT / path
-                attributes = r"#\[(?:tokio::)?test\][^\n]*\n(?:\s*#\[[^\n]*\n)*\s*"
+                attributes = r"#\[(?:tokio::)?test(?:\([^)\n]*\))?\][^\n]*\n(?:\s*#\[[^\n]*\n)*\s*"
                 if not file.is_file() or not re.search(
                     rf"{attributes}(?:async )?fn {name}\b", file.read_text()
                 ):
