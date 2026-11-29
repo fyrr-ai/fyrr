@@ -8128,26 +8128,62 @@ async fn incremental_a_listing_is_rejected_whole_when_one_of_its_parts_is_on_sto
     }
 }
 
+/// Reads a listing of the parts `a`, then `rest`, the last of them complete; its
+/// worker puts `rest` only after `meanwhile`.
+async fn list_late(worker: &Path, root: &Path, rest: &[Vec<&str>], meanwhile: impl AsyncFnOnce()) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut listing = vec![json!({"last":false,"complete":false,"roots":["a"]})];
+    for (at, roots) in rest.iter().enumerate() {
+        let last = at + 1 == rest.len();
+        listing.push(json!({"last":last,"complete":last,"roots":roots}));
+    }
+    input(root, json!({"epoch":2,"listing":listing}));
+    let puts = AtomicUsize::new(0);
+    let (gate, hook) = super::corrections::RequestGate::new(move |request, _, after| {
+        !after
+            && request.starts_with("PUT ")
+            && request.contains("/envelopes/")
+            && puts.fetch_add(1, Ordering::SeqCst) == 1
+    });
+    let (proxy, guard) = super::corrections::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        std::sync::Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let gate = gate;
+    let late = worker_command(&super::corrections::proxied(worker, &proxy))
+        .args(["writer", "sync", "incremental", "--kind", "reconcile"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    gate.entered();
+    assert_eq!(listing_envelopes(worker).await.len(), 1);
+    meanwhile().await;
+    gate.release();
+    let output = late.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    drop(guard);
+}
+
 /// The last part of a listing lands after the commit that rejected its first one
 /// for its age, when `replaced` after the replacement listing too: it is refused
 /// and deletes nothing, and the replacement is applied.
 async fn late_listing_part(replaced: bool) {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    list_a_in_parts(&worker, &root, 2, 2);
-    let parts = listing_envelopes(&worker).await;
-    assert_eq!(parts.len(), 2);
-    let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let (late_path, late) = parts[1].clone();
-    let late_bytes = store.get(&late_path).await.unwrap().bytes().await.unwrap();
-    store.delete(&late_path).await.unwrap();
-    age(&worker, &parts[0].1.envelope_id, 4).await;
-    publish(&commit);
-    assert_eq!(
-        resolved(&commit, &parts[0].1.envelope_id).await,
-        (false, true)
-    );
+    list_late(&worker, &root, &[vec![]], async || {
+        let first = listing_envelopes(&worker).await.remove(0).1.envelope_id;
+        age(&worker, &first, 4).await;
+        publish(&commit);
+        assert_eq!(resolved(&commit, &first).await, (false, true));
+    })
+    .await;
+    let late = listing_envelopes(&worker).await.pop().unwrap().1;
     let replace = async || {
         input(
             &root,
@@ -8160,7 +8196,6 @@ async fn late_listing_part(replaced: bool) {
     if replaced {
         replacement = Some(replace().await);
     }
-    store.put(&late_path, late_bytes.into()).await.unwrap();
     publish(&commit);
     assert_eq!(
         resolved(&commit, &late.envelope_id).await,
@@ -8282,7 +8317,7 @@ async fn incremental_a_listing_interrupted_between_its_publications_is_finished_
     interrupted_listing("/head.json ", true).await;
 }
 
-/// The last part of a listing lands after a commit applied the first one, over
+/// The other parts of a listing land after a commit applied the first one, over
 /// age or over the bounds of a group: the listing is finished.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
@@ -8290,22 +8325,24 @@ async fn incremental_a_late_part_of_a_begun_listing_is_finished_on_storage() {
     for aged in [true, false] {
         let (worker, commit, root) = fixture();
         publish_initial(&worker, &commit, &root);
-        input(
+        list_late(
+            &worker,
             &root,
-            json!({"epoch":2,"listing":[
-                {"last":false,"complete":false,"roots":["a"]},
-                {"last":true,"complete":true,"roots":["x","y"]}]}),
-        );
-        worker_sync(&worker, &["incremental", "--kind", "reconcile"]);
+            &[vec!["x", "y"], vec!["x", "y"]],
+            async || {
+                publish(&commit);
+            },
+        )
+        .await;
         let parts = listing_envelopes(&worker).await;
-        let loaded = fyrr_core::config::load(&worker).unwrap();
-        let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-        let late = store.get(&parts[1].0).await.unwrap().bytes().await.unwrap();
-        store.delete(&parts[1].0).await.unwrap();
-        publish(&commit);
-        store.put(&parts[1].0, late.into()).await.unwrap();
+        assert_eq!(
+            resolved(&commit, &parts[0].1.envelope_id).await,
+            (true, false)
+        );
         if aged {
-            age(&worker, &parts[1].1.envelope_id, 4).await;
+            for (_, part) in &parts[1..] {
+                age(&worker, &part.envelope_id, 4).await;
+            }
         } else {
             one_row_groups(&commit);
         }

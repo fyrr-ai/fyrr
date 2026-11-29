@@ -965,12 +965,11 @@ fn replacement_matches(
 
 /// The rejections that neither `applying` nor an applied envelope still in the
 /// log consumed. Cleanup keeps the latest applied complete read, so this proof
-/// survives it. `applied` are those of the log, when the caller has read them.
+/// survives it.
 pub(crate) async fn unconsumed_rejections(
     config: &Config,
     head: &ServingHead,
     applying: &[PreparedEnvelope],
-    applied: Option<Vec<PreparedEnvelope>>,
     read: &mut Markers,
 ) -> Result<Vec<RejectionMarker>> {
     let resolved = resolved(config, head).await?;
@@ -978,27 +977,13 @@ pub(crate) async fn unconsumed_rejections(
     if resolved.rejected_ids().next().is_none() {
         return Ok(Vec::new());
     }
-    let applied = match applied {
-        Some(applied) => applied,
-        None => applied_envelopes(config, head).await?,
-    };
-    let reads: Vec<_> = applying.iter().chain(&applied).collect();
-    Ok(markers(config, &resolved, read)
-        .await?
-        .into_iter()
-        .filter(|marker| !consumed(marker, &reads))
-        .collect())
-}
-
-/// The applied envelopes still in the log.
-pub(crate) async fn applied_envelopes(
-    config: &Config,
-    head: &ServingHead,
-) -> Result<Vec<PreparedEnvelope>> {
-    let (store, _) = namespace_store(config)?;
-    let (paths, resolved) = envelope_paths(config, head).await?;
-    let mut applied = Vec::new();
-    for path in paths {
+    let (store, root) = namespace_store(config)?;
+    let paths: Vec<_> = store
+        .list(Some(&root.join("envelopes")))
+        .try_collect()
+        .await?;
+    let mut reads = applying.to_vec();
+    for path in paths.into_iter().map(|object| object.location) {
         if path
             .filename()
             .and_then(|n| n.strip_suffix(".json"))
@@ -1006,13 +991,18 @@ pub(crate) async fn applied_envelopes(
         {
             // One that does not parse is attributed by its chain, not here.
             match fyrr_reader::storage::read_contract(store.as_ref(), &path).await {
-                Ok(envelope) => applied.push(envelope),
+                Ok(envelope) => reads.push(envelope),
                 Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {}
                 Err(error) => return Err(error.into()),
             }
         }
     }
-    Ok(applied)
+    let reads: Vec<_> = reads.iter().collect();
+    Ok(markers(config, &resolved, read)
+        .await?
+        .into_iter()
+        .filter(|marker| !consumed(marker, &reads))
+        .collect())
 }
 
 /// One operation-scoped discovery for envelope retention and native-file protection.
@@ -1220,8 +1210,7 @@ pub(crate) async fn drain_authorization(
         }
         // Authorization only, so no content waits on what `remaining` replaces.
         let mut markers = Markers::new();
-        let unresolved =
-            unconsumed_rejections(config, &head, &remaining, None, &mut markers).await?;
+        let unresolved = unconsumed_rejections(config, &head, &remaining, &mut markers).await?;
         let group = commit_group_with_rejections(config, remaining, &head, unresolved).await?;
         if group.is_empty() {
             return Ok(groups);
@@ -1276,7 +1265,7 @@ pub(crate) async fn commit_group(
     head: &ServingHead,
     markers: &mut Markers,
 ) -> Result<Vec<PreparedEnvelope>> {
-    let published = unconsumed_rejections(config, head, &[], None, markers).await?;
+    let published = unconsumed_rejections(config, head, &[], markers).await?;
     commit_group_with_rejections(config, pending, head, published).await
 }
 /// `published` are the rejections that no published read replaces.
@@ -1410,19 +1399,17 @@ async fn commit_group_with_rejections(
         }
         // A permission read is published whole: its oldest unpublished read,
         // the parts and the envelope that ends it, is one unit of the group. The
-        // parts of a listing are judged together the same way.
-        let unit = match kind {
-            SyncKind::Permissions => read_of(&pending, &pending[position].source_id),
-            SyncKind::Reconcile => {
-                let listing = group::rewound_read(&pending[position]);
-                pending
-                    .iter()
-                    .filter(|e| group::rewound_read(e) == listing)
-                    .map(|e| e.envelope_id.clone())
-                    .collect()
-            }
-            _ => vec![pending[position].envelope_id.clone()],
+        // parts of a listing that wait are judged together the same way.
+        let mut unit = if kind == SyncKind::Permissions {
+            read_of(&pending, &pending[position].source_id)
+        } else {
+            vec![pending[position].envelope_id.clone()]
         };
+        for envelope in &pending {
+            if group::part_before(envelope) == unit.last() {
+                unit.push(envelope.envelope_id.clone());
+            }
+        }
         let (mut next_rows, mut next_bytes, mut over) = (0u64, 0u64, false);
         for envelope in pending
             .iter()
