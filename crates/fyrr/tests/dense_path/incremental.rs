@@ -722,106 +722,6 @@ async fn incremental_a_purge_with_an_invalid_cursor_deletes_its_unreadable_envel
     assert!(source_roots(&worker, "incremental").await.is_empty());
 }
 
-/// `writer status` names a source whose permissions cursor is lost from what
-/// the publication applied, whether its configuration lists the source or not,
-/// and counts its pending envelopes as the committer does: none, since the
-/// committer holds its content on that chain (#431).
-#[tokio::test]
-#[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_status_names_a_lost_cursor_of_an_unlisted_source_on_storage() {
-    let (worker, commit, root) = fixture();
-    publish_initial(&worker, &commit, &root);
-    // The committer's configuration does not list `incremental`.
-    let text = std::fs::read_to_string(&commit).unwrap();
-    let block = format!(
-        "[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\ndocument_max_bytes='64B'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n",
-        root.join("input.json").display()
-    );
-    assert!(text.contains(&block));
-    std::fs::write(&commit, text.replace(&block, "")).unwrap();
-    let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    store
-        .delete(&ns.join("cursors").join("incremental-permissions.json"))
-        .await
-        .unwrap();
-    // A content envelope of it, which the committer holds on that chain, is
-    // not pending.
-    input(
-        &root,
-        json!({"epoch":2,"content":[[doc("c","r1","fixture document 2")]]}),
-    );
-    worker_sync(&worker, &["incremental", "--kind", "content"]);
-    let status = command(&commit, &["writer", "status"]);
-    assert_eq!(
-        status["blocked_sources"],
-        json!(["incremental"]),
-        "{status}"
-    );
-    assert_eq!(status["pending_envelopes"], 0, "{status}");
-    publish(&commit);
-    assert_eq!(source_roots(&worker, "incremental").await, ["a", "b"]);
-    let status = command(&commit, &["writer", "status"]);
-    assert_eq!(status["pending_envelopes"], 0, "{status}");
-    assert_eq!(
-        status["blocked_sources"],
-        json!(["incremental"]),
-        "{status}"
-    );
-}
-
-/// Purging the source that an unreadable envelope blocks deletes that envelope
-/// too, which its chain names: the namespace commits again (#370).
-#[tokio::test]
-#[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_purge_of_the_blocked_source_deletes_its_unreadable_envelope_on_storage() {
-    let (worker, commit, root) = fixture();
-    publish_initial(&worker, &commit, &root);
-    input(
-        &root,
-        json!({"epoch":2,"permissions":[[{"id":"a","revision":"p2","readers":[]},{"id":"b","revision":"p1","readers":["grp:group"]}]]}),
-    );
-    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
-    let last = cursor_of(&worker, SyncKind::Permissions)
-        .await
-        .last
-        .unwrap();
-    let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let path = ns.join("envelopes").join(format!("{}.json", last.id));
-    let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
-    store
-        .put(&path, bytes.slice(..bytes.len() / 2).into())
-        .await
-        .unwrap();
-    publish(&commit);
-    let status = command(&commit, &["writer", "status"]);
-    assert_eq!(
-        status["blocked_sources"],
-        json!(["incremental"]),
-        "{status}"
-    );
-    let purged = command(
-        &commit,
-        &["writer", "source", "purge", "incremental", "--confirm"],
-    );
-    assert_eq!(purged["purged"], true, "{purged}");
-    assert!(
-        store.head(&path).await.is_err(),
-        "the unreadable envelope is deleted"
-    );
-    publish(&commit);
-    let status = command(&commit, &["writer", "status"]);
-    assert_eq!(status["blocked_sources"], json!([]), "{status}");
-    // A second purge changes nothing and the namespace still commits.
-    command(
-        &commit,
-        &["writer", "source", "purge", "incremental", "--confirm"],
-    );
-    publish(&commit);
-    assert!(source_roots(&worker, "incremental").await.is_empty());
-}
-
 /// A purge deletes every unreadable envelope of its source, also the one behind
 /// another that no chain names (#425), and the namespace commits after one run. One
 /// that the chain of another blocked source may hold stays until that source is
@@ -982,6 +882,106 @@ async fn incremental_a_purge_deletes_the_unreadable_envelope_behind_another_on_s
             );
         }
     }
+}
+
+/// `writer status` names a source whose permissions cursor is lost from what
+/// the publication applied, whether its configuration lists the source or not,
+/// and counts its pending envelopes as the committer does: none, since the
+/// committer holds its content on that chain (#431).
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_status_names_a_lost_cursor_of_an_unlisted_source_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    // The committer's configuration does not list `incremental`.
+    let text = std::fs::read_to_string(&commit).unwrap();
+    let block = format!(
+        "[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\ndocument_max_bytes='64B'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n",
+        root.join("input.json").display()
+    );
+    assert!(text.contains(&block));
+    std::fs::write(&commit, text.replace(&block, "")).unwrap();
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    store
+        .delete(&ns.join("cursors").join("incremental-permissions.json"))
+        .await
+        .unwrap();
+    // A content envelope of it, which the committer holds on that chain, is
+    // not pending.
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("c","r1","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let status = command(&commit, &["writer", "status"]);
+    assert_eq!(
+        status["blocked_sources"],
+        json!(["incremental"]),
+        "{status}"
+    );
+    assert_eq!(status["pending_envelopes"], 0, "{status}");
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "incremental").await, ["a", "b"]);
+    let status = command(&commit, &["writer", "status"]);
+    assert_eq!(status["pending_envelopes"], 0, "{status}");
+    assert_eq!(
+        status["blocked_sources"],
+        json!(["incremental"]),
+        "{status}"
+    );
+}
+
+/// Purging the source that an unreadable envelope blocks deletes that envelope
+/// too, which its chain names: the namespace commits again (#370).
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_purge_of_the_blocked_source_deletes_its_unreadable_envelope_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    input(
+        &root,
+        json!({"epoch":2,"permissions":[[{"id":"a","revision":"p2","readers":[]},{"id":"b","revision":"p1","readers":["grp:group"]}]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    let last = cursor_of(&worker, SyncKind::Permissions)
+        .await
+        .last
+        .unwrap();
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let path = ns.join("envelopes").join(format!("{}.json", last.id));
+    let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+    store
+        .put(&path, bytes.slice(..bytes.len() / 2).into())
+        .await
+        .unwrap();
+    publish(&commit);
+    let status = command(&commit, &["writer", "status"]);
+    assert_eq!(
+        status["blocked_sources"],
+        json!(["incremental"]),
+        "{status}"
+    );
+    let purged = command(
+        &commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    assert_eq!(purged["purged"], true, "{purged}");
+    assert!(
+        store.head(&path).await.is_err(),
+        "the unreadable envelope is deleted"
+    );
+    publish(&commit);
+    let status = command(&commit, &["writer", "status"]);
+    assert_eq!(status["blocked_sources"], json!([]), "{status}");
+    // A second purge changes nothing and the namespace still commits.
+    command(
+        &commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    publish(&commit);
+    assert!(source_roots(&worker, "incremental").await.is_empty());
 }
 
 /// An unreadable envelope of one source does not stop the members snapshot nor
