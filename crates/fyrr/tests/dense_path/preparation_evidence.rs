@@ -133,9 +133,9 @@ async fn preparation_reuses_bodies_but_discovers_new_envelopes_on_local_storage(
         (128..150).contains(&gets),
         "envelope bodies were reread: {gets}"
     );
-    assert!(
-        lists >= 3,
-        "each kind must discover fresh envelopes: {lists}"
+    assert_eq!(
+        lists, 2,
+        "content and permissions discover fresh envelopes, members read no log"
     );
     assert!(
         injected.load(Ordering::SeqCst),

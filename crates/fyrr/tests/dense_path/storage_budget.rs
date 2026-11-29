@@ -1100,14 +1100,15 @@ fn writes_storage(request: &str) -> bool {
         .any(|read| request.starts_with(read))
 }
 
-/// Idle ticks of the committer measured once the service has settled.
-const TICKS: usize = 8;
+/// Idle ticks of the committer measured once the service has settled: more
+/// than `IDLE_TICK_BUDGET`, so that one more request per tick exceeds the tick
+/// the budget adds.
+const TICKS: usize = 20;
 /// Storage requests of one idle committer tick, other than reads of
-/// publication manifests: the head, the policy twice, the envelope listing,
-/// the identity and the dataset open (12 measured), and the head once more
-/// for the service's own watch for a change of the head (13). None of them
-/// writes.
-const IDLE_TICK_BUDGET: usize = 13;
+/// publication manifests: the head, the policy, the envelope listing, the
+/// identity and the dataset open (11 measured), and the head once more for the
+/// service's own watch for a change of the head (12). None of them writes.
+const IDLE_TICK_BUDGET: usize = 12;
 /// Reads of publication manifests by one idle tick: the served manifest,
 /// once for the receipt. A walk of the history would read `PUBLICATIONS` or
 /// more.

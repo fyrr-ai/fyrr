@@ -55,13 +55,13 @@
           "type": "null"
         }
       ],
-      "description": "The newest envelope this cursor confirmed, none for members. Only\nthe envelopes that chain back from it, through their `previous`, are\ncommittable: the conditional write of this state is what makes such an\nenvelope count, so a worker that lost its lease cannot publish."
+      "description": "The newest envelope this cursor confirmed. Only the envelopes that\nchain back from it, through their `previous`, are committable: the\nconditional write of this state is what makes such an envelope count, so\na worker that lost its lease cannot publish."
     },
     "completed_generation": {
       "type": "integer",
       "format": "uint32",
       "minimum": 0,
-      "description": "The newest rejection generation that a complete permissions read ended."
+      "description": "The newest rejection generation that a complete permissions or members\nread ended."
     }
   },
   "required": [

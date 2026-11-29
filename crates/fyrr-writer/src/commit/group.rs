@@ -56,8 +56,15 @@ pub(crate) async fn commit_one(
     stage(stage_timings, "envelopes", preparation_start);
     // What the head was, before the grants of these envelopes were prepared.
     let unchanged = head.clone();
-    let identity_changed =
-        refresh_identity(config, store.as_ref(), &root, &mut head, &envelopes).await?;
+    let identity_changed = refresh_identity(
+        config,
+        store.as_ref(),
+        &root,
+        &mut head,
+        &current_policy,
+        &envelopes,
+    )
+    .await?;
     let (policy_changed, acl_changed) = refresh_policy(
         config,
         store.as_ref(),
@@ -114,7 +121,6 @@ pub(crate) async fn commit_one(
     // with deletes left is neither: the next commit goes on with it.
     let chained = envelopes
         .iter()
-        .filter(|e| crate::commit::chained(e.kind))
         .filter(|e| receipts.contains(&e.envelope_id) || rejected.contains(&e.envelope_id))
         .map(|e| (e.source_id.clone(), e.kind, e.envelope_id.clone()))
         .collect();
@@ -372,11 +378,12 @@ async fn refusal(
     )
 }
 
-/// The part before `envelope` of its listing, the link before it of its chain:
-/// none for a first part and for every other kind.
+/// The part before `envelope` of its listing or members snapshot, the link
+/// before it of its chain: none for a first part and for every other kind.
 pub(super) fn part_before(envelope: &PreparedEnvelope) -> Option<&String> {
     match &envelope.payload {
         EnvelopePayload::Reconcile(p) if p.part > 0 => envelope.previous.as_ref(),
+        EnvelopePayload::Members(p) if p.part > 0 => envelope.previous.as_ref(),
         _ => None,
     }
 }
@@ -442,7 +449,7 @@ async fn accept_envelopes(
     let mut begun = BTreeSet::new();
     let resolved = resolved(config, head).await?;
     for envelope in envelopes {
-        let before = part_before(&envelope);
+        let before = part_before(&envelope).filter(|_| !envelope.kind.is_authorization());
         if before.is_some_and(|id| resolved.applied(id) || begun.contains(id)) {
             begun.insert(envelope.envelope_id.clone());
         }
@@ -497,6 +504,7 @@ async fn next_identity(
     store: &dyn ObjectStore,
     root: &Path,
     head: &ServingHead,
+    policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
 ) -> Result<(IdentityArtifact, bool)> {
     let current_identity: IdentityArtifact =
@@ -508,7 +516,7 @@ async fn next_identity(
         .ok_or(WriterError::IdentityGenerationOverflow)?;
     let configured = configured_identity(config, identity_generation)?;
     let mut next_identity =
-        crate::membership::build(config, &current_identity, head, envelopes, configured).await?;
+        crate::membership::build(config, &current_identity, policy, envelopes, configured).await?;
     let identity_changed = next_identity.principals != current_identity.principals
         || next_identity.tokens != current_identity.tokens
         || next_identity.subjects != current_identity.subjects;
@@ -524,10 +532,11 @@ async fn refresh_identity(
     store: &dyn ObjectStore,
     root: &Path,
     head: &mut ServingHead,
+    policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
 ) -> Result<bool> {
     let (next_identity, pointer_changed) =
-        next_identity(config, store, root, head, envelopes).await?;
+        next_identity(config, store, root, head, policy, envelopes).await?;
     if pointer_changed {
         head.identity = crate::prepare::put_generation(
             store,
@@ -595,7 +604,7 @@ pub(crate) async fn idle(
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let (identity, identity_changed) =
-        next_identity(config, store.as_ref(), &root, head, &[]).await?;
+        next_identity(config, store.as_ref(), &root, head, policy, &[]).await?;
     if identity_changed
         || !crate::envelopes::purged_envelopes(config, head, policy)
             .await?
@@ -605,7 +614,7 @@ pub(crate) async fn idle(
             head,
             policy,
             &identity.inputs,
-            &pending(config, head).await?,
+            &pending_of(config, head, Some(policy), None).await?,
             read,
         )
         .await?

@@ -65,7 +65,7 @@ nothing:
 | Request, per idle tick | Count |
 | --- | --- |
 | `GET` head | 2 (the committer's and the watch task's) |
-| `GET` policy | 2 |
+| `GET` policy | 1 |
 | `GET` identity | 1 |
 | `GET` publication manifest | 1 |
 | `HEAD` and `GET` of the dataset | 7 |
@@ -73,19 +73,19 @@ nothing:
 | `LIST` of the dataset's `_versions/` on S3 | 1 (estimate: the local store of the tests does not show it) |
 | `PUT` | 0 |
 
-That is 13 `GET` or `HEAD` and at least 2 `LIST` per tick on S3 Standard
-(the measured run saw 13 and 1). It does not grow with the number of
+That is 12 `GET` or `HEAD` and at least 2 `LIST` per tick on S3 Standard
+(the measured run saw 12 and 1). It does not grow with the number of
 publications; the envelope `LIST` grows by one per 1,000 envelopes kept
 (`writer maintenance` removes applied ones). Both parts scale with the
 timer:
 
 | `coalescing_timer` | Ticks per month | Cost per month |
 | --- | --- | --- |
-| `10s` | 259,200 | $3.94 |
-| `60s` (default) | 43,200 | $0.66 |
+| `10s` | 259,200 | $3.84 |
+| `60s` (default) | 43,200 | $0.64 |
 | `5m` | 8,640 | $0.13 |
 
-At the default timer the 561,600 `GET` or `HEAD` cost $0.22 and the 86,400
+At the default timer the 518,400 `GET` or `HEAD` cost $0.21 and the 86,400
 `LIST` at least $0.43. With `writer.serve.committer = false` only the watch
 task remains: one head `GET` per timer, 43,200 a month, $0.017.
 
@@ -104,13 +104,13 @@ envelope listing.
 | Per worker, estimated from the code | Requests |
 | --- | --- |
 | Each kind not due | 4 `GET` outside the history: head and policy (retirement check), head and cursor (scheduler) |
-| Each kind due, nothing changed | at least 3 `PUT` (lease take, cursor write, lease release), 1 `LIST`, about 9 `GET`; a listing (`reconcile`) makes no `LIST`, reads no retained envelope, and reads the content cursor and the content that waits |
+| Each kind due, nothing changed | at least 3 `PUT` (lease take, cursor write, lease release), 1 `LIST`, about 9 `GET`; a members read and a listing (`reconcile`) make no `LIST`, read no retained envelope, and read the content cursor and the content that waits |
 | History, once per worker | 1 `GET` per publication of the namespace, plus the rejection records they carry |
 | First due pass of a worker | also 1 `GET` per retained envelope, applied ones included |
 | Each kind with changes | the above, plus the envelopes it writes |
 
-After an earlier rejection, a permissions or members kind may take the lease
-and list the envelopes before it decides it is not due. The envelope reads
+A permissions or members kind that replaces a rejected read takes the lease
+until a complete read has ended the replacement. The envelope reads
 depend on retention: `writer maintenance` removes applied envelopes, and
 kept ones add a `GET` each to every worker.
 
@@ -162,7 +162,7 @@ changes writes no envelope, and an idle commit publishes nothing.
 A month of a deployment adds up from four parts:
 
 1. **Readers:** `R` × $0.03 for the version check at 30 s.
-2. **Writer service:** about $0.66 for the idle committer at 60 s.
+2. **Writer service:** about $0.64 for the idle committer at 60 s.
 3. **New versions:** the table above, for the writer and for each reader.
 4. **Sync workers:** the due passes of each kind of each source, plus the
    history walk: $0.0004 per 1,000 publications per worker. The examples
@@ -175,8 +175,8 @@ sources have `permissions = "fixed"`, so two kinds each, content every
 
 | Deployment | Readers | Writer idle | New versions | Sync workers | First month |
 | --- | --- | --- | --- | --- | --- |
-| Quiet: 1 reader, 1 source, one change a day | $0.03 | $0.66 | $0.02 | about $0.10 | about $0.81 |
-| Team: 2 readers, 3 sources, changes every 15 min | $0.07 | $0.66 | $1.67 | about $10 | about $13 |
+| Quiet: 1 reader, 1 source, one change a day | $0.03 | $0.64 | $0.02 | about $0.10 | about $0.79 |
+| Team: 2 readers, 3 sources, changes every 15 min | $0.07 | $0.64 | $1.67 | about $10 | about $13 |
 
 In the team example most of the cost is the history walk of the sync
 workers. At the end of the first month it runs at about $20 a month, and it

@@ -1,5 +1,5 @@
 //! Envelope diagnostics and bounded cleanup. The cursors confirm what the log
-//! holds; for members the log remains the authority.
+//! holds.
 use crate::commit::State;
 use crate::{Result, WriterError};
 use futures::{StreamExt, TryStreamExt};
@@ -133,9 +133,8 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     let mut envelopes = 0;
     // What no publication resolved, without its body: the committer holds all of
     // it. One of another namespace, which the committer refuses, is not pending.
-    let mut chained = BTreeMap::<String, StatusLink>::new();
+    let mut unresolved = BTreeMap::<String, StatusLink>::new();
     let mut unreadable = BTreeSet::new();
-    let mut others = Vec::<StatusLink>::new();
     let mut quarantine = BTreeMap::<String, u64>::new();
     loop {
         let mut paths = Vec::with_capacity(STATUS_PAGE_PATHS);
@@ -174,12 +173,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
                 && envelope.namespace == config.namespace.name
             {
                 let body: &PreparedEnvelope = &envelope;
-                let link = StatusLink::from(body);
-                if crate::commit::chained(link.kind) {
-                    chained.insert(link.id.clone(), link);
-                } else {
-                    others.push(link);
-                }
+                unresolved.insert(body.envelope_id.clone(), StatusLink::from(body));
             }
             if let EnvelopePayload::Content(payload) = &envelope.payload {
                 for entry in &payload.quarantined {
@@ -191,9 +185,8 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     let policy: fyrr_core::publication::PolicyArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
     // The chains the committer walks: the pending count follows them.
-    let walked: BTreeSet<_> = chained
+    let walked: BTreeSet<_> = unresolved
         .values()
-        .chain(&others)
         .flat_map(|e| crate::commit::chains_of(e.kind, &e.source_id, &head))
         .chain(
             (!unreadable.is_empty())
@@ -204,8 +197,8 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         .collect();
     // And every chain a publication took an envelope of, of whatever source,
     // listed in this configuration or not: it breaks when its cursor goes,
-    // whatever is pending, and `blocked_sources` names it. A broken listing
-    // chain holds nothing until a listing waits, which walks it.
+    // whatever is pending, and `blocked_sources` names it. A broken members or
+    // listing chain holds nothing until an envelope of it waits, which walks it.
     let unwalked;
     let served = match walk.get() {
         Some((served, _)) => served.as_ref(),
@@ -221,7 +214,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     let taken_chains = chain_ends
         .iter()
         .flat_map(|(source, kinds)| kinds.keys().map(move |kind| (source.clone(), *kind)))
-        .filter(|(_, kind)| *kind != SyncKind::Reconcile);
+        .filter(|(_, kind)| !matches!(kind, SyncKind::Members | SyncKind::Reconcile));
     let keys: BTreeSet<_> = walked.iter().cloned().chain(taken_chains).collect();
     let (all, links, named) = crate::commit::chains(
         config,
@@ -229,7 +222,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         &policy,
         &keys,
         &unreadable,
-        &chained,
+        &unresolved,
         &|_: &str| -> Result<bool> { Ok(false) },
     )
     .await?;
@@ -244,14 +237,13 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         chains: &chains,
     };
     let pending_state = |e: &StatusLink| crate::commit::classify(e, &facts) == State::Pending;
-    let mut pending = chained
-        .values()
-        .chain(&others)
-        .filter(|e| pending_state(e))
-        .count();
+    let mut pending = unresolved.values().filter(|e| pending_state(e)).count();
     // A link the walk read by ID, which no listing showed, is pending when no
     // publication resolved it, as the committer applies it.
-    for link in links.iter().filter(|link| !chained.contains_key(&link.id)) {
+    for link in links
+        .iter()
+        .filter(|link| !unresolved.contains_key(&link.id))
+    {
         if pending_state(link) && !resolve().await?.1.contains(&link.id) {
             pending += 1;
         }
@@ -406,11 +398,12 @@ pub(crate) async fn cleanup_held(
     // is dead goes after `max_envelope_age`.
     let listed: BTreeMap<_, _> = envelopes
         .iter()
-        .filter(|(_, e)| crate::commit::chained(e.kind) && e.namespace == config.namespace.name)
+        .filter(|(_, e)| e.namespace == config.namespace.name)
         .map(|(_, e)| (e.envelope_id.clone(), e.clone()))
         .collect();
     let keys = listed
         .values()
+        .filter(|e| !resolved.contains(&e.envelope_id))
         .map(|e| (e.source_id.clone(), e.kind))
         .collect();
     let (chains, _, _) = crate::commit::chains(
@@ -446,9 +439,9 @@ pub(crate) async fn cleanup_held(
     let mut keep_multipart = BTreeSet::new();
     for (_, envelope, state) in &envelopes {
         let resolved = matches!(state, State::Applied | State::Rejected);
-        // The newest chained envelope that counts is one that
-        // was resolved or the cursor holds: one that is off its chain does not.
-        if !crate::commit::chained(envelope.kind) || resolved || on_chain(envelope) {
+        // The newest envelope that counts is one that was resolved or the
+        // cursor holds: one that is off its chain does not.
+        if resolved || on_chain(envelope) {
             latest
                 .entry((envelope.source_id.clone(), envelope.kind.as_str()))
                 .and_modify(|seq: &mut u64| *seq = (*seq).max(envelope.sequence))

@@ -12,7 +12,7 @@ use fyrr_core::publication::{MAX_RETIRED_SOURCES, PolicyArtifact, RetiredSource,
 use fyrr_reader::storage::{artifact, namespace_store, optional_head, pinned, sql};
 use object_store::ObjectStoreExt;
 
-const KINDS: [SyncKind; 4] = [
+pub(crate) const KINDS: [SyncKind; 4] = [
     SyncKind::Content,
     SyncKind::Permissions,
     SyncKind::Members,

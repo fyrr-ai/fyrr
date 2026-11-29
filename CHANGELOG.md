@@ -91,8 +91,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   chain names it, which `fyrr writer status` lists in
   `blocked_sources`; the other sources go on publishing. Before, `writer
   commit` and `writer status` failed with `publication_invalid` for every
-  source; they still do for an unreadable envelope that no chain names, such
-  as a members snapshot. See
+  source; they still do for an unreadable envelope that no chain names. See
   [operations](docs/operations.md#blocked-sources).
 - A cursor that does not parse blocks only its source, as an unreadable
   envelope does: `fyrr writer status` lists it in `blocked_sources`, the other
@@ -126,6 +125,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   left unpublished is not applied; the next one is. A listing read no longer
   lists and reads the envelope log. See
   [operations](docs/operations.md#blocked-sources).
+- A members read counts only once the cursor write that completes it confirmed
+  it, whole or not at all. A worker that died before that write changes no rights,
+  and the next read redoes it. A source whose confirmed members envelope does not
+  parse, or whose members cursor is lost while one waits, publishes nothing until
+  the envelope is put back, or a members read has completed under a new cursor;
+  before, an unreadable one failed `writer commit` for every source. A members
+  snapshot that an earlier build left unpublished is not applied; the next read
+  is. A members read no longer lists and reads the envelope log. See [operations](docs/operations.md#blocked-sources).
 - A permission read is published whole, in one publication, or not at all:
   its roots are written in parts and an envelope without roots ends the read
   and moves the cursor, and the committer writes the rows a read rewrites in
@@ -555,7 +562,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   source is next due, and the service starts the next worker then, instead
   of once a minute. A change of the served head, which carries rejections
   and rewinds, makes every source due at the next committer timer tick, as
-  before. A permissions or members kind that ever had a rejection still
+  before. A permissions or members kind that replaces a rejected read still
   takes the lease to decide.
 - The `search` tool description tells agents to search a ticket's title and
   body as two `queries` for task context.

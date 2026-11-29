@@ -7,7 +7,7 @@ use std::sync::{
 };
 
 /// `a` and `b` of `incremental`, published.
-fn published() -> (PathBuf, PathBuf, FixtureRoot) {
+pub(super) fn published() -> (PathBuf, PathBuf, FixtureRoot) {
     let setup = setup_sized(Backend::selected(), 8);
     let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
     publish_initial(&worker, &commit, &root);
@@ -107,7 +107,6 @@ pub(super) async fn put_listing(
     roots: &[&str],
 ) -> String {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let mut envelope: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
         "../../../../../fixtures/contracts/prepared-envelope/reconcile.json"
     ))
@@ -124,6 +123,13 @@ pub(super) async fn put_listing(
     payload.part = 0;
     payload.watermark = u64::MAX;
     payload.root_ids = roots.iter().map(|r| (*r).to_owned()).collect();
+    put_unconfirmed(config, envelope).await
+}
+
+/// Puts `envelope`, under the ID of what it holds, without a cursor write.
+pub(super) async fn put_unconfirmed(config: &Path, mut envelope: PreparedEnvelope) -> String {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
         &envelope.namespace,
         &envelope.source_id,
@@ -181,10 +187,10 @@ fn settled(commit: &Path, blocked: Value) {
     }
 }
 
-type Requests = std::collections::BTreeMap<String, usize>;
+pub(super) type Requests = std::collections::BTreeMap<String, usize>;
 
 /// The requests of a command run at `config`, by method and kind of object.
-fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Output) -> Requests {
+pub(super) fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Output) -> Requests {
     let requests = Arc::new(Mutex::new(Requests::new()));
     let seen = requests.clone();
     let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
@@ -222,18 +228,18 @@ fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Output) -> Re
     requests.lock().unwrap().clone()
 }
 
-fn of(requests: &Requests, name: &str) -> usize {
+pub(super) fn of(requests: &Requests, name: &str) -> usize {
     requests.get(name).copied().unwrap_or_default()
 }
 
-fn commit_at(config: &Path) -> std::process::Output {
+pub(super) fn commit_at(config: &Path) -> std::process::Output {
     host_command(config)
         .args(["writer", "commit"])
         .output()
         .unwrap()
 }
 
-fn status_at(config: &Path) -> std::process::Output {
+pub(super) fn status_at(config: &Path) -> std::process::Output {
     host_command(config)
         .args(["writer", "status"])
         .output()
@@ -886,70 +892,40 @@ async fn incremental_a_listing_read_sees_pending_content_and_lists_no_log_on_sto
     assert_eq!(documents(&worker).await, ["a", "b", "c", "d"]);
 }
 
-/// Members stay recovered from the log: a stale members cursor catches up with
-/// what the log holds, and two envelopes of one sequence are refused.
+/// A members cursor put back to an older state: the read that puts an envelope
+/// the lost state put fails, and the next one is published, not what was lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_stale_members_cursor_catches_up_with_the_log_on_storage() {
-    let (worker, _, root) = published();
-    let stale = cursor_of(&worker, SyncKind::Members).await;
-    for epoch in 2..4 {
+async fn incremental_a_stale_members_cursor_is_read_again_on_storage() {
+    let (worker, commit, root) = published();
+    let read = |epoch: u64| {
         input(
             &root,
             json!({"epoch":epoch,"members":[{"users":[],"groups":[{"id":format!("g{epoch}"),"members":[]}]}]}),
         );
-        worker_sync(&worker, &["incremental", "--kind", "members"]);
-    }
-    let members = || async {
-        let mut found: Vec<_> = envelopes(&worker)
-            .await
-            .into_iter()
-            .map(|(_, e)| e)
-            .filter(|e| e.source_id == "incremental" && e.kind == SyncKind::Members)
-            .collect();
-        found.sort_by_key(|e| e.sequence);
-        found
+        worker_command(&worker)
+            .args(["writer", "sync", "incremental", "--kind", "members"])
+            .output()
+            .unwrap()
     };
+    let stale = cursor_of(&worker, SyncKind::Members).await;
+    let mut lost = Vec::new();
+    for epoch in 2..4 {
+        assert!(read(epoch).status.success());
+        lost.extend(cursor_of(&worker, SyncKind::Members).await.last);
+    }
     put_cursor(&worker, &stale).await;
-    input(
-        &root,
-        json!({"epoch":4,"members":[{"users":[],"groups":[{"id":"g4","members":[]}]}]}),
-    );
-    worker_sync(&worker, &["incremental", "--kind", "members"]);
-    let found = members().await;
-    let sequences: Vec<_> = found.iter().map(|e| e.sequence).collect();
-    assert_eq!(*sequences.last().unwrap(), stale.sequence + 3);
-    assert_eq!(
-        sequences.iter().collect::<BTreeSet<_>>().len(),
-        sequences.len()
-    );
-    let mut duplicate = found[0].clone();
-    duplicate.rejection_generation += 1;
-    duplicate.envelope_id = fyrr_core::envelope::leased_envelope_id(
-        &duplicate.namespace,
-        &duplicate.source_id,
-        duplicate.kind,
-        duplicate.sequence,
-        duplicate.rejection_generation,
-        duplicate.cursor.start.as_deref(),
-        duplicate.lease_generation,
-    );
-    let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    store
-        .put(
-            &ns.join("envelopes")
-                .join(format!("{}.json", duplicate.envelope_id)),
-            write_contract(&duplicate).into(),
-        )
-        .await
-        .unwrap();
-    let conflict = worker_command(&worker)
-        .args(["writer", "sync", "incremental", "--kind", "members"])
-        .output()
-        .unwrap();
+    let conflict = read(4);
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stdout).contains("immutable_object_conflict"));
+    assert!(read(4).status.success());
+    let newest = cursor_of(&worker, SyncKind::Members).await.last.unwrap();
+    publish(&commit);
+    assert_eq!(resolved(&commit, &newest.id).await, (true, false));
+    for link in lost {
+        assert_eq!(resolved(&commit, &link.id).await, (false, false));
+    }
+    settled(&commit, json!([]));
 }
 
 /// `published`, and `ids` beside `a` and `b`.

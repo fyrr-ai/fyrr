@@ -142,8 +142,8 @@ impl CursorLease {
         Ok(state)
     }
 
-    /// The new content or listing cursor of `source`, whose cursor was not
-    /// there, and the namespace lease it is written under when it replaces a
+    /// The new content, members or listing cursor of `source`, whose cursor was
+    /// not there, and the namespace lease it is written under when it replaces a
     /// lost one. A source with nothing in the log starts new. So does a listing,
     /// with no read of the log, while no publication applied one of its source
     /// and none is in flight, as the last holder of the namespace lease gave it
@@ -152,7 +152,7 @@ impl CursorLease {
     /// the new cursor confirms what the publication applied and nothing after
     /// it, read under the namespace lease so that no publication moves it
     /// meanwhile: the envelopes a worker left unconfirmed are dead, and the
-    /// connector reads from the start again, which both kinds may. It follows every lease
+    /// connector reads from the start again, which the three kinds may. It follows every lease
     /// generation and sequence of the log, and a rejection generation above
     /// every one of the log and its markers, so that no marker rewinds the
     /// read it starts.
@@ -229,15 +229,11 @@ impl CursorLease {
                     Self::new_permissions_cursor(config, store.as_ref(), &path, source).await?,
                     PutMode::Create,
                 ),
-                None if kind != SyncKind::Members => {
+                None => {
                     let (state, guard) = Self::new_reread_cursor(config, source, kind).await?;
                     namespace = guard;
                     (state, PutMode::Create)
                 }
-                None => (
-                    crate::prepare::initial_cursor(config, source, kind),
-                    PutMode::Create,
-                ),
             };
         let created = matches!(mode, PutMode::Create);
         let now = fyrr_core::clock::now();
@@ -392,8 +388,6 @@ impl CursorLease {
 pub(crate) mod tests {
     use super::*;
 
-    /// Of members: a new content cursor reads the manifest of the head, which
-    /// the fixture head does not have.
     pub(crate) async fn renewal_finishes_before_release(config: &Config) {
         let mut lease = CursorLease::acquire(config, "renewal", SyncKind::Members)
             .await

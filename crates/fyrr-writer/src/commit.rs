@@ -43,7 +43,7 @@ pub(crate) use namespace::{ensure_writable, publish_policy};
 pub(crate) use publication::{previous_manifest, publish};
 
 pub async fn pending(config: &Config, head: &ServingHead) -> Result<Vec<PreparedEnvelope>> {
-    pending_of(config, head, None).await
+    pending_of(config, head, None, None).await
 }
 
 /// The envelopes the authorization drain of one `writer maintain` need not
@@ -51,12 +51,14 @@ pub async fn pending(config: &Config, head: &ServingHead) -> Result<Vec<Prepared
 /// and those of a kind it does not take.
 pub(crate) type Drained = BTreeMap<Path, object_store::ObjectMeta>;
 
-/// [`pending`]; with `drained`, an object the listing shows as `drained`
-/// holds it is not read, and what it reads that is resolved or not of an
-/// authorization kind goes into `drained`.
+/// [`pending`], with the policy of `head` when the caller has read it; with
+/// `drained`, an object the listing shows as `drained` holds it is not read, and
+/// what it reads that is resolved or not of an authorization kind goes into
+/// `drained`.
 async fn pending_of(
     config: &Config,
     head: &ServingHead,
+    policy: Option<&PolicyArtifact>,
     mut drained: Option<&mut Drained>,
 ) -> Result<Vec<PreparedEnvelope>> {
     let (store, root) = namespace_store(config)?;
@@ -96,7 +98,7 @@ async fn pending_of(
             _ => {}
         }
     }
-    let mut result = confirmed(config, head, result, &unreadable, &resolved).await?;
+    let mut result = confirmed(config, head, policy, result, &unreadable, &resolved).await?;
     result.sort_by(|a, b| (&a.source_id, a.sequence).cmp(&(&b.source_id, b.sequence)));
     crate::telemetry::pending_envelopes(&config.namespace.name, result.len());
     Ok(result)
@@ -115,13 +117,13 @@ pub(crate) enum State {
     /// It waits until its chain is whole, and content or a listing also until
     /// the permissions chain of its source is: its source must not publish
     /// with rights that chain may have revoked, nor skip a link of its own.
+    /// All three wait on a members chain that was walked and is not whole.
     Blocked,
-    /// A chained envelope that is not on the chain its cursor confirmed, of a
-    /// lease generation not older than the cursor's: a cursor may still
-    /// confirm it. A caller that walked no chain sees every one as this.
+    /// An envelope that is not on the chain its cursor confirmed, of a lease
+    /// generation not older than the cursor's: a cursor may still confirm it.
     Unconfirmed,
-    /// A chained envelope that is not on its chain, of an older lease
-    /// generation than the cursor's: nothing confirms it, ever.
+    /// An envelope that is not on its chain, of an older lease generation than
+    /// the cursor's: nothing confirms it, ever.
     Dead,
 }
 
@@ -146,10 +148,11 @@ pub(crate) enum Chain {
     Broken,
 }
 
-/// The state of `envelope`. A chained envelope is pending only on the chain
-/// its cursor confirmed, and one of a retired source is pending until the
-/// committer rejects it; members wait on nothing; content and a listing,
-/// which derives deletes, wait on a broken permissions chain of their source.
+/// The state of `envelope`. It is pending only on the chain its cursor
+/// confirmed, and one of a retired source is pending until the committer rejects
+/// it. Content and a listing, which derives deletes, wait on a broken permissions
+/// chain of their source; they and permissions wait on a broken members chain,
+/// which may hold a removal; members wait on nothing.
 pub(crate) fn classify(envelope: &impl Link, facts: &Facts) -> State {
     let (id, source, kind) = (envelope.id(), envelope.source_id(), envelope.kind());
     if facts.resolved.rejected(id) {
@@ -160,7 +163,6 @@ pub(crate) fn classify(envelope: &impl Link, facts: &Facts) -> State {
     }
     let chain = |kind| facts.chains.get(&(source.to_owned(), kind));
     let own = match chain(kind) {
-        _ if !chained(kind) => State::Pending,
         _ if facts.retired.contains_key(source) => State::Pending,
         Some(Chain::Whole { ids, .. }) if ids.contains(id) => State::Pending,
         Some(Chain::Whole { generation, .. }) if envelope.lease_generation() < *generation => {
@@ -169,25 +171,20 @@ pub(crate) fn classify(envelope: &impl Link, facts: &Facts) -> State {
         Some(Chain::Broken) => State::Blocked,
         _ => State::Unconfirmed,
     };
-    match (kind, chain(SyncKind::Permissions)) {
-        (SyncKind::Content | SyncKind::Reconcile, Some(Chain::Broken)) if own == State::Pending => {
-            State::Blocked
+    let broken = |kind| matches!(chain(kind), Some(Chain::Broken));
+    let held = match kind {
+        SyncKind::Members => false,
+        SyncKind::Permissions => broken(SyncKind::Members),
+        SyncKind::Content | SyncKind::Reconcile => {
+            broken(SyncKind::Permissions) || broken(SyncKind::Members)
         }
-        _ => own,
+    };
+    if held && own == State::Pending {
+        State::Blocked
+    } else {
+        own
     }
 }
-
-/// Whether the cursor of `kind` confirms its envelopes, as links of a chain:
-/// every kind but members.
-pub(crate) fn chained(kind: SyncKind) -> bool {
-    CHAINED.contains(&kind)
-}
-
-const CHAINED: [SyncKind; 3] = [
-    SyncKind::Content,
-    SyncKind::Permissions,
-    SyncKind::Reconcile,
-];
 
 /// Whether the first publication can come of `envelope`: content with rows,
 /// deletes or writes of a filter. A read that found nothing, or only documents
@@ -198,9 +195,9 @@ pub(crate) fn publishes(envelope: &PreparedEnvelope) -> bool {
         if !p.documents.is_empty() || !p.fragments.is_empty() || p.filter_writes.is_some())
 }
 
-/// The chains the committer walks for an envelope of `kind`: its own, when
-/// the kind is chained, and the permissions chain of its source for content
-/// and a listing, so that they never publish while its tail is missing. The
+/// The chains the committer walks for an envelope of `kind`: its own, and the
+/// permissions chain of its source for content and a listing, so that they
+/// never publish while its tail is missing. The
 /// configuration does not decide it: a committer that does not list the
 /// source walks the chain the publication applied all the same. A listing finds
 /// no rows to delete before the first content, so no rights decide it there.
@@ -209,10 +206,7 @@ pub(crate) fn chains_of(
     source: &str,
     head: &ServingHead,
 ) -> Vec<(String, SyncKind)> {
-    let mut found = Vec::new();
-    if chained(kind) {
-        found.push((source.to_owned(), kind));
-    }
+    let mut found = vec![(source.to_owned(), kind)];
     if kind == SyncKind::Content || kind == SyncKind::Reconcile && head.content.is_some() {
         found.push((source.to_owned(), SyncKind::Permissions));
     }
@@ -232,7 +226,7 @@ pub(crate) async fn named_by(
     let ends = manifest.map(|m| m.chain_ends()).unwrap_or_default();
     let source = source.to_owned();
     let mut named = BTreeSet::new();
-    for kind in CHAINED {
+    for kind in crate::source::KINDS {
         // A cursor that does not parse names nothing: the purge deletes it.
         let last = match crate::sync_lease::CursorLease::peek(config, &source, kind).await {
             Ok(cursor) => cursor.and_then(|state| state.last).map(|last| last.id),
@@ -290,11 +284,12 @@ pub(crate) fn every_chain(config: &Config, policy: &PolicyArtifact) -> Vec<(Stri
 /// or rejected; every one of `pending` is unresolved. `unreadable` holds the
 /// IDs of listed envelopes that do not parse: every chain is walked then, so
 /// that the source whose chain names one is blocked, and only that one. One
-/// that no chain names, a members envelope among them, could hide a revoke: the
-/// commit fails as `publication_invalid`.
+/// that no chain names could hide a revoke: the commit fails as
+/// `publication_invalid`.
 pub(crate) async fn confirmed(
     config: &Config,
     head: &ServingHead,
+    policy: Option<&PolicyArtifact>,
     pending: Vec<PreparedEnvelope>,
     unreadable: &BTreeSet<String>,
     resolved: &Resolved,
@@ -306,21 +301,26 @@ pub(crate) async fn confirmed(
     if keys.is_empty() && unreadable.is_empty() {
         return Ok(pending);
     }
-    let (store, root) = namespace_store(config)?;
-    let policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let read;
+    let policy = match policy {
+        Some(policy) => policy,
+        None => {
+            let (store, root) = namespace_store(config)?;
+            read = fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+            &read
+        }
+    };
     if !unreadable.is_empty() {
-        keys.extend(every_chain(config, &policy));
+        keys.extend(every_chain(config, policy));
     }
-    let (listed, mut kept): (Vec<_>, Vec<_>) = pending.into_iter().partition(|e| chained(e.kind));
-    let listed: BTreeMap<_, _> = listed
+    let listed: BTreeMap<_, _> = pending
         .into_iter()
         .map(|e| (e.envelope_id.clone(), e))
         .collect();
     let (chains, links, named) = chains(
         config,
         resolved.chain_ends(),
-        &policy,
+        policy,
         &keys,
         unreadable,
         &listed,
@@ -328,11 +328,10 @@ pub(crate) async fn confirmed(
     )
     .await?;
     attributed(unreadable, &named)?;
-    kept.extend(
-        links
-            .into_iter()
-            .filter(|link| !listed.contains_key(&link.envelope_id)),
-    );
+    let mut kept: Vec<_> = links
+        .into_iter()
+        .filter(|link| !listed.contains_key(&link.envelope_id))
+        .collect();
     kept.extend(listed.into_values());
     let facts = Facts {
         resolved: &Resolved::default(),
@@ -347,8 +346,9 @@ pub(crate) async fn confirmed(
 /// envelope its cursor confirmed back to the newest one a publication took
 /// ([`ContentManifest::chain_ends`]): what each chain is, its links that
 /// `resolved` does not tell, oldest first, and every ID a walk named, the one
-/// it stopped at included. `listed` holds chained envelopes the caller has read.
-/// While these name not all of `unreadable`, the listing chains are walked too.
+/// it stopped at included. `listed` holds envelopes the caller has read. While
+/// these name not all of `unreadable`, the members and listing chains are walked
+/// too.
 pub(crate) async fn chains<L: Link>(
     config: &Config,
     chain_ends: &ChainEnds,
@@ -367,11 +367,13 @@ pub(crate) async fn chains<L: Link>(
     let mut unresolved = Vec::new();
     let mut named = BTreeSet::new();
     let sources = config.sources.iter();
-    let listings = sources.map(|source| (source.id.clone(), SyncKind::Reconcile));
-    let listings: BTreeSet<_> = listings.collect();
+    let others = sources.flat_map(|source| {
+        [SyncKind::Members, SyncKind::Reconcile].map(|kind| (source.id.clone(), kind))
+    });
+    let others: BTreeSet<_> = others.collect();
     for key in keys
         .iter()
-        .chain(listings.difference(keys))
+        .chain(others.difference(keys))
         .filter(|(source, _)| !policy.retired_sources.contains_key(source))
     {
         if !keys.contains(key) && unreadable.is_subset(&named) {
@@ -391,9 +393,15 @@ pub(crate) async fn chains<L: Link>(
             Err(error) => return Err(error),
         };
         // A missing cursor of a chain whose envelopes a worker wrote lost what
-        // confirmed them: the source is blocked until it is purged.
+        // confirmed them: the source is blocked until its kind is read again, or
+        // it is purged. The members cursor that replaces it is as good as missing
+        // until a read has completed: one it confirmed no more may hold a removal.
         let mut lost = false;
-        if cursor.is_none() {
+        if cursor.as_ref().is_none_or(|state| {
+            kind == SyncKind::Members
+                && state.rejection_generation > state.completed_generation
+                && state.updated_at == chrono::DateTime::UNIX_EPOCH
+        }) {
             for link in listed.values().filter(|link| {
                 link.source_id() == source.as_str()
                     && link.kind() == kind
@@ -1153,7 +1161,15 @@ pub async fn commit_until_stopped(
         return Ok((receipt, tick));
     }
     let (receipt, maintenance_due) = crate::lease::LeaseGuard::with(config, |lease| async move {
-        drain(config, stage_timings, &lease, stop, markers).await
+        drain(
+            config,
+            stage_timings,
+            &lease,
+            stop,
+            markers,
+            (head.policy, policy),
+        )
+        .await
     })
     .await?;
     let tick = Tick {
@@ -1195,7 +1211,7 @@ pub(crate) async fn drain_authorization(
 ) -> Result<usize> {
     let mut groups = 0;
     loop {
-        let remaining: Vec<_> = pending_of(config, &lease.head().await?, Some(&mut *drained))
+        let remaining: Vec<_> = pending_of(config, &lease.head().await?, None, Some(&mut *drained))
             .await?
             .into_iter()
             .filter(|e| e.kind.is_authorization())
@@ -1226,7 +1242,12 @@ async fn drain(
     lease: &LeaseGuard,
     stop: Option<&std::sync::atomic::AtomicBool>,
     mut markers: Markers,
+    (pointer, policy): (GenerationPointer, PolicyArtifact),
 ) -> Result<(CommitReceipt, bool)> {
+    let waiting = async |head: ServingHead| {
+        let policy = (head.policy == pointer).then_some(&policy);
+        pending_of(config, &head, policy, None).await
+    };
     let mut next = None;
     loop {
         crate::envelopes::discard_purged(config, lease).await?;
@@ -1237,7 +1258,7 @@ async fn drain(
         } else {
             let envelopes = match next.take() {
                 Some(envelopes) => envelopes,
-                None => pending(config, &head).await?,
+                None => waiting(head.clone()).await?,
             };
             commit_group(config, envelopes, &head, &mut markers).await?
         };
@@ -1250,7 +1271,7 @@ async fn drain(
             || empty
             || lease.head().await?.content.is_none()
             || {
-                next = Some(pending(config, &lease.head().await?).await?);
+                next = Some(waiting(lease.head().await?).await?);
                 next.as_ref().is_some_and(Vec::is_empty)
             }
         {
@@ -1399,7 +1420,8 @@ async fn commit_group_with_rejections(
         }
         // A permission read is published whole: its oldest unpublished read,
         // the parts and the envelope that ends it, is one unit of the group. The
-        // parts of a listing that wait are judged together the same way.
+        // parts of a listing or of a members snapshot that wait are judged
+        // together the same way.
         let mut unit = if kind == SyncKind::Permissions {
             read_of(&pending, &pending[position].source_id)
         } else {
@@ -1838,7 +1860,15 @@ mod classify_tests {
                 Pending,
             ),
             (Reconcile, "retired", &[], &[], None, Pending),
-            (Members, "source", &[], &[], broken(Permissions), Pending),
+            (
+                Members,
+                "source",
+                &[],
+                &[],
+                on(Members, &["on"], 2),
+                Pending,
+            ),
+            (Members, "retired", &[], &[], None, Pending),
             (
                 Permissions,
                 "source",
@@ -1851,6 +1881,7 @@ mod classify_tests {
             // A link of a broken chain waits.
             (Reconcile, "source", &[], &[], broken(Reconcile), Blocked),
             (Content, "source", &[], &[], broken(Content), Blocked),
+            (Members, "source", &[], &[], broken(Members), Blocked),
             (
                 Permissions,
                 "source",
@@ -1859,7 +1890,7 @@ mod classify_tests {
                 broken(Permissions),
                 Blocked,
             ),
-            // A chained envelope off its chain never publishes.
+            // An envelope off its chain never publishes.
             (Content, "source", &[], &[], None, Unconfirmed),
             (
                 Content,
@@ -1908,6 +1939,23 @@ mod classify_tests {
                 &[],
                 &[],
                 on(Reconcile, &["other"], 2),
+                Dead,
+            ),
+            (Members, "source", &[], &[], None, Unconfirmed),
+            (
+                Members,
+                "source",
+                &[],
+                &[],
+                on(Members, &["other"], 1),
+                Unconfirmed,
+            ),
+            (
+                Members,
+                "source",
+                &[],
+                &[],
+                on(Members, &["other"], 2),
                 Dead,
             ),
             (Permissions, "source", &[], &[], None, Unconfirmed),
@@ -1961,22 +2009,32 @@ mod classify_tests {
                 "{kind:?} of {source}, applied {applied:?}, rejected {rejected:?}"
             );
         }
-        // Content on its chain waits on a broken permissions chain of its source.
-        let mut envelope = base.clone();
-        envelope.kind = Content;
-        envelope.source_id = "source".into();
-        envelope.envelope_id = "on".into();
-        envelope.lease_generation = 1;
-        let chains = BTreeMap::from([
-            (("source".to_owned(), Content), whole(&["on"], 1)),
-            (("source".to_owned(), Permissions), Chain::Broken),
-        ]);
-        let facts = Facts {
-            resolved: &Resolved::default(),
-            retired: &retired,
-            chains: &chains,
-        };
-        assert_eq!(classify(&envelope, &facts), Blocked);
+        // What an envelope on its chain does beside a broken authorization chain
+        // of its source.
+        for (kind, beside, state) in [
+            (Content, Permissions, Blocked),
+            (Content, Members, Blocked),
+            (Reconcile, Permissions, Blocked),
+            (Reconcile, Members, Blocked),
+            (Permissions, Members, Blocked),
+            (Members, Permissions, Pending),
+        ] {
+            let mut envelope = base.clone();
+            envelope.kind = kind;
+            envelope.source_id = "source".into();
+            envelope.envelope_id = "on".into();
+            envelope.lease_generation = 1;
+            let chains = BTreeMap::from([
+                (("source".to_owned(), kind), whole(&["on"], 1)),
+                (("source".to_owned(), beside), Chain::Broken),
+            ]);
+            let facts = Facts {
+                resolved: &Resolved::default(),
+                retired: &retired,
+                chains: &chains,
+            };
+            assert_eq!(classify(&envelope, &facts), state, "{kind:?}, {beside:?}");
+        }
     }
 }
 

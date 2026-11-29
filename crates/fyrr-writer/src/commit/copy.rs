@@ -212,6 +212,10 @@ pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
         state.last = None;
         state.lease = None;
         state.updated_at = chrono::DateTime::UNIX_EPOCH;
+        // No members are applied in the copy: its first read replaces none.
+        if state.kind == SyncKind::Members {
+            state.completed_generation = state.rejection_generation;
+        }
         let target = Path::from(format!(
             "{root}/{}",
             fyrr_reader::storage::relative_path(&object.location, &source_root)
