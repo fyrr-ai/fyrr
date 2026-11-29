@@ -729,6 +729,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   first time in a namespace could fail one of them. The object is now missing,
   as it was when the read looked.
 
+- On local storage, a write failed as a missing object when another process
+  removed a directory that the write had just created and not opened yet. The
+  write creates it again.
+
 - `fyrr writer commit --receipt` answers `receipt_unpublished` for an envelope
   that a publication rejected, also one that publication lists as applied and
   as rejected: a revision conflict, or a write API `delete_where` over more

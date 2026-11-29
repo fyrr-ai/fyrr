@@ -844,6 +844,49 @@ fn local_store_reads_tolerate_concurrent_directory_creation() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Someone may remove an empty directory after a write created it and before
+/// the write opened it: the write starts over, also when the directory above
+/// is gone, and answers as if the directory had been missing all along.
+#[test]
+fn local_store_writes_tolerate_concurrent_directory_removal() {
+    for (action, outcome) in [
+        ("create", "won"),
+        ("overwrite", "won"),
+        ("update", "precondition"),
+    ] {
+        let root = scratch(&format!("removal-{action}"));
+        let store = LocalStore::open(&root).unwrap();
+        std::fs::create_dir(root.join("namespaces")).unwrap();
+        let marker = root.join("directory");
+        let result = root.join("result");
+        let mut writer = child(
+            &root,
+            action,
+            &[
+                ("FYRR_TEST_LOCAL_HOLD_DIRECTORY", marker.as_os_str()),
+                ("FYRR_TEST_LOCAL_PAYLOAD", "writer".as_ref()),
+                ("FYRR_TEST_LOCAL_EXPECTED", "\"0\"".as_ref()),
+                ("FYRR_TEST_LOCAL_RESULT", result.as_os_str()),
+            ],
+        );
+        reached(&marker, &mut writer);
+        std::fs::remove_dir(root.join("namespaces/ns")).unwrap();
+        std::fs::remove_dir(root.join("namespaces")).unwrap();
+        std::fs::write(marker.with_extension("go"), b"").unwrap();
+        assert!(writer.wait().unwrap().success(), "{action}");
+        assert_eq!(
+            std::fs::read_to_string(&result).unwrap(),
+            outcome,
+            "{action}"
+        );
+        if outcome == "won" {
+            assert_eq!(read(&store, &root), b"writer", "{action}");
+        }
+        assert!(staged(&root).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// Every write draws a new random tag, so an object deleted and created
 /// again never matches a tag of an earlier incarnation, whatever inode it
 /// reuses and whatever bytes it holds.

@@ -412,9 +412,21 @@ impl LocalStore {
     /// Opens the directories `names` one below the other, starting at the
     /// held root descriptor. No component is followed when it is a symlink,
     /// so the result is beneath the root whatever happens to the tree
-    /// meanwhile. `create` makes missing directories private.
+    /// meanwhile. `create` makes missing directories private, and starts over
+    /// when one is removed before it is opened.
     fn chain(&self, names: &[String], create: bool) -> std::io::Result<Vec<Directory>> {
-        let mut chain = vec![self.root_directory()?];
+        for _ in 0..ATTEMPTS {
+            let root = self.root_directory()?;
+            match Self::walk(root, names, create) {
+                Err(error) if create && error.kind() == ErrorKind::NotFound => {}
+                walked => return walked,
+            }
+        }
+        Err(contended())
+    }
+
+    fn walk(root: Directory, names: &[String], create: bool) -> std::io::Result<Vec<Directory>> {
+        let mut chain = vec![root];
         for name in names {
             let above = chain.last().expect("the chain starts at the root");
             let open = || {
@@ -428,7 +440,11 @@ impl LocalStore {
             let opened = match open() {
                 Err(rustix::io::Errno::NOENT) if create => {
                     match rustix::fs::mkdirat(&above.file, name.as_str(), Mode::RWXU) {
-                        Ok(()) | Err(rustix::io::Errno::EXIST) => open(),
+                        Ok(()) | Err(rustix::io::Errno::EXIST) => {
+                            #[cfg(test)]
+                            tests::hold("directory");
+                            open()
+                        }
                         Err(error) => Err(error),
                     }
                 }
