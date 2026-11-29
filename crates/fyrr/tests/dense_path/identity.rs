@@ -51,7 +51,11 @@ pub(super) async fn link_account(config: &Path, source: &str, account: &str) {
         .unwrap();
 }
 
-fn import(config: &Path, root: &Path, snapshot: &DirectorySnapshot) -> std::process::Output {
+pub(super) fn import(
+    config: &Path,
+    root: &Path,
+    snapshot: &DirectorySnapshot,
+) -> std::process::Output {
     let path = root.join("directory-input.json");
     std::fs::write(&path, write_contract(snapshot)).unwrap();
     host_command(config)
@@ -60,7 +64,7 @@ fn import(config: &Path, root: &Path, snapshot: &DirectorySnapshot) -> std::proc
         .output()
         .unwrap()
 }
-fn applied(config: &Path, root: &Path, snapshot: &DirectorySnapshot) -> Value {
+pub(super) fn applied(config: &Path, root: &Path, snapshot: &DirectorySnapshot) -> Value {
     let result = import(config, root, snapshot);
     assert!(result.status.success(), "{}", report(&result));
     serde_json::from_slice(&result.stdout).unwrap()

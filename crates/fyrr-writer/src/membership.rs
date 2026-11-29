@@ -43,16 +43,31 @@ pub async fn build(
                 if newest.get(&envelope.source_id) != Some(&&envelope.envelope_id) {
                     continue;
                 }
-                let input =
-                    member_input(config, store.as_ref(), &root, envelopes, envelope, payload)
-                        .await?;
+                let input = member_input(
+                    config,
+                    store.as_ref(),
+                    &root,
+                    envelopes,
+                    envelope,
+                    payload,
+                    &inputs,
+                    configured.generation,
+                )
+                .await?;
                 inputs
                     .retain(|i| i.kind != IdentityInputKind::Source || i.id != envelope.source_id);
                 inputs.push(input);
             }
             EnvelopePayload::Permissions(payload) if !payload.container_grants.is_empty() => {
-                let input =
-                    permission_input(store.as_ref(), &root, envelope, payload, &inputs).await?;
+                let input = permission_input(
+                    store.as_ref(),
+                    &root,
+                    envelope,
+                    payload,
+                    &inputs,
+                    configured.generation,
+                )
+                .await?;
                 inputs.retain(|i| i.id != input.id);
                 inputs.push(input);
             }
@@ -147,6 +162,11 @@ pub async fn build(
     Ok(configured)
 }
 
+/// `generation` is the one after the published identity's, which is in the key
+/// of a joined snapshot: a late delete of an older generation's object cannot
+/// hit it. A snapshot that `inputs` hold keeps its object, so one that waits for
+/// the first content changes no identity at each commit.
+#[allow(clippy::too_many_arguments)]
 async fn member_input(
     config: &Config,
     store: &dyn ObjectStore,
@@ -154,6 +174,8 @@ async fn member_input(
     group: &[PreparedEnvelope],
     envelope: &PreparedEnvelope,
     payload: &MembersPayload,
+    inputs: &[IdentityInput],
+    generation: u64,
 ) -> Result<IdentityInput> {
     let input = |object, digest| IdentityInput {
         kind: IdentityInputKind::Source,
@@ -225,7 +247,13 @@ async fn member_input(
         body: BatchBody::PrincipalSnapshot(snapshot),
     };
     let hash = digest(&write_contract(&batch));
-    let object = format!("members/{}.json", &hash[7..]);
+    if let Some(held) = inputs
+        .iter()
+        .find(|i| i.id == envelope.source_id && i.digest == hash)
+    {
+        return Ok(input(held.object.clone(), hash));
+    }
+    let object = format!("members/{generation}-{}.json", &hash[7..]);
     crate::secrets::put(
         config,
         store,
@@ -242,6 +270,7 @@ async fn permission_input(
     envelope: &PreparedEnvelope,
     payload: &PermissionsPayload,
     inputs: &[IdentityInput],
+    generation: u64,
 ) -> Result<IdentityInput> {
     let id = format!("permissions:{}", envelope.source_id);
     let mut grants = BTreeMap::new();
@@ -266,19 +295,13 @@ async fn permission_input(
     };
     p.documents.clear();
     p.container_grants = grants.into_values().collect();
-    let hash = digest(&write_contract(&snapshot));
-    let object = format!("grants/{}.json", &hash[7..]);
-    crate::prepare::put_immutable(
-        store,
-        &object_store::path::Path::from(format!("{root}/{object}")),
-        &snapshot,
-    )
-    .await?;
+    let pointer =
+        crate::prepare::put_generation(store, root, "grants", generation, &snapshot).await?;
     Ok(IdentityInput {
         kind: IdentityInputKind::Source,
         id,
-        object,
-        digest: hash,
+        object: pointer.object,
+        digest: pointer.digest,
         read_at: envelope.created_at,
     })
 }

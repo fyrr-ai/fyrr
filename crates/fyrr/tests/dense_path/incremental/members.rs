@@ -602,3 +602,194 @@ async fn incremental_a_members_read_reads_no_log_on_storage() {
     assert!(reads(&worker));
     settled(&commit, &[]);
 }
+
+/// The keys of the `members/`, `grants/` and `directory/` objects of the namespace.
+async fn input_objects(config: &Path) -> BTreeSet<String> {
+    use futures::TryStreamExt;
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let mut found = BTreeSet::new();
+    for prefix in ["members", "grants", "directory"] {
+        let listed: Vec<_> = store
+            .list(Some(&ns.clone().join(prefix)))
+            .try_collect()
+            .await
+            .unwrap();
+        found.extend(
+            listed
+                .iter()
+                .map(|o| fyrr_reader::storage::relative_path(&o.location, &ns)),
+        );
+    }
+    found
+}
+
+/// The keys of the objects that the published identity is built from, and its
+/// generation.
+async fn named(config: &Path) -> (BTreeSet<String>, u64) {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap()
+        .unwrap();
+    let identity: fyrr_core::identity::IdentityArtifact =
+        fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.identity)
+            .await
+            .unwrap();
+    let objects = identity.inputs.into_iter().map(|i| i.object).collect();
+    (objects, head.identity.generation)
+}
+
+/// A storage that refuses every PUT of an object whose key holds `part`.
+fn refusing(
+    config: &Path,
+    part: &'static str,
+) -> (PathBuf, crate::dense_path::corrections::ProxyGuard) {
+    let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+        let line = request.lines().next().unwrap_or_default();
+        !after && line.starts_with("PUT ") && line.contains(part)
+    });
+    let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let config = crate::dense_path::corrections::proxied(config, &endpoint);
+    (config, proxy)
+}
+
+/// What a dead worker, committer or directory import left is named by no later
+/// generation, which writes the same bytes under a key of its own: a late
+/// delete of what was left hits nothing that is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_generation_on_storage() {
+    use crate::dense_path::identity::{applied, import, snapshot as directory, user};
+    let (worker, commit, root) = published();
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let before = input_objects(&worker).await;
+    let mut value = snapshot(2, true);
+    value["members"][2]["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"more","members":["usr:u"]}));
+    value["container_grants"] = json!([[{"container_id":"folder","container_kind":"folder",
+        "permission_revision":"c1","readers":["grp:group"]}]]);
+    input(&root, value);
+    // A worker dies before the envelope of its first part, a committer and an
+    // import before the identity that names what they wrote.
+    let (refused, proxy) = refusing(&worker, "/envelopes/");
+    assert!(!sync(&refused, "members").status.success());
+    drop(proxy);
+    fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
+    read_ok(&worker);
+    let mut imported = directory(&loaded.config, "test-directory");
+    imported
+        .users
+        .push(user(&loaded.config, "fixture@example.test"));
+    let mut other = imported.clone();
+    other.built_at -= chrono::Duration::seconds(1);
+    other.users.push(user(&loaded.config, "other@example.test"));
+    let (refused, proxy) = refusing(&commit, "/identity/");
+    let dies_committing = || {
+        let died = crate::dense_path::coordination::host_command(&refused)
+            .args(["writer", "commit"])
+            .output()
+            .unwrap();
+        assert!(!died.status.success());
+    };
+    dies_committing();
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    dies_committing();
+    assert!(!import(&refused, &root, &imported).status.success());
+    drop(proxy);
+    fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
+    let waiting: BTreeSet<_> = envelopes(&worker)
+        .await
+        .into_iter()
+        .filter_map(|(_, e)| match e.payload {
+            EnvelopePayload::Members(p) => Some(p.snapshot_object),
+            _ => None,
+        })
+        .collect();
+    let dead: BTreeSet<_> = input_objects(&worker)
+        .await
+        .into_iter()
+        .filter(|object| !before.contains(object) && !waiting.contains(object))
+        .collect();
+    let generation = named(&commit).await.1;
+    // Another identity generation is published before they are done again.
+    for snapshot in [&other, &imported] {
+        applied(&commit, &root, snapshot);
+    }
+    publish(&commit);
+    let (objects, _) = named(&commit).await;
+    assert_eq!(objects.len(), 3, "{objects:?}");
+    assert!(objects.is_disjoint(&dead), "{objects:?} and {dead:?}");
+    let of = |prefix: &str| dead.iter().filter(|o| o.starts_with(prefix)).count();
+    assert_eq!(
+        (
+            of("members/incremental-"),
+            of(&format!("members/{}-", generation + 1)),
+            of(&format!("grants/{}-", generation + 1)),
+            of(&format!("directory/{}-", generation + 1)),
+            dead.len(),
+        ),
+        (1, 1, 1, 1, 4),
+        "{dead:?}"
+    );
+    let keys: BTreeSet<_> = objects
+        .iter()
+        .map(|object| object.rsplit_once('-').unwrap().0.to_owned())
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            format!("directory/{}", generation + 2),
+            format!("grants/{}", generation + 3),
+            format!("members/{}", generation + 4),
+        ])
+    );
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    for object in &dead {
+        store
+            .delete(&object_store::path::Path::from(format!("{ns}/{object}")))
+            .await
+            .unwrap();
+    }
+    imported.built_at = fyrr_core::clock::now();
+    imported
+        .users
+        .push(user(&loaded.config, "other@example.test"));
+    applied(&commit, &root, &imported);
+    publish(&commit);
+    assert!(reads(&worker));
+    settled(&commit, &[]);
+}
+
+/// A members snapshot of several parts that waits for the first content keeps
+/// its object in the commits after the one that named it, also in the one that
+/// publishes that content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_waiting_members_snapshot_keeps_its_object_on_storage() {
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, false, "listings", setup);
+    drop_other_sources(&worker).await;
+    input(&root, snapshot(1, true));
+    read_ok(&worker);
+    assert!(publish(&commit)["publication_id"].is_null());
+    let first = (named(&commit).await, input_objects(&worker).await);
+    let writes = observed_writes(&commit, 2);
+    assert!(writes.is_empty(), "an idle commit wrote {writes:?}");
+    initial(&root);
+    worker_sync(
+        &worker,
+        &["incremental", "--kind", "content", "--kind", "permissions"],
+    );
+    publish(&commit);
+    assert!(reads(&worker));
+    assert_eq!((named(&commit).await, input_objects(&worker).await), first);
+    settled(&commit, &[]);
+}

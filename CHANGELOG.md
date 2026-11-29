@@ -20,6 +20,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   codes `restore_authorization_changed` and `restore_verification_failed` are
   gone. A namespace of an earlier build is not upgraded; recreate it.
 
+- The keys of `members/`, `grants/` and `directory/` objects carry a generation,
+  so a late delete of an old object cannot hit one that a later generation
+  writes with the same bytes: `grants/`, `directory/`, `directory/state-` and a
+  joined `members/` snapshot that of the identity (`{generation}-{hash}`), a
+  worker's `members/` part its source and the lease generation of its cursor
+  (`{source}-{generation}-{hash}`). Objects under the old keys stay readable.
+
 - An index entry of a content manifest holds the name, UUID and partitions of
   the index. Its `kind` and `column` are gone; Lance records both.
 

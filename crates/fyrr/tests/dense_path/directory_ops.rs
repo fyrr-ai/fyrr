@@ -129,6 +129,27 @@ async fn state(config: &Path) -> ServingHead {
     publication(config).await.0
 }
 
+/// The provisioning state that the published directory snapshot names.
+async fn scim_state(config: &Path) -> fyrr_core::directory::DirectoryStatePointer {
+    let (_, identity) = super::identity::artifact(config).await;
+    let input = identity
+        .inputs
+        .iter()
+        .find(|i| i.kind == fyrr_core::identity::IdentityInputKind::Directory)
+        .unwrap();
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    fyrr_writer::secrets::read::<fyrr_core::directory::DirectorySnapshot>(
+        &loaded.config,
+        store.as_ref(),
+        &object_store::path::Path::from(format!("{root}/{}", input.object)),
+    )
+    .await
+    .unwrap()
+    .state
+    .unwrap()
+}
+
 #[tokio::test]
 #[ignore = "owned Keycloak, writer HTTP/MCP and RustFS; scripts/ci"]
 async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_storage() {
@@ -444,6 +465,37 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
             204,
         )
         .await;
+    // A state that comes back, here the empty one, is an object of its own.
+    let empty = scim_state(&commit).await;
+    let again = service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("again@example.test"),
+            None,
+            201,
+        )
+        .await;
+    service
+        .request(
+            Method::DELETE,
+            &path(&again, true),
+            Value::Null,
+            Some(version(&again)),
+            204,
+        )
+        .await;
+    let later = scim_state(&commit).await;
+    assert_eq!(later.digest, empty.digest);
+    assert_ne!(later.object, empty.object);
+    assert!(
+        later.object.starts_with(&format!(
+            "directory/state-{}-",
+            state(&commit).await.identity.generation
+        )),
+        "{}",
+        later.object
+    );
     drop(client);
     drop(service);
     let logs = std::fs::read_to_string(root.join("service.stderr")).unwrap();

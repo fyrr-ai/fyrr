@@ -510,7 +510,7 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
             let bytes =
                 serde_json::to_vec(&state).map_err(|_| ScimError::new(400, "invalidSyntax"))?;
             let digest = fyrr_reader::embedding::digest(&bytes);
-            let object = format!("directory/state-{}.json", &digest[7..]);
+            let object = format!("directory/state-{revision}-{}.json", &digest[7..]);
             let (store, root) = namespace_store(config)?;
             crate::secrets::put(
                 config,
