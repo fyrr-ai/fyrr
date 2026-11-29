@@ -1862,7 +1862,7 @@ async fn a_writer_service_publishing_four_namespaces_reads_each_checkpoint_once(
 /// object, as measured: to the configured namespace, and to another, which adds
 /// the idle commit of the configured one. A kind that is not here is not asked
 /// for. The writes are exact; the reads are upper bounds.
-const API_WRITE_REQUESTS: [(&str, usize, usize); 11] = [
+const API_WRITE_REQUESTS: [(&str, usize, usize); 10] = [
     ("PUT cursors/", 3, 3),
     ("PUT envelopes/", 1, 1),
     ("PUT head.json", 3, 3),
@@ -1873,7 +1873,6 @@ const API_WRITE_REQUESTS: [(&str, usize, usize); 11] = [
     ("GET other", 67, 79),
     ("HEAD other", 27, 37),
     ("LIST envelopes/", 4, 6),
-    ("LIST other", 12, 12),
 ];
 
 /// One warm API write of one row stays within its requests, and the idle window
