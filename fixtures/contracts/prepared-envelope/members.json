@@ -21,7 +21,7 @@
     "type": "members",
     "complete_read": false,
     "snapshot_id": "snap-2026-09-30T09:00:00Z",
-    "snapshot_object": "identity/inputs/slack-acme/snap-2026-09-30T09:00:00Z.json",
+    "snapshot_object": "members/slack-acme-0-28cb1d362aef52f7c19727c8deed79ea8bea9717dc638d13dc1dfd3a53ff9227.json",
     "snapshot_digest": "sha256:28cb1d362aef52f7c19727c8deed79ea8bea9717dc638d13dc1dfd3a53ff9227",
     "part": 0,
     "last": true,

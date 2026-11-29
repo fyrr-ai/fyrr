@@ -1042,7 +1042,8 @@ pub async fn non_content(
             let (store, root) = namespace_store(config)?;
             let bytes = write_contract(batch);
             let hash = digest(&bytes);
-            let object = format!("members/{}.json", &hash[7..]);
+            // The lease generation is the cursor's own, so the source is in the key.
+            let object = format!("members/{source}-{}-{}.json", link(state).0, &hash[7..]);
             crate::secrets::put(
                 config,
                 store.as_ref(),

@@ -58,6 +58,7 @@ pub(crate) async fn commit_one(
     let unchanged = head.clone();
     let identity_changed = refresh_identity(
         config,
+        lease,
         store.as_ref(),
         &root,
         &mut head,
@@ -498,7 +499,8 @@ async fn accept_envelopes(
 }
 
 /// The identity the configuration and the inputs give, and whether the head
-/// must point at a new generation of it.
+/// must point at a new generation of it. `epoch` is that of the lease under which
+/// the objects of `envelopes` are written.
 async fn next_identity(
     config: &Config,
     store: &dyn ObjectStore,
@@ -506,6 +508,7 @@ async fn next_identity(
     head: &ServingHead,
     policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
+    epoch: u64,
 ) -> Result<(IdentityArtifact, bool)> {
     let current_identity: IdentityArtifact =
         fyrr_reader::storage::artifact(store, root, &head.identity).await?;
@@ -515,8 +518,15 @@ async fn next_identity(
         .checked_add(1)
         .ok_or(WriterError::IdentityGenerationOverflow)?;
     let configured = configured_identity(config, identity_generation)?;
-    let mut next_identity =
-        crate::membership::build(config, &current_identity, policy, envelopes, configured).await?;
+    let mut next_identity = crate::membership::build(
+        config,
+        &current_identity,
+        policy,
+        envelopes,
+        configured,
+        epoch,
+    )
+    .await?;
     let identity_changed = next_identity.principals != current_identity.principals
         || next_identity.tokens != current_identity.tokens
         || next_identity.subjects != current_identity.subjects;
@@ -529,14 +539,23 @@ async fn next_identity(
 
 async fn refresh_identity(
     config: &Config,
+    lease: &LeaseGuard,
     store: &dyn ObjectStore,
     root: &Path,
     head: &mut ServingHead,
     policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
 ) -> Result<bool> {
-    let (next_identity, pointer_changed) =
-        next_identity(config, store, root, head, policy, envelopes).await?;
+    let (next_identity, pointer_changed) = next_identity(
+        config,
+        store,
+        root,
+        head,
+        policy,
+        envelopes,
+        lease.holder().epoch,
+    )
+    .await?;
     if pointer_changed {
         head.identity = crate::prepare::put_generation(
             store,
@@ -603,8 +622,9 @@ pub(crate) async fn idle(
     read: &mut Markers,
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
+    // No lease, and no envelope to write an object of.
     let (identity, identity_changed) =
-        next_identity(config, store.as_ref(), &root, head, policy, &[]).await?;
+        next_identity(config, store.as_ref(), &root, head, policy, &[], 0).await?;
     if identity_changed
         || !crate::envelopes::purged_envelopes(config, head, policy)
             .await?

@@ -206,7 +206,8 @@ pub(crate) async fn publish_held(
     {
         return Err(WriterError::DirectorySnapshotStale);
     }
-    let object = format!("directory/{}.json", &hash[7..]);
+    let epoch = lease.holder().epoch;
+    let object = format!("directory/{epoch}-{}.json", &hash[7..]);
     crate::secrets::put(
         config,
         store.as_ref(),
@@ -232,7 +233,7 @@ pub(crate) async fn publish_held(
         .ok_or(WriterError::IdentityGenerationOverflow)?;
     let configured = crate::commit::configured_identity(config, generation)?;
     let policy = fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
-    let next = crate::membership::build(config, &inputs, &policy, &[], configured).await?;
+    let next = crate::membership::build(config, &inputs, &policy, &[], configured, epoch).await?;
     if next.principals == current.principals
         && next.tokens == current.tokens
         && next.subjects == current.subjects
