@@ -365,6 +365,15 @@ async fn refusal(
     )
 }
 
+/// The part before `envelope` of its listing, the link before it of its chain:
+/// none for a first part and for every other kind.
+pub(super) fn part_before(envelope: &PreparedEnvelope) -> Option<&String> {
+    match &envelope.payload {
+        EnvelopePayload::Reconcile(p) if p.part > 0 => envelope.previous.as_ref(),
+        _ => None,
+    }
+}
+
 async fn accept_envelopes(
     config: &Config,
     head: &ServingHead,
@@ -381,17 +390,45 @@ async fn accept_envelopes(
     // The sources and authorization kinds with an envelope rejected in this
     // pass, with the newest rejection generation rejected.
     let mut rewinding = BTreeMap::new();
+    // The listing parts after one that a publication applied.
+    let mut begun = BTreeSet::new();
+    let resolved = resolved(config, head).await?;
     for envelope in envelopes {
+        let before = part_before(&envelope);
+        if before.is_some_and(|id| resolved.applied(id) || begun.contains(id)) {
+            begun.insert(envelope.envelope_id.clone());
+        }
         // An authorization envelope that follows a rejected one of its source
         // and kind was prepared on the cursor the rejected one moved, or is a
-        // later part of its read: it is rejected and read again.
+        // later part of its read: it is rejected and read again. So is a listing
+        // part that follows a rejected one, also one that lands later.
         let reason = if rewound(&rewinding, &envelope) {
             Some("authorization_rewind_required")
+        } else if before.is_some_and(|id| resolved.rejected(id) || rejected.contains(id)) {
+            Some("listing_rewind_required")
         } else {
-            refusal(config, head, current_policy, markers, &envelope).await?
+            // The age and the bounds of a listing are judged until a publication
+            // applied a part of it: a begun one is finished.
+            refusal(config, head, current_policy, markers, &envelope)
+                .await?
+                .filter(|reason| {
+                    !matches!(*reason, "envelope_expired" | "envelope_bounds_exceeded")
+                        || !begun.contains(&envelope.envelope_id)
+                })
         };
         if let Some(reason) = reason {
             crate::apply::reject(config, &envelope, reason, &mut rejected).await?;
+            // A listing is rejected whole: so are its parts before this one.
+            let mut before = before.cloned();
+            while let Some(at) = accepted
+                .iter()
+                .position(|e: &PreparedEnvelope| Some(&e.envelope_id) == before.as_ref())
+            {
+                let part = accepted.remove(at);
+                crate::apply::reject(config, &part, "listing_rewind_required", &mut rejected)
+                    .await?;
+                before = part_before(&part).cloned();
+            }
             if envelope.kind.is_authorization() {
                 let generation = rewinding
                     .entry((envelope.source_id.clone(), envelope.kind))
