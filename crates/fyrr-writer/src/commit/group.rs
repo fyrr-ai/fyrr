@@ -130,11 +130,21 @@ pub(crate) async fn commit_one(
         dataset,
         mut lineage,
         acl_changed,
+        written,
         ..
     } = work;
     let verified = match &dataset {
         Some(dataset) => {
-            verify_content(config, dataset, &head, &envelopes, &mut rejected, sequence).await?
+            verify_content(
+                config,
+                dataset,
+                &head,
+                &envelopes,
+                &mut rejected,
+                sequence,
+                &written,
+            )
+            .await?
         }
         None => false,
     };
@@ -286,6 +296,7 @@ async fn verify_content(
     envelopes: &[PreparedEnvelope],
     rejected: &mut Vec<String>,
     sequence: u64,
+    written: &crate::apply::Written,
 ) -> Result<bool> {
     let mut verification = Ok(());
     if head.content.is_none() {
@@ -301,8 +312,10 @@ async fn verify_content(
         }
     }
     if verification.is_ok() {
-        verification =
-            crate::apply::verify_publication(config, dataset, envelopes, sequence, rejected).await;
+        verification = crate::apply::verify_publication(
+            config, dataset, envelopes, sequence, rejected, written,
+        )
+        .await;
     }
     if let Err(reason) = verification {
         if head.content.is_some() {

@@ -7,6 +7,7 @@ pub(super) struct ContentWork<'a> {
     pub(super) dataset: Option<Dataset>,
     pub(super) lineage: CommitLineage,
     pub(super) acl_changed: bool,
+    pub(super) written: crate::apply::Written,
 }
 
 /// The published version of the dataset and the latest version of any
@@ -66,6 +67,7 @@ impl<'a> ContentWork<'a> {
             dataset,
             lineage,
             acl_changed,
+            written: Default::default(),
         })
     }
     pub(super) async fn fts_merge_needed(&self) -> Result<bool> {
@@ -106,8 +108,15 @@ impl<'a> ContentWork<'a> {
             }
             if let Some(ds) = &mut self.dataset {
                 for envelope in group {
-                    let (keys, fragments, narrowed) =
-                        crate::apply::content(config, ds, envelope, sequence, rejected).await?;
+                    let (keys, fragments, narrowed) = crate::apply::content(
+                        config,
+                        ds,
+                        envelope,
+                        sequence,
+                        rejected,
+                        &mut self.written,
+                    )
+                    .await?;
                     self.acl_changed |= narrowed;
                     apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
                 }
@@ -120,6 +129,13 @@ impl<'a> ContentWork<'a> {
                     unreachable!()
                 };
                 crate::apply::check_table(payload, None)?;
+                self.written.extend(
+                    payload
+                        .documents
+                        .iter()
+                        .filter(|d| d.intent == DocumentIntent::Replace)
+                        .map(|d| ((envelope.source_id.clone(), d.root_id.clone()), d.records)),
+                );
                 for fragment in crate::apply::initial_deletes(config, envelope, sequence).await? {
                     fragments.push(
                         serde_json::from_value(fragment)
