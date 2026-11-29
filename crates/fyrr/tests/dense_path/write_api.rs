@@ -2542,3 +2542,150 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+/// Asserts that each publication of the chain records the files of each of its
+/// index segments as storage lists them, and that Lance's index metadata does
+/// too. Returns the kinds of the indexes and the number of their segments.
+async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<String>, usize) {
+    use futures::TryStreamExt;
+    use lance::index::DatasetIndexExt;
+    use object_store::ObjectStore;
+    use std::collections::{BTreeMap, BTreeSet};
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (head, mut manifest) = super::coordination::publication(config).await;
+    let dataset = fyrr_reader::storage::pinned_with(&loaded.config, &head, None)
+        .await
+        .unwrap();
+    let (mut kinds, mut segments) = (BTreeSet::new(), BTreeSet::new());
+    loop {
+        let native = dataset
+            .checkout_version(manifest.lance_version)
+            .await
+            .unwrap()
+            .load_indices()
+            .await
+            .unwrap();
+        for index in &manifest.indexes {
+            let prefix = format!("_indices/{}/", index.uuid);
+            let listed: BTreeMap<String, u64> = store
+                .list(Some(&object_store::path::Path::from(format!(
+                    "{root}/dataset.lance/{prefix}"
+                ))))
+                .map_ok(|object| {
+                    let path = object.location.as_ref().split_once(&prefix).unwrap().1;
+                    (path.to_owned(), object.size)
+                })
+                .try_collect()
+                .await
+                .unwrap();
+            let recorded: BTreeMap<String, u64> = manifest
+                .files
+                .iter()
+                .filter_map(|file| {
+                    let path = file.path.strip_prefix(&prefix)?;
+                    Some((path.to_owned(), file.size_bytes))
+                })
+                .collect();
+            let segment = native
+                .iter()
+                .find(|segment| segment.uuid.to_string() == index.uuid)
+                .unwrap();
+            let named = segment.file_size_map().into_iter().collect();
+            assert!(!listed.is_empty(), "{index:?}");
+            assert_eq!(recorded, listed, "manifest, {index:?}");
+            assert_eq!(listed, named, "Lance, {index:?}");
+            kinds.insert(index.kind.clone());
+            segments.insert(index.uuid.clone());
+        }
+        let Some(previous) = &manifest.previous_publication_id else {
+            return (kinds, segments.len());
+        };
+        manifest = fyrr_reader::storage::read_contract(
+            store.as_ref(),
+            &object_store::path::Path::from(format!("{root}/publications/{previous}.json")),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// A publication takes the files of a new index segment from Lance's index
+/// metadata. They are the files that storage lists, with their sizes, for an index
+/// of each kind: created, appended (rows with and without values), merged, carried
+/// over, appended after a compaction, built by maintenance and restored.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_records_the_index_files_that_storage_lists_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    // Maintenance runs when the test asks for it.
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let settings = json!({
+        "fts_positions": true,
+        "attributes": {
+            "name": "string", "word": "string", "tags": {"array": "string"}, "sold": "bool",
+            "price": "float", "stock": "int", "seen": "datetime", "amount": "uint",
+            "key": "uuid", "sizes": {"array": "int"},
+        },
+        "attribute_indexes": {
+            "name": {"full_text": true, "ngram": true},
+            "word": {"full_text": true, "analyzer": {"tokenizer": "unicode"}},
+            "tags": {"full_text": true},
+        },
+        "vectors": {
+            "image": {"dimensions": 16},
+            "parts": {"dimensions": 16, "multi": true},
+        },
+    });
+    let row = |n: usize| {
+        json!({
+            "id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024),
+            "name": format!("name {n}"), "word": "na\u{ef}ve", "tags": ["red", "blue"],
+            "sold": n == 0, "price": 1.5, "stock": n, "seen": "2026-01-02T03:04:05Z",
+            "amount": n, "key": format!("00000000-0000-4000-8000-{n:012}"), "sizes": [n, 2],
+            "image": vector(n + 20, 16), "parts": [vector(n + 40, 16), vector(n + 60, 16)],
+        })
+    };
+    let bare = |n: usize| json!({"id": format!("r{n}"), "text": "bare", "vector": vector(n, 1024)});
+    let writer = Writer::start(&config, &root, address).await;
+    let post = async |body: Value| {
+        let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+        assert_eq!(status, 200, "{answer}");
+    };
+    post(json!({"settings": settings, "upserts": [row(0), row(1), row(2)]})).await;
+    post(json!({"upserts": [row(3)]})).await;
+    post(json!({"upserts": [bare(4)]})).await;
+    let before = super::coordination::publication(&config).await.1;
+    post(json!({"upserts": [row(5)], "deletes": ["r1"]})).await;
+    // An index that a maintenance builds, on a column that holds no value.
+    post(json!({"settings": {"attributes": {"late": "string"},
+        "attribute_indexes": {"late": {"full_text": true, "ngram": true}}}}))
+    .await;
+    let steps = run_when_free(&config, &["writer", "maintain"]).await;
+    assert!(
+        ["compaction_steps", "index_merge_steps"]
+            .iter()
+            .all(|step| steps[step].as_u64().unwrap() > 0),
+        "{steps}"
+    );
+    post(json!({"upserts": [row(6)]})).await;
+    run_when_free(&config, &["writer", "restore", &before.publication_id]).await;
+    post(json!({"upserts": [row(7), bare(8)]})).await;
+    drop(writer);
+    let (kinds, segments) = index_files_as_listed(&config).await;
+    let expected = [
+        "bitmap",
+        "btree",
+        "inverted",
+        "ivf_rq",
+        "label_list",
+        "ngram",
+    ];
+    assert!(kinds.iter().eq(expected), "{kinds:?}");
+    assert!(segments > 100, "{segments} segments");
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}

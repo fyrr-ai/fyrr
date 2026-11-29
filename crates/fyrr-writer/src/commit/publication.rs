@@ -3,6 +3,7 @@ use fyrr_core::attributes::{
     AttributeIndexes, attribute_index_kind, indexes_present, possible_indexes,
 };
 use lance::index::DatasetIndexInternalExt;
+use lance::table::format::IndexMetadata;
 use lance_index::metrics::NoOpMetricsCollector;
 
 /// The chained envelopes a commit took, by source, kind and ID, in sequence order.
@@ -179,6 +180,7 @@ pub(crate) async fn write_manifest(
         dataset,
         previous_manifest.as_ref(),
         &indexes,
+        &actual,
     )
     .await?;
     let sizes = fyrr_reader::storage::file_sizes(&files);
@@ -360,9 +362,12 @@ async fn file_inventory(
     dataset: &Dataset,
     previous_manifest: Option<&ContentManifest>,
     indexes: &[IndexIdentity],
+    segments: &[IndexMetadata],
 ) -> Result<Vec<FileRef>> {
+    let index_uuids: HashSet<_> = indexes.iter().map(|index| index.uuid.as_str()).collect();
     // Carry immutable file sizes forward. Incremental publications inspect only
-    // new data/deletion files and new native index UUIDs, not the whole S3 corpus.
+    // new data/deletion files, not the whole S3 corpus; Lance's metadata names the
+    // files of a new index segment and their sizes.
     let dataset_root = root.clone().join("dataset.lance");
     let mut inventory: std::collections::BTreeMap<String, u64> = previous_manifest
         .map(|m| {
@@ -415,31 +420,23 @@ async fn file_inventory(
             .flat_map(|m| &m.indexes)
             .map(|i| i.uuid.as_str())
             .collect();
-        for index in indexes {
-            if !old_uuids.contains(index.uuid.as_str()) {
-                let prefix = dataset_root
-                    .clone()
-                    .join("_indices")
-                    .join(index.uuid.as_str());
-                let objects: Vec<_> = store
-                    .list(Some(&prefix))
-                    .try_collect()
-                    .await
-                    .map_err(|_| WriterError::FileInventoryUnavailable)?;
-                for object in objects {
-                    if object.location.prefix_match(&dataset_root).is_some() {
-                        inventory.insert(
-                            fyrr_reader::storage::relative_path(&object.location, &dataset_root),
-                            object.size,
-                        );
-                    }
-                }
+        for index in segments {
+            let uuid = index.uuid.to_string();
+            if index_uuids.contains(uuid.as_str()) && !old_uuids.contains(uuid.as_str()) {
+                let files = index
+                    .files
+                    .as_ref()
+                    .ok_or(WriterError::FileInventoryUnavailable)?;
+                inventory.extend(
+                    files
+                        .iter()
+                        .map(|file| (format!("_indices/{uuid}/{}", file.path), file.size_bytes)),
+                );
             }
         }
     }
     let referenced = fyrr_reader::storage::data_paths(dataset);
     let manifest_path = dataset.manifest_location().path.to_string();
-    let index_uuids: HashSet<_> = indexes.iter().map(|index| index.uuid.as_str()).collect();
     inventory.retain(|path, _| {
         referenced.contains(path)
             || manifest_path.ends_with(&format!("/{path}"))
