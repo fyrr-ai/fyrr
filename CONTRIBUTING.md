@@ -67,7 +67,7 @@ annotations; PyArrow's untyped API remains covered by Arrow contract tests.
 | `schemas/`, `fixtures/` | Generated JSON Schemas, golden contract documents and MCP goldens. |
 | `plugins/`, `.claude-plugin/` | The optional Claude Code plugin and its marketplace manifest. Raise `version` in `plugins/fyrr/.claude-plugin/plugin.json` with every change; clients cache a plugin by version. |
 | `docker/` | `Dockerfile` (targets `fyrr-reader` and `fyrr`), entry point, `compose.yaml`. |
-| `deploy/helm/fyrr` | Helm chart: readers and one writer. Rendered and linted by `scripts/images`. |
+| `deploy/helm/fyrr` | Helm chart: readers and one writer. Rendered and linted by `scripts/check-chart`. |
 | `deny.toml` | License and advisory policy. |
 
 ## Verifying
@@ -86,7 +86,7 @@ scripts/check-docs --render        # rewrite the generated docs: API routes, REA
 reader-only build, the test-case ownership guard, unit, contract,
 configuration and schema tests in the full build, CLI and privacy tests in
 both builds, the debug
-reader-only link check, `cargo deny`, the Python SDK, the Python client and the example
+reader-only link check, `cargo deny`, the Helm chart check, the Python SDK, the Python client and the example
 provider, the quickstart on local storage, local-storage scenarios,
 and a small external-services set against owned RustFS and Keycloak fixtures.
 It keeps going after a failure and writes
@@ -166,6 +166,7 @@ anything that moves image size also need `scripts/ci --images`.
 | `scripts/s3-fixture start\|env\|status\|stop` | A loopback RustFS container for this checkout; `env` prints the `FYRR_TEST_S3_*` variables. |
 | `scripts/keycloak-fixture start\|env\|status\|stop` | A loopback Keycloak for the identity rows. |
 | `scripts/check-reader-only` | Proves the reader-only build contains no writer or provider code, and that neither build links Python. |
+| `scripts/check-chart` | Lints and renders the Helm chart and checks its versions. Needs no image, Docker or cluster; `scripts/images` runs it too. |
 | `scripts/bench-write [--storage local\|fixture\|s3]` | Measures write latency and write-to-searchable time of the real HTTP path: p50, p90 and p99 per batch size, object-store operations per write, and the fragment and index-segment counts. Results go in [docs/investigations/write-latency.md](docs/investigations/write-latency.md). |
 | `scripts/bench-filtered-recall` | Measures the recall@10 of filtered vector search on the real HTTP path, for filters that keep 50%, 10%, 1% and 0.1% of the rows with values spread evenly and clustered by partition, against the exact scan. Results go in [docs/tuning.md](docs/tuning.md#dense-search-under-a-request-filter). |
 | `scripts/bench-fts-positions` | Builds the full-text index of the same corpus without and with token positions on the real writer and measures the growth in bytes. Results go in [docs/tuning.md](docs/tuning.md#the-size-of-the-positions). |
@@ -260,7 +261,7 @@ not create.
 ## Releasing
 
 `scripts/release` uploads nothing. Raise `version` and `appVersion` in
-`deploy/helm/fyrr/Chart.yaml` with the workspace version (`scripts/images`
+`deploy/helm/fyrr/Chart.yaml` with the workspace version (`scripts/check-chart`
 fails when they differ). Pushing a `v*` tag that matches the
 workspace version in `Cargo.toml` starts `.github/workflows/release.yml`: it
 runs CI (`scripts/ci`, full tier) and, only if CI passes, runs

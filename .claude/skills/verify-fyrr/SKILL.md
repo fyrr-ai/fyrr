@@ -33,9 +33,9 @@ of what to verify and how. This file is how to get an instance.
 Not covered here, each with its own entry point: the document write API and
 `fyrr writer serve` (`scripts/bench-write` shows the configuration), S3
 storage (`examples/quickstart/run --s3`, `scripts/s3-fixture`), OIDC login
-(`scripts/keycloak-fixture`), the cloud connectors, the images and the Helm
-chart (`scripts/images`), the website in `site/` and the clients in
-`clients/`.
+(`scripts/keycloak-fixture`), the cloud connectors, the images
+(`scripts/images`), the Helm chart (`scripts/check-chart`), the website in
+`site/` and the clients in `clients/`.
 
 ## Launch
 
