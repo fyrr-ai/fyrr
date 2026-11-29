@@ -424,6 +424,18 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
     );
     assert_eq!(hits(&config, "red hat"), ["a2"]);
     assert!(!hits(&config, "blue shirt").contains(&"a1".to_owned()));
+    // A deleted document written again is readable as its request says, at once.
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                namespace,
+                &json!({"upserts": [{"id": "a1", "text": "blue shirt", "readers": ["grp:allow"]}]})
+            )
+            .await,
+        (200, json!({"upserted": 1, "deleted": 0}))
+    );
+    assert!(hits(&config, "blue shirt").contains(&"a1".to_owned()));
     let events = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(!events.contains("blue shirt"), "no text in the log");
 }

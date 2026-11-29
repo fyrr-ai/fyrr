@@ -183,6 +183,33 @@ Upsert(
   providers do) so fyrr quarantines it, keeps the last good revision and
   continues.
 
+### Deletes and returns
+
+A read yields the state of the source as it is now: at most one change of a
+document, and no change that a later one already took back. fyrr cannot tell an
+old change from news, and it calls `content(None)` again after `--full`, a lost
+cursor or a namespace copy, and goes back to an earlier cursor after a refused
+envelope. A connector that reads a log either compacts it or sets
+`revision_order`.
+
+A delete, by a `Delete` or by a complete listing, ends the rights of its
+document. An upsert of a deleted `root_id` is a new document to its readers:
+
+- Under `permissions = "sync"` it is hidden from everybody until a permissions
+  read newer than its return names its readers. One that comes first counts too,
+  when its publication follows the one of the delete. What a permissions read
+  said before the delete, or in the same publication, does not count, so
+  `permissions()` must name a document that returns again, also at an unchanged
+  `permission_revision`.
+- A permissions read that names a document while it is deleted says who reads
+  it when it returns. Do not name documents that are gone: an old change that is
+  then read again would be readable.
+- A `sync` provider that overrides no `permissions` cannot make a document that
+  returns readable.
+- Under `permissions = "fixed"` it is readable by the configured readers at
+  once, whatever it was read from. That an old change of a deleted document is
+  not delivered again is the connector's duty alone.
+
 `document_changes([...])` builds the exact Arrow schema of
 `schemas/connector-document-changes.arrow.json` and checks it; fyrr checks
 it again on the Rust side (types, nullability at every depth, row rules,

@@ -272,20 +272,18 @@ pub async fn initial_deletes(
         .iter()
         .filter(|d| d.intent == DocumentIntent::Delete)
         .map(|d| {
+            let mut state = DocumentState {
+                revision: d.source_revision.clone(),
+                revision_order: d.revision_order,
+                ..DocumentState::default()
+            };
+            state.delete(Some(envelope.sequence), sequence);
             marker_row(
                 config.embedding.dimensions,
                 config.namespace.settings.dense_element,
                 &envelope.source_id,
                 &d.root_id,
-                &DocumentState {
-                    revision: d.source_revision.clone(),
-                    revision_order: d.revision_order,
-                    deleted: true,
-                    content_purged: false,
-                    delete_sequence: Some(envelope.sequence),
-                    publication_sequence: sequence,
-                    permission: None,
-                },
+                &state,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -352,7 +350,8 @@ pub fn complete_read(envelope: &PreparedEnvelope) -> bool {
     }
 }
 
-/// Per-row permissions are reapplied from their separate revision before content.
+/// Per-row permissions are reapplied from their separate revision before content,
+/// in the publication `sequence`.
 /// A root's rows are read [`STEP_ROWS`] at a time and written in steps of at
 /// most a group's rows and bytes, a row alone being a step, so that an
 /// envelope is never refused for what it rewrites: the steps are staged as one
@@ -361,6 +360,7 @@ pub async fn permissions(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
+    sequence: u64,
 ) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
     let EnvelopePayload::Permissions(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
@@ -375,6 +375,11 @@ pub async fn permissions(
     let mut steps = Steps::default();
     for document in &payload.documents {
         let mut state = previous.get(&document.root_id).cloned().unwrap_or_default();
+        // Only a first publication applies content before permissions. There, as
+        // in every other, a delete ends the rights that are published with it.
+        if state.deleted && state.publication_sequence == sequence {
+            continue;
+        }
         if state
             .permission
             .as_ref()
@@ -597,9 +602,7 @@ pub async fn reconcile(
     let mut changed = Vec::new();
     let mut rows = Vec::new();
     for (root, mut current) in selected {
-        current.deleted = true;
-        current.delete_sequence = None;
-        current.publication_sequence = sequence;
+        current.delete(None, sequence);
         changed.push(keys_filter(
             &envelope.source_id,
             std::slice::from_ref(&root),

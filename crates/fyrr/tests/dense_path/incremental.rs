@@ -16,6 +16,8 @@ mod listings;
 mod members;
 #[path = "incremental/redelivery.rs"]
 mod redelivery;
+#[path = "incremental/replay.rs"]
+mod replay;
 
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]
@@ -1582,6 +1584,11 @@ async fn incremental_content_only_provider_empty_readers_narrow_to_nobody_on_sto
         )
         .unwrap();
     }
+    let content = |epoch: u64, change: Value| {
+        input(&root, json!({"epoch":epoch,"content":[[change]]}));
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        publish(&commit);
+    };
     let step = |epoch: u64, revision: &str, prior: Option<&str>, readers: Option<Value>| {
         let mut change = doc("a", revision, "fixture document 0");
         if let Some(prior) = prior {
@@ -1590,9 +1597,7 @@ async fn incremental_content_only_provider_empty_readers_narrow_to_nobody_on_sto
         if let Some(readers) = readers {
             change["readers"] = readers;
         }
-        input(&root, json!({"epoch":epoch,"content":[[change]]}));
-        worker_sync(&worker, &["incremental", "--kind", "content"]);
-        publish(&commit);
+        content(epoch, change);
     };
     step(1, "r1", None, None);
     assert_eq!(
@@ -1610,6 +1615,13 @@ async fn incremental_content_only_provider_empty_readers_narrow_to_nobody_on_sto
         row_readers(&rows(&worker).await, "a").is_empty(),
         "content readers never widen the applied state"
     );
+    // Nor what a delete ended.
+    let returned = doc("b", "r1", "fixture document 1");
+    content(4, returned.clone());
+    assert_eq!(row_readers(&rows(&worker).await, "b").len(), 1);
+    content(5, json!({"id":"b","delete":true,"revision":"gone"}));
+    content(6, returned);
+    assert!(row_readers(&rows(&worker).await, "b").is_empty());
 }
 
 async fn rejected_authorization(kind: SyncKind) {

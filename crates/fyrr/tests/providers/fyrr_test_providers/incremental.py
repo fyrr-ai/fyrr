@@ -49,6 +49,11 @@ class Incremental(Connector):
             Path(self.context.scope.fixture).with_name("content-cursor.json").write_text(
                 json.dumps(cursor)
             )
+        start = 0
+        if "content_log" in data:
+            # A source that keeps the log of its changes, as `permission_log`.
+            start = int(cursor or 0)
+            data["content"] = data["content_log"][start:]
         for index, documents in enumerate(data.get("content", [])):
             if data.get("pause_content_at") == index:
                 # The read waits here until the test removes the file.
@@ -116,7 +121,10 @@ class Incremental(Connector):
                             **common,
                         )
                     )
-            yield ContentBatch(changes=document_changes(changes), cursor=f"{data['epoch']}-{index}")
+            end = (
+                f"{data['epoch']}-{index}" if "content_log" not in data else str(start + index + 1)
+            )
+            yield ContentBatch(changes=document_changes(changes), cursor=end)
 
     def record_revisions(self, data: dict) -> None:
         """Asks the worker for the stored revisions, both ways a provider can,
