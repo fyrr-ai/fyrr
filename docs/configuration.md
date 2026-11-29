@@ -57,6 +57,12 @@ such as `query_cache_max_bytes`, take a TOML integer instead.
 | `kms_key_id` | absent | KMS key (ID, ARN or alias) that encrypts every object fyrr writes; absent, the bucket's default encryption applies. See [encryption at rest](security.md#encryption-at-rest). |
 | `access_key_id`, `secret_access_key`, `session_token` | absent | Set `access_key_id` and `secret_access_key` together; `session_token` requires both. Otherwise uses the environment and role sources below. |
 
+An S3 prefix has no `.`, `..` or empty segments (slashes at its end are
+ignored) and holds only ASCII letters, digits, spaces and `!$&'()+,-.:;=@_`;
+it is never percent-decoded. `config check` and every other command refuse any
+other prefix, which fyrr and [Lance](architecture.md#terms) would read as two
+different ones.
+
 All keys but `uri` configure S3 access; with a `file://` URI, `config check`
 refuses each of them, also one that repeats its default.
 

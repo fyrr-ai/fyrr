@@ -683,6 +683,83 @@ fn local_storage_takes_a_canonical_file_uri_and_no_s3_keys() {
 }
 
 #[test]
+fn s3_storage_takes_a_prefix_that_names_one_key() {
+    use fyrr_core::config::StorageBackend;
+    let at = |path: &str| {
+        let uri = format!("s3://fyrr-data{path}");
+        parse(&MINIMAL.replace("s3://fyrr-data/acme", &uri)).expect("parse")
+    };
+    for path in [
+        "",
+        "/",
+        "//",
+        "/acme",
+        "/acme/",
+        "/acme//",
+        "/my data/ x",
+        "/a/b!$&'()+,-.0:;=@Z_z",
+        "/.../.a/..a/...a/a./a../a.b",
+    ] {
+        let loaded = at(path);
+        assert_eq!(errors(&loaded), Vec::<String>::new(), "{path}");
+        assert_eq!(
+            loaded.config.storage.backend(),
+            Some(StorageBackend::S3 {
+                bucket: "fyrr-data",
+                prefix: path.strip_prefix('/').unwrap_or(path)
+            })
+        );
+    }
+    // A dot segment, also percent-encoded, and an empty one; then what one of
+    // `object_store::Path` and Lance's URL parser encodes, decodes or cuts off.
+    for path in [
+        "/other/../source/nested",
+        "/./source",
+        "/source/..",
+        "/..",
+        "/.",
+        "/../",
+        "/a/%2E%2e/b",
+        "/.%2e/b",
+        "/%2e",
+        "/a//b",
+        "//a",
+        "/x%20y",
+        "/50%off",
+        "/ü",
+        "/中文",
+        "/a\u{a0}b",
+        "/a?x=1",
+        "/a#x",
+        "/a\\tb",
+        "/a\\nb",
+        "/a\\u0001b",
+        "/a\\u007fb",
+        "/a\\\\b",
+        "/a\\\"b",
+        "/a{b",
+        "/a}b",
+        "/a^b",
+        "/a`b",
+        "/a[b",
+        "/a]b",
+        "/a<b",
+        "/a>b",
+        "/a~b",
+        "/a|b",
+        "/a*b",
+    ] {
+        let loaded = at(path);
+        let errors = errors(&loaded);
+        assert!(
+            errors.len() == 1 && errors[0].starts_with("error: storage.uri"),
+            "{path}: {errors:?}"
+        );
+        assert!(loaded.config.storage.backend().is_none(), "{path}");
+    }
+}
+
+#[test]
 fn missing_secrets_are_reported_by_variable_name() {
     let example = parse(&common::read(EXAMPLE)).expect("parse");
     let missing: Vec<String> = example
