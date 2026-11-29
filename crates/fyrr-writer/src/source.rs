@@ -48,19 +48,14 @@ fn cursor_path(
         .join(format!("{source}-{}.json", kind.as_str()))
 }
 
-/// What the namespace holds of the source: rows, envelope paths, cursor paths.
-async fn holdings(
-    config: &Config,
-    head: &ServingHead,
-    source: &str,
-) -> Result<
-    (
-        usize,
-        Vec<object_store::path::Path>,
-        Vec<object_store::path::Path>,
-    ),
-    WriterError,
-> {
+/// What the namespace holds of a source: rows, envelope paths, cursor paths.
+type Holdings = (
+    usize,
+    Vec<object_store::path::Path>,
+    Vec<object_store::path::Path>,
+);
+
+async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<Holdings> {
     let (store, root) = namespace_store(config)?;
     let rows = if head.content.is_some() {
         pinned(config, head)
@@ -128,18 +123,20 @@ async fn mark(config: &Config, lease: &LeaseGuard, source: &str, purged: bool) -
     Ok(true)
 }
 
-/// A source this namespace knows: configured, or with rows, envelopes or
-/// cursors. A mistyped ID must not take one of the retirement entries.
-async fn known(config: &Config, head: &ServingHead, source: &str) -> Result<()> {
+/// What is held of a source this namespace knows: configured, or with rows,
+/// envelopes or cursors. A mistyped ID must not take one of the retirement
+/// entries.
+async fn known(config: &Config, head: &ServingHead, source: &str) -> Result<Holdings> {
     fyrr_core::limits::check_id("source", source).map_err(|_| WriterError::SourceInvalid)?;
-    let (rows, envelopes, cursors) = holdings(config, head, source).await?;
+    let held = holdings(config, head, source).await?;
+    let (rows, envelopes, cursors) = &held;
     if config.sources.iter().any(|s| s.id == source)
-        || rows > 0
+        || *rows > 0
         || !envelopes.is_empty()
         || !cursors.is_empty()
         || retired(config, source).await?
     {
-        Ok(())
+        Ok(held)
     } else {
         Err(WriterError::SourceUnknown)
     }
@@ -161,8 +158,7 @@ pub async fn retire(config: &Config, source: &str) -> Result<serde_json::Value> 
 pub async fn purge(config: &Config, source: &str, confirm: bool) -> Result<serde_json::Value> {
     LeaseGuard::with(config, |lease| async move {
         let head = lease.head().await?;
-        known(config, &head, source).await?;
-        let (rows, envelopes, cursors) = holdings(config, &head, source).await?;
+        let (rows, envelopes, cursors) = known(config, &head, source).await?;
         // Staging files cannot be attributed to one source. Report namespace-wide
         // abandoned uploads explicitly, rather than omitting unlisted document text.
         let staging = maintenance::local_staging::plan(config).await?;
