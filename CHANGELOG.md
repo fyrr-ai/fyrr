@@ -833,6 +833,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   older than any generation the serving head or a retained publication names,
   so `policy/` and `identity/` no longer grow with the number of commits.
 
+- The HTTP reader answers an API key `503 storage_unavailable`, no longer
+  `503 authorization_unavailable`, when storage cannot be read while the key is
+  admitted, as when the published keys cannot be read. An OIDC user still gets
+  `authorization_unavailable`, the same for every namespace name.
+
 ### Security
 
 - The README, quickstart and software factory guide no longer store

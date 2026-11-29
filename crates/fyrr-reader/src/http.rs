@@ -761,6 +761,13 @@ async fn authenticate_mcp(
         InvalidArgument => error(StatusCode::NOT_FOUND, InvalidArgument),
         RateLimited => error(StatusCode::TOO_MANY_REQUESTS, RateLimited),
         Busy => error(StatusCode::SERVICE_UNAVAILABLE, Busy),
+        // To an API key only: its refusal is 401 in a namespace that does not
+        // exist and 503 while storage is unreadable, under any name. An OIDC
+        // user is refused alike for every name, so the code must not tell that
+        // storage was read for the configured one.
+        StorageUnavailable if subject.api_key.is_some() => {
+            error(StatusCode::SERVICE_UNAVAILABLE, StorageUnavailable)
+        }
         _ => error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable),
     };
     // A route that names a namespace reads nothing of it, and opens none,
