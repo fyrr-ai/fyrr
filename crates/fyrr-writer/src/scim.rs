@@ -615,10 +615,6 @@ fn apply_mutation(
         .map_err(|_| ScimError::new(400, "invalidSyntax"))?,
     );
     if request.method == "POST" {
-        // Old state may retain receipts for resources deleted before cleanup.
-        state
-            .replays
-            .retain(|_, id| state.users.contains_key(id) || state.groups.contains_key(id));
         if let Some(id) = state.replays.get(&replay) {
             let resources = if request.users {
                 &state.users
@@ -766,17 +762,28 @@ mod tests {
         assert_eq!((error.status, error.kind), (413, "tooLarge"));
         assert_eq!((state.users.len(), state.groups.len()), (1, 99_999));
 
-        // Legacy replay tombstones must not authorize insertion at capacity.
-        state.users.remove(&id);
-        let mut replacement = state.groups["group-0"].clone();
-        replacement["id"] = json!("replacement");
-        replacement["displayName"] = json!("replacement");
-        state.groups.insert("replacement".into(), replacement);
+        // A deleted user takes its receipt with it, so the same POST is a new user.
         request.body["userName"] = json!("replay@example.test");
-        let error = apply_mutation(&mut state, &request, 2).err().unwrap();
-        assert_eq!((error.status, error.kind), (413, "tooLarge"));
-        assert_eq!(state.groups.len(), 100_000);
-        assert!(state.users.is_empty());
-        assert!(state.replays.is_empty());
+        let delete = Mutation {
+            method: "DELETE".into(),
+            id: Some(id.clone()),
+            version: Some(etag(&original)),
+            ..request
+        };
+        apply_mutation(&mut state, &delete, 3).unwrap();
+        let post = Mutation {
+            method: "POST".into(),
+            id: None,
+            version: None,
+            ..delete
+        };
+        let MutationResult::Changed(Some(recreated)) =
+            apply_mutation(&mut state, &post, 4).unwrap()
+        else {
+            panic!("the POST of a deleted user must create a resource");
+        };
+        assert_ne!(recreated["id"], json!(id));
+        assert_eq!((state.users.len(), state.groups.len()), (1, 99_999));
+        assert_eq!(state.replays.len(), 1);
     }
 }
