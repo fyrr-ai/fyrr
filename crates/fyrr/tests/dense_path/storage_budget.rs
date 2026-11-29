@@ -1769,11 +1769,10 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// The `GET` of evidence and of index files of a writer service at each
-/// publication of the namespaces in `names`, one each per round. A service
-/// holds the evidence checkpoint of every namespace it published, so it reads
-/// one only at its first publication there.
-async fn reads_per_round(names: &[&str], rounds: usize) -> Vec<(usize, usize)> {
+/// The storage requests of a writer service in each round of `rounds`: a write
+/// of one row to every namespace the round names, and what follows the answers.
+/// A round of none is an idle window.
+async fn requests_per_round(rounds: &[&[&str]]) -> Vec<Vec<String>> {
     use super::write_api::{WRITE_KEY, Writer, configure, embed};
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
@@ -1789,14 +1788,16 @@ async fn reads_per_round(names: &[&str], rounds: usize) -> Vec<(usize, usize)> {
     let service = root.join("service.toml");
     std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
     let writer = Writer::start(&service, &root, address).await;
-    let texts: Vec<String> = (0..rounds).map(|i| format!("ledger entry {i}")).collect();
+    let texts: Vec<String> = (0..rounds.len())
+        .map(|i| format!("ledger entry {i}"))
+        .collect();
     embed(&root, &texts.iter().map(String::as_str).collect::<Vec<_>>());
-    let mut reads = Vec::new();
-    for (round, text) in texts.iter().enumerate() {
+    let mut requests = Vec::new();
+    for (round, names) in rounds.iter().enumerate() {
         let mark = seen.len();
         let writer = &writer;
         let replies = futures::future::join_all(names.iter().map(|name| {
-            let body = json!({"upserts": [{"id": round.to_string(), "text": text}]});
+            let body = json!({"upserts": [{"id": round.to_string(), "text": texts[round]}]});
             async move { writer.post(WRITE_KEY, name, &body).await }
         }))
         .await;
@@ -1805,19 +1806,12 @@ async fn reads_per_round(names: &[&str], rounds: usize) -> Vec<(usize, usize)> {
         }
         // The reads that follow the answer belong to this round too.
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let requests = seen.all(mark);
-        let count = |prefix| {
-            requests
-                .iter()
-                .filter(|request| request.starts_with(prefix))
-                .count()
-        };
-        reads.push((count("GET evidence/"), count("GET dataset.lance/_indices/")));
+        requests.push(seen.all(mark));
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();
-    reads
+    requests
 }
 
 /// Reads of index files by a write of one row: the segments of the last two
@@ -1827,29 +1821,106 @@ const WRITE_INDEX_READS: usize = 20;
 
 /// A round after the first reads no evidence checkpoint, and of the indexes
 /// only the newest segments: the older ones stay in the namespace's session.
-fn assert_rounds(reads: &[(usize, usize)], namespaces: usize) {
+fn assert_rounds(requests: &[Vec<String>], namespaces: usize) {
+    let reads: Vec<_> = requests
+        .iter()
+        .map(|requests| {
+            ["GET evidence/", "GET dataset.lance/_indices/"].map(|prefix| {
+                requests
+                    .iter()
+                    .filter(|request| request.starts_with(prefix))
+                    .count()
+            })
+        })
+        .collect();
     assert!(
-        reads[1..].iter().all(|(evidence, indexes)| *evidence == 0
-            && *indexes <= WRITE_INDEX_READS * namespaces),
+        reads[1..].iter().all(
+            |[evidence, indexes]| *evidence == 0 && *indexes <= WRITE_INDEX_READS * namespaces
+        ),
         "GET evidence/ and GET _indices/ per round: {reads:?}"
     );
 }
 
 /// A writer service that publishes one namespace again and again reads its
 /// evidence checkpoint once, not at every publication, and no index segment
-/// again and again.
+/// again and again. It holds the checkpoint of every namespace it published.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_publishing_writer_service_reads_the_evidence_checkpoint_once() {
-    assert_rounds(&reads_per_round(&["dense-fixture"], 8).await, 1);
+    assert_rounds(&requests_per_round(&[&["dense-fixture"][..]; 8]).await, 1);
 }
 
 /// The same for a service that publishes four namespaces in turn.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_writer_service_publishing_four_namespaces_reads_each_checkpoint_once() {
-    let reads = reads_per_round(&["shop-a", "shop-b", "shop-c", "shop-d"], 5).await;
-    assert_rounds(&reads, 4);
+    let names: &[&str] = &["shop-a", "shop-b", "shop-c", "shop-d"];
+    assert_rounds(&requests_per_round(&[names; 5]).await, 4);
+}
+
+/// The storage requests of one warm API write of one row by method and kind of
+/// object, as measured: to the configured namespace, and to another, which adds
+/// the idle commit of the configured one. A kind that is not here is not asked
+/// for. The writes are exact; the reads are upper bounds.
+const API_WRITE_REQUESTS: [(&str, usize, usize); 11] = [
+    ("PUT cursors/", 3, 3),
+    ("PUT envelopes/", 1, 1),
+    ("PUT head.json", 3, 3),
+    ("PUT other", 29, 29),
+    ("GET cursors/", 5, 5),
+    ("GET envelopes/", 2, 2),
+    ("GET head.json", 11, 14),
+    ("GET other", 67, 79),
+    ("HEAD other", 27, 37),
+    ("LIST envelopes/", 4, 6),
+    ("LIST other", 12, 12),
+];
+
+/// One warm API write of one row stays within its requests, and the idle window
+/// after it, which the committer's timer does not reach, makes none.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn one_api_write_stays_within_its_storage_request_budget() {
+    let names = ["dense-fixture", "shop-a"];
+    let (one, other) = (&names[..1], &names[1..]);
+    let mut rounds =
+        requests_per_round(&[&names, &names, one, other, one, other, one, other, &[]]).await;
+    let idle = rounds.pop().unwrap();
+    assert!(idle.is_empty(), "requests of an idle window: {idle:?}");
+    let writes: Vec<_> = rounds[2..]
+        .iter()
+        .map(|requests| {
+            let mut counts = std::collections::BTreeMap::new();
+            for request in requests {
+                let (method, path) = request.split_once(' ').unwrap();
+                let kind = ["cursors/", "envelopes/", "rejections/", "head.json"]
+                    .into_iter()
+                    .find(|kind| path.starts_with(kind))
+                    .unwrap_or("other");
+                *counts.entry(format!("{method} {kind}")).or_insert(0) += 1;
+            }
+            counts
+        })
+        .collect();
+    for (at, name) in names.into_iter().enumerate() {
+        // A loaded host adds polls of the waiting request and lease renewals to
+        // a write: the least of three counts.
+        let writes: Vec<_> = writes.iter().skip(at).step_by(2).collect();
+        for (kind, configured, other) in API_WRITE_REQUESTS {
+            let measured = [configured, other][at];
+            let least = writes.iter().map(|counts| *counts.get(kind).unwrap_or(&0));
+            let least = least.min().unwrap();
+            assert!(
+                least == measured || (least < measured && !writes_storage(kind)),
+                "a write to {name} made {least} {kind}, {measured} measured: {writes:?}"
+            );
+        }
+        let known = |kind: &String| API_WRITE_REQUESTS.iter().any(|known| known.0 == kind);
+        assert!(
+            writes.iter().any(|counts| counts.keys().all(known)),
+            "a write to {name} asks for other objects: {writes:?}"
+        );
+    }
 }
 
 /// What `writer status` and `writer commit --receipt` read of the publication
