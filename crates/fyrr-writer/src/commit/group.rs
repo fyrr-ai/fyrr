@@ -8,7 +8,7 @@ use lance_index::scalar::inverted::DocumentGranularity;
 mod native;
 mod schema;
 
-pub(crate) use schema::{change_schema, check_schema_change};
+pub(crate) use schema::{change_schema, check_schema_change, drop_attribute_indexes};
 
 /// Publishes `envelopes` in one publication. Returns the Lance version it serves
 /// and the IDs of the envelopes it refused.

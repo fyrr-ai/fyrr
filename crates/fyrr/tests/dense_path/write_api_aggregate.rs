@@ -1806,6 +1806,118 @@ async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on
     assert!(params.contains("\"base_tokenizer\":\"icu\""), "{params}");
 }
 
+/// A restore brings back no index that the settings have switched off since: a
+/// query on it is refused as before the restore, and stays so after maintenance.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{text}\n[writer.serve]\nmaintenance = false\n"),
+    )
+    .unwrap();
+    embed(&root, &["alpha", "bravo"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let post = async |body: Value| {
+        let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+        assert_eq!(status, 200, "{answer}");
+    };
+    post(json!({
+        "settings": {
+            "attributes": {"note": "string", "kept": "string", "price": "float"},
+            "attribute_indexes": {
+                "note": {"full_text": true, "ngram": true},
+                "kept": {"full_text": true},
+            },
+        },
+        "upserts": [
+            {"id": "a", "text": "alpha", "readers": ["usr:x", "grp:allow"], "note": "na\u{ef}ve shoes", "kept": "red"},
+            {"id": "b", "text": "bravo", "readers": ["usr:x", "grp:allow"], "note": "hat", "kept": "red"},
+        ],
+    }))
+    .await;
+    let before = super::coordination::publication(&config).await.1;
+    // A reader of its own for each request serves the head of then.
+    let contains = async |attribute: &str, all: &str| {
+        let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
+            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+        })
+        .await;
+        let body = json!({"query": "alpha", "output": "metadata",
+            "contains": [{"attribute": attribute, "all": all}]});
+        let mut answer = super::write_api_query::ask(&reader, body).await;
+        if let Some(Value::Array(hits)) = answer.1.get("hits") {
+            let ids = hits.iter().map(|hit| hit["root_id"].clone());
+            let mut ids: Vec<_> = ids.collect();
+            ids.sort_by_key(Value::to_string);
+            answer.1 = Value::Array(ids);
+        }
+        answer
+    };
+    assert_eq!(
+        contains("note", "na\u{ef}ve").await,
+        (200, json!(["a"])),
+        "the index is on"
+    );
+    post(json!({"settings": {"attribute_indexes": {
+        "note": {"index": true, "full_text": false, "ngram": false},
+        "price": {"index": false},
+    }}}))
+    .await;
+    let built = async || {
+        let (_, manifest) = super::coordination::publication(&config).await;
+        let names = manifest.indexes.into_iter().map(|index| index.name);
+        let mut names: Vec<_> = names
+            .filter(|name| name.starts_with("attr") && name != "attributes_idx")
+            .collect();
+        names.sort();
+        names
+    };
+    let enabled = ["attr_kept_idx", "attr_note_idx", "attrfts_kept_idx"];
+    let check = async |when: &str| {
+        assert_eq!(
+            contains("note", "na\u{ef}ve").await,
+            (400, json!({"error": "invalid_argument"})),
+            "{when}"
+        );
+        assert_eq!(
+            contains("kept", "red").await,
+            (200, json!(["a", "b"])),
+            "{when}"
+        );
+        assert_eq!(
+            listing(
+                &config,
+                json!({"field": "note", "op": "contains", "value": "\u{ef}ve"})
+            ),
+            ["a"],
+            "{when}: a scan answers what the n-gram index did"
+        );
+        assert_eq!(built().await, enabled, "{when}");
+        assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    };
+    check("switched off").await;
+    drop(writer);
+    let restore: &[&str] = &["writer", "restore", &before.publication_id];
+    for (args, when) in [
+        (restore, "restored"),
+        (&["writer", "maintain"], "maintained"),
+    ] {
+        // The identity it publishes holds the key the requests are made with.
+        let output = super::coordination::host_command(&config)
+            .args(args)
+            .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", report(&output));
+        check(when).await;
+    }
+}
+
 /// The ids a listing of the namespace returns under `filter`, in order.
 fn listing(config: &Path, filter: Value) -> Vec<String> {
     let mut client = Mcp::open(config);
