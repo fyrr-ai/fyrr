@@ -68,12 +68,73 @@ pub(super) fn changed_schema(
     }
     let next = laid_over(current, request)?;
     crate::commit::check_schema_change(current, &next)?;
-    if next != *current
-        && (next.validate().is_err() || next.namespace.attributes.contains_key("id"))
-    {
-        return Err(WriterError::PublicationInvalid);
+    if next != *current {
+        check_settings(&next)?;
     }
     Ok(next)
+}
+
+/// Settings are held to the bounds of a configuration before anything is built
+/// from them; `id` is the key of a row in the request.
+fn check_settings(settings: &NamespaceSettings) -> Result<(), WriterError> {
+    if settings.validate().is_err() || settings.namespace.attributes.contains_key("id") {
+        return Err(WriterError::PublicationInvalid);
+    }
+    Ok(())
+}
+
+/// The policy that `head` serves, of a namespace that the API writes.
+pub(super) async fn writable_policy(
+    store: &dyn object_store::ObjectStore,
+    root: &object_store::path::Path,
+    head: &ServingHead,
+) -> Result<PolicyArtifact, ApiError> {
+    let policy: PolicyArtifact = fyrr_reader::storage::artifact(store, root, &head.policy).await?;
+    if policy.settings.namespace.write_api.is_none() {
+        return Err(ApiError(409, "namespace_not_writable"));
+    }
+    Ok(policy)
+}
+
+/// The namespace a request was checked against, `incarnation`, is the one it is
+/// written into: another may have taken its place since.
+pub(super) fn same_namespace(head: &ServingHead, incarnation: &str) -> Result<()> {
+    if head.incarnation == incarnation {
+        Ok(())
+    } else {
+        Err(WriterError::NamespaceChanged)
+    }
+}
+
+/// The namespace as it is served, when it exists, and the settings the request is
+/// checked against: the namespace's with the schema the request asks for, or
+/// those the request would create it with. Nothing is created or changed here.
+pub(super) async fn resolve_namespace(
+    config: &Config,
+    requested: Option<&Value>,
+) -> Result<(Option<(ServingHead, PolicyArtifact)>, NamespaceSettings), ApiError> {
+    let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
+        let settings = laid_over(&crate::commit::namespace_settings(config), requested)?;
+        check_settings(&settings)?;
+        if settings
+            .namespace
+            .write_api
+            .as_ref()
+            .is_some_and(|api| api.text_attribute == "id")
+        {
+            return Err(WriterError::PublicationInvalid.into());
+        }
+        return Ok((None, settings));
+    };
+    let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+    let policy = writable_policy(store.as_ref(), &root, &head).await?;
+    let settings = changed_schema(&policy.settings, requested)?;
+    // Refused before anything is embedded or written. The envelope is checked
+    // again, under the cursor lease, as it becomes durable.
+    if policy.read_only {
+        return Err(WriterError::NamespaceReadOnly.into());
+    }
+    Ok((Some((head, policy)), settings))
 }
 
 /// The attributes in the order of the table's columns, which is the order they
@@ -82,7 +143,7 @@ pub(super) fn changed_schema(
 /// exist yet is created with them in name order.
 pub(super) async fn attribute_order(
     config: &Config,
-    head: Option<&fyrr_core::publication::ServingHead>,
+    head: Option<&ServingHead>,
 ) -> Result<Vec<String>, ApiError> {
     // The vector attributes are columns of the table too, after the typed ones
     // it was created with.
@@ -116,67 +177,44 @@ pub(super) async fn attribute_order(
 }
 
 /// Publishes the attributes `added` to the schema of the namespace, as a request
-/// that carries only a schema does, and returns the head and the policy that
-/// serve them. The first attribute committed under a name decides its type: one
-/// that a request inferred another type for meanwhile is refused. The rows of
-/// the request were laid out in the column order `predicted`, from the schema as
-/// it was read: when another writer added columns first, the table's order
-/// differs and nothing is written (`503 busy`; the request is sent again).
-/// Boxed: the future of `execute` is at the compiler's depth limit.
-pub(super) fn add_inferred<'a>(
-    process: &'a Config,
-    config: &'a Config,
-    head: &'a fyrr_core::publication::ServingHead,
-    added: &'a AttributeSchema,
-    predicted: Option<&'a [String]>,
-) -> futures::future::BoxFuture<
-    'a,
-    Result<(fyrr_core::publication::ServingHead, PolicyArtifact), ApiError>,
-> {
-    Box::pin(async move {
-        change_schema_waiting(process, &head.incarnation, |current| {
-            let mut next = current.clone();
-            for (name, kind) in added {
-                if next
-                    .namespace
-                    .attributes
-                    .entry(name.clone())
-                    .or_insert(*kind)
-                    != kind
-                {
-                    return Err(WriterError::AttributeTypeChange);
-                }
+/// that carries only a schema does. The first attribute committed under a name
+/// decides its type: one that a request inferred another type for meanwhile is
+/// refused.
+pub(super) async fn add_inferred(
+    config: &Config,
+    head: &ServingHead,
+    added: &AttributeSchema,
+) -> Result<(), ApiError> {
+    change_schema_waiting(config, &head.incarnation, |current| {
+        let mut next = current.clone();
+        for (name, kind) in added {
+            if next
+                .namespace
+                .attributes
+                .entry(name.clone())
+                .or_insert(*kind)
+                != kind
+            {
+                return Err(WriterError::AttributeTypeChange);
             }
-            // Another request may have filled the schema meanwhile.
-            if next.namespace.attributes.len() > fyrr_core::limits::schema::MAX_ATTRIBUTES {
-                return Err(WriterError::PublicationInvalid);
-            }
-            Ok(next)
-        })
-        .await
-        .map_err(|error| match error {
-            WriterError::AttributeTypeChange => ApiError(400, "attribute_type_mismatch"),
-            other => other.into(),
-        })?;
-        let (store, root) = fyrr_reader::storage::namespace_store(config)?;
-        let current = fyrr_reader::storage::optional_head(config)
-            .await?
-            .ok_or(ApiError(503, "unavailable"))?;
-        // The namespace the request was checked against is the one it is written
-        // into: it may have been deleted and created again since the lease was freed.
-        if current.incarnation != head.incarnation {
-            return Err(ApiError(409, "namespace_changed"));
         }
-        if let Some(predicted) = predicted {
-            columns_unchanged(predicted, &attribute_order(config, Some(&current)).await?)?;
+        // Another request may have filled the schema meanwhile.
+        if next.namespace.attributes.len() > fyrr_core::limits::schema::MAX_ATTRIBUTES {
+            return Err(WriterError::PublicationInvalid);
         }
-        let policy = fyrr_reader::storage::artifact(store.as_ref(), &root, &current.policy).await?;
-        Ok((current, policy))
+        Ok(next)
+    })
+    .await
+    .map_err(|error| match error {
+        WriterError::AttributeTypeChange => ApiError(400, "attribute_type_mismatch"),
+        other => other.into(),
     })
 }
 
 /// A fragment names its columns by position, so rows laid out in another order
-/// than the table's would put their values in the wrong attributes.
+/// than the table's would put their values in the wrong attributes. When another
+/// writer added columns first, nothing is written (`503 busy`; the request is sent
+/// again).
 pub(super) fn columns_unchanged(predicted: &[String], actual: &[String]) -> Result<(), ApiError> {
     if predicted == actual {
         Ok(())
@@ -199,9 +237,7 @@ pub(super) fn change_schema_waiting<'a>(
         let mut waited = 0;
         loop {
             let changed = crate::commit::change_schema(config, |held, current| {
-                if held.incarnation != incarnation {
-                    return Err(WriterError::NamespaceChanged);
-                }
+                same_namespace(held, incarnation)?;
                 change(current)
             })
             .await;
@@ -214,4 +250,51 @@ pub(super) fn change_schema_waiting<'a>(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The name of a row's key is refused wherever a request declares it, before
+    /// the namespace exists.
+    #[tokio::test]
+    async fn a_namespace_that_takes_the_name_of_the_row_key_is_not_created() {
+        let (config, root) = crate::lease::tests::local_config("row-key");
+        let resolve = async |settings: Value| {
+            resolve_namespace(&config, Some(&settings))
+                .await
+                .map(|(existing, _)| existing.is_none())
+                .map_err(|ApiError(status, code)| (status, code))
+        };
+        for (taken, free) in [
+            (
+                json!({"attributes": {"id": "int"}}),
+                json!({"attributes": {"key": "int"}}),
+            ),
+            (
+                json!({"vectors": {"id": {"dimensions": 16}}}),
+                json!({"vectors": {"key": {"dimensions": 16}}}),
+            ),
+            (
+                json!({"write_api": {"text_attribute": "id"}}),
+                json!({"write_api": {"text_attribute": "key"}}),
+            ),
+        ] {
+            let writable = |settings: &Value| {
+                let mut writable = json!({"write_api": {}});
+                merge(&mut writable, settings);
+                writable
+            };
+            assert_eq!(resolve(writable(&free)).await, Ok(true), "{free}");
+            assert_eq!(
+                resolve(writable(&taken)).await,
+                Err((400, "settings_invalid")),
+                "{taken}"
+            );
+        }
+        // A request cannot create a namespace that the API does not write.
+        assert_eq!(resolve(json!({})).await, Err((400, "settings_invalid")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
