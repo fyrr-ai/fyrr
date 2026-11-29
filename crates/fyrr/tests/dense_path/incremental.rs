@@ -9,6 +9,9 @@ use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope};
 use object_store::ObjectStoreExt;
 use std::collections::BTreeSet;
 
+#[path = "incremental/listings.rs"]
+mod listings;
+
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]
 async fn incremental_unchanged_upsert_still_protects_pending_reconciliation_on_storage() {
@@ -5374,7 +5377,7 @@ async fn refused_links_cost(beside: Beside, budget: [[(usize, usize); 3]; 4]) {
     assert_eq!(reads, 0, "a refused envelope was read again");
     let (_, manifest) = publication(&commit).await;
     assert_eq!(
-        manifest.chain_end("incremental", SyncKind::Content),
+        manifest.chain_ends()["incremental"].get(&SyncKind::Content),
         Some(&link)
     );
     assert!(manifest.chain_resolved.is_empty());
@@ -5625,7 +5628,7 @@ async fn incremental_refused_links_survive_a_lost_cursor_and_cleanup_on_storage(
         let applied = publication(&commit).await.1;
         assert!(!refused.contains(&applied.chain_applied["incremental"][&SyncKind::Content]));
         assert_eq!(
-            applied.chain_end("incremental", SyncKind::Content),
+            applied.chain_ends()["incremental"].get(&SyncKind::Content),
             refused.last()
         );
         match round {
@@ -5784,7 +5787,7 @@ async fn incremental_a_refused_link_that_chain_applied_names_is_carried_on_stora
         older.chain_applied["incremental"]
     );
     assert_eq!(
-        manifest.chain_end("incremental", SyncKind::Content),
+        manifest.chain_ends()["incremental"].get(&SyncKind::Content),
         Some(&again)
     );
     healthy(&commit);
@@ -5835,7 +5838,7 @@ async fn incremental_refused_links_that_no_chain_resolved_names_are_walked_on_st
     let manifest = publication(&commit).await.1;
     assert_eq!(manifest.chain_applied, older.chain_applied);
     assert_eq!(
-        manifest.chain_end("incremental", SyncKind::Content),
+        manifest.chain_ends()["incremental"].get(&SyncKind::Content),
         Some(&refused)
     );
     let applied = change_a(&worker, &root, 6, "r1").await;
@@ -6231,6 +6234,13 @@ enum Step {
     /// its envelope: it never publishes, and the next read, of the same
     /// revisions, publishes them.
     ContentCrashAfterPut,
+    /// A listing of both documents, in two parts, published.
+    ListingRead,
+    /// A listing without a document, whose worker dies before the cursor write
+    /// that confirms it: it deletes nothing.
+    ListingCrashAfterPut,
+    /// The same put late, by a worker whose lease another took over.
+    ListingLatePut,
 }
 
 const STEPS: [(Step, u64); 13] = [
@@ -6279,8 +6289,11 @@ struct Run {
     /// The documents maintenance purged, until their content is fetched again.
     purged: [bool; 2],
     held: Option<fyrr_core::connector::CursorState>,
-    /// The content envelopes that no cursor confirmed: no publication names them.
-    lost_content: Vec<String>,
+    /// The content and listing envelopes that no cursor confirmed: no
+    /// publication names them.
+    lost: Vec<String>,
+    /// The parts of the listing the source gives.
+    listing: Value,
     /// Whether the next content read repeats the revisions of a lost one.
     redo: bool,
 }
@@ -6326,7 +6339,8 @@ impl Run {
             "content":[[
                 {"id":"a","revision":&revision,"texts":["fixture document 0"],"readers":(0..5).map(|n| format!("grp:ra{n}")).collect::<Vec<_>>()},
                 {"id":"b","revision":&revision,"texts":["fixture document 1"],"readers":(0..5).map(|n| format!("grp:rb{n}")).collect::<Vec<_>>()}]],
-            "permission_log":log});
+            "permission_log":log,
+            "listing":self.listing});
         if let Some(at) = fail_at {
             value["fail_permissions_at"] = json!(at);
         }
@@ -6615,13 +6629,77 @@ impl Run {
                     .filter(|id| !known.contains(id))
                     .collect();
                 assert!(!written.is_empty(), "the read wrote its content");
-                self.lost_content.extend(written);
+                self.lost.extend(written);
                 after.sequence = before.sequence;
                 after.cursor = before.cursor;
                 after.last = before.last;
                 after.updated_at = before.updated_at;
                 put_cursor(&self.worker, &after).await;
                 self.redo = true;
+                self.publish().await;
+            }
+            Step::ListingRead => {
+                self.trace.push("listing_read".into());
+                self.input(None, None);
+                worker_sync(&self.worker, &["incremental", "--kind", "reconcile"]);
+                let cursor = cursor_of(&self.worker, SyncKind::Reconcile).await;
+                self.publish().await;
+                if self.published().await {
+                    assert!(
+                        resolved(&self.commit, &cursor.last.unwrap().id).await.0,
+                        "the listing is applied"
+                    );
+                }
+            }
+            Step::ListingCrashAfterPut => {
+                self.trace
+                    .push("listing_crash_after_put_before_cursor".into());
+                self.listing = json!([{"last":true,"complete":true,"roots":[]}]);
+                self.input(None, None);
+                self.listing = both_listed();
+                // The worker takes its lease before it puts the listing.
+                let loaded = fyrr_core::config::load(&self.worker).unwrap();
+                fyrr_writer::sync_lease::CursorLease::acquire(
+                    &loaded.config,
+                    "incremental",
+                    SyncKind::Reconcile,
+                )
+                .await
+                .unwrap()
+                .release()
+                .await
+                .unwrap();
+                let before = cursor_of(&self.worker, SyncKind::Reconcile).await;
+                let known = envelope_ids(&self.worker).await;
+                worker_sync(&self.worker, &["incremental", "--kind", "reconcile"]);
+                let mut after = cursor_of(&self.worker, SyncKind::Reconcile).await;
+                let written: Vec<_> = envelope_ids(&self.worker)
+                    .await
+                    .into_iter()
+                    .filter(|id| !known.contains(id))
+                    .collect();
+                assert!(!written.is_empty(), "the read wrote its listing");
+                self.lost.extend(written);
+                after.sequence = before.sequence;
+                after.cursor = before.cursor;
+                after.last = before.last;
+                after.updated_at = before.updated_at;
+                put_cursor(&self.worker, &after).await;
+                self.publish().await;
+            }
+            Step::ListingLatePut => {
+                self.trace.push("late_listing_of_the_old_worker".into());
+                let cursor = cursor_of(&self.worker, SyncKind::Reconcile).await;
+                self.lost.push(
+                    listings::put_listing(
+                        &self.worker,
+                        cursor.sequence + 1,
+                        cursor.last.map(|last| last.id),
+                        cursor.lease.unwrap().epoch - 1,
+                        &[],
+                    )
+                    .await,
+                );
                 self.publish().await;
             }
             Step::Publish | Step::AgeAndClean | Step::Copy | Step::OtherContent => {
@@ -6744,7 +6822,7 @@ impl Run {
                 if manifest.sequence <= self.checked {
                     break;
                 }
-                for id in &self.lost_content {
+                for id in &self.lost {
                     assert!(
                         !manifest.envelope_ids.contains(id),
                         "publication {} names {id}, which no cursor confirmed",
@@ -6817,38 +6895,40 @@ impl Run {
             dropped |= resolved_ids.rejected(&id);
             next = link.previous;
         }
-        // So is every link of the content chain.
-        let content_applied = match &head.content {
-            Some(_) => publication(&self.commit)
+        // So is every link of the content chain and of the listings.
+        for kind in [SyncKind::Content, SyncKind::Reconcile] {
+            let applied = match &head.content {
+                Some(_) => publication(&self.commit)
+                    .await
+                    .1
+                    .chain_applied
+                    .get("incremental")
+                    .and_then(|kinds| kinds.get(&kind))
+                    .cloned(),
+                None => None,
+            };
+            let cursor: Option<fyrr_core::connector::CursorState> =
+                fyrr_reader::storage::read_contract(
+                    store.as_ref(),
+                    &ns.clone()
+                        .join("cursors")
+                        .join(format!("incremental-{}.json", kind.as_str())),
+                )
                 .await
-                .1
-                .chain_applied
-                .get("incremental")
-                .and_then(|kinds| kinds.get(&SyncKind::Content))
-                .cloned(),
-            None => None,
-        };
-        let content_cursor: Option<fyrr_core::connector::CursorState> =
-            fyrr_reader::storage::read_contract(
-                store.as_ref(),
-                &ns.clone().join("cursors").join("incremental-content.json"),
-            )
-            .await
-            .ok();
-        let mut next = content_cursor
-            .and_then(|state| state.last)
-            .map(|last| last.id);
-        while let Some(id) = next.take() {
-            if content_applied.as_ref() == Some(&id) {
-                break;
+                .ok();
+            let mut next = cursor.and_then(|state| state.last).map(|last| last.id);
+            while let Some(id) = next.take() {
+                if applied.as_ref() == Some(&id) {
+                    break;
+                }
+                let link: PreparedEnvelope = fyrr_reader::storage::read_contract(
+                    store.as_ref(),
+                    &ns.clone().join("envelopes").join(format!("{id}.json")),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("the {} link {id} is not in the log", kind.as_str()));
+                next = link.previous;
             }
-            let link: PreparedEnvelope = fyrr_reader::storage::read_contract(
-                store.as_ref(),
-                &ns.clone().join("envelopes").join(format!("{id}.json")),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("the content link {id} is not in the log"));
-            next = link.previous;
         }
         let listed: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(
             object_store::ObjectStore::list(store.as_ref(), Some(&ns.clone().join("envelopes"))),
@@ -6985,6 +7065,14 @@ fn dealt(seed: u64, length: usize) -> Vec<Step> {
         .collect()
 }
 
+/// The listing of a source that holds both documents.
+fn both_listed() -> Value {
+    json!([
+        {"last":false,"complete":false,"roots":["a"]},
+        {"last":true,"complete":true,"roots":["b"]},
+    ])
+}
+
 async fn schedule(seed: u64, genesis: bool, steps: &[Step], purge: bool) {
     let (worker, commit, root) = if genesis {
         fixture_host(768, false)
@@ -7014,7 +7102,8 @@ async fn schedule(seed: u64, genesis: bool, steps: &[Step], purge: bool) {
         last_end: None,
         purged: [false; 2],
         held: None,
-        lost_content: Vec::new(),
+        lost: Vec::new(),
+        listing: both_listed(),
         redo: false,
     };
     small_groups(&[&run.commit.clone()]);
@@ -7088,7 +7177,7 @@ async fn incremental_scheduled_reads_faults_cleanup_and_copy_keep_the_rights_exa
 
 /// The sequences each fault of the log needs, as one short schedule each.
 #[rustfmt::skip]
-const SCRIPTS: [(u64, bool, &[Step], bool); 11] = [
+const SCRIPTS: [(u64, bool, &[Step], bool); 14] = [
     // A revoke waits when a read after it is refused for a row over the group.
     (101, false, &[Step::ReadOk, Step::Oversize, Step::Publish], false),
     (102, true, &[Step::ReadOk, Step::Oversize, Step::Publish], false),
@@ -7107,6 +7196,10 @@ const SCRIPTS: [(u64, bool, &[Step], bool); 11] = [
     (110, false, &[Step::ContentCrashAfterPut, Step::Publish, Step::ContentRead, Step::ReadOk, Step::Publish], false),
     (111, true, &[Step::ContentCrashAfterPut, Step::ContentCrashAfterPut, Step::ContentRead, Step::Publish], false),
     (112, false, &[Step::ReadOk, Step::ContentCrashAfterPut, Step::CrashAfterPut, Step::ContentRead, Step::AgeAndClean, Step::ContentRead], false),
+    // Listings that no cursor confirmed, then one of the same sequence (#331).
+    (113, false, &[Step::ListingCrashAfterPut, Step::ListingRead, Step::ListingLatePut, Step::ListingCrashAfterPut, Step::ReadOk, Step::ListingRead], false),
+    (114, true, &[Step::ListingCrashAfterPut, Step::ListingRead, Step::ReadOk, Step::Publish, Step::ListingLatePut, Step::ListingRead], false),
+    (115, false, &[Step::ListingRead, Step::ListingCrashAfterPut, Step::ListingLatePut, Step::AgeAndClean, Step::ListingRead, Step::ContentRead], true),
 ];
 
 const SCHEDULES: [(u64, bool); 4] = [(2, false), (3, false), (4, false), (5, true)];

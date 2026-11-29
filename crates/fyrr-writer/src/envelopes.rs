@@ -1,4 +1,5 @@
-//! Envelope diagnostics and bounded cleanup; the immutable log remains cursor authority.
+//! Envelope diagnostics and bounded cleanup. The cursors confirm what the log
+//! holds; for members the log remains the authority.
 use crate::commit::State;
 use crate::{Result, WriterError};
 use futures::{StreamExt, TryStreamExt};
@@ -193,7 +194,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     let walked: BTreeSet<_> = chained
         .values()
         .chain(&others)
-        .flat_map(|e| crate::commit::chains_of(e.kind, &e.source_id))
+        .flat_map(|e| crate::commit::chains_of(e.kind, &e.source_id, &head))
         .chain(
             (!unreadable.is_empty())
                 .then(|| crate::commit::every_chain(config, &policy))
@@ -203,7 +204,8 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         .collect();
     // And every chain a publication took an envelope of, of whatever source,
     // listed in this configuration or not: it breaks when its cursor goes,
-    // whatever is pending, and `blocked_sources` names it.
+    // whatever is pending, and `blocked_sources` names it. A broken listing
+    // chain holds nothing until a listing waits, which walks it.
     let unwalked;
     let served = match walk.get() {
         Some((served, _)) => served.as_ref(),
@@ -212,19 +214,21 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
             unwalked.as_ref()
         }
     };
-    let applied_chains = served.into_iter().flat_map(|manifest| {
-        manifest
-            .chain_applied
-            .iter()
-            .chain(&manifest.chain_resolved)
-            .flat_map(|(source, kinds)| kinds.keys().map(move |kind| (source.clone(), *kind)))
-    });
-    let keys: BTreeSet<_> = walked.iter().cloned().chain(applied_chains).collect();
+    if served.is_some_and(|m| m.chunk_profile != crate::prepare::chunk_identity()) {
+        return Err(WriterError::ChunkProfileMismatch);
+    }
+    let chain_ends = served.map(|m| m.chain_ends()).unwrap_or_default();
+    let taken_chains = chain_ends
+        .iter()
+        .flat_map(|(source, kinds)| kinds.keys().map(move |kind| (source.clone(), *kind)))
+        .filter(|(_, kind)| *kind != SyncKind::Reconcile);
+    let keys: BTreeSet<_> = walked.iter().cloned().chain(taken_chains).collect();
     let (all, links, named) = crate::commit::chains(
         config,
-        &head,
+        &chain_ends,
         &policy,
         &keys,
+        &unreadable,
         &chained,
         &|_: &str| -> Result<bool> { Ok(false) },
     )
@@ -260,7 +264,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         .filter(|(_, chain)| matches!(chain, crate::commit::Chain::Broken))
         .map(|((source, _), _)| source)
         .collect();
-    let mut warnings = crate::maintenance::purge_warnings(config, &head).await?;
+    let mut warnings = crate::maintenance::purge_warnings(config, &head, served).await?;
     // A retired source that the configuration still names: its syncs are
     // refused and its envelopes rejected until it is removed from the file.
     let retired_configured: Vec<&str> = config
@@ -411,9 +415,10 @@ pub(crate) async fn cleanup_held(
         .collect();
     let (chains, _, _) = crate::commit::chains(
         config,
-        &head,
+        resolved.chain_ends(),
         &policy,
         &keys,
+        &BTreeSet::new(),
         &listed,
         &|id: &str| -> Result<bool> { Ok(resolved.contains(id)) },
     )

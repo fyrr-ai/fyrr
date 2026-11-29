@@ -125,7 +125,7 @@
           }
         }
       },
-      "description": "The newest chained envelope of each source and kind (content and\npermissions) that this publication and every older one applied. The\ncommitter walks the chain of the cursor back to it, or to the newer one\nthat `chain_resolved` names."
+      "description": "The newest chained envelope of each source and kind (content,\npermissions and listings) that this publication and every older one\napplied. The committer walks the chain of the cursor back to it, or to\nthe newer one that `chain_resolved` names."
     },
     "chain_resolved": {
       "type": "object",

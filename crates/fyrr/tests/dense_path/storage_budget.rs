@@ -1768,12 +1768,11 @@ async fn status_and_receipts_read_the_chain_no_more_than_main() {
     let oldest = read(&["writer", "commit", "--receipt", &ids[0]]);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     std::fs::remove_dir_all(root).unwrap();
-    // Main read for status p0 p1 p2 p3 p0 p0 p0 p1 p2 p3 p0, and for the
-    // receipts exactly this. Status: the walk of the chain, the cursors, then
-    // the purge check. A whole chain needs no evidence checkpoint.
+    // Status: the walk of the chain, which gives the served manifest to the
+    // chains and the purge check, and the walk of that check. A whole chain needs no evidence checkpoint.
     assert_eq!(
         [status.join(" "), newest.join(" "), oldest.join(" ")],
-        ["p0 p1 p2 p3 p0 p0 p1 p2 p3", "p0", "p0 p1 p2 p3"],
+        ["p0 p1 p2 p3 p1 p2 p3", "p0", "p0 p1 p2 p3"],
         "writer status, the newest receipt, the oldest receipt"
     );
 }
@@ -1860,11 +1859,11 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     std::fs::remove_dir_all(root).unwrap();
-    // The chains, the cursors, then the purge check, which walks the chain
-    // once. Main read the served manifest once more for the served shape.
+    // The served manifest once, then the purge check, which walks the chain
+    // once.
     assert_eq!(
         [intact, purged, trimmed, trimmed_purged],
-        [[3, 1, 1, 0]; 4],
+        [[1, 1, 1, 0]; 4],
         "[served, an older one, cut, evidence] GETs: intact, purged, trimmed, trimmed and purged"
     );
 }

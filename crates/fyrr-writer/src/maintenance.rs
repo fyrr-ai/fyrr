@@ -1589,17 +1589,13 @@ pub async fn verify(config: &Config) -> Result<serde_json::Value> {
 pub(crate) async fn purge_warnings(
     config: &Config,
     head: &ServingHead,
+    served: Option<&ContentManifest>,
 ) -> Result<Vec<&'static str>> {
     let check = async {
-        let Some(pointer) = &head.content else {
+        let Some(current) = served else {
             return Ok(false);
         };
         let (store, root) = namespace_store(config)?;
-        let current: ContentManifest = read_contract(
-            store.as_ref(),
-            &Path::from(format!("{root}/{}", pointer.manifest)),
-        )
-        .await?;
         let threshold = config
             .writer
             .purge_window
@@ -1636,7 +1632,7 @@ pub(crate) async fn purge_warnings(
         let mut previous = if cut.as_ref() == Some(&current.publication_id) {
             None
         } else {
-            current.previous_publication_id
+            current.previous_publication_id.clone()
         };
         for _ in 0..64 {
             let Some(id) = previous else {

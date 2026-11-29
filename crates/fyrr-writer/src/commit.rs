@@ -96,14 +96,7 @@ async fn pending_of(
             _ => {}
         }
     }
-    let mut result = confirmed(
-        config,
-        head,
-        result,
-        &unreadable,
-        &|id: &str| -> Result<bool> { Ok(resolved.contains(id)) },
-    )
-    .await?;
+    let mut result = confirmed(config, head, result, &unreadable, &resolved).await?;
     result.sort_by(|a, b| (&a.source_id, a.sequence).cmp(&(&b.source_id, b.sequence)));
     crate::telemetry::pending_envelopes(&config.namespace.name, result.len());
     Ok(result)
@@ -185,10 +178,16 @@ pub(crate) fn classify(envelope: &impl Link, facts: &Facts) -> State {
 }
 
 /// Whether the cursor of `kind` confirms its envelopes, as links of a chain:
-/// content and permissions.
+/// every kind but members.
 pub(crate) fn chained(kind: SyncKind) -> bool {
-    matches!(kind, SyncKind::Content | SyncKind::Permissions)
+    CHAINED.contains(&kind)
 }
+
+const CHAINED: [SyncKind; 3] = [
+    SyncKind::Content,
+    SyncKind::Permissions,
+    SyncKind::Reconcile,
+];
 
 /// Whether the first publication can come of `envelope`: content with rows,
 /// deletes or writes of a filter. A read that found nothing, or only documents
@@ -203,21 +202,26 @@ pub(crate) fn publishes(envelope: &PreparedEnvelope) -> bool {
 /// the kind is chained, and the permissions chain of its source for content
 /// and a listing, so that they never publish while its tail is missing. The
 /// configuration does not decide it: a committer that does not list the
-/// source walks the chain the publication applied all the same.
-pub(crate) fn chains_of(kind: SyncKind, source: &str) -> Vec<(String, SyncKind)> {
+/// source walks the chain the publication applied all the same. A listing finds
+/// no rows to delete before the first content, so no rights decide it there.
+pub(crate) fn chains_of(
+    kind: SyncKind,
+    source: &str,
+    head: &ServingHead,
+) -> Vec<(String, SyncKind)> {
     let mut found = Vec::new();
     if chained(kind) {
         found.push((source.to_owned(), kind));
     }
-    if kind != SyncKind::Members && kind != SyncKind::Permissions {
+    if kind == SyncKind::Content || kind == SyncKind::Reconcile && head.content.is_some() {
         found.push((source.to_owned(), SyncKind::Permissions));
     }
     found
 }
 
-/// Every envelope ID that the content and permissions chains of `source` name,
-/// walked from its cursors whether it is retired or not: what a purge of it
-/// deletes of the envelopes that do not parse.
+/// Every envelope ID that the chains of `source` name, walked from its cursors
+/// whether it is retired or not: what a purge of it deletes of the envelopes
+/// that do not parse.
 pub(crate) async fn named_by(
     config: &Config,
     head: &ServingHead,
@@ -225,16 +229,17 @@ pub(crate) async fn named_by(
 ) -> Result<BTreeSet<String>> {
     let (store, root) = namespace_store(config)?;
     let manifest = previous_manifest(store.as_ref(), &root, head).await?;
+    let ends = manifest.map(|m| m.chain_ends()).unwrap_or_default();
     let source = source.to_owned();
     let mut named = BTreeSet::new();
-    for kind in [SyncKind::Content, SyncKind::Permissions] {
+    for kind in CHAINED {
         // A cursor that does not parse names nothing: the purge deletes it.
         let last = match crate::sync_lease::CursorLease::peek(config, &source, kind).await {
             Ok(cursor) => cursor.and_then(|state| state.last).map(|last| last.id),
             Err(WriterError::CursorInvalid) => None,
             Err(error) => return Err(error),
         };
-        let end = manifest.as_ref().and_then(|m| m.chain_end(&source, kind));
+        let end = ends.get(&source).and_then(|kinds| kinds.get(&kind));
         let (_, visited) = walk::<PreparedEnvelope>(
             config,
             store.as_ref(),
@@ -260,13 +265,15 @@ pub(crate) fn attributed(unreadable: &BTreeSet<String>, named: &BTreeSet<String>
     }
 }
 
-/// Every chain of the namespace: the content and permissions of each configured
-/// source, and the content of the write API.
+/// The content and permissions chains of each configured source, and the
+/// content of the write API.
 pub(crate) fn every_chain(config: &Config, policy: &PolicyArtifact) -> Vec<(String, SyncKind)> {
     let mut keys: Vec<_> = config
         .sources
         .iter()
-        .flat_map(|source| chains_of(SyncKind::Content, &source.id))
+        .flat_map(|source| {
+            [SyncKind::Content, SyncKind::Permissions].map(|kind| (source.id.clone(), kind))
+        })
         .collect();
     if policy.settings.namespace.write_api.is_some() {
         keys.push((
@@ -283,18 +290,18 @@ pub(crate) fn every_chain(config: &Config, policy: &PolicyArtifact) -> Vec<(Stri
 /// or rejected; every one of `pending` is unresolved. `unreadable` holds the
 /// IDs of listed envelopes that do not parse: every chain is walked then, so
 /// that the source whose chain names one is blocked, and only that one. One
-/// that no chain names, a members or listing envelope among them, could hide a
-/// revoke: the commit fails as `publication_invalid`.
+/// that no chain names, a members envelope among them, could hide a revoke: the
+/// commit fails as `publication_invalid`.
 pub(crate) async fn confirmed(
     config: &Config,
     head: &ServingHead,
     pending: Vec<PreparedEnvelope>,
     unreadable: &BTreeSet<String>,
-    resolved: &(dyn Fn(&str) -> Result<bool> + Sync),
+    resolved: &Resolved,
 ) -> Result<Vec<PreparedEnvelope>> {
     let mut keys: BTreeSet<_> = pending
         .iter()
-        .flat_map(|e| chains_of(e.kind, &e.source_id))
+        .flat_map(|e| chains_of(e.kind, &e.source_id, head))
         .collect();
     if keys.is_empty() && unreadable.is_empty() {
         return Ok(pending);
@@ -310,7 +317,16 @@ pub(crate) async fn confirmed(
         .into_iter()
         .map(|e| (e.envelope_id.clone(), e))
         .collect();
-    let (chains, links, named) = chains(config, head, &policy, &keys, &listed, resolved).await?;
+    let (chains, links, named) = chains(
+        config,
+        resolved.chain_ends(),
+        &policy,
+        &keys,
+        unreadable,
+        &listed,
+        &|id: &str| -> Result<bool> { Ok(resolved.contains(id)) },
+    )
+    .await?;
     attributed(unreadable, &named)?;
     kept.extend(
         links
@@ -329,14 +345,16 @@ pub(crate) async fn confirmed(
 
 /// Walks each chain of `keys` whose source is not retired, from the newest
 /// envelope its cursor confirmed back to the newest one a publication took
-/// ([`ContentManifest::chain_end`]): what each chain is, its links that
+/// ([`ContentManifest::chain_ends`]): what each chain is, its links that
 /// `resolved` does not tell, oldest first, and every ID a walk named, the one
 /// it stopped at included. `listed` holds chained envelopes the caller has read.
+/// While these name not all of `unreadable`, the listing chains are walked too.
 pub(crate) async fn chains<L: Link>(
     config: &Config,
-    head: &ServingHead,
+    chain_ends: &ChainEnds,
     policy: &PolicyArtifact,
     keys: &BTreeSet<(String, SyncKind)>,
+    unreadable: &BTreeSet<String>,
     listed: &BTreeMap<String, L>,
     resolved: &(dyn Fn(&str) -> Result<bool> + Sync),
 ) -> Result<(
@@ -345,16 +363,22 @@ pub(crate) async fn chains<L: Link>(
     BTreeSet<String>,
 )> {
     let (store, root) = namespace_store(config)?;
-    let manifest = previous_manifest(store.as_ref(), &root, head).await?;
     let mut found = BTreeMap::new();
     let mut unresolved = Vec::new();
     let mut named = BTreeSet::new();
-    for (source, kind) in keys
+    let sources = config.sources.iter();
+    let listings = sources.map(|source| (source.id.clone(), SyncKind::Reconcile));
+    let listings: BTreeSet<_> = listings.collect();
+    for key in keys
         .iter()
+        .chain(listings.difference(keys))
         .filter(|(source, _)| !policy.retired_sources.contains_key(source))
     {
-        let (source, kind) = (source, *kind);
-        let end = manifest.as_ref().and_then(|m| m.chain_end(source, kind));
+        if !keys.contains(key) && unreadable.is_subset(&named) {
+            break;
+        }
+        let (source, kind) = (&key.0, key.1);
+        let end = chain_ends.get(source).and_then(|kinds| kinds.get(&kind));
         let cursor = match crate::sync_lease::CursorLease::peek(config, source, kind).await {
             Ok(cursor) => cursor,
             // A cursor that does not parse confirms nothing: the source is
@@ -421,6 +445,9 @@ pub(crate) async fn chains<L: Link>(
     Ok((found, unresolved, named))
 }
 
+/// Where the walk of each chain ends, by source and kind.
+pub(crate) type ChainEnds = BTreeMap<String, BTreeMap<SyncKind, String>>;
+
 /// The links of a chain after its end, as one walk finds them.
 struct Walk<L> {
     /// Every link, resolved or not.
@@ -454,6 +481,29 @@ impl Link for PreparedEnvelope {
     }
     fn lease_generation(&self) -> u64 {
         self.lease_generation
+    }
+}
+
+/// The envelope `id` of the log, read by its ID: none when it is not there,
+/// [`WriterError::PublicationInvalid`] when it does not parse or holds another.
+pub(crate) async fn stored_link(
+    store: &dyn ObjectStore,
+    root: &Path,
+    id: &str,
+) -> Result<Option<PreparedEnvelope>> {
+    let path = root.clone().join("envelopes").join(format!("{id}.json"));
+    let object = match store.get(&path).await {
+        Ok(object) => object,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(_) => return Err(WriterError::StorageUnavailable),
+    };
+    let bytes = object
+        .bytes()
+        .await
+        .map_err(|_| WriterError::StorageUnavailable)?;
+    match fyrr_core::parse_contract::<PreparedEnvelope>(&bytes) {
+        Ok(envelope) if envelope.envelope_id == id => Ok(Some(envelope)),
+        _ => Err(WriterError::PublicationInvalid),
     }
 }
 
@@ -495,28 +545,15 @@ async fn walk<L: Link>(
         // The listed links were read under their ID, of this namespace's kind.
         let link = match listed.get(&id) {
             Some(link) => link.clone(),
-            None => {
-                let path = root.clone().join("envelopes").join(format!("{id}.json"));
-                let object = match store.get(&path).await {
-                    Ok(object) => object,
-                    Err(object_store::Error::NotFound { .. }) => return Ok((None, found.ids)),
-                    Err(_) => return Err(WriterError::StorageUnavailable),
-                };
-                let bytes = object
-                    .bytes()
-                    .await
-                    .map_err(|_| WriterError::StorageUnavailable)?;
-                match fyrr_core::parse_contract::<PreparedEnvelope>(&bytes) {
-                    Ok(envelope)
-                        if envelope.envelope_id == id
-                            && envelope.namespace == config.namespace.name
-                            && envelope.kind == kind =>
-                    {
-                        L::from(envelope)
-                    }
-                    _ => return Ok((None, found.ids)),
+            None => match stored_link(store, root, &id).await {
+                Ok(Some(envelope))
+                    if envelope.namespace == config.namespace.name && envelope.kind == kind =>
+                {
+                    L::from(envelope)
                 }
-            }
+                Ok(_) | Err(WriterError::PublicationInvalid) => return Ok((None, found.ids)),
+                Err(error) => return Err(error),
+            },
         };
         if link.source_id() != source || link.kind() != kind || link.lease_generation() == 0 {
             return Ok((None, found.ids));
@@ -563,12 +600,12 @@ pub(crate) async fn chain_log(config: &Config, source: &str, kind: SyncKind) -> 
     let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
         return Ok(log);
     };
-    let (store, root) = namespace_store(config)?;
-    let applied = previous_manifest(store.as_ref(), &root, &head)
-        .await?
-        .and_then(|m| m.chain_end(source, kind).cloned());
-    log.left = applied.is_some();
     let (paths, resolved) = envelope_paths(config, &head).await?;
+    let applied = resolved
+        .chain_ends()
+        .get(source)
+        .and_then(|kinds| kinds.get(&kind).cloned());
+    log.left = applied.is_some();
     let (read, unreadable) = read_envelopes(config, &paths).await?;
     // An envelope that does not parse may be one of this chain's, of a
     // sequence or generation a new cursor must exceed.
@@ -626,11 +663,12 @@ pub struct Resolved {
 
 /// What the evidence of one manifest records of it and every older one: the
 /// checkpoint it names, which the manifests that name it share, and the IDs
-/// since.
+/// since. And where the walk of each chain ends.
 #[derive(Debug, Default)]
 struct Published {
     checkpoint: Arc<Ids>,
     since: Ids,
+    chain_ends: ChainEnds,
 }
 
 #[derive(Debug, Default)]
@@ -658,6 +696,11 @@ impl Resolved {
     /// Rejected by a publication, or by the head before its next one.
     pub fn rejected(&self, id: &str) -> bool {
         self.head_rejected.contains(id) || self.published.rejected(id)
+    }
+
+    /// [`ContentManifest::chain_ends`] of the served publication.
+    pub(crate) fn chain_ends(&self) -> &ChainEnds {
+        &self.published.chain_ends
     }
 
     /// Applied or rejected: no commit takes it again.
@@ -749,12 +792,14 @@ pub(crate) async fn resolved_of(
         });
     }
     let (store, root) = namespace_store(config)?;
-    let evidence = match served {
-        Some(manifest) => manifest.envelope_evidence.clone(),
+    let (evidence, chain_ends) = match served {
+        Some(manifest) => (manifest.envelope_evidence.clone(), manifest.chain_ends()),
         None => {
-            fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest)
-                .await?
-                .envelope_evidence
+            let manifest =
+                fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest)
+                    .await?;
+            let ends = manifest.chain_ends();
+            (manifest.envelope_evidence, ends)
         }
     };
     let checkpoint = match held {
@@ -776,6 +821,7 @@ pub(crate) async fn resolved_of(
             applied: evidence.applied_since.into_iter().collect(),
             rejected: evidence.rejected_since.into_iter().collect(),
         },
+        chain_ends,
     });
     let mut cache = PUBLISHED
         .lock()
@@ -827,6 +873,7 @@ pub(crate) async fn resolved_by_walk(
             published: Arc::new(Published {
                 checkpoint: Arc::default(),
                 since,
+                chain_ends: served.as_ref().map(|m| m.chain_ends()).unwrap_or_default(),
             }),
             head_rejected: head.rejected_envelope_ids.iter().cloned().collect(),
         }
@@ -1776,15 +1823,15 @@ mod classify_tests {
                 Pending,
             ),
             (Content, "retired", &[], &[], None, Pending),
-            (Reconcile, "source", &[], &[], None, Pending),
             (
                 Reconcile,
                 "source",
                 &[],
                 &[],
-                on(Permissions, &[], 2),
+                on(Reconcile, &["on"], 2),
                 Pending,
             ),
+            (Reconcile, "retired", &[], &[], None, Pending),
             (Members, "source", &[], &[], broken(Permissions), Pending),
             (
                 Permissions,
@@ -1795,8 +1842,8 @@ mod classify_tests {
                 Pending,
             ),
             (Permissions, "retired", &[], &[], None, Pending),
-            // Content and listings wait on a broken permissions chain.
-            (Reconcile, "source", &[], &[], broken(Permissions), Blocked),
+            // A link of a broken chain waits.
+            (Reconcile, "source", &[], &[], broken(Reconcile), Blocked),
             (Content, "source", &[], &[], broken(Content), Blocked),
             (
                 Permissions,
@@ -1830,6 +1877,31 @@ mod classify_tests {
                 &[],
                 &[],
                 on(Content, &["other"], 2),
+                Dead,
+            ),
+            (Reconcile, "source", &[], &[], None, Unconfirmed),
+            (
+                Reconcile,
+                "source",
+                &[],
+                &[],
+                broken(Permissions),
+                Unconfirmed,
+            ),
+            (
+                Reconcile,
+                "source",
+                &[],
+                &[],
+                on(Reconcile, &["other"], 1),
+                Unconfirmed,
+            ),
+            (
+                Reconcile,
+                "source",
+                &[],
+                &[],
+                on(Reconcile, &["other"], 2),
                 Dead,
             ),
             (Permissions, "source", &[], &[], None, Unconfirmed),
@@ -1868,7 +1940,7 @@ mod classify_tests {
                         applied: applied.clone(),
                         rejected: rejected.clone(),
                     }),
-                    since: Ids::default(),
+                    ..Published::default()
                 }),
                 head_rejected: BTreeSet::new(),
             };

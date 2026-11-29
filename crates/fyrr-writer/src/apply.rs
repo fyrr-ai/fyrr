@@ -506,9 +506,6 @@ pub async fn reconcile(
     if !listing.last || !listing.complete {
         return Ok((Vec::new(), Vec::new(), true));
     }
-    let (store, _) = namespace_store(config)?;
-    let (paths, resolved) = crate::commit::envelope_paths(config, head).await?;
-    let mut parts = BTreeMap::new();
     let mut pending = BTreeSet::new();
     for item in crate::commit::pending(config, head).await? {
         if item.source_id == envelope.source_id
@@ -517,47 +514,35 @@ pub async fn reconcile(
             pending.extend(p.documents.into_iter().map(|d| d.root_id));
         }
     }
-    for path in paths {
-        // An unresolved envelope that does not parse is a chain's, which the
-        // commit attributed, not this listing's. A resolved one may be a part
-        // of it: the listing fails rather than finish without its deletes.
-        let item: PreparedEnvelope =
-            match fyrr_reader::storage::read_contract(store.as_ref(), &path).await {
-                Ok(item) => item,
-                Err(fyrr_reader::storage::StorageError::PublicationInvalid)
-                    if !path
-                        .filename()
-                        .and_then(|n| n.strip_suffix(".json"))
-                        .is_some_and(|id| resolved.contains(id)) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-        if item.source_id != envelope.source_id
-            || item.rejection_generation != envelope.rejection_generation
-        {
-            continue;
-        }
-        let EnvelopePayload::Reconcile(p) = item.payload else {
-            continue;
+    // The parts of a listing are the links before its last one on the chain its
+    // cursor confirmed: one a worker left unconfirmed is never a part. A part
+    // that is not there, or is of another read, leaves the listing incomplete.
+    let (store, root) = namespace_store(config)?;
+    let mut present: BTreeSet<_> = listing.root_ids.iter().cloned().collect();
+    let mut previous = envelope.previous.clone();
+    for part in (0..listing.part).rev() {
+        let Some(id) = previous else {
+            return Ok((Vec::new(), Vec::new(), true));
         };
-        if item.sequence < envelope.sequence.saturating_sub(listing.part as u64)
-            || item.sequence > envelope.sequence
-            || p.listing_id != listing.listing_id
-        {
-            continue;
-        }
-        if p.watermark != listing.watermark || parts.insert(p.part, p).is_some() {
-            return Err(WriterError::ListingInvalid);
+        match crate::commit::stored_link(store.as_ref(), &root, &id).await? {
+            Some(PreparedEnvelope {
+                source_id,
+                rejection_generation,
+                previous: before,
+                payload: EnvelopePayload::Reconcile(p),
+                ..
+            }) if source_id == envelope.source_id
+                && rejection_generation == envelope.rejection_generation
+                && p.listing_id == listing.listing_id
+                && p.watermark == listing.watermark
+                && p.part == part =>
+            {
+                present.extend(p.root_ids);
+                previous = before;
+            }
+            _ => return Ok((Vec::new(), Vec::new(), true)),
         }
     }
-    if parts.len() != listing.part as usize + 1
-        || (0..=listing.part).any(|p| !parts.contains_key(&p))
-    {
-        return Ok((Vec::new(), Vec::new(), true));
-    }
-    let present: BTreeSet<_> = parts.into_values().flat_map(|p| p.root_ids).collect();
     let mut scan = dataset.scan();
     scan.project(&["root_id", "source_revision", "metadata_json", "readers"])
         .map_err(|_| WriterError::ListingInvalid)?

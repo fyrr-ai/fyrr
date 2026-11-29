@@ -103,9 +103,12 @@ pub(crate) async fn commit_one(
         .collect();
     work.apply_non_content(&mut head, non_content, &mut receipts, sequence)
         .await?;
+    // What this publication took: applied, or refused while applied. A listing
+    // with deletes left is neither: the next commit goes on with it.
     let chained = envelopes
         .iter()
         .filter(|e| crate::commit::chained(e.kind))
+        .filter(|e| receipts.contains(&e.envelope_id) || rejected.contains(&e.envelope_id))
         .map(|e| (e.source_id.clone(), e.kind, e.envelope_id.clone()))
         .collect();
     stage(stage_timings, "data_commit", data_start);

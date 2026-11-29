@@ -55,7 +55,7 @@
           "type": "null"
         }
       ],
-      "description": "The newest content or permissions envelope this cursor confirmed. Only\nthe envelopes that chain back from it, through their `previous`, are\ncommittable: the conditional write of this state is what makes such an\nenvelope count, so a worker that lost its lease cannot publish."
+      "description": "The newest envelope this cursor confirmed, none for members. Only\nthe envelopes that chain back from it, through their `previous`, are\ncommittable: the conditional write of this state is what makes such an\nenvelope count, so a worker that lost its lease cannot publish."
     },
     "completed_generation": {
       "type": "integer",
@@ -133,7 +133,7 @@
         "sequence",
         "id"
       ],
-      "description": "A permissions envelope a cursor confirmed."
+      "description": "An envelope a cursor confirmed."
     }
   },
   "x-fyrr-contract": "connector-cursor",

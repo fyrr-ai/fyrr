@@ -364,9 +364,11 @@ impl LeaseGuard {
             return Err(WriterError::LeaseLost);
         }
         state.expected = expected;
-        // Retain the epoch after release so the next holder cannot reuse it.
+        // Retain the epoch after release so the next holder cannot reuse it. The
+        // time tells a lease given back from one that ran out, whose holder may
+        // still have a head write in flight.
         if let Some(lease) = &mut head.lease {
-            lease.expires_at = fyrr_core::clock::now();
+            lease.expires_at = DateTime::UNIX_EPOCH;
         }
         self.write(&mut state, head, HeadWriteStage::Release).await
     }

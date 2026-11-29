@@ -311,10 +311,10 @@ pub struct ContentManifest {
     pub envelope_evidence: EnvelopeEvidence,
     /// What the version holds.
     pub stats: PublicationStats,
-    /// The newest chained envelope of each source and kind (content and
-    /// permissions) that this publication and every older one applied. The
-    /// committer walks the chain of the cursor back to it, or to the newer one
-    /// that `chain_resolved` names.
+    /// The newest chained envelope of each source and kind (content,
+    /// permissions and listings) that this publication and every older one
+    /// applied. The committer walks the chain of the cursor back to it, or to
+    /// the newer one that `chain_resolved` names.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chain_applied: BTreeMap<String, BTreeMap<crate::connector::SyncKind, String>>,
     /// The newest chained envelope of each source and kind that this
@@ -408,12 +408,14 @@ fn check_unique(field: &str, ids: &[String]) -> Result<(), String> {
 }
 
 impl ContentManifest {
-    /// The newest envelope of the chain of `source` and `kind` that a
+    /// The newest envelope of the chain of each source and kind that a
     /// publication took, where a walk of the chain ends.
-    pub fn chain_end(&self, source: &str, kind: crate::connector::SyncKind) -> Option<&String> {
-        [&self.chain_resolved, &self.chain_applied]
-            .into_iter()
-            .find_map(|chains| chains.get(source)?.get(&kind))
+    pub fn chain_ends(&self) -> BTreeMap<String, BTreeMap<crate::connector::SyncKind, String>> {
+        let mut ends = self.chain_applied.clone();
+        for (source, kinds) in self.chain_resolved.clone() {
+            ends.entry(source).or_default().extend(kinds);
+        }
+        ends
     }
 
     /// Whether this publication was built with the settings its namespace
