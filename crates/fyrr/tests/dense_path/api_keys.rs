@@ -1379,7 +1379,7 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
     .unwrap();
     let read = tokio::time::Instant::now();
     // A reader that answered `/readyz` now would refuse the key it cannot
-    // yet look up, as `authorization_unavailable`.
+    // yet look up, as `storage_unavailable`.
     tokio::time::sleep(interval).await;
     assert!(
         !start.is_finished(),
@@ -1398,4 +1398,98 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
     reader.stop().await;
     drop(gate);
     drop(proxy);
+}
+
+/// Storage that cannot be read is no statement about the caller: an API key is
+/// told so, alike whatever it names. An OIDC user is refused alike for every
+/// name, so one nobody bound cannot tell which namespace is served.
+#[tokio::test]
+#[ignore = "real HTTP MCP executable, pinned JWKS and local storage; scripts/ci"]
+async fn unreadable_storage_is_told_to_api_keys_alone() {
+    let key = Key::new("nm-store-w8k", "FYRR_TEST_API_KEY_STORE", 81, "usr:u1");
+    let deployment = Deployment::new().await;
+    let published = deployment.publish(&[&key], &[&key], "");
+    assert!(published.status.success(), "{}", report(&published));
+    let text = std::fs::read_to_string(&deployment.worker).unwrap();
+    std::fs::write(
+        &deployment.worker,
+        text.replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+    )
+    .unwrap();
+    let mut reader = Reader::start(
+        &deployment.worker,
+        &deployment.root,
+        &deployment.issuer,
+        1000,
+        1000,
+    )
+    .await;
+    let bound = deployment.issuer.token("subject-2", json!({}), json!({}));
+    let stranger = deployment.issuer.token("stranger", json!({}), json!({}));
+    let named = deployment.namespace.as_str();
+    let missing = format!("{named}-missing");
+    let authorization = (503, json!({"error":"authorization_unavailable"}));
+    let storage = (503, json!({"error":"storage_unavailable"}));
+    let unauthorized = (401, json!({"error":"unauthorized"}));
+    assert_eq!(path_query(&reader, &key.secret, named).await.0, 200);
+    assert_eq!(path_query(&reader, &bound, named).await.0, 200);
+    for name in [named, &missing] {
+        assert_eq!(
+            path_query(&reader, &stranger, name).await,
+            authorization,
+            "{name}"
+        );
+        assert_eq!(
+            path_query(&reader, &secret(99), name).await,
+            unauthorized,
+            "{name}"
+        );
+    }
+    let config = fyrr_core::config::load(&deployment.worker).unwrap().config;
+    let root = PathBuf::from(config.storage.uri.strip_prefix("file://").unwrap());
+    let settled = async |expected: u16| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let answer = path_query(&reader, &key.secret, named).await;
+            if answer.0 == expected || std::time::Instant::now() >= deadline {
+                assert_eq!(answer.0, expected, "{}", answer.1);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+
+    // The published keys cannot be read: a key that holds a role and one
+    // nobody published are told the same for every name.
+    let (keys, away) = (root.join("api-keys.json"), root.join("away.json"));
+    std::fs::rename(&keys, &away).unwrap();
+    settled(503).await;
+    for secret in [&key.secret, &secret(99)] {
+        for name in [named, &missing, "Bad_Name"] {
+            assert_eq!(path_query(&reader, secret, name).await, storage, "{name}");
+        }
+        let (status, body, _) = refusal(&reader, secret).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (503, "{\"error\":\"storage_unavailable\"}")
+        );
+    }
+    assert_eq!(path_query(&reader, &bound, named).await.0, 200);
+    std::fs::rename(&away, &keys).unwrap();
+    settled(200).await;
+
+    // The head of the namespace cannot be read.
+    let head = root.join("namespaces").join(named).join("head.json");
+    std::fs::rename(&head, &away).unwrap();
+    assert_eq!(path_query(&reader, &key.secret, named).await, storage);
+    for token in [&bound, &stranger] {
+        for name in [named, &missing] {
+            assert_eq!(
+                path_query(&reader, token, name).await,
+                authorization,
+                "{name}"
+            );
+        }
+    }
+    reader.stop().await;
 }

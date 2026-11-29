@@ -385,7 +385,7 @@ async fn a_vector_attribute_costs_a_reader_a_bounded_number_of_storage_requests(
 }
 
 /// Sends a request and its answer's status and body. A reader refuses with
-/// 503 `authorization_unavailable`, without a read, while the published keys it
+/// 503 `storage_unavailable`, without a read, while the published keys it
 /// holds are older than two version checks, and a loaded host can delay its
 /// checks that long: that answer is asked for again, at most 1,200 times.
 async fn answered(send: impl Fn() -> reqwest::RequestBuilder) -> (u16, String) {
@@ -397,7 +397,7 @@ async fn answered(send: impl Fn() -> reqwest::RequestBuilder) -> (u16, String) {
         let body = response.text().await.unwrap();
         let refused = status == 503
             && serde_json::from_str::<Value>(&body).ok()
-                == Some(json!({"error": "authorization_unavailable"}));
+                == Some(json!({"error": "storage_unavailable"}));
         answer = (status, body);
         if !refused {
             break;

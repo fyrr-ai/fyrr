@@ -55,8 +55,8 @@ key; two keys with the same secret stop its commit.
 hash with its roles and prefix, in one object under the storage root
 (`api-keys.json`, above `namespaces/`) by compare-and-swap; it writes nothing
 when the object is current. It is a required step: a reader that declares
-keys refuses every API key (`503 authorization_unavailable`) until it can read
-the object, and refuses a key that is not in it (`401`). The object is the
+keys refuses every API key (`503 storage_unavailable`) until it can read the
+object, and refuses a key that is not in it (`401`). The object is the
 deployment's whole key set, so run the command from a configuration that
 declares every key, on a host that has all their variables; a key whose
 variable is unset or malformed fails the run. The hash in it names no
