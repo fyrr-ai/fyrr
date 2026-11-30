@@ -17,8 +17,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `namespace.retrieval.dense_candidates` and `lexical_candidates`: a query takes 75
   and 200. `[namespace.composition]`: an answer holds as many fused hits as its
   `limit` asks for, so a `limit` of 75 returns up to 75 where `fusion = 50` cut it at
-  50, and a reranker with `candidates` above 50 gets them; an answer of at most 50
-  hits is as before. The reserved slots `dense` and `lexical` have no successor.
+  50, and a reranker with `candidates` above 50 gets them. The fusion of one text
+  query ranks the first 50 hits as before. A document below them can now win where a
+  reranker or the fusion of several sub-queries takes more than 50 of each. The
+  reserved slots `dense` and `lexical` have no successor.
   `embedding.prefix`: put it in front of `roles.document.prefix` and
   `roles.query.prefix`. `embedding.query_cache_max_bytes`: 16 MiB.
   `embedding.max_retries`: 3. The policy and the manifest do not record the removed

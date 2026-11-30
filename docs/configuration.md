@@ -124,7 +124,8 @@ a connector section's `vector`).
 | `spend` | absent | Required for live calls: `limit_microusd` and `max_call_microusd` (1 to `limit_microusd`), in millionths of a US dollar. The scope is one reader process, one `writer sync` invocation (split evenly across its sources) or one source run under `writer serve`, including retries; it is not an account-wide cap. |
 | `local_cache` | absent (`$XDG_CACHE_HOME/fyrr/writer-embeddings`) | Writer document-vector cache directory. |
 
-A reader process keeps the vectors of recent queries, at most 16 MiB of them.
+A reader keeps the vectors of recent queries, at most 16 MiB of them for each open
+namespace, within its memory budget.
 
 The writer declares its spend before every call and reserves
 `max_call_microusd` even for an ambiguous timeout. The model, dimensions, prefixes,
