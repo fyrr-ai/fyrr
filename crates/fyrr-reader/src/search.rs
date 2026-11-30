@@ -221,6 +221,7 @@ pub(crate) struct RecallSample {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AuthorizationCacheKey {
     namespace: String,
+    incarnation: String,
     subject: String,
     identity: String,
     identity_generation: u64,
@@ -232,6 +233,7 @@ impl AuthorizationCacheKey {
     fn memory_bound(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.namespace.capacity()
+            + self.incarnation.capacity()
             + self.subject.capacity()
             + self.identity.capacity()
             + self.policy.capacity()

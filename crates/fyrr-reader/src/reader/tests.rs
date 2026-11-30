@@ -603,6 +603,7 @@ fn pruning_old_admissions_releases_only_unheld_reservations() {
     let mut cache = AuthorizationCache::default();
     let key = AuthorizationCacheKey {
         namespace: "budget".into(),
+        incarnation: "incarnation".into(),
         subject: "subject".into(),
         identity: "identity".into(),
         identity_generation: 1,
@@ -653,6 +654,7 @@ fn pruning_old_admissions_releases_only_unheld_reservations() {
 fn cache_key(subject: &str) -> AuthorizationCacheKey {
     AuthorizationCacheKey {
         namespace: "budget".into(),
+        incarnation: "incarnation".into(),
         subject: subject.into(),
         identity: "identity".into(),
         identity_generation: 1,

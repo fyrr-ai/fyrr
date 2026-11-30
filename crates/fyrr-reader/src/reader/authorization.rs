@@ -51,6 +51,7 @@ impl PreparedReader {
         let build_started = Instant::now();
         let key = AuthorizationCacheKey {
             namespace: self.config.namespace.name.clone(),
+            incarnation: self.manifest.incarnation.clone(),
             subject: self.scope.http_key().cloned().unwrap_or(self.principal()?),
             identity: self.head.identity.digest.clone(),
             identity_generation: self.head.identity.generation,

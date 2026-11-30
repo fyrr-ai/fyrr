@@ -1058,6 +1058,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `503 authorization_unavailable`, when storage cannot be read while the key is
   admitted, as when the published keys cannot be read. An OIDC user still gets
   `authorization_unavailable`, the same for every namespace name.
+- A row mask that a reader builds for a namespace is used for no other namespace created
+  at the same place: a build still running when the namespace was deleted and created
+  again could give its subject rows of the new one that it may not read, on a reader
+  without memory for partition maps.
 
 ### Security
 

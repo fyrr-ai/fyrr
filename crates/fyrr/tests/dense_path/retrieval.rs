@@ -300,3 +300,34 @@ async fn retrieval_publication_authorization_cache_budget_on_storage() {
         );
     }
 }
+
+/// The reader test runs the writer itself: it deletes and creates the namespace.
+#[test]
+#[ignore = "real executable, reader libtest and local storage; scripts/ci"]
+fn retrieval_publication_mask_of_a_replaced_namespace_on_storage() {
+    let (config, _root) = setup_sized(Backend::Local, 4);
+    let key = super::api_keys::Key::new("mask-key", "FYRR_TEST_MASK_KEY", 1, "grp:allow");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}{}", key.table())).unwrap();
+    super::namespace_delete::quick_lease(&config);
+    let output = Command::new(std::env::var_os("FYRR_ROUTING_TEST_BINARY").unwrap())
+        .args([
+            "search::authorization_cache_tests::a_mask_of_a_replaced_namespace_admits_no_row_on_storage",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("FYRR_TEST_CACHE_CONFIG", &config)
+        .env("FYRR_TEST_CACHE_WRITER", crate::common::binary())
+        .env("FYRR_TEST_MASK_KEY", &key.secret)
+        .env(
+            "VIRTUAL_ENV",
+            crate::common::repo().join("connectors/.venv"),
+        )
+        .env("PYTHONPATH", crate::common::test_providers())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{}", report(&output));
+    assert!(stdout.contains("1 passed; 0 failed"), "{stdout}");
+}
