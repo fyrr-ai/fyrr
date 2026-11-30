@@ -14,6 +14,8 @@ use std::{
 
 /// How long the reader trusts fetched keys, and the least time between two fetches.
 const JWKS_VALIDITY: Duration = Duration::from_secs(300);
+/// Ends a wait for what never comes; no step is to be this fast.
+const WATCHDOG: Duration = Duration::from_secs(120);
 const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 fn advance(time: Duration) {
@@ -314,6 +316,20 @@ impl Reader {
     }
 }
 
+/// A head read that storage has not answered yet. It belongs to the thread that
+/// serves it, which also ends when the reader that sent it is stopped meanwhile:
+/// then no answer is observed.
+struct ActiveHead(Arc<AtomicUsize>);
+impl Drop for ActiveHead {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+thread_local! {
+    static ACTIVE_HEAD: std::cell::RefCell<Option<ActiveHead>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[tokio::test]
 #[ignore = "real HTTP MCP and faulted local storage boundaries; scripts/ci"]
 async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_drain_on_storage() {
@@ -351,6 +367,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
             if request.starts_with("GET ") && request.contains("/head.json ") {
                 if !after {
                     active_heads.fetch_add(1, Ordering::SeqCst);
+                    ACTIVE_HEAD.set(Some(ActiveHead(active_heads.clone())));
                     let n = heads.fetch_add(1, Ordering::SeqCst) + 1;
                     if stall_before.load(Ordering::SeqCst)
                         && gate
@@ -370,7 +387,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
                         pause();
                     }
                     completed_heads.fetch_add(1, Ordering::SeqCst);
-                    active_heads.fetch_sub(1, Ordering::SeqCst);
+                    ACTIVE_HEAD.take();
                 }
             }
             false
@@ -434,13 +451,14 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     reader.stop().await;
     reader = Reader::start(&config, &root, &issuer, 1000, 1000).await;
     async fn blocked(entered: &AtomicBool) {
-        for _ in 0..300 {
-            if entered.load(Ordering::SeqCst) {
-                return;
-            }
+        let started = std::time::Instant::now();
+        while !entered.load(Ordering::SeqCst) {
+            assert!(
+                started.elapsed() < WATCHDOG,
+                "real storage boundary was not reached"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("real storage boundary was not reached");
     }
     let arm = |n| {
         let (heads, completed, active, entered, gate) =
@@ -451,12 +469,12 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
             // Drain a cancelled request's proxy worker before observing the next
             // idle interval check. Only one reader is live at each gated phase.
             while active.load(Ordering::SeqCst) != 0 {
-                assert!(started.elapsed() < Duration::from_secs(20));
+                assert!(started.elapsed() < WATCHDOG);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let before = completed.load(Ordering::SeqCst);
             while completed.load(Ordering::SeqCst) == before || active.load(Ordering::SeqCst) != 0 {
-                assert!(started.elapsed() < Duration::from_secs(20));
+                assert!(started.elapsed() < WATCHDOG);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             // The completed background check leaves a clean ten-second window;
@@ -699,7 +717,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
             json!({"source_id":"incremental","root_id":format!("{namespace}-http-2")}),
         )
         .await;
-    assert_eq!(rebound["isError"], false);
+    assert_eq!(rebound["isError"], false, "{rebound}");
     assert_eq!(
         rebound["structuredContent"]["documents"]
             .as_array()
@@ -862,15 +880,20 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     // Expired trust forces a slow refresh; concurrent requests fail closed
     // immediately without doing authorization or tool work.
     let mut auth_reader = Reader::start(&config, &root, &issuer, 1000, 1000).await;
+    // A read that the reader before this one was stopped in ends without an answer.
+    let started = std::time::Instant::now();
+    while active_heads.load(Ordering::SeqCst) != 0 {
+        assert!(started.elapsed() < WATCHDOG);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let checked = completed_heads.load(Ordering::SeqCst);
     advance(JWKS_VALIDITY);
     // The version check that the advance makes due reads the head; let it end
     // before the reads below are counted.
-    let started = std::time::Instant::now();
     while completed_heads.load(Ordering::SeqCst) == checked
         || active_heads.load(Ordering::SeqCst) != 0
     {
-        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(started.elapsed() < WATCHDOG);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     *issuer.state.lock().unwrap() = (408, issuer.jwks.clone());
@@ -882,13 +905,11 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         client.post(url).bearer_auth(access).header("Accept", "application/json, text/event-stream")
             .json(&json!({"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query","deadline_ms":10000}}})).send().await.unwrap()
     });
-    for _ in 0..100 {
-        if issuer.requests.load(Ordering::SeqCst) > before {
-            break;
-        }
+    let started = std::time::Instant::now();
+    while issuer.requests.load(Ordering::SeqCst) == before {
+        assert!(started.elapsed() < WATCHDOG);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(issuer.requests.load(Ordering::SeqCst) > before);
     let s3_before = heads.load(Ordering::SeqCst);
     let started = std::time::Instant::now();
     let short = auth_reader
