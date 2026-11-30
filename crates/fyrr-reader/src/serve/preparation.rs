@@ -120,9 +120,8 @@ pub(super) fn prepare_version(
             // authorization checks of requests see what they saw.
             let head = context.head_cache.read_fresh(store.as_ref(), &root).await?;
             let pointer = head.content.as_ref().ok_or(PublicationUnavailable)?;
-            let mut replaced = false;
             if let Some((sequence, _, committed, pin, (publication_id, incarnation))) = &current {
-                replaced =
+                let replaced =
                     !PreparedReader::same_lineage(&head, publication_id, *sequence, incarnation);
                 if !replaced && pointer.sequence <= *sequence {
                     // Collection must not queue the head check behind a large
@@ -165,17 +164,11 @@ pub(super) fn prepare_version(
                     }
                 }
             }
-            // Admission entries name Lance versions, which a replaced
-            // namespace reuses for other rows.
             context
                 .cache
                 .lock()
                 .map_err(|_| AuthorizationUnavailable)?
-                .retain_content(if replaced {
-                    u64::MAX
-                } else {
-                    pointer.lance_version
-                });
+                .retain_content(pointer.lance_version);
             let mut prepared = PreparedReader::open_shared(
                 config,
                 Some((

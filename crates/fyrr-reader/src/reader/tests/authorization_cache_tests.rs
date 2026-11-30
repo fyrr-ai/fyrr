@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 fn key(subject: &str) -> AuthorizationCacheKey {
     AuthorizationCacheKey {
         namespace: "budget".into(),
+        incarnation: "incarnation".into(),
         subject: subject.into(),
         identity: "identity".into(),
         identity_generation: 1,
@@ -453,4 +454,106 @@ async fn authorization_cache_budget_on_storage() {
     assert_eq!(budget.available_permits(), AUTHORIZATION_CACHE_MAX_BYTES);
     hooks.cache_warming.enabled.store(false, Ordering::SeqCst);
     hooks.cache_warming.release.add_permits(1);
+}
+
+/// A mask build of a deleted namespace that ends after the reader opened the one
+/// created in its place, at the same Lance version and under equal identity and
+/// policy generations, does not admit that namespace's rows.
+#[tokio::test]
+#[ignore = "real writer publication supplied by the dense_path mask fixture"]
+async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
+    let path = std::path::PathBuf::from(std::env::var_os("FYRR_TEST_CACHE_CONFIG").unwrap());
+    let mut config = fyrr_core::config::load(&path).unwrap().config;
+    // Over HTTP no mask is built before a subject is bound.
+    config.reader.http = Some(
+        serde_json::from_value(serde_json::json!({
+            "listen": "127.0.0.1:0", "public_url": "http://127.0.0.1:1/mcp"
+        }))
+        .unwrap(),
+    );
+    // The subject reads every row of `allowed` and none of `denied`, whose
+    // rows take the same row IDs in the second namespace.
+    let publish = |source: &str| {
+        writer(&path, &["writer", "namespace", "create"]);
+        writer(&path, &["writer", "sync", source]);
+        writer(&path, &["writer", "commit"]);
+    };
+    publish("allowed");
+    let mut old = PreparedReader::open(&config).await.unwrap();
+    old.prewarm().await.unwrap();
+    let hooks = old.test_hooks.clone();
+    let secret = std::env::var("FYRR_TEST_MASK_KEY").unwrap();
+    let subject = crate::auth::AuthenticatedSubject {
+        key: crate::storage::api_key_subject(&config, &secret).unwrap(),
+        identity: Some(old.head.identity.clone()),
+        api_key: None,
+        expires: fyrr_core::clock::now().timestamp() + 3600,
+    };
+    let mut worker = old.worker().await.unwrap();
+    hooks.admission_scan.enabled.store(true, Ordering::SeqCst);
+    let mut build = Box::pin(worker.bind_subject(&subject, true));
+    tokio::select! {
+        () = hooks.admission_scan.entered.notified() => {},
+        result = &mut build => panic!("the mask was built before it was held: {result:?}"),
+    }
+    writer(
+        &path.with_file_name("quick-lease.toml"),
+        &[
+            "writer",
+            "namespace",
+            "delete",
+            "--delete-data",
+            &config.namespace.name,
+        ],
+    );
+    publish("denied");
+
+    let (store, root) = namespace_store(&config).unwrap();
+    let head = read_contract(store.as_ref(), &root.join("head.json"))
+        .await
+        .unwrap();
+    let new = PreparedReader::open_shared(
+        &config,
+        Some((
+            Arc::downgrade(&old.native_session),
+            old.mirror.clone(),
+            old.admission_cache.clone(),
+            old.query_embeddings.clone(),
+            old.policy_cache.clone(),
+            old.identity_cache.clone(),
+            old.head_cache.clone(),
+            head,
+        )),
+        old.preparation_budget.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(new.manifest.incarnation, old.manifest.incarnation);
+    assert_eq!(new.manifest.lance_version, old.manifest.lance_version);
+    assert_eq!(new.head.identity, old.head.identity);
+    assert_eq!(new.head.policy, old.head.policy);
+    // Roots above their estimate leave a generation cold. Only a warm one
+    // compares the vector segments of a cached mask with its own.
+    assert!(!new.preparation_reservation.settle(u64::MAX).unwrap());
+
+    hooks.admission_scan.release.add_permits(1);
+    build.await.unwrap();
+    assert!(
+        old.admission_cache
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|(key, _)| key.subject == subject.key),
+        "the held build cached its mask"
+    );
+    let mut worker = new.worker().await.unwrap();
+    worker.bind_subject(&subject, true).await.unwrap();
+    let args = serde_json::from_value(serde_json::json!({
+        "query": "fixture document", "limit": 10, "output": "metadata"
+    }))
+    .unwrap();
+    let hits = worker.search(&args).await.unwrap().hits;
+    assert!(hits.is_empty(), "{hits:?}");
 }

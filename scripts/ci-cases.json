@@ -340,6 +340,12 @@
           "full:fyrr:test:integration/dense_path::retrieval::retrieval_publication_authorization_cache_budget_on_storage"
         ]
       },
+      "full:fyrr-reader:lib:fyrr_reader/search::authorization_cache_tests::a_mask_of_a_replaced_namespace_admits_no_row_on_storage": {
+        "tier": "full",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::retrieval::retrieval_publication_mask_of_a_replaced_namespace_on_storage"
+        ]
+      },
       "full:fyrr-reader:lib:fyrr_reader/search::filtered_ann_tests::filtered_ann_on_storage": {
         "tier": "full",
         "parents": [
