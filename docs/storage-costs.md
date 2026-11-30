@@ -133,6 +133,12 @@ A sync or a commit that has work writes what it publishes: envelopes, Lance
 data and index files, a manifest and the head. Those requests grow with the
 changed documents, not with time.
 
+**Document writes of the HTTP API** read `api-keys.json` in the storage root,
+with a published key or without, and never without a request. A process has at
+most one such read in flight and one waiting (CI bound), however many requests
+it holds: those that arrive during a read share the next one. Requests sent one
+after the other cost one `GET` each.
+
 ## New versions
 
 Every publication costs requests twice: once when the writer writes it, and

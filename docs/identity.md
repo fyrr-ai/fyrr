@@ -69,7 +69,11 @@ configuration of every namespace where it reads. A reader reads the object
 when it starts and at every version check interval (`POST /admin/refresh`
 too), one more `GET` each, and only then: a request never reads it. It
 refuses every key (`503`) while its copy is older than two intervals or
-missing.
+missing. The [write API](http-api.md#write-documents) answers a request from a
+read of the object that started after the request arrived: it refuses a removed
+key and takes a new one at the next request. One read runs at a time, and the
+requests that arrive meanwhile share the next one. It refuses every key
+(`503 unavailable`) while the object cannot be read.
 
 `reader serve` over HTTP needs `[identity.oidc]`, an API key or both, and
 refuses to start without them; `config check` warns about it. The writer does
