@@ -50,7 +50,7 @@ impl PreparedReader {
             || vec![args.query.as_deref().unwrap_or("")],
             |queries| queries.iter().map(String::as_str).collect(),
         );
-        let (total, before, telemetry, _pin) = self.request_prologue().await?;
+        let (total, before, telemetry, _pin) = self.request_prologue(true).await?;
         // An unknown included attribute is refused even when nothing matches.
         self.returned_columns(args.members.fields.as_ref())?;
         crate::rerank::scored_column(self, args.members.rerank.as_ref())?;

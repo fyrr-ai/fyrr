@@ -444,6 +444,8 @@ pub struct PreparedReader {
     pub(crate) admission_build_us: u64,
     /// The binding's admission, shared with the subject cache.
     pub(crate) admission: Arc<Admission>,
+    /// Whether `admission` is the one of the certified grant.
+    rows_admitted: bool,
     /// Whether this reader may route by the admission's partition maps.
     maps_enabled: bool,
     indexes: Arc<Vec<lance_table::format::IndexMetadata>>,

@@ -154,6 +154,8 @@ Every `search`, `fetch`, `list_filters` and `aggregate` call passes three gates:
    a filter on the row's hashed readers, so a row the caller may not read is
    never scored, counted or returned. For `permissions = "fixed"` sources
    the filter checks the readers in the current policy, not the stored rows.
+   `aggregate` and `list_filters` scan under this filter alone: they build
+   neither the subject's set of rows nor its partition map.
 3. **Final check.** Before a result or error is returned, the reader checks
    the serving head again, as its latest version check read it. If the policy
    or identity it shows changed during the request, the

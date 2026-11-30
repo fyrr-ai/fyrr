@@ -571,30 +571,33 @@ impl PreparedReader {
     /// document has several rows; the document key is `source_id` and
     /// `root_id`. Counts are of documents, and the scan stops at
     /// `scan_limit_exceeded` when more than `reader.filter_count_max_rows` readable
-    /// rows match. Every row is checked against the selection, so `visit` never
-    /// sees a hidden one.
+    /// rows match. The permission predicate alone bounds the scan, so `visit`
+    /// never sees a hidden row and the caller's row mask is not built.
     pub(crate) async fn scan_documents(
         &mut self,
         filter: Option<&Filter>,
         columns: &[&str],
         mut visit: impl FnMut(&RecordBatch, usize) -> Result<()>,
     ) -> Result<ResponseMetadata> {
-        let (start, before, mut telemetry, _pin) = self.request_prologue().await?;
+        let (start, before, mut telemetry, _pin) = self.request_prologue(false).await?;
         let outcome = async {
             let stage = Instant::now();
             let counters = self.mirror.counters();
-            self.apply_filters(filter, None).await?;
+            let mut predicate = self.admission_predicate()?;
+            if let Some(filter) = filter {
+                let attributes = &self.manifest.settings.namespace.attributes;
+                predicate = format!("({predicate}) AND ({})", filter_sql(filter, attributes)?);
+            }
             let projection: BTreeSet<&str> = ["source_id", "root_id"]
                 .into_iter()
                 .chain(columns.iter().copied())
                 .collect();
+            #[cfg(test)]
+            self.test_hooks.filter_scan.wait_once().await;
             let mut scan = self.dataset.scan();
             scan.project(&projection.into_iter().collect::<Vec<_>>())
                 .map_err(|_| IncompatibleIndex)?;
-            // No row mask, as in `listing`; rows are checked below.
-            scan.filter(&self.request_predicate()?)
-                .map_err(|_| IncompatibleIndex)?
-                .with_row_id();
+            scan.filter(&predicate).map_err(|_| IncompatibleIndex)?;
             scan.limit(
                 Some((self.config.reader.filter_count_max_rows + 1) as i64),
                 None,
@@ -612,9 +615,6 @@ impl PreparedReader {
                     return Err(ScanLimitExceeded);
                 }
                 for row in 0..batch.num_rows() {
-                    if !self.selected_rows().selected(ids(&batch)?.value(row)) {
-                        return Err(AuthorizationUnavailable);
-                    }
                     let key = (
                         strings(&batch, "source_id")?.value(row).to_owned(),
                         strings(&batch, "root_id")?.value(row).to_owned(),

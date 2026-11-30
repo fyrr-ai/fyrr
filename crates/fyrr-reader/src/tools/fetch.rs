@@ -41,7 +41,7 @@ impl PreparedReader {
     }
     pub async fn fetch(&mut self, args: &FetchInput) -> Result<FetchOutput> {
         args.validate().map_err(|_| InvalidArgument)?;
-        let (start, before, telemetry, _pin) = self.request_prologue().await?;
+        let (start, before, telemetry, _pin) = self.request_prologue(true).await?;
         let outcome = self.fetch_admitted(args, telemetry).await;
         let stage = Instant::now();
         let counters = self.mirror.counters();
