@@ -1605,7 +1605,6 @@ async fn identity_write_api_patches_the_text_with_its_vector_on_storage() {
     let writer = Writer::start(&config, &root, address).await;
     let fingerprint = fyrr_core::envelope::EmbeddingSettings {
         api_style: fyrr_core::envelope::EmbeddingApiStyle::OpenaiCompatible,
-        prefix: String::new(),
         roles: Default::default(),
         send_dimensions: false,
     }
@@ -1828,7 +1827,6 @@ async fn identity_write_api_without_embedding_settings_takes_only_vectors_on_sto
     );
     let fingerprint = fyrr_core::envelope::EmbeddingSettings {
         api_style: fyrr_core::envelope::EmbeddingApiStyle::OpenaiCompatible,
-        prefix: String::new(),
         roles: Default::default(),
         send_dimensions: false,
     }

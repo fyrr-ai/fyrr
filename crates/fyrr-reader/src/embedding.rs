@@ -29,11 +29,7 @@ pub(crate) fn transform(config: &EmbeddingConfig, text: &str, role: Role) -> Str
         Role::Document => &config.roles.document,
         Role::Query => &config.roles.query,
     };
-    format!(
-        "{}{}{text}",
-        config.prefix,
-        transform.prefix.as_deref().unwrap_or("")
-    )
+    format!("{}{text}", transform.prefix.as_deref().unwrap_or(""))
 }
 
 /// Profile and role bound key of provider input `transformed`.
@@ -66,7 +62,6 @@ pub fn check_profile(config: &EmbeddingConfig) -> Result<()> {
 pub fn identity(config: &EmbeddingConfig) -> EmbeddingIdentity {
     let settings = EmbeddingSettings {
         api_style: EmbeddingApiStyle::OpenaiCompatible,
-        prefix: config.prefix.clone(),
         roles: EmbeddingRoles {
             document: EmbeddingRole {
                 prefix: config.roles.document.prefix.clone(),

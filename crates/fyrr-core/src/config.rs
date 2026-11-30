@@ -74,14 +74,11 @@ pub const DIMENSIONS_MAX: u64 = 8192;
 /// of this (`vector dimension must be divisible by 8 for IVF_RQ`).
 pub const DIMENSIONS_MULTIPLE: u64 = 8;
 pub const BATCH_SIZE_MAX: u64 = 2048;
-pub const MAX_RETRIES_MAX: u64 = 10;
-/// Composed result slots and dense candidates: one MCP search page.
+/// Reranked documents and documents per source: one MCP search page.
 const RESULT_SLOTS_MAX: u64 = crate::limits::mcp::MAX_SEARCH_LIMIT as u64;
-const LEXICAL_CANDIDATES_MAX: u64 = 200;
 const MAX_DOCUMENTS_MAX: u64 = 320;
 const RERANK_TEXT_CHARS_MIN: u64 = 200;
 const RERANK_TEXT_CHARS_MAX: u64 = 32768;
-const QUERY_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MODEL_MAX_BYTES: u64 = 512;
 const PREFIX_MAX_BYTES: u64 = 4096;
 const INPUT_TYPE_MAX_BYTES: u64 = 128;
@@ -171,12 +168,9 @@ pub struct NamespaceConfig {
 /// (`NamespaceSettings::check_complete`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PersistedSettings {
-    /// Candidate depths, fusion weight and batched output bounds.
+    /// Fusion weight and output bounds.
     #[serde(default)]
     pub retrieval: RetrievalConfig,
-    /// Document slots: fusion first, then further unique dense and lexical hits.
-    #[serde(default)]
-    pub composition: Composition,
     /// Token positions in the `searchable_text` index; a `phrase` condition needs them.
     #[serde(default)]
     pub fts_positions: bool,
@@ -314,116 +308,25 @@ pub struct RerankSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetrievalConfig {
-    /// Float16 candidate refinement. Unset, it starts at four times the dense
-    /// lane depth and, with one-bit codes, grows with the rows the probes inspect.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rescore_depth: Option<RescoreDepth>,
     #[schemars(range(min = 0, max = 1))]
     pub dense_weight: f64,
-    #[schemars(range(min = 1, max = RESULT_SLOTS_MAX))]
-    pub dense_candidates: usize,
-    #[schemars(range(min = 1, max = LEXICAL_CANDIDATES_MAX))]
-    pub lexical_candidates: usize,
-    /// Soft cap per composition bucket; zero disables it.
+    /// Soft cap of documents per source; zero disables it.
     #[schemars(range(max = RESULT_SLOTS_MAX))]
     pub source_cap: usize,
     /// Total unique documents in a multi-query response.
     #[schemars(range(min = 1, max = MAX_DOCUMENTS_MAX))]
     pub max_documents: usize,
 }
-impl RetrievalConfig {
-    /// Rescore candidates for the first pass of a `k`-row lane.
-    pub fn rescore_initial(&self, k: usize) -> usize {
-        self.rescore_depth
-            .as_ref()
-            .map_or(k * 4, |depth| depth.initial(k))
-    }
-    /// The deepest pool the lane may rescore.
-    pub fn rescore_maximum(&self, k: usize) -> usize {
-        self.rescore_depth
-            .as_ref()
-            .map_or(k * 16, |depth| depth.maximum(k))
-    }
-    /// The next pool after a close gap, if the configured depth expands.
-    pub fn rescore_expand(&self, depth: usize, k: usize, gap: f64) -> Option<usize> {
-        self.rescore_depth.as_ref()?.expand(depth, k, gap)
-    }
-}
 impl Default for RetrievalConfig {
     fn default() -> Self {
         Self {
-            rescore_depth: None,
             dense_weight: 0.5,
-            dense_candidates: 75,
-            lexical_candidates: 200,
             source_cap: 2,
             max_documents: 75,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum RescoreDepth {
-    Fixed {
-        candidates: usize,
-    },
-    /// Expand when the exact distance gap, in the units of the namespace's
-    /// metric, at the retained boundary is small.
-    Adaptive {
-        min_candidates: usize,
-        max_candidates: usize,
-        min_gap: f64,
-    },
-}
-impl RescoreDepth {
-    pub fn initial(&self, k: usize) -> usize {
-        match self {
-            Self::Fixed { candidates } => (*candidates).max(k + 1),
-            Self::Adaptive { min_candidates, .. } => (*min_candidates).max(k + 1),
-        }
-    }
-    pub fn maximum(&self, k: usize) -> usize {
-        let configured = match self {
-            Self::Fixed { candidates } => *candidates,
-            Self::Adaptive { max_candidates, .. } => *max_candidates,
-        };
-        configured.max(k * 16)
-    }
-    pub fn expand(&self, depth: usize, k: usize, gap: f64) -> Option<usize> {
-        match self {
-            Self::Adaptive {
-                max_candidates,
-                min_gap,
-                ..
-            } if gap < *min_gap && depth < (*max_candidates).max(k) => {
-                Some((depth * 2).min((*max_candidates).max(k)))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Operator composition; its values are bound into the retrieval policy identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct Composition {
-    #[schemars(range(min = 1, max = RESULT_SLOTS_MAX))]
-    pub fusion: usize,
-    #[schemars(range(max = RESULT_SLOTS_MAX - 1))]
-    pub dense: usize,
-    #[schemars(range(max = RESULT_SLOTS_MAX - 1))]
-    pub lexical: usize,
-}
-impl Default for Composition {
-    fn default() -> Self {
-        Self {
-            fusion: 50,
-            dense: 0,
-            lexical: 0,
-        }
-    }
-}
 /// The durable truth: S3 (or S3-compatible) storage, or a local directory
 /// for single-host use. The other keys configure S3 access only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -471,10 +374,6 @@ pub struct EmbeddingConfig {
     #[serde(default = "default_dimensions")]
     #[schemars(range(min = 1, max = DIMENSIONS_MAX))]
     pub dimensions: u32,
-    /// Prefix applied to both documents and queries (same rules for both).
-    #[serde(default)]
-    #[schemars(length(max = PREFIX_MAX_BYTES), extend("x-maxUtf8Bytes" = PREFIX_MAX_BYTES))]
-    pub prefix: String,
     /// Optional document/query transformations; exact UTF-8 is preserved.
     #[serde(default)]
     pub roles: EmbeddingRoles,
@@ -488,10 +387,6 @@ pub struct EmbeddingConfig {
     /// `$XDG_CACHE_HOME/fyrr/writer-embeddings`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_cache: Option<String>,
-    /// Maximum query-cache bytes, including keys and vectors, per reader process.
-    #[serde(default = "default_query_cache_bytes")]
-    #[schemars(range(min = 0, max = QUERY_CACHE_MAX_BYTES))]
-    pub query_cache_max_bytes: u64,
     /// Required for live calls. Scope: one reader process or writer sync
     /// invocation, including retries; this is not an account-wide spending cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,9 +398,6 @@ pub struct EmbeddingConfig {
     pub batch_size: u32,
     #[serde(default = "default_embedding_timeout")]
     pub timeout: ConfigDuration,
-    #[serde(default = "default_embedding_retries")]
-    #[schemars(range(max = MAX_RETRIES_MAX))]
-    pub max_retries: u32,
 }
 
 impl Default for EmbeddingConfig {
@@ -514,17 +406,14 @@ impl Default for EmbeddingConfig {
             endpoint: String::new(),
             model: default_model(),
             dimensions: default_dimensions(),
-            prefix: String::new(),
             roles: EmbeddingRoles::default(),
             send_dimensions: false,
             reader_live: false,
             local_cache: None,
-            query_cache_max_bytes: default_query_cache_bytes(),
             spend: None,
             api_key: None,
             batch_size: default_embedding_batch(),
             timeout: default_embedding_timeout(),
-            max_retries: default_embedding_retries(),
         }
     }
 }
@@ -532,7 +421,7 @@ impl Default for EmbeddingConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddingRole {
-    /// Added after the shared prefix, before the unchanged input text.
+    /// Added before the unchanged input text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = PREFIX_MAX_BYTES), extend("x-maxUtf8Bytes" = PREFIX_MAX_BYTES))]
     pub prefix: Option<String>,
@@ -563,10 +452,6 @@ pub struct SpendConfig {
     /// Upper bound on one call's cost; reserved even for an ambiguous timeout.
     #[schemars(range(min = 1))]
     pub max_call_microusd: u64,
-}
-
-fn default_query_cache_bytes() -> u64 {
-    16 * 1024 * 1024
 }
 
 /// Identity mapping and the identity artifact.
@@ -1464,10 +1349,6 @@ impl Config {
         let embedding = &settings.embedding;
         config.embedding.model.clone_from(&embedding.model);
         config.embedding.dimensions = embedding.dimensions;
-        config
-            .embedding
-            .prefix
-            .clone_from(&embedding.settings.prefix);
         config.embedding.send_dimensions = embedding.settings.send_dimensions;
         let role = |role: &crate::envelope::EmbeddingRole| EmbeddingRole {
             prefix: role.prefix.clone(),
@@ -1834,9 +1715,6 @@ fn default_embedding_batch() -> u32 {
 }
 fn default_embedding_timeout() -> ConfigDuration {
     ConfigDuration::from_secs(30)
-}
-fn default_embedding_retries() -> u32 {
-    3
 }
 fn default_max_tokens_per_user() -> u32 {
     5000

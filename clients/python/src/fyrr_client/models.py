@@ -439,9 +439,7 @@ class NamespaceSettings(TypedDict):
     embedding: EmbeddingIdentity
     rerank: NotRequired[RerankSettings | None]
     retrieval: RetrievalConfig
-    """Candidate depths, fusion weight and batched output bounds."""
-    composition: Composition
-    """Document slots: fusion first, then further unique dense and lexical hits."""
+    """Fusion weight and output bounds."""
     fts_positions: bool
     """Token positions in the `searchable_text` index; a `phrase` condition needs them."""
     analyzer: Analyzer
@@ -506,7 +504,6 @@ class EmbeddingIdentity(TypedDict):
 class EmbeddingSettings(TypedDict):
     """Vector-affecting settings recorded with a publication's model/dimensions."""
     api_style: EmbeddingApiStyle
-    prefix: str
     roles: EmbeddingRoles
     send_dimensions: bool
 
@@ -543,39 +540,11 @@ class RerankSettings(TypedDict):
 
 class RetrievalConfig(TypedDict):
     """Retrieval policy bound into each publication's ranking identity."""
-    rescore_depth: NotRequired[RescoreDepth | None]
-    """Float16 candidate refinement. Unset, it starts at four times the dense
-    lane depth and, with one-bit codes, grows with the rows the probes inspect.
-    """
     dense_weight: float
-    dense_candidates: int
-    lexical_candidates: int
     source_cap: int
-    """Soft cap per composition bucket; zero disables it."""
+    """Soft cap of documents per source; zero disables it."""
     max_documents: int
     """Total unique documents in a multi-query response."""
-
-
-class RescoreDepthFixed(TypedDict):
-    mode: Literal["fixed"]
-    candidates: int
-
-
-class RescoreDepthAdaptive(TypedDict):
-    """Expand when the exact distance gap, in the units of the namespace's
-    metric, at the retained boundary is small.
-    """
-    mode: Literal["adaptive"]
-    min_candidates: int
-    max_candidates: int
-    min_gap: float
-
-
-class Composition(TypedDict):
-    """Operator composition; its values are bound into the retrieval policy identity."""
-    fusion: int
-    dense: int
-    lexical: int
 
 
 class Analyzer(TypedDict):
@@ -905,9 +874,6 @@ ElementType: TypeAlias = Literal["string", "int", "float", "bool", "datetime", "
 
 # Fixed protocol identity recorded in persisted embedding settings.
 EmbeddingApiStyle: TypeAlias = Literal["openai-compatible"]
-
-
-RescoreDepth: TypeAlias = RescoreDepthFixed | RescoreDepthAdaptive
 
 
 # The way a text is cut into tokens.

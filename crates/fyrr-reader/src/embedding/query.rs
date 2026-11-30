@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+/// The most the cached vectors take, with their keys, in one reader process.
+const CACHE_BYTES: u64 = 16 * 1024 * 1024;
+
 struct Entry {
     vector: Vec<f32>,
     _memory: OwnedSemaphorePermit,
@@ -79,7 +82,7 @@ impl QueryEmbeddings {
             client: EmbeddingClient::new(config, Some(memory.clone()))?.charging(spent),
             memory,
             capacity: Arc::new(Semaphore::new(
-                (config.query_cache_max_bytes / crate::generation::PAGE_BYTES) as usize,
+                (CACHE_BYTES / crate::generation::PAGE_BYTES) as usize,
             )),
             cache: Mutex::default(),
         }))
@@ -91,9 +94,6 @@ impl QueryEmbeddings {
     }
 
     fn remember(&self, key: &str, vector: &[f32]) {
-        if self.config.query_cache_max_bytes < crate::generation::PAGE_BYTES {
-            return;
-        }
         // Includes vector allocation, hash key, map/deque nodes and their capacity.
         let units = crate::generation::pages(vector.len() * 4 + 512);
         let mut cache = crate::sync::lock(&self.cache);

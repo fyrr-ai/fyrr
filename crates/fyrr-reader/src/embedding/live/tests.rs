@@ -162,7 +162,6 @@ fn config(server: &Server) -> EmbeddingConfig {
     config.dimensions = 512;
     config.send_dimensions = true;
     config.reader_live = true;
-    config.max_retries = 0;
     config.roles.query.prefix = Some("Q: ".into());
     config.roles.query.input_type = Some("query".into());
     config.roles.document.prefix = Some("D: ".into());
@@ -315,8 +314,7 @@ async fn live_provider_roles_order_validation_and_no_uncapped_calls() {
 async fn live_spend_reserves_every_retry_and_refuses_the_next_call() {
     let server = server().await;
     let mut config = config(&server);
-    config.max_retries = 2;
-    config.spend.as_mut().unwrap().limit_microusd = 4;
+    config.spend.as_mut().unwrap().limit_microusd = 5;
     let client = EmbeddingClient::new(&config, None).unwrap();
     server.fake.case.store(8, Ordering::Relaxed);
     let mut stats = ProviderStats::default();
@@ -327,9 +325,9 @@ async fn live_spend_reserves_every_retry_and_refuses_the_next_call() {
             .unwrap_err(),
         EmbeddingError::EmbeddingProviderUnavailable
     );
-    assert_eq!(stats.calls, 4);
-    assert_eq!(stats.embedding_calls, 3);
-    assert_eq!(stats.reserved_microusd, 4);
+    assert_eq!(stats.calls, 5);
+    assert_eq!(stats.embedding_calls, 4);
+    assert_eq!(stats.reserved_microusd, 5);
     let before = server.fake.posts.lock().unwrap().len();
     assert_eq!(
         client
@@ -415,7 +413,6 @@ async fn live_retry_after_exceeding_budget_never_admits_another_paid_attempt() {
         let server = server().await;
         let mut config = config(&server);
         config.timeout = serde_json::from_value(serde_json::json!("1s")).unwrap();
-        config.max_retries = 2;
         let client = EmbeddingClient::new(&config, None).unwrap();
         client
             .verify_model(&mut ProviderStats::default())
@@ -444,7 +441,6 @@ async fn live_retry_after_waits_before_a_successful_paid_retry() {
     let server = server().await;
     let mut config = config(&server);
     config.timeout = serde_json::from_value(serde_json::json!("3s")).unwrap();
-    config.max_retries = 1;
     let client = EmbeddingClient::new(&config, None).unwrap();
     client
         .verify_model(&mut ProviderStats::default())

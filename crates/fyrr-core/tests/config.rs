@@ -1055,7 +1055,6 @@ fn every_schema_constraint_is_enforced() {
         "identity.directory.provider enum",
         "embedding.model minLength",
         "embedding.model maxLength",
-        "embedding.prefix maxLength",
         "embedding.roles.document.prefix maxLength",
         "embedding.roles.query.input_type minLength",
         "reader.http.public_url maxLength",
@@ -1252,32 +1251,25 @@ fn config_show_redacts_inline_secrets() {
 }
 
 #[test]
-fn composition_is_bounded_defaulted_and_bound_into_policy_identity() {
-    let base = parse(MINIMAL).unwrap();
-    assert_eq!(base.config.namespace.settings.composition.fusion, 50);
-    let changed = parse(&MINIMAL.replace(
-        "name = \"acme\"",
-        "name = \"acme\"\ncomposition = { fusion = 50, dense = 25 }",
-    ))
-    .unwrap();
-    assert!(errors(&changed).is_empty());
-    assert_ne!(
-        identity(&base.config.namespace),
-        identity(&changed.config.namespace)
-    );
-    for composition in [
-        "{ fusion = 0 }",
-        "{ fusion = 75, dense = 1 }",
-        "{ fusion = 1, lexical = 75 }",
+fn a_removed_key_is_refused() {
+    for (table, setting) in [
+        ("[namespace.composition]", "fusion=50"),
+        ("[namespace.retrieval]", "dense_candidates=75"),
+        ("[namespace.retrieval]", "lexical_candidates=200"),
+        (
+            "[namespace.retrieval]",
+            "rescore_depth={mode='fixed',candidates=100}",
+        ),
     ] {
-        let input = MINIMAL.replace(
-            "name = \"acme\"",
-            &format!("name = \"acme\"\ncomposition = {composition}"),
-        );
         assert!(
-            errors(&parse(&input).unwrap())
-                .iter()
-                .any(|e| e.contains("namespace.composition"))
+            parse(&format!("{MINIMAL}\n{table}\n{setting}")).is_err(),
+            "{setting}"
+        );
+    }
+    for setting in ["prefix='p: '", "query_cache_max_bytes=0", "max_retries=0"] {
+        assert!(
+            parse(&MINIMAL.replace("[embedding]\n", &format!("[embedding]\n{setting}\n"))).is_err(),
+            "{setting}"
         );
     }
 }
@@ -1288,12 +1280,10 @@ fn retrieval_config_bounds_and_digest() {
     assert!(errors(&base).is_empty());
     let retrieval = &base.config.namespace.settings.retrieval;
     assert_eq!(retrieval.dense_weight, 0.5);
-    assert_eq!(retrieval.lexical_candidates, 200);
-    assert_eq!(retrieval.dense_candidates, 75);
-    assert_eq!(retrieval.rescore_depth, None);
-    assert_eq!(retrieval.rescore_initial(retrieval.dense_candidates), 300);
-    assert_eq!(retrieval.rescore_maximum(retrieval.dense_candidates), 1200);
-    let explicit = parse(&format!("{MINIMAL}\n[namespace.retrieval]\ndense_weight=0.5\ndense_candidates=75\nlexical_candidates=200\nsource_cap=2\nmax_documents=75\n")).unwrap();
+    let explicit = parse(&format!(
+        "{MINIMAL}\n[namespace.retrieval]\ndense_weight=0.5\nsource_cap=2\nmax_documents=75\n"
+    ))
+    .unwrap();
     assert!(errors(&explicit).is_empty());
     assert_eq!(
         base.config.namespace.settings.retrieval,
@@ -1305,8 +1295,6 @@ fn retrieval_config_bounds_and_digest() {
     );
     for (field, good) in [
         ("dense_weight", "0.25"),
-        ("dense_candidates", "1"),
-        ("lexical_candidates", "50"),
         ("source_cap", "0"),
         ("max_documents", "320"),
     ] {
@@ -1325,10 +1313,9 @@ fn retrieval_config_bounds_and_digest() {
         );
     }
     for (field, bad) in [
-        ("lexical_candidates", "0"),
-        ("lexical_candidates", "201"),
-        ("dense_candidates", "0"),
-        ("dense_candidates", "76"),
+        ("source_cap", "76"),
+        ("max_documents", "0"),
+        ("max_documents", "321"),
     ] {
         assert_error(
             &format!("[namespace.retrieval]\n{field}={bad}"),
@@ -1525,12 +1512,6 @@ fn dense_metric_and_element_default_to_cosine_and_f16_and_are_recorded_when_set(
             "{bad}"
         );
     }
-    // A squared L2 or dot distance is not bounded by 2, as a cosine one is.
-    let wide = parse(&format!(
-        "{MINIMAL}\n[namespace.retrieval]\nrescore_depth={{mode='adaptive',min_candidates=75,max_candidates=300,min_gap=5.0}}"
-    ))
-    .unwrap();
-    assert!(errors(&wide).is_empty());
     for bad in ["f64", "i8", "bf16"] {
         assert!(
             parse(&MINIMAL.replace(
@@ -1695,53 +1676,6 @@ fn namespace_attributes_are_declared_by_name_and_type() {
         );
     }
     assert!(parse(&format!("{MINIMAL}\n[namespace.attributes]\na='decimal'")).is_err());
-}
-#[test]
-fn rescore_depth_defaults_to_the_pool_rule_and_expands_only_at_small_gaps() {
-    use fyrr_core::config::RescoreDepth;
-    let namespace = parse(MINIMAL).unwrap().config.namespace;
-    let retrieval = namespace.settings.retrieval;
-    assert_eq!(retrieval.rescore_depth, None);
-    assert_eq!(retrieval.rescore_initial(75), 300);
-    assert_eq!(retrieval.rescore_maximum(75), 1200);
-    assert_eq!(retrieval.rescore_expand(300, 75, 0.0), None);
-    assert!(
-        parse(&format!(
-            "{MINIMAL}\n[namespace.retrieval]\nrescore_depth={{mode='legacy'}}"
-        ))
-        .is_err()
-    );
-    let fixed = RescoreDepth::Fixed { candidates: 100 };
-    assert_eq!(fixed.initial(75), 100);
-    assert_eq!(fixed.initial(150), 151);
-    assert_eq!(RescoreDepth::Fixed { candidates: 75 }.initial(75), 76);
-    assert_eq!(RescoreDepth::Fixed { candidates: 1200 }.maximum(1), 1200);
-    assert_eq!(fixed.expand(100, 75, 0.0), None);
-    let adaptive = RescoreDepth::Adaptive {
-        min_candidates: 75,
-        max_candidates: 300,
-        min_gap: 0.02,
-    };
-    assert_eq!(adaptive.expand(75, 75, 0.001), Some(150));
-    assert_eq!(adaptive.expand(150, 75, 0.001), Some(300));
-    assert_eq!(adaptive.expand(300, 75, 0.001), None);
-    assert_eq!(adaptive.expand(75, 75, 0.03), None);
-    for value in [
-        "{mode='fixed',candidates=0}",
-        "{mode='adaptive',min_candidates=300,max_candidates=75,min_gap=0.02}",
-        "{mode='adaptive',min_candidates=75,max_candidates=300,min_gap=-1}",
-    ] {
-        let loaded = parse(&format!(
-            "{MINIMAL}\n[namespace.retrieval]\nrescore_depth={value}"
-        ))
-        .unwrap();
-        assert!(
-            loaded
-                .validate()
-                .iter()
-                .any(|i| i.path == "namespace.retrieval.rescore_depth")
-        );
-    }
 }
 #[test]
 fn sparse_read_backend_is_explicit_and_does_not_change_policy() {

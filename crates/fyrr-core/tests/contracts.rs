@@ -290,7 +290,6 @@ fn a_stored_document_names_every_setting() {
         "dense_metric",
         "dense_element",
         "retrieval",
-        "composition",
     ] {
         let mut manifest = manifest.clone();
         manifest["settings"].as_object_mut().unwrap().remove(key);
@@ -306,7 +305,6 @@ fn a_stored_document_names_every_setting() {
     assert!(validator.is_valid(&policy));
     for (group, member) in [
         ("retrieval", "dense_weight"),
-        ("composition", "fusion"),
         ("analyzer", "max_token_length"),
     ] {
         let mut policy = policy.clone();
@@ -457,7 +455,6 @@ fn add_future_fields(value: &mut Value) {
                 // adds settings beside them, never inside them.
                 "analyzer",
                 "retrieval",
-                "composition",
             ]
             .contains(&key.as_str())
             {
@@ -858,7 +855,9 @@ fn semantic_violations_are_refused_without_echoing_values() {
                 "missing" => {
                     embedding.as_object_mut().unwrap().remove("settings");
                 }
-                "prefix" => embedding["settings"]["prefix"] = json!(sentinel),
+                "prefix" => {
+                    embedding["settings"]["roles"]["document"]["prefix"] = json!(sentinel);
+                }
                 _ => embedding["fingerprint"] = json!(format!("sha256:{}", "0".repeat(64))),
             }
             let error = if pointer == "/settings/embedding" {

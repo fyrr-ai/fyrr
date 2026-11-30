@@ -650,13 +650,12 @@ mod tests {
     fn settings_round_trip_through_a_configuration() {
         let created = parse(
             "analyzer = { language = \"english\" }\ndense_rq_bits = 3\ndense_partition_rows = 64\n\
-             retrieval = { dense_weight = 0.3, lexical_candidates = 20, rescore_depth = { mode = \"fixed\", candidates = 100 } }\n\
-             composition = { fusion = 40, dense = 5, lexical = 5 }\n\
+             retrieval = { dense_weight = 0.3, source_cap = 5, max_documents = 90 }\n\
              [namespace.rerank]\nendpoint = 'http://127.0.0.1:9/created'\nmodel = 'm'\n\
              candidates = 9\nweight = 0.7\ntext_chars = 300\ndeadline = '1s'\n\
              spend_limit_microusd = 100\nmax_call_cost_microusd = 10",
-            "model = 'other-model'\ndimensions = 256\nprefix = 'p: '\nsend_dimensions = true\n\
-             [embedding.roles.document]\ninput_type = 'doc'",
+            "model = 'other-model'\ndimensions = 256\nsend_dimensions = true\n\
+             [embedding.roles.document]\nprefix = 'p: '\ninput_type = 'doc'",
         );
         let settings = namespace_settings(&created);
         let process = parse(

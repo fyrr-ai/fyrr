@@ -169,20 +169,7 @@ impl PreparedReader {
         // Default requests retain their existing claims and executable path.
         self.response_claim =
             if args.queries.is_some() && self.selected_rows().max_len().unwrap_or(0) != 0 {
-                // The depth each query searches: the request limit when it is
-                // larger, as in the dense lane below.
-                Some(
-                    self.batch_claim(
-                        queries.len(),
-                        self.config
-                            .namespace
-                            .settings
-                            .retrieval
-                            .dense_candidates
-                            .max(k),
-                        queries.len() * k,
-                    )?,
-                )
+                Some(self.batch_claim(queries.len(), queries.len() * k)?)
             } else {
                 None
             };
@@ -209,7 +196,7 @@ impl PreparedReader {
         let _fallback_claim = if fallback_needed {
             let bytes = (max_documents.min(queries.len() * k)) as u64 * 1024 * 1024
                 + queries.len() as u64
-                    * self.config.namespace.settings.retrieval.lexical_candidates as u64
+                    * LEXICAL_CANDIDATES as u64
                     * (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES)
                         as u64;
             Some(self.preparation_budget.try_claim(bytes).ok_or(Busy)?)
@@ -290,26 +277,24 @@ impl PreparedReader {
         }
     }
 
-    /// The claim for a batch of `queries` retrievals that read up to
-    /// `dense_candidates` dense candidates each and answer with at most
+    /// The claim for a batch of `queries` retrievals that answer with at most
     /// `documents` documents.
     fn batch_claim(
         &self,
         queries: usize,
-        dense_candidates: usize,
         documents: usize,
     ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
-        let cfg = &self.config.namespace.settings.retrieval;
+        let max_documents = self.config.namespace.settings.retrieval.max_documents;
         let candidate_bytes =
             (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES) as u64;
         // Expanded tie sets, decoded vectors and distance-kernel scratch.
         let bytes = queries as u64
-                * (cfg.rescore_maximum(dense_candidates) as u64
+                * ((DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64
                     * (candidate_bytes + u64::from(self.config.embedding.dimensions) * 8)
-                    + cfg.lexical_candidates as u64 * 1024u64.div_ceil(50) * candidate_bytes)
+                    + LEXICAL_CANDIDATES as u64 * 1024u64.div_ceil(50) * candidate_bytes)
                 // Includes hydrated metadata/text, typed/JSON copies and escaped
                 // structured + textual MCP output through transport buffering.
-                + documents.min(cfg.max_documents) as u64 * 1024 * 1024;
+                + documents.min(max_documents) as u64 * 1024 * 1024;
         Ok(Arc::new(
             self.preparation_budget.try_claim(bytes).ok_or(Busy)?,
         ))
@@ -336,12 +321,7 @@ impl PreparedReader {
                 crate::filter_sql(&tree, &self.manifest.settings.namespace.attributes)?;
             }
         }
-        let cfg = &self.config.namespace.settings.retrieval;
-        let (dense_candidates, lexical_candidates, max_documents) = (
-            cfg.dense_candidates,
-            cfg.lexical_candidates,
-            cfg.max_documents,
-        );
+        let max_documents = self.config.namespace.settings.retrieval.max_documents;
         // The answer holds the hits of every sub-query, or the fused documents.
         let documents = if args.members.fusion.is_some() {
             args.effective_limit() as usize
@@ -362,9 +342,7 @@ impl PreparedReader {
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
             return Ok(self.nothing_admitted());
         }
-        let deepest = subs.iter().map(|sub| sub.limit as usize).max().unwrap_or(0);
-        self.response_claim =
-            Some(self.batch_claim(subs.len(), dense_candidates.max(deepest), documents)?);
+        self.response_claim = Some(self.batch_claim(subs.len(), documents)?);
         // The vectors of the sub-queries that bring none, embedded together.
         // shortcut: a missing embedding is awaited with the execution slot
         // held, where a single query releases it; release it too if parked
@@ -427,7 +405,7 @@ impl PreparedReader {
                         .then_some(predicate.as_str()),
                         text,
                         &TextMatch::default(),
-                        lexical_candidates,
+                        LEXICAL_CANDIDATES,
                     )
                     .await?;
                     lexical = rows;
@@ -441,7 +419,6 @@ impl PreparedReader {
                         .dense_attribute(
                             sub.vector_attribute.as_deref(),
                             vector,
-                            dense_candidates.max(limit),
                             false,
                             &mut telemetry,
                         )
@@ -455,7 +432,6 @@ impl PreparedReader {
                 compose(
                     dense,
                     lexical,
-                    &self.config.namespace.settings.composition,
                     depth,
                     &self.config.namespace.settings.retrieval,
                     &Bonus::new(),
@@ -559,7 +535,7 @@ impl PreparedReader {
                     lexical_predicate,
                     query,
                     text,
-                    self.config.namespace.settings.retrieval.lexical_candidates,
+                    LEXICAL_CANDIDATES,
                 )
                 .await
             };
@@ -582,7 +558,6 @@ impl PreparedReader {
                         ranked.push(compose(
                             Vec::new(),
                             rows.clone(),
-                            &self.config.namespace.settings.composition,
                             k,
                             &self.config.namespace.settings.retrieval,
                             &bonus,
@@ -718,19 +693,7 @@ impl PreparedReader {
                     Ok((Vec::new(), None))
                 }
                 Ok(vector) => self
-                    .dense_attribute(
-                        attribute,
-                        &vector,
-                        // The request limit is the least depth that can fill it.
-                        self.config
-                            .namespace
-                            .settings
-                            .retrieval
-                            .dense_candidates
-                            .max(args.effective_limit() as usize),
-                        args.exact == Some(true),
-                        telemetry,
-                    )
+                    .dense_attribute(attribute, &vector, args.exact == Some(true), telemetry)
                     .await
                     .map(|rows| (rows, Some(vector))),
                 Err(_) => Ok((Vec::new(), None)),
@@ -798,7 +761,6 @@ impl PreparedReader {
                 compose(
                     dense,
                     lexical,
-                    &self.config.namespace.settings.composition,
                     depth,
                     &self.config.namespace.settings.retrieval,
                     &bonus,

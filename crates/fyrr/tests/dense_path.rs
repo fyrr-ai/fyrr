@@ -222,7 +222,6 @@ endpoint = "{}"
 reader_live = true
 api_key = {{ env = "{secret}" }}
 local_cache = "{}"
-max_retries = 0
 spend = {{ limit_microusd = 1000000, max_call_microusd = 10 }}
 [identity]
 stdio_user = "fixture-subject"
@@ -318,8 +317,8 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     let hits = search["hits"].as_array().expect("hits");
     assert_eq!(
         hits.len(),
-        50,
-        "the soft source cap refills the fusion bucket"
+        75,
+        "the soft source cap refills the answer up to the limit"
     );
     assert!(
         hits.iter()

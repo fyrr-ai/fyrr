@@ -26,7 +26,7 @@ async fn a_namespace_keeps_its_own_settings_on_storage() {
         text.replacen(
             "[namespace]",
             "[namespace]\nanalyzer = { language = \"english\" }\ndense_rq_bits = 2\n\
-             retrieval = { dense_weight = 0.25, lexical_candidates = 50 }",
+             retrieval = { dense_weight = 0.25, source_cap = 0 }",
             1,
         ),
     )
@@ -77,7 +77,7 @@ async fn a_namespace_keeps_its_own_settings_on_storage() {
         head.content.as_ref().unwrap().manifest
     ));
     let mut other_embedding = original.embedding.clone();
-    other_embedding.prefix.push_str("other: ");
+    other_embedding.roles.query.prefix = Some("other: ".into());
     for tamper in 0..3 {
         let mut tampered = published.clone();
         let settings = &mut tampered.settings;

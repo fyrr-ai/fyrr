@@ -29,7 +29,6 @@ fn contract_fixture<T: fyrr_core::Contract>(path: &'static str, bytes: &[u8]) ->
         use fyrr_core::envelope::{EmbeddingApiStyle, EmbeddingRoles, EmbeddingSettings};
         let settings = EmbeddingSettings {
             api_style: EmbeddingApiStyle::OpenaiCompatible,
-            prefix: String::new(),
             roles: EmbeddingRoles::default(),
             send_dimensions: false,
         };

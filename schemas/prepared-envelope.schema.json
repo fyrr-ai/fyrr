@@ -236,11 +236,6 @@
         "api_style": {
           "$ref": "#/$defs/EmbeddingApiStyle"
         },
-        "prefix": {
-          "type": "string",
-          "maxLength": 4096,
-          "x-maxUtf8Bytes": 4096
-        },
         "roles": {
           "$ref": "#/$defs/EmbeddingRoles"
         },
@@ -250,7 +245,6 @@
       },
       "required": [
         "api_style",
-        "prefix",
         "roles",
         "send_dimensions"
       ],

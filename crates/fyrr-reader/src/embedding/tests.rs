@@ -47,8 +47,12 @@ fn profile_identity_always_records_settings_and_binds_roles() {
     .embedding;
     let baseline = identity(&config);
     baseline.validate_profile().unwrap();
-    assert_eq!(baseline.settings.prefix, "");
     assert_eq!(baseline.settings.roles, EmbeddingRoles::default());
+    // The fingerprint of a build that had a prefix for both roles, without one.
+    assert_eq!(
+        baseline.fingerprint,
+        "sha256:153ebedfabc06d487f789189fc0d33b7daa637931185368c4c1d331564ad2187"
+    );
     assert_eq!(
         serde_json::to_value(&baseline)
             .unwrap()

@@ -15,17 +15,14 @@
         "endpoint": "",
         "model": "BAAI/bge-m3",
         "dimensions": 1024,
-        "prefix": "",
         "roles": {
           "document": {},
           "query": {}
         },
         "send_dimensions": false,
         "reader_live": false,
-        "query_cache_max_bytes": 16777216,
         "batch_size": 32,
-        "timeout": "30s",
-        "max_retries": 3
+        "timeout": "30s"
       }
     },
     "identity": {
@@ -123,22 +120,11 @@
         },
         "retrieval": {
           "$ref": "#/$defs/RetrievalConfig",
-          "description": "Candidate depths, fusion weight and batched output bounds.",
+          "description": "Fusion weight and output bounds.",
           "default": {
             "dense_weight": 0.5,
-            "dense_candidates": 75,
-            "lexical_candidates": 200,
             "source_cap": 2,
             "max_documents": 75
-          }
-        },
-        "composition": {
-          "$ref": "#/$defs/Composition",
-          "description": "Document slots: fusion first, then further unique dense and lexical hits.",
-          "default": {
-            "fusion": 50,
-            "dense": 0,
-            "lexical": 0
           }
         },
         "fts_positions": {
@@ -318,17 +304,6 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "rescore_depth": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RescoreDepth"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Float16 candidate refinement. Unset, it starts at four times the dense\nlane depth and, with one-bit codes, grows with the rows the probes inspect."
-        },
         "dense_weight": {
           "type": "number",
           "format": "double",
@@ -336,25 +311,11 @@
           "maximum": 1,
           "default": 0.5
         },
-        "dense_candidates": {
-          "type": "integer",
-          "format": "uint",
-          "minimum": 1,
-          "maximum": 75,
-          "default": 75
-        },
-        "lexical_candidates": {
-          "type": "integer",
-          "format": "uint",
-          "minimum": 1,
-          "maximum": 200,
-          "default": 200
-        },
         "source_cap": {
           "type": "integer",
           "format": "uint",
           "minimum": 0,
-          "description": "Soft cap per composition bucket; zero disables it.",
+          "description": "Soft cap of documents per source; zero disables it.",
           "maximum": 75,
           "default": 2
         },
@@ -368,88 +329,6 @@
         }
       },
       "description": "Retrieval policy bound into each publication's ranking identity."
-    },
-    "RescoreDepth": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "mode": {
-              "type": "string",
-              "const": "fixed"
-            },
-            "candidates": {
-              "type": "integer",
-              "format": "uint",
-              "minimum": 0
-            }
-          },
-          "required": [
-            "mode",
-            "candidates"
-          ]
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "mode": {
-              "type": "string",
-              "const": "adaptive"
-            },
-            "min_candidates": {
-              "type": "integer",
-              "format": "uint",
-              "minimum": 0
-            },
-            "max_candidates": {
-              "type": "integer",
-              "format": "uint",
-              "minimum": 0
-            },
-            "min_gap": {
-              "type": "number",
-              "format": "double"
-            }
-          },
-          "required": [
-            "mode",
-            "min_candidates",
-            "max_candidates",
-            "min_gap"
-          ],
-          "description": "Expand when the exact distance gap, in the units of the namespace's\nmetric, at the retained boundary is small."
-        }
-      ]
-    },
-    "Composition": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "fusion": {
-          "type": "integer",
-          "format": "uint",
-          "minimum": 1,
-          "maximum": 75,
-          "default": 50
-        },
-        "dense": {
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0,
-          "maximum": 74,
-          "default": 0
-        },
-        "lexical": {
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0,
-          "maximum": 74,
-          "default": 0
-        }
-      },
-      "description": "Operator composition; its values are bound into the retrieval policy identity."
     },
     "Analyzer": {
       "type": "object",
@@ -821,13 +700,6 @@
           "maximum": 8192,
           "default": 1024
         },
-        "prefix": {
-          "type": "string",
-          "description": "Prefix applied to both documents and queries (same rules for both).",
-          "maxLength": 4096,
-          "default": "",
-          "x-maxUtf8Bytes": 4096
-        },
         "roles": {
           "$ref": "#/$defs/EmbeddingRoles",
           "description": "Optional document/query transformations; exact UTF-8 is preserved.",
@@ -852,14 +724,6 @@
             "null"
           ],
           "description": "Writer document-vector cache directory; default\n`$XDG_CACHE_HOME/fyrr/writer-embeddings`."
-        },
-        "query_cache_max_bytes": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "description": "Maximum query-cache bytes, including keys and vectors, per reader process.",
-          "maximum": 134217728,
-          "default": 16777216
         },
         "spend": {
           "anyOf": [
@@ -892,13 +756,6 @@
         "timeout": {
           "$ref": "#/$defs/Duration",
           "default": "30s"
-        },
-        "max_retries": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0,
-          "maximum": 10,
-          "default": 3
         }
       },
       "description": "Embedding identity, role transformations and bounded provider access."
@@ -926,7 +783,7 @@
             "string",
             "null"
           ],
-          "description": "Added after the shared prefix, before the unchanged input text.",
+          "description": "Added before the unchanged input text.",
           "maxLength": 4096,
           "x-maxUtf8Bytes": 4096
         },

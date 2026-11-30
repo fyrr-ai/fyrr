@@ -19,9 +19,8 @@ rejected, and error messages name the key path without quoting a value.
 [Advanced tuning](tuning.md#advanced-tuning) are best left at their defaults.
 
 The default `[namespace.retrieval]` policy gives the dense lane weight `0.5`
-and retains `200` lexical candidates and `75` dense candidates per query.
-Dense rescoring stays in `legacy` mode. These settings are recorded with each
-published version. They are defaults for a namespace created from this
+and spreads the head of an answer over the sources. These settings are
+recorded with each published version. They are defaults for a namespace created from this
 file: the namespace keeps the settings it was created with, whatever a
 process's file says ([upgrades](operations.md#upgrades)).
 
@@ -43,7 +42,7 @@ Durations and byte sizes are TOML strings. A duration is an integer with a
 unit: `"500ms"`, `"30s"`, `"15m"`, `"1h"`, `"1d"`. A byte size is an integer
 with `B`, `KiB`, `MiB`, `GiB` or `TiB`, or without a unit for bytes
 (`"4096"`); a bare TOML integer is refused. Keys documented as an integer,
-such as `query_cache_max_bytes`, take a TOML integer instead.
+such as `reader.mirror_max_bytes`, take a TOML integer instead.
 
 ## `[storage]`
 
@@ -116,17 +115,17 @@ a connector section's `vector`).
 | `model` | `BAAI/bge-m3` | 1–512 UTF-8 bytes. |
 | `dimensions` | `1024` | 1–8192; must match the model. A new namespace needs a multiple of 8, which the dense index requires. |
 | `send_dimensions` | `false` | Send `dimensions` in the request. |
-| `prefix` | `""` | At most 4096 UTF-8 bytes, applied to documents and queries alike. |
-| `roles.document.prefix`, `roles.query.prefix` | absent | Role-specific prefix of at most 4096 UTF-8 bytes, after the shared one. |
+| `roles.document.prefix`, `roles.query.prefix` | absent | Prefix of at most 4096 UTF-8 bytes before the text of that role; set both for a model that wants one prefix everywhere. |
 | `roles.document.input_type`, `roles.query.input_type` | absent | 1–128 UTF-8 bytes, sent as `input_type` only when configured. |
 | `api_key` | absent | `{ env = "VAR" }`. |
 | `batch_size` | `32` | 1–2048 documents per request. |
-| `timeout` | `30s` | Per request; must be greater than zero. |
-| `max_retries` | `3` | 0–10. |
+| `timeout` | `30s` | Of an embedding call with its retries, at most three; must be greater than zero. |
 | `reader_live` | `false` | Permit readers to embed queries after authorization. Off, the dense lane is degraded for every query. |
 | `spend` | absent | Required for live calls: `limit_microusd` and `max_call_microusd` (1 to `limit_microusd`), in millionths of a US dollar. The scope is one reader process, one `writer sync` invocation (split evenly across its sources) or one source run under `writer serve`, including retries; it is not an account-wide cap. |
 | `local_cache` | absent (`$XDG_CACHE_HOME/fyrr/writer-embeddings`) | Writer document-vector cache directory. |
-| `query_cache_max_bytes` | `16777216` | 0–134217728 (128 MiB): bounded in-process query vector cache per reader process, in bytes. An integer; unit suffixes are refused. |
+
+A reader keeps the vectors of recent queries, at most 16 MiB of them for each open
+namespace, within its memory budget.
 
 The writer declares its spend before every call and reserves
 `max_call_microusd` even for an ambiguous timeout. The model, dimensions, prefixes,
