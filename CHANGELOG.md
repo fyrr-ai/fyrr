@@ -772,6 +772,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- An archived Jira issue no longer fails every listing of a source with
+  `scope.projects` (`jira_listing_search_lag`, which is gone). Search does not
+  return it while a direct read still does; the listing now deletes it, as it
+  does for `scope.jql`, and the other deletions with it. A restored issue returns
+  with the next content sync that finds it, at the latest with the 12-hour rescan.
+
 - A delete ends the rights of its document. A document that a source with
   `permissions = "sync"` deletes and delivers again, as news or from an older log
   (`--full`, a copy, a refused envelope, a lost cursor), came back with the

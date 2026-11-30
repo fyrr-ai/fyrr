@@ -35,6 +35,7 @@ class FakeJira:
         self.faults = []
         self.projects = {}
         self.issues = {}
+        self.archived = set()
         self.comments = {}
         self.users = {}
         self.groups = {}
@@ -148,6 +149,13 @@ class FakeJira:
         self.issues.pop(identity, None)
         self.comments.pop(identity, None)
 
+    def archive(self, identity):
+        # Search no longer returns the issue; its direct read is unchanged.
+        self.archived.add(identity)
+
+    def unarchive(self, identity):
+        self.archived.discard(identity)
+
     def delete_comment(self, issue, identity):
         self.comments[issue] = [v for v in self.comments[issue] if int(v["id"]) != identity]
 
@@ -188,6 +196,8 @@ class FakeJira:
             fields = issue["fields"]
             project = int(fields["project"]["id"])
             if project not in self.projects or self.projects[project]["archived"]:
+                continue
+            if identity in self.archived:
                 continue
             selectors = re.findall(r"project\s+(?:in\s*\(([^)]*)\)|=\s*(\d+))", query, re.I)
             if any(project not in [int(v) for v in (a or b).split(",")] for a, b in selectors):

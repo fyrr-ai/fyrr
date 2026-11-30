@@ -362,13 +362,11 @@ class Jira(Connector[Settings, Scope]):
                             number(issue["fields"]["project"]["id"]),
                             render.number_level(issue["fields"]),
                         )
-                    elif not self.scope.projects:
-                        # Enhanced search reconciles this specific ID; verify the
-                        # canonical binding did not change around its negative answer.
-                        if self._fetch(identity) != issue:
-                            raise ValueError("jira_listing_membership_unproven")
-                    else:
-                        raise ValueError("jira_listing_search_lag")
+                    # Enhanced search reconciles this specific ID, and a direct read
+                    # answers for an archived issue too; verify the canonical binding
+                    # did not change around the negative answer.
+                    elif self._fetch(identity) != issue:
+                        raise ValueError("jira_listing_membership_unproven")
             if bindings == previous:
                 roots = {self._root(identity) for identity in bindings}
                 break

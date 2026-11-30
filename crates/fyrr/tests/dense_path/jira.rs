@@ -204,6 +204,63 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
 }
 
 #[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn jira_sync_archived_issue_is_deleted_and_returns_hidden_until_its_rights_on_storage() {
+    let fake = Fake::start("jira/fake_jira.py");
+    let (worker, commit, _root) = fixture(&fake, "sync");
+    for id in [101, 102, 103] {
+        fake.call("issue", json!({"identity":id,"summary":format!("fixture document {}", id-101),"description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
+    }
+    super::identity::link_account(
+        &worker,
+        "jira",
+        "atlassian.net:11111111-1111-4111-8111-111111111111:U001",
+    )
+    .await;
+    synced(
+        &worker,
+        &[
+            "--kind",
+            "permissions",
+            "--kind",
+            "members",
+            "--kind",
+            "content",
+        ],
+    );
+    publish(&commit);
+    let root = |id: u32| format!("jira:11111111-1111-4111-8111-111111111111:issue:{id}");
+    let readable = |id: u32| {
+        let mut reader = super::tools::Mcp::open(&worker);
+        let result = reader.call("fetch", json!({"source_id":"jira","root_id":root(id)}));
+        !super::tools::body(result)["documents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    };
+    for id in [101, 102, 103] {
+        assert!(readable(id), "{id}");
+    }
+    fake.call("archive", json!({"identity":101}));
+    fake.call("delete", json!({"identity":102}));
+    synced(&worker, &["--kind", "reconcile"]);
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "jira").await.len(), 1);
+    assert!(!readable(101) && !readable(102) && readable(103));
+    synced(&worker, &["--kind", "permissions"]);
+    publish(&commit);
+    fake.call("unarchive", json!({"identity":101}));
+    fake.call("advance", json!({"seconds":43201}));
+    synced(&worker, &["--kind", "content"]);
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "jira").await.len(), 2);
+    assert!(!readable(101), "no permissions read named it since");
+    synced(&worker, &["--kind", "permissions"]);
+    publish(&commit);
+    assert!(readable(101));
+}
+
+#[tokio::test]
 #[ignore = "actual worker/reader and local storage; coordinator Cargo slot"]
 async fn jira_issue_key_attribute_finds_one_issue_for_a_permitted_subject_on_storage() {
     let fake = Fake::start("jira/fake_jira.py");
