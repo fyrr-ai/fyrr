@@ -652,3 +652,38 @@ pub(crate) async fn published_container_grants(
         })
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Container grants are stored as an envelope that replaces the one before it:
+    /// neither of a newer minor loses the fields this build does not know.
+    #[tokio::test]
+    async fn grants_of_a_newer_minor_are_not_written_again() {
+        let store = object_store::memory::InMemory::new();
+        let root = Path::from("namespace");
+        let envelope: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/prepared-envelope/permissions.json"
+        ))
+        .unwrap();
+        let EnvelopePayload::Permissions(payload) = &envelope.payload else {
+            unreachable!()
+        };
+        let mut newer = envelope.clone();
+        newer.schema_version.minor += 1;
+        let (store, root) = (&store, &root);
+        let build = async |envelope: &PreparedEnvelope, inputs: &[IdentityInput], epoch| {
+            permission_input(store, root, envelope, payload, inputs, epoch).await
+        };
+        let error = Some(WriterError::NewerReleaseRequired);
+        assert_eq!(build(&newer, &[], 1).await.err(), error);
+        let mut held = build(&envelope, &[], 1).await.unwrap();
+        build(&envelope, &[held.clone()], 2).await.unwrap();
+        let pointer = crate::prepare::put_generation(store, root, "grants", 3, &newer)
+            .await
+            .unwrap();
+        held.object = pointer.object;
+        assert_eq!(build(&envelope, &[held], 4).await.err(), error);
+    }
+}

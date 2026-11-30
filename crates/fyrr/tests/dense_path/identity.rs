@@ -323,6 +323,43 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
     assert!(revoked.subjects.is_empty() && revoked.principals.is_empty());
     let bytes = write_contract(&revoked);
     assert!(!String::from_utf8(bytes).unwrap().contains("example.test"));
+
+    // A file of a newer minor is stored as what this build knows of it, and the
+    // next pull is not refused because of it.
+    directory.schema_version.minor += 1;
+    directory.users[0].active = true;
+    pulled(&commit, &directory);
+    directory.users[0].active = false;
+    pulled(&commit, &directory);
+    let version = <DirectorySnapshot as fyrr_core::Contract>::VERSION;
+    assert_eq!(published(&commit).await.schema_version, version);
+    // A snapshot that a newer release stored is not replaced.
+    let (mut head, mut identity) = artifact(&commit).await;
+    let (store, root) = fyrr_reader::storage::namespace_store(config).unwrap();
+    let mut newer = published(&commit).await;
+    newer.schema_version.minor += 1;
+    for input in identity.inputs.iter_mut().flatten() {
+        if input.kind == IdentityInputKind::Directory {
+            input.object = "directory/newer.json".into();
+            input.digest = digest(&write_contract(&newer));
+        }
+    }
+    let path = object_store::path::Path::from(format!("{root}/directory/newer.json"));
+    fyrr_writer::secrets::put(config, store.as_ref(), &path, &newer)
+        .await
+        .unwrap();
+    head.identity.object = "identity/newer.json".into();
+    head.identity.digest = digest(&write_contract(&identity));
+    let path = object_store::path::Path::from(format!("{root}/{}", head.identity.object));
+    fyrr_writer::prepare::put_immutable(store.as_ref(), &path, &identity)
+        .await
+        .unwrap();
+    write_head(store.as_ref(), &root, &head).await;
+    directory.users[0].active = true;
+    let refused = pull(&commit, &directory);
+    assert!(!refused.status.success());
+    assert!(report(&refused).contains("newer_release_required"));
+    assert_eq!(artifact(&commit).await.0.identity, head.identity);
 }
 
 #[tokio::test]

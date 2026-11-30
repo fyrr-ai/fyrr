@@ -1243,6 +1243,14 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
         refused(&["writer", "keys"]);
         assert_eq!(std::fs::read(&keys_path).unwrap(), bytes);
     }
+    let credential = ["writer", "credential", "--name", "c", "--from-env"];
+    let credential = |variable| [&credential[..], &[variable]].concat();
+    success(&config, &credential("FYRR_TEST_SECRET"));
+    let sealed = std::fs::read_dir(namespace.join("credentials")).unwrap();
+    let sealed = sealed.map(|file| file.unwrap().path()).next().unwrap();
+    let bytes = newer(&sealed, &read(&sealed).unwrap());
+    refused(&credential("FYRR_TEST_ENCRYPTION_KEY"));
+    assert_eq!(std::fs::read(&sealed).unwrap(), bytes);
     // Damaged keys are still replaced.
     std::fs::write(&keys_path, "{").unwrap();
     assert_eq!(success(&config, &["writer", "keys"])["changed"], true);
