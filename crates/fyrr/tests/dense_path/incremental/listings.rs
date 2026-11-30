@@ -336,7 +336,7 @@ async fn incremental_a_listing_takes_its_parts_from_its_chain_on_storage() {
     assert_eq!(documents(&worker).await, ["a"]);
     settled(&commit, json!([]));
     // A last part that does not follow the part before it, of its own listing
-    // and head, deletes nothing.
+    // and head, deletes nothing: it is refused.
     let loaded = fyrr_core::config::load(&worker).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let changes: [fn(&mut fyrr_core::envelope::ReconcilePayload); 3] = [
@@ -368,9 +368,191 @@ async fn incremental_a_listing_takes_its_parts_from_its_chain_on_storage() {
             .unwrap();
         publish(&commit);
         assert_eq!(documents(&worker).await, ["a"], "listing {epoch}");
-        assert_eq!(resolved(&commit, &last.envelope_id).await, (true, false));
+        for part in [&first, last] {
+            assert_eq!(resolved(&commit, &part.envelope_id).await, (false, true));
+        }
         settled(&commit, json!([]));
     }
+}
+
+/// Runs `maintain` twice, once `days` are over, and gives the listing parts left.
+async fn maintained(worker: &Path, commit: &Path, days: u64) -> Vec<String> {
+    fyrr_core::clock::advance(std::time::Duration::from_secs(days * 86_400)).unwrap();
+    command(commit, &["writer", "maintain"]);
+    command(commit, &["writer", "maintain"]);
+    let left = listings(worker).await;
+    left.into_iter().map(|part| part.envelope_id).collect()
+}
+
+/// Maintenance keeps the parts of a listing that a publication took until the last
+/// one is there, which deletes what they do not name; then they go (#543).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_maintain_keeps_the_parts_of_an_open_listing_on_storage() {
+    let (worker, commit, root) = published();
+    let rest = [vec!["x"], vec!["y"]];
+    list_late(&worker, &root, &rest, 2, async || {
+        publish(&commit);
+        let parts = listings(&worker).await;
+        assert_eq!(parts.len(), 2);
+        for part in &parts {
+            age(&worker, &part.envelope_id, 4).await;
+        }
+        maintained(&worker, &commit, 0).await;
+    })
+    .await;
+    publish(&commit);
+    assert_eq!(
+        documents(&worker).await,
+        ["a"],
+        "its deletes are carried out"
+    );
+    let last = listings(&worker).await.pop().unwrap().envelope_id;
+    assert_eq!(resolved(&commit, &last).await, (true, false));
+    settled(&commit, json!([]));
+    assert_eq!(maintained(&worker, &commit, 4).await, [last]);
+}
+
+/// A listing that never ends keeps its parts until the next one is taken, and one
+/// that is refused or purged none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_maintain_keeps_no_part_of_a_replaced_listing_on_storage() {
+    let (worker, commit, root) = published();
+    let open = json!([
+        {"last":false,"complete":false,"roots":["a"]},
+        {"last":false,"complete":false,"roots":["b"]},
+    ]);
+    let ids = |parts: &[PreparedEnvelope]| -> Vec<_> {
+        parts.iter().map(|e| e.envelope_id.clone()).collect()
+    };
+    let parts = listed(&worker, &root, 2, open.clone()).await;
+    publish(&commit);
+    for _ in 0..2 {
+        assert_eq!(maintained(&worker, &commit, 4).await, ids(&parts));
+    }
+    // Read again under the same listing ID, it keeps the parts of this read alone.
+    let parts = listed(&worker, &root, 2, open.clone()).await;
+    publish(&commit);
+    assert_eq!(maintained(&worker, &commit, 4).await, ids(&parts));
+    // The next listing is not taken yet, and then it is.
+    let whole = listed(&worker, &root, 3, complete(&["a"])).await;
+    assert_eq!(
+        maintained(&worker, &commit, 0).await,
+        [ids(&parts), ids(&whole)].concat()
+    );
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["a"]);
+    assert_eq!(maintained(&worker, &commit, 4).await, ids(&whole));
+    // A refused one: the watermark alone stays.
+    let refused = listed(&worker, &root, 4, open.clone()).await;
+    fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
+    publish(&commit);
+    for part in &refused {
+        assert_eq!(resolved(&commit, &part.envelope_id).await, (false, true));
+    }
+    assert_eq!(maintained(&worker, &commit, 4).await, ids(&refused[1..]));
+    // A retired source keeps the watermark of an open listing, a purged one nothing.
+    let parts = listed(&worker, &root, 5, open).await;
+    publish(&commit);
+    assert_eq!(maintained(&worker, &commit, 4).await, ids(&parts));
+    command(&commit, &["writer", "source", "retire", "incremental"]);
+    assert_eq!(maintained(&worker, &commit, 4).await, ids(&parts[1..]));
+    command(
+        &commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    assert!(listings(&worker).await.is_empty());
+}
+
+/// A listing of which a part is gone is refused, never taken without its deletes;
+/// the schedule reads it again before its interval, and that one deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_without_one_of_its_parts_is_read_again_on_storage() {
+    // The part that is gone, and how many landed before it went.
+    for (gone, landed) in [(0, 2), (1, 2), (0, 1)] {
+        let (worker, commit, root) = published();
+        let loaded = fyrr_core::config::load(&worker).unwrap();
+        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let rest = [vec!["x"], vec!["y"]];
+        list_late(&worker, &root, &rest, landed, async || {
+            publish(&commit);
+            let part = listings(&worker).await.remove(gone).envelope_id;
+            // At the watermark the chain ends, whatever the log holds of it.
+            let path = ns.clone().join("envelopes").join(format!("{part}.json"));
+            store.delete(&path).await.unwrap();
+        })
+        .await;
+        // What is judged together is refused together, what was taken before stays.
+        let late = listings(&worker).await.split_off(landed - 1);
+        assert_eq!(late.len(), 3 - landed);
+        let last = late.last().unwrap().clone();
+        publish(&commit);
+        for part in &late {
+            assert_eq!(resolved(&commit, &part.envelope_id).await, (false, true));
+        }
+        assert_eq!(
+            documents(&worker).await,
+            ["a", "b"],
+            "part {gone} of {landed}"
+        );
+        settled(&commit, json!([]));
+        listing(&root, 3, two_parts(&["a"], &["x"]));
+        worker_sync(&worker, &["incremental", "--kind", "reconcile", "--due"]);
+        publish(&commit);
+        assert_eq!(documents(&worker).await, ["a"], "part {gone} of {landed}");
+        let read = listings(&worker).await.pop().unwrap();
+        assert!(read.rejection_generation > last.rejection_generation);
+        assert_eq!(resolved(&commit, &read.envelope_id).await, (true, false));
+        settled(&commit, json!([]));
+        // Not due again: the refusal is over.
+        let known = listings(&worker).await.len();
+        worker_sync(&worker, &["incremental", "--kind", "reconcile", "--due"]);
+        assert_eq!(
+            listings(&worker).await.len(),
+            known,
+            "part {gone} of {landed}"
+        );
+    }
+}
+
+/// A connector that resumes a listing from its cursor goes on under another head:
+/// the listing is refused and read again from part 0, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_resumed_listing_that_is_refused_is_read_from_its_first_part_on_storage() {
+    let (worker, commit, root) = published();
+    let parts = two_parts(&["a"], &["c"]);
+    let resume = |listing: Value| {
+        input(&root, json!({"epoch":3,"resume":true,"listing":listing}));
+    };
+    resume(json!([parts[0]]));
+    read_ok(&worker);
+    publish(&commit);
+    send(&worker, &root, 4, &["c"]);
+    publish(&commit);
+    let first = listings(&worker).await.remove(0).envelope_id;
+    resume(parts.clone());
+    read_ok(&worker);
+    let read = listings(&worker).await;
+    assert_eq!(read.len(), 2, "it resumes");
+    publish(&commit);
+    assert_eq!(resolved(&commit, &first).await, (true, false));
+    assert_eq!(resolved(&commit, &read[1].envelope_id).await, (false, true));
+    assert_eq!(documents(&worker).await, ["a", "b", "c"]);
+    settled(&commit, json!([]));
+    for _ in 0..3 {
+        worker_sync(&worker, &["incremental", "--kind", "reconcile", "--due"]);
+        publish(&commit);
+    }
+    let read = listings(&worker).await.split_off(2);
+    assert_eq!(read.len(), 2, "read again once, whole");
+    for part in &read {
+        assert_eq!(resolved(&commit, &part.envelope_id).await, (true, false));
+    }
+    assert_eq!(documents(&worker).await, ["a", "c"]);
+    settled(&commit, json!([]));
 }
 
 /// A listing over the deletes of one publication stays pending until it has

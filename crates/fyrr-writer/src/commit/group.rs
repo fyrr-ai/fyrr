@@ -149,6 +149,7 @@ pub(crate) async fn commit_one(
         &markers,
         non_content,
         &mut applied,
+        rejected,
         sequence,
     )
     .await?;
@@ -429,7 +430,7 @@ async fn refusal(
 
 /// The part before `envelope` of its listing or members snapshot, the link
 /// before it of its chain: none for a first part and for every other kind.
-pub(super) fn part_before(envelope: &PreparedEnvelope) -> Option<&String> {
+pub(crate) fn part_before(envelope: &PreparedEnvelope) -> Option<&String> {
     match &envelope.payload {
         EnvelopePayload::Reconcile(p) if p.part > 0 => envelope.previous.as_ref(),
         EnvelopePayload::Members(p) if p.part > 0 => envelope.previous.as_ref(),

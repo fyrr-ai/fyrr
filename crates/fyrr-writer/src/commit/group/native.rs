@@ -234,6 +234,7 @@ impl<'a> ContentWork<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn apply_non_content(
         &mut self,
         head: &mut ServingHead,
@@ -241,6 +242,7 @@ impl<'a> ContentWork<'a> {
         markers: &RejectionFences,
         non_content: Vec<&PreparedEnvelope>,
         applied: &mut Vec<&PreparedEnvelope>,
+        rejected: &mut Vec<String>,
         sequence: u64,
     ) -> Result<()> {
         let config = self.config;
@@ -266,9 +268,25 @@ impl<'a> ContentWork<'a> {
                         {
                             continue;
                         }
-                        let (keys, fragments, finished) =
+                        let Some((keys, fragments, finished)) =
                             crate::apply::reconcile(config, ds, envelope, sequence, waiting)
-                                .await?;
+                                .await?
+                        else {
+                            // It is rejected whole: so are its parts of this pass.
+                            let mut refused = Some(envelope);
+                            while let Some(part) = refused {
+                                let reason = "listing_rewind_required";
+                                crate::apply::reject(config, part, reason, rejected).await?;
+                                applied.retain(|e| e.envelope_id != part.envelope_id);
+                                let before = part_before(part);
+                                refused = applied.iter().copied().find(|e| {
+                                    Some(&e.envelope_id) == before
+                                        && matches!(&e.payload,
+                                            EnvelopePayload::Reconcile(p) if !p.last)
+                                });
+                            }
+                            continue;
+                        };
                         self.acl_changed |= !keys.is_empty();
                         apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
                         if !finished {

@@ -375,7 +375,10 @@ impl Preparation<'_> {
             let marker: RejectionMarker = self
                 .rt
                 .block_on(fyrr_reader::storage::read_contract(store.as_ref(), &path))?;
-            state.cursor = marker.start_cursor;
+            // A listing is read whole: what replaces one starts at its part 0.
+            state.cursor = marker
+                .start_cursor
+                .filter(|_| self.kind != SyncKind::Reconcile);
             state.rejection_generation = generation
                 .checked_add(1)
                 .ok_or(WriterError::RejectionGenerationOverflow)?;

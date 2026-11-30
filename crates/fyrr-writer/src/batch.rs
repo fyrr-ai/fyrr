@@ -78,6 +78,8 @@ pub struct BatchChecker {
     kind: SyncKind,
     pub(crate) limits: Limits,
     cursor: Option<String>,
+    /// The listing and the part of it that the next batch must hold.
+    listing: Option<(String, u32)>,
     pub stats: KindStats,
 }
 
@@ -88,6 +90,7 @@ impl BatchChecker {
             kind,
             limits,
             cursor,
+            listing: None,
             stats: KindStats::default(),
         }
     }
@@ -186,6 +189,16 @@ impl BatchChecker {
                 self.stats.members_complete = snapshot.last;
             }
             BatchBody::Listing(listing) => {
+                if batch.cursor.start.is_none() && listing.part > 0 {
+                    return Err("a listing starts at part 0".into());
+                }
+                let at = (listing.listing_id.clone(), listing.part);
+                if self.listing.take().is_some_and(|next| next != at) {
+                    return Err("a listing part does not follow the one before it".into());
+                }
+                if !listing.last {
+                    self.listing = Some((at.0, at.1.saturating_add(1)));
+                }
                 self.stats.listed_root_ids += listing.root_ids.len() as u64;
                 self.stats.listing_complete = listing.last && listing.complete;
             }
@@ -883,5 +896,41 @@ mod tests {
         assert!(error.contains("only content batches"), "{error}");
         let mut checker = BatchChecker::new("other", SyncKind::Reconcile, limits(), None);
         assert!(checker.check(&listing, None).is_err());
+        let late = listing.replace("\"part\":0", "\"part\":1");
+        let mut checker = BatchChecker::new("src", SyncKind::Reconcile, limits(), None);
+        let error = checker.check(&late, None).expect_err("no part 0");
+        assert!(error.contains("starts at part 0"), "{error}");
+        let part = |id: &str, part: u32, start: serde_json::Value| {
+            json!({
+                "schema_version": "1.0", "source_id": "src", "kind": "reconcile",
+                "cursor": { "start": start, "end": format!("{id}{part}") },
+                "body": { "type": "listing", "listing_id": id, "part": part, "last": part == 2, "complete": false, "root_ids": [] }
+            })
+            .to_string()
+        };
+        let mut checker = BatchChecker::new("src", SyncKind::Reconcile, limits(), None);
+        for (at, start) in [(0, json!(null)), (1, json!("l0")), (2, json!("l1"))] {
+            checker.check(&part("l", at, start), None).expect("part");
+        }
+        // The next listing of the read, after the last part of this one.
+        checker
+            .check(&part("m", 0, json!("l2")), None)
+            .expect("next");
+        for (id, at) in [("l", 2), ("l", 0), ("m", 1)] {
+            let mut checker = BatchChecker::new("src", SyncKind::Reconcile, limits(), None);
+            checker
+                .check(&part("l", 0, json!(null)), None)
+                .expect("part 0");
+            let error = checker
+                .check(&part(id, at, json!("l0")), None)
+                .expect_err("not the next part");
+            assert!(error.contains("does not follow"), "{id} {at}: {error}");
+        }
+        // One that goes on from its cursor is judged by the commit.
+        let mut checker =
+            BatchChecker::new("src", SyncKind::Reconcile, limits(), Some("l0".into()));
+        checker
+            .check(&part("l", 1, json!("l0")), None)
+            .expect("resumed");
     }
 }

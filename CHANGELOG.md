@@ -918,6 +918,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- `fyrr writer maintain` keeps the parts of a listing over 3 days old until its last one
+  is applied, and a listing of which a part is gone is rejected
+  (`listing_rewind_required`) and read again. It was taken without its deletes, so a
+  document that the source no longer has stayed readable until the next listing.
+  What replaces a rejected listing is read with no cursor, from its part 0; a worker
+  refuses a listing that starts with no cursor at another part, and a part that does not
+  follow the one before it in the same read.
 - `writer namespace create` refuses what the HTTP API refuses (`settings_invalid`): a
   namespace of the write API whose `text_attribute` is `id`, the key of a row, or that
   declares an attribute `id`. Every upsert to the first was `400 text_missing`, and no
