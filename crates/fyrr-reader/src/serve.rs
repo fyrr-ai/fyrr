@@ -221,6 +221,7 @@ pub(crate) struct TestHooks {
     pub(crate) authorization_output: TestGate,
     pub(crate) admission_scan: TestGate,
     pub(crate) filter_scan: TestGate,
+    pub(crate) hydration: TestGate,
     pub(crate) admission_probe: std::sync::Mutex<Option<AdmissionProbe>>,
     pub(crate) cache_warming: TestGate,
     pub(crate) warming_busy: tokio::sync::Notify,

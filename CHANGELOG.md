@@ -243,6 +243,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   stdio too, a count builds no mask; the first `search` or `fetch` that needs
   it builds it within its own deadline. Answers, refusals and limits are
   unchanged.
+- A listing (`order` or `order_by` without a query), and with it an export by
+  document key, builds no row mask either and scans its rows once, also under a
+  filter. Over HTTP a subject's first page of 100 documents over 2,000 rows on a
+  reader without a mirror makes 7 storage requests instead of about 300.
 - The reader's workers share the dataset its generation opened instead of
   each opening the pinned version again. Each worker still counts its own
   storage reads.

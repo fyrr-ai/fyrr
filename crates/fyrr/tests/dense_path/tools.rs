@@ -1348,15 +1348,16 @@ async fn tools_aggregate_counts_as_the_json_route_does_on_storage() {
 /// Whether a document, by number, is selected.
 type Selects = fn(usize) -> bool;
 
-/// `aggregate` and `list_filters` read under the permission predicate alone:
-/// subjects that read 1, 10 and all of 100 documents, and one that reads none,
-/// beside a document of a source with fixed readers, each count exactly their own under wide and narrow filters, alone and side
-/// by side; a `search` between two counts still selects its rows, a subject
-/// whose rights change counts under the new ones, and a right revoked while a
-/// count reads refuses its answer.
+/// `aggregate`, `list_filters` and a listing read under the permission
+/// predicate alone: subjects that read 1, 10 and all of 100 documents, and one
+/// that reads none, beside a document of a source with fixed readers, each count
+/// and list exactly their own under wide and narrow filters, alone and side by
+/// side; a text search between them still selects its rows, a subject whose
+/// rights change reads under the new ones, and a right revoked while a count or
+/// a listing reads refuses its answer.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
-async fn tools_counts_hold_the_permission_predicate_of_each_subject_on_storage() {
+async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject_on_storage() {
     use super::corrections::{BoundaryHook, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     // A key per share of the documents, and the documents it reads. Document
@@ -1400,7 +1401,8 @@ async fn tools_counts_hold_the_permission_predicate_of_each_subject_on_storage()
                 .map(|(name, _)| format!("grp:{name}"))
                 .collect();
             json!({"id": format!("d{n:02}"), "text": body, "readers": readers, "title": "t",
-                   "author": "Ada", "project": (n % 5 != 0).then_some("web"),
+                   "author": "Ada", "updated_at": format!("2026-09-{:02}T12:00:00+00:00", 10 + n % 3),
+                   "project": (n % 5 != 0).then_some("web"),
                    "status": if n % 4 == 0 {"open"} else {"closed"},
                    "labels": if n % 2 == 0 {vec!["even"]} else {vec![]}})
         })
@@ -1428,7 +1430,7 @@ async fn tools_counts_hold_the_permission_predicate_of_each_subject_on_storage()
     writer(&config, "commit");
 
     // The key `all` keeps no right in `revoked`, which the writer publishes
-    // when the armed observer sees a count read the rows.
+    // when the armed observer sees a count or a listing read the rows.
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
@@ -1462,7 +1464,7 @@ async fn tools_counts_hold_the_permission_predicate_of_each_subject_on_storage()
     )
     .unwrap();
     let reader = Reader::start_appended(&proxied, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nuser_requests_per_minute=100000\n")
     })
     .await;
     let count = json!([{"op": "count"}]);
@@ -1535,13 +1537,111 @@ async fn tools_counts_hold_the_permission_predicate_of_each_subject_on_storage()
         assert_eq!([all, ten, one, none], [100, 11, 1, 0].map(Value::from));
     }
 
+    // A listing names only its caller's documents, in order and page by page,
+    // ties on the document key; a document has several rows. Document 100 has no
+    // time and is last.
+    let listed = async |name: &str, arguments: Value| -> Value {
+        let mut arguments = arguments;
+        arguments["output"] = json!("metadata");
+        body(reader.call(&key(name), 5, "search", arguments).await)
+    };
+    let roots = |answer: &Value| -> Vec<String> {
+        let hits = answer["hits"].as_array().unwrap().iter();
+        hits.map(|hit| hit["root_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let asc = |field: &str| json!({"field": field, "direction": "asc"});
+    let by_key = json!([asc("source_id"), asc("root_id")]);
+    let document = |n: usize| match n {
+        100 => "one.txt".to_owned(),
+        n => format!("d{n:02}"),
+    };
+    for (filter, selects) in &filters {
+        for (name, holds) in reads {
+            let mut expected: Vec<_> = (0..=100).filter(|n| holds(*n) && selects(*n)).collect();
+            for (order, rank) in [
+                (
+                    json!({"order": "updated_at"}),
+                    (|n| match n {
+                        100 => (4, 100),
+                        n => (3 - n % 3, n),
+                    }) as fn(usize) -> (usize, usize),
+                ),
+                (json!({"order_by": [asc("root_id")]}), |n| (0, n)),
+                (json!({"order_by": by_key}), |n| (0, n)),
+            ] {
+                expected.sort_by_key(|n| rank(*n));
+                let expected: Vec<_> = expected.iter().map(|n| document(*n)).collect();
+                let (mut paged, mut offset) = (Vec::new(), 0);
+                loop {
+                    let mut arguments = order.clone();
+                    if !filter.is_null() {
+                        arguments["filter"] = filter.clone();
+                    }
+                    arguments["limit"] = json!(40);
+                    arguments["offset"] = json!(offset);
+                    let answer = listed(name, arguments).await;
+                    let page = roots(&answer);
+                    // An empty page reports no work, whoever asks.
+                    let telemetry = &answer["metadata"]["telemetry"];
+                    assert_eq!(telemetry["cache"] == "cold", page.is_empty(), "{answer}");
+                    if page.is_empty() {
+                        break;
+                    }
+                    offset += page.len();
+                    paged.extend(page);
+                }
+                assert_eq!(paged, expected, "{name} {filter} {order}");
+            }
+        }
+    }
+    let exported = async |name: &str| -> Vec<String> {
+        let (mut seen, mut last) = (Vec::new(), Value::Null);
+        loop {
+            let mut arguments = json!({"order_by": by_key, "limit": 30});
+            if !last.is_null() {
+                let (source, root) = (&last["source_id"], &last["root_id"]);
+                arguments["filter"] = json!({"or": [
+                    by("source_id", "gt", source.clone()),
+                    {"and": [by("source_id", "eq", source.clone()), by("root_id", "gt", root.clone())]},
+                ]});
+            }
+            let answer = listed(name, arguments).await;
+            let Some(end) = answer["hits"].as_array().unwrap().last() else {
+                return seen;
+            };
+            last = end.clone();
+            seen.extend(roots(&answer));
+        }
+    };
+    for _ in 0..4 {
+        let (all, ten, one, none) = tokio::join!(
+            exported("all"),
+            exported("ten"),
+            exported("one"),
+            exported("none")
+        );
+        for (seen, (name, holds)) in [one, ten, all, none].into_iter().zip(reads) {
+            let expected: Vec<_> = (0..=100).filter(|n| holds(*n)).map(document).collect();
+            assert_eq!(seen, expected, "{name}");
+        }
+    }
+
     // Over stdio a reader keeps the mask of its subject between requests; a
-    // count under new rights leaves the next search to build the new one.
+    // count or a listing under new rights leaves the next search to build the
+    // new one.
     let mut client = Mcp::open(&config);
     let mut ask = |name: &str| -> Option<usize> {
         let response = match name {
             "aggregate" => client.call(name, json!({"aggregations": count})),
-            _ => client.call(name, json!({"order": "updated_at", "output": "metadata"})),
+            "listing" => client.call(
+                "search",
+                json!({"order": "updated_at", "output": "metadata"}),
+            ),
+            _ => client.call(
+                name,
+                json!({"query": "body document", "limit": 50, "output": "metadata"}),
+            ),
         };
         if response["isError"] == true {
             error(response, "authorization_unavailable");
@@ -1556,6 +1656,7 @@ async fn tools_counts_hold_the_permission_predicate_of_each_subject_on_storage()
         })
     };
     assert_eq!(ask("aggregate"), Some(11));
+    assert_eq!(ask("listing"), Some(11));
     assert_eq!(ask("search"), Some(11));
     let fewer = root.join("fewer.toml");
     std::fs::write(
@@ -1574,9 +1675,35 @@ async fn tools_counts_hold_the_permission_predicate_of_each_subject_on_storage()
             "the rights never changed"
         );
     }
+    assert_eq!(ask("listing"), Some(1));
     assert_eq!(ask("search"), Some(1));
+    assert_eq!(ask("listing"), Some(1));
     assert_eq!(ask("aggregate"), Some(1));
     drop(client);
+
+    let second = json!({"order_by": by_key, "offset": 40, "limit": 40, "deadline_ms": 120_000});
+    assert_eq!(roots(&listed("all", second.clone()).await).len(), 40);
+    armed.store(true, Ordering::SeqCst);
+    error(
+        reader.call(&key("all"), 6, "search", second.clone()).await,
+        "authorization_unavailable",
+    );
+    assert!(!armed.load(Ordering::SeqCst), "the listing read no row");
+    // The next page is read under the new rights, as is a page read again.
+    for offset in [0, 40, 80] {
+        let mut page = second.clone();
+        page["offset"] = json!(offset);
+        assert!(roots(&listed("all", page).await).is_empty(), "{offset}");
+    }
+    writer(&config, "commit");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while counted("all", &Value::Null).await != 100 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the rights never returned"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 
     armed.store(true, Ordering::SeqCst);
     let refused = reqwest::Client::new()

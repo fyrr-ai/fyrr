@@ -1827,22 +1827,30 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Storage requests, other than the version check's, of the first counts of a
-/// subject over `COUNTED_ROWS` rows, on an HTTP reader without a mirror.
-const COUNT_BUDGETS: [(&str, usize); 4] = [
+/// Storage requests, other than the version check's, of the first counts and
+/// listings of a subject over `COUNTED_ROWS` rows, on an HTTP reader without a
+/// mirror. They run in this order on one reader: the listings find the index
+/// pages and the file metadata that the counts of the same subject left in
+/// memory, but no row mask.
+const COUNT_BUDGETS: [(&str, usize); 9] = [
     ("a subject's first count", 6),
     ("its first filtered count", 4),
     ("its first list_filters", 4),
     ("its first count under a filter no index answers", 6),
+    ("a subject's first listing page", 7),
+    ("its second listing page", 4),
+    ("its next page by document key", 10),
+    ("an empty page by document key", 0),
+    ("an empty page past the last document", 2),
 ];
 const COUNTED_ROWS: usize = 2000;
 
-/// A count reads under the permission predicate: it builds no row mask, which
-/// would scan the row ids of the subject and walk every partition of the
-/// vector index.
+/// A count and a listing read under the permission predicate: they build no row
+/// mask, which would scan the row ids of the subject and walk every partition of
+/// the vector index.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
-async fn a_count_reads_no_vector_index() {
+async fn a_count_and_a_listing_read_no_vector_index() {
     use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, secret};
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
@@ -1898,6 +1906,16 @@ async fn a_count_reads_no_vector_index() {
     seen.settle();
     let count = json!([{"op": "count"}]);
     let filter = json!({"field": "n", "op": "lt", "value": 10});
+    let page = |offset: usize, after: &str| {
+        json!({"order_by": [{"field": "source_id", "direction": "asc"},
+                            {"field": "root_id", "direction": "asc"}],
+               "filter": {"field": "root_id", "op": "gt", "value": after},
+               "offset": offset, "limit": 100, "output": "metadata"})
+    };
+    let mut first = page(0, "");
+    first.as_object_mut().unwrap().remove("filter");
+    let mut second = first.clone();
+    second["offset"] = json!(100);
     let counts = [
         (
             "aggregate",
@@ -1918,12 +1936,23 @@ async fn a_count_reads_no_vector_index() {
                 .filter(|n| n % 2 == 0 && n.to_string().contains("98"))
                 .count(),
         ),
+        ("search", first, 100),
+        ("search", second, 100),
+        ("search", page(0, "r1178"), 100),
+        ("search", page(0, "r999"), 0),
+        ("search", page(100, "r99"), 0),
     ];
     for ((phase, budget), (name, arguments, expected)) in COUNT_BUDGETS.into_iter().zip(counts) {
         let mark = seen.len();
         let answer = super::tools::body(reader.call(&secret(READ_KEY), 1, name, arguments).await);
         if name == "aggregate" {
             assert_eq!(answer["groups"][0]["values"], json!([expected]), "{phase}");
+        } else if name == "search" {
+            assert_eq!(
+                answer["hits"].as_array().unwrap().len(),
+                expected,
+                "{phase}"
+            );
         }
         let (heads, others) = seen.since(mark);
         let others: Vec<_> = others

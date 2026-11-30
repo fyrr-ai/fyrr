@@ -413,7 +413,8 @@ async fn authorization_cache_budget_on_storage() {
                 && key.content == manifest.lance_version)
     );
 
-    // Hold after real retrieval, publish a revoke, then permit the final live recheck.
+    // Hold after real retrieval, and a listing between its scan and the take of
+    // its page; publish a revoke, then permit the final live recheck.
     hooks
         .authorization_output
         .enabled
@@ -425,17 +426,29 @@ async fn authorization_cache_budget_on_storage() {
     )
     .await;
     held_boundary(&hooks.authorization_output, &mut revoked).await;
+    hooks.hydration.enabled.store(true, Ordering::SeqCst);
+    let listing = serde_json::from_value(serde_json::json!({"order":"updated_at"})).unwrap();
+    let mut listed = cache_test_enqueue(
+        &service,
+        ToolCall::Search(Box::new(listing)),
+        subjects[0].clone(),
+    )
+    .await;
+    held_boundary(&hooks.hydration, &mut listed).await;
     writer(
         &root.join("directory-snapshot.toml"),
         &["writer", "sync", "--directory"],
     );
     hooks.authorization_output.release.add_permits(1);
-    let reply = revoked.await.unwrap();
-    assert_eq!(reply.is_error, Some(true));
-    assert_eq!(
-        reply.structured_content.unwrap()["code"],
-        "authorization_unavailable"
-    );
+    hooks.hydration.release.add_permits(1);
+    for reply in [revoked, listed] {
+        let reply = reply.await.unwrap();
+        assert_eq!(reply.is_error, Some(true));
+        assert_eq!(
+            reply.structured_content.unwrap()["code"],
+            "authorization_unavailable"
+        );
+    }
     assert!(cache.lock().unwrap().entries.is_empty());
     assert_eq!(budget.available_permits(), AUTHORIZATION_CACHE_MAX_BYTES);
     hooks.cache_warming.enabled.store(false, Ordering::SeqCst);

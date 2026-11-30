@@ -50,7 +50,7 @@ impl PreparedReader {
             || vec![args.query.as_deref().unwrap_or("")],
             |queries| queries.iter().map(String::as_str).collect(),
         );
-        let (total, before, telemetry, _pin) = self.request_prologue(true).await?;
+        let (total, before, telemetry, _pin) = self.request_prologue(!args.is_listing()).await?;
         // An unknown included attribute is refused even when nothing matches.
         self.returned_columns(args.members.fields.as_ref())?;
         crate::rerank::scored_column(self, args.members.rerank.as_ref())?;
@@ -133,6 +133,9 @@ impl PreparedReader {
                 .search_sub_queries(args, subs, embedding_deadline, telemetry)
                 .await;
         }
+        if args.is_listing() {
+            return self.listing(args, telemetry).await;
+        }
         let k = args.effective_limit() as usize;
 
         let stage = Instant::now();
@@ -148,9 +151,6 @@ impl PreparedReader {
             Self::fts_requires_sql_prefilter(&self.dataset, &self.indexes, &text)
                 .then_some(predicate.as_str());
         self.stage(&mut telemetry, "predicate", stage, filter_counters);
-        if !args.has_text() && !args.has_dense() {
-            return self.listing(args, telemetry).await;
-        }
         // Determine participation before preparing query vectors or consulting
         // the process cache. Refused arms cannot observe shared cache membership.
         self.authorization()?;

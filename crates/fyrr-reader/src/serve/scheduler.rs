@@ -506,10 +506,11 @@ impl Scheduler {
                         && !matches!(job.request, ToolCall::Report)
                     {
                         let granted = grant(&reader.head);
-                        let rows = !matches!(
-                            job.request,
-                            ToolCall::Aggregate(_) | ToolCall::ListFilters(_)
-                        );
+                        let rows = match &job.request {
+                            ToolCall::Aggregate(_) | ToolCall::ListFilters(_) => false,
+                            ToolCall::Search(args) => !args.is_listing(),
+                            _ => true,
+                        };
                         let bound = bounded(&timing, reader.bind_subject(subject, rows)).await;
                         if let Err(code) = bound {
                             let Err(code) = settle::<()>(&mut reader, granted, Err(code)).await

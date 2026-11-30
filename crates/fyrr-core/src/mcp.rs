@@ -1420,6 +1420,10 @@ impl SearchInput {
     pub fn has_text(&self) -> bool {
         self.query.is_some() || self.queries.is_some() || self.members.sub_queries.is_some()
     }
+    /// Whether the request has no ranking: it orders by scalar fields alone.
+    pub fn is_listing(&self) -> bool {
+        !self.has_text() && !self.has_dense()
+    }
     /// The filter tree of one sub-query: the request's and the sub-query's own,
     /// joined by `and`.
     pub fn sub_query_filter(&self, sub: &SubQuery) -> Option<Filter> {
@@ -1440,7 +1444,7 @@ impl SearchInput {
         )
     }
     pub fn validate(&self) -> Result<(), &'static str> {
-        let listing = !self.has_text() && !self.has_dense();
+        let listing = self.is_listing();
         let max_limit = if listing {
             MAX_LISTING_WINDOW
         } else {

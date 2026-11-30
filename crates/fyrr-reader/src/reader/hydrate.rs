@@ -60,6 +60,8 @@ impl PreparedReader {
             .schema()
             .project_preserve_system_columns(&columns)
             .map_err(|_| projection_error)?;
+        #[cfg(test)]
+        self.test_hooks.hydration.wait_once().await;
         // Validate the projection before performing the native take.
         let batch = self
             .dataset
