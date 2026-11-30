@@ -354,7 +354,7 @@ workers, finishes the current commit group or maintenance run and releases the
 lease. It also runs `fyrr writer maintain` when the served version needs it
 (too many index segments at once; fragments with deletions, or no maintenance
 for longer than the windows after which retired versions and applied envelopes
-are deleted, at most once per `writer.version_grace`); set `writer.serve.maintenance = false` to
+are deleted, at most once an hour); set `writer.serve.maintenance = false` to
 schedule `fyrr writer maintain` yourself, as below.
 
 Sync, directory pulls and commits can also run from cron (a SCIM directory
@@ -372,7 +372,7 @@ kind: the second one reports `sync_busy` for it and exits 1. `commit`,
 `maintain` and `sync --directory` share the namespace lease, so whichever
 starts second exits 75 at once (see the [exit statuses](cli.md)). A killed
 worker resumes from its durable cursor after its source/kind lease expires
-(up to `writer.commit.lease_ttl` after the last renewal). A cursor advances only
+(one minute after the last renewal). A cursor advances only
 after its envelope is durable; an interrupted current batch can be replayed.
 Completed envelopes remain pending and can be committed independently. Replayed
 text can reuse vectors already persisted in `embedding.local_cache`; in-flight

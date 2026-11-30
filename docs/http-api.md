@@ -178,7 +178,7 @@ maintenance go on publishing.
 A copy does not need it to be: [`fyrr writer namespace copy`](operations.md#backup-and-copy)
 copies the one published version that the head names when it starts, whatever
 is published meanwhile. For that version to hold all content that connectors
-read before the switch, wait until `writer.commit.lease_ttl` has passed (the longest
+read before the switch, wait until one minute has passed (the longest
 a writer holds its cursor lease without renewing it) and then until `fyrr
 writer status` shows no pending envelopes, and copy. To stop every change, stop
 the writers too.

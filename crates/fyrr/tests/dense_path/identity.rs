@@ -563,7 +563,7 @@ async fn identity_directory_keeps_lease_alive_during_slow_storage_on_storage() {
         std::fs::read_to_string(&commit)
             .unwrap()
             .replace(&endpoint, &proxy)
-            .replace("[reader]", "[writer.commit]\nlease_ttl='3s'\n[reader]"),
+            .replace("[reader]", "# fyrr-test-lease-ttl = 3s\n[reader]"),
     )
     .unwrap();
     let (before, _) = artifact(&commit).await;

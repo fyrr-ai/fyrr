@@ -206,6 +206,9 @@ async fn slow_observed_flush_does_not_block_renewal_on_local_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Of a lease whose renewals a test waits for: one every second.
+pub(crate) const SHORT_TTL: Duration = Duration::from_secs(3);
+
 pub(crate) fn local_config(name: &str) -> (Config, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!(
         "fyrr-{name}-{}-{}",
@@ -214,8 +217,7 @@ pub(crate) fn local_config(name: &str) -> (Config, std::path::PathBuf) {
     ));
     let config = fyrr_core::config::parse(&format!(
         "[namespace]\nname='{name}'\n[storage]\nuri='file://{}'\n\
-         [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
-         [writer.commit]\nlease_ttl='3s'\n",
+         [embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
         root.display()
     ))
     .unwrap()
@@ -246,7 +248,8 @@ async fn namespace_renewal(config: &Config) {
     let path = namespace_store(config).unwrap().1.join("head.json");
     let mut lease = LeaseGuard::acquire(config).await.unwrap();
     let (store, entered, resume) = delayed_store(lease.store.clone());
-    Arc::get_mut(&mut lease).unwrap().store = store;
+    let held = Arc::get_mut(&mut lease).unwrap();
+    (held.store, held.ttl) = (store, SHORT_TTL);
     finish_held_renewal(lease.keepalive(), entered, resume).await;
     lease.release().await.unwrap();
     let released: ServingHead = fyrr_reader::storage::read_contract(lease.store.as_ref(), &path)
@@ -280,7 +283,8 @@ async fn a_slow_renewal_within_the_ttl_keeps_the_lease_on_local_storage() {
     // The held renewal is written at once; only its answer waits, so a slow
     // disk adds nothing to the hold unless the write outlasts it.
     let (store, entered, resume) = held_store(lease.store.clone(), true);
-    Arc::get_mut(&mut lease).unwrap().store = store;
+    let slow = Arc::get_mut(&mut lease).unwrap();
+    (slow.store, slow.ttl) = (store, SHORT_TTL);
     // TTL 3 s: renewals every 1 s. The first one starts at about 1 s, writes
     // an expiry of about 4 s and is answered 2.1 s later. The next renewal
     // starts then; one an interval later would come after the expiry.

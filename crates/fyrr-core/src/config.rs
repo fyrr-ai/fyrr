@@ -105,13 +105,6 @@ static KMS_KEY_ID: LazyLock<regex::Regex> = LazyLock::new(|| compiled(KMS_KEY_ID
 static SOURCE_ID: LazyLock<regex::Regex> = LazyLock::new(|| compiled(SOURCE_ID_PATTERN));
 pub static PROVIDER: LazyLock<regex::Regex> = LazyLock::new(|| compiled(PROVIDER_PATTERN));
 
-/// Lance keeps unreferenced fragment files for 7 days; envelopes must be
-/// committed or rejected well before that.
-pub const LANCE_UNREFERENCED_RETENTION: ConfigDuration = ConfigDuration::from_days(7);
-/// Margin below [`LANCE_UNREFERENCED_RETENTION`] for the maximum envelope age.
-pub const ENVELOPE_AGE_MARGIN: ConfigDuration = ConfigDuration::from_days(1);
-/// The maximum MCP request deadline; the version grace must exceed it.
-pub const MAX_REQUEST_DEADLINE: ConfigDuration = ConfigDuration::from_secs(300);
 /// The part of `reader.memory_max_bytes` generation preparation leaves unused
 /// for requests and allocator overhead.
 pub const READER_MEMORY_HEADROOM: ByteSize = ByteSize::mib(128);
@@ -615,10 +608,6 @@ pub struct ReaderConfig {
     /// How often the reader reads the serving head for a new publication.
     #[serde(default = "default_version_check_interval")]
     pub version_check_interval: ConfigDuration,
-    /// Upper bound on preparing a new generation (mirror sync, maps, prewarm);
-    /// `writer.version_grace` must exceed it plus the maximum request deadline.
-    #[serde(default = "default_max_preparation")]
-    pub max_preparation: ConfigDuration,
     /// Optional search response budget, in bytes of the serialized MCP tool result
     /// including its structured JSON and text copies, for MCP
     /// clients that refuse large tool results. Over budget, whole hits are dropped
@@ -708,12 +697,6 @@ pub struct WriterConfig {
     /// Deleted or revoked content leaves old versions and the mirror within it.
     #[serde(default = "default_purge_window")]
     pub purge_window: ConfigDuration,
-    /// Minimum time a version is kept after it stopped serving.
-    #[serde(default = "default_version_grace")]
-    pub version_grace: ConfigDuration,
-    /// Older pending envelopes are rejected (forcing a re-scan).
-    #[serde(default = "default_max_envelope_age")]
-    pub max_envelope_age: ConfigDuration,
     /// Default per-document size limit; larger documents are quarantined.
     #[serde(default = "default_document_max_bytes")]
     pub document_max_bytes: ByteSize,
@@ -733,7 +716,7 @@ impl WriterConfig {
     }
 }
 
-/// Commit groups and the namespace lease.
+/// Commit groups.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CommitConfig {
@@ -742,8 +725,6 @@ pub struct CommitConfig {
     /// `fyrr writer serve` closes a group after this long.
     #[serde(default = "default_coalescing_timer")]
     pub coalescing_timer: ConfigDuration,
-    #[serde(default = "default_lease_ttl")]
-    pub lease_ttl: ConfigDuration,
 }
 
 /// Maintenance in bounded steps.
@@ -1666,17 +1647,8 @@ fn default_directory_interval() -> ConfigDuration {
 fn default_version_check_interval() -> ConfigDuration {
     ConfigDuration::from_secs(30)
 }
-fn default_max_preparation() -> ConfigDuration {
-    ConfigDuration::from_mins(15)
-}
 fn default_purge_window() -> ConfigDuration {
     ConfigDuration::from_hours(24)
-}
-fn default_version_grace() -> ConfigDuration {
-    ConfigDuration::from_hours(1)
-}
-fn default_max_envelope_age() -> ConfigDuration {
-    ConfigDuration::from_days(3)
 }
 fn default_worker_memory_max_bytes() -> ByteSize {
     ByteSize::gib(2)
@@ -1688,9 +1660,6 @@ fn default_group_max_bytes() -> ByteSize {
     ByteSize::gib(4)
 }
 fn default_coalescing_timer() -> ConfigDuration {
-    ConfigDuration::from_secs(60)
-}
-fn default_lease_ttl() -> ConfigDuration {
     ConfigDuration::from_secs(60)
 }
 fn default_step_max_duration() -> ConfigDuration {

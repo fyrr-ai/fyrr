@@ -6,6 +6,7 @@ use futures::{StreamExt, TryStreamExt};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope};
+use fyrr_core::limits::MAX_ENVELOPE_AGE;
 use fyrr_core::publication::ServingHead;
 use fyrr_reader::storage::{namespace_store, optional_head};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
@@ -383,7 +384,7 @@ pub(crate) async fn cleanup_held(
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
     // The chains are walked as the committer walks them: what is on
     // a chain stays, and so does what the committer waits on. An envelope that
-    // is dead goes after `max_envelope_age`.
+    // is dead goes after `MAX_ENVELOPE_AGE`.
     let listed: BTreeMap<_, _> = envelopes
         .iter()
         .filter(|(_, e)| e.namespace == config.namespace.name)
@@ -479,7 +480,7 @@ pub(crate) async fn cleanup_held(
             });
         if (kept && !dead)
             || crate::maintenance::age(envelope.created_at)
-                .is_some_and(|age| age < config.writer.max_envelope_age.as_duration())
+                .is_some_and(|age| age < MAX_ENVELOPE_AGE)
         {
             continue;
         }

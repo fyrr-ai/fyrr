@@ -103,11 +103,11 @@ committer publishes all of a read in one publication, or none of it, writing
 the rows it rewrites in steps within 1,000,000 rows and
 `writer.commit.group_max_bytes`. A permission read that fails confirms nothing: the parts it
 wrote stay unconfirmed, are never published, and are removed by cleanup after
-`writer.max_envelope_age`; the next read starts from the cursor before it. A
+3 days; the next read starts from the cursor before it. A
 root that does not fit a part alone fails
 the read the same way, as it is seen, with `permission_root_oversized`: narrow
 the root's readers, and the next read publishes. Each part of a read carries the time it was
-written, so a read that takes longer than `writer.max_envelope_age` is
+written, so a read that takes longer than 3 days is
 rejected (`envelope_expired`) and read again, every time: keep a read shorter.
 A permission read stores its cursor only when it completes, so a worker that
 `fyrr writer sync --timeout` (default `10m`) stops in the middle of one starts

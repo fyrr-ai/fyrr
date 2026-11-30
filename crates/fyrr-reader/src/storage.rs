@@ -253,6 +253,16 @@ pub fn group_max_rows() -> u64 {
     fyrr_core::limits::MAX_GROUP_ROWS
 }
 
+/// How long a lease lives: [`fyrr_core::limits::LEASE_TTL`]. A test build takes less
+/// from its configuration.
+pub fn lease_ttl() -> std::time::Duration {
+    #[cfg(feature = "test-store")]
+    if let Some(ttl) = test_store::lease_ttl() {
+        return ttl;
+    }
+    fyrr_core::limits::LEASE_TTL
+}
+
 pub fn native_store_params(
     mirror: Option<Arc<dyn lance_io::object_store::WrappingObjectStore>>,
 ) -> lance_io::object_store::ObjectStoreParams {

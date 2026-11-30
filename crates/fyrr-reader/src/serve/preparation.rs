@@ -1,4 +1,5 @@
 use super::*;
+use fyrr_core::limits::{MAX_PREPARATION, VERSION_GRACE};
 pub(super) fn log_refresh(status: &str, sequence: u64) {
     emit(format_args!(
         "reader_refresh status={status} content_sequence={sequence}"
@@ -56,7 +57,7 @@ pub(super) fn prepare_warm(
         };
         tokio::select! { biased;
             () = cancel.cancelled() =>Err(PreparationSuperseded),
-            result=tokio::time::timeout(config.reader.max_preparation.as_duration(),
+            result=tokio::time::timeout(MAX_PREPARATION,
                 preparation)=>result.map_err(|_|PreparationDeadline)?,
         }
     })
@@ -154,7 +155,7 @@ pub(super) fn prepare_version(
                         .writer
                         .purge_window
                         .as_duration()
-                        .saturating_sub(config.writer.version_grace.as_duration());
+                        .saturating_sub(VERSION_GRACE);
                     // Sequences of a replaced namespace say nothing about this one.
                     if !replaced
                         && policy.row_acl_sequence.is_none_or(|s| s <= *sequence)
@@ -215,7 +216,7 @@ pub(super) fn prepare_version(
             }
             Ok(Some((prepared, workers)))
         };
-        tokio::time::timeout(config.reader.max_preparation.as_duration(), preparation)
+        tokio::time::timeout(MAX_PREPARATION, preparation)
             .await
             .map_err(|_| PreparationDeadline)?
     })

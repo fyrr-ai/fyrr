@@ -8,6 +8,7 @@ use fyrr_core::config::{Config, ProcessEnvironment};
 use fyrr_core::connector::{LastEnvelope, SyncKind};
 use fyrr_core::envelope::*;
 use fyrr_core::identity::*;
+use fyrr_core::limits::MAX_ENVELOPE_AGE;
 use fyrr_core::publication::*;
 use fyrr_core::write_contract;
 use fyrr_reader::embedding::{digest, identity};
@@ -1226,7 +1227,7 @@ pub(crate) async fn commit_group(
         let priority = if e.kind.is_authorization()
             && (now - e.created_at)
                 .to_std()
-                .is_ok_and(|age| age > config.writer.max_envelope_age.as_duration())
+                .is_ok_and(|age| age > MAX_ENVELOPE_AGE)
         {
             0
         } else if unresolved

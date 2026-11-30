@@ -348,17 +348,12 @@ async fn delete_refuses_envelope_arriving_after_export_listing() {
     drop(proxy);
 }
 
-/// A copy of `config` whose leases expire after 3 s: a deletion waits for the
-/// leases that may still write, by default a minute.
+/// A copy of `config` whose leases expire after 3 s, not a minute: a deletion
+/// waits for the leases that may still write.
 pub(super) fn quick_lease(config: &Path) -> PathBuf {
     let text = std::fs::read_to_string(config).unwrap();
-    let text = if text.contains("[writer.commit]\n") {
-        text.replace("[writer.commit]\n", "[writer.commit]\nlease_ttl='3s'\n")
-    } else {
-        format!("{text}\n[writer.commit]\nlease_ttl='3s'\n")
-    };
     let copy = config.with_file_name("quick-lease.toml");
-    std::fs::write(&copy, text).unwrap();
+    std::fs::write(&copy, text + "\n# fyrr-test-lease-ttl = 3s\n").unwrap();
     copy
 }
 
@@ -567,7 +562,7 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
         format!(
             "{text}\n[[identity.api_keys]]\nname='delete-admin-q7x'\nkey={{env='FYRR_TEST_DELETE_ADMIN'}}\nroles=['admin']\n\
              [[identity.api_keys]]\nname='delete-read-q7x'\nkey={{env='FYRR_TEST_DELETE_READ'}}\nreaders=['usr:u0']\n\
-             [writer.commit]\ncoalescing_timer='10m'\nlease_ttl='3s'\n[writer.serve.admin]\nlisten='{address}'\n\
+             [writer.commit]\ncoalescing_timer='10m'\n# fyrr-test-lease-ttl = 3s\n[writer.serve.admin]\nlisten='{address}'\n\
              operator_token={{env='FYRR_TEST_DELETE_OPERATOR'}}\n"
         ),
     )

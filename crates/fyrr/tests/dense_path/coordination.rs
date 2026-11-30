@@ -148,76 +148,7 @@ pub(super) fn committer_host(config: &Path, root: &Path) -> PathBuf {
             &host.join("mirror").display().to_string(),
         );
     std::fs::write(&separate, text).unwrap();
-    // Recovery uses the product default regardless of TOML whitespace or quotes.
-    set_lease_ttl(&separate, None);
     separate
-}
-
-fn set_lease_ttl(config: &Path, ttl: Option<&str>) {
-    #[derive(serde::Deserialize)]
-    struct Document {
-        writer: Option<Writer>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Writer {
-        commit: Option<Commit>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Commit {
-        lease_ttl: Option<toml::Spanned<String>>,
-    }
-
-    let mut text = std::fs::read_to_string(config).unwrap();
-    let document: Document = toml::from_str(&text).unwrap();
-    let span = document
-        .writer
-        .and_then(|writer| writer.commit)
-        .and_then(|commit| commit.lease_ttl);
-    if let Some(span) = span {
-        let default = fyrr_core::config::CommitConfig::default()
-            .lease_ttl
-            .to_string();
-        // Edit only the parsed value span: other fixtures deliberately replace
-        // source settings in this file and depend on their original formatting.
-        text.replace_range(span.span(), &format!("{:?}", ttl.unwrap_or(&default)));
-        std::fs::write(config, text).unwrap();
-    } else {
-        assert!(
-            ttl.is_none(),
-            "a short-lease fixture already sets lease_ttl"
-        );
-    }
-}
-
-#[test]
-fn recovery_lease_ttl_ignores_toml_formatting_and_preserves_source_settings() {
-    let path = std::env::temp_dir().join(format!("fyrr-ttl-{}.toml", std::process::id()));
-    for setting in ["lease_ttl = '3s'", "lease_ttl='3s'", "lease_ttl = \"3s\""] {
-        let text = format!(
-            "[writer.commit]\n{setting} # keep comment\n[[sources]]\ntype='incremental-test'\n"
-        );
-        std::fs::write(&path, text).unwrap();
-        set_lease_ttl(&path, None);
-        let changed = std::fs::read_to_string(&path).unwrap();
-        assert!(changed.contains("# keep comment"));
-        assert!(changed.contains("type='incremental-test'"));
-        let document: toml::Table = changed.parse().unwrap();
-        assert_eq!(
-            document["writer"]["commit"]["lease_ttl"]
-                .as_str()
-                .unwrap()
-                .parse::<fyrr_core::units::ConfigDuration>()
-                .unwrap(),
-            fyrr_core::config::CommitConfig::default().lease_ttl
-        );
-        set_lease_ttl(&path, Some("3s"));
-        let document: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
-        assert_eq!(
-            document["writer"]["commit"]["lease_ttl"].as_str(),
-            Some("3s")
-        );
-    }
-    std::fs::remove_file(path).unwrap();
 }
 
 pub(super) async fn publication(config: &Path) -> (ServingHead, ContentManifest) {
@@ -423,14 +354,6 @@ async fn coordination_crash_boundaries_on_storage() {
 async fn coordination_busy_and_expired_holder_on_storage() {
     for pause_after in [false, true] {
         let (worker, root) = setup();
-        let text = std::fs::read_to_string(&worker).unwrap();
-        std::fs::write(
-            &worker,
-            format!("{text}\n[writer.commit]\nlease_ttl = '3s'\n"),
-        )
-        .unwrap();
-        // Prepare data with the normal lease; only the stalled holder uses 3s.
-        set_lease_ttl(&worker, None);
         success(&worker, &["writer", "namespace", "create"]);
         worker_sync(&worker, &["--full"]);
         let committer = committer_host(&worker, &root);
@@ -453,7 +376,6 @@ async fn coordination_busy_and_expired_holder_on_storage() {
                 .replace(&endpoint, &proxy),
         )
         .unwrap();
-        set_lease_ttl(&slow, Some("3s"));
         let mut old = CommitProcess::spawn(&slow, Arc::new(AtomicBool::new(false)));
         gate.entered();
         let pid = old.child().id().to_string();
@@ -467,8 +389,8 @@ async fn coordination_busy_and_expired_holder_on_storage() {
         let busy_started = Instant::now();
         let busy = host_commit(&committer);
         assert_eq!(busy.status.code(), Some(75));
-        // Half the holder's 3 s lease: a committer that waits on the live
-        // lease before it gives up exceeds it, and process start has 1.5 s.
+        // A committer that waits on the live lease before it gives up takes
+        // longer; process start has 1.5 s.
         assert!(busy_started.elapsed() < Duration::from_millis(1500));
         assert!(String::from_utf8_lossy(&busy.stderr).contains("writer_busy holder=holder-"));
         let (held, _) = publication(&committer).await;
@@ -639,24 +561,16 @@ async fn coordination_live_holder_is_busy_then_fenced_after_expiry(backend: Back
     let (config, _root) = setup_on(backend);
     success(&config, &["writer", "namespace", "create"]);
     worker_sync(&config, &["allowed"]);
-    // Shorten only the contention phase: fixture preparation retains the
-    // normal sync lease even on a busy build host.
-    let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(
-        &config,
-        format!("{text}\n[writer.commit]\nlease_ttl = '15s'\n"),
-    )
-    .unwrap();
     let loaded = fyrr_core::config::load(&config).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let path = ns.join("head.json");
-    // Held without keepalive, so it expires after its TTL.
+    // Held without keepalive, so it expires one minute later.
     let holder = LeaseGuard::acquire(&loaded.config).await.unwrap();
     let saved = holder.head().await.unwrap();
     let started = Instant::now();
     let busy = host_commit(&config);
     assert_eq!(busy.status.code(), Some(75));
-    // A third of the 15 s lease: busy at once, not after waiting on it.
+    // Busy at once, not after waiting on the lease.
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(String::from_utf8_lossy(&busy.stderr).contains("writer_busy holder=holder-"));
     let held = store.get(&path).await.unwrap().bytes().await.unwrap();

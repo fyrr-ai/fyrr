@@ -1519,7 +1519,10 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
             "[writer.serve]\nmaintenance=false\n[writer.serve.admin]",
         )
         // A namespace that was deleted is created again once the deleter's lease is over.
-        .replace("coalescing_timer", "lease_ttl='15s'\ncoalescing_timer");
+        .replace(
+            "coalescing_timer",
+            "# fyrr-test-lease-ttl = 15s\ncoalescing_timer",
+        );
     let texts: Vec<String> = (0..6).map(|n| format!("entry {n}")).collect();
     embed(&root, &texts.iter().map(String::as_str).collect::<Vec<_>>());
     let (refuse, stop) = (
@@ -3100,7 +3103,10 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
         let text = std::fs::read_to_string(&config).unwrap();
         std::fs::write(
             &config,
-            text.replace("coalescing_timer", "lease_ttl='5s'\ncoalescing_timer"),
+            text.replace(
+                "coalescing_timer",
+                "# fyrr-test-lease-ttl = 5s\ncoalescing_timer",
+            ),
         )
         .unwrap();
         let namespace = "dense-fixture";
@@ -3108,12 +3114,10 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
             |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
         let mut writer = Writer::start(&config, &root, address).await;
         assert_eq!(writer.post(WRITE_KEY, namespace, &row("old")).await.0, 200);
-        let replace = async || {
-            let loaded = fyrr_core::config::load(&config).unwrap();
-            fyrr_writer::commit::delete(&loaded.config, None, Some(namespace))
-                .await
-                .unwrap();
-            fyrr_writer::commit::create(&loaded.config).await.unwrap();
+        let replace = || {
+            let delete = ["writer", "namespace", "delete", "--delete-data", namespace];
+            success(&config, &delete);
+            success(&config, &["writer", "namespace", "create"]);
         };
         let post = |writer: &Writer| {
             tokio::spawn(
@@ -3146,7 +3150,7 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
             // The writer takes no lease while the namespace is replaced.
             signal("-STOP");
             lease.release().await.unwrap();
-            replace().await;
+            replace();
             signal("-CONT");
             answer.await
         } else {
@@ -3161,7 +3165,7 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
             writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
             let answer = post(&writer);
             gate.entered();
-            replace().await;
+            replace();
             gate.release();
             let answer = answer.await;
             removed(&config, &Default::default()).await;

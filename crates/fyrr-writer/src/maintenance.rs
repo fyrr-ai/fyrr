@@ -13,6 +13,7 @@ use fyrr_core::connector::SyncKind;
 use fyrr_core::directory::DirectorySnapshot;
 use fyrr_core::envelope::EnvelopePayload;
 use fyrr_core::identity::{IdentityArtifact, IdentityInputKind};
+use fyrr_core::limits::{MAX_ENVELOPE_AGE, VERSION_GRACE};
 use fyrr_core::publication::{
     CommitLineage, ContentManifest, HISTORY_CUT_OBJECT, HistoryCut, PolicyArtifact, ServingHead,
 };
@@ -287,8 +288,8 @@ pub(crate) fn crowded_pair_rows(mut segments: Vec<(u32, u64)>) -> Option<u64> {
 /// an idle `writer serve` tick asks storage for nothing more. An index with
 /// more live vector segments than the limit is due at once if two neighbors fit one merge step,
 /// so that an index of full segments never makes every tick run `maintain`. Everything else waits for
-/// `writer.version_grace` since the last maintenance, so that steady upserts,
-/// which leave a deletion in a fragment each, or a short `max_envelope_age` do
+/// `VERSION_GRACE` since the last maintenance, so that steady upserts,
+/// which leave a deletion in a fragment each, or a short purge window do
 /// not run it on every publication: then a fragment with deletions is due, and
 /// so is the span reaching the window after which a version is purgeable or an
 /// applied envelope is old. A namespace never maintained is due. `maintain`
@@ -296,13 +297,12 @@ pub(crate) fn crowded_pair_rows(mut segments: Vec<(u32, u64)>) -> Option<u64> {
 /// index that the settings ask for and the manifest does not hold is due at once,
 /// and so is a full-text index the manifest records with another analyzer.
 pub(crate) fn due(config: &Config, manifest: &ContentManifest) -> bool {
-    let writer = &config.writer;
-    let grace = writer.version_grace.as_duration();
-    let window = writer
+    let window = config
+        .writer
         .purge_window
         .as_duration()
-        .saturating_sub(grace)
-        .min(writer.max_envelope_age.as_duration());
+        .saturating_sub(VERSION_GRACE)
+        .min(MAX_ENVELOPE_AGE);
     let mut segments = BTreeMap::new();
     for index in &manifest.indexes {
         *segments.entry(&index.name).or_insert(0usize) += 1;
@@ -329,9 +329,9 @@ pub(crate) fn due(config: &Config, manifest: &ContentManifest) -> bool {
         .files
         .iter()
         .any(|file| file.path.starts_with("_deletions/"));
-    manifest
-        .maintenance_completed_at
-        .is_none_or(|at| age(at).is_some_and(|age| age >= grace && (deletions || age >= window)))
+    manifest.maintenance_completed_at.is_none_or(|at| {
+        age(at).is_some_and(|age| age >= VERSION_GRACE && (deletions || age >= window))
+    })
 }
 
 pub(crate) fn lineage(lease: &LeaseGuard, head: &ServingHead) -> CommitLineage {
@@ -1122,7 +1122,7 @@ async fn retained(config: &Config, head: &ServingHead) -> Result<Vec<ContentMani
     let mut keep = Vec::new();
     while let Some(manifest) = chain.try_next().await? {
         if retired.is_some_and(|at| {
-            age(at).is_some_and(|age| age >= config.writer.version_grace.as_duration())
+            age(at).is_some_and(|age| age >= VERSION_GRACE)
                 && age(manifest.committed_at)
                     .is_some_and(|age| age >= config.writer.purge_window.as_duration())
         }) {
@@ -1347,7 +1347,7 @@ async fn delete_each(
 /// The keys of the `grants/`, `directory/` and `members/` objects that nothing
 /// names any more but, for a members part, an envelope of the log. They are read
 /// through the identity of the head that the reader loaded, so what a head of the
-/// last `version_grace` names is kept: that of `heads`, the one this run began with
+/// last `VERSION_GRACE` names is kept: that of `heads`, the one this run began with
 /// and the one it has now, and of the retained publications that are newer than
 /// the grace. If the run began with a newer head, so is what the newest older
 /// publication names, and what is written since, under its epoch or a later one.
@@ -1361,8 +1361,7 @@ async fn superseded_inputs(
     heads: &[&ServingHead; 2],
     kept: &[ContentManifest],
 ) -> Result<Vec<String>> {
-    let grace = config.writer.version_grace.as_duration();
-    let old = |at| age(at).is_some_and(|age| age >= grace);
+    let old = |at| age(at).is_some_and(|age| age >= VERSION_GRACE);
     let at = kept.iter().position(|m| old(m.committed_at));
     let [began, _] = heads;
     let (epoch, recent, older) = match at {
@@ -1774,7 +1773,7 @@ pub(crate) async fn purge_warnings(
             .writer
             .purge_window
             .as_duration()
-            .saturating_sub(config.writer.version_grace.as_duration());
+            .saturating_sub(VERSION_GRACE);
         let old = |at: chrono::DateTime<Utc>| age(at).is_some_and(|age| age >= threshold);
         if old(current
             .maintenance_completed_at

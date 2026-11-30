@@ -238,7 +238,7 @@ impl CursorLease {
         if state.lease.as_ref().is_some_and(|l| l.expires_at > now) {
             return Err(WriterError::SyncBusy);
         }
-        let ttl = config.writer.commit.lease_ttl.as_duration();
+        let ttl = fyrr_reader::storage::lease_ttl();
         state.lease = Some(new_lease(
             state.lease.as_ref(),
             now,
@@ -306,8 +306,7 @@ impl CursorLease {
             .lease
             .as_mut()
             .unwrap_or_else(|| unreachable!("live cursor lease"))
-            .expires_at = fyrr_core::clock::now()
-            + chrono::Duration::from_std(self.ttl).map_err(|_| WriterError::LeaseInvalid)?;
+            .expires_at = fyrr_core::clock::now() + self.ttl;
         let result = cas_put(
             self.store.as_ref(),
             &self.path,
@@ -350,14 +349,11 @@ impl CursorLease {
                     return false;
                 }
                 let mut state = held.0.clone();
-                let Ok(ttl) = chrono::Duration::from_std(lease.ttl) else {
-                    return false;
-                };
                 state
                     .lease
                     .as_mut()
                     .unwrap_or_else(|| unreachable!("live cursor lease"))
-                    .expires_at = fyrr_core::clock::now() + ttl;
+                    .expires_at = fyrr_core::clock::now() + lease.ttl;
                 match cas_put(
                     lease.store.as_ref(),
                     &lease.path,
@@ -391,7 +387,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let (store, entered, resume) = crate::lease::tests::delayed_store(lease.store.clone());
-        Arc::get_mut(&mut lease).unwrap().store = store;
+        let held = Arc::get_mut(&mut lease).unwrap();
+        (held.store, held.ttl) = (store, crate::lease::tests::SHORT_TTL);
         let renewal = lease.keepalive();
         crate::lease::tests::finish_held_renewal(renewal, entered, resume).await;
         lease.release().await.unwrap();

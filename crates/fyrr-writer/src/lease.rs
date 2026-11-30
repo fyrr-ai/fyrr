@@ -70,7 +70,7 @@ pub(crate) fn new_lease(
                 .checked_add(1)
                 .ok_or(WriterError::LeaseEpochOverflow)
         })?,
-        expires_at: now + chrono::Duration::from_std(ttl).map_err(|_| WriterError::LeaseInvalid)?,
+        expires_at: now + ttl,
     })
 }
 
@@ -214,7 +214,7 @@ impl LeaseGuard {
     pub async fn acquire(config: &Config) -> Result<Arc<Self>> {
         let (store, path, expected, mut head) = free_head(config).await?;
         let now = fyrr_core::clock::now();
-        let ttl = config.writer.commit.lease_ttl.as_duration();
+        let ttl = fyrr_reader::storage::lease_ttl();
         let lease = new_lease(
             head.lease.as_ref(),
             now,
@@ -349,9 +349,7 @@ impl LeaseGuard {
                 }
                 let mut head = state.head.clone();
                 if let Some(lease) = &mut head.lease {
-                    lease.expires_at = fyrr_core::clock::now()
-                        + chrono::Duration::from_std(guard.ttl)
-                            .unwrap_or_else(|_| unreachable!("acquisition validated the TTL"));
+                    lease.expires_at = fyrr_core::clock::now() + guard.ttl;
                 }
                 if guard
                     .write(&mut state, head, HeadWriteStage::Renew)

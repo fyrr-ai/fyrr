@@ -389,7 +389,7 @@ async fn refusal(
             Some(reason)
         } else if (fyrr_core::clock::now() - envelope.created_at)
             .to_std()
-            .is_ok_and(|age| age > config.writer.max_envelope_age.as_duration())
+            .is_ok_and(|age| age > MAX_ENVELOPE_AGE)
         {
             Some("envelope_expired")
         } else {
