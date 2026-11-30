@@ -64,9 +64,7 @@ Pin `concurrency = 2` to retain the previous request and queue limits.
 | `purge_window` | `1d` | Deleted or revoked content leaves old versions and mirrors within it. Must exceed `version_grace`. |
 | `version_grace` | `1h` | Minimum retention of a version after it stopped serving. Must exceed 300 s plus `reader.max_preparation`. |
 | `max_envelope_age` | `3d` | Older pending envelopes are rejected, forcing a re-scan; a listing of which a part is applied is finished. At most 6 days: [Lance](architecture.md#terms) keeps unreferenced files for 7 days. |
-| `document_max_bytes` | `8MiB` | Larger documents are quarantined, of every source. |
-| `envelope_max_rows` | `50000` | At least 1. Provider content batches are further capped by `writer.commit.group_max_rows` and 256. |
-| `envelope_max_bytes` | `256MiB` | Must exceed `document_max_bytes`, and hold the envelope that ends a permission read with the largest cursors (about 193 KiB; the error names the exact bytes). |
+| `document_max_bytes` | `8MiB` | Larger documents are quarantined, of every source. Must be below 256 MiB and `commit.group_max_bytes`: a document never spans [envelopes](architecture.md#terms), which hold at most 256 MiB. |
 | `threads` | absent | At least 1. Bounds the CPU threads of each writer process: its async runtime, [Lance](architecture.md#terms)'s compute runtime, the parallel-iterator pool used by vector index builds, and the full-text build (`threads / 2` workers, at least 1, each holding up to 2 GiB while building). Absent uses every CPU. `fyrr writer sync` and `serve` run up to `--jobs` provider workers, each with the same bound. On a small host start with half its cores, for example `threads = 2` on 4 CPUs and 8 GiB. |
 | `worker_memory_max_bytes` | `2GiB` | Committed-memory ceiling (`RLIMIT_DATA`) of one [provider](architecture.md#terms) worker and, separately, of the Python host that worker starts: each process may commit this much, so a worker with its host may use up to twice it. |
 | `credentials` | `{}` | Maps a provider's environment reference to a stored credential name (`fyrr writer credential`). |
@@ -75,18 +73,18 @@ Pin `concurrency = 2` to retain the previous request and queue limits.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `group_max_rows` | `1000000` | At least 1 row per publication group. |
-| `group_max_bytes` | `4GiB` | Bytes per publication group; a group must hold a full envelope. |
+| `group_max_bytes` | `4GiB` | Bytes per publication group, which also holds at most 1,000,000 rows. Below 256 MiB it bounds an envelope too. Must hold the envelope that ends a permission read with the largest cursors (about 193 KiB; the error names the exact bytes). |
 | `coalescing_timer` | `1m` | `writer serve` closes a group after this long. |
 | `lease_ttl` | `1m` | Namespace lease duration. |
 
-### `[writer.maintenance]`, `[writer.backpressure]`, `[writer.serve]`
+While 1,000 content envelopes, or 16 GiB of content, wait for a publication, a content
+sync is refused (`content_backpressure`); permissions and members still publish.
+
+### `[writer.maintenance]`, `[writer.serve]`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `maintenance.step_max_duration` | `5m` | Time budget of one lease-held maintenance step. The work of a step is sized to half of it at the slowest rate measured on 2 writer threads; the other half covers opening segments and publishing. A step of a vector index publishes a valid version and is one of three kinds. **Train**: when the rows ask for twice the partitions of the newest model, or for Lance's ceiling of 4,096, and training that many fits, a step trains a model for the rows the index has now and encodes the smallest segment against it. Training fits up to 4,096 partitions of 128 dimensions and about 1,720 of 1,024 by default; the model grows by doublings, so at 1,024 dimensions it ends below that, and keeps its partitions when the rows ask for more than fits between two runs ([#385](https://github.com/fyrr-ai/fyrr/issues/385)). **Encode**: while a segment has an older model, a step encodes the oldest such segments again against the newest one: about 215,000 rows against 4,096 partitions of 128 dimensions by default, and fewer as partitions or dimensions grow. Of a larger segment it encodes the first fragments that fit, and the segment keeps serving the others until a later step reaches them. **Copy**: once every segment has the newest model, a step copies neighboring segments into one, of at most 11,250,000 rows of 128 dimensions by default, and, for an index larger than an encode step, of at most twice the rows outside the largest segment, so that a large segment is copied again only when the others together reach half its size. A compaction step rewrites the rows of every vector index, so it joins two neighboring fragments only up to half the rows one step encodes against the largest models of all of them at once: 107,000 for one column of 128 dimensions by default. If every row of the one segment a model was trained into is deleted before another step encodes against it, Lance drops that segment and the model with it; later writes follow the older model until a step trains it again. An index whose step runs out of time, or a crowded index (above 64 segments) that no step can merge, is skipped until the next content publication, the first with a `telemetry index_merge=skipped` line on stderr; the other indexes and the later steps of the run still go ahead. The other indexes merge in one step. |
-| `backpressure.max_pending_content_envelopes` | `1000` | At least 1. Content sync pauses above it; permissions and members still publish. |
-| `backpressure.max_pending_content_bytes` | `16GiB` | |
 | `serve.committer` | `true` | Run the [committer](architecture.md#terms) role in `writer serve`; off keeps polling and leaves publication to batch `commit` jobs. |
 | `serve.maintenance` | `true` | Run [`writer maintain`](cli.md) from `writer serve` when the served version has work for it; off leaves maintenance to you. Needs `serve.committer`. |
 | `serve.metrics_listen` | absent | IP socket address (`IP:port`) of an extra listener that serves `GET /metrics` in the Prometheus text format; absent, there is none. It has no authentication: bind it to a loopback or private address. See [Metrics](operations.md#metrics). |

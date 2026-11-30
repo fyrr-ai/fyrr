@@ -24,6 +24,14 @@ pub const MAX_CURSOR_BYTES: usize = 16 * 1024;
 pub const MAX_REVISION_BYTES: usize = 256;
 /// Reader and member references (`usr:<id>` / `grp:<id>`).
 pub const MAX_READER_REF_BYTES: usize = 600;
+/// One envelope, and the body of one write request.
+pub const MAX_ENVELOPE_BYTES: u64 = 256 * 1024 * 1024;
+/// Rows of one publication group.
+pub const MAX_GROUP_ROWS: u64 = 1_000_000;
+/// Content sync pauses while this much content, of every source, waits for a
+/// publication; permissions, members and a full read go on.
+pub const MAX_PENDING_CONTENT_ENVELOPES: u64 = 1_000;
+pub const MAX_PENDING_CONTENT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Public request contract.
 pub mod mcp {
@@ -111,6 +119,8 @@ pub mod write {
     /// of the envelope, so the bound keeps one envelope far below
     /// `writer.commit`'s limits.
     pub const MAX_FILTER_WRITE_DOCUMENTS: usize = 10_000;
+    /// Upserts, patches and deletes of one request, together.
+    pub const MAX_ROWS: u64 = 50_000;
 }
 
 /// Bounds of the recall report (not of connector documents).

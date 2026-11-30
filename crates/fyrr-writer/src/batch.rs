@@ -18,12 +18,11 @@ use fyrr_core::parse_contract;
 use fyrr_core::version::Contract;
 use serde::Serialize;
 
-/// Bounds of one content batch, from the configuration.
+/// Bounds of one content batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Limits {
-    /// `writer.envelope_max_rows`
     pub max_rows: u64,
-    /// `writer.envelope_max_bytes`, counted across every Arrow buffer.
+    /// The bytes of an envelope, counted across every Arrow buffer.
     pub max_bytes: u64,
     /// `writer.document_max_bytes`: larger documents would be quarantined.
     pub document_max_bytes: u64,
@@ -37,12 +36,8 @@ impl Limits {
         source: &fyrr_core::config::SourceConfig,
     ) -> Self {
         Self {
-            max_rows: config
-                .writer
-                .envelope_max_rows
-                .min(config.writer.commit.group_max_rows)
-                .min(256),
-            max_bytes: config.writer.envelope_max_bytes.as_u64(),
+            max_rows: fyrr_reader::storage::group_max_rows().min(256),
+            max_bytes: config.writer.envelope_max_bytes().as_u64(),
             document_max_bytes: config.writer.document_max_bytes.as_u64(),
             row_error: source.row_error,
             retention_days: source.retention_days,
@@ -140,14 +135,12 @@ impl BatchChecker {
                     return Err("content rows travel as Arrow, not in the header".into());
                 }
                 if rows.num_rows() as u64 > self.limits.max_rows {
-                    return Err("a content batch exceeds writer.envelope_max_rows".into());
+                    return Err("a content batch has too many rows".into());
                 }
                 // Includes nullable extensions and nested buffers, before any
                 // row or text is copied into Rust objects.
                 if rows_bytes(rows).is_none_or(|bytes| bytes > self.limits.max_bytes) {
-                    return Err(
-                        "a content batch exceeds writer.envelope_max_bytes (Arrow buffers)".into(),
-                    );
+                    return Err("a content batch has too many bytes (Arrow buffers)".into());
                 }
                 *changes = document_changes(rows)?;
                 // The header passed alone; now the whole batch with its rows.
@@ -206,7 +199,7 @@ impl BatchChecker {
     fn count_content(&mut self, changes: &[DocumentChange]) -> Result<(), String> {
         if changes.len() as u64 > self.limits.max_rows {
             return Err(format!(
-                "a content batch has {} rows, more than writer.envelope_max_rows ({})",
+                "a content batch has {} rows, more than {}",
                 changes.len(),
                 self.limits.max_rows
             ));
@@ -230,7 +223,7 @@ impl BatchChecker {
         }
         if batch_bytes > self.limits.max_bytes {
             return Err(format!(
-                "a content batch holds {batch_bytes} text bytes, more than writer.envelope_max_bytes ({})",
+                "a content batch holds {batch_bytes} text bytes, more than {}",
                 self.limits.max_bytes
             ));
         }
@@ -845,7 +838,7 @@ mod tests {
         let error = checker
             .check(&header(None, "c1"), Some(&build(&many)))
             .expect_err("too many rows");
-        assert!(error.contains("envelope_max_rows"), "{error}");
+        assert!(error.contains("too many rows"), "{error}");
         let error = checker
             .check(&header(None, "c1"), None)
             .expect_err("no rows");

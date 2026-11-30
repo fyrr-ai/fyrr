@@ -450,7 +450,11 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
     use std::time::{Duration, Instant};
     let (worker, commit, root) = fixture();
     let text = std::fs::read_to_string(&worker).unwrap();
-    std::fs::write(&worker, format!("{text}\n[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\ncoalescing_timer='1s'\n")).unwrap();
+    std::fs::write(
+        &worker,
+        format!("{text}\n# fyrr-test-group-rows = 1\n[writer.commit]\ncoalescing_timer='1s'\n"),
+    )
+    .unwrap();
     input(
         &root,
         json!({"epoch":1,"content":(0..10).map(|i| vec![doc(&format!("queued-{i}"), "r1", "fixture document 1")]).collect::<Vec<_>>()}),
@@ -487,7 +491,14 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
     let service = root.join("committer-host/shutdown.toml");
     let mut text = std::fs::read_to_string(&commit).unwrap();
     text.truncate(text.find("[[sources]]").unwrap());
-    std::fs::write(&service, format!("{}\n[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\ncoalescing_timer='1s'\n", text.replace(&endpoint, &proxy))).unwrap();
+    std::fs::write(
+        &service,
+        format!(
+            "{}\n# fyrr-test-group-rows = 1\n[writer.commit]\ncoalescing_timer='1s'\n",
+            text.replace(&endpoint, &proxy)
+        ),
+    )
+    .unwrap();
     let mut process = super::coordination::CommitProcess::spawn_command(
         &service,
         &["writer", "serve"],

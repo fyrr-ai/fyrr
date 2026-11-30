@@ -397,7 +397,7 @@ async fn refusal(
             // its worker bounded, from the first publication on.
             let (work, bytes) = envelope_work(config, envelope)?;
             let over = (head.content.is_some() || envelope.kind == SyncKind::Permissions)
-                && (work > config.writer.commit.group_max_rows
+                && (work > fyrr_reader::storage::group_max_rows()
                     || bytes > config.writer.commit.group_max_bytes.as_u64());
             if over {
                 Some("envelope_bounds_exceeded")

@@ -33,6 +33,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   marker: its answer is its receipt, and `fyrr writer commit --receipt` knows none of
   it. When the answer of the head that publishes it is lost, the next try finds that
   publication by its sequence and lease holder, and answers what it did.
+- **Breaking: `writer.envelope_max_rows`, `writer.envelope_max_bytes`,
+  `writer.commit.group_max_rows` and the table `[writer.backpressure]` are removed**; a
+  configuration that sets one fails `config check`. Delete them: their defaults are
+  fixed. An envelope and the body of a write request hold at most 256 MiB, and a write
+  request at most 50,000 rows ([request limits](docs/http-api.md#write-documents)); a
+  publication holds at most 1,000,000 rows; a content sync is refused while 1,000
+  content envelopes or 16 GiB of content wait. `writer.commit.group_max_bytes` stays and
+  may be below 256 MiB: then it is also the limit of an envelope and of a body, as a
+  small host set `envelope_max_bytes` before. `writer.document_max_bytes` must be below
+  both.
 - A publication names the newest envelope it took of each source and kind, applied
   or refused, with its sequence: `chains` of the content manifest replaces
   `chain_applied` and `chain_resolved`. An envelope ID states its source, kind,
@@ -243,11 +253,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - A permission read is published whole, in one publication, or not at all:
   its roots are written in parts and an envelope without roots ends the read
   and moves the cursor, and the committer writes the rows a read rewrites in
-  steps within `writer.commit.group_max_rows` and `group_max_bytes`. A root
+  steps within 1,000,000 rows and `writer.commit.group_max_bytes`. A root
   that does not fit an envelope alone fails the read with
-  `permission_root_oversized`. `writer.envelope_max_bytes` must now hold the
+  `permission_root_oversized`. `writer.commit.group_max_bytes` must now hold the
   envelope that ends a read with the largest cursors, about 193 KiB (the
-  default is 256 MiB); a configuration with a smaller bound is refused when it
+  default is 4 GiB); a configuration with a smaller bound is refused when it
   is loaded. `fyrr writer status` lists the sources whose permission chain is
   broken in `blocked_sources`; a worker fails a permission read with
   `permission_cursor_lost` when the cursor of such a source is missing.
@@ -931,8 +941,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   the newest of each source without reading the envelope log again. A content
   read that found nothing waits with them, and commits beside it write nothing.
   A commit reads each rejection marker once.
-- A root whose rows are over `writer.commit.group_max_rows` or
-  `group_max_bytes` no longer fails `fyrr writer restore` or the commit of a
+- A root whose rows are over 1,000,000 or
+  `writer.commit.group_max_bytes` no longer fails `fyrr writer restore` or the commit of a
   content change that replaces it with `envelope_bounds_invalid`, nor does the
   commit of more deletes than a group holds before the first content: the
   rows are written in steps within those bounds, in one publication, as a

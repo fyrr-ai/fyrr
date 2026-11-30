@@ -523,7 +523,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         .collect::<Vec<_>>()
         .join("[[sources]]");
     // One document per page: the first read takes two.
-    let text = format!("{text}\n[writer]\nenvelope_max_rows = 1\n");
+    let text = format!("{text}\n# fyrr-test-group-rows = 1\n");
     std::fs::write(&config, &text).unwrap();
     let sources = root.join("sources");
     // This directory was created solely by setup in this test.

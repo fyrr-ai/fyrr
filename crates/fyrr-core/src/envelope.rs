@@ -67,7 +67,7 @@ fn to_the_microsecond<S: serde::Serializer>(
 /// The largest envelope that ends a permission read in `namespace`: no root,
 /// the longest source ID and numbers, its flags as they encode longest (it
 /// ends a read; it may leave the cursor), and cursors of the most bytes, each
-/// escaped as JSON escapes a control character. `writer.envelope_max_bytes` holds it, so
+/// escaped as JSON escapes a control character. `writer.commit.group_max_bytes` holds it, so
 /// that the envelope that ends a read is never over the bound.
 pub fn largest_permission_end(namespace: &str) -> PreparedEnvelope {
     use chrono::TimeZone;

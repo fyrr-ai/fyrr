@@ -655,7 +655,7 @@ async fn incremental_a_listing_ends_the_rights_of_purged_documents_in_steps_on_s
     command(&run.commit, &["writer", "maintain"]);
     assert!(roots(&run.rows().await).is_empty(), "purged");
     let text = std::fs::read_to_string(&run.commit).unwrap();
-    let bounds = "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]";
+    let bounds = "# fyrr-test-group-rows = 2\n[reader]";
     std::fs::write(&run.commit, text.replace("[reader]", bounds)).unwrap();
     // Content and its rights are published while the listing is read.
     let (gate, hook) = RequestGate::new(|request, _, after| {
@@ -717,7 +717,7 @@ async fn incremental_a_listing_ends_the_rights_of_many_containers_on_storage() {
             json!({"id":SYNCED,"revision":"p3","readers":[],"containers":containers}),
         ]);
         let text = std::fs::read_to_string(&run.commit).unwrap();
-        let bounds = "[writer]\ndocument_max_bytes='64KiB'\nenvelope_max_bytes='1MiB'\n[writer.commit]\ngroup_max_bytes='1MiB'\n[reader]";
+        let bounds = "[writer]\ndocument_max_bytes='64KiB'\n[writer.commit]\ngroup_max_bytes='1MiB'\n[reader]";
         std::fs::write(&run.commit, text.replace("[reader]", bounds)).unwrap();
         publish(&run.commit);
         run.listing(&[]);

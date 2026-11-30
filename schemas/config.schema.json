@@ -59,20 +59,13 @@
         "version_grace": "1h",
         "max_envelope_age": "3d",
         "document_max_bytes": "8MiB",
-        "envelope_max_rows": 50000,
-        "envelope_max_bytes": "256MiB",
         "commit": {
-          "group_max_rows": 1000000,
           "group_max_bytes": "4GiB",
           "coalescing_timer": "1m",
           "lease_ttl": "1m"
         },
         "maintenance": {
           "step_max_duration": "5m"
-        },
-        "backpressure": {
-          "max_pending_content_envelopes": 1000,
-          "max_pending_content_bytes": "16GiB"
         },
         "serve": {
           "committer": true,
@@ -1262,20 +1255,9 @@
           "description": "Default per-document size limit; larger documents are quarantined.",
           "default": "8MiB"
         },
-        "envelope_max_rows": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 1,
-          "default": 50000
-        },
-        "envelope_max_bytes": {
-          "$ref": "#/$defs/ByteSize",
-          "default": "256MiB"
-        },
         "commit": {
           "$ref": "#/$defs/CommitConfig",
           "default": {
-            "group_max_rows": 1000000,
             "group_max_bytes": "4GiB",
             "coalescing_timer": "1m",
             "lease_ttl": "1m"
@@ -1285,13 +1267,6 @@
           "$ref": "#/$defs/MaintenanceConfig",
           "default": {
             "step_max_duration": "5m"
-          }
-        },
-        "backpressure": {
-          "$ref": "#/$defs/BackpressureConfig",
-          "default": {
-            "max_pending_content_envelopes": 1000,
-            "max_pending_content_bytes": "16GiB"
           }
         },
         "serve": {
@@ -1308,12 +1283,6 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "group_max_rows": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 1,
-          "default": 1000000
-        },
         "group_max_bytes": {
           "$ref": "#/$defs/ByteSize",
           "default": "4GiB"
@@ -1340,23 +1309,6 @@
         }
       },
       "description": "Maintenance in bounded steps."
-    },
-    "BackpressureConfig": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "max_pending_content_envelopes": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 1,
-          "default": 1000
-        },
-        "max_pending_content_bytes": {
-          "$ref": "#/$defs/ByteSize",
-          "default": "16GiB"
-        }
-      },
-      "description": "Content backpressure; permission and member work always passes."
     },
     "WriterServeConfig": {
       "type": "object",

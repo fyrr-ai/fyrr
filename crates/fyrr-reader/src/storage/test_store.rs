@@ -52,6 +52,13 @@ pub(crate) fn head_check_every() -> bool {
     *EVERY.get_or_init(|| setting("head-check").as_deref() == Some("every"))
 }
 
+/// The rows of a publication group (`# fyrr-test-group-rows = `), for suites that
+/// fill one with a few rows.
+pub(crate) fn group_rows() -> Option<u64> {
+    static ROWS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| setting("group-rows").map(|rows| rows.parse().expect("a row count")))
+}
+
 /// When the reader checks for a new version, for suites that need the switch
 /// at a known point (`# fyrr-test-version-check = `).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

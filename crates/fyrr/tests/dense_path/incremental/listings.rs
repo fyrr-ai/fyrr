@@ -388,10 +388,7 @@ async fn incremental_a_listing_over_a_group_deletes_everything_in_steps_on_stora
     let text = std::fs::read_to_string(&commit).unwrap();
     std::fs::write(
         &commit,
-        text.replace(
-            "[reader]",
-            "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]",
-        ),
+        text.replace("[reader]", "# fyrr-test-group-rows = 2\n[reader]"),
     )
     .unwrap();
     listing(&root, 3, complete(&["a"]));
@@ -1043,8 +1040,7 @@ async fn incremental_a_listing_that_does_not_apply_supersedes_none_on_storage() 
     for ((name, parts, aged, change), epoch) in cases.into_iter().zip((10..).step_by(5)) {
         if name.starts_with("over the bounds") {
             let text = std::fs::read_to_string(&commit).unwrap();
-            let bounds =
-                "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]";
+            let bounds = "# fyrr-test-group-rows = 2\n[reader]";
             std::fs::write(&commit, text.replace("[reader]", bounds)).unwrap();
         }
         let mut older = listed(&worker, &root, epoch, complete(&["a"])).await;
@@ -1093,7 +1089,7 @@ async fn incremental_a_superseded_listing_stops_its_deletes_on_storage() {
     for (at, served) in [("/_versions/", 5), ("/head.json ", 3)] {
         let (worker, commit, root) = published_with(&["c", "d", "e"]);
         let text = std::fs::read_to_string(&commit).unwrap();
-        let bounds = "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]";
+        let bounds = "# fyrr-test-group-rows = 2\n[reader]";
         std::fs::write(&commit, text.replace("[reader]", bounds)).unwrap();
         let older = listed(&worker, &root, 3, complete(&["a"])).await.remove(0);
         killed_commit(&commit, at).await;

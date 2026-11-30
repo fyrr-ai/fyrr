@@ -426,21 +426,22 @@ fn cross_field_rules_are_enforced() {
     );
     assert_error(
         "[writer]\ndocument_max_bytes = \"256MiB\"",
-        "writer.envelope_max_bytes",
+        "writer.document_max_bytes",
     );
-    // An envelope bound that cannot hold the envelope that ends a permission
-    // read with the largest cursors.
-    let small =
-        errors_with("[writer]\ndocument_max_bytes = \"64KiB\"\nenvelope_max_bytes = \"128KiB\"");
+    // A group that cannot hold the envelope that ends a permission read with the
+    // largest cursors.
+    let small = errors_with(
+        "[writer]\ndocument_max_bytes = \"64KiB\"\n[writer.commit]\ngroup_max_bytes = \"128KiB\"",
+    );
     assert!(
         small
             .iter()
-            .any(|e| e.contains("writer.envelope_max_bytes") && e.contains("largest cursors")),
+            .any(|e| e.contains("writer.commit.group_max_bytes") && e.contains("largest cursors")),
         "{small:#?}"
     );
     assert_error(
         "[writer.commit]\ngroup_max_bytes = \"1MiB\"",
-        "writer.commit",
+        "writer.document_max_bytes",
     );
     assert_error(
         "[writer.commit]\nlease_ttl = \"0s\"",
@@ -1122,7 +1123,7 @@ fn type_errors_never_echo_values() {
         ),
         (
             "[writer]\n",
-            format!("[writer]\nenvelope_max_rows = [\"{SENTINEL}\"]\n"),
+            format!("[writer]\nthreads = [\"{SENTINEL}\"]\n"),
         ),
         // Values that contain a quote, a backtick or the `, expected `
         // separator must not escape the redaction.

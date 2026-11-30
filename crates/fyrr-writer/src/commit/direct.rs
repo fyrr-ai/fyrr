@@ -478,7 +478,7 @@ async fn group(
         rows = rows.saturating_add(more_rows);
         bytes = bytes.saturating_add(more_bytes);
         if !envelopes.is_empty()
-            && (rows > config.writer.commit.group_max_rows
+            && (rows > fyrr_reader::storage::group_max_rows()
                 || bytes > config.writer.commit.group_max_bytes.as_u64())
         {
             break;

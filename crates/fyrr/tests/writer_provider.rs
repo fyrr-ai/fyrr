@@ -22,7 +22,7 @@ impl Fixture {
             &json!({"documents":[{"text":"fixture"}]}).to_string(),
         );
         let config = sandbox.input("fyrr.toml", &format!(
-            "[namespace]\nname='driver-fixture'\n[storage]\nuri='file://{}'\n[embedding]\nendpoint='{}'\napi_key={{env='FYRR_TEST_SECRET'}}\nlocal_cache='{}'\nspend={{limit_microusd=1000,max_call_microusd=1}}\n[identity]\nstdio_user='fixture'\nhashing_key={{env='FYRR_TEST_SECRET'}}\nencryption_key={{env='FYRR_TEST_ENCRYPTION_KEY'}}\n[writer]\nenvelope_max_bytes='16MiB'\n[[sources]]\nid='fixture'\ntype='{provider}'\npermissions='fixed'\nreaders=['grp:fixture']\n[sources.settings]\nmode='{mode}'\n[sources.scope]\nfixture='{}'\n",
+            "[namespace]\nname='driver-fixture'\n[storage]\nuri='file://{}'\n[embedding]\nendpoint='{}'\napi_key={{env='FYRR_TEST_SECRET'}}\nlocal_cache='{}'\nspend={{limit_microusd=1000,max_call_microusd=1}}\n[identity]\nstdio_user='fixture'\nhashing_key={{env='FYRR_TEST_SECRET'}}\nencryption_key={{env='FYRR_TEST_ENCRYPTION_KEY'}}\n[writer.commit]\ngroup_max_bytes='16MiB'\n[[sources]]\nid='fixture'\ntype='{provider}'\npermissions='fixed'\nreaders=['grp:fixture']\n[sources.settings]\nmode='{mode}'\n[sources.scope]\nfixture='{}'\n",
             sandbox.output().join("storage").display(), embedding.endpoint,
             sandbox.output().join("embeddings").display(), documents.display()
         ));
@@ -341,11 +341,7 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
             "[sources.settings]",
             "[sources.intervals]\ncontent='10m'\nreconcile='10m'\n[sources.settings]",
         )
-        .replacen(
-            "[[sources]]",
-            "[writer.commit]\ncoalescing_timer='1s'\n[[sources]]",
-            1,
-        )
+        .replacen("[[sources]]", "coalescing_timer='1s'\n[[sources]]", 1)
         + &format!(
             "[[sources]]\nid='other'\ntype='sentinel-docs'\npermissions='fixed'\nreaders=['grp:fixture']\n[sources.settings]\n[sources.scope]\nfixture='{}'\n",
             docs_path.display()

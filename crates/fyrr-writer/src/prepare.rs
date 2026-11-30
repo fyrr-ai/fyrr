@@ -226,7 +226,7 @@ pub fn quarantine_reason(config: &Config, change: &DocumentChange) -> Option<&'s
     let Ok((work, estimate)) = weigh_change(config, change) else {
         return Some(WriterError::DocumentInvalid.as_str());
     };
-    if work > config.writer.commit.group_max_rows
+    if work > fyrr_reader::storage::group_max_rows()
         || estimate.saturating_add(16384) > config.writer.commit.group_max_bytes.as_u64()
         || text_bytes > config.writer.document_max_bytes.as_u64()
     {
@@ -429,13 +429,9 @@ pub fn check_atomic(
     changes: &[ContentChange],
     attributes: &[(String, ArrayRef)],
 ) -> Result<()> {
-    let (mut rows, mut bytes) = (
-        0u64,
-        BASE_BYTES.saturating_add(listed_bytes(config, attributes)),
-    );
+    let mut bytes = BASE_BYTES.saturating_add(listed_bytes(config, attributes));
     for change in changes {
-        let (work, estimate) = weigh(config, change)?;
-        rows = rows.saturating_add(work);
+        let (_, estimate) = weigh(config, change)?;
         bytes = bytes.saturating_add(estimate);
     }
     let patches = changes
@@ -449,9 +445,7 @@ pub fn check_atomic(
         config.writer.commit.group_max_bytes.as_u64(),
         bytes,
     ));
-    if rows > config.writer.commit.group_max_rows
-        || bytes > config.writer.commit.group_max_bytes.as_u64()
-    {
+    if bytes > config.writer.commit.group_max_bytes.as_u64() {
         return Err(WriterError::EnvelopeBoundsInvalid);
     }
     Ok(())
@@ -546,7 +540,7 @@ fn pages(config: &Config, changes: Vec<ContentChange>) -> Result<Vec<Vec<Content
     for change in changes {
         let (work, estimate) = weigh(config, &change)?;
         if !page.is_empty()
-            && (rows.saturating_add(work) > config.writer.commit.group_max_rows
+            && (rows.saturating_add(work) > fyrr_reader::storage::group_max_rows()
                 || bytes.saturating_add(estimate) > config.writer.commit.group_max_bytes.as_u64())
         {
             pages.push(std::mem::take(&mut page));
@@ -1502,7 +1496,7 @@ mod tests {
         let config = fyrr_core::config::parse(
             "[namespace]\nname='maps'\n[storage]\nuri='file:///x'\n\
              [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n\
-             [writer]\ndocument_max_bytes='64KiB'\nenvelope_max_bytes='1MiB'\n\
+             [writer]\ndocument_max_bytes='64KiB'\n\
              [writer.commit]\ngroup_max_bytes='1MiB'\n",
         )
         .unwrap()

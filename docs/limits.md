@@ -9,7 +9,7 @@
 >   without a row, a row without a constant and a different value fail the
 >   check.
 > - Limits that are settings (concurrency, memory, mirror size, body sizes of
->   the write route and the HTTP listener) are not constants; they are in the
+>   the HTTP listener) are not constants; they are in the
 >   pages listed [below the table](#limits-outside-the-table).
 
 What a request over a limit gets depends on the route, and the table does not
@@ -37,6 +37,10 @@ bound; it is what applies when the request names none.
 | `limits::MAX_CURSOR_BYTES` | 16,384 | An opaque connector cursor. |
 | `limits::MAX_REVISION_BYTES` | 256 | A source revision or a permission revision. |
 | `limits::MAX_READER_REF_BYTES` | 600 | A reader or member reference, `usr:<id>` or `grp:<id>`. |
+| `limits::MAX_ENVELOPE_BYTES` | 268,435,456 | An [envelope](architecture.md#terms), and the body of a write request; `writer.commit.group_max_bytes` where that is less. |
+| `limits::MAX_GROUP_ROWS` | 1,000,000 | Rows of one publication group. |
+| `limits::MAX_PENDING_CONTENT_ENVELOPES` | 1,000 | Content envelopes that wait for a publication; at it, a content sync is refused (`content_backpressure`). |
+| `limits::MAX_PENDING_CONTENT_BYTES` | 17,179,869,184 | Content that waits for a publication, with the same answer. |
 | `limits::mcp::MAX_QUERY_BYTES` | 4,096 | The text of one `query`. |
 | `limits::mcp::DEFAULT_SEARCH_LIMIT` | 50 | `limit` of a `search` with one `query` or a listing, default. |
 | `limits::mcp::MAX_SEARCH_LIMIT` | 75 | `limit` of a `search` with a `query` or a `vector`, at most. |
@@ -77,6 +81,7 @@ bound; it is what applies when the request names none.
 | `limits::mcp::MAX_AGGREGATE_GROUPS` | 1,000 | Groups of one `aggregate` answer; more, and the request fails. |
 | `limits::mcp::RESPONSE_MIN_HITS_PER_QUERY` | 4 | Hits each query keeps while `reader.max_response_bytes` still drops tail hits. |
 | `limits::write::MAX_FILTER_WRITE_DOCUMENTS` | 10,000 | Documents one `delete_where` or `patch_where` may match; more, and the request is `409 rejected` and changes nothing. |
+| `limits::write::MAX_ROWS` | 50,000 | Upserts, patches and deletes of one write request, together; more is `413 too_many_rows`. |
 | `limits::recall::MAX_SAMPLES` | 100 | Stored vectors one `recall` request samples. |
 | `limits::listing::MAX_NAMESPACES` | 10,000 | Namespaces one listing returns; more match, and it fails with `too_many_namespaces`. |
 | `limits::schema::MAX_ATTRIBUTES` | 128 | Typed attributes a namespace can declare. |
@@ -97,6 +102,6 @@ These are not constants of `limits.rs`:
   checked against `fixtures/mcp/tools-list.json`.
 - The bounds of the HTTP listener (connections, requests in flight, body and
   header sizes) are in [HTTP JSON API](http-api.md#limits). The sizes of a
-  write request (rows, record text, settings, request body) are in
+  write request (record text, settings) are in
   [Write documents](http-api.md#write-documents). No script checks these two
   against the code yet.

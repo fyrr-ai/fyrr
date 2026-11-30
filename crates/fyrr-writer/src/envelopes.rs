@@ -454,7 +454,7 @@ pub(crate) async fn cleanup_held(
     }
     let mut retired = Vec::new();
     for (path, envelope, state) in envelopes {
-        if retired.len() as u64 >= config.writer.commit.group_max_rows {
+        if retired.len() as u64 >= fyrr_reader::storage::group_max_rows() {
             break;
         }
         let multipart = match &envelope.payload {

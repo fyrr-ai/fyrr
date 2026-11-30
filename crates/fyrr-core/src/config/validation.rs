@@ -412,24 +412,6 @@ fn ranges(config: &Config, error: &mut impl FnMut(&str, String)) {
             1,
             u64::MAX,
         ),
-        (
-            "writer.envelope_max_rows".to_owned(),
-            config.writer.envelope_max_rows,
-            1,
-            u64::MAX,
-        ),
-        (
-            "writer.commit.group_max_rows".to_owned(),
-            config.writer.commit.group_max_rows,
-            1,
-            u64::MAX,
-        ),
-        (
-            "writer.backpressure.max_pending_content_envelopes".to_owned(),
-            config.writer.backpressure.max_pending_content_envelopes,
-            1,
-            u64::MAX,
-        ),
     ];
     for (index, source) in config.sources.iter().enumerate() {
         if let Some(days) = source.retention_days {
@@ -582,26 +564,18 @@ fn writer_bounds(config: &Config, error: &mut impl FnMut(&str, String)) {
         &config.namespace.name,
     ))
     .len() as u64;
-    if writer.envelope_max_bytes.as_u64() < end {
+    if writer.commit.group_max_bytes.as_u64() < end {
         error(
-            "writer.envelope_max_bytes",
+            "writer.commit.group_max_bytes",
             format!(
                 "must hold the envelope that ends a permission read with the largest cursors: {end}B"
             ),
         );
     }
-    if writer.envelope_max_bytes <= writer.document_max_bytes {
+    if writer.document_max_bytes >= writer.envelope_max_bytes() {
         error(
-            "writer.envelope_max_bytes",
-            "must exceed writer.document_max_bytes: a document never spans envelopes".into(),
-        );
-    }
-    if writer.commit.group_max_bytes < writer.envelope_max_bytes
-        || writer.commit.group_max_rows < writer.envelope_max_rows
-    {
-        error(
-            "writer.commit",
-            "group_max_bytes and group_max_rows must hold at least one full envelope".into(),
+            "writer.document_max_bytes",
+            "must be below 256MiB and writer.commit.group_max_bytes: a document never spans envelopes".into(),
         );
     }
 }
