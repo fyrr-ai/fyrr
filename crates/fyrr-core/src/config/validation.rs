@@ -1,4 +1,5 @@
 use super::*;
+use crate::limits::VERSION_GRACE;
 
 impl LoadedConfig {
     /// Cross-field validation. Errors make the file unusable.
@@ -519,34 +520,10 @@ fn reader(config: &Config, error: &mut impl FnMut(&str, String)) {
 
 fn writer_bounds(config: &Config, error: &mut impl FnMut(&str, String)) {
     let writer = &config.writer;
-    if writer.purge_window <= writer.version_grace {
+    if writer.purge_window.as_duration() <= VERSION_GRACE {
         error(
             "writer.purge_window",
-            format!(
-                "must exceed writer.version_grace ({} <= {})",
-                writer.purge_window, writer.version_grace
-            ),
-        );
-    }
-    let grace_floor = MAX_REQUEST_DEADLINE.saturating_add(config.reader.max_preparation);
-    if writer.version_grace <= grace_floor {
-        error(
-            "writer.version_grace",
-            format!(
-                "must exceed the maximum request deadline ({MAX_REQUEST_DEADLINE}) plus reader.max_preparation ({}), i.e. {grace_floor}",
-                config.reader.max_preparation
-            ),
-        );
-    }
-    let envelope_age_limit = ConfigDuration::from_millis(
-        LANCE_UNREFERENCED_RETENTION.as_millis() - ENVELOPE_AGE_MARGIN.as_millis(),
-    );
-    if writer.max_envelope_age > envelope_age_limit || writer.max_envelope_age.as_millis() == 0 {
-        error(
-            "writer.max_envelope_age",
-            format!(
-                "must be between 1ms and {envelope_age_limit} (Lance keeps unreferenced fragments for {LANCE_UNREFERENCED_RETENTION}, minus a {ENVELOPE_AGE_MARGIN} margin)"
-            ),
+            "must exceed 1h, the time a version stays after it stopped serving".into(),
         );
     }
     if writer.threads == Some(0) {
@@ -587,7 +564,6 @@ fn positive_intervals(config: &Config, error: &mut impl FnMut(&str, String)) {
             "writer.commit.coalescing_timer",
             writer.commit.coalescing_timer,
         ),
-        ("writer.commit.lease_ttl", writer.commit.lease_ttl),
         (
             "writer.maintenance.step_max_duration",
             writer.maintenance.step_max_duration,
@@ -596,7 +572,6 @@ fn positive_intervals(config: &Config, error: &mut impl FnMut(&str, String)) {
             "reader.version_check_interval",
             config.reader.version_check_interval,
         ),
-        ("reader.max_preparation", config.reader.max_preparation),
         (
             "identity.directory.sync_interval",
             config.identity.directory.sync_interval,

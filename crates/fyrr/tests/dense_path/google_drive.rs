@@ -435,16 +435,9 @@ async fn google_drive_killed_worker_resumes_and_a_full_rescan_keeps_deletes_on_s
             .await;
     }
     let (worker, commit, root) = fixture(&drive, FIXED);
-    // Two documents per batch, as the fake's pages. Only the worker that is
-    // killed gets a short cursor lease: a live sync must not lose its lease
-    // to a busy host.
-    let text = format!(
-        "{}\n# fyrr-test-group-rows = 2\n[writer.commit]\n",
-        std::fs::read_to_string(&worker).unwrap()
-    );
-    std::fs::write(&worker, &text).unwrap();
-    let victim = worker.with_file_name("victim.toml");
-    std::fs::write(&victim, format!("{text}lease_ttl = '6s'\n")).unwrap();
+    // Two documents per batch, as the fake's pages.
+    let text = std::fs::read_to_string(&worker).unwrap();
+    std::fs::write(&worker, text + "\n# fyrr-test-group-rows = 2\n").unwrap();
 
     // The third page of the first listing never answers; by then the first
     // batch is durable and the second is exported but not handed over.
@@ -456,7 +449,7 @@ async fn google_drive_killed_worker_resumes_and_a_full_rescan_keeps_deletes_on_s
         )
         .await;
     let mut sync = drive
-        .sync_command(&victim)
+        .sync_command(&worker)
         .args(["--kind", "content"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -497,7 +490,7 @@ async fn google_drive_killed_worker_resumes_and_a_full_rescan_keeps_deletes_on_s
     assert_eq!(handed, ["doc-1", "doc-2"]);
 
     // The killed worker cannot renew its cursor lease; expire it before resume.
-    fyrr_core::clock::advance(Duration::from_secs(7)).unwrap();
+    fyrr_core::clock::advance(fyrr_core::limits::LEASE_TTL).unwrap();
     drive.synced(&worker, &["--kind", "content"]);
     publish(&commit);
     let all: Vec<_> = (1..=7).map(|row| format!("doc-{row}")).collect();

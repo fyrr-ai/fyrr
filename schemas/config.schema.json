@@ -46,8 +46,7 @@
         "nprobes": 256,
         "mirror_max_bytes": 8589934592,
         "memory_max_bytes": "2304MiB",
-        "version_check_interval": "30s",
-        "max_preparation": "15m"
+        "version_check_interval": "30s"
       }
     },
     "writer": {
@@ -56,13 +55,10 @@
         "credentials": {},
         "worker_memory_max_bytes": "2GiB",
         "purge_window": "1d",
-        "version_grace": "1h",
-        "max_envelope_age": "3d",
         "document_max_bytes": "8MiB",
         "commit": {
           "group_max_bytes": "4GiB",
-          "coalescing_timer": "1m",
-          "lease_ttl": "1m"
+          "coalescing_timer": "1m"
         },
         "maintenance": {
           "step_max_duration": "5m"
@@ -1122,11 +1118,6 @@
           "description": "How often the reader reads the serving head for a new publication.",
           "default": "30s"
         },
-        "max_preparation": {
-          "$ref": "#/$defs/Duration",
-          "description": "Upper bound on preparing a new generation (mirror sync, maps, prewarm);\n`writer.version_grace` must exceed it plus the maximum request deadline.",
-          "default": "15m"
-        },
         "max_response_bytes": {
           "type": [
             "integer",
@@ -1240,16 +1231,6 @@
           "description": "Deleted or revoked content leaves old versions and the mirror within it.",
           "default": "1d"
         },
-        "version_grace": {
-          "$ref": "#/$defs/Duration",
-          "description": "Minimum time a version is kept after it stopped serving.",
-          "default": "1h"
-        },
-        "max_envelope_age": {
-          "$ref": "#/$defs/Duration",
-          "description": "Older pending envelopes are rejected (forcing a re-scan).",
-          "default": "3d"
-        },
         "document_max_bytes": {
           "$ref": "#/$defs/ByteSize",
           "description": "Default per-document size limit; larger documents are quarantined.",
@@ -1259,8 +1240,7 @@
           "$ref": "#/$defs/CommitConfig",
           "default": {
             "group_max_bytes": "4GiB",
-            "coalescing_timer": "1m",
-            "lease_ttl": "1m"
+            "coalescing_timer": "1m"
           }
         },
         "maintenance": {
@@ -1291,13 +1271,9 @@
           "$ref": "#/$defs/Duration",
           "description": "`fyrr writer serve` closes a group after this long.",
           "default": "1m"
-        },
-        "lease_ttl": {
-          "$ref": "#/$defs/Duration",
-          "default": "1m"
         }
       },
-      "description": "Commit groups and the namespace lease."
+      "description": "Commit groups."
     },
     "MaintenanceConfig": {
       "type": "object",

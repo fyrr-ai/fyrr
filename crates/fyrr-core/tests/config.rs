@@ -415,15 +415,7 @@ fn cross_field_rules_are_enforced() {
         "reader.memory_max_bytes",
     );
     assert!(errors_with("[reader]\nmemory_max_bytes = \"129MiB\"").is_empty());
-    assert_error(
-        "[writer]\npurge_window = \"1h\"\nversion_grace = \"1h\"",
-        "writer.purge_window",
-    );
-    assert_error("[writer]\nversion_grace = \"5m\"", "writer.version_grace");
-    assert_error(
-        "[writer]\nmax_envelope_age = \"7d\"",
-        "writer.max_envelope_age",
-    );
+    assert_error("[writer]\npurge_window = \"1h\"", "writer.purge_window");
     assert_error(
         "[writer]\ndocument_max_bytes = \"256MiB\"",
         "writer.document_max_bytes",
@@ -442,10 +434,6 @@ fn cross_field_rules_are_enforced() {
     assert_error(
         "[writer.commit]\ngroup_max_bytes = \"1MiB\"",
         "writer.document_max_bytes",
-    );
-    assert_error(
-        "[writer.commit]\nlease_ttl = \"0s\"",
-        "writer.commit.lease_ttl",
     );
     assert_error(
         "[[sources]]\nid = \"a\"\ntype = \"local-files\"\npermissions = \"fixed\"",
@@ -1159,19 +1147,6 @@ fn type_errors_never_echo_values() {
             "keeps the expectation: {issue}"
         );
     }
-}
-
-#[test]
-fn version_grace_covers_deadline_and_reader_preparation() {
-    assert_error("[reader]\nmax_preparation = \"1h\"", "writer.version_grace");
-    assert_error(
-        "[reader]\nmax_preparation = \"0s\"",
-        "reader.max_preparation",
-    );
-    assert_eq!(
-        errors_with("[reader]\nmax_preparation = \"50m\""),
-        Vec::<String>::new()
-    );
 }
 
 #[test]

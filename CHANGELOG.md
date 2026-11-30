@@ -47,6 +47,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   listing or members envelope is measured as its batch arrives, not as it is stored: one
   a little under a small bound can be refused by the committer, as before.
   `writer.document_max_bytes` must be below 256 MiB and the group.
+- **Breaking: `reader.max_preparation`, `writer.version_grace`,
+  `writer.max_envelope_age` and `writer.commit.lease_ttl` are removed**; a configuration
+  that sets one fails `config check`. Delete them: their defaults are fixed. A reader
+  prepares a version within 15 minutes, a version stays at least one hour after it
+  stopped serving (`writer.purge_window` must exceed that), a pending envelope older
+  than 3 days is rejected, and a lease expires one minute after its last renewal. Stop a
+  writer that set another `lease_ttl` before a process of this release deletes or copies
+  its namespace.
 - The `local-files` connector also cuts its batches by bytes. With a bound below 256 MiB
   a batch of 256 short files could be over it, and its sync failed.
 - A publication names the newest envelope it took of each source and kind, applied
@@ -140,7 +148,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   that of the source's members cursor (`{source}-{epoch}-{hash}`). Objects under
   the old keys stay readable.
 - `fyrr writer maintain` deletes the `grants/`, `directory/` and `members/`
-  objects that no head of the last `writer.version_grace` names and, for the
+  objects that no head of the last hour names and, for the
   parts of a members read, no envelope in the log, so these prefixes no longer
   grow with the number of commits. It deletes nothing that the lease of a live
   worker or of a later writer may still name, and no object under an older key.

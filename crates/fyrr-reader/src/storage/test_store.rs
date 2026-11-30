@@ -59,6 +59,17 @@ pub(crate) fn group_rows() -> Option<u64> {
     *ROWS.get_or_init(|| setting("group-rows").map(|rows| rows.parse().expect("a row count")))
 }
 
+/// How long a lease lives (`# fyrr-test-lease-ttl = `), for suites that wait one out.
+pub(crate) fn lease_ttl() -> Option<std::time::Duration> {
+    static TTL: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *TTL.get_or_init(|| {
+        setting("lease-ttl").map(|ttl| {
+            let ttl: fyrr_core::units::ConfigDuration = ttl.parse().expect("a duration");
+            ttl.as_duration()
+        })
+    })
+}
+
 /// When the reader checks for a new version, for suites that need the switch
 /// at a known point (`# fyrr-test-version-check = `).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

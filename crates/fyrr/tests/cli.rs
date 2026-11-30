@@ -195,7 +195,7 @@ fn config_show_prints_values_with_origins() {
             .to_owned()
     };
     assert!(line("namespace.name = \"acme\"").ends_with("# file"));
-    assert!(line("writer.version_grace = \"1h\"").ends_with("# default"));
+    assert!(line("writer.document_max_bytes = \"8MiB\"").ends_with("# default"));
     assert!(
         line("storage.secret_access_key = env:FYRR_S3_SECRET_ACCESS_KEY (set)").ends_with("# env")
     );

@@ -124,7 +124,7 @@ pub enum NamespaceAction {
     },
     /// Delete the namespace and every object of it after a dry-run plan, with
     /// a verified export or the namespace name repeated. Stop every writer of
-    /// the namespace first: the command waits `writer.commit.lease_ttl`, twice.
+    /// the namespace first: the command waits one minute, twice.
     /// Noncurrent versions on a versioned S3 bucket remain.
     Delete {
         /// Verified namespace export directory; checked against storage before

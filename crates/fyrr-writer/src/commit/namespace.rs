@@ -577,9 +577,8 @@ async fn purge(
     let Some((_, held, written)) = deletion_fence(config, store, root).await? else {
         return Ok(());
     };
-    let ttl = config.writer.commit.lease_ttl.as_duration();
-    let first = chrono::Duration::from_std(ttl).map_err(|_| WriterError::LeaseInvalid)?;
-    if let Ok(wait) = (written + first - fyrr_core::clock::now()).to_std() {
+    let ttl = fyrr_reader::storage::lease_ttl();
+    if let Ok(wait) = (written + ttl - fyrr_core::clock::now()).to_std() {
         tokio::time::sleep(wait).await;
     }
     let fence = root.clone().join(DELETE_FENCE);

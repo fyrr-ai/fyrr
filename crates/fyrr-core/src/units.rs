@@ -52,9 +52,6 @@ impl ConfigDuration {
     pub const fn as_duration(self) -> Duration {
         Duration::from_millis(self.0)
     }
-    pub const fn saturating_add(self, other: Self) -> Self {
-        Self(self.0.saturating_add(other.0))
-    }
 }
 
 /// A configured byte size: an integer optionally followed by `B`, `KiB`,

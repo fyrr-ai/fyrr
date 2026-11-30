@@ -116,17 +116,16 @@ release neither reads nor sweeps it.
 ## Maintenance and retention
 
 Published versions are kept for `writer.purge_window` (one day) and at least
-`writer.version_grace` (one hour) after they stop serving. `fyrr writer
+one hour after they stop serving. `fyrr writer
 maintain` runs in lease-held steps: it publishes pending permission changes,
 removes unreadable rows, compacts fragments, updates indexes and deletes
 retired versions, applied envelopes, the publication manifests and
 checkpoints that only older versions named, and the member, container grant
-and directory objects that no head of the last `writer.version_grace` names.
+and directory objects that no head of the last hour names.
 `fyrr writer serve` runs it when
 the served version has a vector index with more than 64 segments and two neighbors that fit one merge step (see `writer.maintenance.step_max_duration`), or, at most once
-per `writer.version_grace`, has fragments with deletions or has gone
-`writer.purge_window` minus `writer.version_grace` (or `writer.max_envelope_age`,
-if shorter) without it; `writer.serve.maintenance =
+an hour, has fragments with deletions or has gone
+`writer.purge_window` minus one hour (or three days, if shorter) without it; `writer.serve.maintenance =
 false` turns that off. That cadence does not bound how long deleted content
 stays in retained old versions: run `writer maintain` often enough that it
 physically leaves namespace storage within the purge window. Both give the
@@ -240,7 +239,7 @@ two files exchanged into a new storage (a new `uri`, as the nightly copies have)
 or delete the namespace of the storage first with `writer namespace delete`:
 a copy into a storage that holds the namespace fails with `namespace_exists`.
 Check the result with `reader check` and `writer verify`, and
-switch the readers and writers to it. A version stays for `writer.version_grace`
+switch the readers and writers to it. A version stays for one hour
 after a newer one serves, so a copy that takes longer than that while the source
 is written and maintained can fail with `copy_incomplete` or
 `storage_unavailable`; run it again and it copies the then-current version. Every
@@ -493,7 +492,7 @@ Without an export, `--delete-data NAME` with the namespace name does the same.
 Deletion cannot be undone. Run at most one `namespace create` or `delete` for a
 namespace at a time; concurrent administration commands are not supported.
 Stop every writer of the namespace first: the
-command waits `writer.commit.lease_ttl` for leases to expire, twice. It removes
+command waits one minute for leases to expire, twice. It removes
 current objects only, so a versioned S3 bucket needs a lifecycle rule for
 noncurrent versions. If it stops part way, run the same command again
 ([CLI](cli.md)).

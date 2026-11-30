@@ -2,6 +2,8 @@
 //! contract fixes the MCP request limits; the remaining bounds are initial defaults that keep every
 //! contract field bounded (they can only grow in a minor version).
 
+use std::time::Duration;
+
 /// Source, root, record, container and listing identifiers.
 pub const MAX_ID_BYTES: usize = 512;
 /// Canonical source URIs.
@@ -33,6 +35,19 @@ pub const MAX_GROUP_ROWS: u64 = 1_000_000;
 /// for a publication; permissions, members and a full read are not held.
 pub const MAX_PENDING_CONTENT_ENVELOPES: u64 = 1_000;
 pub const MAX_PENDING_CONTENT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// A namespace or cursor lease lives this long after its last renewal. Processes
+/// agree on it: a deletion waits it out, twice, for leases that others hold.
+pub const LEASE_TTL: Duration = Duration::from_secs(60);
+/// A version stays this long after it stopped serving: for a request on it and a
+/// reader that prepares it.
+pub const VERSION_GRACE: Duration = Duration::from_secs(60 * 60);
+/// Preparing a new generation in a reader ends by then.
+pub const MAX_PREPARATION: Duration = Duration::from_secs(15 * 60);
+/// Older pending envelopes are rejected. Lance keeps the unreferenced fragment
+/// files that they name for 7 days.
+pub const MAX_ENVELOPE_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+const _: () =
+    assert!(VERSION_GRACE.as_millis() > mcp::MAX_DEADLINE_MS as u128 + MAX_PREPARATION.as_millis());
 
 /// Public request contract.
 pub mod mcp {

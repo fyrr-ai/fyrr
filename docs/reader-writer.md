@@ -22,10 +22,11 @@ and memory are under [advanced tuning](tuning.md#advanced-tuning).
 | `mirror_path` | absent (`$XDG_CACHE_HOME/fyrr/<namespace>`, else `~/.cache/fyrr/<namespace>`) | Private local directory of immutable read-through files (mode 0700, files 0600, owned by the process, not a symlink), created on first use. The default does not depend on the working directory; a relative `mirror_path` resolves against it. Without the setting and without an absolute `XDG_CACHE_HOME` or `HOME`, the reader refuses to start (`storage_configuration_invalid`). |
 | `mirror_max_bytes` | `8589934592` | Disk limit of the mirror in bytes (8 GiB). An integer; unit suffixes are refused. A data file read in pages counts at its full length plus a page map of about 1/256 of it from its first page; an object that does not fit is read from storage without being kept. |
 | `version_check_interval` | `30s` | How often the reader reads the serving head; the background scheduler caps the effective interval at 30 s. The read finds new publications and is what requests check their grants against, so a published revocation or membership change takes effect with the next check, at the latest two intervals after it was published. `SIGHUP`, `POST /admin/refresh` and an HTTP JSON request with [`consistency: "strong"`](http-api.md#consistency) start a check at once. A reader that did not run for a second or more (an environment frozen between requests, a suspended host) and finds a check due starts it at once; requests wait up to 2 s for that check (at most half of their deadline), then are answered from the version the reader holds, flagged `stale_version` when a newer one is published. A namespace opened by [request path](http-api.md#routes) stops its checks after one interval without a request, and its next request waits for a check and is answered from it. |
-| `max_preparation` | `15m` | Upper bound on preparing a new generation. |
 | `max_response_bytes` | absent | 4096–16777216: budget for a serialized search result. Over it, whole hits are dropped from the end of the rank order (each query keeps at least four), then the lowest-ranked hits lose their excerpt or content; `truncated` and `omitted_bytes` report what was removed. |
 | `instructions` | absent (built-in text) | 0–4096 characters sent to MCP clients as `instructions` in the `initialize` result, on stdio and HTTP. Absent sends the [built-in text](mcp-tools.md#transport); a non-empty string replaces it; an empty string `""` sends no `instructions`. Not a secret. |
 | `http` | absent | Streamable HTTP MCP, see below. |
+
+A reader gives up preparing a version to serve after 15 minutes.
 
 The fixed default of eight supports eight simultaneous clients even on two-core
 hosts, where embedding and storage waits can overlap. Set `concurrency` explicitly
@@ -61,9 +62,7 @@ Pin `concurrency = 2` to retain the previous request and queue limits.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `purge_window` | `1d` | Deleted or revoked content leaves old versions and mirrors within it. Must exceed `version_grace`. |
-| `version_grace` | `1h` | Minimum retention of a version after it stopped serving. Must exceed 300 s plus `reader.max_preparation`. |
-| `max_envelope_age` | `3d` | Older pending envelopes are rejected, forcing a re-scan; a listing of which a part is applied is finished. At most 6 days: [Lance](architecture.md#terms) keeps unreferenced files for 7 days. |
+| `purge_window` | `1d` | Deleted or revoked content leaves old versions and mirrors within it. Must exceed 1 hour: a version stays that long after it stopped serving, whatever the window. |
 | `document_max_bytes` | `8MiB` | Larger documents are quarantined, of every source. Must be below 256 MiB and `commit.group_max_bytes`: a document never spans connector batches or [envelopes](architecture.md#terms). |
 | `threads` | absent | At least 1. Bounds the CPU threads of each writer process: its async runtime, [Lance](architecture.md#terms)'s compute runtime, the parallel-iterator pool used by vector index builds, and the full-text build (`threads / 2` workers, at least 1, each holding up to 2 GiB while building). Absent uses every CPU. `fyrr writer sync` and `serve` run up to `--jobs` provider workers, each with the same bound. On a small host start with half its cores, for example `threads = 2` on 4 CPUs and 8 GiB. |
 | `worker_memory_max_bytes` | `2GiB` | Committed-memory ceiling (`RLIMIT_DATA`) of one [provider](architecture.md#terms) worker and, separately, of the Python host that worker starts: each process may commit this much, so a worker with its host may use up to twice it. |
@@ -75,11 +74,14 @@ Pin `concurrency = 2` to retain the previous request and queue limits.
 | --- | --- | --- |
 | `group_max_bytes` | `4GiB` | Bytes per publication group, which also collects at most 1,000,000 rows; a page of content holds no more than a group. Below 256 MiB it also bounds a connector batch, a part of a permission read and the body of a write request. A listing or members envelope is measured as the batch that it came from, and one a little under a small bound can be stored over it and is then refused. Must hold the envelope that ends a permission read with the largest cursors (about 193 KiB; the error names the exact bytes). |
 | `coalescing_timer` | `1m` | `writer serve` closes a group after this long. |
-| `lease_ttl` | `1m` | Namespace lease duration. |
 
 While 1,000 content envelopes, or 16 GiB of content, wait for a publication, a content
 sync is refused (`content_backpressure`), except `--full`; permissions and members still
 publish. A sync that started below these bounds finishes.
+
+A pending [envelope](architecture.md#terms) older than 3 days is rejected, which forces a
+re-scan; a listing of which a part is applied is finished. The lease of a namespace and
+of a source's cursor expires one minute after its last renewal.
 
 ### `[writer.maintenance]`, `[writer.serve]`
 

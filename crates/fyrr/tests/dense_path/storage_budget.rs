@@ -1513,7 +1513,7 @@ async fn a_writer_service_maintains_the_namespace_it_serves() {
         "{:?}",
         manifest.files
     );
-    // Deletions wait for `writer.version_grace` after the last maintenance, so
+    // Deletions wait for `VERSION_GRACE` after the last maintenance, so
     // that steady upserts do not run it on every publication. The next
     // publication finds the grace passed.
     fyrr_core::clock::advance(Duration::from_secs(2 * 3600)).unwrap();

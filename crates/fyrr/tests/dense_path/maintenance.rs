@@ -1798,7 +1798,7 @@ async fn maintenance_status_warns_of_a_missing_retained_manifest_near_the_purge_
     };
     warns();
     let window = config.writer.purge_window.as_duration();
-    fyrr_core::clock::advance(window - config.writer.version_grace.as_duration() / 2).unwrap();
+    fyrr_core::clock::advance(window - fyrr_core::limits::VERSION_GRACE / 2).unwrap();
     warns();
     let maintain = host_command(&commit)
         .args(["writer", "maintain"])
