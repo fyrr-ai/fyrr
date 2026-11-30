@@ -137,7 +137,6 @@
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_opened_by_path_stay_inside_the_mirror_budget": {"tier": "full", "seconds": 200.0},
       "full:fyrr:test:integration/dense_path::coordination::coordination_live_holder_is_busy_then_fenced_after_expiry_on_local_storage": {"tier": "quick", "seconds": 25.262},
       "full:fyrr:test:integration/dense_path::coordination::coordination_stale_publish_preserves_authoritative_head_on_local_storage": {"tier": "quick", "seconds": 1.535},
-      "full:fyrr:test:integration/dense_path::corrections::local::local_observer_only_allows_truncated_payloads_during_teardown": {"tier": "quick", "seconds": 0.01},
       "full:fyrr:test:integration/dense_path::dense_path_and_namespace_contracts_on_local_storage": {"tier": "full", "seconds": 32.088},
       "full:fyrr:test:integration/dense_path::local_storage::local_storage_publishes_and_serves_with_permission_filtering": {"tier": "quick", "seconds": 31.39},
       "full:fyrr:test:integration/dense_path::maintenance::maintenance_reader_switch_keeps_inflight_pin_and_evicts_old_mirror_on_local_storage": {"tier": "full", "seconds": 31.389},

@@ -29,8 +29,7 @@ pub(super) fn controller(state: Arc<BoundaryState>, stop: Arc<AtomicBool>) -> (S
                 break;
             }
             let state = state.clone();
-            let stopped = stopped.clone();
-            workers.push(std::thread::spawn(move || serve(stream, &state, &stopped)));
+            workers.push(std::thread::spawn(move || serve(stream, &state)));
         }
         for worker in workers {
             worker.join().unwrap();
@@ -47,7 +46,7 @@ pub(super) fn controller(state: Arc<BoundaryState>, stop: Arc<AtomicBool>) -> (S
     )
 }
 
-fn read_event(stream: &mut UnixStream, stopped: &AtomicBool) -> std::io::Result<Option<Event>> {
+fn read_event(stream: &mut UnixStream) -> std::io::Result<Option<Event>> {
     let mut length = [0; 4];
     if stream.read_exact(&mut length).is_err() {
         return Ok(None);
@@ -59,9 +58,9 @@ fn read_event(stream: &mut UnixStream, stopped: &AtomicBool) -> std::io::Result<
     );
     let mut bytes = vec![0; length];
     if let Err(error) = stream.read_exact(&mut bytes) {
-        // Killing the observed process can interrupt a frame between its
-        // length and payload. Only explicit teardown permits that disconnect.
-        if error.kind() == std::io::ErrorKind::UnexpectedEof && stopped.load(Ordering::SeqCst) {
+        // A killed process or a cancelled operation ends within a frame as well
+        // as between two.
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
             return Ok(None);
         }
         return Err(error);
@@ -71,12 +70,12 @@ fn read_event(stream: &mut UnixStream, stopped: &AtomicBool) -> std::io::Result<
         .map_err(std::io::Error::other)
 }
 
-fn serve(mut stream: UnixStream, state: &BoundaryState, stopped: &AtomicBool) {
+fn serve(mut stream: UnixStream, state: &BoundaryState) {
     stream
         .set_read_timeout(Some(Duration::from_secs(120)))
         .unwrap();
     loop {
-        let Some(event) = read_event(&mut stream, stopped).unwrap() else {
+        let Some(event) = read_event(&mut stream).unwrap() else {
             return;
         };
         // These are operation labels, not evidence of an S3 HTTP exchange. A local
@@ -380,23 +379,4 @@ async fn bulk_fixture_versions_remain_private_and_support_later_cas() {
         store.get(&a).await.unwrap().bytes().await.unwrap().as_ref(),
         b"changed"
     );
-}
-
-#[test]
-fn local_observer_only_allows_truncated_payloads_during_teardown() {
-    for stopping in [false, true] {
-        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
-        sender.write_all(&16_u32.to_be_bytes()).unwrap();
-        sender.write_all(b"partial").unwrap();
-        drop(sender);
-        let result = read_event(&mut receiver, &AtomicBool::new(stopping));
-        if stopping {
-            assert!(result.unwrap().is_none());
-        } else {
-            assert_eq!(
-                result.unwrap_err().kind(),
-                std::io::ErrorKind::UnexpectedEof
-            );
-        }
-    }
 }
