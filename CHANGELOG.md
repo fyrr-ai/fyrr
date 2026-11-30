@@ -24,10 +24,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   fails on a lost older manifest. A namespace with content of an unreleased build is
   refused; recreate those. See [operations](docs/operations.md#blocked-sources).
 - **Breaking: `reader.routing` is removed** with the RaBitQ centroid router; a
-  configuration that sets it is refused (`config check` fails). Every search
-  compares the query with every partition centroid, as `exact`, the default, did.
-  `auto` never did anything else: it needed 8,192 centroids in one index segment,
-  and the writer trains at most 4,096. `rabitq` has no replacement. The response
+  configuration that sets it is refused (`config check` fails). A search of the
+  vector index compares the query with every partition centroid, as `exact`, the
+  default, did. `auto` chose no other way: it needed 8,192 centroids in one index
+  segment, and the writer trains at most 4,096. `rabitq` has no replacement. The response
   fields `metadata.telemetry.routing_strategy` and
   `metadata.telemetry.routing_fallback` are gone from the MCP tools, the HTTP API
   and the Python and TypeScript clients.
