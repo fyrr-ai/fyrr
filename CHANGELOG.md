@@ -930,6 +930,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `fyrr reader search` works with `[reader.http]` in the file: it searches as
   `identity.stdio_user`, as `reader serve` without HTTP does. It always ended with
   `authorization_unavailable`.
+- After a purge of a source an idle tick of `fyrr writer serve` reads no envelope of the
+  sources that are left. It read every envelope of the log, each tick.
 - A `429` of `POST /admin/refresh` says `Retry-After: 5`, its own window, not 60.
 - An archived Jira issue no longer fails every listing of a source with
   `scope.projects` (`jira_listing_search_lag`, which is gone). Search does not
