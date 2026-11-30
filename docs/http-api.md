@@ -791,7 +791,7 @@ row without a vector is embedded by the [`[embedding]`](configuration.md#embeddi
 provider; without one it is `400 embedding_not_configured`. A creating request
 declares the vectors of the namespace in `settings.embedding` (`model` and
 `dimensions`, which default to the process's; the dimension is a multiple of 8 or the request is `400 settings_invalid`); a request whose rows all carry
-vectors makes 0 embedding calls and needs no `[embedding]` table. The profile `settings.embedding.fingerprint` is derived from them unless the request sends it; a fingerprint that does not match is `400 settings_invalid` for a new namespace and `409 namespace_settings_fixed` for an existing one.
+their vectors, also those of the vector attributes with `from`, makes 0 embedding calls and needs no `[embedding]` table. The profile `settings.embedding.fingerprint` is derived from them unless the request sends it; a fingerprint that does not match is `400 settings_invalid` for a new namespace and `409 namespace_settings_fixed` for an existing one.
 
 `{namespace}` names the namespace to write: any namespace under
 `<storage root>/namespaces/` that the key may write, not only
