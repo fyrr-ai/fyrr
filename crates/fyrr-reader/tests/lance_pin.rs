@@ -249,9 +249,9 @@ fn holds_phrase(text: &str, tokens: &[&str], slop: usize) -> bool {
 /// of the rows it keeps, each with the score it has without the mask. This is
 /// how the reader narrows a request, for a text and a vector ranking alike.
 ///
-/// A slop above 0 is not used: Lance 14.0.3 finds only some of the rows that
-/// hold the phrase (this test records that it does not find them all), so the
-/// reader refuses it until a newer Lance (#170). This fails when Lance fixes it.
+/// A slop above 0 is not used: Lance finds only some of the rows that hold the
+/// phrase (this test records that it does not find them all), so the reader
+/// refuses it. This fails when Lance fixes it.
 #[tokio::test]
 async fn phrase_mask_narrows_a_ranking_to_the_true_top_10_on_three_segments_and_under_a_mask() {
     let (dataset, texts) = segmented(
@@ -340,7 +340,7 @@ async fn phrase_mask_narrows_a_ranking_to_the_true_top_10_on_three_segments_and_
     assert!(got.iter().all(|id| truth.contains(id)), "a false match");
     assert!(
         got.len() < truth.len(),
-        "Lance finds all {} rows now: allow a slop (#170)",
+        "Lance finds all {} rows now: allow a slop",
         truth.len()
     );
 }
@@ -1110,42 +1110,82 @@ async fn all_terms_and_prefix_queries_return_the_true_top_10_on_three_segments_a
     let any = found(&dataset, FtsQuery::Match(all()), None, None).await;
     assert!(any.len() > holds_all.len());
 
-    // An index of the n-grams of the start of a value gives every n-gram the
-    // same position, which Lance takes as alternatives: the AND match query
-    // finds the values that start with any one prefix, not with the whole
-    // text, so `contains` refuses these indexes until the pin moves (#170).
-    // This fails when Lance changes that.
-    let (dataset, texts) = segmented(
-        "prefix",
-        900,
-        &InvertedIndexParams::default()
-            .base_tokenizer("ngram".into())
-            .ngram_min_length(1)
-            .ngram_max_length(16)
-            .ngram_prefix_only(true)
-            .with_position(false),
-    )
-    .await;
-    let prefix = "alpha be";
-    let query = FtsQuery::Match(
-        MatchQuery::new(prefix.into())
-            .with_column(Some("content".into()))
-            .with_operator(Operator::And),
-    );
-    let every = found(&dataset, query, None, None).await;
-    let starts: Vec<i64> = texts
-        .iter()
-        .enumerate()
-        .filter(|(_, text)| text.starts_with(prefix))
-        .map(|(id, _)| i64::try_from(id).unwrap())
+    // An AND match query on an index of n-grams needs every n-gram of the text:
+    // of the starts of a value, the values that start with the text (or with its
+    // first 16 characters, the longest n-gram); of every n-gram, the values
+    // that hold each of them anywhere. The unindexed rows follow the same rule,
+    // and a text shorter than an n-gram finds nothing.
+    for prefix_only in [true, false] {
+        let (dataset, mut texts) = segmented(
+            &format!("ngram-{prefix_only}"),
+            900,
+            &InvertedIndexParams::default()
+                .base_tokenizer("ngram".into())
+                .ngram_min_length(3)
+                .ngram_max_length(16)
+                .ngram_prefix_only(prefix_only)
+                .stem(false)
+                .remove_stop_words(false)
+                .ascii_folding(false)
+                .with_position(false),
+        )
+        .await;
+        drop(dataset);
+        let tail: Vec<(i64, String)> = [
+            "alpha beta",
+            "beta alpha be",
+            "alpha beta gamma delta omega",
+            "alpine be",
+            "Älpha beta",
+        ]
+        .into_iter()
+        .zip(900..)
+        .map(|(text, id)| (id, text.to_owned()))
         .collect();
-    assert!(starts.iter().all(|id| every.contains_key(id)));
-    assert!(
-        every.len() > starts.len(),
-        "{} rows for the {} that start with the text",
-        every.len(),
-        starts.len()
-    );
+        texts.extend(tail.iter().map(|(_, text)| text.clone()));
+        let path = directory(&format!("ngram-{prefix_only}")).join("segments.lance");
+        let dataset = write(&path, &tail, WriteMode::Append).await;
+        let holds = |text: &str, query: &str| -> bool {
+            let chars: Vec<char> = query.chars().collect();
+            let mut grams = (0..chars.len())
+                .flat_map(|at| (3..=16).map(move |length| (at, at + length)))
+                .filter(|(at, end)| *end <= chars.len() && (!prefix_only || *at == 0))
+                .map(|(at, end)| chars[at..end].iter().collect::<String>());
+            if prefix_only {
+                grams.all(|gram| text.starts_with(&gram))
+            } else {
+                grams.all(|gram| text.contains(&gram))
+            }
+        };
+        for query in ["alpha be", "älpha", "alpha beta gamma delta omega", "sigma"] {
+            let matching = FtsQuery::Match(
+                MatchQuery::new(query.into())
+                    .with_column(Some("content".into()))
+                    .with_operator(Operator::And),
+            );
+            let every = found(&dataset, matching.clone(), None, None).await;
+            let expected: Vec<i64> = texts
+                .iter()
+                .enumerate()
+                .filter(|(_, text)| holds(&text.to_lowercase(), query))
+                .map(|(id, _)| i64::try_from(id).unwrap())
+                .collect();
+            assert!(!expected.is_empty(), "{query}");
+            assert_eq!(
+                every.keys().copied().collect::<Vec<_>>(),
+                expected,
+                "{query} prefix_only {prefix_only}"
+            );
+            let top = found(&dataset, matching, Some(10), None).await;
+            assert_true_top_10(&top, &every);
+        }
+        let short = FtsQuery::Match(
+            MatchQuery::new("al".into())
+                .with_column(Some("content".into()))
+                .with_operator(Operator::And),
+        );
+        assert!(found(&dataset, short, None, None).await.is_empty());
+    }
 }
 
 /// A table of `id`, a string column `title`, a string column `body` and a
@@ -1607,7 +1647,7 @@ async fn multivector_query_on_ivf_rq_ranks_the_true_rows_under_a_mask() {
         }
     };
     let (ids, distances, plan) = search(None, None).await;
-    assert!(plan.contains("MultivectorScoring"), "{plan}");
+    assert!(plan.contains("Warp"), "{plan}");
     // The quantized codes can swap rows 0 and 1, whose cosines are close: the
     // top three are the planted rows, and 2 comes after 0 and 1.
     let mut top: Vec<_> = ids[..3].to_vec();
@@ -1633,8 +1673,428 @@ async fn multivector_query_on_ivf_rq_ranks_the_true_rows_under_a_mask() {
             .collect::<RowAddrTreeMap>()
     };
     let (ids, _, plan) = search(Some("id <> 0"), Some(rows)).await;
-    assert!(plan.contains("MultivectorScoring"), "{plan}");
+    assert!(plan.contains("Warp"), "{plan}");
     assert_eq!(ids[0], 2, "{ids:?}");
     assert!(!ids.contains(&0) && !ids.contains(&1), "{ids:?}");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The sign of a zero decides nothing in an equality, a range and the membership
+/// of one value in an array, with the attribute's index and without it, for
+/// either sign of the literal. (`array_has_any` and `array_has_all` still tell the
+/// two zeros apart.)
+#[tokio::test]
+async fn a_negative_zero_is_the_zero_a_filter_asks_for() {
+    use lance_index::scalar::ScalarIndexParams;
+    let values = [-0.0_f64, 0.0, -1.0, 1.0];
+    let item = Arc::new(Field::new("item", DataType::Float64, false));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("reading", DataType::Float64, false),
+        Field::new("ratio", DataType::List(item.clone()), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..4)),
+            Arc::new(Float64Array::from_iter_values(values)),
+            Arc::new(ListArray::new(
+                item,
+                OffsetBuffer::from_lengths([1; 4]),
+                Arc::new(Float64Array::from_iter_values(values)),
+                None,
+            )),
+        ],
+    )
+    .unwrap();
+    let root = directory("zero");
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        root.to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    for indexed in [false, true] {
+        if indexed {
+            for (column, kind) in [
+                ("reading", IndexType::BTree),
+                ("ratio", IndexType::LabelList),
+            ] {
+                dataset
+                    .create_index(&[column], kind, None, &ScalarIndexParams::default(), false)
+                    .await
+                    .unwrap();
+            }
+        }
+        for zero in ["0.0", "-0.0"] {
+            for (filter, expected) in [
+                (format!("reading = {zero}"), vec![0, 1]),
+                (format!("reading < {zero}"), vec![2]),
+                (format!("reading >= {zero}"), vec![0, 1, 3]),
+                (format!("array_has(ratio,{zero})"), vec![0, 1]),
+                (format!("NOT array_has(ratio,{zero})"), vec![2, 3]),
+            ] {
+                let mut scan = dataset.scan();
+                scan.filter(&filter).unwrap().prefilter(true);
+                let batch = scan.try_into_batch().await.unwrap();
+                let ids = batch["id"].as_any().downcast_ref::<Int64Array>().unwrap();
+                let mut ids = ids.values().to_vec();
+                ids.sort_unstable();
+                assert_eq!(ids, expected, "{filter} indexed {indexed}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A process with one I/O slot (`LANCE_IO_THREADS=1`) commits, also over an
+/// earlier version. Lance reads the variable once per process: a child of this
+/// test does the work.
+#[tokio::test]
+async fn a_process_with_one_io_slot_commits() {
+    const ROOT: &str = "FYRR_TEST_ONE_IO_SLOT";
+    const NAME: &str = "a_process_with_one_io_slot_commits";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let path = Path::new(&root).join("slot.lance");
+        write(&path, &[(1, "one".into())], WriteMode::Create).await;
+        let mut dataset = write(&path, &[(2, "two".into())], WriteMode::Append).await;
+        dataset.delete("id = 1").await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
+        return;
+    }
+    let root = directory("slot");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME])
+        .env(ROOT, &root)
+        .env("LANCE_IO_THREADS", "1")
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "{status:?}: a commit did not end in 60 s"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The plan of a cleanup, as the writer asks for it, names the files that no
+/// version holds and that are older than seven days, also those newer than the
+/// oldest version it keeps, and no file that is younger or that a version
+/// holds. It names the staging file of an upload as any other file.
+#[tokio::test]
+async fn cleanup_names_an_orphan_older_than_seven_days_and_no_younger_one() {
+    use lance::dataset::cleanup::CleanupPolicy;
+    use std::time::{Duration, SystemTime};
+    const DAY: u64 = 24 * 3600;
+    let root = directory("orphans");
+    let path = root.join("orphans.lance");
+    let rows = [(1, "one".into()), (3, "three".into())];
+    write(&path, &rows, WriteMode::Create).await;
+    let mut dataset = write(&path, &[(2, "two".into())], WriteMode::Append).await;
+    dataset.delete("id = 1").await.unwrap();
+    let listed = |directory: &str| -> Vec<PathBuf> {
+        std::fs::read_dir(path.join(directory))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    // Make every version twenty days old: its protobuf holds the seconds of its
+    // time, which a varint of the same length replaces.
+    let varint = |mut value: u64| {
+        let mut bytes = Vec::new();
+        while value > 0x7f {
+            bytes.push(u8::try_from(value & 0x7f | 0x80).unwrap());
+            value >>= 7;
+        }
+        bytes.push(u8::try_from(value).unwrap());
+        bytes
+    };
+    for version in dataset.versions().await.unwrap() {
+        let seconds = u64::try_from(version.timestamp.timestamp()).unwrap();
+        let (new, old) = (varint(seconds), varint(seconds - 20 * DAY));
+        assert_eq!(new.len(), old.len());
+        for file in listed("_versions") {
+            let mut bytes = std::fs::read(&file).unwrap();
+            let found: Vec<usize> = bytes
+                .windows(new.len())
+                .enumerate()
+                .filter(|(_, window)| *window == new.as_slice())
+                .map(|(at, _)| at)
+                .collect();
+            for at in found {
+                bytes[at..at + old.len()].copy_from_slice(&old);
+            }
+            std::fs::write(&file, bytes).unwrap();
+        }
+    }
+    let age = |file: &Path, days: u64| {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(
+                SystemTime::from(fyrr_core::clock::now()) - Duration::from_secs(days * DAY),
+            )
+            .unwrap();
+    };
+    let mut old = Vec::new();
+    for directory in ["data", "_transactions", "_deletions"] {
+        let held = listed(directory);
+        let extension = held[0].extension().unwrap().to_str().unwrap().to_owned();
+        let name = |age: &str| match directory {
+            "_deletions" => format!("7-7-{}.{extension}", age.len()),
+            _ => format!("00000000-0000-0000-0000-{:012}.{extension}", age.len()),
+        };
+        for (age_name, days) in [("eight", 8), ("sixday", 6)] {
+            let file = path.join(directory).join(name(age_name));
+            std::fs::copy(&held[0], &file).unwrap();
+            age(&file, days);
+            if days == 8 {
+                old.push(file);
+            }
+        }
+        for file in held {
+            age(&file, 19);
+        }
+    }
+    for (name, days) in [("upload.lance#17", 8), ("upload.lance#18", 6)] {
+        let file = path.join("data").join(name);
+        std::fs::write(&file, "staged").unwrap();
+        age(&file, days);
+        if days == 8 {
+            old.push(file);
+        }
+    }
+    let dataset = Dataset::open(path.to_str().unwrap()).await.unwrap();
+    let plan = dataset
+        .cleanup(CleanupPolicy {
+            before_version: Some(1),
+            delete_unverified: false,
+            ..Default::default()
+        })
+        .with_max_candidate_files(100)
+        .explain()
+        .await
+        .unwrap();
+    let mut named: Vec<PathBuf> = plan
+        .candidate_files
+        .iter()
+        .map(|file| {
+            let name = file.path.replace("%23", "#");
+            Path::new("/").join(name.trim_start_matches('/'))
+        })
+        .collect();
+    named.sort();
+    old.sort();
+    assert_eq!(named, old);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A text query of several terms finds the best hits when a term is dense in
+/// the first blocks of its postings and a later row holds it many times, while
+/// another term is rare: the best of an OR query and of a boolean query of OR
+/// queries on one attribute and on two, as the reader ranks by several
+/// attributes, are those of an unlimited search.
+#[tokio::test]
+async fn an_or_query_finds_its_best_hits_alone_and_inside_a_boolean() {
+    const ROWS: usize = 15 * 128 + 1;
+    // How often a row of one attribute holds each word. Lance cuts postings into
+    // blocks of 128 rows.
+    let count = |word: &str, row: usize, title: bool| match (word, title) {
+        ("park", false) if row.is_multiple_of(256) => 4 + row / 128,
+        ("drive", false) if row == 319 || row == 361 => 11,
+        ("drive", false) => usize::from(row < 258),
+        ("perk", false) if row % 601 == 61 => 10,
+        ("perk", false) => row * 8 % 13 % 2,
+        ("drove", false) if row.is_multiple_of(512) => 3 + row / 307,
+        ("park", true) if [426, 499, 548].contains(&row) => 14,
+        ("park", true) => usize::from(row < 385),
+        ("drive", true) if row.is_multiple_of(640) => 8,
+        ("drove", true) => usize::from(row < 257) + 16 * usize::from(row == 265),
+        _ => 0,
+    };
+    let text = |row: usize, title: bool| {
+        let mut words: Vec<&str> = ["park", "drive", "perk", "drove"]
+            .into_iter()
+            .flat_map(|word| std::iter::repeat_n(word, count(word, row, title)))
+            .collect();
+        words.resize(words.len().max(60), "pad");
+        words.join(" ")
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("content", DataType::Utf8, false),
+        Field::new("title", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(
+                0..i64::try_from(ROWS).unwrap(),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..ROWS).map(|row| text(row, false)),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..ROWS).map(|row| text(row, true)),
+            )),
+        ],
+    )
+    .unwrap();
+    let root = directory("best-hits");
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        root.to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    for column in ["content", "title"] {
+        dataset
+            .create_index(
+                &[column],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default()
+                    .stem(false)
+                    .remove_stop_words(false),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let or = |column: &str, text: &str| {
+        FtsQuery::Match(MatchQuery::new(text.into()).with_column(Some(column.into())))
+    };
+    let boolean = |queries: Vec<(Occur, FtsQuery)>| FtsQuery::Boolean(BooleanQuery::new(queries));
+    let words = "park drive perk";
+    for (name, query) in [
+        ("alone", or("content", words)),
+        (
+            "one attribute",
+            boolean(vec![
+                (Occur::Should, or("content", words)),
+                (Occur::Should, or("content", "perk drove")),
+            ]),
+        ),
+        (
+            "two attributes",
+            boolean(vec![
+                (Occur::Should, or("content", words)),
+                (Occur::Should, or("title", words)),
+            ]),
+        ),
+        (
+            "required",
+            boolean(vec![
+                (Occur::Must, or("content", words)),
+                (Occur::Should, or("title", "perk drove")),
+            ]),
+        ),
+    ] {
+        let every = found(&dataset, query.clone(), None, None).await;
+        let mut ranked: Vec<f32> = every.values().copied().collect();
+        ranked.sort_by(|a, b| b.total_cmp(a));
+        for limit in [1, 2, 3, 5, 10] {
+            let top = found(&dataset, query.clone(), Some(limit), None).await;
+            let mut best: Vec<f32> = top.values().copied().collect();
+            best.sort_by(|a, b| b.total_cmp(a));
+            assert_eq!(best.len(), usize::try_from(limit).unwrap(), "{name}");
+            for (got, want) in best.iter().zip(&ranked) {
+                assert!(
+                    (got - want).abs() < 1e-4,
+                    "{name}, best {limit}: {best:?}, not {:?}",
+                    &ranked[..best.len()]
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// An n-gram index of a string array holds one document per element: an AND
+/// match needs every n-gram of the text within one element, never one part in
+/// one element and the rest in another, in the indexed rows and after them.
+#[tokio::test]
+async fn ngram_index_of_a_string_array_matches_within_one_element() {
+    let rows: [&[&str]; 5] = [
+        &["hat", "red shoes"],
+        &["red", "shoes"],
+        // Each n-gram of "red sh" is in one of the elements, in none all are.
+        &["a red d", "ed s sh"],
+        &["blue red sh", "x"],
+        &["omega"],
+    ];
+    let field = Arc::new(Field::new("item", DataType::Utf8, false));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tags", DataType::List(field.clone()), false),
+    ]));
+    let batch = |first: i64| {
+        let values = rows.iter().flat_map(|row| row.iter().copied());
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(first..first + 5)),
+                Arc::new(ListArray::new(
+                    field.clone(),
+                    OffsetBuffer::from_lengths(rows.iter().map(|row| row.len())),
+                    Arc::new(StringArray::from(values.collect::<Vec<_>>())),
+                    None,
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    for (prefix_only, expected) in [(true, vec![0, 10]), (false, vec![0, 3, 10, 13])] {
+        let path = directory(&format!("ngram-tags-{prefix_only}")).join("tags.lance");
+        let write = |first: i64, mode: WriteMode| {
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch(first))], schema.clone()),
+                path.to_str().unwrap(),
+                Some(WriteParams {
+                    mode,
+                    ..Default::default()
+                }),
+            )
+        };
+        let mut dataset = write(0, WriteMode::Create).await.unwrap();
+        let params = InvertedIndexParams::default()
+            .base_tokenizer("ngram".into())
+            .ngram_min_length(3)
+            .ngram_max_length(6)
+            .ngram_prefix_only(prefix_only)
+            .stem(false)
+            .remove_stop_words(false)
+            .with_position(false)
+            .document_granularity(DocumentGranularity::ListElement);
+        dataset
+            .create_index(&["tags"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        let dataset = write(10, WriteMode::Append).await.unwrap();
+        let query = FtsQuery::Match(
+            MatchQuery::new("red sh".into())
+                .with_column(Some("tags".into()))
+                .with_operator(Operator::And),
+        );
+        let every = found(&dataset, query, None, None).await;
+        assert_eq!(
+            every.keys().copied().collect::<Vec<_>>(),
+            expected,
+            "prefix_only {prefix_only}"
+        );
+    }
 }

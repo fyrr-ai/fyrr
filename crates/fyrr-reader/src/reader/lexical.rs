@@ -101,7 +101,9 @@ impl PreparedReader {
         indexes: &[lance_table::format::IndexMetadata],
         text: &TextMatch,
     ) -> bool {
-        // Flat FTS computes corpus statistics before applying an external mask.
+        // Flat FTS of several attributes, and of an array, computes corpus statistics
+        // before applying an external mask. For one string attribute Lance counts the
+        // whole unindexed tail, with the filter or without it, so it changes nothing.
         // Unknown coverage and overlays conservatively retain the SQL filter;
         // checking resident manifest metadata needs no storage reads or bitmap copy.
         // Every index the query reads must cover the fragment: one that does not
@@ -144,8 +146,9 @@ impl PreparedReader {
             let mut scan = dataset.scan();
             scan.project(&["source_id", "root_id", "record_id"])
                 .map_err(|_| IncompatibleIndex)?;
-            // The mask narrows indexed top-k. Flat tail/overlay scoring also
-            // needs SQL admission before collecting N, avgdl and term frequency.
+            // The mask narrows top-k. Flat tail/overlay scoring of several attributes
+            // and of an array also needs SQL admission before collecting N, avgdl and
+            // term frequency.
             if let Some(predicate) = predicate {
                 scan.filter(predicate).map_err(|_| IncompatibleIndex)?;
             }

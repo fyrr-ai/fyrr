@@ -164,7 +164,7 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn local_storage_reaps_abandoned_uploads_but_protects_live_staging() {
     use std::time::Duration;
-    let (config, _root) = setup_on(Backend::Local);
+    let (config, root) = setup_on(Backend::Local);
     let text = std::fs::read_to_string(&config).unwrap();
     // Keep this lifecycle proof small while writing real Lance document data.
     std::fs::write(
@@ -194,20 +194,26 @@ async fn local_storage_reaps_abandoned_uploads_but_protects_live_staging() {
     let abandoned = data.join("killed-upload.lance#123");
     let young = data.join("live-upload.lance#456");
     let ordinary = data.join("keep#not-digits");
-    let old = std::time::SystemTime::from(fyrr_core::clock::now()) - Duration::from_secs(1200);
-    for path in [&abandoned, &young, &ordinary] {
+    // Older than the seven days after which Lance's cleanup names it, too.
+    let ancient = data.join("ancient-upload.lance#789");
+    for path in [&abandoned, &young, &ordinary, &ancient] {
         std::fs::copy(&original, path).unwrap();
     }
-    let age = |path: &Path| {
+    let aged = |path: &Path, seconds: u64| {
+        let modified =
+            std::time::SystemTime::from(fyrr_core::clock::now()) - Duration::from_secs(seconds);
         std::fs::File::options()
             .write(true)
             .open(path)
             .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
             .unwrap();
     };
+    let age = |path: &Path| aged(path, 1200);
+    const DAY: u64 = 24 * 3600;
     age(&abandoned);
     age(&ordinary);
+    aged(&ancient, 8 * DAY);
     // This is precisely the hidden namespace: the native object listing omits it.
     use futures::TryStreamExt;
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
@@ -231,16 +237,52 @@ async fn local_storage_reaps_abandoned_uploads_but_protects_live_staging() {
     .await
     .unwrap();
     success(&config, &["writer", "maintain"]);
+    let held = success(&config, &["writer", "maintain"]);
+    assert_eq!(held["deleted_files"], 0, "{held}");
     assert!(abandoned.exists(), "a live upload must not be reaped");
+    assert!(ancient.exists(), "nor one of more than seven days");
     worker.release().await.unwrap();
     let cleaned = success(&config, &["writer", "maintain"]);
     assert!(
-        !abandoned.exists(),
+        !abandoned.exists() && !ancient.exists(),
         "maintenance removes unlisted document data"
     );
     assert!(cleaned["deleted_files"].as_u64().unwrap() >= 1);
     assert!(young.exists(), "recent uploads remain protected");
     assert!(ordinary.exists(), "only multipart staging names are reaped");
+
+    // A data file that no version holds goes when it is older than seven days,
+    // but never the one that a prepared envelope waits with, however old it is.
+    let lances = || -> std::collections::BTreeSet<PathBuf> {
+        std::fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "lance"))
+            .collect()
+    };
+    let before = lances();
+    std::fs::write(root.join("sources/0.txt"), "fixture document 1").unwrap();
+    success(&config, &["writer", "sync", "allowed"]);
+    let prepared: Vec<_> = lances().difference(&before).cloned().collect();
+    assert_eq!(prepared.len(), 1, "{prepared:?}");
+    let orphan = |name: &str, days: u64| {
+        let path = data.join(format!("{name}.lance"));
+        std::fs::copy(&original, &path).unwrap();
+        aged(&path, days * DAY);
+        path
+    };
+    let (gone, kept) = (orphan("orphan-eight", 8), orphan("orphan-six", 6));
+    aged(&prepared[0], 8 * DAY);
+    success(&config, &["writer", "maintain"]);
+    assert!(!gone.exists() && kept.exists());
+    assert!(prepared[0].exists(), "a prepared envelope's fragment");
+    success(&config, &["writer", "commit"]);
+    let found = success(&config, &["reader", "search", "fixture query"]);
+    assert!(
+        found.to_string().contains("fixture document 1"),
+        "the prepared change is published: {found}"
+    );
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
 
     std::fs::copy(&original, &abandoned).unwrap();
     age(&abandoned);

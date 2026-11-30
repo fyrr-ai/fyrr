@@ -1234,6 +1234,7 @@ pub(crate) async fn apply_staged(
         new_fragments,
         fields_modified,
         compacted_sstables: Vec::new(),
+        mem_wal_dir_id: None,
         fields_for_preserving_frag_bitmap: Vec::new(),
         update_mode: None,
         inserted_rows_filter: None,

@@ -113,9 +113,15 @@ query term, counted over every indexed record, including those the subject
 cannot read. A caller can therefore see a visible hit's score move when
 readable or unreadable records change. This reveals aggregate term statistics
 only: a result never carries the content or id of a record the subject cannot
-read, and the mask still decides which hits appear. Documents written after the
-last index build add only the documents admitted for the request to these
-statistics; the indexed counts still apply to their scores.
+read, and the mask still decides which hits appear.
+
+Documents written after the last index build also enter these statistics. For
+an exact match or a phrase over one string attribute (the text of the documents,
+or the one `query_attributes` names) they all do, including those the subject
+cannot read. For a query over several attributes or over an array of strings
+only the documents that the subject may read and that meet its `filter` do, also
+those that a `contains` or `phrase` condition then leaves out. The indexed counts
+still apply to their scores.
 
 ## Revocation
 

@@ -391,8 +391,8 @@ impl AuthorizationCache {
 struct RowAdmission(RowAddrMask);
 #[async_trait::async_trait]
 impl lance_index::prefilter::FilterLoader for RowAdmission {
-    async fn load(self: Box<Self>) -> lance::Result<RowAddrMask> {
-        Ok(self.0)
+    async fn load(self: Box<Self>) -> lance::Result<Arc<RowAddrMask>> {
+        Ok(Arc::new(self.0))
     }
 }
 
