@@ -763,6 +763,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- An unreadable envelope of a source that the committer's configuration does not
+  list blocks that source only. It failed every commit of the namespace with
+  `publication_invalid` when nothing else of the source waited.
+
 - A delivery of a document as it was served, when the document is deleted,
   replaced or purged by the time it is applied, no longer fails the commit of
   every source with `changed_rows_invalid`: the delivery is refused, and the

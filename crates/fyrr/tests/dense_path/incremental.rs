@@ -989,6 +989,86 @@ async fn incremental_an_unreadable_removal_holds_its_source_beside_a_retired_one
     );
 }
 
+/// An unreadable envelope of a source that the committer's configuration does
+/// not list blocks that source only, also when nothing else of it waits: its
+/// chains are known from the publication.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_an_unreadable_envelope_of_an_unlisted_source_blocks_only_it_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let text = std::fs::read_to_string(&commit).unwrap();
+    let block = format!(
+        "[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\ndocument_max_bytes='64B'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n",
+        root.join("input.json").display()
+    );
+    assert!(text.contains(&block));
+    std::fs::write(&commit, text.replace(&block, "")).unwrap();
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let rights = row_readers(&rows(&worker).await, "a");
+    for (epoch, (kind, name)) in [
+        (SyncKind::Content, "content"),
+        (SyncKind::Members, "members"),
+        (SyncKind::Permissions, "permissions"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let epoch = epoch + 2;
+        let change = match kind {
+            SyncKind::Content => {
+                json!({"epoch":epoch,"content":[[doc("c","r1","fixture document 2")]]})
+            }
+            SyncKind::Members => {
+                json!({"epoch":epoch,"members":[{"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}],"groups":[{"id":"child","members":[]},{"id":"group","members":["grp:child"]}]}]})
+            }
+            _ => {
+                json!({"epoch":epoch,"permissions":[[{"id":"a","revision":"p2","readers":[]},{"id":"b","revision":"p1","readers":["grp:group"]}]]})
+            }
+        };
+        input(&root, change);
+        worker_sync(&worker, &["incremental", "--kind", name]);
+        let last = cursor_of(&worker, kind).await.last.unwrap();
+        let path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", last.id));
+        let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+        store
+            .put(&path, bytes.slice(..bytes.len() / 2).into())
+            .await
+            .unwrap();
+        let text = format!("fixture document {}", epoch + 10);
+        std::fs::write(root.join("sources/0.txt"), &text).unwrap();
+        worker_sync(&worker, &["allowed", "--kind", "content"]);
+        publish(&commit);
+        let others = source_rows(&worker, "allowed").await;
+        let row = roots(&others).iter().position(|id| id == "0.txt").unwrap();
+        let published = fyrr_writer::apply::strings(&others, "searchable_text").unwrap();
+        assert_eq!(
+            published.value(row),
+            text,
+            "{name}: the other source publishes"
+        );
+        assert_eq!(row_readers(&rows(&worker).await, "a"), rights, "{name}");
+        let status = command(&commit, &["writer", "status"]);
+        assert_eq!(
+            status["blocked_sources"],
+            json!(["incremental"]),
+            "{name}: {status}"
+        );
+        // Readable again, the envelope is published.
+        store.put(&path, bytes.into()).await.unwrap();
+        publish(&commit);
+        let status = command(&commit, &["writer", "status"]);
+        assert_eq!(status["blocked_sources"], json!([]), "{name}: {status}");
+        assert_eq!(status["pending_envelopes"], 0, "{name}: {status}");
+    }
+    assert_eq!(source_roots(&worker, "incremental").await, ["a", "b", "c"]);
+    assert_ne!(row_readers(&rows(&worker).await, "a"), rights);
+}
+
 /// An unreadable envelope of one source does not stop the members snapshot nor
 /// the complete listing of another (#370).
 #[tokio::test]

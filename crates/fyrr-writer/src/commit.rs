@@ -330,8 +330,9 @@ pub(crate) async fn confirmed(
 /// envelope its cursor confirmed back to the newest one a publication took
 /// ([`ContentManifest::chain_ends`]): what each chain is, and its links that
 /// `resolved` does not tell, oldest first. `listed` holds envelopes the caller
-/// has read. While these name not all of `unreadable`, the members and listing
-/// chains and those of the retired sources not yet purged are walked too. An
+/// has read. While these name not all of `unreadable`, every other chain of the
+/// configured sources, of those of `listed` and `chain_ends`, and of the retired
+/// sources not yet purged is walked too. An
 /// envelope of `unreadable` is none of a whole chain's: one that no walk names,
 /// the link it stopped at included, lies behind a broken chain, whose source is
 /// blocked or retired. [`WriterError::PublicationInvalid`] when none is broken.
@@ -351,12 +352,12 @@ pub(crate) async fn chains<L: Link>(
     let mut unresolved = Vec::new();
     let mut named = BTreeSet::new();
     let sources = config.sources.iter().map(|source| source.id.as_str());
-    let sources = sources.chain(listed.values().map(Link::source_id));
+    let sources = sources
+        .chain(listed.values().map(Link::source_id))
+        .chain(chain_ends.keys().map(String::as_str));
     let others = sources
         .filter(|source| !retired(source))
-        .flat_map(|source| {
-            [SyncKind::Members, SyncKind::Reconcile].map(|kind| (source.to_owned(), kind))
-        });
+        .flat_map(|source| crate::source::KINDS.map(|kind| (source.to_owned(), kind)));
     let kept = policy.retired_sources.iter();
     let kept = kept.filter(|(_, entry)| entry.purged_at.is_none());
     let kept = kept.flat_map(|(source, _)| crate::source::KINDS.map(|kind| (source.clone(), kind)));
