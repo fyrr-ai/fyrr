@@ -50,6 +50,8 @@ jobs:
     if: ${{ github.event_name == 'push' || inputs.ci }}
     # The documented local form; actionlint rejects the `$/` form.
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
+    with:
+      full: true
 
   build:
     name: build ${{ matrix.platform }}
