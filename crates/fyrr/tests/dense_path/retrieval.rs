@@ -3,7 +3,7 @@ use super::*;
 
 #[tokio::test]
 #[ignore = "real executable and RustFS fixture; scripts/ci"]
-async fn retrieval_publication_rabitq_authorized_routing_and_fallbacks_on_storage() {
+async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
     let (config, root) = setup();
     // 2000 + 2000 + 400 = 4400 rows, with distinct dense distances and
     // no lexical query matches. One probe needs four eligible partitions.
@@ -87,7 +87,7 @@ async fn retrieval_publication_rabitq_authorized_routing_and_fallbacks_on_storag
         assert!(output.status.success(), "{}", report(&output));
     }
     success(&config, &["writer", "commit"]);
-    let mut live = Vec::<(super::tools::Mcp, PathBuf)>::new();
+    let mut live: Option<(super::tools::Mcp, PathBuf)> = None;
     for (cohort, permitted) in [
         ("broad", vec!["allowed", "denied", "correlated"]),
         ("selective", vec!["allowed"]),
@@ -111,8 +111,7 @@ async fn retrieval_publication_rabitq_authorized_routing_and_fallbacks_on_storag
                 success(&config, &["writer", "commit"]);
                 let (head, _) = super::coordination::publication(&config).await;
                 let publication = head.content.unwrap().publication_id;
-                let mut switched_hits = None;
-                for (client, log) in &mut live {
+                if let Some((client, _)) = &mut live {
                     assert!(
                         Command::new("kill")
                             .args(["-HUP", &client.pid().to_string()])
@@ -127,20 +126,6 @@ async fn retrieval_publication_rabitq_authorized_routing_and_fallbacks_on_storag
                         assert_eq!(result["isError"], false, "{result}");
                         if result["structuredContent"]["metadata"]["publication_id"] == publication
                         {
-                            if log.file_name().unwrap() == "live-rabitq.log" {
-                                // Mixed means RaBitQ executed on at least one delta,
-                                // with exact routing on another (e.g. a tiny new index).
-                                assert!(matches!(
-                                    result["structuredContent"]["metadata"]["telemetry"]["routing_strategy"].as_str(),
-                                    Some("rabitq" | "mixed")
-                                ), "{result}");
-                            }
-                            let hits = result["structuredContent"]["hits"].clone();
-                            if let Some(expected) = &switched_hits {
-                                assert_eq!(&hits, expected);
-                            } else {
-                                switched_hits = Some(hits);
-                            }
                             break;
                         }
                         assert!(
@@ -151,141 +136,66 @@ async fn retrieval_publication_rabitq_authorized_routing_and_fallbacks_on_storag
                     }
                 }
             }
-            let mut expected = None;
-            for route in ["exact", "auto", "rabitq"] {
-                let route_config = root.join(format!("{cohort}-{route}.toml"));
-                std::fs::write(
-                    &route_config,
-                    cohort_text.replace("[reader]", &format!("[reader]\nrouting='{route}'")),
-                )
-                .unwrap();
-                let result = run(
-                    &route_config,
-                    &["reader", "search", "routing-only query", "--limit", "10"],
-                );
-                assert!(result.status.success(), "{}", report(&result));
-                let value: Value = serde_json::from_slice(&result.stdout).unwrap();
-                let hits = &value["hits"];
-                let take_config = root.join(format!("{cohort}-{route}-take.toml"));
-                std::fs::write(
-                    &take_config,
-                    std::fs::read_to_string(&route_config)
-                        .unwrap()
-                        .replace("[reader]", "[reader]\nsparse_read='take_rows'"),
-                )
-                .unwrap();
-                let take = success(
-                    &take_config,
-                    &["reader", "search", "routing-only query", "--limit", "10"],
-                );
-                assert_eq!(
-                    &take["hits"], hits,
-                    "masked scan/take parity across grants and incremental tail"
-                );
-                assert!(!hits.as_array().unwrap().is_empty());
-                assert!(
-                    hits.as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|h| permitted.contains(&h["source_id"].as_str().unwrap()))
-                );
-                if let Some(expected) = &expected {
-                    assert_eq!(
-                        hits, expected,
-                        "{cohort}, {route}, publication {publication}"
-                    );
-                } else {
-                    expected = Some(hits.clone());
-                }
-                let telemetry = &value["metadata"]["telemetry"];
-                if route == "auto" {
-                    assert_eq!(telemetry["routing_strategy"], "exact", "{telemetry}");
-                }
-                if route == "rabitq" && cohort == "broad" {
-                    assert!(
-                        matches!(
-                            telemetry["routing_strategy"].as_str(),
-                            Some("rabitq" | "mixed")
-                        ),
-                        "{telemetry}"
-                    );
-                    if publication == 0 {
-                        assert!(telemetry.get("routing_fallback").is_none(), "{telemetry}");
-                    }
-                }
-            }
+            let cohort_config = root.join(format!("{cohort}.toml"));
+            std::fs::write(&cohort_config, &cohort_text).unwrap();
+            let result = run(
+                &cohort_config,
+                &["reader", "search", "routing-only query", "--limit", "10"],
+            );
+            assert!(result.status.success(), "{}", report(&result));
+            let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+            let hits = &value["hits"];
+            let take_config = root.join(format!("{cohort}-take.toml"));
+            std::fs::write(
+                &take_config,
+                cohort_text.replace("[reader]", "[reader]\nsparse_read='take_rows'"),
+            )
+            .unwrap();
+            let take = success(
+                &take_config,
+                &["reader", "search", "routing-only query", "--limit", "10"],
+            );
+            assert_eq!(
+                &take["hits"], hits,
+                "masked scan/take parity across grants and incremental tail"
+            );
+            assert!(!hits.as_array().unwrap().is_empty());
+            assert!(
+                hits.as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|h| permitted.contains(&h["source_id"].as_str().unwrap()))
+            );
             if cohort == "broad" && publication == 0 {
-                for route in ["exact", "rabitq"] {
-                    let path = root.join(format!("broad-{route}.toml"));
-                    let log = root.join(format!("live-{route}.log"));
-                    let mut client = super::tools::Mcp::open_logged(&path, &log);
-                    let result =
-                        client.call("search", json!({"query":"routing-only query", "limit":10}));
-                    assert_eq!(result["isError"], false, "{result}");
-                    assert_eq!(
-                        result["structuredContent"]["hits"],
-                        *expected.as_ref().unwrap()
-                    );
-                    live.push((client, log));
-                }
+                let log = root.join("live.log");
+                let mut client = super::tools::Mcp::open_logged(&cohort_config, &log);
+                let result =
+                    client.call("search", json!({"query":"routing-only query", "limit":10}));
+                assert_eq!(result["isError"], false, "{result}");
+                assert_eq!(&result["structuredContent"]["hits"], hits);
+                live = Some((client, log));
             }
         }
     }
-    for (_, log) in &live {
-        let telemetry = std::fs::read_to_string(log).unwrap();
-        assert!(!telemetry.contains("routing-only query") && !telemetry.contains("fixture-broad"));
-    }
-    drop(live);
-    let broad_config = root.join("broad-exact.toml");
+    let (client, log) = live.unwrap();
+    let telemetry = std::fs::read_to_string(log).unwrap();
+    assert!(!telemetry.contains("routing-only query") && !telemetry.contains("fixture-broad"));
+    drop(client);
     let test_binary = std::env::var_os("FYRR_ROUTING_TEST_BINARY")
         .expect("reader test binary built by real-S3 setup");
-    let fallbacks = Command::new(&test_binary)
-        .args([
-            "search::routing_tests::routing_fallbacks_on_storage",
-            "--exact",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("FYRR_TEST_ROUTING_CONFIG", &broad_config)
-        .output()
-        .unwrap();
-    std::fs::write(
-        root.join("routing-fallbacks.log"),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&fallbacks.stdout),
-            String::from_utf8_lossy(&fallbacks.stderr)
-        ),
-    )
-    .unwrap();
-    assert!(
-        fallbacks.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&fallbacks.stdout),
-        String::from_utf8_lossy(&fallbacks.stderr)
-    );
-    assert!(String::from_utf8_lossy(&fallbacks.stdout).contains("1 passed; 0 failed"));
-    let stderr = String::from_utf8_lossy(&fallbacks.stderr);
-    // Bounded routing diagnostics contain none of the fixture's private data.
-    assert!(
-        !stderr.contains("routing-only query")
-            && !stderr.contains("fixture-subject")
-            && !stderr.contains("fixture-broad")
-            && !stderr.contains("fixture document")
-    );
     // The request filter's index route, per grant cohort of the same
     // publication; the fixture's partitions are too few for it by default.
     for cohort in ["broad", "selective", "correlated"] {
         let filtered = Command::new(&test_binary)
             .args([
-                "search::routing_tests::filtered_ann_on_storage",
+                "search::filtered_ann_tests::filtered_ann_on_storage",
                 "--exact",
                 "--ignored",
                 "--nocapture",
             ])
             .env(
                 "FYRR_TEST_ROUTING_CONFIG",
-                root.join(format!("{cohort}-exact.toml")),
+                root.join(format!("{cohort}.toml")),
             )
             .output()
             .unwrap();

@@ -28,13 +28,11 @@ pub(super) fn prepare_warm(
             prepared.generation_id = Arc::new(());
             if !reservation.warm() {
                 prepared.vector_roots = Arc::default();
-                prepared.centroid_routers = Arc::default();
             }
             prepared.generation_state = crate::generation::GenerationState::Serving;
             if config.reader.http.is_none() {
                 prepared.rebuild_admission().await?;
             }
-            prepared.prepare_routing().await?;
             prepared.prewarm_files().await?;
             if prepared.generation_state != crate::generation::GenerationState::WarmReady {
                 return Ok(None);

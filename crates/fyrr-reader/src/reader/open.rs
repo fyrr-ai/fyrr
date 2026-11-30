@@ -200,7 +200,6 @@ impl PreparedReader {
             indexes,
             fallback_probes: config.reader.nprobes.saturating_mul(2),
             vector_roots: Arc::default(),
-            centroid_routers: Arc::default(),
             mirror,
             mirror_pin,
             generation_state,
@@ -221,7 +220,6 @@ impl PreparedReader {
         if reader.config.reader.http.is_none() {
             reader.rebuild_admission().await?;
         }
-        reader.prepare_routing().await?;
         reader
             .mirror
             .evict_unpinned()
@@ -413,7 +411,6 @@ impl PreparedReader {
         let admission_cache = self.admission_cache.clone();
         let indexes = self.indexes.clone();
         let vector_roots = self.vector_roots.clone();
-        let centroid_routers = self.centroid_routers.clone();
         let mirror_pin = self.mirror_pin.clone();
         let generation_id = self.generation_id.clone();
         let native_session = self.native_session.clone();
@@ -464,7 +461,6 @@ impl PreparedReader {
                 indexes: indexes.clone(),
                 fallback_probes,
                 vector_roots: vector_roots.clone(),
-                centroid_routers: centroid_routers.clone(),
                 mirror,
                 mirror_pin: mirror_pin.clone(),
                 generation_state,
@@ -538,7 +534,6 @@ impl PreparedReader {
         self.maps_enabled = false;
         if self.vector_roots.get().is_some() {
             self.vector_roots = Arc::default();
-            self.centroid_routers = Arc::default();
         }
         changed
     }

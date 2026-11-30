@@ -639,31 +639,6 @@
                     "type": "integer",
                     "minimum": 0
                   },
-                  "routing_strategy": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "enum": [
-                      "exact",
-                      "rabitq",
-                      "mixed",
-                      null
-                    ]
-                  },
-                  "routing_fallback": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "enum": [
-                      "absent",
-                      "build_failed",
-                      "memory_budget",
-                      "eligible_shortlist",
-                      null
-                    ]
-                  },
                   "stage_us": {
                     "type": "object",
                     "additionalProperties": {
@@ -1167,31 +1142,6 @@
                     "type": "integer",
                     "minimum": 0
                   },
-                  "routing_strategy": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "enum": [
-                      "exact",
-                      "rabitq",
-                      "mixed",
-                      null
-                    ]
-                  },
-                  "routing_fallback": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "enum": [
-                      "absent",
-                      "build_failed",
-                      "memory_budget",
-                      "eligible_shortlist",
-                      null
-                    ]
-                  },
                   "stage_us": {
                     "type": "object",
                     "additionalProperties": {
@@ -1468,31 +1418,6 @@
                   "queue_wait_ms": {
                     "type": "integer",
                     "minimum": 0
-                  },
-                  "routing_strategy": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "enum": [
-                      "exact",
-                      "rabitq",
-                      "mixed",
-                      null
-                    ]
-                  },
-                  "routing_fallback": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "enum": [
-                      "absent",
-                      "build_failed",
-                      "memory_budget",
-                      "eligible_shortlist",
-                      null
-                    ]
                   },
                   "stage_us": {
                     "type": "object",
@@ -1829,31 +1754,6 @@
                   "queue_wait_ms": {
                     "type": "integer",
                     "minimum": 0
-                  },
-                  "routing_strategy": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "enum": [
-                      "exact",
-                      "rabitq",
-                      "mixed",
-                      null
-                    ]
-                  },
-                  "routing_fallback": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "enum": [
-                      "absent",
-                      "build_failed",
-                      "memory_budget",
-                      "eligible_shortlist",
-                      null
-                    ]
                   },
                   "stage_us": {
                     "type": "object",

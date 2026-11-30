@@ -3,7 +3,7 @@ use super::*;
 fn blocking_thread_limit(worker_count: usize, concurrency: usize) -> usize {
     worker_count
         .saturating_add(concurrency.max(2))
-        .saturating_add(3)
+        .saturating_add(2)
 }
 
 pub(crate) async fn start(reader: PreparedReader) -> Result<McpService> {
@@ -73,9 +73,9 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
             std::thread::available_parallelism().map_or(2, |cpus| cpus.get().min(8));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
-            // Every driver may park on native I/O. Two checksum verifiers and
-            // one centroid build can also block; reserve those independently
-            // plus at least two I/O workers (one per admitted request at scale).
+            // Every driver may park on native I/O. Two checksum verifiers can
+            // also block; reserve those independently plus at least two I/O
+            // workers (one per admitted request at scale).
             .max_blocking_threads(blocking_thread_limit(worker_count, cap))
             .enable_all()
             .build()

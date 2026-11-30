@@ -1035,12 +1035,6 @@ pub struct Telemetry {
     pub rerank_us: Option<u64>,
     pub cache: CacheState,
     pub queue_wait_ms: u64,
-    /// Effective centroid route; mixed means different routes across index deltas.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing_strategy: Option<RoutingMethod>,
-    /// First optional routing failure across index deltas, never an I/O or auth error.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing_fallback: Option<RoutingFallback>,
     /// Fixed stage names, microseconds; no query or identity labels.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     #[schemars(length(max = 16))]
@@ -1070,25 +1064,6 @@ pub struct Telemetry {
     pub dense_tie_bound_hits: u64,
     pub s3_requests: u64,
     pub s3_bytes: u64,
-}
-
-/// Effective routing used by this request's native vector indexes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RoutingMethod {
-    Exact,
-    Rabitq,
-    Mixed,
-}
-
-/// Bounded reasons for using exact centroid routing instead of RaBitQ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RoutingFallback {
-    Absent,
-    BuildFailed,
-    MemoryBudget,
-    EligibleShortlist,
 }
 
 /// Cache state of the request.

@@ -115,7 +115,6 @@ impl PreparedReader {
             if !self.preparation_reservation.settle(roots)? {
                 maps = None;
                 self.vector_roots = Arc::default();
-                self.centroid_routers = Arc::default();
                 self.generation_state = GenerationState::Cold;
                 self.admission_cache
                     .lock()

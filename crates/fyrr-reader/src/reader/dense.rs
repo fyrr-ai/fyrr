@@ -279,16 +279,11 @@ impl PreparedReader {
         loop {
             let before = self.mirror.counters();
             let start = Instant::now();
-            if !self.preparation_reservation.warm()
-                && self.config.reader.routing == RoutingStrategy::Rabitq
-            {
-                routing_telemetry(telemetry, Some(RoutingFallback::Absent), false);
-            }
             // Whether the index itself found a row: the unindexed tail is
             // scanned, whatever it holds.
             let mut index_found = false;
             let candidates = if self.preparation_reservation.warm() && indexed {
-                match self.candidates(vector, shortlist, &plan, telemetry).await {
+                match self.candidates(vector, shortlist, &plan).await {
                     Ok((candidates, found)) => {
                         index_found = found;
                         Some(candidates)
@@ -299,9 +294,6 @@ impl PreparedReader {
             } else {
                 None
             };
-            if candidates.is_none() && telemetry.routing_strategy.is_none() {
-                routing_telemetry(telemetry, None, false);
-            }
             self.stage(telemetry, "dense_routing_ann", start, before);
             let refine_start = Instant::now();
             let refine_counters = self.mirror.counters();
@@ -583,7 +575,6 @@ impl PreparedReader {
         vector: &[f32],
         shortlist: usize,
         plan: &FilterPlan,
-        telemetry: &mut Telemetry,
     ) -> Result<(BTreeSet<u64>, bool)> {
         let indexes = &self.indexes;
         let prefilter = Arc::new(DatasetPreFilter::new(
@@ -636,48 +627,19 @@ impl PreparedReader {
                 dist_q_c: 0.0,
                 approx_mode: ApproxMode::default(),
             };
-            let route = strategy(self.config.reader.routing, index.total_partitions(), metric);
-            let routed = if route == RoutingStrategy::Rabitq {
-                let outcome = self
-                    .centroid_routers
-                    .get()
-                    .and_then(|routers| routers.get(map_no))
-                    .ok_or(RoutingFallback::Absent)
-                    .and_then(|router| router.as_ref().map_err(|reason| *reason))
-                    .and_then(|router| {
-                        let routed = embedding::stored_values(query.key.as_ref())
-                            .ok_or(RoutingFallback::BuildFailed)?;
-                        router.select(
-                            Arc::new(Float32Array::from(routed)),
-                            &map.admitted,
-                            self.config.reader.nprobes,
-                            plan.target(map, self.config.reader.nprobes),
-                        )
-                    });
-                routing_telemetry(telemetry, outcome.as_ref().err().copied(), outcome.is_ok());
-                outcome.ok()
-            } else {
-                routing_telemetry(telemetry, None, false);
-                None
-            };
-            let (selected, selected_distances) = if let Some(routed) = routed {
-                routed
-            } else {
-                let (partitions, distances) = index
-                    .find_partitions(&query)
-                    .map_err(|_| PartitionMapUnavailable)?;
-                let (selected, selected_distances, _) = take_probes(
-                    partitions
-                        .values()
-                        .iter()
-                        .copied()
-                        .zip(distances.values().iter().copied()),
-                    &map.admitted,
-                    self.config.reader.nprobes,
-                    plan.target(map, self.config.reader.nprobes),
-                );
-                (selected, selected_distances)
-            };
+            let (partitions, distances) = index
+                .find_partitions(&query)
+                .map_err(|_| PartitionMapUnavailable)?;
+            let (selected, selected_distances, _) = take_probes(
+                partitions
+                    .values()
+                    .iter()
+                    .copied()
+                    .zip(distances.values().iter().copied()),
+                &map.admitted,
+                self.config.reader.nprobes,
+                plan.target(map, self.config.reader.nprobes),
+            );
             let count = selected.len();
             let index = index.clone();
             // A segment whose files hold rows another segment answers for admits only its own
@@ -723,7 +685,7 @@ impl PreparedReader {
             })
         });
         // Each root owns its search scratch. Bound simultaneous root searches
-        // and consume their results in routing order.
+        // and consume their results in segment order.
         // shortcut: a fixed width of 4 measured at 15 segments on 14 cores (#319);
         // derive it from the warm reservation when segment counts or load change.
         let width = lance_core::utils::tokio::get_num_compute_intensive_cpus().clamp(1, 4);

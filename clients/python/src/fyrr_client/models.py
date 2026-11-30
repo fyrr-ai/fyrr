@@ -737,10 +737,6 @@ class Telemetry(TypedDict):
     """Rerank preparation and concurrent provider wait, separate from retrieval."""
     cache: CacheState
     queue_wait_ms: int
-    routing_strategy: NotRequired[RoutingMethod | None]
-    """Effective centroid route; mixed means different routes across index deltas."""
-    routing_fallback: NotRequired[RoutingFallback | None]
-    """First optional routing failure across index deltas, never an I/O or auth error."""
     stage_us: NotRequired[dict[str, int]]
     """Fixed stage names, microseconds; no query or identity labels."""
     stage_s3_requests: NotRequired[dict[str, int]]
@@ -944,11 +940,3 @@ Lane: TypeAlias = Literal["dense", "lexical", "rerank"]
 
 # Cache state of the request.
 CacheState: TypeAlias = Literal["hot", "warm", "cold"]
-
-
-# Effective routing used by this request's native vector indexes.
-RoutingMethod: TypeAlias = Literal["exact", "rabitq", "mixed"]
-
-
-# Bounded reasons for using exact centroid routing instead of RaBitQ.
-RoutingFallback: TypeAlias = Literal["absent", "build_failed", "memory_budget", "eligible_shortlist"]

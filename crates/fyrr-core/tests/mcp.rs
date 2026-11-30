@@ -85,30 +85,6 @@ fn query_members_split_off_the_arguments_of_the_search_tool() {
 }
 
 #[test]
-fn routing_telemetry_schema_accepts_only_bounded_outcomes() {
-    let schema = tool("search")["outputSchema"].clone();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    let mut value = common::read_json("fixtures/mcp/examples/search-output.json");
-    for strategy in ["exact", "rabitq", "mixed"] {
-        for reason in [
-            "absent",
-            "build_failed",
-            "memory_budget",
-            "eligible_shortlist",
-        ] {
-            value["metadata"]["telemetry"]["routing_strategy"] = json!(strategy);
-            value["metadata"]["telemetry"]["routing_fallback"] = json!(reason);
-            assert!(validator.is_valid(&value));
-        }
-    }
-    value["metadata"]["telemetry"]["routing_strategy"] = json!("arbitrary");
-    assert!(!validator.is_valid(&value));
-    value["metadata"]["telemetry"]["routing_strategy"] = json!("exact");
-    value["metadata"]["telemetry"]["routing_fallback"] = json!("storage_unavailable");
-    assert!(!validator.is_valid(&value));
-}
-
-#[test]
 fn tools_list_fits_the_size_budget() {
     for (name, list) in [("search", "hits"), ("fetch", "documents")] {
         assert!(

@@ -184,13 +184,12 @@ when it names none. A vector attribute is searched, not returned, and the
 
 A search of a vector attribute asks Lance for the nearest rows of its column
 under the same permissions and filters as a search of `vector`, and is checked
-row by row against them. It does not use the partition maps and the compressed
-centroid routing (`reader.routing`) that the built-in vector's dense lane does:
-Lance probes `reader.nprobes` partitions. A request with a filter (and a text
-query, which selects the rows that have a vector) makes it a flat scan over the
-selection, not an index probe, and an answer of the index that is shorter than
-the request asks for is scanned again flat: the cost grows with the selection,
-as an `exact` search does. An attribute that has no vector yet has no index,
+row by row against them. It does not use the partition maps that the built-in
+vector's dense lane does: Lance probes `reader.nprobes` partitions. A request
+with a filter (and a text query, which selects the rows that have a vector)
+makes it a flat scan over the selection, not an index probe, and an answer of
+the index that is shorter than the request asks for is scanned again flat: the
+cost grows with the selection, as an `exact` search does. An attribute that has no vector yet has no index,
 and a search of it reads the column: the commit that brings its first vector
 builds the index.
 
@@ -424,7 +423,7 @@ redirects.
 
 ## Advanced tuning
 
-These keys change dense-search depth, routing and reader memory. Leave them
+These keys change dense-search depth, probing and reader memory. Leave them
 at their defaults unless a measurement says otherwise.
 
 ### `[namespace.retrieval]` refinement
@@ -442,7 +441,7 @@ rescores them with their stored float16 vectors.
 | --- | --- | --- |
 | `dense_rq_bits` | `1` | 1–9: RaBitQ bits per dimension of the vector index. More bits make the index candidates closer to the exact order at the cost of a larger index. The value is recorded when the namespace is created and fixed for its life. To change it, create a new namespace. |
 | `dense_partition_rows` | `550` | 32–4096: target rows per partition of the vector index. Smaller partitions scan fewer rows per probe but give more centroids to route over and a costlier index build; larger ones do the opposite. The value is recorded when the namespace is created and fixed for its life. To change it, create a new namespace. As a namespace grows, maintenance gives its index a model of more partitions: when the rows ask for twice the partitions the newest model has, one step trains a model for the rows there are now on a sample of 64 vectors per partition, and later steps encode the older segments against it, each within [`writer.maintenance.step_max_duration`](reader-writer.md). The segments serve all the while, each with the model it has. A model grows only while its training fits half a step: up to Lance's ceiling of 4,096 partitions at 128 dimensions (reached at about 2,250,000 rows), and at 1,024 dimensions by default to the last doubling that fits about 1,720 partitions, if maintenance runs as the rows double; when more writes land between two runs than that, the model keeps its partitions ([#385](https://github.com/fyrr-ai/fyrr/issues/385)). Beyond that a partition holds more rows than the target: more than twice it above 4,500,000 rows at 128 dimensions, and from about 950,000 to 1,900,000 rows at 1,024. Lance sizes a new model by all the rows of the table, so a vector attribute of which fewer than half the rows hold a vector keeps its model. |
-| `dense_metric` | `cosine` | `cosine`, `squared_l2` or `dot`: the distance the vector index, the partition routing, the rescoring and the recall sample measure, and the one the embeddings were trained for. `cosine` ignores the length of a vector; `squared_l2` is the squared Euclidean distance; `dot` ranks by the dot product, so a longer vector ranks higher. Recorded when the namespace is created and fixed for its life, reported by the [namespace report](http-api.md#namespace-report). To change it, create a new namespace. Lance's IVF_RQ index supports all three. Under `dot` the dense lane lets Lance choose the partitions, because the compressed centroid scan of `reader.routing = "rabitq"` ranks by Euclidean distance; the setting then has no effect on that namespace. The `min_gap` of an adaptive `rescore_depth` is measured in the distance of the metric. |
+| `dense_metric` | `cosine` | `cosine`, `squared_l2` or `dot`: the distance the vector index, the partition routing, the rescoring and the recall sample measure, and the one the embeddings were trained for. `cosine` ignores the length of a vector; `squared_l2` is the squared Euclidean distance; `dot` ranks by the dot product, so a longer vector ranks higher. Recorded when the namespace is created and fixed for its life, reported by the [namespace report](http-api.md#namespace-report). To change it, create a new namespace. Lance's IVF_RQ index supports all three. The `min_gap` of an adaptive `rescore_depth` is measured in the distance of the metric. |
 | `dense_element` | `f16` | `f16` or `f32`: the type a vector is stored in. `f16` halves the column and rounds each number to 16 bits; `f32` keeps the number as sent. Fixed like `dense_metric`. A vector must be finite and not zero; a 16-bit one must also stay so after rounding, so a number of magnitude 65520 or more (it rounds to infinity) is refused (`400 vector_invalid`) by an `f16` namespace and kept by an `f32` one. No number may exceed 1e6 in magnitude, so that a distance of the widest vector stays finite inside the index, and the squares of a vector must sum to a normal 32-bit number (a vector of numbers near 1e-20 or smaller is refused): `400 vector_invalid`. A vector that an embedding provider returns is checked the same way for the namespace's type. Lance's IVF_RQ index builds over both; 8-bit integer and 64-bit float vectors are not offered. |
 
 ### `[reader]` search and memory
@@ -450,7 +449,6 @@ rescores them with their stored float16 vectors.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `nprobes` | `256` | 1–65536: the fewest vector-index partitions searched per index segment, counting only partitions that hold rows the caller may read. A caller who may read only part of the rows searches more partitions, nearest first, until they hold as many of its rows as `nprobes` partitions of average size hold; see [callers who read few rows](#callers-who-read-few-rows). |
-| `routing` | `exact` | How the dense lane picks partitions: `exact` compares the query with every partition centroid, `rabitq` with compressed (RaBitQ) centroids, `auto` uses `rabitq` from 8192 centroids. |
 | `sparse_read` | `masked_scan` | How the stored vectors of candidates are read for rescoring: `masked_scan` (a scan restricted to the candidate rows) or `take_rows` (direct row reads). |
 | `memory_max_bytes` | `2304MiB` | Memory budget for native caches and for preparing a new publication. |
 | `memory_headroom_bytes` | `128MiB` | Left unused while preparing a new publication; must be smaller than `memory_max_bytes`. |

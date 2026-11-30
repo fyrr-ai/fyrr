@@ -3056,28 +3056,6 @@
             "format": "uint64",
             "minimum": 0
           },
-          "routing_strategy": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/RoutingMethod"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Effective centroid route; mixed means different routes across index deltas."
-          },
-          "routing_fallback": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/RoutingFallback"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "First optional routing failure across index deltas, never an I/O or auth error."
-          },
           "stage_us": {
             "type": "object",
             "additionalProperties": {
@@ -3167,25 +3145,6 @@
           "cold"
         ],
         "description": "Cache state of the request."
-      },
-      "RoutingMethod": {
-        "type": "string",
-        "enum": [
-          "exact",
-          "rabitq",
-          "mixed"
-        ],
-        "description": "Effective routing used by this request's native vector indexes."
-      },
-      "RoutingFallback": {
-        "type": "string",
-        "enum": [
-          "absent",
-          "build_failed",
-          "memory_budget",
-          "eligible_shortlist"
-        ],
-        "description": "Bounded reasons for using exact centroid routing instead of RaBitQ."
       },
       "FetchOutput": {
         "type": "object",
