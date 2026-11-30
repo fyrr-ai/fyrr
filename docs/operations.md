@@ -427,7 +427,7 @@ first lease. What the older build does with each document of a newer minor:
 
 | Document | Refused |
 | --- | --- |
-| The serving head, with the namespace lease in it | Everything that takes the lease, before any write: `writer commit` and `writer serve` (also when idle), `maintain`, `restore`, `source`, `credential`, `sync --directory`, SCIM changes, `namespace read-only`, `namespace delete`, and the same over HTTP. `namespace copy` from it. A lease of the newer release still expires; only a build that knows its head takes it. |
+| The serving head, with the namespace lease in it | Everything that takes the lease, before any write: `writer commit` and `writer serve` (also when idle), `maintain`, `restore`, `source`, `credential`, `sync --directory`, SCIM changes (answered `503` without the code), `namespace read-only`, `namespace delete`, and the same over HTTP. `namespace copy` from it. A lease of the newer release still expires; only a build that knows its head takes it. |
 | The policy, the identity, the content manifest | The same commands where they would write the document's next generation, and `namespace copy`. An idle `commit` takes no lease; the others may have taken and returned it. `namespace delete` goes on: it rewrites none of them. For an identity, also the sync of permissions and members. |
 | A stored cursor, with the lease of its source in it | `writer sync` of the source, and `namespace copy`. `commit`, `status` and `namespace delete` go on. |
 | The published API keys | `writer keys`, also for a newer major. Damaged keys are replaced. |
