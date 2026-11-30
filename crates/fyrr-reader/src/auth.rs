@@ -1,5 +1,6 @@
 //! Operator-pinned RS256 trust. Authentication errors expose only bounded codes.
 use crate::error::*;
+use chrono::{DateTime, Utc};
 use fyrr_core::config::{Config, OidcConfig, is_api_key_secret};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
@@ -49,10 +50,32 @@ struct Claims {
     scope: String,
     typ: Option<String>,
 }
+/// How long keys are trusted after a successful fetch.
+const JWKS_VALIDITY: Duration = Duration::from_secs(300);
+/// The least time between two fetches.
+const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// A moment on both clocks: the monotonic one may stand still while the
+/// process is frozen, and the wall clock may be set back.
+#[derive(Clone, Copy)]
+struct Moment(Instant, DateTime<Utc>);
+impl Moment {
+    fn now() -> Self {
+        Self(Instant::now(), fyrr_core::clock::now())
+    }
+    fn within(self, age: Duration) -> bool {
+        let wall = fyrr_core::clock::now().signed_duration_since(self.1);
+        self.0.elapsed() < age && wall.to_std().is_ok_and(|wall| wall < age)
+    }
+}
 struct Trust {
     keys: Option<JwkSet>,
-    fetched: Option<Instant>,
-    attempted: Option<Instant>,
+    fetched: Option<Moment>,
+    attempted: Option<Moment>,
+}
+impl Trust {
+    fn fresh(&self) -> bool {
+        self.fetched.is_some_and(|at| at.within(JWKS_VALIDITY))
+    }
 }
 /// The subject of an API-key bearer, if its shape is right; the shape is checked
 /// before anything is hashed. The subject says nothing about whether the key
@@ -80,19 +103,11 @@ pub(crate) struct Authenticator {
 impl Authenticator {
     /// Readiness needs fresh pinned trust; uptime alone is insufficient.
     pub(crate) async fn ready(&self) -> bool {
-        let trust = self.trust.lock().await;
-        let fresh = trust
-            .fetched
-            .is_some_and(|t| t.elapsed() < self.oidc.jwks_validity.as_duration());
-        drop(trust);
+        let fresh = self.trust.lock().await.fresh();
         if !fresh {
             let _ = self.refresh().await;
         }
-        self.trust
-            .lock()
-            .await
-            .fetched
-            .is_some_and(|t| t.elapsed() < self.oidc.jwks_validity.as_duration())
+        self.trust.lock().await.fresh()
     }
     async fn refresh(&self) -> Result<()> {
         // Unknown keys cannot queue refreshes or block verification of current keys.
@@ -102,16 +117,16 @@ impl Authenticator {
         let mut trust = self.trust.lock().await;
         if trust
             .attempted
-            .is_some_and(|t| t.elapsed() < self.oidc.jwks_refresh_interval.as_duration())
+            .is_some_and(|at| at.within(JWKS_REFRESH_INTERVAL))
         {
             return Ok(());
         }
-        trust.attempted = Some(Instant::now());
+        trust.attempted = Some(Moment::now());
         drop(trust);
         let keys = self.fetch_keys().await?;
         let mut trust = self.trust.lock().await;
         trust.keys = Some(keys);
-        trust.fetched = Some(Instant::now());
+        trust.fetched = Some(Moment::now());
         Ok(())
     }
     pub(crate) fn new(config: &Config) -> Result<Self> {
@@ -149,9 +164,7 @@ impl Authenticator {
             .filter(|k| !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_graphic()))
             .ok_or(Unauthorized)?;
         let trust = self.trust.lock().await;
-        let fresh = trust
-            .fetched
-            .is_some_and(|t| t.elapsed() < self.oidc.jwks_validity.as_duration());
+        let fresh = trust.fresh();
         let known = trust.keys.as_ref().is_some_and(|k| {
             k.keys
                 .iter()
@@ -162,10 +175,7 @@ impl Authenticator {
             let _ = self.refresh().await;
         }
         let trust = self.trust.lock().await;
-        if !trust
-            .fetched
-            .is_some_and(|t| t.elapsed() < self.oidc.jwks_validity.as_duration())
-        {
+        if !trust.fresh() {
             return Err(AuthorizationUnavailable);
         }
         let keys = trust.keys.clone().ok_or(AuthorizationUnavailable)?;

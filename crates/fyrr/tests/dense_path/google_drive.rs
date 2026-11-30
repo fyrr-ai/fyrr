@@ -578,7 +578,9 @@ async fn google_drive_quarantine_and_permission_read_failure_keeps_rights_on_sto
             json!({"match":{"path":"/files/refused/export$"},"status":403,"reason":"exportSizeLimitExceeded"}),
         )
         .await;
-    let (worker, commit, _root) = fixture(&drive, &format!("{SYNC}\ndocument_max_bytes='64B'"));
+    let (worker, commit, _root) = fixture(&drive, SYNC);
+    let text = std::fs::read_to_string(&worker).unwrap();
+    std::fs::write(&worker, text + "\n[writer]\ndocument_max_bytes='64B'\n").unwrap();
 
     drive.synced(
         &worker,

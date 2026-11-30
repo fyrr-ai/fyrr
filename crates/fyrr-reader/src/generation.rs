@@ -195,7 +195,7 @@ impl PreparationReservation {
             .reader
             .memory_max_bytes
             .as_u64()
-            .saturating_sub(config.reader.memory_headroom_bytes.as_u64())
+            .saturating_sub(fyrr_core::config::READER_MEMORY_HEADROOM.as_u64())
             .saturating_sub(crate::search::AUTHORIZATION_CACHE_MAX_BYTES as u64)
             // A reader that opens namespaces by path (HTTP with API keys) gives
             // each a subject cache of its own; together they are the size of

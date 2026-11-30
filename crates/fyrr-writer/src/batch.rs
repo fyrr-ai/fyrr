@@ -25,9 +25,8 @@ pub struct Limits {
     pub max_rows: u64,
     /// `writer.envelope_max_bytes`, counted across every Arrow buffer.
     pub max_bytes: u64,
-    /// `document_max_bytes`: larger documents would be quarantined.
+    /// `writer.document_max_bytes`: larger documents would be quarantined.
     pub document_max_bytes: u64,
-    pub row_warning: Option<u64>,
     pub row_error: Option<u64>,
     pub retention_days: Option<u32>,
 }
@@ -44,11 +43,7 @@ impl Limits {
                 .min(config.writer.commit.group_max_rows)
                 .min(256),
             max_bytes: config.writer.envelope_max_bytes.as_u64(),
-            document_max_bytes: source
-                .document_max_bytes
-                .unwrap_or(config.writer.document_max_bytes)
-                .as_u64(),
-            row_warning: source.row_warning,
+            document_max_bytes: config.writer.document_max_bytes.as_u64(),
             row_error: source.row_error,
             retention_days: source.retention_days,
         }
@@ -68,8 +63,6 @@ pub struct KindStats {
     pub oversized: u64,
     #[serde(default)]
     pub quarantined: u64,
-    #[serde(default)]
-    pub row_warning: bool,
     pub permission_documents: u64,
     pub container_grants: u64,
     pub users: u64,
@@ -560,7 +553,6 @@ mod tests {
             max_rows: 10,
             max_bytes: 64 << 10,
             document_max_bytes: 20,
-            row_warning: None,
             row_error: None,
             retention_days: None,
         }

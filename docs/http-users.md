@@ -271,9 +271,8 @@ subject bindings return `503 authorization_unavailable`.
 
 The JWKS document may hold at most 16 keys with distinct `kid`s in at most
 256 KiB; usable keys are RSA with 2048–4096-bit moduli and exponent 65537.
-It is fetched without redirects within 3 seconds, at most every
-`jwks_refresh_interval` (5 s, also on an unknown `kid`), and trusted for
-`jwks_validity` (5 minutes); after that, without a successful fetch,
+It is fetched without redirects within 3 seconds, at most every 5 seconds
+(also on an unknown `kid`), and trusted for 5 minutes; after that, without a successful fetch,
 requests get `503 authorization_unavailable`.
 
 ### HTTP boundary
@@ -309,6 +308,6 @@ keys are in [identity](identity.md) and
 [reader settings](reader-writer.md#readerhttp).
 
 A signing key withdrawn by the identity provider remains trusted for up to
-`jwks_validity` after the last successful JWKS fetch. Stale keys fail closed
+5 minutes after the last successful JWKS fetch. Stale keys fail closed
 when refresh fails. Unknown key IDs trigger at most one refresh attempt per
-`jwks_refresh_interval`; an in-flight refresh does not block current keys.
+5 seconds; an in-flight refresh does not block current keys.

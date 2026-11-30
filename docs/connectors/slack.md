@@ -33,7 +33,6 @@ permissions = "sync"                     # or "fixed" with readers = [...]
 [sources.settings]
 token = { env = "FYRR_SLACK_TOKEN" }
 workspace_id = "T0123456789"
-window_gap_seconds = 300                 # messages closer than this form one window
 
 [sources.scope]
 include = ["platform-*", "C0123456789"]  # channel IDs or name globs, at most 64
@@ -46,7 +45,6 @@ include_shared = false                   # Slack Connect / shared channels; fixe
 | Key | Meaning |
 | --- | --- |
 | `settings.token`, `workspace_id` | The user token and the workspace it must belong to. |
-| `settings.window_gap_seconds` | 1–3600; the gap that splits channel messages into windows. |
 | `scope.include`, `exclude` | Channel IDs or simple name globs; names are resolved to IDs every run. At most 64 selected channels per source; use several sources for more. |
 | `scope.channel_types` | `public_channel` and/or `private_channel`. Direct messages are refused in both modes. |
 | `scope.bots` | Include bot messages (also inside threads). |
@@ -55,7 +53,7 @@ include_shared = false                   # Slack Connect / shared channels; fixe
 ## Documents
 
 - A **window** is one document of consecutive non-thread messages in a
-  channel, split where the gap exceeds `window_gap_seconds` or the text
+  channel, split where the gap exceeds 5 minutes or the text
   exceeds 16 KiB, keyed by the first message's timestamp
   (`slack:<workspace>:<channel>:window:<ts>`). Window boundaries are kept in
   the cursor, so edits and deletions never merge or re-key neighbouring

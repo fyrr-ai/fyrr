@@ -11,9 +11,6 @@ class Settings(ConfigModel):
     workspace_id: str = setting(
         description="Expected Slack workspace ID", pattern="^T[A-Z0-9]{2,31}$"
     )
-    window_gap_seconds: int = setting(
-        description="Conversation gap in seconds", default=300, minimum=1, maximum=3600
-    )
     corporate_domains: list[str] = setting(
         description="Operator-verified corporate account domains; empty requires explicit links",
         default_factory=list,

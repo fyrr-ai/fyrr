@@ -4,7 +4,7 @@
 //!
 //! Page texts are `fixture document N`. A standalone page is indexed as its
 //! title above that text, which the fixture's embedding service knows by the
-//! vector of the text itself. The source's `document_max_bytes` is 64 bytes.
+//! vector of the text itself. The writer's `document_max_bytes` is 64 bytes.
 use super::coordination::{committer_host, earlier_release, worker_command, worker_sync};
 use super::incremental::{publish, source_roots};
 use super::*;
@@ -65,7 +65,7 @@ fn fixture(fake: &Fake) -> (PathBuf, PathBuf, FixtureRoot) {
         &config,
         format!(
             "{text}\n[[sources]]\nid='notion'\ntype='notion'\npermissions='fixed'\n\
-             readers=['grp:allow']\ndocument_max_bytes='64B'\n[sources.settings]\n\
+             readers=['grp:allow']\n[sources.settings]\n\
              token={{ env='FYRR_TEST_NOTION_TOKEN' }}\napi_endpoint='{}'\n[sources.scope]\n\
              root_pages=['{}']\n",
             fake.server.endpoint,
@@ -87,7 +87,7 @@ fn fixture(fake: &Fake) -> (PathBuf, PathBuf, FixtureRoot) {
         let text = std::fs::read_to_string(path).unwrap();
         std::fs::write(
             path,
-            format!("{text}\n[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n"),
+            format!("{text}\n[writer]\ndocument_max_bytes='64B'\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n"),
         )
         .unwrap();
     }

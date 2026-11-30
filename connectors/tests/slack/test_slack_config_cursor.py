@@ -16,7 +16,7 @@ def test_slack_timestamps_are_exact_integer_microseconds(bad):
 
 
 def test_slack_cursor_ledger_is_bounded_for_64_channels_over_a_lifetime():
-    cursor = Cursor.decode(None, Scope.parse({"include": ["*"]}), 300)
+    cursor = Cursor.decode(None, Scope.parse({"include": ["*"]}))
     for number in range(64):
         cursor.channels[f"C{number:031}"] = ChannelCursor(
             since=10**18 - 1,
@@ -32,22 +32,22 @@ def test_slack_cursor_ledger_is_bounded_for_64_channels_over_a_lifetime():
         assert (
             sum(len(value["anchors"]) for value in json.loads(encoded)["channels"].values()) <= 64
         )
-        cursor = Cursor.decode(encoded, Scope.parse({"include": ["*"]}), 300)
+        cursor = Cursor.decode(encoded, Scope.parse({"include": ["*"]}))
 
 
 @pytest.mark.parametrize("field", ["since", "windows", "threads", "step", "start"])
 def test_slack_cursor_refuses_principals_in_numeric_state(field):
     scope = Scope.parse({"include": ["*"]})
-    state = Cursor.decode(None, scope, 300)
+    state = Cursor.decode(None, scope)
     state.channels["C001"] = ChannelCursor()
     body = json.loads(state.encode())
     body["channels"]["C001"][field] = "private@example.test"
     with pytest.raises(ValueError, match="cursor_invalid"):
-        Cursor.decode(json.dumps(body), scope, 300)
+        Cursor.decode(json.dumps(body), scope)
 
 
 def test_slack_changing_workspace_resets_discovery_without_reusing_its_frontier():
     scope = Scope.parse({"include": ["*"]})
-    state = Cursor.decode(None, scope, 300, "T001")
+    state = Cursor.decode(None, scope, "T001")
     state.channels["C001"] = ChannelCursor(since=10)
-    assert Cursor.decode(state.encode(), scope, 300, "T002").channels == {}
+    assert Cursor.decode(state.encode(), scope, "T002").channels == {}

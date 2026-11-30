@@ -622,14 +622,13 @@ fn pruning_old_admissions_releases_only_unheld_reservations() {
         "",
     )
     .unwrap();
-    let claim = cache.reserve(&key, 4096, 1).unwrap();
+    let claim = cache.reserve(&key, 4096).unwrap();
     cache.insert(
         key.clone(),
         CachedAdmission {
             _cache_claim: claim,
             admission: Arc::new(Admission::nothing()),
         },
-        1,
     );
     let cached = cache.get(&key).unwrap();
     // An entry owns no generation memory: the old generation's reservation
@@ -674,7 +673,7 @@ fn cache_hits_share_one_immutable_admission() {
         ..Admission::nothing()
     });
     let claim = cache
-        .reserve(&key, key.memory_bound() + admission.memory_bound(), 4)
+        .reserve(&key, key.memory_bound() + admission.memory_bound())
         .unwrap();
     cache.insert(
         key.clone(),
@@ -682,7 +681,6 @@ fn cache_hits_share_one_immutable_admission() {
             _cache_claim: claim,
             admission: admission.clone(),
         },
-        4,
     );
     let first = cache.get(&key).unwrap().admission.clone();
     let second = cache.get(&key).unwrap().admission.clone();
@@ -708,14 +706,13 @@ fn broad_admission_beyond_the_old_row_floor_is_charged_by_size_and_cached() {
     assert!(allowed * 32 > AUTHORIZATION_CACHE_MAX_BYTES);
     let incoming = key.memory_bound() + admission.memory_bound();
     assert!(incoming < 64 * 1024, "{incoming}");
-    let claim = cache.reserve(&key, incoming, 1).unwrap();
+    let claim = cache.reserve(&key, incoming).unwrap();
     cache.insert(
         key.clone(),
         CachedAdmission {
             _cache_claim: claim,
             admission,
         },
-        1,
     );
     let hit = cache.get(&key).unwrap();
     assert_eq!(hit.admission.eligible.max_len(), Some(allowed as u64));

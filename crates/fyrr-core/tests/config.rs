@@ -427,6 +427,12 @@ fn cross_field_rules_are_enforced() {
         "reader.instructions",
     );
     assert_error("[reader]\nfts_search_chunk = 0", "reader.fts_search_chunk");
+    // The 128 MiB headroom is part of the budget.
+    assert_error(
+        "[reader]\nmemory_max_bytes = \"128MiB\"",
+        "reader.memory_max_bytes",
+    );
+    assert!(errors_with("[reader]\nmemory_max_bytes = \"129MiB\"").is_empty());
     assert_error(
         "[reader]\nfts_search_chunk = 1025",
         "reader.fts_search_chunk",
@@ -463,10 +469,6 @@ fn cross_field_rules_are_enforced() {
         "writer.commit.lease_ttl",
     );
     assert_error(
-        "[[sources]]\nid = \"a\"\ntype = \"jira\"\ndocument_max_bytes = \"1GiB\"\n[sources.intervals]\npermissions = \"1h\"",
-        "sources[0].document_max_bytes",
-    );
-    assert_error(
         "[[sources]]\nid = \"a\"\ntype = \"local-files\"\npermissions = \"fixed\"",
         "sources[0].readers",
     );
@@ -493,10 +495,6 @@ fn cross_field_rules_are_enforced() {
     assert_error(
         "[[sources]]\nid = \"a\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"30m\"\n[[sources]]\nid = \"a\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"30m\"",
         "sources[1].id",
-    );
-    assert_error(
-        "[[sources]]\nid = \"a\"\ntype = \"jira\"\nrow_warning = 10\nrow_error = 10\n[sources.intervals]\npermissions = \"30m\"",
-        "sources[0].row_warning",
     );
     let synced = with_identity("encryption_key = { env = \"FYRR_ENCRYPTION_KEY\" }");
     assert_eq!(

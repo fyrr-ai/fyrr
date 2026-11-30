@@ -12,6 +12,14 @@ use std::{
     time::Duration,
 };
 
+/// How long the reader trusts fetched keys, and the least time between two fetches.
+const JWKS_VALIDITY: Duration = Duration::from_secs(300);
+const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+fn advance(time: Duration) {
+    fyrr_core::clock::advance(time).unwrap();
+}
+
 pub(super) struct Issuer {
     pub(super) url: String,
     key: PathBuf,
@@ -94,7 +102,7 @@ impl Issuer {
             header[k] = v.clone();
         }
         let now = fyrr_core::clock::now().timestamp();
-        let mut claims = json!({"iss":self.url,"aud":"fyrr-http-test","scope":"fyrr:read","sub":subject,"iat":now,"nbf":now-1,"exp":now+600});
+        let mut claims = json!({"iss":self.url,"aud":"fyrr-http-test","scope":"fyrr:read","sub":subject,"iat":now,"nbf":now-1,"exp":now+86400});
         for (k, v) in patch.as_object().unwrap() {
             claims[k] = v.clone();
         }
@@ -161,26 +169,14 @@ impl Reader {
         user_limit: u32,
         group_limit: u32,
     ) -> Self {
-        Self::start_configured(
-            config,
-            root,
-            issuer,
-            user_limit,
-            group_limit,
-            2,
-            false,
-            true,
-        )
-        .await
+        Self::start_configured(config, root, issuer, user_limit, group_limit, false, true).await
     }
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_configured(
         config: &Path,
         root: &Path,
         issuer: &Issuer,
         user_limit: u32,
         group_limit: u32,
-        capacity: usize,
         keycloak: bool,
         operator: bool,
     ) -> Self {
@@ -190,7 +186,7 @@ impl Reader {
             ""
         };
         Self::start_appended(config, root, |address, base| {
-            format!("\n[identity.oidc]\nissuer='{}'\naudience='fyrr-http-test'\njwks_url='{}/jwks'\njwks_validity='1s'\njwks_refresh_interval='100ms'\nkeycloak={keycloak}\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n{operator}authorization_cache_subjects={capacity}\nuser_requests_per_minute={user_limit}\ngroup_requests_per_minute={group_limit}\n",issuer.url,issuer.url)
+            format!("\n[identity.oidc]\nissuer='{}'\naudience='fyrr-http-test'\njwks_url='{}/jwks'\nkeycloak={keycloak}\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n{operator}user_requests_per_minute={user_limit}\ngroup_requests_per_minute={group_limit}\n",issuer.url,issuer.url)
         })
         .await
     }
@@ -853,7 +849,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         legitimate.await.unwrap()["structuredContent"]["code"],
         "cancelled"
     );
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    advance(JWKS_VALIDITY);
     *issuer.state.lock().unwrap() = (408, issuer.jwks.clone());
     let before = issuer.requests.load(Ordering::SeqCst);
     assert_eq!(flood_reader.client.post(format!("{}/mcp", flood_reader.base))
@@ -872,7 +868,17 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     // Expired trust forces a slow refresh; concurrent requests fail closed
     // immediately without doing authorization or tool work.
     let mut auth_reader = Reader::start(&config, &root, &issuer, 1000, 1000).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let checked = completed_heads.load(Ordering::SeqCst);
+    advance(JWKS_VALIDITY);
+    // The version check that the advance makes due reads the head; let it end
+    // before the reads below are counted.
+    let started = std::time::Instant::now();
+    while completed_heads.load(Ordering::SeqCst) == checked
+        || active_heads.load(Ordering::SeqCst) != 0
+    {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     *issuer.state.lock().unwrap() = (408, issuer.jwks.clone());
     let before = issuer.requests.load(Ordering::SeqCst);
     let client = auth_reader.client.clone();
@@ -1196,7 +1202,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
             .status(),
         200
     );
-    tokio::time::sleep(Duration::from_millis(110)).await;
+    advance(JWKS_REFRESH_INTERVAL);
     let unknown = issuer.token("subject-0", json!({}), json!({"kid":"unknown"}));
     let before = issuer.requests.load(Ordering::SeqCst);
     let misses = futures::future::join_all(
@@ -1210,7 +1216,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         "single-flight refresh"
     );
     // A slow unknown-kid refresh must not block a still-trusted key.
-    tokio::time::sleep(Duration::from_millis(110)).await;
+    advance(JWKS_REFRESH_INTERVAL);
     *issuer.state.lock().unwrap() = (408, issuer.jwks.clone());
     let before = issuer.requests.load(Ordering::SeqCst);
     let refresh = reader.rpc(&unknown, 900, "tools/list", json!({}));
@@ -1228,9 +1234,10 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
             200
         );
         assert!(started.elapsed() < Duration::from_millis(500));
+        advance(JWKS_VALIDITY);
     };
     let (miss, ()) = tokio::join!(refresh, current);
-    // The initiating request outlives the one-second trust validity.
+    // The initiating request outlives the trust validity.
     assert_eq!(miss.status(), 503);
     assert_eq!(issuer.requests.load(Ordering::SeqCst) - before, 1);
     *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
@@ -1238,7 +1245,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     let mut rotated = issuer.jwks.clone();
     rotated["keys"][0]["kid"] = json!("rotated");
     *issuer.state.lock().unwrap() = (200, rotated);
-    tokio::time::sleep(Duration::from_millis(110)).await;
+    advance(JWKS_REFRESH_INTERVAL);
     let rotated_token = issuer.token("subject-0", json!({}), json!({"kid":"rotated"}));
     assert_eq!(
         reader
@@ -1255,7 +1262,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         401
     );
     *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
-    tokio::time::sleep(Duration::from_millis(110)).await;
+    advance(JWKS_REFRESH_INTERVAL);
     assert_eq!(
         reader
             .rpc(&tokens[0], 2, "tools/list", json!({}))
@@ -1282,7 +1289,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         (json!({"keys":[],"padding":"x".repeat(256*1024)}), 503),
     ] {
         *issuer.state.lock().unwrap() = (200, jwks);
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        advance(JWKS_VALIDITY);
         assert_eq!(
             reader
                 .rpc(&tokens[0], 2, "tools/list", json!({}))
@@ -1292,7 +1299,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         );
     }
     *issuer.state.lock().unwrap() = (302, issuer.jwks.clone());
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    advance(JWKS_VALIDITY);
     let before = issuer.requests.load(Ordering::SeqCst);
     assert_eq!(
         reader
@@ -1307,7 +1314,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         "no JWKS redirects"
     );
     *issuer.state.lock().unwrap() = (408, issuer.jwks.clone());
-    tokio::time::sleep(Duration::from_millis(110)).await;
+    advance(JWKS_REFRESH_INTERVAL);
     let started = std::time::Instant::now();
     assert_eq!(
         reader
@@ -1321,7 +1328,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         "bounded JWKS timeout"
     );
     *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
-    tokio::time::sleep(Duration::from_millis(110)).await;
+    advance(JWKS_REFRESH_INTERVAL);
     let unmapped = issuer.token("unmapped", json!({}), json!({}));
     assert_eq!(
         reader
@@ -1567,9 +1574,9 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
             .await["structuredContent"]["documents"],
         json!([])
     );
-    // A trust outage after the configured key lifetime refuses old keys.
+    // A trust outage after the key lifetime refuses old keys.
     *issuer.state.lock().unwrap() = (503, json!({}));
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    advance(JWKS_VALIDITY);
     assert_eq!(
         reader
             .rpc(&tokens[1], 11, "tools/list", json!({}))
@@ -1578,7 +1585,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         503
     );
     *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
-    tokio::time::sleep(Duration::from_millis(110)).await;
+    advance(JWKS_REFRESH_INTERVAL);
     assert_eq!(
         reader
             .rpc(&tokens[1], 12, "tools/list", json!({}))
@@ -1644,7 +1651,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     group_limited.stop().await;
     // Without an operator credential the refresh route does not exist.
     let mut keycloak =
-        Reader::start_configured(&worker, &root, &issuer, 1000, 1000, 2, true, false).await;
+        Reader::start_configured(&worker, &root, &issuer, 1000, 1000, true, false).await;
     assert_eq!(
         keycloak
             .client

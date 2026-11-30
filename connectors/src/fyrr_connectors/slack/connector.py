@@ -50,9 +50,7 @@ class Slack(Connector[Settings, Scope]):
         assert isinstance(self.settings, Settings) and isinstance(self.scope, Scope)
         if self.scope.include_shared and self.context.permissions != "fixed":
             raise ValueError("slack_shared_requires_fixed")
-        self.state = Cursor.decode(
-            cursor, self.scope, self.settings.window_gap_seconds, self.settings.workspace_id
-        )
+        self.state = Cursor.decode(cursor, self.scope, self.settings.workspace_id)
         self.known: dict[str, str] = {}
         if self.context.next_revisions:
             while page := self.context.next_revisions():
@@ -199,7 +197,7 @@ class Slack(Connector[Settings, Scope]):
             end = known_windows[position + 1] - 1 if position + 1 < len(known_windows) else frontier
             payloads.update(history(self.client, channel, stamp, end))
         messages = self._messages(payloads, known_threads)
-        windows = build(messages, anchors, self.settings.window_gap_seconds)
+        windows = build(messages, anchors)
         changes = [self._change(channel, "window", item.start, item.messages) for item in windows]
         # Tracked empty windows can be deleted authoritatively. Beyond the ledger
         # cap, a lost first timestamp is re-keyed and its orphan waits for listing.
@@ -367,9 +365,7 @@ class Slack(Connector[Settings, Scope]):
         payloads = history(self.client, channel, 0, latest)
         known_threads = set(self._refs(channel, "thread"))
         messages = self._messages(payloads, known_threads)
-        windows = build(
-            messages, [WindowAnchor(*a) for a in state.anchors], self.settings.window_gap_seconds
-        )
+        windows = build(messages, [WindowAnchor(*a) for a in state.anchors])
         roots = {
             root(self.identity.workspace, channel.id, "window", item.start) for item in windows
         }

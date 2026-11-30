@@ -83,7 +83,6 @@ const MODEL_MAX_BYTES: u64 = 512;
 const PREFIX_MAX_BYTES: u64 = 4096;
 const INPUT_TYPE_MAX_BYTES: u64 = 128;
 const URL_MAX_BYTES: u64 = 2048;
-const AUTHORIZATION_CACHE_SUBJECTS_MAX: u64 = 1024;
 const CONCURRENCY_MAX: u64 = 16;
 const FILTER_COUNT_MAX_ROWS: u64 = 10_000_000;
 const NPROBES_MAX: u64 = 65536;
@@ -115,6 +114,9 @@ pub const LANCE_UNREFERENCED_RETENTION: ConfigDuration = ConfigDuration::from_da
 pub const ENVELOPE_AGE_MARGIN: ConfigDuration = ConfigDuration::from_days(1);
 /// The maximum MCP request deadline; the version grace must exceed it.
 pub const MAX_REQUEST_DEADLINE: ConfigDuration = ConfigDuration::from_secs(300);
+/// The part of `reader.memory_max_bytes` generation preparation leaves unused
+/// for requests and allocator overhead.
+pub const READER_MEMORY_HEADROOM: ByteSize = ByteSize::mib(128);
 /// Providers whose sources expose no permissions to read, so their
 /// connections always use fixed readers.
 pub const FIXED_ONLY_PROVIDERS: [&str; 2] = ["local-files", "notion"];
@@ -536,10 +538,6 @@ pub struct OidcConfig {
     /// `keycloak = true` it defaults to `<issuer>/protocol/openid-connect/certs`.
     #[serde(default)]
     pub jwks_url: String,
-    #[serde(default = "default_jwks_validity")]
-    pub jwks_validity: ConfigDuration,
-    #[serde(default = "default_jwks_refresh")]
-    pub jwks_refresh_interval: ConfigDuration,
     #[serde(default = "default_mcp_scope")]
     pub scope: String,
     /// Accept Keycloak's `JWT`/`Bearer` access-token profile. Defaults to
@@ -554,17 +552,8 @@ pub struct OidcConfig {
     pub audience: String,
 }
 
-fn default_jwks_validity() -> ConfigDuration {
-    ConfigDuration::from_secs(300)
-}
-fn default_jwks_refresh() -> ConfigDuration {
-    ConfigDuration::from_secs(5)
-}
 fn default_mcp_scope() -> String {
     "fyrr:read".into()
-}
-fn default_cache_subjects() -> usize {
-    64
 }
 fn default_requests_per_minute() -> u32 {
     120
@@ -580,9 +569,6 @@ pub struct HttpConfig {
     /// Bearer credential of `POST /admin/refresh`; absent, the route is not served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_credential: Option<SecretRef>,
-    #[serde(default = "default_cache_subjects")]
-    #[schemars(range(min = 1, max = AUTHORIZATION_CACHE_SUBJECTS_MAX))]
-    pub authorization_cache_subjects: usize,
     #[serde(default = "default_requests_per_minute")]
     #[schemars(range(min = 1))]
     pub user_requests_per_minute: u32,
@@ -633,12 +619,10 @@ pub struct ReaderConfig {
     /// Disk limit for the read-through mirror.
     #[serde(default = "default_mirror_bytes")]
     pub mirror_max_bytes: u64,
-    /// Reader memory envelope used for native caches and generation reservations.
+    /// Reader memory envelope used for native caches and generation reservations;
+    /// 128 MiB of it stay unused.
     #[serde(default = "default_reader_memory")]
     pub memory_max_bytes: ByteSize,
-    /// Space left unused by generation preparation for requests and allocator overhead.
-    #[serde(default = "default_reader_headroom")]
-    pub memory_headroom_bytes: ByteSize,
     /// How often the reader reads the serving head for a new publication.
     #[serde(default = "default_version_check_interval")]
     pub version_check_interval: ConfigDuration,
@@ -855,11 +839,6 @@ pub struct SourceConfig {
     pub readers: Vec<String>,
     #[serde(default)]
     pub intervals: SourceIntervals,
-    /// Overrides `writer.document_max_bytes`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub document_max_bytes: Option<ByteSize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub row_warning: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_error: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1703,9 +1682,6 @@ fn default_nprobes() -> usize {
 }
 fn default_reader_memory() -> ByteSize {
     ByteSize::mib(2304)
-}
-fn default_reader_headroom() -> ByteSize {
-    ByteSize::mib(128)
 }
 fn default_mirror_bytes() -> u64 {
     8 * 1024 * 1024 * 1024

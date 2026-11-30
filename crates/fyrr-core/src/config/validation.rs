@@ -175,8 +175,6 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
         if http.listen.parse::<std::net::SocketAddr>().is_err()
             || http.public_url.is_empty()
             || http.public_url.len() as u64 > URL_MAX_BYTES
-            || http.authorization_cache_subjects == 0
-            || http.authorization_cache_subjects as u64 > AUTHORIZATION_CACHE_SUBJECTS_MAX
             || http.user_requests_per_minute == 0
             || http.group_requests_per_minute == 0
         {
@@ -193,10 +191,7 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
                     .all(|b| b.is_ascii_alphanumeric() || b":._-/".contains(&b))
                 || oidc.issuer.len() as u64 > URL_MAX_BYTES
                 || oidc.audience.is_empty()
-                || oidc.audience.len() as u64 > URL_MAX_BYTES
-                || oidc.jwks_validity.as_duration() < std::time::Duration::from_secs(1)
-                || oidc.jwks_validity.as_duration() > std::time::Duration::from_secs(300)
-                || oidc.jwks_refresh_interval.as_duration() < std::time::Duration::from_millis(100))
+                || oidc.audience.len() as u64 > URL_MAX_BYTES)
         {
             error(
                 "identity.oidc",
@@ -537,12 +532,10 @@ fn reader(config: &Config, error: &mut impl FnMut(&str, String)) {
             format!("must contain at most {INSTRUCTIONS_MAX_CHARS} characters"),
         );
     }
-    if config.reader.memory_max_bytes.as_u64() == 0
-        || config.reader.memory_headroom_bytes >= config.reader.memory_max_bytes
-    {
+    if config.reader.memory_max_bytes <= READER_MEMORY_HEADROOM {
         error(
-            "reader.memory_headroom_bytes",
-            "must be smaller than nonzero reader.memory_max_bytes".into(),
+            "reader.memory_max_bytes",
+            format!("must exceed {READER_MEMORY_HEADROOM}"),
         );
     }
 }
@@ -836,19 +829,6 @@ fn sources(config: &Config, error: &mut impl FnMut(&str, String)) {
             if interval.as_millis() == 0 {
                 error(&at(field), "must be greater than zero".into());
             }
-        }
-        if let Some(limit) = source.document_max_bytes
-            && writer.envelope_max_bytes <= limit
-        {
-            error(
-                &at("document_max_bytes"),
-                "writer.envelope_max_bytes must exceed it: a document never spans envelopes".into(),
-            );
-        }
-        if let (Some(warning), Some(limit)) = (source.row_warning, source.row_error)
-            && warning >= limit
-        {
-            error(&at("row_warning"), "must be below row_error".into());
         }
         for (table, value) in [("scope", &source.scope), ("settings", &source.settings)] {
             let mut inline = Vec::new();

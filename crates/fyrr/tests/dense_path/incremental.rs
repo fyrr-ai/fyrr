@@ -374,7 +374,7 @@ pub(super) fn fixture_host_at(
             "stdio_user = \"fixture-subject\"",
             "stdio_user = \"fixture@example.test\"",
         );
-    std::fs::write(&config, format!("{text}\n[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\ndocument_max_bytes='64B'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n", root.join("input.json").display())).unwrap();
+    std::fs::write(&config, format!("{text}\n[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n", root.join("input.json").display())).unwrap();
     input(&root, json!({"epoch":0}));
     super::coordination::command(&config, &["writer", "namespace", "create"]);
     worker_sync(&config, &["allowed", "denied", "--full"]);
@@ -741,7 +741,7 @@ async fn incremental_status_names_a_lost_cursor_of_an_unlisted_source_on_storage
     // The committer's configuration does not list `incremental`.
     let text = std::fs::read_to_string(&commit).unwrap();
     let block = format!(
-        "[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\ndocument_max_bytes='64B'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n",
+        "[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n",
         root.join("input.json").display()
     );
     assert!(text.contains(&block));
@@ -935,7 +935,7 @@ async fn incremental_an_unreadable_removal_holds_its_source_beside_a_retired_one
     publish_initial(&worker, &commit, &root);
     let text = std::fs::read_to_string(&commit).unwrap();
     let block = format!(
-        "[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\ndocument_max_bytes='64B'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n",
+        "[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n",
         root.join("input.json").display()
     );
     assert!(text.contains(&block));
@@ -1317,13 +1317,10 @@ async fn incremental_sub_envelope_cursor_recovery_and_atomic_chunk_groups_on_sto
         worker_sync(&worker, &["incremental", "--kind", "content"]);
         publish(&commit);
         for config in [&worker, &commit] {
-            let text = std::fs::read_to_string(config)
-                .unwrap()
-                .replace("document_max_bytes='64B'", "document_max_bytes='64KiB'")
-                .replace(
-                    "[reader]",
-                    "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]",
-                );
+            let text = std::fs::read_to_string(config).unwrap().replace(
+                "[reader]",
+                "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]",
+            );
             std::fs::write(config, text).unwrap();
         }
         let text = "A".repeat(16384) + &"B".repeat(1000);
@@ -2724,12 +2721,6 @@ async fn incremental_permission_read_over_the_roots_of_an_envelope_publishes_who
     {
         root.embedding.insert_both(chunk, vector.clone());
     }
-    for config in [&worker, &commit] {
-        let text = std::fs::read_to_string(config)
-            .unwrap()
-            .replace("document_max_bytes='64B'", "document_max_bytes='64KiB'");
-        std::fs::write(config, text).unwrap();
-    }
     input(
         &root,
         json!({"epoch":1,"content":[[doc("a","r1",&text),doc("b","r1",&text),doc("c","r1",&long)]],
@@ -2990,7 +2981,7 @@ async fn incremental_permission_read_over_the_bytes_of_a_group_publishes_whole_o
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_permission_read_whose_rewritten_rows_are_over_a_group_publishes_in_steps_on_storage()
  {
-    let (worker, commit, root) = published_large_rows(150_000, "192KiB").await;
+    let (worker, commit, root) = published_large_rows(150_000).await;
     assert!(!row_readers(&rows(&worker).await, "a").is_empty());
     for config in [&worker, &commit] {
         let config_text = std::fs::read_to_string(config).unwrap().replace(
@@ -3030,7 +3021,6 @@ async fn incremental_a_replacement_of_a_root_over_a_group_publishes_in_steps_on_
 fn large_documents(config: &Path) {
     let text = std::fs::read_to_string(config)
         .unwrap()
-        .replace("document_max_bytes='64B'", "document_max_bytes='512KiB'")
         .replace(
             "[reader]",
             "[writer]\ndocument_max_bytes='512KiB'\nenvelope_max_bytes='1MiB'\n[writer.commit]\ngroup_max_bytes='1MiB'\n[reader]",
@@ -3092,21 +3082,14 @@ fn revisions(batch: &arrow_array::RecordBatch, root: &str) -> Vec<String> {
 }
 
 /// A source of `a` and `b`, one row of `chars` characters each, read by
-/// `grp:group`, published once, its documents up to `document_max`.
-async fn published_large_rows(chars: usize, document_max: &str) -> (PathBuf, PathBuf, FixtureRoot) {
+/// `grp:group`, published once.
+async fn published_large_rows(chars: usize) -> (PathBuf, PathBuf, FixtureRoot) {
     let (worker, commit, root) = fixture();
     let vector = root.embedding.vector("fixture query");
     for c in ["A", "B"] {
         for chunk in fyrr_writer::chunk::chunks(&c.repeat(chars)) {
             root.embedding.insert_both(chunk, vector.clone());
         }
-    }
-    for config in [&worker, &commit] {
-        let text = std::fs::read_to_string(config).unwrap().replace(
-            "document_max_bytes='64B'",
-            &format!("document_max_bytes='{document_max}'"),
-        );
-        std::fs::write(config, text).unwrap();
     }
     input(
         &root,
@@ -3138,7 +3121,7 @@ async fn published_large_rows(chars: usize, document_max: &str) -> (PathBuf, Pat
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_root_named_twice_in_a_split_read_publishes_with_its_revocation_on_storage() {
-    let (worker, commit, root) = published_large_rows(3000, "8KiB").await;
+    let (worker, commit, root) = published_large_rows(3000).await;
     let granted = row_readers(&rows(&worker).await, "a");
     assert!(!granted.is_empty());
     equal_limits(&[&worker, &commit], "256KiB");
@@ -3185,7 +3168,6 @@ async fn incremental_the_first_publication_writes_the_rows_of_a_permission_read_
     for config in [&worker, &commit] {
         let text = std::fs::read_to_string(config)
             .unwrap()
-            .replace("document_max_bytes='64B'", "document_max_bytes='192KiB'")
             .replace(
                 "[reader]",
                 "[writer]\ndocument_max_bytes='192KiB'\nenvelope_max_bytes='256KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",

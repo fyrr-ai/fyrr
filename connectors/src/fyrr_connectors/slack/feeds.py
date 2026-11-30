@@ -11,6 +11,7 @@ from .client import ApiError
 
 PER_CHANNEL_ANCHORS = 8
 TOTAL_ANCHORS = 64
+WINDOW_GAP_SECONDS = 300
 TARGET = 12 * 3600 * 1_000_000
 
 
@@ -117,9 +118,9 @@ class Cursor:
     channels: dict[str, ChannelCursor] = field(default_factory=dict)
 
     @classmethod
-    def decode(cls, text, scope, gap, workspace=""):
+    def decode(cls, text, scope, workspace=""):
         fingerprint = hashlib.sha256(
-            json.dumps([asdict(scope), gap, workspace], sort_keys=True).encode()
+            json.dumps([asdict(scope), WINDOW_GAP_SECONDS, workspace], sort_keys=True).encode()
         ).hexdigest()
         result = cls(fingerprint)
         if text is None:

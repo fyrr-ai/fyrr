@@ -49,8 +49,7 @@ jwks_url = "https://issuer.example.com/jwks"
 [reader]
 mirror_path = "/tmp/fyrr-mirror"
 mirror_max_bytes = 402653184
-memory_max_bytes = "768MiB"
-memory_headroom_bytes = "64MiB"
+memory_max_bytes = "832MiB"
 concurrency = 1
 max_response_bytes = 1048576
 [reader.http]

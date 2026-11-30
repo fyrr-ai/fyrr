@@ -273,10 +273,7 @@ async fn roles_are_isolated_without_oidc() {
     // Keys and no identity provider at all.
     deployment.without_directory();
     // A document larger than one fetch page (64 KiB), readable by usr:u1. The
-    // fixture caps documents at 64 bytes and knows no vector for new text.
-    for text in [&mut deployment.base_worker, &mut deployment.base_commit] {
-        *text = text.replace("document_max_bytes='64B'", "document_max_bytes='1MiB'");
-    }
+    // fixture knows no vector for new text.
     std::fs::write(&deployment.worker, &deployment.base_worker).unwrap();
     std::fs::write(&deployment.commit, &deployment.base_commit).unwrap();
     let big = format!("{}-big", deployment.namespace);
@@ -1174,7 +1171,7 @@ async fn namespaces_opened_by_path_stay_inside_the_memory_budget() {
     let log = probe.stderr_text();
     probe.stop().await;
     let held = accounting(&log, "reserved_bytes");
-    // The pool is the budget less the headroom (128 MiB by default), the
+    // The pool is the budget less the headroom (128 MiB), the
     // subject cache (128 MiB), the caches of the namespaces opened by path
     // (128 MiB) and the resident memory at start.
     let resident =

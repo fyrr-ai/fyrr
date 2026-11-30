@@ -15,7 +15,7 @@ impl Preparation<'_> {
     ) -> Result<RowBudget> {
         let paths = &pending.paths;
         let store = &pending.store;
-        let limited = self.source.row_warning.is_some() || self.source.row_error.is_some();
+        let limited = self.source.row_error.is_some();
         let mut source_rows = if limited {
             if let Some(ds) = dataset.as_deref() {
                 self.rt.block_on(ds.count_rows(Some(format!(
@@ -170,8 +170,7 @@ impl Preparation<'_> {
             if change.expected_prior_revision.is_none() {
                 change.expected_prior_revision = known.get(&change.root_id).map(|(r, _)| r.clone());
             }
-            if budget.limited && crate::prepare::quarantine_reason(config, source, change).is_none()
-            {
+            if budget.limited && crate::prepare::quarantine_reason(config, change).is_none() {
                 let rows = change
                     .sections
                     .iter()
@@ -190,7 +189,6 @@ impl Preparation<'_> {
                 if source.row_error.is_some_and(|max| projected > max) {
                     return Err(WriterError::SourceRowLimit);
                 }
-                stats.row_warning |= source.row_warning.is_some_and(|max| projected > max);
                 budget.known_counts.insert(change.root_id.clone(), rows);
                 budget.source_rows = projected;
             }

@@ -214,7 +214,7 @@ async fn identity_http_metrics_listener_counts_requests_without_identity_on_stor
     let metrics = reserve.local_addr().unwrap();
     drop(reserve);
     let reader = Reader::start_appended(&worker, &root, |address, base| {
-        format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\njwks_validity='1s'\njwks_refresh_interval='100ms'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\n", issuer.url)
+        format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\n", issuer.url)
     })
     .await;
     let token = issuer.token("subject-0", json!({}), json!({}));
