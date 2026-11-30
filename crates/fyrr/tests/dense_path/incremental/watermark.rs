@@ -942,9 +942,10 @@ async fn incremental_receipts_inside_and_outside_the_kept_history_on_storage() {
     );
 }
 
-/// What a worker of a purged source puts late goes with its data files, also what is
-/// at or below the watermark: a dead one, or one that was refused and replaced. The
-/// files that a kept version names stay until it goes.
+/// A purge deletes the data files of what waits and of what was refused and replaced,
+/// also when it is cut at any delete and run again. What a worker of the source puts
+/// late goes with its data files, also what is at or below the watermark: a dead one,
+/// or one that was refused. The files that a kept version names stay until it goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_purge_deletes_the_files_no_kept_version_names_on_storage() {
@@ -959,12 +960,14 @@ async fn incremental_a_purge_deletes_the_files_no_kept_version_names_on_storage(
     read(&worker, &root, 4, SyncKind::Content).await;
     publish(&commit);
     assert_eq!(open(&commit).await, [""; 0]);
+    let waits = read(&worker, &root, 5, SyncKind::Content).await.id;
     let of = |log: &[(object_store::path::Path, PreparedEnvelope)], id: &str| {
         let found = log.iter().find(|(_, e)| e.envelope_id == id);
         found.unwrap().1.clone()
     };
     let log = envelopes(&worker).await;
     let (taken, rejected) = (of(&log, &applied), of(&log, &refused));
+    let waits = of(&log, &waits);
     let loaded = fyrr_core::config::load(&commit).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let data = |name: &str| object_store::path::Path::from(format!("{ns}/dataset.lance/{name}"));
@@ -972,10 +975,39 @@ async fn incremental_a_purge_deletes_the_files_no_kept_version_names_on_storage(
         EnvelopePayload::Content(payload) => payload.fragments[0].files[0].path.clone(),
         _ => unreachable!(),
     };
-    command(
-        &commit,
-        &["writer", "source", "purge", "incremental", "--confirm"],
-    );
+    for envelope in [&taken, &rejected, &waits] {
+        store.head(&data(&file(envelope))).await.unwrap();
+    }
+    let purge = ["writer", "source", "purge", "incremental", "--confirm"];
+    let mut cuts = 0;
+    for deletes in 0.. {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        let hook: crate::dense_path::corrections::BoundaryHook =
+            std::sync::Arc::new(move |request, _, after| {
+                !after
+                    && request.starts_with("DELETE ")
+                    && count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= deletes
+            });
+        let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
+            std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hook,
+        );
+        let config = crate::dense_path::corrections::proxied(&commit, &endpoint);
+        let output = host_command(&config).args(purge).output().unwrap();
+        drop(proxy);
+        fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
+        if output.status.success() {
+            break;
+        }
+        cuts += 1;
+    }
+    assert!(cuts > 3, "{cuts} deletes of a purge");
+    for envelope in [&rejected, &waits] {
+        let name = file(envelope);
+        assert!(store.head(&data(&name)).await.is_err(), "{name} is left");
+    }
     let kept = file(&taken);
     store.head(&data(&kept)).await.unwrap();
     // Each with a data file of its own, but for the one that was applied.

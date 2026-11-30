@@ -23,7 +23,7 @@ mod callbacks;
 mod content;
 mod revisions;
 mod state;
-pub(super) use state::CommandEvidence;
+pub(super) use state::CommandCache;
 pub(crate) use state::served_identity;
 
 struct Preparation<'a> {
@@ -43,7 +43,7 @@ pub(super) fn prepared_kind(
     full: bool,
     due: bool,
     permission_stream: bool,
-    evidence: &mut CommandEvidence,
+    cache: &mut CommandCache,
     credentials: &Credentials,
 ) -> Result<serde_json::Value> {
     let rt = Arc::new(tokio::runtime::Runtime::new().map_err(|_| WriterError::RuntimeUnavailable)?);
@@ -73,7 +73,7 @@ pub(super) fn prepared_kind(
     rt.block_on(crate::commit::ensure_writable(&config, kind))?;
     // A kind that is not due takes no lease and lists no envelopes: the head
     // and its cursor, which are read, show it. The lease decides the rest.
-    if due && let Some(next) = state::idle_until(&config, &source, kind, &rt, evidence)? {
+    if due && let Some(next) = state::idle_until(&config, &source, kind, &rt, cache)? {
         return Ok(scheduled(
             default_report(ReportDefaults::NotDue(kind)),
             Some(next),
@@ -93,7 +93,7 @@ pub(super) fn prepared_kind(
         let head = rt
             .block_on(fyrr_reader::storage::optional_head(&config))?
             .ok_or(WriterError::NamespaceUnavailable)?;
-        let mut pending = preparation.scan(evidence, &head)?;
+        let mut pending = preparation.scan(cache, &head)?;
         let dataset = if head.content.is_some() {
             Some(Arc::new(
                 // Its runtime ends with this kind: no session is shared.

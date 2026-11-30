@@ -444,9 +444,8 @@ pub(super) async fn source_roots(config: &Path, source: &str) -> Vec<String> {
 }
 pub(super) async fn envelopes(config: &Path) -> Vec<(object_store::path::Path, PreparedEnvelope)> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (head, _) = publication(config).await;
     let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let (paths, _) = fyrr_writer::commit::envelope_paths(&loaded.config, &head)
+    let paths = fyrr_writer::commit::envelope_paths(&loaded.config)
         .await
         .unwrap();
     let mut out = Vec::new();
@@ -2326,10 +2325,9 @@ async fn incremental_delta_genesis_undeclared_row_rejected_on_storage() {
         .await
         .unwrap()
         .unwrap();
-    let paths = fyrr_writer::commit::envelope_paths(&loaded.config, &head)
+    let paths = fyrr_writer::commit::envelope_paths(&loaded.config)
         .await
-        .unwrap()
-        .0;
+        .unwrap();
     for path in paths {
         let mut envelope: PreparedEnvelope =
             fyrr_reader::storage::read_contract(store.as_ref(), &path)

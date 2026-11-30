@@ -50,13 +50,13 @@ pub async fn pending(config: &Config, head: &ServingHead) -> Result<Vec<Prepared
 }
 
 /// The envelopes the authorization drain of one `writer maintain` need not
-/// read again, by path, with the metadata the listing showed: resolved ones
+/// read again, by path, with the metadata the listing showed: taken ones
 /// and those of a kind it does not take.
 pub(crate) type Drained = BTreeMap<Path, object_store::ObjectMeta>;
 
 /// [`pending`], with the policy of `head` when the caller has read it; with
 /// `drained`, an object the listing shows as `drained` holds it is not read, and
-/// what it reads that is resolved or not of an authorization kind goes into
+/// what it reads that is taken or not of an authorization kind goes into
 /// `drained`.
 async fn pending_of(
     config: &Config,
@@ -87,7 +87,7 @@ async fn pending_of(
         if envelope.namespace != config.namespace.name {
             return Err(WriterError::EnvelopeNamespaceInvalid);
         }
-        // One stored under another name is resolved by the ID it holds.
+        // One stored under another name is taken by the ID it holds.
         let waits = !known.contains(&envelope.envelope_id);
         match drained.as_deref_mut() {
             Some(drained) if !waits || !envelope.kind.is_authorization() => {
@@ -103,13 +103,10 @@ async fn pending_of(
     Ok(result)
 }
 
-/// Where an envelope is in its lifecycle. The committer, cleanup, `writer
+/// Where an envelope that is not [`Taken`] is in its lifecycle. The committer, cleanup, `writer
 /// status` and the worker match on [`classify`], and on nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
-    /// [`Taken::contains`] it: a publication applied or rejected it, or it is a dead
-    /// one beside one that was.
-    Taken,
     /// The committer publishes it, or rejects it, at its next commit.
     Pending,
     /// It waits until its chain is whole, and content or a listing also until
@@ -125,10 +122,8 @@ pub(crate) enum State {
     Dead,
 }
 
-/// What [`classify`] reads beside the envelope. A caller whose envelopes are
-/// not taken passes an empty [`Taken`].
+/// What [`classify`] reads beside the envelope.
 pub(crate) struct Facts<'a> {
-    pub(crate) taken: &'a Taken,
     pub(crate) retired: &'a BTreeMap<String, RetiredSource>,
     /// The chains [`chains`] walked, by source and kind.
     pub(crate) chains: &'a BTreeMap<(String, SyncKind), Chain>,
@@ -155,7 +150,6 @@ pub(crate) fn classify(envelope: &impl Link, facts: &Facts) -> State {
     let (id, source, kind) = (envelope.id(), envelope.source_id(), envelope.kind());
     let chain = |kind| facts.chains.get(&(source.to_owned(), kind));
     let own = match chain(kind) {
-        _ if facts.taken.contains(id) => State::Taken,
         _ if facts.retired.contains_key(source) => State::Pending,
         Some(Chain::Whole { ids, .. }) if ids.contains(id) => State::Pending,
         Some(Chain::Whole { generation, .. }) if envelope.lease_generation() < *generation => {
@@ -299,7 +293,6 @@ pub(crate) async fn confirmed(
         .collect();
     kept.extend(listed.into_values());
     let facts = Facts {
-        taken: &Taken::default(),
         retired: &policy.retired_sources,
         chains: &chains,
     };
@@ -562,7 +555,8 @@ pub(crate) async fn chain_log(config: &Config, source: &str, kind: SyncKind) -> 
     let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
         return Ok(log);
     };
-    let (mut paths, taken) = envelope_paths(config, &head).await?;
+    let mut paths = envelope_paths(config).await?;
+    let taken = taken(config, &head).await?;
     log.watermark = taken.watermark(source, kind).cloned();
     // Before the first content nothing was applied: what was refused is read again.
     log.left = log.watermark.is_some() && head.content.is_some();
@@ -598,17 +592,13 @@ pub(crate) fn envelope_id_of(path: &Path) -> Option<&str> {
     path.filename()?.strip_suffix(".json")
 }
 
-pub async fn envelope_paths(
-    config: &Config,
-    head: &ServingHead,
-) -> Result<(Vec<Path>, Arc<Taken>)> {
+pub async fn envelope_paths(config: &Config) -> Result<Vec<Path>> {
     let (store, root) = namespace_store(config)?;
-    let taken = taken(config, head).await?;
     let paths: Vec<_> = store
         .list(Some(&root.clone().join("envelopes")))
         .try_collect()
         .await?;
-    Ok((paths.into_iter().map(|p| p.location).collect(), taken))
+    Ok(paths.into_iter().map(|p| p.location).collect())
 }
 
 /// What the served head took of each chain, and the rejections that nothing
@@ -620,14 +610,15 @@ pub struct Taken {
 }
 
 impl Taken {
-    /// Of the served manifest; before the first content the head holds it.
-    pub(crate) fn new(head: &ServingHead, manifest: Option<&ContentManifest>) -> Self {
-        if let Some(manifest) = manifest {
-            return Self {
-                chains: manifest.chains.clone(),
-                open_rejections: manifest.open_rejections.clone(),
-            };
+    pub(crate) fn of(manifest: &ContentManifest) -> Self {
+        Self {
+            chains: manifest.chains.clone(),
+            open_rejections: manifest.open_rejections.clone(),
         }
+    }
+
+    /// Before the first content, as the head holds it.
+    pub(crate) fn of_head(head: &ServingHead) -> Self {
         let mut chains = Chains::new();
         advance(&mut chains, &head.rejected_envelope_ids);
         Self {
@@ -743,7 +734,7 @@ const TAKEN_MAX: usize = 16;
 /// What the served head took: its manifest tells it of every older one.
 pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
     let Some(pointer) = &head.content else {
-        return Ok(Arc::new(Taken::new(head, None)));
+        return Ok(Arc::new(Taken::of_head(head)));
     };
     let namespace = (dataset_uri(config), head.incarnation.clone());
     let cache = || TAKEN.lock().map_err(|_| WriterError::RuntimeUnavailable);
@@ -762,7 +753,7 @@ pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
     let (store, root) = namespace_store(config)?;
     let manifest =
         fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
-    let taken = Arc::new(Taken::new(head, Some(&manifest)));
+    let taken = Arc::new(Taken::of(&manifest));
     let mut cache = cache()?;
     cache.retain(|held| held.namespace != namespace);
     if cache.len() >= TAKEN_MAX {
@@ -820,8 +811,7 @@ pub async fn receipt(config: &Config, envelope_id: &str) -> Result<CommitReceipt
     }
     // What the oldest kept one had taken, a publication before it may have applied.
     let gone = oldest.is_some_and(|manifest| {
-        manifest.previous_publication_id.is_some()
-            && Taken::new(&head, Some(&manifest)).contains(envelope_id)
+        manifest.previous_publication_id.is_some() && Taken::of(&manifest).contains(envelope_id)
     });
     Err(if gone && !open {
         WriterError::ReceiptExpired
@@ -1545,31 +1535,10 @@ mod classify_tests {
             envelope.lease_generation = 1;
             let chains = chains(source, chain);
             let facts = Facts {
-                taken: &Taken::default(),
                 retired: &retired,
                 chains: &chains,
             };
             assert_eq!(classify(&envelope, &facts), state, "{kind:?} of {source}");
-        }
-        // An envelope at or below the watermark is taken, whatever its chain and lease
-        // generation, also of a retired source; the next one is not.
-        for (at, state) in [(1, State::Taken), (2, State::Taken), (3, Pending)] {
-            let mut envelope = base.clone();
-            envelope.source_id = "source".into();
-            envelope.lease_generation = 9;
-            let id = |sequence| {
-                fyrr_core::envelope::envelope_id("acme", "source", base.kind, sequence, 0, None)
-            };
-            envelope.envelope_id = id(at);
-            let mut taken = Taken::default();
-            advance(&mut taken.chains, [&id(2)]);
-            let chains = chains("source", on(base.kind, &[&envelope.envelope_id], 2));
-            let facts = Facts {
-                taken: &taken,
-                retired: &retired,
-                chains: &chains,
-            };
-            assert_eq!(classify(&envelope, &facts), state, "sequence {at}");
         }
         // What an envelope on its chain does beside a broken authorization chain
         // of its source.
@@ -1591,7 +1560,6 @@ mod classify_tests {
                 (("source".to_owned(), beside), Chain::Broken),
             ]);
             let facts = Facts {
-                taken: &Taken::default(),
                 retired: &retired,
                 chains: &chains,
             };

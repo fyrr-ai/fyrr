@@ -671,7 +671,7 @@ pub(crate) async fn idle(
     let (identity, identity_changed) =
         next_identity(config, store.as_ref(), &root, head, policy, &[], 0).await?;
     if identity_changed
-        || !crate::envelopes::purged_envelopes(config, head, policy)
+        || !crate::envelopes::purged_envelopes(config, policy)
             .await?
             .is_empty()
         || !waits(

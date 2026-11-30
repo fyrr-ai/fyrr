@@ -5,7 +5,7 @@ use fyrr_core::envelope::{RejectionMarker, chain_position};
 use fyrr_core::limits::{MAX_PENDING_CONTENT_BYTES, MAX_PENDING_CONTENT_ENVELOPES};
 
 #[derive(Default)]
-pub(crate) struct CommandEvidence {
+pub(crate) struct CommandCache {
     snapshot: Option<Snapshot>,
 }
 
@@ -15,7 +15,7 @@ struct Snapshot {
     index: crate::scratch::index::Index,
 }
 
-/// The head without what does not change publication evidence: the lease and
+/// The head without what does not change what is served: the lease and
 /// its renewal timestamps.
 pub(crate) fn served_identity(head: &ServingHead) -> ServingHead {
     let mut identity = head.clone();
@@ -24,7 +24,7 @@ pub(crate) fn served_identity(head: &ServingHead) -> ServingHead {
     identity
 }
 
-impl CommandEvidence {
+impl CommandCache {
     fn refresh(
         &mut self,
         config: &fyrr_core::config::Config,
@@ -125,7 +125,7 @@ pub(super) fn idle_until(
     source: &fyrr_core::config::SourceConfig,
     kind: SyncKind,
     rt: &tokio::runtime::Runtime,
-    evidence: &mut CommandEvidence,
+    cache: &mut CommandCache,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
     let Some(head) = rt.block_on(fyrr_reader::storage::optional_head(config))? else {
         return Ok(None);
@@ -138,7 +138,7 @@ pub(super) fn idle_until(
     };
     if recovering(kind, &state)
         || rewind(
-            evidence.published(config, rt, &head)?,
+            cache.published(config, rt, &head)?,
             &source.id,
             kind,
             &state,
@@ -176,18 +176,14 @@ pub(super) struct Pending {
 }
 
 impl Preparation<'_> {
-    pub(super) fn scan(
-        &self,
-        evidence: &mut CommandEvidence,
-        head: &ServingHead,
-    ) -> Result<Pending> {
+    pub(super) fn scan(&self, cache: &mut CommandCache, head: &ServingHead) -> Result<Pending> {
         let mut paths = Vec::new();
         let mut content_paths = Vec::new();
         let mut source_pending = false;
-        evidence.refresh(self.config, self.rt, head)?;
+        cache.refresh(self.config, self.rt, head)?;
         let Snapshot {
             published, index, ..
-        } = evidence
+        } = cache
             .snapshot
             .as_ref()
             .ok_or(WriterError::PublicationInvalid)?;
@@ -410,7 +406,7 @@ mod tests {
     use crate::scratch::index::Evidence;
 
     #[test]
-    fn command_evidence_discards_bodies_when_head_identity_changes() {
+    fn command_cache_discards_bodies_when_head_identity_changes() {
         let (config, root) = crate::lease::tests::local_config("preparation-evidence");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut head: ServingHead = serde_json::from_str(include_str!(
@@ -419,9 +415,9 @@ mod tests {
         .unwrap();
         head.content = None;
         head.rejected_envelope_ids.clear();
-        let mut evidence = CommandEvidence::default();
-        evidence.refresh(&config, &rt, &head).unwrap();
-        evidence
+        let mut cache = CommandCache::default();
+        cache.refresh(&config, &rt, &head).unwrap();
+        cache
             .snapshot
             .as_ref()
             .unwrap()
@@ -429,9 +425,9 @@ mod tests {
             .put(Evidence::Preparation, "body", &1)
             .unwrap();
         head.updated_at += chrono::TimeDelta::seconds(1);
-        evidence.refresh(&config, &rt, &head).unwrap();
+        cache.refresh(&config, &rt, &head).unwrap();
         assert_eq!(
-            evidence
+            cache
                 .snapshot
                 .as_ref()
                 .unwrap()
@@ -440,11 +436,11 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
-        evidence.snapshot.as_ref().unwrap().index.invalidate();
-        evidence.refresh(&config, &rt, &head).unwrap();
-        assert!(evidence.snapshot.as_ref().unwrap().index.is_valid());
+        cache.snapshot.as_ref().unwrap().index.invalidate();
+        cache.refresh(&config, &rt, &head).unwrap();
+        assert!(cache.snapshot.as_ref().unwrap().index.is_valid());
         assert_eq!(
-            evidence
+            cache
                 .snapshot
                 .as_ref()
                 .unwrap()
@@ -454,9 +450,9 @@ mod tests {
             None
         );
         head.incarnation.push('x');
-        evidence.refresh(&config, &rt, &head).unwrap();
+        cache.refresh(&config, &rt, &head).unwrap();
         assert_eq!(
-            evidence
+            cache
                 .snapshot
                 .as_ref()
                 .unwrap()
@@ -465,7 +461,7 @@ mod tests {
                 .unwrap(),
             None
         );
-        drop(evidence);
+        drop(cache);
         let _ = std::fs::remove_dir_all(root);
     }
 }

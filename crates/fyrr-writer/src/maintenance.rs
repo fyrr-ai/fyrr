@@ -1555,7 +1555,8 @@ async fn cleanup_versions(
     // Native cleanup doesn't know prepared envelopes. Filter its candidates under
     // the namespace lease; protect every fragment of what no publication took.
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let (paths, taken) = commit::envelope_paths(config, head).await?;
+    let paths = commit::envelope_paths(config).await?;
+    let taken = commit::taken(config, head).await?;
     let (envelopes, _) = commit::read_envelopes(config, &paths).await?;
     let mut protected = BTreeSet::new();
     for (_, envelope) in envelopes {
