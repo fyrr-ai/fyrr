@@ -1065,7 +1065,7 @@ async fn tool_json(request: Request) -> Response {
         .and_then(|value| serde_json::from_value::<fyrr_core::mcp::ToolError>(value).ok())
         .map_or(ErrorCode::StorageUnavailable, |error| error.code);
     let status = match code {
-        ErrorCode::InvalidArgument => StatusCode::BAD_REQUEST,
+        ErrorCode::InvalidArgument | ErrorCode::ScanLimitExceeded => StatusCode::BAD_REQUEST,
         ErrorCode::StaleCursor => StatusCode::CONFLICT,
         ErrorCode::DeadlineExceeded => StatusCode::REQUEST_TIMEOUT,
         ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,

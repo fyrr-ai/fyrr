@@ -198,11 +198,13 @@ test("an answer that is not JSON is a FyrrError", async () => {
 
 test("other errors are final", async (t) => {
   const waits = noSleep(t);
-  const fake = script(json({ error: "invalid_argument" }, 400));
-  await assert.rejects(
-    client(fake).query("ns", {}),
-    (error: unknown) => error instanceof FyrrError && error.status === 400 && error.code === "invalid_argument",
-  );
+  for (const code of ["invalid_argument", "scan_limit_exceeded"]) {
+    const fake = script(json({ error: code }, 400));
+    await assert.rejects(
+      client(fake).query("ns", {}),
+      (error: unknown) => error instanceof FyrrError && error.status === 400 && error.code === code,
+    );
+  }
   assert.deepEqual(waits, []);
 });
 

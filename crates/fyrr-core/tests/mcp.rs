@@ -199,6 +199,7 @@ fn error_codes_match_the_spec_list() {
             "stale_cursor",
             "busy",
             "rate_limited",
+            "scan_limit_exceeded",
         ]
     );
     let retryable: Vec<&str> = ErrorCode::ALL

@@ -9,6 +9,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- **Breaking:** a `list_filters` that matches more readable rows than
+  `reader.filter_count_max_rows` fails with the new code `scan_limit_exceeded`, which is
+  not retryable, instead of `busy`; so does an `aggregate`, over HTTP with `400` and no
+  `Retry-After`. `busy` still says that a queue or a budget is full.
 - **Breaking:** `writer.commit.merge_fts_segments` is removed; a configuration that
   sets it fails `config check`. Delete the line: `writer maintain` merges the
   full-text segments, as before.

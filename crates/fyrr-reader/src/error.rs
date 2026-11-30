@@ -78,6 +78,8 @@ errors! {
     RerankProviderFailed => ("rerank_provider_failed", StorageUnavailable),
     RerankResponseInvalid => ("rerank_response_invalid", StorageUnavailable),
     RerankSpendExhausted => ("rerank_spend_exhausted", StorageUnavailable),
+    // More readable rows than `reader.filter_count_max_rows`.
+    ScanLimitExceeded => ("scan_limit_exceeded", ScanLimitExceeded),
     SearchResultInvalid => ("search_result_invalid", StorageUnavailable),
     SerializationFailed => ("serialization_failed", StorageUnavailable),
     StaleCursor => ("stale_cursor", StaleCursor),

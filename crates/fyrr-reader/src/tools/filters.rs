@@ -570,9 +570,10 @@ impl PreparedReader {
     /// Scans once the documents the caller may read and `filter` selects, and
     /// calls `visit` with the first row of each, which holds `columns`. A
     /// document has several rows; the document key is `source_id` and
-    /// `root_id`. Counts are of documents, and the scan stops at `busy` when
-    /// more than `reader.filter_count_max_rows` readable rows match. Every row
-    /// is checked against the selection, so `visit` never sees a hidden one.
+    /// `root_id`. Counts are of documents, and the scan stops at
+    /// `scan_limit_exceeded` when more than `reader.filter_count_max_rows` readable
+    /// rows match. Every row is checked against the selection, so `visit` never
+    /// sees a hidden one.
     pub(crate) async fn scan_documents(
         &mut self,
         filter: Option<&Filter>,
@@ -609,7 +610,7 @@ impl PreparedReader {
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
                 cost += batch.num_rows();
                 if cost > self.config.reader.filter_count_max_rows {
-                    return Err(Busy);
+                    return Err(ScanLimitExceeded);
                 }
                 for row in 0..batch.num_rows() {
                     if !self.selected_rows().selected(ids(&batch)?.value(row)) {
