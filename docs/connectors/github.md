@@ -34,6 +34,9 @@ id = "github"
 type = "github"
 permissions = "sync"            # or "fixed" with readers = ["grp:staff"]
 
+[sources.intervals]             # for sync only; leave out with fixed
+permissions = "15m"
+
 [sources.settings]
 app_id = 12345
 installation_id = 67890

@@ -27,6 +27,9 @@ id = "drive"
 type = "google-drive"
 permissions = "sync"                     # or "fixed" with readers = [...]
 
+[sources.intervals]                      # for sync only; leave out with fixed
+permissions = "15m"
+
 [sources.settings]
 service_account = { env = "FYRR_GDRIVE_SERVICE_ACCOUNT" }  # key JSON
 admin_email = "admin@example.com"        # required for sync, unused for fixed

@@ -14,8 +14,9 @@
 > - `GET /v1/namespaces` [lists](#listing-namespaces) the namespaces the key
 >   may act in, to the same roles.
 > - [API errors](#errors) carry an HTTP status and `{"error":"<code>"}`.
->   `429` and `503` carry `Retry-After`. The HTTP parser can return `431`
->   with an empty body.
+>   `429` and `503` carry `Retry-After`. The body is empty for a route the
+>   reader does not have (`404`), a method its route does not take (`405`) and
+>   a `431` of the HTTP parser.
 
 ## Routes
 
@@ -181,6 +182,18 @@ read before the switch, wait until `writer.commit.lease_ttl` has passed (the lon
 a writer holds its cursor lease without renewing it) and then until `fyrr
 writer status` shows no pending envelopes, and copy. To stop every change, stop
 the writers too.
+
+## Deleting a namespace
+
+`DELETE /v1/namespaces/{namespace}` on the writer's administration listener
+takes `{"namespace":"NAME"}`, the name repeated, and answers `{"deleted":true}`.
+It needs an API key with the `admin` role whose `namespace_prefix` allows the
+namespace. While the committer holds the namespace lease, as right after a write,
+it answers `503 busy` at once, with nothing deleted: send it again. Otherwise it
+is answered when every object is gone, and it waits `writer.commit.lease_ttl`
+for leases to expire, twice: two minutes by default. A client needs a timeout
+above that; the deletion goes on when the client gives up. See
+[`fyrr writer namespace delete`](cli.md#fyrr-writer) for what it removes.
 
 ## Listing namespaces
 
@@ -957,7 +970,7 @@ request was accepted does not cancel it.
 | `request_timeout` | `408` | The body of the request stopped arriving: the idle limit of the write route, 5 seconds for the body of `PATCH` and `DELETE` of a namespace. |
 | `unsupported_media_type` | `415` | Not `application/json`, or a `Content-Encoding`. |
 | `body_too_large`, `too_many_rows`, `row_too_large` (1 MiB), `settings_too_large` (64 KiB), `text_too_large`, `document_too_large`, `request_too_large` | `413` | A limit above. |
-| `schema_change_with_rows`, `body_invalid`, `empty_request`, `id_missing`, `duplicate_id`, `text_missing`, `readers_invalid`, `vector_invalid`, `vector_not_patchable`, `text_not_patchable`, `embedding_not_configured`, `document_invalid`, `condition_invalid`, `filter_invalid`, `settings_invalid`, `attribute_undeclared` (a value that infers no type, or a namespace with no publication yet, [inference](tuning.md#inferred-attributes)) and the value codes of [tuning](tuning.md#namespaceattributes) (`attribute_type_mismatch`, `attribute_value_invalid`, `attribute_value_too_large`) | `400` | The body or a row is invalid, or the settings of a namespace to be created are (a schema that is too large or has a bad name included: `settings_invalid`). |
+| `schema_change_with_rows`, `body_invalid`, `empty_request`, `id_missing`, `duplicate_id`, `text_missing`, `readers_invalid`, `vector_invalid`, `vector_not_patchable`, `text_not_patchable`, `embedding_not_configured`, `document_invalid`, `condition_invalid`, `filter_invalid`, `settings_invalid`, `attribute_undeclared` (a value that infers no type, or a namespace with no publication yet, [inference](tuning.md#inferred-attributes)) and the value codes of [tuning](tuning.md#namespaceattributes) (`attribute_type_mismatch`, `attribute_value_invalid`, `attribute_value_too_large`) | `400` | The body or a row is invalid, or the settings of a namespace to be created are (a schema that is too large or has a bad name included: `settings_invalid`). `readers_invalid` is a `readers` that is not a list of strings; a list with a token that is not a valid `usr:<id>` or `grp:<id>` is `document_invalid` (an open namespace does not look at the tokens). |
 | `namespace_read_only`, `namespace_settings_fixed`, `namespace_not_writable`, `namespace_not_empty`, `namespace_changed`, `rejected` | `409` | The namespace is [frozen](#freezing-a-namespace), has other settings, takes its documents from connectors, is to be created over envelopes that a deleted namespace left, was replaced by another while the request was prepared, or the committer refused the request (nothing of it is applied). |
 | `namespace_layout_old`, `storage_root_old` | `409` | The namespace or the local storage root was written under an older contract major; recreate it ([compatibility](operations.md#compatibility)). Not retried: no `Retry-After`. |
 | `attribute_type_change_refused`, `attribute_removal_refused`, `namespace_not_published` | `409` | The settings give an attribute of the namespace another type, or remove it, or change the schema of a namespace that has no publication yet. |

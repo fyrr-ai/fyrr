@@ -30,6 +30,9 @@ id = "slack"
 type = "slack"
 permissions = "sync"                     # or "fixed" with readers = [...]
 
+[sources.intervals]                      # for sync only; leave out with fixed
+permissions = "15m"
+
 [sources.settings]
 token = { env = "FYRR_SLACK_TOKEN" }
 workspace_id = "T0123456789"

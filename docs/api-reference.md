@@ -14,7 +14,8 @@
 >   lists the routes. The reader routes answer errors as
 >   `{"error":"<code>"}` ([codes](http-api.md#errors)); the write route and the
 >   writer's `PATCH` and `DELETE` of a namespace likewise
->   ([codes](http-api.md#write-documents)).
+>   ([codes](http-api.md#write-documents)). A `DELETE` takes two minutes by
+>   default ([deleting a namespace](http-api.md#deleting-a-namespace)).
 
 Every route but `GET /metrics` takes `Authorization: Bearer <token>`: an
 [API key](identity.md#identityapi_keys), or where a section says so an OIDC

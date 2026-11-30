@@ -406,8 +406,10 @@ A namespace records only what decides its results: `model`, `candidates`,
 `weight` and `text_chars`. `endpoint`, `api_key`, `deadline` and the two spend
 keys are process configuration: change them in any process's file. A process
 that serves or writes a namespace with a reranker needs `[namespace.rerank]`
-for them, and a reader without it refuses the namespace with
-`incompatible_index`.
+for them, and a reader without it refuses the namespace: `fyrr reader check` and
+the start of a reader fail with `incompatible_index`, and a running HTTP reader
+answers `503 authorization_unavailable` with `Retry-After: 1` for such a namespace
+in the request path, also when it is repeated.
 
 Reranker calls run at most four at once and occupy one reader concurrency
 slot until they finish or the deadline expires. There are no retries or

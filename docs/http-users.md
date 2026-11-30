@@ -287,7 +287,8 @@ requests get `503 authorization_unavailable`.
 - `GET /readyz` is 200 when the reader can serve, else 503. With the public
   `Host` the body names the serving publication; with any other `Host`, as
   health probes send it, the body is empty.
-- `POST /admin/refresh` forces a head check, at most every 5 seconds, with
+- `POST /admin/refresh` forces a head check, at most every 5 seconds
+  (`429` with `Retry-After: 5` before that), with
   `Authorization: Bearer` and the value of `reader.http.operator_credential`;
   without that key the route does not exist (404). Readers pick up new
   versions on their own every `reader.version_check_interval`.

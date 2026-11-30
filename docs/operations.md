@@ -59,7 +59,9 @@ every label has a few fixed values.
 | writer | `fyrr_writer_rejected_envelopes_total` | Envelopes the committer rejected. |
 
 Histogram buckets are 5 ms to 120 s. The metrics count since the process
-started.
+started. One that has not counted yet is absent, not `0`: a fresh process does not
+serve, for example, `fyrr_reader_mirror_evictions_total`,
+`fyrr_reader_recall_samples_total` or `fyrr_writer_rejected_envelopes_total`.
 
 ## Vector recall
 
@@ -266,6 +268,11 @@ check on (`reader.version_check_interval`) and
 the [committer](architecture.md#terms) rejects its envelopes. Purge also removes its rows, envelopes
 and cursors; each step is idempotent, so an interrupted purge is run again.
 
+Then delete the `[[sources]]` block of the source. While the file has it, every
+`fyrr writer sync` that includes the source reports `source_retired` for it and
+exits 1 (the other sources sync), and `fyrr writer status` warns
+`retired_source_configured` and lists it in `retired_sources_configured`.
+
 ### Blocked sources
 
 The content, the permission reads, the members reads and the listings of a
@@ -314,7 +321,9 @@ other sources go on.
 `telemetry chain=blocked source=SOURCE_ID kind=KIND`. `fyrr writer status`
 also lists a source that the configuration does not list when a chain of it
 is broken. A broken members or listing chain holds nothing, and is not listed,
-until an envelope of it waits.
+until an envelope of it waits. Nor is a chain of which the publication took no
+envelope, as of a new source or in a copied namespace: when its only waiting
+envelope is deleted, the source is listed from the next sync that writes one on.
 
 A lost content cursor heals itself: the next content read makes a new cursor,
 under the namespace lease, that confirms what the publication took and nothing

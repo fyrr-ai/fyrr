@@ -397,7 +397,7 @@ impl ControlLimits {
 fn error(status: StatusCode, code: ReaderError) -> Response {
     retry_after((status, axum::Json(json!({"error":code.as_str()}))).into_response())
 }
-/// Names a delay on every 429 (the rate window) and 503 (a short pause).
+/// Names a delay on every 429 (the rate window; a refresh names its own) and 503 (a short pause).
 fn retry_after(mut response: Response) -> Response {
     let seconds = match response.status() {
         StatusCode::TOO_MANY_REQUESTS => RATE_WINDOW.as_secs(),
@@ -1130,7 +1130,11 @@ async fn refresh(State(state): State<HttpState>, request: Request) -> Response {
     }
     let mut refresh = state.refresh.lock().await;
     if refresh.is_some_and(|t| t.elapsed() < MIN_REFRESH_INTERVAL) {
-        return error(StatusCode::TOO_MANY_REQUESTS, RateLimited);
+        let mut response = error(StatusCode::TOO_MANY_REQUESTS, RateLimited);
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, MIN_REFRESH_INTERVAL.as_secs().into());
+        return response;
     }
     *refresh = Some(Instant::now());
     if !state.config.identity.api_keys.is_empty() {

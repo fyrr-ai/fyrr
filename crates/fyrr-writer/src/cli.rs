@@ -90,7 +90,7 @@ pub enum WriterCommand {
     },
     /// Verify the full published content on demand.
     Verify,
-    /// Create or delete the namespace.
+    /// Create, freeze, delete or copy the namespace, or list the namespaces.
     Namespace {
         #[command(subcommand)]
         action: NamespaceAction,
@@ -114,9 +114,9 @@ pub enum NamespaceAction {
     /// Create the namespace.
     Create,
     /// Freeze the namespace (`true`) or thaw it (`false`): API writes and
-    /// connector syncs are refused while it stays readable, and envelopes that
-    /// were prepared before the switch are still committed. Maintenance and
-    /// the switch itself still work. Readers older than this switch refuse the
+    /// connector syncs of content or listings are refused while it stays
+    /// readable. Permission and member syncs, envelopes that were prepared
+    /// before the switch, maintenance and the switch itself still work. Readers older than this switch refuse the
     /// policy of a frozen namespace, so upgrade them first.
     ReadOnly {
         #[arg(action = clap::ArgAction::Set)]
@@ -159,8 +159,8 @@ pub enum NamespaceAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum SourceAction {
-    /// Deny the source to every reader at once and reject its further
-    /// commits; final.
+    /// Deny the source to every reader from its next version check on and
+    /// reject its further commits; final.
     Retire {
         /// Source ID.
         source: String,
