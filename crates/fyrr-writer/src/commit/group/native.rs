@@ -31,17 +31,6 @@ pub(super) fn interrupted(head: &ServingHead, latest: u64) -> bool {
         .is_some_and(|pointer| pointer.lance_version != latest)
 }
 
-pub(super) async fn fts_merge_needed(config: &Config, dataset: &Dataset) -> Result<bool> {
-    Ok(config.writer.commit.merge_fts_segments
-        && dataset
-            .load_indices()
-            .await?
-            .iter()
-            .filter(|i| i.name == "fts_idx")
-            .count()
-            > 1)
-}
-
 impl<'a> ContentWork<'a> {
     pub(super) async fn open(
         config: &'a Config,
@@ -70,13 +59,6 @@ impl<'a> ContentWork<'a> {
             written: Default::default(),
         })
     }
-    pub(super) async fn fts_merge_needed(&self) -> Result<bool> {
-        match &self.dataset {
-            Some(dataset) => fts_merge_needed(self.config, dataset).await,
-            None => Ok(false),
-        }
-    }
-
     pub(super) async fn apply_groups(
         &mut self,
         non_content: &[&PreparedEnvelope],

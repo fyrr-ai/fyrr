@@ -9,6 +9,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- **Breaking:** `writer.commit.merge_fts_segments` is removed; a configuration that
+  sets it fails `config check`. Delete the line: `writer maintain` merges the
+  full-text segments, as before.
 - A publication names the newest envelope it took of each source and kind, applied
   or refused, with its sequence: `chains` of the content manifest replaces
   `chain_applied` and `chain_resolved`. An envelope ID states its source, kind,
