@@ -2,8 +2,8 @@ use super::*;
 use futures::StreamExt;
 
 impl PreparedReader {
-    /// `rows`: whether the request takes the row mask of its grant. A count
-    /// reads under the permission predicate alone.
+    /// `rows`: whether the request takes the row mask of its grant. A count and
+    /// a listing read under the permission predicate alone.
     pub(crate) async fn request_prologue(
         &mut self,
         rows: bool,
@@ -174,6 +174,18 @@ impl PreparedReader {
             );
         }
         Ok(())
+    }
+
+    /// Admits the rows of a listing's page, which its scan selected under the
+    /// permission predicate, unless the mask of the grant is complete: then the
+    /// page is checked against it. The next request replaces either.
+    pub(crate) fn admit_page(&mut self, page: RowAddrTreeMap) {
+        if !self.rows_admitted {
+            self.admission = Arc::new(Admission {
+                eligible: RowAddrMask::from_allowed(page),
+                ..Admission::nothing()
+            });
+        }
     }
 
     /// Eligible rows in fragments that no vector segment covers. Equal to

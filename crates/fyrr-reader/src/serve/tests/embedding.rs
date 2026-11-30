@@ -299,23 +299,37 @@ async fn retire_allowed_source(
     config: &fyrr_core::config::Config,
     head: &mut fyrr_core::publication::ServingHead,
 ) {
-    use fyrr_core::publication::{GenerationPointer, PolicyArtifact, RetiredSource};
-    use object_store::ObjectStoreExt;
+    use fyrr_core::publication::RetiredSource;
 
     assert!(config.sources.iter().any(|source| source.id == "allowed"
         && source.permissions == fyrr_core::config::PermissionsMode::Sync));
+    publish_policy(config, head, |policy| {
+        policy.retired_sources.insert(
+            "allowed".into(),
+            RetiredSource {
+                retired_at: fyrr_core::clock::now(),
+                purged_at: None,
+            },
+        );
+    })
+    .await;
+}
+
+/// Publishes the policy generation that `change` makes of the current one.
+async fn publish_policy(
+    config: &fyrr_core::config::Config,
+    head: &mut fyrr_core::publication::ServingHead,
+    change: impl FnOnce(&mut fyrr_core::publication::PolicyArtifact),
+) {
+    use fyrr_core::publication::{GenerationPointer, PolicyArtifact};
+    use object_store::ObjectStoreExt;
+
     let (store, root) = crate::storage::namespace_store(config).unwrap();
     let mut policy: PolicyArtifact = crate::storage::artifact(store.as_ref(), &root, &head.policy)
         .await
         .unwrap();
     policy.generation += 1;
-    policy.retired_sources.insert(
-        "allowed".into(),
-        RetiredSource {
-            retired_at: fyrr_core::clock::now(),
-            purged_at: None,
-        },
-    );
+    change(&mut policy);
     let bytes = fyrr_core::write_contract(&policy);
     let digest = crate::embedding::digest(&bytes);
     let object = format!("policy/{}-{}.json", policy.generation, &digest[7..]);
@@ -456,7 +470,21 @@ async fn interrupted_admission_rebuild(deadline: bool) {
                 },
         "{stopped}"
     );
-    wire.call(3, "search", args).await;
+    // After the stopped build a listing reads the new grant, with no mask.
+    let listing = json!({"order":"updated_at","limit":1,"output":"metadata"});
+    let mut narrowed = listing.clone();
+    narrowed["sources"] = json!(["allowed"]);
+    for (id, listing) in [(13, &listing), (14, &narrowed)] {
+        wire.call(id, "search", listing.clone()).await;
+        let listed = wire.reply().await;
+        assert_ne!(listed["result"]["isError"], true, "{listed}");
+        assert_eq!(
+            listed["result"]["structuredContent"]["hits"],
+            json!([]),
+            "a listing must not see rows of the retired source"
+        );
+    }
+    wire.call(3, "search", args.clone()).await;
     let next = wire.reply().await;
     assert_eq!(next["id"], 3);
     assert_ne!(next["result"]["isError"], true, "{next}");
@@ -474,6 +502,36 @@ async fn interrupted_admission_rebuild(deadline: bool) {
             "a count must not see rows of the retired source: {counted}"
         );
     }
+    // An open grant reads the rows of the API source alone: the namespace has
+    // none. Closed again, the caller lists its rows.
+    for (id, open) in [(15, true), (17, false)] {
+        publish_policy(&config, &mut head, |policy| {
+            policy.retired_sources.clear();
+            policy.settings.namespace.write_api =
+                open.then(|| fyrr_core::config::WriteApiSettings {
+                    text_attribute: "text".into(),
+                    open,
+                });
+        })
+        .await;
+        for (id, listing) in [(id, &listing), (id + 1, &narrowed)] {
+            wire.call(id, "search", listing.clone()).await;
+            let listed = wire.reply().await;
+            assert_eq!(
+                listed["result"]["structuredContent"]["hits"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                open,
+                "{listed}"
+            );
+        }
+    }
+    // The page of a listing is not the mask of its grant.
+    wire.call(19, "search", args).await;
+    let searched = wire.reply().await;
+    let hits = searched["result"]["structuredContent"]["hits"].as_array();
+    assert_eq!(hits.map(Vec::len), Some(4), "{searched}");
     wire.close().await;
 }
 

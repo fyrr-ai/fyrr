@@ -50,7 +50,7 @@ impl PreparedReader {
             || vec![args.query.as_deref().unwrap_or("")],
             |queries| queries.iter().map(String::as_str).collect(),
         );
-        let (total, before, telemetry, _pin) = self.request_prologue(true).await?;
+        let (total, before, telemetry, _pin) = self.request_prologue(!args.is_listing()).await?;
         // An unknown included attribute is refused even when nothing matches.
         self.returned_columns(args.members.fields.as_ref())?;
         crate::rerank::scored_column(self, args.members.rerank.as_ref())?;
@@ -138,8 +138,9 @@ impl PreparedReader {
         let stage = Instant::now();
         let filter_counters = self.mirror.counters();
         let present = self.present_vector(args.vector_attribute.as_deref(), args.has_text())?;
-        self.apply_filters(args.filter_tree().as_ref(), present)
-            .await?;
+        // A listing scans once, under its filter.
+        let filter = args.filter_tree().filter(|_| !args.is_listing());
+        self.apply_filters(filter.as_ref(), present).await?;
         self.apply_contains(args.members.contains.as_deref(), args.phrase.as_ref())
             .await?;
         let text = self.text_match(args)?;
@@ -148,7 +149,7 @@ impl PreparedReader {
             Self::fts_requires_sql_prefilter(&self.dataset, &self.indexes, &text)
                 .then_some(predicate.as_str());
         self.stage(&mut telemetry, "predicate", stage, filter_counters);
-        if !args.has_text() && !args.has_dense() {
+        if args.is_listing() {
             return self.listing(args, telemetry).await;
         }
         // Determine participation before preparing query vectors or consulting

@@ -475,17 +475,30 @@ impl PreparedReader {
                 .with_operator(if all { Operator::And } else { Operator::Or }),
         ))
     }
+    /// The permission predicate, and the request's filter beside it.
+    fn filtered_predicate(&self, filter: Option<&Filter>) -> Result<String> {
+        let predicate = self.admission_predicate()?;
+        let Some(filter) = filter else {
+            return Ok(predicate);
+        };
+        let attributes = &self.manifest.settings.namespace.attributes;
+        Ok(format!(
+            "({predicate}) AND ({})",
+            filter_sql(filter, attributes)?
+        ))
+    }
     pub(crate) async fn listing(
-        &self,
+        &mut self,
         args: &SearchInput,
         telemetry: Telemetry,
     ) -> Result<SearchOutput> {
         // No row mask: Lance selects the rows from the scalar indexes of the
-        // predicate, and every row it returns is checked against the selection.
+        // predicate, which alone bounds them.
+        let predicate = self.filtered_predicate(args.filter_tree().as_ref())?;
         let mut scan = self.dataset.scan();
         scan.project(&["source_id", "root_id", "record_id"])
             .map_err(|_| IncompatibleIndex)?;
-        scan.filter(&self.request_predicate()?)
+        scan.filter(&predicate)
             .map_err(|_| IncompatibleIndex)?
             .with_row_id();
         // `order_by` names scalar fields only: the labels, an array attribute
@@ -517,9 +530,6 @@ impl PreparedReader {
         let offset = args.offset.unwrap_or(0) as usize;
         'scan: while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
             for row in 0..batch.num_rows() {
-                if !self.selected_rows().selected(ids(&batch)?.value(row)) {
-                    return Err(AuthorizationUnavailable);
-                }
                 let source = strings(&batch, "source_id")?.value(row);
                 let root = strings(&batch, "root_id")?.value(row);
                 // The offset counts documents, not rows: a connector document
@@ -541,6 +551,7 @@ impl PreparedReader {
                 }
             }
         }
+        self.admit_page(selected.iter().map(|row| row.row_id).collect());
         self.hydrate_selected(
             selected
                 .into_iter()
@@ -583,11 +594,7 @@ impl PreparedReader {
         let outcome = async {
             let stage = Instant::now();
             let counters = self.mirror.counters();
-            let mut predicate = self.admission_predicate()?;
-            if let Some(filter) = filter {
-                let attributes = &self.manifest.settings.namespace.attributes;
-                predicate = format!("({predicate}) AND ({})", filter_sql(filter, attributes)?);
-            }
+            let predicate = self.filtered_predicate(filter)?;
             let projection: BTreeSet<&str> = ["source_id", "root_id"]
                 .into_iter()
                 .chain(columns.iter().copied())
