@@ -1036,7 +1036,7 @@ async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -
             format!("source_id = {}", fyrr_reader::storage::sql(&source.id))
         } else {
             format!(
-                "source_id = {} AND array_length(readers) = 0",
+                "source_id = {} AND empty(readers)",
                 fyrr_reader::storage::sql(&source.id)
             )
         };
@@ -1592,6 +1592,12 @@ async fn cleanup_versions(
     let mut unverified_protected = 0;
     let mut candidates = Vec::new();
     for candidate in plan.candidate_files {
+        // The staging file of an upload to local storage (`name#digits`), which no
+        // object path reaches: `local_staging` alone removes it.
+        let staging = candidate.path.rsplit_once('#');
+        if staging.is_some_and(|(_, digits)| digits.bytes().all(|byte| byte.is_ascii_digit())) {
+            continue;
+        }
         let path = Path::from(candidate.path);
         let relative = path.prefix_match(&dataset_root).map_or_else(
             || path.to_string(),
@@ -1768,10 +1774,12 @@ pub(crate) async fn purge_warnings(
             return Ok(true);
         }
         let dataset = pinned(config, head).await?;
+        // `empty`, not `array_length`: Lance reads the lengths of a list by a path
+        // of its own, which opens every data file once more.
         let rows = dataset
             .scan()
             .project(&["metadata_json", "source_revision"])?
-            .filter("array_length(readers) = 0 AND source_id NOT LIKE '__fyrr_state_%'")?
+            .filter("empty(readers) AND source_id NOT LIKE '__fyrr_state_%'")?
             .limit(Some(64), None)?
             .try_into_batch()
             .await?;

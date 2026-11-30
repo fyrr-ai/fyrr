@@ -13,11 +13,11 @@ all-features = true
 [advisories]
 # Every ignore needs a reason and is revisited when Lance moves.
 ignore = [
-    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, not vulnerable; transitive through lance-index 14.0.3 with no safe upgrade" },
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, not vulnerable; transitive through lance-bitpacking 15.0.0 with no safe upgrade" },
     # chrono family: unmaintained, not vulnerable. Arrow, DataFusion and Lance
     # depend on chrono with no maintained replacement upstream, so removing it
     # from fyrr's own crates would not remove it from the build.
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; required by arrow, datafusion and lance 14.0.3 with no safe upgrade" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; required by arrow, datafusion and lance 15.0.0 with no safe upgrade" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained, not vulnerable; transitive through arrow and datafusion with no safe upgrade" },
     { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained because it wraps chrono, not vulnerable; transitive with no safe upgrade" },
 ]
@@ -28,6 +28,8 @@ ignore = [
 # constant_time_eq 0.6.1: CC0-1.0 OR MIT-0 OR Apache-2.0; no advisory
 # (cargo deny check). Version 0.4.2 remains transitively through blake3.
 # aws-smithy-schema 1.2: Apache-2.0; no advisory (cargo deny check).
+# Lance 15 additions: argminmax is MIT; pco, better_io, dtype_dispatch and the
+# new Lance crates are Apache-2.0.
 # Lance 14 additions: approx, lance-jsonb, nalgebra and simba are Apache-2.0;
 # safe_arch and wide offer Zlib OR Apache-2.0 OR MIT. The added zstd 0.14
 # and zstd-safe 8 versions are BSD-3-Clause. All pass license/advisory checks.

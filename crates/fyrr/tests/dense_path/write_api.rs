@@ -3636,6 +3636,16 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
     }
 }
 
+/// The inventory of a publication derives the path of a deletion file, so Lance
+/// keeps each deletion vector in one, and the manifest asks for no other feature.
+fn only_deletion_files_are_flagged(manifest: &lance::table::format::Manifest) {
+    // FLAG_DELETION_FILES, the only flag a fyrr table needs of a reader or writer.
+    assert_eq!(manifest.reader_feature_flags & !1, 0);
+    assert_eq!(manifest.writer_feature_flags & !1, 0);
+    let mut deletions = manifest.fragments.iter().flat_map(|f| &f.deletion_file);
+    assert!(deletions.all(|file| file.path.is_none() && file.inline.is_none()));
+}
+
 /// Asserts that each publication of the chain records the files of each of its
 /// index segments as storage lists them, and that Lance's index metadata does
 /// too, and no more of an index than its name, UUID and partitions. Returns the
@@ -3657,6 +3667,7 @@ async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<Str
             .checkout_version(manifest.lance_version)
             .await
             .unwrap();
+        only_deletion_files_are_flagged(version.manifest());
         let native = version.load_indices().await.unwrap();
         let described = super::coordination::described_indexes(&version).await;
         for index in &manifest.indexes {

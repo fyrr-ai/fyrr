@@ -44,7 +44,7 @@ build this way, through mise and mr-boxington:
 
 ```sh
 mise install                                # the tools mise pins, mbx among them
-mise exec -- scripts/doctor --local         # toolchain, protoc, connectors/.venv
+mise exec -- scripts/doctor --local         # toolchain, connectors/.venv
 mise exec -- bash -c 'source scripts/lib.sh && cargo build --locked -p fyrr'
 ```
 

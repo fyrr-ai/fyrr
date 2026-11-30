@@ -1,7 +1,6 @@
 use super::*;
 use crate::search::FilterSelection;
 use chrono::{DateTime, Utc};
-use fyrr_core::attributes::analyzer::Tokenizer;
 use fyrr_core::attributes::{AttributeSchema, AttributeType, parse_uuid};
 use fyrr_core::limits::mcp::{MAX_REGEX_BYTES, MAX_REGEX_PROGRAM_BYTES};
 use lance_index::scalar::{
@@ -429,28 +428,16 @@ impl PreparedReader {
         Ok(())
     }
     /// Whether a query may read the full-text index of an attribute: the
-    /// manifest records one, and it is not one of n-grams: Lance gives every
-    /// n-gram of a value the same position and takes them as alternatives, so
-    /// an `all` match would find a value with any one of them (the pin test
-    /// records it).
-    /// shortcut: no prefix matching, which waits for #170.
+    /// manifest records one.
     pub(crate) fn check_full_text(&self, attribute: &str) -> Result<()> {
-        let index = self
-            .manifest
+        self.manifest
             .settings
             .namespace
             .attribute_indexes
             .get(attribute)
             .filter(|index| index.full_text)
-            .ok_or(InvalidArgument)?;
-        if index
-            .analyzer
-            .as_ref()
-            .is_some_and(|a| a.tokenizer == Tokenizer::Ngram)
-        {
-            return Err(InvalidArgument);
-        }
-        Ok(())
+            .map(|_| ())
+            .ok_or(InvalidArgument)
     }
     /// The phrase query on the index of `searchable_text`, which needs the
     /// positions the namespace may not store.

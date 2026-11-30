@@ -2031,8 +2031,13 @@ async fn requests_per_round(rounds: &[&[&str]], conditional: bool) -> Vec<Vec<St
 /// about 20 for each publication since the segments were merged.
 const WRITE_INDEX_READS: usize = 20;
 
+/// Reads of each vector segment by a commit that adds one: Lance compares the
+/// type and the metric of all segments of the index, from their files.
+const VECTOR_SEGMENT_READS: usize = 2;
+
 /// A round after the first reads of the indexes only the newest segments: the older
-/// ones stay in the namespace's session.
+/// ones stay in the namespace's session, but for the type and the metric of each
+/// vector segment.
 fn assert_rounds(requests: &[Vec<String>], namespaces: usize) {
     let reads: Vec<_> = requests
         .iter()
@@ -2044,15 +2049,15 @@ fn assert_rounds(requests: &[Vec<String>], namespaces: usize) {
         })
         .collect();
     assert!(
-        reads[1..]
-            .iter()
-            .all(|indexes| *indexes <= WRITE_INDEX_READS * namespaces),
+        (2..).zip(&reads[1..]).all(|(segments, indexes)| *indexes
+            <= (WRITE_INDEX_READS + VECTOR_SEGMENT_READS * segments) * namespaces),
         "GET _indices/ per round: {reads:?}"
     );
 }
 
 /// A writer service that publishes one namespace again and again reads no index
-/// segment again and again.
+/// segment again and again, but for the type and the metric of each vector
+/// segment (`VECTOR_SEGMENT_READS`).
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_publishing_writer_service_reads_the_newest_index_segments() {
@@ -2073,12 +2078,13 @@ async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_o
 /// The storage requests of one warm API write of one row by method and kind of
 /// object, as measured, to the configured namespace or to another. A kind that
 /// is not here, a cursor or an envelope, is not asked for. The writes are exact;
-/// the reads are upper bounds.
+/// the reads are upper bounds, for the first of the writes that are counted, which
+/// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 51 other reads).
 const API_WRITE_REQUESTS: [(&str, usize); 5] = [
     ("PUT head.json", 3),
     ("PUT other", 29),
     ("GET head.json", 3),
-    ("GET other", 52),
+    ("GET other", 57),
     ("HEAD other", 22),
 ];
 

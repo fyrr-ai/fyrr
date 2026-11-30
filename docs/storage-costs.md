@@ -131,7 +131,10 @@ due pass and the wake for the head change it caused).
 
 A sync or a commit that has work writes what it publishes: envelopes, Lance
 data and index files, a manifest and the head. Those requests grow with the
-changed documents, not with time.
+changed documents, not with time, but for one kind: a commit that adds a segment to a
+vector index reads every kept segment of that index twice, the segments concurrently (a
+write of one row makes about 55 `GET`s without them, and 65, 95 and 137 with 5, 20 and 40
+segments; maintenance merges them).
 
 **Document writes of the HTTP API** read `api-keys.json` in the storage root,
 with a published key or without, and never without a request. A process has at
@@ -146,7 +149,7 @@ once in every reader that switches to it.
 
 | Side | Requests per publication |
 | --- | --- |
-| Writer | the envelopes the syncs wrote, the Lance data and index files of the change, the manifest and the head: mostly `PUT`, growing with the changed documents |
+| Writer | the envelopes the syncs wrote, the Lance data and index files of the change, the manifest and the head: growing with the changed documents, and two `GET`s for each kept segment of a vector index that gets another |
 | Each reader | the new head, manifest and policy, then each file the publication adds or rewrites, once (at most 25 for a one-document change, the CI bound) |
 
 Changes that rewrite more index files cost more. The estimates below assume

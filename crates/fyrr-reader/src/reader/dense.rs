@@ -601,6 +601,7 @@ impl PreparedReader {
                 query_parallelism: 1,
                 dist_q_c: 0.0,
                 approx_mode: ApproxMode::default(),
+                rq_graph_scoring: Default::default(),
             };
             let (partitions, distances) = index
                 .find_partitions(&query)

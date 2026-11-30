@@ -20,6 +20,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   that is taken, and a first read of a source none of another source twice.
   What an unreleased build left under `evidence/` stays until the namespace is
   deleted.
+- Lance 15.0.0 (from 14.0.3). The text score of a hit in a part
+  of the namespace that no index covers yet also counts the records the subject cannot
+  read, for one string attribute, as the indexed part does
+  ([score statistics](docs/security.md#score-statistics)). A write asks storage for two
+  more reads for each segment of the vector index. `contains` with `0.0` also finds `-0.0`
+  in an array of floats.
+- `contains` and `query_attributes` take an attribute indexed with the `ngram` tokenizer:
+  `all` asks for every n-gram of the text that the analyzer keeps
+  ([matching tokens](docs/http-api.md#matching-tokens)).
+- A build no longer needs `protoc` or `unzip`.
 - **Breaking:** a `list_filters` that matches more readable rows than
   `reader.filter_count_max_rows` fails with the new code `scan_limit_exceeded`, which is
   not retryable, instead of `busy`; so does an `aggregate`, over HTTP with `400` and no
@@ -383,8 +393,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   attributes a text query scores, each with a weight, instead of only
   `searchable_text`. A document scores the sum of the weighted scores of the
   attributes it matches; `contains` takes an array too. An array stands alone
-  in `query_attributes`, and an attribute indexed with `ngram` is refused.
-  The MCP `search` tool does not take the member.
+  in `query_attributes`. The MCP `search` tool does not take the member.
 
 - A named vector attribute can be `multi`: a row holds a list of vectors of the
   attribute's `dimensions` (`"multi": true` in `namespace.vectors`), for models
@@ -447,9 +456,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   require all of its terms, and `contains`, which requires a hit to hold all
   or any tokens of a string attribute with a full-text index. Both work next to
   `filter`, with a text and with a vector ranking, and under the caller's
-  permissions. An attribute indexed with the `ngram` tokenizer is refused:
-  prefix matching waits for a newer Lance. The MCP `search` tool does not take
-  them.
+  permissions. The MCP `search` tool does not take them.
 - The JSON `query` route takes `fields.highlights`: each excerpt then lists
   the `[start, end)` ranges of its tokens that match the query, in the
   codepoints of the record like its `start` and `end`. A token matches as the

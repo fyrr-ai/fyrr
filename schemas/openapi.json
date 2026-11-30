@@ -1327,7 +1327,7 @@
         "required": [
           "attribute"
         ],
-        "description": "One condition of the `contains` member of a JSON `query` request, on the\nfull-text index of a string or string array attribute, which is not built\nwith the `ngram` tokenizer. Exactly one of `all` and `any`, not blank.",
+        "description": "One condition of the `contains` member of a JSON `query` request, on the\nfull-text index of a string or string array attribute. Exactly one of `all`\nand `any`, not blank.",
         "oneOf": [
           {
             "required": [

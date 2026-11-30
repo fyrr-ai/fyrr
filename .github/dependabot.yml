@@ -8,7 +8,7 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
-    # Lance 14.0.3 exposes Arrow 58, DataFusion 54 and object_store 0.14
+    # Lance 15.0.0 exposes Arrow 59, DataFusion 55 and object_store 0.14
     # types. Upgrade these together.
     ignore:
       - dependency-name: "arrow-*"

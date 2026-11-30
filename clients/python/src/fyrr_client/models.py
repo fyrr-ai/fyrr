@@ -229,8 +229,8 @@ class QueryAttribute(TypedDict):
 
 class Contains(TypedDict):
     """One condition of the `contains` member of a JSON `query` request, on the
-    full-text index of a string or string array attribute, which is not built
-    with the `ngram` tokenizer. Exactly one of `all` and `any`, not blank.
+    full-text index of a string or string array attribute. Exactly one of `all`
+    and `any`, not blank.
     """
     attribute: str
     """A string or string array attribute with a full-text index."""

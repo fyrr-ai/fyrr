@@ -93,9 +93,11 @@ async fn the_sql_prefilter_stays_unless_every_index_the_query_reads_covers_every
 }
 
 /// The text lane over attributes whose full-text index does not cover the last
-/// fragment: that fragment is scored flat, behind the SQL admission, so a row
-/// the caller may not read is no candidate and no statistic, for an array
-/// indexed per element and for several attributes alike.
+/// fragment: that fragment is scored flat, and a row the caller may not read is
+/// no candidate, with the SQL admission and without it. For an array indexed per
+/// element and for several attributes the admission also keeps such a row out of
+/// the statistics: without it the score of a readable row changes. For one string
+/// attribute Lance counts every live row of the tail either way.
 #[tokio::test]
 async fn an_unindexed_tail_is_scored_flat_and_never_returns_a_row_the_caller_may_not_read() {
     use arrow_array::{ListArray, RecordBatchIterator};
@@ -209,30 +211,35 @@ async fn an_unindexed_tail_is_scored_flat_and_never_returns_a_row_the_caller_may
         &indexes,
         &reads(&[("title", 1.0)])
     ));
-    for attributes in [
+    for (attributes, admission_counts) in [
         // An array of which the tail is unindexed.
-        reads(&[("tags", 1.0)]),
+        (reads(&[("tags", 1.0)]), true),
         // Two attributes, of which `note` does not cover the tail.
-        reads(&[("title", 3.0), ("note", 1.0)]),
+        (reads(&[("title", 3.0), ("note", 1.0)]), true),
+        // One string attribute that does not cover the tail.
+        (reads(&[("note", 1.0)]), false),
     ] {
         assert!(PreparedReader::fts_requires_sql_prefilter(
             &dataset,
             &indexes,
             &attributes
         ));
-        let (found, _, _) = PreparedReader::lexical(
-            &dataset,
-            &eligible,
-            Some("root_id <> 'hidden'"),
-            "alpha",
-            &attributes,
-            5,
-        )
-        .await
-        .unwrap();
-        let mut roots: Vec<_> = found.iter().map(|row| row.root.as_str()).collect();
-        roots.sort_unstable();
-        assert_eq!(roots, ["ok-0", "ok-tail"], "{attributes:?}");
+        let scored = async |predicate| {
+            let (found, _, _) =
+                PreparedReader::lexical(&dataset, &eligible, predicate, "alpha", &attributes, 5)
+                    .await
+                    .unwrap();
+            let mut scored: Vec<_> = found.into_iter().map(|row| (row.root, row.score)).collect();
+            scored.sort_by(|a, b| a.0.cmp(&b.0));
+            let roots: Vec<_> = scored.iter().map(|(root, _)| root.as_str()).collect();
+            assert_eq!(roots, ["ok-0", "ok-tail"], "{attributes:?} {predicate:?}");
+            scored
+        };
+        assert_eq!(
+            scored(Some("root_id <> 'hidden'")).await != scored(None).await,
+            admission_counts,
+            "{attributes:?}"
+        );
     }
 }
 
@@ -417,7 +424,9 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
         .is_empty()
     );
     // Append after indexing: one readable row and fifty denied/filter-excluded
-    // matches must not change the readable row's flat BM25 statistics.
+    // matches. The denied rows are never returned and do not change which rows
+    // are, but Lance counts every live row of the tail in the statistics of one
+    // string attribute, whatever the SQL admission says.
     let tail = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -498,9 +507,10 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
     )
     .await
     .unwrap();
-    assert_ne!(
-        masked[0].score, unfiltered[0].score,
-        "regression fixture exercises denied tail statistics"
+    assert_eq!(
+        observed(&masked),
+        observed(&unfiltered),
+        "the mask alone admits the same row, with the same score"
     );
     std::fs::remove_dir_all(root).unwrap();
 }

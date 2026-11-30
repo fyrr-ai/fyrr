@@ -29,11 +29,8 @@ ARG CARGO_BUILD_JOBS=4
 ENV RUSTUP_TOOLCHAIN=1.97.1 \
     CARGO_TARGET_DIR=/cache/target
 WORKDIR /src
-# The pinned, checksum-verified protoc that Lance's build scripts need.
 COPY scripts/lib.sh scripts/pins.env scripts/
-RUN bash -c 'source scripts/lib.sh && ensure_tool protoc'
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
-COPY .cargo .cargo
 COPY crates crates
 # Worktrees can supply source mtimes older than the shared Cargo cache.
 # Refresh workspace inputs under the cache lock; versioned dependencies stay cached.

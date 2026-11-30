@@ -99,7 +99,6 @@ jobs:
         if: steps.binary.outputs.cache-hit != 'true'
         run: |
           source scripts/lib.sh
-          ensure_tool protoc
           cargo build --locked -p fyrr
           install -D target/debug/fyrr target/ci-build/full/fyrr
 

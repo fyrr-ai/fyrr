@@ -251,7 +251,7 @@ pub(crate) fn namespace_settings(
     } else if namespace.analyzer.tokenizer == crate::attributes::analyzer::Tokenizer::Ngram {
         error(
             "namespace.analyzer",
-            "the ngram tokenizer is not offered for the text: attributes inherit it, and a phrase or an `all` match would find rows with any one n-gram".into(),
+            "the ngram tokenizer is not offered for the text: attributes inherit it, its index holds no positions for a phrase, and an excerpt would match every sentence".into(),
         );
     }
     if let Err(code) = crate::attributes::check_schema(&namespace.attributes) {
