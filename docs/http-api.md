@@ -400,9 +400,8 @@ one attribute and half in another does not match. Only the scale of the
 weights between attributes counts: the lane's scores are normalized before they
 are fused with the vector lane. Each attribute is a `string` or an array of
 strings whose [index options](tuning.md#namespaceattributes) include `full_text`;
-any other, one without the index, or one whose index is built with the `ngram`
-tokenizer, is `400 invalid_argument`, as is a repeated attribute or a weight out
-of range. It is `invalid_argument` without a text query. A hit's excerpt still
+any other, or one without the index, is `400 invalid_argument`, as is a repeated
+attribute or a weight out of range. It is `invalid_argument` without a text query. A hit's excerpt still
 comes from the text of the document.
 
 | Member | Meaning |
@@ -447,11 +446,15 @@ every condition and also the `filter` and the caller's permissions, as with
 
 An attribute that does not exist or has no full-text index is `400
 invalid_argument`, and so is a condition with both or neither of `all` and
-`any`. So is an attribute whose index is built with the `ngram` tokenizer: Lance
-gives every n-gram of a value the same position and takes them as alternatives,
-so a condition on all tokens would find a value that has any one of them.
-Matching the start of a value, for search as you type, waits for a newer Lance
-pin ([#170](https://github.com/fyrr-ai/fyrr/issues/170)).
+`any`.
+
+The tokens of an index with the `ngram` tokenizer are n-grams, so `all` asks for
+every n-gram of the text that the analyzer keeps, in any order. It keeps those of
+`ngram_min_length` to `ngram_max_length` characters and, as of any token, fewer
+than `max_token_length` bytes, and with `prefix_only` only the starts of the text.
+So `all` is no substring or prefix match: the analyzer may keep the n-grams of a
+part of the text only, and `red shoes` then finds `red fox`. A text of which it
+keeps none finds nothing.
 
 ```sh
 curl https://fyrr.example.com/v1/namespaces/main/query \
@@ -473,7 +476,7 @@ listing, which has no ranking to narrow, and with `sub_queries`.
 | Member | Meaning |
 | --- | --- |
 | `text` | The phrase, 1–4096 UTF-8 bytes. |
-| `slop` | Tokens allowed between two tokens of the phrase. Only 0, the default (adjacent tokens), is accepted: Lance 14.0.3 loses matches for a larger slop, so it is `400 invalid_argument` until a newer Lance ([#170](https://github.com/fyrr-ai/fyrr/issues/170)). |
+| `slop` | Tokens allowed between two tokens of the phrase. Only 0, the default (adjacent tokens), is accepted: Lance loses matches for a larger slop, so it is `400 invalid_argument`. |
 
 A phrase needs the positions of the tokens, which a namespace stores only when
 it is created with `fts_positions = true` in `[namespace]` (see

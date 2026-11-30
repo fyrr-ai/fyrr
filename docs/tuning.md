@@ -53,8 +53,8 @@ and `fts_max_token_length`, which the analyzer replaces, are not accepted any
 more: use `language`, `stop_words`, `ascii_folding` and `max_token_length`.
 
 The `ngram` tokenizer is not offered for the text: attribute indexes inherit
-the analyzer, and a `phrase` or an `all` match on n-grams would find rows with
-any one of them. It is a configuration error at `namespace.analyzer`.
+the analyzer, an index of n-grams holds no positions for a `phrase`, and an
+excerpt would match every sentence. It is a configuration error at `namespace.analyzer`.
 
 Unlike the analyzer of an attribute, the analyzer of the text cannot change
 once the namespace exists: it is part of the policy artifact the namespace
@@ -331,7 +331,7 @@ always lowercased. Every key is optional.
 | `max_token_length` | `40` | 1–1024: a token of that many UTF-8 bytes or more is dropped, so the default keeps tokens of up to 39; an n-gram is a token too. |
 | `ngram_min_length` | `3` | 1–16: shortest n-gram; only with `tokenizer = "ngram"`. |
 | `ngram_max_length` | `3` | `ngram_min_length`–16: longest n-gram; only with `tokenizer = "ngram"`. |
-| `prefix_only` | `false` | Only the n-grams that start the value; only with `tokenizer = "ngram"`. A [`contains` condition](http-api.md#matching-tokens) refuses an attribute with this tokenizer. |
+| `prefix_only` | `false` | Only the n-grams that start the value; only with `tokenizer = "ngram"`. See [`contains`](http-api.md#matching-tokens). |
 
 The `ngram` tokenizer keeps every n-gram, so it takes no `language` and no
 `stop_words`, and its index holds up to `ngram_max_length - ngram_min_length + 1`
@@ -581,16 +581,17 @@ reads two environment variables once per process, and fyrr leaves them alone:
   takes effect at the next full-text build or merge. The index holds one
   `part_*_tokens.lance` file per partition in its directory under `_indices`.
 - `LANCE_FTS_SEARCH_CHUNK`, exported to the reader: partitions of an index
-  segment scored one after another by one compute task (16 by default). With
-  `1`, every partition is its own task, and one query scores several at once.
+  segment scored one after another by one compute task. By default Lance takes 2
+  to 16, fewer when few queries run. With `1`, every partition is its own task,
+  and one query scores several at once.
 
 What to expect:
 
 - Partitions shorten one query on a host with idle cores. They do not raise
   throughput under load: the tasks of concurrent requests share the same
-  compute threads (`LANCE_CPU_THREADS`, by default the CPU count minus two),
-  and each request adds some CPU for repeated per-partition work. A host with
-  three or fewer CPUs gains nothing: Lance's compute pool then has one thread.
+  compute threads (`LANCE_CPU_THREADS`, by default the CPU count minus a quarter
+  of it, at most two), and each request adds some CPU for repeated per-partition
+  work. A host with one CPU gains nothing: Lance's compute pool then has one thread.
 - Each partition has its own token dictionary and document table, so the index
   grows with the partition count. An earlier measurement of a rebuild into
   four partitions (a smaller `LANCE_FTS_PARTITION_SIZE`) on another Lance

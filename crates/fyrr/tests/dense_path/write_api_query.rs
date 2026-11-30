@@ -827,7 +827,7 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
         .iter()
         .map(|(id, text, title, note, reader)| {
             json!({"id": id, "text": text, "title": title, "note": note, "code": title,
-                   "readers": [reader]})
+                   "cut": title, "readers": [reader]})
         })
         .collect();
     assert_eq!(
@@ -838,8 +838,12 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
                 &json!({
                     "settings": {
                         "attributes": {"title": "string", "note": "string", "code": "string",
-                                       "price": "float"},
+                                       "cut": "string", "price": "float"},
                         "attribute_indexes": {
+                            "cut": {"full_text": true, "analyzer": {
+                                "tokenizer": "ngram", "ngram_min_length": 3,
+                                "ngram_max_length": 8, "prefix_only": true,
+                                "max_token_length": 4}},
                             "title": {"full_text": true},
                             "note": {"full_text": true},
                             "code": {"full_text": true, "analyzer": {
@@ -924,12 +928,31 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
     assert_eq!(lexical(json!("any")).await, ["a", "b", "e"]);
     assert_eq!(lexical(Value::Null).await, ["a", "b", "e"]);
 
-    // An n-gram index holds the n-grams of a value as alternatives, so it does
-    // not answer a condition on tokens; there is no `prefix` member. The
-    // attribute needs a full-text index, and a condition has one text.
+    // The tokens of an index of the starts of a value are those starts, of up to
+    // 8 characters: `all` finds the values that start with the text, or with its
+    // first 8 characters, and `any` those that share a start with it.
+    for (condition, expected) in [
+        (json!({"all": "red"}), &["a", "b"][..]),
+        (json!({"all": "red sh"}), &["a"]),
+        (json!({"all": "Red Shoes for"}), &["a"]),
+        (json!({"all": "shoes"}), &[]),
+        (json!({"any": "red sh"}), &["a", "b"]),
+    ] {
+        let mut condition = condition;
+        condition["attribute"] = json!("code");
+        assert_eq!(
+            found(text.clone(), json!([condition])).await,
+            expected,
+            "{condition}"
+        );
+    }
+    // An analyzer that keeps only the n-grams below four bytes keeps "red" of
+    // "red shoes": the condition holds for "red hat", too.
+    let cut = json!([{"attribute": "cut", "all": "red shoes"}]);
+    assert_eq!(found(text.clone(), cut).await, ["a", "b"]);
+    // There is no `prefix` member. The attribute needs a full-text index, and a
+    // condition has one text.
     for contains in [
-        json!([{"attribute": "code", "all": "red sh"}]),
-        json!([{"attribute": "code", "any": "red sh"}]),
         json!([{"attribute": "note", "all": "red sh", "prefix": true}]),
         json!([{"attribute": "price", "all": "red"}]),
         json!([{"attribute": "missing", "all": "red"}]),
@@ -1074,6 +1097,8 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
         sorted(lexical("alpha", json!([by("body", 1.0)]), "any").await),
         ["b", "c"]
     );
+    // An attribute indexed by the starts of its value ranks by them.
+    assert_eq!(lexical("alp", json!([by("code", 1.0)]), "all").await, ["a"]);
     // Several attributes score the sum of their weighted scores, and the weights
     // decide the order of the three documents that match: the subject
     // outweighs the body, or the body the subject.
@@ -1143,7 +1168,7 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
     assert!(by_several.contains(&"f".to_owned()), "{by_several:?}");
     assert!(!by_several.contains(&"g".to_owned()), "{by_several:?}");
 
-    // Refused: an attribute with no full-text index, one of n-grams, one that is
+    // Refused: an attribute with no full-text index, one that is
     // not text, an unknown one, an array next to another attribute, a repeat, a
     // weight out of range, no attribute, and more than eight.
     let nine: Vec<Value> = (0..9)
@@ -1151,7 +1176,6 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
         .collect();
     for attributes in [
         json!([{"attribute": "plain"}]),
-        json!([{"attribute": "code"}]),
         json!([{"attribute": "price"}]),
         json!([{"attribute": "missing"}]),
         json!([{"attribute": "tags"}, {"attribute": "subject"}]),
@@ -2172,7 +2196,7 @@ async fn identity_write_api_searches_multi_vector_attributes_on_storage() {
 
 /// A `phrase` member keeps the hits whose text holds its tokens next to one
 /// another in this order, for a text and a vector ranking alike; a `slop`
-/// above 0 is refused, because Lance 14.0.3 loses matches for it; it is joined to the filter by AND and refused where
+/// above 0 is refused, because Lance loses matches for it; it is joined to the filter by AND and refused where
 /// there is no ranking to narrow.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]

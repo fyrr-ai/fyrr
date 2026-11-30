@@ -217,8 +217,8 @@ pub enum TermMatch {
 }
 
 /// One condition of the `contains` member of a JSON `query` request, on the
-/// full-text index of a string or string array attribute, which is not built
-/// with the `ngram` tokenizer. Exactly one of `all` and `any`, not blank.
+/// full-text index of a string or string array attribute. Exactly one of `all`
+/// and `any`, not blank.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("oneOf" = [
