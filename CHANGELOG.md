@@ -9,6 +9,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- `config check` warns when there are `[[sources]]` and no `embedding.endpoint`.
+  The file stays valid: a connector's sections may carry their own vectors.
+
 - A document write of the HTTP API goes straight to the committer of the process
   that took it: it stores no envelope and no `_api` cursor, and nothing of it is
   kept for later. It is answered `200` after its publication, as before. One whose
