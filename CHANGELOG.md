@@ -855,6 +855,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- `writer namespace create` and `config check` refuse what the HTTP API refuses: a
+  `[namespace.write_api]` whose `text_attribute` is `id`, the key of a row, or an
+  attribute `id` beside it. Such a namespace was created, and every upsert was
+  `400 text_missing`. An existing one is served as before; rename the key in the file.
 - `fyrr reader search` works with `[reader.http]` in the file: it searches as
   `identity.stdio_user`, as `reader serve` without HTTP does. It always ended with
   `authorization_unavailable`.

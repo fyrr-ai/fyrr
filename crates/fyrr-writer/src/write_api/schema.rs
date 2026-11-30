@@ -75,9 +75,9 @@ pub(super) fn changed_schema(
 }
 
 /// Settings are held to the bounds of a configuration before anything is built
-/// from them; `id` is the key of a row in the request.
+/// from them.
 fn check_settings(settings: &NamespaceSettings) -> Result<(), WriterError> {
-    if settings.validate().is_err() || settings.namespace.attributes.contains_key("id") {
+    if settings.validate().is_err() || settings.namespace.row_key_taken().is_some() {
         return Err(WriterError::PublicationInvalid);
     }
     Ok(())
@@ -116,14 +116,6 @@ pub(super) async fn resolve_namespace(
     let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
         let settings = laid_over(&crate::commit::namespace_settings(config), requested)?;
         check_settings(&settings)?;
-        if settings
-            .namespace
-            .write_api
-            .as_ref()
-            .is_some_and(|api| api.text_attribute == "id")
-        {
-            return Err(WriterError::PublicationInvalid.into());
-        }
         return Ok((None, settings));
     };
     let (store, root) = fyrr_reader::storage::namespace_store(config)?;

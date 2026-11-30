@@ -235,6 +235,19 @@ impl PersistedSettings {
             _ => unreachable!("every setting has a default and serializes"),
         }
     }
+
+    /// The setting that gives `id`, the key of a row of the write API, to an
+    /// attribute or to the text: no row could carry that. A namespace is not created
+    /// with one; the stored settings of one that was are read as they are.
+    pub fn row_key_taken(&self) -> Option<&'static str> {
+        let api = self.write_api.as_ref()?;
+        if api.text_attribute == "id" {
+            Some("namespace.write_api.text_attribute")
+        } else {
+            let declared = self.attributes.contains_key("id");
+            declared.then_some("namespace.attributes.id")
+        }
+    }
 }
 
 /// How a namespace written through the HTTP API stores and shows its rows. Fixed

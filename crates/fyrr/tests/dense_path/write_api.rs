@@ -2290,6 +2290,27 @@ async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_s
     );
 }
 
+/// A namespace whose rows could not carry their text is not created, whichever way.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_creates_no_namespace_whose_text_is_the_row_key_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let base = &text[..text.find("[[sources]]").unwrap()];
+    for (attribute, created) in [("id", false), ("body", true)] {
+        let set = format!("{base}\n[namespace.write_api]\ntext_attribute = '{attribute}'\n");
+        std::fs::write(&config, set).unwrap();
+        for args in [&["config", "check"][..], &["writer", "namespace", "create"]] {
+            let output = host_command(&config).args(args).output().unwrap();
+            assert_eq!(output.status.success(), created, "{}", report(&output));
+            let shown = report(&output).contains("namespace.write_api.text_attribute");
+            assert_eq!(shown, !created, "{}", report(&output));
+        }
+        assert_eq!(storage(&config).join("head.json").exists(), created);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Refused writes of the API are answered 409 each time, also after a restore; the
 /// writes between them publish, and none leaves an envelope ID, a marker, a chain or
 /// a data file.
