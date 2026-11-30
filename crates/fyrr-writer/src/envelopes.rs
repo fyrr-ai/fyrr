@@ -378,10 +378,12 @@ pub(crate) async fn discard_purged(
     Ok(policy)
 }
 
+/// Deletes the envelopes that are old and over. Returns how many, and the members
+/// objects that the log named, as [`crate::commit::CleanupEvidence`] holds them.
 pub(crate) async fn cleanup_held(
     config: &Config,
     lease: &crate::lease::LeaseGuard,
-) -> Result<usize> {
+) -> Result<(usize, Option<BTreeSet<String>>)> {
     crate::maintenance::verify_history(config, &lease.head().await?).await?;
     discard_purged(config, lease).await?;
     let head = lease.head().await?;
@@ -390,6 +392,7 @@ pub(crate) async fn cleanup_held(
         resolved,
         unresolved,
         envelopes,
+        members,
     } = crate::commit::cleanup_evidence(config, &head).await?;
     let policy: fyrr_core::publication::PolicyArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
@@ -516,7 +519,7 @@ pub(crate) async fn cleanup_held(
     .await?
     .len();
     durability.finish().await?;
-    Ok(deleted)
+    Ok((deleted, members))
 }
 
 #[cfg(test)]

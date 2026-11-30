@@ -116,8 +116,10 @@ Published versions are kept for `writer.purge_window` (one day) and at least
 `writer.version_grace` (one hour) after they stop serving. `fyrr writer
 maintain` runs in lease-held steps: it publishes pending permission changes,
 removes unreadable rows, compacts fragments, updates indexes and deletes
-retired versions, applied envelopes and the publication manifests and
-checkpoints that only older versions named. `fyrr writer serve` runs it when
+retired versions, applied envelopes, the publication manifests and
+checkpoints that only older versions named, and the member, container grant
+and directory objects that no head of the last `writer.version_grace` names.
+`fyrr writer serve` runs it when
 the served version has a vector index with more than 64 segments and two neighbors that fit one merge step (see `writer.maintenance.step_max_duration`), or, at most once
 per `writer.version_grace`, has fragments with deletions or has gone
 `writer.purge_window` minus `writer.version_grace` (or `writer.max_envelope_age`,

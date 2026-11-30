@@ -1075,6 +1075,8 @@ pub(crate) struct CleanupEvidence {
     /// The rejected envelopes whose markers no applied read consumed.
     pub(crate) unresolved: BTreeSet<String>,
     pub(crate) envelopes: Vec<(Path, PreparedEnvelope)>,
+    /// The members objects they name; none when one of them does not parse.
+    pub(crate) members: Option<BTreeSet<String>>,
 }
 
 pub(crate) async fn cleanup_evidence(
@@ -1082,7 +1084,16 @@ pub(crate) async fn cleanup_evidence(
     head: &ServingHead,
 ) -> Result<CleanupEvidence> {
     let (paths, resolved) = envelope_paths(config, head).await?;
-    let (envelopes, _) = read_envelopes(config, &paths).await?;
+    let (envelopes, unreadable) = read_envelopes(config, &paths).await?;
+    let members = unreadable.is_empty().then(|| {
+        envelopes
+            .iter()
+            .filter_map(|(_, envelope)| match &envelope.payload {
+                EnvelopePayload::Members(part) => Some(part.snapshot_object.clone()),
+                _ => None,
+            })
+            .collect()
+    });
     let reads: Vec<_> = envelopes
         .iter()
         .filter(|(path, _)| {
@@ -1102,6 +1113,7 @@ pub(crate) async fn cleanup_evidence(
         resolved,
         unresolved,
         envelopes,
+        members,
     })
 }
 
