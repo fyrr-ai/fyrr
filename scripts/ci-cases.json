@@ -116,6 +116,7 @@
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_are_listed_within_the_prefix_of_the_key": {"tier": "quick", "seconds": 40.0},
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_opened_by_path_stay_inside_the_memory_budget": {"tier": "full", "seconds": 90.0},
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_opened_by_path_stay_inside_the_mirror_budget": {"tier": "full", "seconds": 200.0},
+      "full:fyrr:test:integration/dense_path::coordination::coordination_documents_of_a_newer_minor_survive_the_older_writer_on_local_storage": {"tier": "quick", "seconds": 9},
       "full:fyrr:test:integration/dense_path::coordination::coordination_live_holder_is_busy_then_fenced_after_expiry_on_local_storage": {"tier": "quick", "seconds": 25.262},
       "full:fyrr:test:integration/dense_path::coordination::coordination_stale_publish_preserves_authoritative_head_on_local_storage": {"tier": "quick", "seconds": 1.535},
       "full:fyrr:test:integration/dense_path::dense_path_and_namespace_contracts_on_local_storage": {"tier": "full", "seconds": 32.088},

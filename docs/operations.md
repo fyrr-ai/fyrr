@@ -416,6 +416,26 @@ Any other change takes the next major, and the [changelog](../CHANGELOG.md)
 records it. A major is raised only in a release `0.x.0`, never in a
 patch `0.x.y`.
 
+A reader reads a newer minor too and ignores what it does not know. A writer does
+not write over one, since it would drop those fields: it fails with
+`newer_release_required`. So of two builds in a rolling upgrade the older one can go
+on until the newer one has written; then only the newer one, or a later release,
+writes. This holds after a rollback of the binaries as well: readers of the older
+release go on serving, and to write again you put the newer release back. A document
+that the newer release writes takes its minor at once, the serving head with the
+first lease. What the older build does with each document of a newer minor:
+
+| Document | Refused |
+| --- | --- |
+| The serving head, with the namespace lease in it | Everything that takes the lease, before any write: `writer commit` and `writer serve` (also when idle), `maintain`, `restore`, `source`, `credential`, `sync --directory`, SCIM changes, `namespace read-only`, `namespace delete`, and the same over HTTP. `namespace copy` from it. A lease of the newer release still expires; only a build that knows its head takes it. |
+| The policy, the identity, the content manifest | The same commands where they would write the document's next generation, and `namespace copy`. An idle `commit` takes no lease; the others may have taken and returned it. `namespace delete` goes on: it rewrites none of them. For an identity, also the sync of permissions and members. |
+| A stored cursor, with the lease of its source in it | `writer sync` of the source, and `namespace copy`. `commit`, `status` and `namespace delete` go on. |
+| The published API keys | `writer keys`, also for a newer major. Damaged keys are replaced. |
+| A directory snapshot, a snapshot of container grants, a stored credential | What would replace it: a directory pull or SCIM change, the commit of its source, `writer credential`. |
+
+The envelope checkpoint and `history-cut.json` carry the version of the serving head.
+Commands that write nothing, such as `writer status`, go on.
+
 **Not promised**: what one writer keeps for itself in its namespace. Any
 release may change it, and nothing else should read it:
 
@@ -433,11 +453,12 @@ of the CLI report the code:
 | --- | --- |
 | `namespace_layout_old` | A serving head, policy, identity or content manifest is of an older major: neither readers nor the writer use the namespace. Or an envelope is: then readers go on serving and only the writer stops. |
 | `storage_root_old` | The local storage root holds `.fyrr-storage.lock` or `.fyrr-storage.stage`, which v0.1.x and earlier builds wrote. |
+| `newer_release_required` | A stored document is of a newer minor: a newer release wrote it, and this build leaves it as it is. Readers go on serving; run the newer release. |
 | `cursor_invalid` | A stored cursor is of another major, or damaged: the reads of its source fail, and readers go on serving. |
 | `publication_invalid`, or `authorization_unavailable` for a policy or identity | The document is of a newer major, or damaged: for example, a process of the older release still runs after an upgrade. |
 
 The [write API](http-api.md#write-documents) answers the first two codes with
-`409`, and the last row with `503 unavailable`. The callers of a reader get `storage_unavailable` or
+`409`, `newer_release_required` with `503`, and the last row with `503 unavailable`. The callers of a reader get `storage_unavailable` or
 `authorization_unavailable` instead.
 
 An API keys artifact of another major stops no namespace, only the API keys:

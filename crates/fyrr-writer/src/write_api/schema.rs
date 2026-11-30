@@ -1,5 +1,6 @@
 use super::*;
 use crate::commit::takes_row_key;
+use crate::lease::rewritten;
 
 /// How long a schema change waits for the lease: tries, and the pause between them.
 const LEASE_WAIT_TRIES: u32 = 50;
@@ -125,6 +126,8 @@ pub(super) async fn resolve_namespace(
     let settings = changed_schema(&policy.settings, requested)?;
     // Refused before anything is embedded or written. The committer judges it
     // again, under the namespace lease, as it publishes the write.
+    rewritten::<ServingHead>(head.schema_version)?;
+    rewritten::<PolicyArtifact>(policy.schema_version)?;
     if policy.read_only {
         return Err(WriterError::NamespaceReadOnly.into());
     }

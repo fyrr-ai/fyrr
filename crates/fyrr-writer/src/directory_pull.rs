@@ -18,8 +18,7 @@ pub(crate) async fn current(
     let (store, root) = namespace_store(config)?;
     let identity: IdentityArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.identity).await?;
-    let Some(input) = identity
-        .inputs
+    let Some(input) = crate::membership::inputs(&identity)?
         .iter()
         .find(|i| i.kind == IdentityInputKind::Directory)
     else {
@@ -316,6 +315,8 @@ async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
     }
     let mut snapshot: DirectorySnapshot =
         fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::DirectorySnapshotInvalid)?;
+    // Stored with the fields this build knows.
+    snapshot.schema_version = snapshot.schema_version.min(DirectorySnapshot::VERSION);
     snapshot.built_at = fyrr_core::clock::now();
     snapshot.state = None;
     Ok(snapshot)

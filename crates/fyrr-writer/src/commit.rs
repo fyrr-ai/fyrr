@@ -42,7 +42,7 @@ pub use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;
 pub(crate) use namespace::{configured_identity, takes_row_key};
 pub use namespace::{create, delete, set_read_only, set_read_only_held};
-pub(crate) use namespace::{ensure_writable, publish_policy};
+pub(crate) use namespace::{ensure_writable, publish_policy, rewritable_policy};
 pub(crate) use publication::{previous_manifest, publish};
 
 pub async fn pending(config: &Config, head: &ServingHead) -> Result<Vec<PreparedEnvelope>> {
@@ -1052,8 +1052,7 @@ pub async fn commit_until_stopped(
     // Every tick takes the namespace's current settings: a long-running service
     // must not judge batches by the settings of a namespace it served before.
     let (store, root) = namespace_store(config)?;
-    let policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy = rewritable_policy(store.as_ref(), &root, &head).await?;
     let config = &config
         .with_settings(&policy.settings)
         .ok_or(WriterError::ConfigurationInvalid)?;

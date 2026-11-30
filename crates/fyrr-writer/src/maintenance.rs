@@ -1417,7 +1417,7 @@ async fn superseded_inputs(
     for (pointer, older) in pointers.chain(older.map(|pointer| (pointer, true))) {
         let identity: IdentityArtifact =
             fyrr_reader::storage::artifact(store.as_ref(), &root, pointer).await?;
-        for input in identity.inputs {
+        for input in crate::membership::inputs(&identity)? {
             let path = Path::from(format!("{root}/{}", input.object));
             if named.insert(key(&path)) && states && input.kind == IdentityInputKind::Directory {
                 let read = crate::secrets::read(config, store.as_ref(), &path).await;

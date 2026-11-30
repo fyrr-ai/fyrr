@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use fyrr_core::config::Config;
 use fyrr_core::limits::digest;
 use fyrr_core::publication::{Lease, ServingHead};
-use fyrr_core::{Contract, write_contract};
+use fyrr_core::{Contract, SchemaVersion, write_contract};
 use fyrr_reader::storage::{StorageError, namespace_store};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
@@ -81,6 +81,15 @@ pub(crate) fn version_of(meta: &ObjectMeta) -> UpdateVersion {
     }
 }
 
+/// The version of a stored document that is written again. One of a newer minor
+/// holds fields that this build does not know and would drop.
+pub(crate) fn rewritten<T: Contract>(found: SchemaVersion) -> Result<SchemaVersion> {
+    if found > T::VERSION {
+        return Err(WriterError::NewerReleaseRequired);
+    }
+    Ok(T::VERSION)
+}
+
 pub(crate) async fn cas_put<T: Contract>(
     store: &dyn ObjectStore,
     path: &Path,
@@ -115,7 +124,8 @@ struct HeldHead {
     status: HeadStatus,
 }
 
-/// The head with no live lease on it, and the version a write must replace.
+/// The head with no live lease on it, as this build writes it, and the version a
+/// write must replace.
 #[allow(clippy::print_stderr)]
 async fn free_head(
     config: &Config,
@@ -124,10 +134,11 @@ async fn free_head(
     let path = root.join("head.json");
     let object = store.get(&path).await?;
     let expected = version_of(&object.meta);
-    let head: ServingHead = fyrr_reader::storage::parse_stored(
+    let mut head: ServingHead = fyrr_reader::storage::parse_stored(
         &object.bytes().await?,
         StorageError::PublicationInvalid,
     )?;
+    head.schema_version = rewritten::<ServingHead>(head.schema_version)?;
     if head.namespace != config.namespace.name {
         return Err(WriterError::PublicationNamespaceInvalid);
     }
@@ -222,7 +233,6 @@ impl LeaseGuard {
             format!("{}:{}:{now:?}", config.namespace.name, std::process::id()).as_bytes(),
         )?;
         head.lease = Some(lease.clone());
-        head.schema_version = fyrr_core::publication::PUBLICATION_CONTRACT_VERSION;
         let result = cas_put(store.as_ref(), &path, &head, PutMode::Update(expected))
             .await
             .map_err(|error| match error {
@@ -281,7 +291,6 @@ impl LeaseGuard {
         let mut state = self.state.lock().await;
         self.live(&state)?;
         head.lease = state.head.lease.clone();
-        head.schema_version = fyrr_core::publication::PUBLICATION_CONTRACT_VERSION;
         self.write(&mut state, head, HeadWriteStage::Publish).await
     }
 

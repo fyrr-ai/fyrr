@@ -1,4 +1,5 @@
 //! Immutable membership/container inputs, referenced by the published identity generation.
+use crate::lease::rewritten;
 use crate::{Result, WriterError};
 use fyrr_core::config::{
     ApiKeyConfig, ApiKeyRole, Config, ProcessEnvironment, is_api_key_secret, prefix_allows,
@@ -17,20 +18,26 @@ use fyrr_reader::storage::{
 use object_store::{ObjectStore, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The inputs of an identity that the next one is built from.
+pub(crate) fn inputs(identity: &IdentityArtifact) -> Result<&[IdentityInput]> {
+    rewritten::<IdentityArtifact>(identity.schema_version)?;
+    Ok(&identity.inputs)
+}
+
 /// `epoch` is that of the namespace lease the caller holds, which is in the keys
 /// of the objects written here: the epoch grows with every holder, so a delete
 /// that an older one sent cannot hit them, whenever it lands. The identity's own
 /// generation does not: a change of the inputs alone leaves it where it is.
 pub async fn build(
     config: &Config,
-    current: &IdentityArtifact,
+    inputs: &[IdentityInput],
     policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
     mut configured: IdentityArtifact,
     epoch: u64,
 ) -> Result<IdentityArtifact> {
     let (store, root) = namespace_store(config)?;
-    let mut inputs = current.inputs.clone();
+    let mut inputs = inputs.to_vec();
     // A retired source's principal snapshot is no identity input.
     inputs.retain(|input| {
         input.kind != IdentityInputKind::Source || !policy.retired_sources.contains_key(&input.id)
@@ -277,6 +284,7 @@ async fn permission_input(
             &object_store::path::Path::from(format!("{root}/{}", old.object)),
         )
         .await?;
+        rewritten::<PreparedEnvelope>(prior.schema_version)?;
         if let EnvelopePayload::Permissions(p) = prior.payload {
             for g in p.container_grants {
                 grants.insert(g.container_id.clone(), g);
@@ -287,6 +295,7 @@ async fn permission_input(
         grants.insert(grant.container_id.clone(), grant.clone());
     }
     let mut snapshot = envelope.clone();
+    snapshot.schema_version = rewritten::<PreparedEnvelope>(snapshot.schema_version)?;
     let EnvelopePayload::Permissions(p) = &mut snapshot.payload else {
         unreachable!()
     };
@@ -552,8 +561,7 @@ pub(crate) async fn published_members_equal(
     let (store, root) = namespace_store(config)?;
     let identity: IdentityArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.identity).await?;
-    let Some(input) = identity
-        .inputs
+    let Some(input) = inputs(&identity)?
         .iter()
         .find(|i| i.kind == IdentityInputKind::Source && i.id == source)
     else {
@@ -617,7 +625,7 @@ pub(crate) async fn published_container_grants(
     let identity: IdentityArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.identity).await?;
     let id = format!("permissions:{source}");
-    let Some(input) = identity.inputs.iter().find(|i| i.id == id) else {
+    let Some(input) = inputs(&identity)?.iter().find(|i| i.id == id) else {
         return Ok(BTreeMap::new());
     };
     let snapshot: PreparedEnvelope = fyrr_reader::storage::read_contract(

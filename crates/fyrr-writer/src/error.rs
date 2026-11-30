@@ -128,6 +128,7 @@ writer_errors! {
     StaleCursor => ("stale_cursor", false),
     NamespaceLayoutOld => ("namespace_layout_old", false),
     StorageRootOld => ("storage_root_old", false),
+    NewerReleaseRequired => ("newer_release_required", false),
     TooManyNamespaces => ("too_many_namespaces", false),
     TombstoneInvalid => ("tombstone_invalid", false),
     WorkerFailure => ("worker_failure", false),

@@ -38,8 +38,7 @@ pub(crate) async fn commit_one(
     let previous_manifest = previous_manifest(store.as_ref(), &root, &head).await?;
     let resolved = resolved(config, &head).await?;
     let markers = RejectionFences::new(resolved.open_rejections());
-    let current_policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let current_policy = rewritable_policy(store.as_ref(), &root, &head).await?;
     // The namespace's settings change only by a schema request: a configuration
     // that does not carry the ones the policy holds now judges no batch, rather
     // than rejecting it for good.
@@ -565,7 +564,7 @@ async fn next_identity(
     let configured = configured_identity(config, identity_generation)?;
     let mut next_identity = crate::membership::build(
         config,
-        &current_identity,
+        crate::membership::inputs(&current_identity)?,
         policy,
         envelopes,
         configured,

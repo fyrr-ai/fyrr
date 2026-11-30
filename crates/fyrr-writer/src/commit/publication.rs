@@ -217,8 +217,7 @@ pub(crate) async fn write_manifest(
         )[7..39]
     );
     if acl_changed {
-        let mut policy: PolicyArtifact =
-            fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+        let mut policy = rewritable_policy(store.as_ref(), &root, head).await?;
         policy.generation = head
             .policy
             .generation
@@ -322,6 +321,9 @@ pub(crate) async fn previous_manifest(
     } else {
         None
     };
+    if let Some(manifest) = &previous_manifest {
+        crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
+    }
     if previous_manifest
         .as_ref()
         .is_some_and(|manifest| manifest.chunk_profile != chunk_identity())

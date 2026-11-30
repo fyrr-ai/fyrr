@@ -387,8 +387,7 @@ async fn publish_groups(
     let (store, root) = namespace_store(config)?;
     let head = lease.head().await?;
     // The namespace as it is now, which decides whatever the requests saw.
-    let policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy = rewritable_policy(store.as_ref(), &root, &head).await?;
     let config = &config
         .with_settings(&policy.settings)
         .ok_or(WriterError::ConfigurationInvalid)?;

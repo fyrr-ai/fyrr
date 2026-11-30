@@ -1,4 +1,5 @@
 use super::*;
+use crate::lease::rewritten;
 
 pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<IdentityArtifact> {
     // Even an empty HTTP-only namespace must have its HMAC key available.
@@ -227,6 +228,18 @@ async fn deletion_fence(
     Ok(Some((fence, version, written)))
 }
 
+/// The policy of `head`, as this build writes the next generation of it.
+pub(crate) async fn rewritable_policy(
+    store: &dyn ObjectStore,
+    root: &Path,
+    head: &ServingHead,
+) -> Result<PolicyArtifact> {
+    let mut policy: PolicyArtifact =
+        fyrr_reader::storage::artifact(store, root, &head.policy).await?;
+    policy.schema_version = rewritten::<PolicyArtifact>(policy.schema_version)?;
+    Ok(policy)
+}
+
 /// Publishes `policy` as the next generation of the head the lease holds.
 pub(crate) async fn publish_policy(
     config: &Config,
@@ -266,8 +279,7 @@ pub async fn set_read_only_held(
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let head = lease.head().await?;
-    let mut policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let mut policy = rewritable_policy(store.as_ref(), &root, &head).await?;
     if policy.read_only == read_only {
         return Ok(false);
     }

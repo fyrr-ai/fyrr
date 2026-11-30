@@ -205,6 +205,7 @@ impl From<WriterError> for ApiError {
             WriterError::SyncBusy => Self(503, "busy"),
             WriterError::NamespaceLayoutOld => Self(409, "namespace_layout_old"),
             WriterError::StorageRootOld => Self(409, "storage_root_old"),
+            WriterError::NewerReleaseRequired => Self(503, "newer_release_required"),
             _ => Self(503, "unavailable"),
         }
     }

@@ -1,6 +1,7 @@
 use super::namespace::{new_head, remove};
 use super::publication::write_manifest;
 use super::*;
+use crate::lease::rewritten;
 use fyrr_core::config::{StorageBackend, StorageConfig};
 use fyrr_core::connector::CursorState;
 
@@ -75,16 +76,17 @@ pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
     let manifest =
         fyrr_reader::storage::read_manifest(source_store.as_ref(), &source_root, &pointer.manifest)
             .await?;
+    rewritten::<ServingHead>(head.schema_version)?;
+    rewritten::<ContentManifest>(manifest.schema_version)?;
     // What the head serves, not what the manifest was published with: a source
     // retired or a directory published since must stay in force. The copy is
     // writable whether or not the source is frozen.
-    let policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(source_store.as_ref(), &source_root, &head.policy).await?;
+    let policy = rewritable_policy(source_store.as_ref(), &source_root, &head).await?;
     let identity: IdentityArtifact =
         fyrr_reader::storage::artifact(source_store.as_ref(), &source_root, &head.identity).await?;
     // The snapshots an identity is built from are sealed for the namespace's
     // storage and path, so the next generation of a copy could not read them.
-    if !identity.inputs.is_empty() {
+    if !crate::membership::inputs(&identity)?.is_empty() {
         return Err(WriterError::CopyInputsUnsupported);
     }
 
@@ -160,6 +162,7 @@ pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
         ..policy
     };
     let new_identity = IdentityArtifact {
+        schema_version: IDENTITY_CONTRACT_VERSION,
         generation: 1,
         ..identity
     };
@@ -206,6 +209,7 @@ pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
         let bytes = source_store.get(&object.location).await?.bytes().await?;
         let mut state: CursorState =
             fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::CursorInvalid)?;
+        state.schema_version = rewritten::<CursorState>(state.schema_version)?;
         state.cursor = None;
         // The envelopes are not copied: no chain, and nothing applied, in the copy.
         state.last = None;

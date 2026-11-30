@@ -5,6 +5,7 @@
 //!   readers never receive) bumps the minor version. Readers accept any minor
 //!   of their major and ignore fields they do not know, so contract structs never
 //!   use `deny_unknown_fields`. Fields added in a minor version need a default.
+//!   A writer does not write over a newer minor: it would drop those fields.
 //!   The settings a namespace shares with its configuration file (`analyzer`,
 //!   `retrieval`) do deny them there; a minor adds a setting
 //!   beside them, never inside.

@@ -1,11 +1,11 @@
 //! The API keys of a deployment, published as one artifact under the storage
 //! root that the readers of every namespace read.
-use crate::lease::{cas_put, version_of};
+use crate::lease::{cas_put, rewritten, version_of};
 use crate::membership::usable_api_keys;
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::identity::{API_KEYS_CONTRACT_VERSION, ApiKeyGrant, ApiKeysArtifact};
-use fyrr_core::write_contract;
+use fyrr_core::{ContractError, parse_contract, write_contract};
 use fyrr_reader::storage::{API_KEYS_FILE, deployment_root, namespace_store};
 use object_store::{ObjectStoreExt, PutMode};
 
@@ -47,6 +47,13 @@ pub async fn publish(config: &Config) -> Result<serde_json::Value> {
             if held == write_contract(&artifact) {
                 return Ok(serde_json::json!({"keys": count, "changed": false}));
             }
+            // Damaged ones, and those of an older major, are replaced.
+            let found = match parse_contract::<ApiKeysArtifact>(&held) {
+                Ok(held) => held.schema_version,
+                Err(ContractError::UnsupportedMajor { found, .. }) => found,
+                Err(_) => API_KEYS_CONTRACT_VERSION,
+            };
+            rewritten::<ApiKeysArtifact>(found)?;
             PutMode::Update(version)
         }
         Err(object_store::Error::NotFound { .. }) => PutMode::Create,

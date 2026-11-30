@@ -1,4 +1,5 @@
 //! Directory input publication shares the namespace lease and head CAS.
+use crate::lease::rewritten;
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::directory::DirectorySnapshot;
@@ -168,6 +169,7 @@ pub async fn publish_held(
     // Directory timestamps are not identity: compare the canonical resource
     // content at the prior instant before deriving a new immutable input.
     if let Some(mut prior) = crate::directory_pull::current(config, &head).await? {
+        rewritten::<DirectorySnapshot>(prior.schema_version)?;
         let prior_at = prior.built_at;
         prior.built_at = snapshot.built_at;
         if &prior == snapshot {
@@ -184,8 +186,8 @@ pub async fn publish_held(
         return Err(WriterError::DirectorySnapshotInvalid);
     }
     let hash = digest(&bytes);
-    if let Some(prior) = current
-        .inputs
+    let mut inputs = crate::membership::inputs(&current)?.to_vec();
+    if let Some(prior) = inputs
         .iter()
         .find(|i| i.kind == IdentityInputKind::Directory)
         && (snapshot.built_at < prior.read_at
@@ -202,11 +204,8 @@ pub async fn publish_held(
         snapshot,
     )
     .await?;
-    let mut inputs = current.clone();
-    inputs
-        .inputs
-        .retain(|i| i.kind != IdentityInputKind::Directory);
-    inputs.inputs.push(IdentityInput {
+    inputs.retain(|i| i.kind != IdentityInputKind::Directory);
+    inputs.push(IdentityInput {
         kind: IdentityInputKind::Directory,
         id: snapshot.provider.clone(),
         object,

@@ -306,8 +306,7 @@ pub(crate) async fn discard_purged(
 ) -> Result<fyrr_core::publication::PolicyArtifact> {
     let head = lease.head().await?;
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let policy: fyrr_core::publication::PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy = crate::commit::rewritable_policy(store.as_ref(), &root, &head).await?;
     let purged = purged_envelopes(config, &head, &policy).await?;
     if purged.is_empty() {
         return Ok(policy);
