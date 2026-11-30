@@ -12,6 +12,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `config check` warns when there are `[[sources]]` and no `embedding.endpoint`.
   The file stays valid: a connector's sections may carry their own vectors.
 
+- Document writes of the HTTP API read the published API keys once at a time: a
+  process has at most one read in flight and one waiting. Requests that arrive
+  during a read share the next one; until now each made its own, also an
+  unauthenticated one. Requests sent one after the other still cost one storage
+  request each. A removed key is refused at the next request, as before.
+
 - A document write of the HTTP API goes straight to the committer of the process
   that took it: it stores no envelope and no `_api` cursor, and nothing of it is
   kept for later. It is answered `200` after its publication, as before. One whose

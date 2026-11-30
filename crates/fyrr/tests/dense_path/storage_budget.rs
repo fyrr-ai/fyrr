@@ -1980,6 +1980,119 @@ async fn one_api_write_stays_within_its_storage_request_budget() {
     }
 }
 
+/// Requests to the write API, without a published key too, read the published
+/// keys once each when sent one after the other, and share a read when sent
+/// together, also when their callers do not wait for the answer. A changed set
+/// is taken at the next request, also while a read runs, and keys that cannot
+/// be read refuse every request until they can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() {
+    use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, secret};
+    const UNKNOWN: usize = 999;
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let seen = Seen::default();
+    // What a read of the keys found is delivered late while it is set.
+    let slow = Arc::new(AtomicBool::new(false));
+    let (observe, delay) = (seen.hook(), slow.clone());
+    let hook: BoundaryHook = Arc::new(move |request, body, after| {
+        let held = after
+            && request.starts_with("GET ")
+            && request.contains("/api-keys.json ")
+            && delay.load(std::sync::atomic::Ordering::SeqCst);
+        let refuse = observe(request, body, after);
+        if held {
+            std::thread::sleep(Duration::from_millis(1200));
+        }
+        refuse
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    let service = root.join("service.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
+    let writer = Writer::start(&service, &root, address).await;
+    let row = json!({"upserts": [{"id": "a", "text": "ledger"}]});
+    let reads = |mark| {
+        let requests = seen.all(mark);
+        let keys = requests
+            .iter()
+            .filter(|request| request.ends_with("/api-keys.json"));
+        keys.count()
+    };
+    let refused = (401, json!({"error": "unauthorized"}));
+    let forbidden = (403, json!({"error": "forbidden"}));
+    let unavailable = (503, json!({"error": "unavailable"}));
+
+    let mark = seen.len();
+    for _ in 0..10 {
+        assert_eq!(writer.post(UNKNOWN, "dense-fixture", &row).await, refused);
+        assert_eq!(writer.post(READ_KEY, "any", &row).await, forbidden);
+    }
+    assert_eq!(reads(mark), 20, "one read per request");
+
+    // Slow reads: callers that went away start no more of them, and those that
+    // wait share one. Two are needed, and a stalled host may take some more.
+    slow.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mark = seen.len();
+    let client = reqwest::Client::new();
+    let post = |patience| {
+        client
+            .post(format!("http://{address}/v1/namespaces/any/documents"))
+            .bearer_auth(secret(UNKNOWN))
+            .json(&row)
+            .timeout(patience)
+            .send()
+    };
+    for _ in 0..20 {
+        let _ = post(Duration::from_millis(50)).await;
+    }
+    let waiting = (0..20).map(|_| post(Duration::from_secs(300)));
+    for answer in futures::future::join_all(waiting).await {
+        assert_eq!(answer.unwrap().status(), 401);
+    }
+    assert!(reads(mark) < 10, "{} reads", reads(mark));
+    slow.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // Away and back: the next answer follows.
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let keys = PathBuf::from(loaded.config.storage.uri.strip_prefix("file://").unwrap())
+        .join("api-keys.json");
+    let away = root.join("away.json");
+    std::fs::rename(&keys, &away).unwrap();
+    for key in [UNKNOWN, WRITE_KEY] {
+        assert_eq!(writer.post(key, "Any", &row).await.0, 404);
+        assert_eq!(writer.post(key, "any", &row).await, unavailable);
+    }
+    std::fs::rename(&away, &keys).unwrap();
+    assert_eq!(
+        writer.post(UNKNOWN, "any", &row).await,
+        refused,
+        "a failed read is not kept"
+    );
+    // A set without the keys, as `writer keys` publishes one.
+    let mut none: Value = serde_json::from_slice(&std::fs::read(&keys).unwrap()).unwrap();
+    none["keys"] = json!([]);
+    let none = serde_json::to_vec(&none).unwrap();
+    // A read that found the key is on its way while the key is revoked.
+    slow.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mark = seen.len();
+    let earlier = tokio::spawn(post(Duration::from_secs(300)));
+    while reads(mark) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(&keys, none).unwrap();
+    assert_eq!(writer.post(WRITE_KEY, "any", &row).await, refused);
+    assert_eq!(earlier.await.unwrap().unwrap().status(), 401);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// What `writer status` and `writer commit --receipt` read of the publication
 /// chain and its evidence, on a namespace with four retained publications.
 /// Each manifest is named by its place in the chain, `p0` the served one.
