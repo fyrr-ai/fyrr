@@ -146,8 +146,8 @@ A sync worker keeps a disposable SQLite index per command. Provide a
 writable `TMPDIR` or writable mirror parent; there is no working-directory
 fallback. Scratch or disk failures report `restore_working_space_exhausted`.
 Cleanup preserves pending work, the envelope at the watermark of each source and
-kind, and the parts of a listing whose last part is not taken yet. Repeat commands for
-further cleanup.
+kind, and the parts of a listing whose last part is not taken yet, unless the listing
+is refused or replaced or its source is retired. Repeat commands for further cleanup.
 
 ## Restore
 
