@@ -225,6 +225,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   compared in order, so a later change of the same document or container in
   the read is kept. The comparison is made only when nothing of the source
   waits to be published.
+- `aggregate` and `list_filters` no longer build the caller's row mask and
+  partition map: they read under the permission predicate alone, once. Over
+  HTTP a subject's first count over 2,000 rows on a reader without a mirror
+  makes 6 storage requests instead of about 300. After a change of rights, on
+  stdio too, a count builds no mask; the first `search` or `fetch` that needs
+  it builds it within its own deadline. Answers, refusals and limits are
+  unchanged.
 - The reader's workers share the dataset its generation opened instead of
   each opening the pinned version again. Each worker still counts its own
   storage reads.

@@ -592,6 +592,7 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
         ("fetch", json!({"source_id":"allowed","root_id":"r0"})),
         ("fetch", json!({"cursor":"invalid"})),
         ("list_filters", json!({})),
+        ("aggregate", json!({"aggregations":[{"op":"count"}]})),
         ("search", json!({"order":"updated_at"})),
     ] {
         success(&config, &["writer", "commit"]);
@@ -1342,4 +1343,260 @@ async fn tools_aggregate_counts_as_the_json_route_does_on_storage() {
         Mcp::open(&bound).call("aggregate", json!({"aggregations": count})),
         "scan_limit_exceeded",
     );
+}
+
+/// Whether a document, by number, is selected.
+type Selects = fn(usize) -> bool;
+
+/// `aggregate` and `list_filters` read under the permission predicate alone:
+/// subjects that read 1, 10 and all of 100 documents, and one that reads none,
+/// beside a document of a source with fixed readers, each count exactly their own under wide and narrow filters, alone and side
+/// by side; a `search` between two counts still selects its rows, a subject
+/// whose rights change counts under the new ones, and a right revoked while a
+/// count reads refuses its answer.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn tools_counts_hold_the_permission_predicate_of_each_subject_on_storage() {
+    use super::corrections::{BoundaryHook, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    // A key per share of the documents, and the documents it reads. Document
+    // 100 is of the source with fixed readers: no project, status or label.
+    let reads: [(&str, Selects); 4] = [
+        ("one", |n| n == 50),
+        ("ten", |n| n % 10 == 0),
+        ("all", |n| n < 100),
+        ("none", |_| false),
+    ];
+    let variable = |name: &str| format!("FYRR_TEST_COUNT_{}", name.to_uppercase());
+    let (config, root) = setup();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let prefix = text.split("[[sources]]").next().unwrap().replace(
+        "stdio_readers = [\"grp:allow\"]",
+        "stdio_readers = [\"grp:ten\"]",
+    );
+    let mut text = format!(
+        "{prefix}\n[[sources]]\nid='allowed'\ntype='sentinel-docs'\npermissions='sync'\nintervals={{ permissions='30m' }}\n[sources.scope]\nfixture='{}'\n\
+         [[sources]]\nid='fixed'\ntype='local-files'\npermissions='fixed'\nreaders=['grp:ten']\n[sources.scope]\npaths=['{}']\n",
+        root.join("documents.json").display(),
+        root.join("fixed").display()
+    );
+    std::fs::create_dir(root.join("fixed")).unwrap();
+    std::fs::write(root.join("fixed/one.txt"), "fixture document 0").unwrap();
+    for (name, _) in reads {
+        text += &format!(
+            "[[identity.api_keys]]\nname='{name}'\nkey={{env='{}'}}\nreaders=['grp:{name}']\n",
+            variable(name)
+        );
+    }
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    let documents: Vec<Value> = (0..100)
+        .map(|n| {
+            let body = format!("body of {n}");
+            root.embedding.insert_both(&body, vector.clone());
+            let readers: Vec<String> = reads
+                .iter()
+                .filter(|(_, holds)| holds(n))
+                .map(|(name, _)| format!("grp:{name}"))
+                .collect();
+            json!({"id": format!("d{n:02}"), "text": body, "readers": readers, "title": "t",
+                   "author": "Ada", "project": (n % 5 != 0).then_some("web"),
+                   "status": if n % 4 == 0 {"open"} else {"closed"},
+                   "labels": if n % 2 == 0 {vec!["even"]} else {vec![]}})
+        })
+        .collect();
+    std::fs::write(
+        root.join("documents.json"),
+        serde_json::to_vec(&json!({"documents": documents, "cursor": "one"})).unwrap(),
+    )
+    .unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    sync_fixture(&config);
+    let key = |name: &str| secret(60 + reads.iter().position(|(key, _)| *key == name).unwrap());
+    let writer = {
+        let keys = reads.map(|(name, _)| (variable(name), key(name)));
+        move |config: &Path, command: &str| {
+            let output = super::coordination::host_command(config)
+                .args(["writer", command])
+                .envs(keys.clone())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", report(&output));
+        }
+    };
+    writer(&config, "keys");
+    writer(&config, "commit");
+
+    // The key `all` keeps no right in `revoked`, which the writer publishes
+    // when the armed observer sees a count read the rows.
+    let revoked = root.join("revoked.toml");
+    std::fs::write(
+        &revoked,
+        text.replace("readers=['grp:all']", "readers=['grp:none']"),
+    )
+    .unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let hook: BoundaryHook = {
+        let (armed, revoked, writer) = (armed.clone(), revoked.clone(), writer.clone());
+        Arc::new(move |request, _, after| {
+            if !after
+                && request.starts_with("GET ")
+                && request.contains("/dataset.lance/data/")
+                && armed.swap(false, Ordering::SeqCst)
+            {
+                writer(&revoked, "commit");
+                // Two version check intervals, after which every head read is newer.
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            false
+        })
+    };
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, observer) = proxy_at_boundary(endpoint.clone(), Arc::default(), hook);
+    let proxied = root.join("proxied.toml");
+    std::fs::write(
+        &proxied,
+        text.replace(&endpoint, &proxy)
+            .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0")
+            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+    )
+    .unwrap();
+    let reader = Reader::start_appended(&proxied, &root, |address, base| {
+        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+    })
+    .await;
+    let count = json!([{"op": "count"}]);
+    let by =
+        |field: &str, op: &str, value: Value| json!({"field": field, "op": op, "value": value});
+    // Every filter and the documents it selects; a null matches no comparison.
+    let filters: [(Value, Selects); 9] = [
+        (Value::Null, |_| true),
+        (by("status", "eq", json!("open")), |n| n % 4 == 0 && n < 100),
+        (by("status", "ne", json!("open")), |n| n % 4 != 0),
+        (by("project", "eq", Value::Null), |n| n % 5 == 0),
+        (by("project", "ne", json!("api")), |n| n % 5 != 0),
+        (json!({"not": by("project", "eq", json!("web"))}), |_| false),
+        (by("labels", "contains", json!("even")), |n| {
+            n % 2 == 0 && n < 100
+        }),
+        (by("labels", "contains_none", json!(["even"])), |n| {
+            n % 2 != 0 || n == 100
+        }),
+        (by("root_id", "eq", json!("d50")), |n| n == 50),
+    ];
+    let counted = async |name: &str, filter: &Value| -> Value {
+        let mut arguments = json!({"aggregations": count});
+        if !filter.is_null() {
+            arguments["filter"] = filter.clone();
+        }
+        body(reader.call(&key(name), 1, "aggregate", arguments).await)["groups"][0]["values"][0]
+            .clone()
+    };
+    for (filter, selects) in &filters {
+        for (name, holds) in reads {
+            let expected = (0..=100).filter(|n| holds(*n) && selects(*n)).count();
+            assert_eq!(counted(name, filter).await, expected, "{name} {filter}");
+        }
+    }
+    for (name, holds) in reads {
+        let listed = body(reader.call(&key(name), 2, "list_filters", json!({})).await);
+        let web = (0..=100).filter(|n| holds(*n) && n % 5 != 0).count();
+        let expected = if web == 0 {
+            json!([])
+        } else {
+            json!([{"value": "web", "count": web}])
+        };
+        assert_eq!(listed["projects"]["values"], expected, "{name}");
+        // The rows of a `search` are still those of its caller.
+        let searched = body(
+            reader
+                .call(
+                    &key(name),
+                    3,
+                    "search",
+                    json!({"order": "updated_at", "limit": 75, "output": "metadata"}),
+                )
+                .await,
+        );
+        let expected = (0..=100).filter(|n| holds(*n)).count().min(75);
+        assert_eq!(
+            searched["hits"].as_array().unwrap().len(),
+            expected,
+            "{name}"
+        );
+    }
+    for _ in 0..8 {
+        let (all, ten, one, none) = tokio::join!(
+            counted("all", &Value::Null),
+            counted("ten", &Value::Null),
+            counted("one", &Value::Null),
+            counted("none", &Value::Null),
+        );
+        assert_eq!([all, ten, one, none], [100, 11, 1, 0].map(Value::from));
+    }
+
+    // Over stdio a reader keeps the mask of its subject between requests; a
+    // count under new rights leaves the next search to build the new one.
+    let mut client = Mcp::open(&config);
+    let mut ask = |name: &str| -> Option<usize> {
+        let response = match name {
+            "aggregate" => client.call(name, json!({"aggregations": count})),
+            _ => client.call(name, json!({"order": "updated_at", "output": "metadata"})),
+        };
+        if response["isError"] == true {
+            error(response, "authorization_unavailable");
+            return None;
+        }
+        let answer = body(response);
+        Some(match name {
+            "aggregate" => {
+                usize::try_from(answer["groups"][0]["values"][0].as_u64().unwrap()).unwrap()
+            }
+            _ => answer["hits"].as_array().unwrap().len(),
+        })
+    };
+    assert_eq!(ask("aggregate"), Some(11));
+    assert_eq!(ask("search"), Some(11));
+    let fewer = root.join("fewer.toml");
+    std::fs::write(
+        &fewer,
+        text.replace(
+            "stdio_readers = [\"grp:ten\"]",
+            "stdio_readers = [\"grp:one\"]",
+        ),
+    )
+    .unwrap();
+    writer(&fewer, "commit");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while ask("aggregate") != Some(1) {
+        assert!(
+            std::time::Instant::now() < until,
+            "the rights never changed"
+        );
+    }
+    assert_eq!(ask("search"), Some(1));
+    assert_eq!(ask("aggregate"), Some(1));
+    drop(client);
+
+    armed.store(true, Ordering::SeqCst);
+    let refused = reqwest::Client::new()
+        .post(format!(
+            "{}/v1/namespaces/dense-fixture/aggregate",
+            reader.base
+        ))
+        .bearer_auth(key("all"))
+        .json(&json!({"aggregations": count, "deadline_ms": 120_000}))
+        .send()
+        .await
+        .unwrap();
+    assert!(!armed.load(Ordering::SeqCst), "the count read no row");
+    let status = refused.status();
+    let refused: Value = refused.json().await.unwrap();
+    assert_eq!(
+        refused,
+        json!({"error": "authorization_unavailable"}),
+        "{status}"
+    );
+    drop(reader);
+    drop(observer);
 }

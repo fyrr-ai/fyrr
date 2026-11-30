@@ -284,8 +284,8 @@ async fn authorization_cache_budget_on_storage() {
             reader.worker().await.unwrap(),
             reader.worker().await.unwrap(),
         );
-        first.bind_subject(&subjects[0]).await.unwrap();
-        second.bind_subject(&subjects[0]).await.unwrap();
+        first.bind_subject(&subjects[0], true).await.unwrap();
+        second.bind_subject(&subjects[0], true).await.unwrap();
         assert!(Arc::ptr_eq(&first.admission, &second.admission));
         let cached = cache
             .lock()
@@ -300,6 +300,16 @@ async fn authorization_cache_budget_on_storage() {
         cache.lock().unwrap().entries.clear();
     }
     let service = crate::serve::start(reader).await.unwrap();
+    filters(&service, &subjects[0]).await;
+    assert!(
+        cache
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|(key, _)| key.subject != subjects[0].key),
+        "a count builds no row mask"
+    );
     let mut exact = Vec::new();
     let mut exact_filters = Vec::new();
     for (i, subject) in subjects.iter().enumerate() {

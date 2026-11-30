@@ -9,6 +9,21 @@ use super::write_api::{
 use super::*;
 use std::time::Instant;
 
+/// The documents `aggregate` counts under `filter`, by id.
+fn counted(client: &mut Mcp, filter: &Value) -> Vec<String> {
+    let arguments = json!({"filter": filter, "group_by": ["root_id"],
+                           "aggregations": [{"op": "count"}]});
+    body(client.call("aggregate", arguments))["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| {
+            assert_eq!(group["values"], json!([1]), "{group}");
+            group["key"][0].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
 /// A direction in one of 4 clusters with a little noise, scaled to `length`.
 fn metric_vector(cluster: usize, noise: usize, length: f32) -> Vec<f32> {
     (0..1024)
@@ -722,6 +737,7 @@ async fn identity_write_api_filters_strings_by_prefix_substring_and_expression_o
         (200, json!({"upserted": 6, "deleted": 0}))
     );
     let on = |op: &str, value: Value| json!({"field": "note", "op": op, "value": value});
+    let mut client = Mcp::open(&config);
     for (op, value, expected) in [
         ("starts_with", json!("Alpha"), vec!["a"]),
         ("starts_with", json!("alpha%"), vec!["b"]),
@@ -747,6 +763,11 @@ async fn identity_write_api_filters_strings_by_prefix_substring_and_expression_o
             expected,
             "{op} {value}"
         );
+        assert_eq!(
+            counted(&mut client, &on(op, value.clone())),
+            expected,
+            "count {op} {value}"
+        );
     }
     // `not` of a test keeps a missing value out, as `not_*` does.
     assert_eq!(
@@ -761,7 +782,6 @@ async fn identity_write_api_filters_strings_by_prefix_substring_and_expression_o
         ["b"]
     );
 
-    let mut client = Mcp::open(&config);
     let on_field = |field: &str, op: &str, value: Value| json!({"filter": {"field": field, "op": op, "value": value}});
     for arguments in [
         // An expression over the bound, one that does not parse, and one whose
@@ -955,6 +975,7 @@ async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_
         found
     };
     let on = |field: &str, op: &str, value: Value| json!({"order": "updated_at", "filter": {"field": field, "op": op, "value": value}});
+    let mut counts = Mcp::open(&config);
     // Every array type answers the five tests, a missing array none of them.
     for (name, _, _, [x, y]) in &arrays {
         for (op, value, expected) in [
@@ -964,7 +985,13 @@ async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_
             ("contains_all", json!([x, y]), vec!["a"]),
             ("contains_none", json!([x]), vec!["c", "e"]),
         ] {
-            assert_eq!(sorted(listed(on(name, op, value))), expected, "{name} {op}");
+            let filter = on(name, op, value);
+            assert_eq!(
+                counted(&mut counts, &filter["filter"]),
+                expected,
+                "count {name} {op}"
+            );
+            assert_eq!(sorted(listed(filter)), expected, "{name} {op}");
         }
     }
     assert_eq!(sorted(listed(on("tags", "eq", Value::Null))), ["d"]);

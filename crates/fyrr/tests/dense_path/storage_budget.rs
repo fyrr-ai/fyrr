@@ -1833,6 +1833,121 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Storage requests, other than the version check's, of the first counts of a
+/// subject over `COUNTED_ROWS` rows, on an HTTP reader without a mirror.
+const COUNT_BUDGETS: [(&str, usize); 4] = [
+    ("a subject's first count", 6),
+    ("its first filtered count", 4),
+    ("its first list_filters", 4),
+    ("its first count under a filter no index answers", 6),
+];
+const COUNTED_ROWS: usize = 2000;
+
+/// A count reads under the permission predicate: it builds no row mask, which
+/// would scan the row ids of the subject and walk every partition of the
+/// vector index.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn a_count_reads_no_vector_index() {
+    use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, secret};
+    let (config, root) = setup_on(Backend::Local);
+    let address = free_address();
+    configure(&config, &address, "");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "")
+        .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0")
+        // The longest interval of a reader: no check of its own during the test.
+        .replace("[reader]", "[reader]\nversion_check_interval = '30s'");
+    std::fs::write(&config, &text).unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    let upserts: Vec<Value> = (0..COUNTED_ROWS)
+        .map(|n| {
+            json!({"id": format!("r{n}"), "text": format!("alpha{n}"), "n": n,
+                   "note": format!("note{n}"), "readers": [if n % 2 == 0 {"usr:x"} else {"usr:nobody"}],
+                   "vector": merged_vector(n)})
+        })
+        .collect();
+    let settings = json!({"dense_partition_rows": MERGED_PARTITION_ROWS,
+                          "attributes": {"n": "int", "note": "string"}});
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                "dense-fixture",
+                &json!({"settings": settings, "upserts": upserts})
+            )
+            .await,
+        (200, json!({"upserted": COUNTED_ROWS, "deleted": 0}))
+    );
+    drop(writer);
+    let (_, manifest) = super::coordination::publication(&config).await;
+    let vector: Vec<String> = manifest
+        .indexes
+        .iter()
+        .filter(|index| index.name == "vector_idx")
+        .map(|index| format!("/_indices/{}/", index.uuid))
+        .collect();
+    assert!(!vector.is_empty());
+
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
+    let observed_config = root.join("observed.toml");
+    std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
+    let mut reader =
+        super::http_mcp::Reader::start_appended(&observed_config, &root, |address, base| {
+            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+        })
+        .await;
+    seen.settle();
+    let count = json!([{"op": "count"}]);
+    let filter = json!({"field": "n", "op": "lt", "value": 10});
+    let counts = [
+        (
+            "aggregate",
+            json!({"aggregations": count}),
+            COUNTED_ROWS / 2,
+        ),
+        (
+            "aggregate",
+            json!({"aggregations": count, "filter": filter}),
+            5,
+        ),
+        ("list_filters", json!({}), 0),
+        (
+            "aggregate",
+            json!({"aggregations": count,
+                   "filter": {"field": "note", "op": "contains", "value": "98"}}),
+            (0..COUNTED_ROWS)
+                .filter(|n| n % 2 == 0 && n.to_string().contains("98"))
+                .count(),
+        ),
+    ];
+    for ((phase, budget), (name, arguments, expected)) in COUNT_BUDGETS.into_iter().zip(counts) {
+        let mark = seen.len();
+        let answer = super::tools::body(reader.call(&secret(READ_KEY), 1, name, arguments).await);
+        if name == "aggregate" {
+            assert_eq!(answer["groups"][0]["values"], json!([expected]), "{phase}");
+        }
+        let (heads, others) = seen.since(mark);
+        let others: Vec<_> = others
+            .into_iter()
+            .filter(|read| !read.ends_with("/api-keys.json"))
+            .collect();
+        let of_vector = others
+            .iter()
+            .filter(|read| vector.iter().any(|index| read.contains(index)))
+            .count();
+        within(phase, (heads, others), budget, 1);
+        assert_eq!(of_vector, 0, "{phase} read the vector index");
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    reader.stop().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The storage requests of a writer service in each round of `rounds`: a write
 /// of one row to every namespace the round names, `conditional` or not, and what
 /// follows the answers. A round of none is an idle window.

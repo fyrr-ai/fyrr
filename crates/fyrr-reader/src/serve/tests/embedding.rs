@@ -359,6 +359,27 @@ async fn interrupted_admission_rebuild(deadline: bool) {
         .config;
     config.reader.concurrency = 1;
     config.embedding.reader_live = false;
+    // An HTTP reader without a bound subject refuses, also where the
+    // configuration names a stdio user who may read.
+    let mut http = config.clone();
+    http.reader.http = Some(
+        serde_json::from_value(
+            json!({"listen": "127.0.0.1:0", "public_url": "http://127.0.0.1:1/mcp"}),
+        )
+        .unwrap(),
+    );
+    let mut unbound = PreparedReader::open(&http).await.unwrap();
+    let fetch = serde_json::from_value(json!({"uri": "test://shared"})).unwrap();
+    assert_eq!(
+        unbound.fetch(&fetch).await.unwrap_err(),
+        AuthorizationUnavailable
+    );
+    let count = serde_json::from_value(json!({"aggregations": [{"op": "count"}]})).unwrap();
+    assert_eq!(
+        unbound.aggregate(&count).await.unwrap_err(),
+        AuthorizationUnavailable
+    );
+    drop(unbound);
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
     let mut head = reader.head.clone();
@@ -374,6 +395,37 @@ async fn interrupted_admission_rebuild(deadline: bool) {
             .as_array()
             .unwrap()
             .is_empty()
+    );
+    // A count is stopped before its scan; the next one answers.
+    let count = json!({"aggregations":[{"op":"count"}]});
+    let mut filtered = count.clone();
+    filtered["filter"] = json!({"field":"source_id","op":"eq","value":"allowed"});
+    let mut stopped = filtered.clone();
+    stopped["deadline_ms"] = json!(if deadline { 1000 } else { 8000 });
+    hooks.filter_scan.enabled.store(true, Ordering::SeqCst);
+    wire.call(9, "aggregate", stopped).await;
+    tokio::time::timeout(Duration::from_secs(8), hooks.filter_scan.entered.notified())
+        .await
+        .expect("the count reaches its scan");
+    if !deadline {
+        wire.cancel(9).await;
+    }
+    let stopped = wire.reply().await;
+    assert_eq!(
+        stopped["result"]["structuredContent"]["code"],
+        if deadline {
+            "deadline_exceeded"
+        } else {
+            "cancelled"
+        },
+        "{stopped}"
+    );
+    wire.call(10, "aggregate", filtered.clone()).await;
+    let counted = wire.reply().await;
+    assert_ne!(
+        counted["result"]["structuredContent"]["groups"][0]["values"],
+        json!([0]),
+        "{counted}"
     );
     retire_allowed_source(&config, &mut head).await;
     hooks.admission_scan.enabled.store(true, Ordering::SeqCst);
@@ -413,6 +465,15 @@ async fn interrupted_admission_rebuild(deadline: bool) {
         json!([]),
         "a reused stdio worker must not expose rows from the retired source"
     );
+    for (id, count) in [(11, count), (12, filtered)] {
+        wire.call(id, "aggregate", count).await;
+        let counted = wire.reply().await;
+        assert_eq!(
+            counted["result"]["structuredContent"]["groups"],
+            json!([{"key": [], "values": [0]}]),
+            "a count must not see rows of the retired source: {counted}"
+        );
+    }
     wire.close().await;
 }
 
@@ -554,11 +615,6 @@ async fn rerank_refresh_preserves_rebuilt_admission_on_storage() {
     fixture.parked(3).await;
     fixture
         .hooks
-        .admission_scan
-        .enabled
-        .store(true, Ordering::SeqCst);
-    fixture
-        .hooks
         .authorization_output
         .enabled
         .store(true, Ordering::SeqCst);
@@ -567,17 +623,10 @@ async fn rerank_refresh_preserves_rebuilt_admission_on_storage() {
     fixture.provider.release.add_permits(1);
     tokio::time::timeout(
         Duration::from_secs(8),
-        fixture.hooks.admission_scan.entered.notified(),
-    )
-    .await
-    .expect("the in-request refresh reaches admission rebuilding");
-    fixture.hooks.admission_scan.release.add_permits(1);
-    tokio::time::timeout(
-        Duration::from_secs(8),
         fixture.hooks.authorization_output.entered.notified(),
     )
     .await
-    .expect("the rebuild finishes before final request cleanup");
+    .expect("the in-request refresh ends before final request cleanup");
     {
         let probe = crate::sync::lock(&fixture.hooks.admission_probe);
         let before = probe.as_ref().unwrap().observations.last().unwrap();
@@ -585,7 +634,7 @@ async fn rerank_refresh_preserves_rebuilt_admission_on_storage() {
         assert_eq!(before.head, fixture.head);
         assert!(
             !before.selected,
-            "the mid-rerank rebuild must first remove the retired source"
+            "the mid-rerank refresh must first remove the retired source"
         );
     }
     fixture.hooks.authorization_output.release.add_permits(1);

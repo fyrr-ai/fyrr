@@ -1139,6 +1139,10 @@ async fn identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_
         2
     );
     assert_eq!(stored(&config, "team = 'big'").await.num_rows(), 0);
+    // Every admitted subject counts every row of an open namespace.
+    let counted =
+        body(Mcp::open(&config).call("aggregate", json!({"aggregations": [{"op": "count"}]})));
+    assert_eq!(counted["groups"], json!([{"key": [], "values": [2]}]));
 }
 
 /// A change with a condition applies only to a stored document that meets it,

@@ -13,7 +13,7 @@ async fn filtered_dense(
         "query":"routing-only query", "sources":sources, "limit":10
     }))
     .unwrap();
-    let (_, _, mut telemetry, _pin) = reader.request_prologue().await.unwrap();
+    let (_, _, mut telemetry, _pin) = reader.request_prologue(true).await.unwrap();
     reader
         .apply_filters(args.filter_tree().as_ref(), None)
         .await

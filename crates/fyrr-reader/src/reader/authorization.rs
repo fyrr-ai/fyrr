@@ -2,8 +2,11 @@ use super::*;
 use futures::StreamExt;
 
 impl PreparedReader {
+    /// `rows`: whether the request takes the row mask of its grant. A count
+    /// reads under the permission predicate alone.
     pub(crate) async fn request_prologue(
         &mut self,
+        rows: bool,
     ) -> Result<(Instant, crate::mirror::IoSnapshot, Telemetry, MirrorRequest)> {
         self.filter_selection = None;
         let pin = self.mirror_pin.request();
@@ -12,17 +15,39 @@ impl PreparedReader {
         let stage = Instant::now();
         let mut telemetry = Telemetry::default();
         self.refresh_authorization().await?;
+        // An HTTP request has no rights before its subject is bound.
+        if self.config.reader.http.is_some() && self.scope.principal().is_none() {
+            return Err(AuthorizationUnavailable);
+        }
+        if rows && !self.rows_admitted {
+            self.rebuild_admission()
+                .await
+                .map_err(|_| AuthorizationUnavailable)?;
+        }
         let pin = pin?;
         self.stage(&mut telemetry, "admission", stage, before);
         Ok((start, before, telemetry, pin))
     }
 
-    #[allow(clippy::assigning_clones)] // Release old subject buffers on a cache hit.
-    pub(crate) async fn rebuild_admission(&mut self) -> Result<()> {
-        // Cancellation must leave the previous mask unadmitted until a complete rebuild.
+    /// Certifies the caller's grant without reading a row. Until
+    /// `rebuild_admission` completes for it, no row is selected.
+    fn grant(&mut self) -> Result<()> {
         self.scope.refuse();
         self.filter_selection = None;
         self.admission_build_us = 0;
+        self.admission = Arc::new(Admission::nothing());
+        self.rows_admitted = false;
+        self.maps_enabled = false;
+        self.admission_predicate()?;
+        self.scope.admitted(self.head.identity.clone());
+        Ok(())
+    }
+
+    /// Certifies the caller's grant and builds its row mask.
+    pub(crate) async fn rebuild_admission(&mut self) -> Result<()> {
+        // `grant` drops the previous mask: a cancelled build leaves no row
+        // selected, and the next request that takes rows builds the mask again.
+        self.grant()?;
         let build_started = Instant::now();
         let key = AuthorizationCacheKey {
             namespace: self.config.namespace.name.clone(),
@@ -43,7 +68,7 @@ impl PreparedReader {
             self.maps_enabled = self.preparation_reservation.warm();
             self.fallback_probes = entry.admission.fallback_probes;
             self.admission = entry.admission.clone();
-            self.scope.admitted(self.head.identity.clone());
+            self.rows_admitted = true;
             return Ok(());
         }
         let mut eligible = {
@@ -130,8 +155,8 @@ impl PreparedReader {
             fallback_probes: self.fallback_probes,
         });
         self.admission = admission.clone();
+        self.rows_admitted = true;
         self.admission_build_us = micros(build_started.elapsed());
-        self.scope.admitted(self.head.identity.clone());
         // The cache pays for the one shared admission. Workers that bind it
         // hold the same allocation, so no per-worker copy exists to charge.
         let incoming = key.memory_bound() + admission.memory_bound();
@@ -297,9 +322,11 @@ impl PreparedReader {
             .map_err(ReaderError::from)
         }
     }
+    /// `rows`: as for `request_prologue`.
     pub(crate) async fn bind_subject(
         &mut self,
         subject: &crate::auth::AuthenticatedSubject,
+        rows: bool,
     ) -> Result<()> {
         self.scope.begin(subject);
         self.refresh_authorization().await?;
@@ -317,7 +344,11 @@ impl PreparedReader {
             return Err(AuthorizationUnavailable);
         }
         self.scope.resolve(principal.key.clone());
-        self.rebuild_admission().await
+        if rows {
+            self.rebuild_admission().await
+        } else {
+            self.grant()
+        }
     }
     pub(crate) fn expire_pin(&self) {
         self.mirror_pin.expire(
@@ -597,9 +628,7 @@ impl PreparedReader {
         }
         self.authorization()?;
         if changed && (self.config.reader.http.is_none() || self.scope.principal().is_some()) {
-            self.rebuild_admission()
-                .await
-                .map_err(|_| AuthorizationUnavailable)?;
+            self.grant()?;
         }
         Ok(changed)
     }
