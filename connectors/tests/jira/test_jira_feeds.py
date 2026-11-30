@@ -66,6 +66,54 @@ def test_jira_complete_reconcile_scope_loss(jira, jira_index, change):
     assert jira_index.listing() == set()
 
 
+def deleted_by_listing(index):
+    gone = index.revisions.keys() - index.listing()
+    for root in gone:
+        index.revisions.pop(root)
+        index.published.pop(root)
+    return {root.rsplit(":", 1)[1] for root in gone}
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_jira_archived_issue_ends_with_the_listing_and_returns(jira, jira_index, edited):
+    for identity in (101, 102, 103):
+        jira.issue(identity)
+    jira_index.sync()
+    jira.archive(101)
+    jira.delete(102)
+    assert deleted_by_listing(jira_index) == {"101", "102"}
+    # The one right a later permissions read would name is of the issue that is left.
+    jira_index.mode = "sync"
+    named = {d.root_id for b in jira_index.run("permissions") for d in b.documents}
+    assert named == jira_index.revisions.keys()
+    jira_index.mode = "fixed"
+    jira.clock += 900
+    assert not jira_index.sync()
+    jira.unarchive(101)
+    if edited:
+        jira.edit(101, summary="Back.")
+    else:
+        # `updated` stands still: the full rescan finds the issue, no read before it does.
+        jira.clock += 900
+        assert not jira_index.sync()
+        jira.clock += 43200
+    assert [root.rsplit(":", 1)[1] for root in jira_index.sync()] == ["101"]
+    assert not deleted_by_listing(jira_index)
+
+
+def test_jira_issue_changed_around_the_negative_search_fails_the_listing(jira, jira_index):
+    jira.issue(101)
+    jira_index.sync()
+    jira.archive(101)
+    jira.after(
+        lambda m, p, a, b: p == "/search/jql" and b.get("reconcileIssues") == [101],
+        lambda: jira.edit(101, summary="Changed."),
+    )
+    with pytest.raises(ValueError, match="jira_listing_membership_unproven"):
+        list(jira_index.run("reconcile"))
+    assert not jira.hooks
+
+
 def test_jira_failed_listing_yields_no_complete_part(jira, jira_index):
     for identity in range(101, 105):
         jira.issue(identity)

@@ -113,6 +113,15 @@ key changes, project renames and moves keep their identity.
   the parent are caught by a rotation over published issues targeting 12
   hours. A project that leaves the scope, is archived or deleted loses its
   grants and its documents at the next complete listing.
+- An archived issue is deleted by the first complete listing whose searches no
+  longer return it, also not one reconciled for its ID (`reconcileIssues`);
+  Jira still answers a direct read of it. An issue that changes while it is
+  checked fails the listing (`jira_listing_membership_unproven`), which then
+  deletes nothing. A restored issue, or one that such a search left out by
+  mistake, returns with the first content sync whose search finds it when its
+  `updated` time moved, and otherwise with the first full rescan (every 12
+  hours) that does; `--full` is not needed. Under `sync` it is hidden until a
+  permissions read that follows the delete names its readers: see [Deletes and returns](authoring.md#deletes-and-returns).
 - Not synced: attachments, worklogs, team-managed project permissions and
   Jira Service Management portal rules under `sync` (those projects are
   refused there; `fixed` reads their visible fields and omits service-desk
