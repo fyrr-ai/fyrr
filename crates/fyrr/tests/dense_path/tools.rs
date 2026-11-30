@@ -1029,8 +1029,10 @@ async fn tools_fetch_refuses_unreadable_locator_index_on_storage() {
         ),
     )
     .unwrap();
-    let mut client = Mcp::open(&proxied);
+    // Armed before the reader opens: it copies the index in the background, which
+    // may end before the fetch.
     armed.store(true, Ordering::SeqCst);
+    let mut client = Mcp::open(&proxied);
     let result = client.call("fetch", json!({"source_id":"allowed","root_id":"r0"}));
     // Assert the public outcome first. A skipped lookup must fail here, not at
     // the baseline-only qualification that the intended index was actually read.
