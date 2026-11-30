@@ -776,7 +776,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `scope.projects` (`jira_listing_search_lag`, which is gone). Search does not
   return it while a direct read still does; the listing now deletes it, as it
   does for `scope.jql`, and the other deletions with it. A restored issue returns
-  with the next content sync that finds it, at the latest with the 12-hour rescan.
+  with the first content sync or 12-hour rescan whose search finds it.
 
 - A delete ends the rights of its document. A document that a source with
   `permissions = "sync"` deletes and delivers again, as news or from an older log
