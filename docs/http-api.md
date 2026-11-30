@@ -776,7 +776,7 @@ The body is one JSON object (`application/json`, no `Content-Encoding`):
 
 | Key | Meaning |
 | --- | --- |
-| `upserts` | Rows. A row is an object with an `id` (string, its key in the namespace), its text under the key `text_attribute`, `readers` (`usr:<id>` or `grp:<id>`; ignored by an open namespace), optionally its `vector` (a list of numbers), a value for any [attribute](tuning.md#namespaceattributes), declared or [inferred](tuning.md#inferred-attributes) from the value, and a list of numbers, or `null`, for any declared [vector attribute](tuning.md#namespacevectors) (a list of such lists for a `multi` one). A row replaces the document with that `id`, readers included. |
+| `upserts` | Rows. A row is an object with an `id` (string, its key in the namespace), its text under the key `text_attribute`, `readers` (`usr:<id>` or `grp:<id>`; ignored by an open namespace), optionally its `vector` (a list of numbers; `null` is as if it was not given), a value for any [attribute](tuning.md#namespaceattributes), declared or [inferred](tuning.md#inferred-attributes) from the value, and a list of numbers, or `null`, for any declared [vector attribute](tuning.md#namespacevectors) (a list of such lists for a `multi` one). A row replaces the document with that `id`, readers included. |
 | `patches` | Rows that change a document without replacing it. A row is an object with an `id`, and the attributes to write: an [attribute](tuning.md#namespaceattributes), declared or [inferred](tuning.md#inferred-attributes) (`null` clears a declared one), `readers`, or the text under the key `text_attribute` with its `vector`. Everything a patch does not name stays as stored, the vector included, and nothing is embedded. A patch of an `id` that does not exist when the request is published is skipped and never creates a document. |
 | `deletes` | IDs to delete. An ID that does not exist is a delete of nothing. |
 | `delete_where` | A [filter](mcp-tools.md#filters): every document that matches it is deleted. The deletes by filter apply before everything else in the request, so that one request can replace the documents of a group. |
@@ -922,7 +922,8 @@ documents a filter matched. The request is `400 filter_invalid` when a filter
 names a field or a value that the namespace's schema does not allow.
 
 A patch changes the text only together with the `vector` of the new text, which
-replaces the stored one; nothing is embedded. A `vector` without the text is
+replaces the stored one; nothing is embedded. A `null` `vector` is as if it was
+not given: the stored vector stays. A `vector` without the text is
 `400 vector_not_patchable`. A text without a `vector` would keep the embedding of
 the old text: it is `400 text_not_patchable` where an
 [`[embedding]`](configuration.md#embedding) provider is configured and

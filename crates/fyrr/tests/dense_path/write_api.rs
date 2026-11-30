@@ -506,10 +506,11 @@ async fn identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_o
     let vector_before = stored(&config, "root_id = 'a1'").await["vector"].to_data();
     let calls = root.embedding.calls();
 
-    // A named attribute changes; the other attribute, the text, the vector and
-    // the readers stay. A patch of a document that is not there is skipped.
+    // A named attribute changes; the other attribute, the text, the vector (a
+    // null one is as if not named) and the readers stay. A patch of a document that is not there is skipped.
     assert_eq!(
-        post(json!({"patches": [{"id": "a1", "price": 9.0}, {"id": "zz", "price": 1.0}]})).await,
+        post(json!({"patches": [{"id": "a1", "price": 9.0, "vector": null}, {"id": "zz", "price": 1.0}]}))
+            .await,
         (
             200,
             json!({"upserted": 0, "deleted": 0, "patched": 1, "skipped": 1})
@@ -768,7 +769,7 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
     let vector_before = stored(&config, "root_id = 'b1'").await["vector"].to_data();
     let calls = root.embedding.calls();
     assert_eq!(
-        post(json!({"patch_where": {"filter": team("t2"), "set": {"price": 9.5, "readers": ["usr:nobody"]}}}))
+        post(json!({"patch_where": {"filter": team("t2"), "set": {"price": 9.5, "vector": null, "readers": ["usr:nobody"]}}}))
             .await,
         (200, json!({"upserted": 0, "deleted": 0}))
     );
@@ -1855,6 +1856,10 @@ async fn identity_write_api_without_embedding_settings_takes_only_vectors_on_sto
     for (row, code) in [
         (
             json!({"id": "x", "text": "alpha"}),
+            "embedding_not_configured",
+        ),
+        (
+            json!({"id": "x", "text": "alpha", "vector": null}),
             "embedding_not_configured",
         ),
         (

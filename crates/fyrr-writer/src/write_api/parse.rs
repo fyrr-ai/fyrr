@@ -178,6 +178,7 @@ impl Row {
         });
         let vector = attributes
             .remove("vector")
+            .filter(|value| !value.is_null())
             .map(|value| vector_in(value, config.embedding.dimensions, config));
         let text = attributes.remove(text_key).map(|value| match value {
             Value::String(text) if !text.is_empty() => Ok(text),
@@ -574,7 +575,7 @@ mod tests {
                 ("readers", json!([]), (400, "text_missing")),
                 ("text", json!(large), (413, "text_too_large")),
                 ("text", json!("ř"), (400, "vector_invalid")),
-                ("vector", Value::Null, (400, "vector_invalid")),
+                ("vector", Value::Null, (400, "attribute_undeclared")),
                 ("vector", vector.clone(), (400, "attribute_undeclared")),
             ],
         );
@@ -584,7 +585,7 @@ mod tests {
                 ("readers", json!([1]), (400, "readers_invalid")),
                 ("readers", json!(["ž"]), (400, "document_invalid")),
                 ("readers", json!([]), (400, "vector_invalid")),
-                ("vector", Value::Null, (400, "vector_invalid")),
+                ("vector", Value::Null, (400, "text_missing")),
                 ("vector", vector.clone(), (400, "text_missing")),
                 (
                     "text",
@@ -608,6 +609,11 @@ mod tests {
         }
         let patch = r#"{"id":"ž"}"#;
         assert_eq!(answer("patches", &[patch]), Ok(()));
+        // A null `vector` is none: the text of the patch has no vector.
+        let null = r#"{"id":"ž","vector":null}"#;
+        assert_eq!(answer("patches", &[null]), Ok(()));
+        let text = r#"{"id":"ž","text":"ř","vector":null}"#;
+        assert_eq!(answer("patches", &[text]), Err((400, "text_not_patchable")));
         assert_eq!(
             answer("patches", &[patch, r#"{"id":"ž","readers":1}"#]),
             Err((400, "duplicate_id"))

@@ -452,7 +452,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   connector document (the optional `vector` column of the document-change
   contract, version 1.4). Such a row is stored with that vector and its text is
   not embedded. A vector of another dimension, with a non-finite element or
-  all zeros is refused as `vector_invalid`. A creating request declares the
+  all zeros is refused as `vector_invalid`; a `null` one of the write API is as
+  if it was not given, also in a patch. A creating request declares the
   namespace's vector `model` and `dimensions` in `settings.embedding`, and a
   deployment whose documents all carry vectors needs no `[embedding]` table.
   See [HTTP write API](docs/http-api.md#write-documents).
