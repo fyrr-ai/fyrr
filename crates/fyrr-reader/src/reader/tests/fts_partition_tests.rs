@@ -1,23 +1,21 @@
-//! Full-text indexes of several partitions: layout report and score identity.
+//! Full-text indexes of several partitions: score identity.
 //!
 //! The same rows are indexed as one partition and as several (a one-worker
 //! build with a 1 MiB target), and every query must return the same scores
 //! and candidates from both, with and without an admission mask and with a
-//! delta segment appended. `LANCE_FTS_SEARCH_CHUNK` is read once per process,
-//! so the chunk variants run in child processes of this test binary.
+//! delta segment appended.
 use super::*;
 use arrow_array::RecordBatchIterator;
 use arrow_schema::{DataType, Field, Schema};
 use lance::dataset::{WriteMode, WriteParams};
 use lance_index::optimize::OptimizeOptions;
-use lance_index::scalar::InvertedIndexParams;
+use lance_index::scalar::{InvertedIndexParams, inverted::InvertedIndex};
 use std::fmt::Write as _;
 
 const ROWS: usize = 360;
 /// Rows `0..BASE_ROWS` are the first write; the rest are appended as a delta.
 const BASE_ROWS: usize = 300;
 const LIMIT: usize = 20;
-const CHILD: &str = "search::fts_partition_tests::identity_report_child_process";
 
 /// Deterministic short rows. Every row carries unique tokens so that a few
 /// hundred rows exceed the 1 MiB build target; rows 20..30 repeat one text so
@@ -113,21 +111,22 @@ async fn index(dataset: &mut Dataset, several: bool) {
         .unwrap();
 }
 
-/// Partition counts of the full-text segments, through the reader's own
-/// layout probe.
+/// Partition counts of the full-text segments.
 async fn partitions(dataset: &Dataset) -> Vec<usize> {
     let indexes = dataset.load_indices().await.unwrap();
     let mut counts = Vec::new();
     for index in indexes.iter().filter(|i| i.name == Layout::FTS_INDEX) {
-        let layout = crate::fts_layout::read(
-            dataset,
-            std::slice::from_ref(index),
-            Layout::FTS_INDEX,
-            "searchable_text",
-        )
-        .await
-        .unwrap();
-        counts.push(layout.partitions_max);
+        let opened = dataset
+            .open_generic_index("searchable_text", &index.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        counts.push(
+            opened
+                .as_any()
+                .downcast_ref::<InvertedIndex>()
+                .unwrap()
+                .partition_count(),
+        );
     }
     counts
 }
@@ -295,51 +294,4 @@ async fn target_makes_several_partitions_and_scores_do_not_depend_on_them() {
             |line| line.starts_with("\"tiemark\" all") && line.matches("root-02").count() >= 10
         ),
     );
-}
-
-/// One chunk setting in its own process; writes `layouts` to the file named
-/// by the parent.
-#[tokio::test]
-#[ignore = "child process of the chunk test"]
-async fn identity_report_child_process() {
-    let target = std::env::var("FYRR_TEST_FTS_REPORT").unwrap();
-    let (one, many, one_delta, many_delta, ..) = layouts("child").await;
-    assert_eq!(one, many);
-    assert_eq!(one_delta, many_delta);
-    std::fs::write(target, format!("{one}\n{one_delta}")).unwrap();
-}
-
-/// `LANCE_FTS_SEARCH_CHUNK` is a process-wide, read-once setting, so each
-/// value runs in its own process. One task per partition (1), two tasks (2)
-/// and Lance's default (16) return the same candidates and bit-identical
-/// scores.
-#[tokio::test]
-async fn partition_search_width_does_not_change_scores() {
-    let (one, _, one_delta, ..) = layouts("parent").await;
-    let expected = format!("{one}\n{one_delta}");
-    let directory = scratch("reports");
-    std::fs::create_dir_all(&directory).unwrap();
-    for chunk in ["1", "2"] {
-        let target = directory.join(format!("chunk-{chunk}"));
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                CHILD,
-                "--exact",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("LANCE_FTS_SEARCH_CHUNK", chunk)
-            .env("FYRR_TEST_FTS_REPORT", &target)
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "child with chunk {chunk}");
-        assert_eq!(
-            std::fs::read_to_string(&target).unwrap(),
-            expected,
-            "chunk {chunk}"
-        );
-    }
-    std::fs::remove_dir_all(directory).unwrap();
 }

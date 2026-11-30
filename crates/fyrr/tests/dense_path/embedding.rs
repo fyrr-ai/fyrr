@@ -287,7 +287,6 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
             .args([selection, "--ignored", "--nocapture"])
             .env("FYRR_TEST_RECALL_CONFIG", &config)
             .env("FYRR_TEST_RECALL_QUERY", query)
-            .env("FYRR_TEST_ROUTING_CONFIG", &config)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);

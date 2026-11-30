@@ -1028,10 +1028,8 @@ pub(crate) async fn add_attribute_columns(
     record_transaction(dataset, lineage, before).await
 }
 
-/// Parameters of the full-text index. The partition size
-/// (`writer.fts_partition_memory_mb`) is not set here: Lance reads it from the
-/// environment (see `threads::apply`) for builds and for index merges alike,
-/// which keeps the partition geometry through both.
+/// Parameters of the full-text index. They leave the partition size to Lance,
+/// which uses one size for builds and index merges.
 fn fts_params(config: &Config) -> Result<lance_index::scalar::InvertedIndexParams> {
     Ok(with_workers(
         config,
@@ -1048,10 +1046,6 @@ fn with_workers(
         None => fts,
     }
 }
-
-#[cfg(test)]
-#[path = "group/fts_partition_tests.rs"]
-mod fts_partition_tests;
 
 #[cfg(test)]
 mod tests {

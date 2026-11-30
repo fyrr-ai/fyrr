@@ -72,6 +72,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
     fetch, so a process that was frozen or suspended does not trust older ones.
   - `reader.http.authorization_cache_subjects` is always 1024 (the default was 64). The
     128 MiB of the cache are the limit that matters and do not change.
+  - `reader.fts_search_chunk` and `writer.fts_partition_memory_mb` only set variables
+    that Lance reads: export `LANCE_FTS_SEARCH_CHUNK` to the reader and
+    `LANCE_FTS_PARTITION_SIZE` to the writer instead. The reader's line
+    `telemetry fts_search=layout` is gone. See
+    [tuning](docs/tuning.md#full-text-partitions).
   - `reader.memory_headroom_bytes` is always 128 MiB, its default. A file that set less
     raises its budget by the difference: `memory_max_bytes = "768MiB"` with a headroom of
     64 MiB is `memory_max_bytes = "832MiB"`. `memory_max_bytes` must exceed 128 MiB.
@@ -613,10 +618,6 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `dense_rq_bits`. `writer maintain` re-partitions the index as the namespace grows,
   without leaving it unindexed or blocking readers. Each vector index entry
   of the content manifest records its `partitions`.
-- `writer.fts_partition_memory_mb` and `reader.fts_search_chunk` (both absent
-  by default) build a full-text index of several partitions and let one query
-  score them concurrently. Scores and rankings do not change; see
-  [tuning](docs/tuning.md#full-text-partitions).
 
 - `[namespace.attributes]` declares typed attributes for a new namespace:
   `string`, `int`, `float`, `bool` or `datetime`. Each is a nullable table
