@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Verifies the prerequisites for building and testing fyrr and prepares the
-# pinned local tools (protoc and cargo-deny into target/tools, the uv-managed
-# Python and the locked connectors venv that the tests run providers in, the
-# RustFS image).
+# pinned local tools (cargo-deny into target/tools, the uv-managed Python and the
+# locked connectors venv that the tests run providers in, the RustFS image).
 # Idempotent; run it before the first work in a worktree.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 cd "$ROOT"
@@ -20,7 +19,7 @@ ok() { printf 'ok    %s\n' "$*"; }
 bad() { printf 'FAIL  %s\n' "$*"; failures=$((failures + 1)); }
 warn() { printf 'warn  %s\n' "$*"; }
 
-for tool in git curl unzip sha256sum openssl python3 rustup uv cc jq; do
+for tool in git curl sha256sum openssl python3 rustup uv cc jq; do
   if command -v "$tool" >/dev/null; then ok "$tool: $(command -v "$tool")"; else bad "$tool is not installed"; fi
 done
 
@@ -45,11 +44,9 @@ else
   if ((LOCAL)); then warn "mr-boxington $mbx missing (required for CI)"; else bad "mr-boxington $mbx missing; run: mise install"; fi
 fi
 
-for tool in protoc cargo-deny; do
-  if ensure_tool "$tool"; then ok "$tool (pinned, checksum verified): ${TOOLS_DIR#"$ROOT"/}/$tool"
-  elif ((LOCAL)) && [[ $tool == cargo-deny ]]; then warn "cargo-deny $CARGO_DENY_VERSION missing (required for CI)"
-  else bad "$tool could not be prepared"; fi
-done
+if ensure_tool cargo-deny; then ok "cargo-deny (pinned, checksum verified): ${TOOLS_DIR#"$ROOT"/}/cargo-deny"
+elif ((LOCAL)); then warn "cargo-deny $CARGO_DENY_VERSION missing (required for CI)"
+else bad "cargo-deny could not be prepared"; fi
 
 python_version="$(cat connectors/.python-version)"
 if uv python find "$python_version" >/dev/null 2>&1 || uv python install "$python_version" >/dev/null 2>&1; then

@@ -12,7 +12,7 @@ scripts use Bash and GNU utilities. `scripts/ci` runs on x86-64; aarch64 is
 built and its images are checked by the release job. Linux is the only
 supported build host.
 
-Prerequisites: git, curl, unzip, openssl, Python 3.11 or newer, Docker with the compose
+Prerequisites: git, curl, openssl, Python 3.11 or newer, Docker with the compose
 plugin, rustup, uv,
 mise with `mise install` (mr-boxington, pinned in `mise.toml`), binutils (`readelf`), jq, a C compiler (GCC 12+ or Clang 6+), and about 10 GiB
 of free space for `target/`.
@@ -23,7 +23,7 @@ scripts/doctor --local   # local development without Docker
 ```
 
 `scripts/doctor` checks the pinned Rust toolchain and components and prepares
-checksum-verified protoc and cargo-deny in `target/tools`, uv-managed Python
+checksum-verified cargo-deny in `target/tools`, uv-managed Python
 and the locked `connectors/.venv`. Default mode also prepares the S3 fixture
 image. Local mode warns about missing CI-only mbx. It is idempotent.
 
@@ -36,8 +36,7 @@ cargo build --locked -p fyrr --no-default-features             # reader-only bui
 
 Both builds write `target/debug/fyrr`, so the second replaces the first; use
 `--target-dir` to keep both. Use rustup's Cargo (`~/.cargo/bin` first on
-`PATH`) and this checkout's own `target/`. `.cargo/config.toml` points
-`PROTOC` at the pinned protoc. The build links no Python.
+`PATH`) and this checkout's own `target/`. The build links no Python.
 
 To run the bundled providers from a development build, point the writer at
 the venv: `VIRTUAL_ENV=$PWD/connectors/.venv target/debug/fyrr writer

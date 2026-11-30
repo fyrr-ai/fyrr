@@ -1,4 +1,0 @@
-[env]
-# Lance's build scripts compile protobuf definitions. `scripts/doctor` fetches
-# the pinned, checksum-verified protoc (scripts/pins.env) into target/tools.
-PROTOC = { value = "target/tools/protoc/bin/protoc", relative = true, force = true }

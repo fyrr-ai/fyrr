@@ -61,7 +61,7 @@ cargo() {
   esac
 }
 
-# Fetch the pinned archive of <name> (protoc, helm, cargo-deny) into
+# Fetch the pinned archive of <name> (helm, cargo-deny) into
 # target/tools/<name> once and verify its checksum. pins.env names the archive
 # per build host as <NAME>_URL_<ARCH> and <NAME>_SHA256_<ARCH>. The stamp,
 # written last, holds the mode and checksum of every extracted file, so a
@@ -85,10 +85,7 @@ ensure_tool() {
     curl -fsSL --retry 3 -o "$tmp/archive" "$url" &&
       echo "$sha  $tmp/archive" | sha256sum -c --quiet - &&
       rm -rf "$dir" && mkdir -p "$dir" &&
-      case "$url" in
-        *.zip) unzip -q "$tmp/archive" -d "$dir" ;;
-        *) tar -xzf "$tmp/archive" --strip-components=1 -C "$dir" ;;
-      esac &&
+      tar -xzf "$tmp/archive" --strip-components=1 -C "$dir" &&
       inventory >"$tmp/stamp" &&
       mv "$tmp/stamp" "$dir/.$sha"
   } || rc=$?

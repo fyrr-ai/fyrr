@@ -6,7 +6,6 @@
 !NOTICE
 !Cargo.lock
 !rust-toolchain.toml
-!.cargo/
 !crates/
 !connectors/
 !scripts/lib.sh
