@@ -466,7 +466,7 @@ export interface WriteRequest {
 export interface WriteRow {
   /** The row's key in the namespace. */
   id: string;
-  /** `usr:<id>` or `grp:<id>`; ignored by an open namespace. */
+  /** `usr:<id>` or `grp:<id>`; an open namespace refuses them (`readers_not_enforced`). */
   readers?: string[] | null;
   /** The vector of the row's text, of the namespace's dimension. */
   vector?: number[] | null;
@@ -759,7 +759,7 @@ export interface WriteApiSettings {
   /**
    * `false`: a row is readable by the reader tokens it names, and a row
    * that names none by nobody. `true`: every authenticated subject of the
-   * deployment reads every row.
+   * deployment reads every row, and a write that names readers is refused.
    */
   open: boolean;
 }

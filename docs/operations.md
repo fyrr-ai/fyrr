@@ -406,12 +406,15 @@ readers serve. Stored data of v0.1.x is not covered: recreate it.
 | Configuration file | `schemas/config.schema.json` | `x-fyrr-schema-version` |
 | Command line | [CLI](cli.md) | none of its own |
 | Connector SDK contract | [Writing a provider](connectors/authoring.md#compatibility) | the SDK series, and the connector and provider contracts |
-| Published namespaces: the serving head, the policy artifact and what readers need of the content manifest | `schemas/` | `schema_version` in each document |
+| Published namespaces: the serving head, the policy and identity artifacts and what readers need of the content manifest | `schemas/` | `schema_version` in each document |
+| The Lance table of a published namespace: its data and index files, as far as readers need them | `lance_version` and `files` of the content manifest | `schema_version` of that manifest: readers check no other |
+| The API keys artifact of a deployment (`api-keys.json`) | `schemas/api-keys-artifact.schema.json` | `schema_version` in the document |
 
 Within a major, a contract only grows: a new minor adds, for example, an
 optional field, and a build reads what an older minor of its majors stored.
 Any other change takes the next major, and the [changelog](../CHANGELOG.md)
-records it.
+records it. A major is raised only in a release `0.x.0`, never in a
+patch `0.x.y`.
 
 **Not promised**: what one writer keeps for itself in its namespace. Any
 release may change it, and nothing else should read it:
@@ -436,6 +439,10 @@ of the CLI report the code:
 The [write API](http-api.md#write-documents) answers the first two codes with
 `409`, and the last row with `503 unavailable`. The callers of a reader get `storage_unavailable` or
 `authorization_unavailable` instead.
+
+An API keys artifact of another major stops no namespace, only the API keys:
+HTTP readers answer them with `storage_unavailable`, and the write API as above,
+until `fyrr writer keys` of the new release publishes them again.
 
 At an upgrade:
 

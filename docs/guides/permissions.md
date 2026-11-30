@@ -135,8 +135,10 @@ may still answer from the old one ([guarantees](../guarantees.md#what-a-read-see
 ## 4. Open namespaces and keys
 
 A namespace created with `open: true` (the default of this configuration) is
-read by every key that may read, whatever a row's `readers` say. Use it for
-data that is public inside the deployment. A key reads where it holds `read`
+read by every key that may read. A write that names `readers` there is refused
+whole (`400 readers_not_enforced`), an empty list too, and a namespace never
+becomes open or stops being it: its other rows go into another namespace. Use
+it for data that is public inside the deployment. A key reads where it holds `read`
 and its `namespace_prefix`, when it has one, matches the namespace name; the
 tokens it reads with are its `readers` in the configuration
 ([identity and access](../identity.md#identityapi_keys)).

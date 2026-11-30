@@ -374,7 +374,7 @@ defaults of a new namespace, recorded in it and fixed for its life.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `text_attribute` | `"text"` | The key of a row that holds its text, which is embedded when the row carries no `vector`, full-text indexed and returned as the content of its record. Not one of `attributes`, and not `id` for a namespace that is created. |
-| `open` | `false` | `false`: a row is readable by the reader tokens it names and a row without any by nobody. `true`: every authenticated subject of the deployment reads every row. |
+| `open` | `false` | `false`: a row is readable by the reader tokens it names and a row without any by nobody. `true`: every authenticated subject of the deployment reads every row, and a write that names `readers` is refused (`400 readers_not_enforced`). |
 
 ### `[namespace.retrieval]`
 
