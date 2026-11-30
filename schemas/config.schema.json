@@ -66,7 +66,6 @@
         "envelope_max_rows": 50000,
         "envelope_max_bytes": "256MiB",
         "commit": {
-          "merge_fts_segments": false,
           "group_max_rows": 1000000,
           "group_max_bytes": "4GiB",
           "coalescing_timer": "1m",
@@ -1460,7 +1459,6 @@
         "commit": {
           "$ref": "#/$defs/CommitConfig",
           "default": {
-            "merge_fts_segments": false,
             "group_max_rows": 1000000,
             "group_max_bytes": "4GiB",
             "coalescing_timer": "1m",
@@ -1494,11 +1492,6 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "merge_fts_segments": {
-          "type": "boolean",
-          "description": "Merge lexical deltas before publication; off preserves incremental cost.",
-          "default": false
-        },
         "group_max_rows": {
           "type": "integer",
           "format": "uint64",

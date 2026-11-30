@@ -889,9 +889,6 @@ pub struct WriterConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CommitConfig {
-    /// Merge lexical deltas before publication; off preserves incremental cost.
-    #[serde(default)]
-    pub merge_fts_segments: bool,
     #[serde(default = "default_group_max_rows")]
     #[schemars(range(min = 1))]
     pub group_max_rows: u64,

@@ -81,7 +81,6 @@ Pin `concurrency = 2` to retain the previous request and queue limits.
 | `group_max_bytes` | `4GiB` | Bytes per publication group; a group must hold a full envelope. |
 | `coalescing_timer` | `1m` | `writer serve` closes a group after this long. |
 | `lease_ttl` | `1m` | Namespace lease duration. |
-| `merge_fts_segments` | `false` | Merge lexical deltas before publication. |
 
 ### `[writer.maintenance]`, `[writer.backpressure]`, `[writer.serve]`
 

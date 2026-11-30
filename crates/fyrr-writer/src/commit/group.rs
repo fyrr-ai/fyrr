@@ -105,12 +105,10 @@ pub(crate) async fn commit_one(
     .await?;
     let data_start = std::time::Instant::now();
     let mut work = native::ContentWork::open(config, lease, &head, acl_changed).await?;
-    let fts_merge_needed = work.fts_merge_needed().await?;
     if envelopes.is_empty()
         && work.lineage.transactions.is_empty()
         && rejected == head.rejected_envelope_ids
         && (!policy_changed || head.content.is_none())
-        && !fts_merge_needed
     {
         // An idle namespace publishes nothing.
         if identity_changed || policy_changed {
@@ -677,10 +675,7 @@ pub(crate) async fn idle(
         return Ok(false);
     }
     Ok(match native::published(config, head).await? {
-        Some((dataset, latest)) => {
-            !native::interrupted(head, latest)
-                && !native::fts_merge_needed(config, &dataset).await?
-        }
+        Some((_, latest)) => !native::interrupted(head, latest),
         None => true,
     })
 }
@@ -861,20 +856,6 @@ async fn build_indexes(
             &AttributeIndexes::new(),
         ))
         .await?;
-    }
-    if config.writer.commit.merge_fts_segments {
-        let start = std::time::Instant::now();
-        let before = dataset.version().version;
-        let mut options = OptimizeOptions::merge(usize::MAX);
-        options.index_names = Some(vec!["fts_idx".into()]);
-        native_step(
-            lease,
-            dataset.optimize_indices(&options),
-            WriterError::IndexMergeFailed,
-        )
-        .await?;
-        record_transaction(dataset, lineage, before).await?;
-        stage(stage_timings, "fts_merge", start);
     }
     Ok(())
 }
