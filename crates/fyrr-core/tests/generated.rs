@@ -186,3 +186,28 @@ fn schemas_directory_holds_only_generated_files() {
     let committed: BTreeSet<String> = common::json_files("schemas").into_iter().collect();
     assert_eq!(committed, generated, "schemas/ has files no generator owns");
 }
+
+/// The body of a request is closed, as the server's parser is.
+#[test]
+fn every_request_body_of_the_http_api_names_all_of_its_members() {
+    let file = generated_files()
+        .into_iter()
+        .find(|file| file.path == "schemas/openapi.json")
+        .unwrap();
+    let spec: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+    let mut closed = BTreeSet::new();
+    for (path, operations) in spec["paths"].as_object().unwrap() {
+        for operation in operations.as_object().unwrap().values() {
+            let body = &operation["requestBody"]["content"]["application/json"]["schema"];
+            let Some(name) = body["$ref"].as_str() else {
+                assert!(body.is_null(), "{path}");
+                continue;
+            };
+            let name = name.rsplit('/').next().unwrap();
+            let schema = &spec["components"]["schemas"][name];
+            assert_eq!(schema["additionalProperties"], false, "{path}: {name}");
+            closed.insert(name);
+        }
+    }
+    assert_eq!(closed.len(), 7, "{closed:?}");
+}

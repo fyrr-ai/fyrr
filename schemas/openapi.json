@@ -446,6 +446,7 @@
       },
       "QueryRequest": {
         "type": "object",
+        "additionalProperties": false,
         "description": "The body of `POST /v1/namespaces/{namespace}/query`: the arguments of the\n`search` tool, `consistency` and ten members that are no tool arguments.",
         "properties": {
           "query": {
@@ -1456,6 +1457,7 @@
       },
       "FetchRequest": {
         "type": "object",
+        "additionalProperties": false,
         "description": "The body of `POST /v1/namespaces/{namespace}/fetch`: the arguments of the\n`fetch` tool and `consistency`, which is no tool argument.",
         "properties": {
           "documents": {
@@ -1616,6 +1618,7 @@
       },
       "AggregateRequest": {
         "type": "object",
+        "additionalProperties": false,
         "description": "The body of `POST /v1/namespaces/{namespace}/aggregate`: the aggregate\narguments and `consistency`.",
         "properties": {
           "aggregations": {
@@ -1711,6 +1714,7 @@
       },
       "RecallRequest": {
         "type": "object",
+        "additionalProperties": false,
         "description": "The body of `POST /v1/namespaces/{namespace}/recall`: the recall arguments\nand `consistency`.",
         "properties": {
           "count": {

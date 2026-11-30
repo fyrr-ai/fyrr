@@ -34,13 +34,13 @@ mod publication;
 pub use copy::copy;
 pub(crate) use direct::{Queue, Write, direct};
 pub(crate) use group::{
-    VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, change_schema,
+    Outcome, VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, change_schema,
     check_schema_change, commit_one, drop_attribute_indexes,
 };
-pub(crate) use namespace::configured_identity;
 pub(crate) use namespace::create_with;
 pub use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;
+pub(crate) use namespace::{configured_identity, takes_row_key};
 pub use namespace::{create, delete, set_read_only, set_read_only_held};
 pub(crate) use namespace::{ensure_writable, publish_policy};
 pub(crate) use publication::{previous_manifest, publish};
@@ -1128,7 +1128,14 @@ pub(crate) async fn drain_authorization(
         if group.is_empty() {
             return Ok(groups);
         }
-        Box::pin(commit_one(config, false, lease, group, &mut Vec::new())).await?;
+        Box::pin(commit_one(
+            config,
+            false,
+            lease,
+            group,
+            &mut Default::default(),
+        ))
+        .await?;
         groups += 1;
     }
 }
@@ -1160,7 +1167,7 @@ async fn drain(
         };
         let empty = group.is_empty();
         if !stopped {
-            commit_one(config, stage_timings, lease, group, &mut Vec::new()).await?;
+            commit_one(config, stage_timings, lease, group, &mut Default::default()).await?;
         }
         if stopped
             || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))

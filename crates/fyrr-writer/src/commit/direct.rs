@@ -2,6 +2,7 @@
 //! to the committer of its process and is answered from the publication.
 
 use super::*;
+use crate::apply::Applied;
 use crate::lease::Held;
 use crate::write_api::ApiError;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,11 +31,11 @@ pub(crate) struct Write {
     /// Set by the committer as it begins to publish the write, and by the request
     /// as it gives up waiting: a request that finds it set does not know.
     pub(crate) taken: Arc<AtomicBool>,
-    /// Closed once the request gave up. Served, or why it was refused.
-    pub(crate) reply: oneshot::Sender<std::result::Result<(), ApiError>>,
+    /// Closed once the request gave up. What is served of it, or why it was refused.
+    pub(crate) reply: oneshot::Sender<std::result::Result<Applied, ApiError>>,
 }
 impl Write {
-    fn answer(self, answer: std::result::Result<(), ApiError>) {
+    fn answer(self, answer: std::result::Result<Applied, ApiError>) {
         let _ = self.reply.send(answer);
     }
 }
@@ -44,9 +45,9 @@ impl Write {
 struct Tried {
     sequence: u64,
     lease: Lease,
-    /// Its writes, and what it refused of them.
+    /// Its writes, and what it did with them.
     writes: Vec<String>,
-    refused: Vec<String>,
+    outcome: Outcome,
 }
 impl Tried {
     /// Whether it is served, or was before what is: none when the kept history does
@@ -285,14 +286,15 @@ impl Queue {
     }
 }
 
-fn answer(begun: &mut Vec<Write>, rejected: &[String]) {
+fn answer(begun: &mut Vec<Write>, outcome: &Outcome) {
     for write in begun.drain(..) {
-        let refused = rejected.contains(&write.envelope.envelope_id);
-        write.answer(if refused {
+        let id = &write.envelope.envelope_id;
+        let answer = if outcome.rejected.contains(id) {
             Err(ApiError(409, "rejected"))
         } else {
-            Ok(())
-        });
+            Ok(outcome.applied.get(id).copied().unwrap_or_default())
+        };
+        write.answer(answer);
     }
 }
 
@@ -346,8 +348,8 @@ pub(crate) async fn direct(config: &Config, queue: &mut Queue, stop: &AtomicBool
         queue.asked.insert(name.clone(), asked);
     }
     // Published is published, also when the lease could not be given back.
-    if let Some(rejected) = published {
-        answer(&mut begun, &rejected);
+    if let Some(outcome) = published {
+        answer(&mut begun, &outcome);
     } else if let Err(error) = result {
         // The head may have been written although its answer was lost: the next
         // try finds out. After any other failure nothing was published.
@@ -370,8 +372,8 @@ pub(crate) async fn direct(config: &Config, queue: &mut Queue, stop: &AtomicBool
     result
 }
 
-/// `begun` are the writes of the group in hand, and `published` what it refused
-/// once it is published: the caller answers the last group, which is the first
+/// `begun` are the writes of the group in hand, and `published` what came of them
+/// once they are published: the caller answers the last group, which is the first
 /// one that ends after `until`, or while another namespace is to be gone to.
 async fn publish_groups(
     config: &Config,
@@ -379,7 +381,7 @@ async fn publish_groups(
     queue: &mut Queue,
     until: Instant,
     begun: &mut Vec<Write>,
-    published: &mut Option<Vec<String>>,
+    published: &mut Option<Outcome>,
     stop: &AtomicBool,
 ) -> Result<Tick> {
     let (store, root) = namespace_store(config)?;
@@ -400,14 +402,14 @@ async fn publish_groups(
     while queue.first(&config.namespace.name).is_some() && !stop.load(Ordering::Acquire) {
         let head = lease.head().await?;
         // The group before this one is served, and the lease kept.
-        if let Some(rejected) = published.take() {
-            answer(begun, &rejected);
+        if let Some(outcome) = published.take() {
+            answer(begun, &outcome);
         }
         let group = group(config, &head, policy.read_only, queue, begun).await?;
         if !group.is_empty() {
-            let mut refused = Vec::new();
+            let mut outcome = Outcome::default();
             let writes = group.iter().map(|e| e.envelope_id.clone()).collect();
-            let result = Box::pin(commit_one(config, false, lease, group, &mut refused)).await;
+            let result = Box::pin(commit_one(config, false, lease, group, &mut outcome)).await;
             if let Err(error) = result {
                 // No other error is of a head that storage may have taken.
                 if error == WriterError::HeadCasFailed {
@@ -415,13 +417,13 @@ async fn publish_groups(
                         sequence: next_sequence(&head)?,
                         lease: lease.holder().clone(),
                         writes,
-                        refused,
+                        outcome,
                     };
                     queue.tried.insert(config.namespace.name.clone(), tried);
                 }
                 return Err(error);
             }
-            *published = Some(refused);
+            *published = Some(outcome);
             tick.published = true;
         }
         queue.take_in();
@@ -457,7 +459,7 @@ async fn group(
         if served != Some(false) {
             let mut held: Vec<_> = queue.waiting.extract_if(.., |write| held(write)).collect();
             if served.is_some() {
-                answer(&mut held, &tried.refused);
+                answer(&mut held, &tried.outcome);
             }
             for write in held {
                 write.answer(Err(ApiError(503, "outcome_unknown")));
@@ -578,7 +580,7 @@ pub(crate) mod tests {
         }
     }
 
-    type Answer = oneshot::Receiver<std::result::Result<(), ApiError>>;
+    type Answer = oneshot::Receiver<std::result::Result<Applied, ApiError>>;
 
     fn write(config: &Config, incarnation: &str) -> (Write, Answer) {
         let (reply, answer) = oneshot::channel();
@@ -689,7 +691,7 @@ pub(crate) mod tests {
                 sequence: 2,
                 lease: crate::lease::new_lease(None, fyrr_core::clock::now(), TURN, b"x").unwrap(),
                 writes: vec![failed.envelope.envelope_id.clone()],
-                refused: Vec::new(),
+                outcome: Outcome::default(),
             };
             queue.tried.insert(config.namespace.name.clone(), tried);
             assert!(writes.send(failed).is_ok());

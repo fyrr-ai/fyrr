@@ -863,6 +863,22 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- `writer namespace create` refuses what the HTTP API refuses (`settings_invalid`): a
+  namespace of the write API whose `text_attribute` is `id`, the key of a row, or that
+  declares an attribute `id`. Every upsert to the first was `400 text_missing`, and no
+  row could set the second. A namespace that has either works as before.
+- A request that creates a namespace with `settings.rerank` on a process without
+  `[namespace.rerank]` is `400 settings_invalid`, not `503 unavailable` at every repeat.
+- The HTTP API answers a serving head or a policy that is damaged or of a newer major
+  with `503 unavailable` on every write route. `PATCH` and `DELETE` of a namespace
+  answered `400 settings_invalid`.
+- `schemas/openapi.json` says that the bodies of `query`, `fetch`, `aggregate` and
+  `recall` take no other members (`additionalProperties: false`), as the server does.
+- `upserted`, `deleted`, `patched` and `skipped` of a conditional write are what its
+  publication applied. They were counted in the newest head: a change that another
+  publication overwrote meanwhile was counted as skipped, and one whose condition was
+  not met as applied when `patch_where` or `delete_where` wrote its document. A
+  conditional write makes 5 fewer storage requests.
 - `fyrr reader search` works with `[reader.http]` in the file: it searches as
   `identity.stdio_user`, as `reader serve` without HTTP does. It always ended with
   `authorization_unavailable`.

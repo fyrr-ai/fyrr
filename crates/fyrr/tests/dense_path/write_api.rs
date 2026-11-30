@@ -128,42 +128,52 @@ impl Writer {
     /// committer holds the namespace lease.
     async fn freeze(&self, key: usize, namespace: &str, read_only: bool) -> (u16, Value) {
         for _ in 0..100 {
-            let response = self
-                .client
-                .patch(format!("{}/v1/namespaces/{namespace}", self.base))
-                .bearer_auth(secret(key))
-                .json(&json!({ "read_only": read_only }))
-                .send()
-                .await
-                .unwrap();
-            let status = response.status().as_u16();
-            if status != 503 {
-                return (status, response.json().await.unwrap_or(Value::Null));
+            let answer = self.frozen(key, namespace, read_only).await;
+            if answer.0 != 503 {
+                return answer;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the namespace lease stayed taken");
     }
 
+    async fn frozen(&self, key: usize, namespace: &str, read_only: bool) -> (u16, Value) {
+        let response = self
+            .client
+            .patch(format!("{}/v1/namespaces/{namespace}", self.base))
+            .bearer_auth(secret(key))
+            .json(&json!({ "read_only": read_only }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
     /// `DELETE /v1/namespaces/{namespace}` with the name repeated in the body,
     /// repeated while the committer holds the namespace lease.
     async fn delete(&self, key: usize, namespace: &str) -> (u16, Value) {
         for _ in 0..100 {
-            let response = self
-                .client
-                .delete(format!("{}/v1/namespaces/{namespace}", self.base))
-                .bearer_auth(secret(key))
-                .json(&json!({ "namespace": namespace }))
-                .send()
-                .await
-                .unwrap();
-            let status = response.status().as_u16();
-            if status != 503 {
-                return (status, response.json().await.unwrap_or(Value::Null));
+            let answer = self.deleted(key, namespace).await;
+            if answer.0 != 503 {
+                return answer;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the namespace lease stayed taken");
+    }
+
+    async fn deleted(&self, key: usize, namespace: &str) -> (u16, Value) {
+        let response = self
+            .client
+            .delete(format!("{}/v1/namespaces/{namespace}", self.base))
+            .bearer_auth(secret(key))
+            .json(&json!({ "namespace": namespace }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
     }
 
     pub(super) async fn post(&self, key: usize, namespace: &str, body: &Value) -> (u16, Value) {
@@ -878,9 +888,12 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
                 "readers": ["grp:allow"]}],
             "conditions": {"b1": never, "c1": never},
         }))
-        .await
-        .0,
-        200
+        .await,
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0, "patched": 0, "skipped": 2})
+        ),
+        "what a filter wrote is not counted"
     );
     assert!(
         hits(&config, "black scarf").contains(&"b1".to_owned()),
@@ -1491,6 +1504,51 @@ async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() 
     assert!(published(&own).await);
     assert_eq!(stored(&own, "root_id = 'd2'").await.num_rows(), 1);
     assert_eq!(stored(&own, "root_id = 'd1'").await.num_rows(), 0);
+}
+
+/// A serving head or a policy that is damaged is the fault of what is stored, not of
+/// the request: every write route answers it as storage that cannot be read.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_answers_a_damaged_head_as_a_server_error_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let writer = Writer::start(&config, &root, address).await;
+    let rows = json!({"upserts": [{"id": "a", "text": "a", "vector": vector(0, 1024)}]});
+    let name = "dense-fixture";
+    assert_eq!(writer.post(WRITE_KEY, name, &rows).await.0, 200);
+    // A head put back holds no lease.
+    held_lease(&config).await.release().await.unwrap();
+    let head = storage(&config).join("head.json");
+    let served: Value = serde_json::from_slice(&std::fs::read(&head).unwrap()).unwrap();
+    let policy = storage(&config).join(served["policy"]["object"].as_str().unwrap());
+    let unavailable = (503, json!({"error": "unavailable"}));
+    let schema = json!({"settings": {"attributes": {"owner": "string"}}});
+    for damaged in [&head, &policy] {
+        let stored = std::fs::read(damaged).unwrap();
+        std::fs::write(damaged, "{}").unwrap();
+        let mut answers = vec![
+            writer.post(WRITE_KEY, name, &rows).await,
+            writer.post(WRITE_KEY, name, &schema).await,
+            writer.frozen(ADMIN_KEY, name, true).await,
+        ];
+        if damaged == &head {
+            // A deletion does not need the policy.
+            answers.push(writer.deleted(ADMIN_KEY, name).await);
+        }
+        for answer in answers {
+            assert_eq!(answer, unavailable, "{}", damaged.display());
+        }
+        std::fs::write(damaged, stored).unwrap();
+    }
+    // What the request holds stays its fault.
+    let unknown = json!({"settings": {"attributs": {}}});
+    assert_eq!(
+        writer.post(WRITE_KEY, name, &unknown).await,
+        (400, json!({"error": "settings_invalid"}))
+    );
+    assert_eq!(writer.post(WRITE_KEY, name, &rows).await.0, 200);
 }
 
 /// A writer service writes a namespace that was deleted and created again at
@@ -2255,6 +2313,8 @@ async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_s
         json!({"typo": null}),
         // An array is no object, nor a stand-in for a `null` member.
         json!({"write_api": []}),
+        // A reranker, which the process has no `[namespace.rerank]` to reach.
+        json!({"rerank": {"model": "m", "candidates": 5, "weight": 0.5}}),
     ] {
         assert_eq!(
             writer
@@ -2291,6 +2351,76 @@ async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_s
             .await,
         (400, json!({"error": "settings_invalid"}))
     );
+}
+
+/// A namespace whose rows could not carry their text, or an attribute, is not created
+/// by a file that asks for it, which is no fault of the file for what it serves.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_creates_no_namespace_that_takes_the_row_key_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let base = &text[..text.find("[[sources]]").unwrap()];
+    for (settings, created) in [
+        ("text_attribute = 'id'", false),
+        ("[namespace.attributes]\nid = 'int'", false),
+        (
+            "text_attribute = 'body'\n[namespace.attributes]\nkey = 'int'",
+            true,
+        ),
+    ] {
+        let file = format!("{base}\n[namespace.write_api]\n{settings}\n");
+        std::fs::write(&config, file).unwrap();
+        let run = |args: &[&str]| host_command(&config).args(args).output().unwrap();
+        let check = run(&["config", "check"]);
+        assert!(check.status.success(), "{}", report(&check));
+        let create = run(&["writer", "namespace", "create"]);
+        assert_eq!(create.status.success(), created, "{}", report(&create));
+        assert_eq!(report(&create).contains("settings_invalid"), !created);
+        assert_eq!(storage(&config).join("head.json").exists(), created);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// One that has an attribute `id` is written, read and maintained with a file that
+/// declares it: the key of a row is not the attribute, which stays null.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    embed(&root, &["blue shirt"]);
+    publish_keys(&config);
+    success(&config, &["writer", "namespace", "create"]);
+    // It was created before the rule: its first policy declares the attribute.
+    let read = |path: PathBuf| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut head: Value = read(storage(&config).join("head.json"));
+    let policy = storage(&config).join(head["policy"]["object"].as_str().unwrap());
+    let mut declared: Value = read(policy.clone());
+    declared["settings"]["attributes"]["id"] = "int".into();
+    let declared = serde_json::to_vec(&declared).unwrap();
+    head["policy"]["digest"] = fyrr_reader::embedding::digest(&declared).into();
+    std::fs::write(&policy, declared).unwrap();
+    std::fs::write(storage(&config).join("head.json"), head.to_string()).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let file = text.replace(
+        "open = true\n",
+        "open = true\n[namespace.attributes]\nid = 'int'\n",
+    );
+    std::fs::write(&config, file).unwrap();
+
+    let writer = Writer::start(&config, &root, address).await;
+    let row = json!({"upserts": [{"id": "a", "text": "blue shirt"}]});
+    let written = writer.post(WRITE_KEY, "dense-fixture", &row).await;
+    assert_eq!(written, (200, json!({"upserted": 1, "deleted": 0})));
+    assert_eq!(stored(&config, "id IS NULL").await.num_rows(), 1);
+    let more = json!({"settings": {"attributes": {"owner": "string"}}});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &more).await.0, 200);
+    assert_eq!(hits(&config, "blue shirt"), ["a"]);
+    run_when_free(&config, &["writer", "maintain"]).await;
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Refused writes of the API are answered 409 each time, also after a restore; the
@@ -2828,6 +2958,71 @@ async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_
     assert!(log.contains("code=head_cas_failed"), "{log}");
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A conditional write is counted as its publication applied it, also when another
+/// process overwrites its document before the request is answered, and when the
+/// answer of the head is lost meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_counts_what_its_own_publication_applied_on_storage() {
+    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    for lost in [false, true] {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "open = true");
+        // Maintenance would publish too.
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+        let held = |request: &str, body: &[u8], after: bool| {
+            after
+                && request.starts_with("PUT ")
+                && request.contains("/head.json")
+                && serde_json::from_slice::<Value>(body)
+                    .is_ok_and(|head| head["content"]["sequence"] == 2)
+        };
+        let (gate, hook) = match lost {
+            true => RequestGate::rejecting(held),
+            false => RequestGate::new(held),
+        };
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+        let gate = gate; // Released before the proxy is joined.
+        let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+        let row = |id: &str, owner: Value| json!({"id": id, "text": id, "vector": vector(0, 1024), "owner": owner});
+        let first = json!({"settings": {"attributes": {"owner": "string"}},
+            "upserts": [row("a", Value::Null), row("b", Value::Null), row("c", json!("cy"))]});
+        assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+        let free = json!({"field": "owner", "op": "eq", "value": null});
+        let claim = json!({
+            "patches": [{"id": "a", "owner": "ann"}],
+            "upserts": [row("b", json!("ann")), row("c", json!("ann"))],
+            "deletes": ["gone"],
+            "conditions": {"a": free, "b": free, "c": free, "gone": free}});
+        let (answer, ()) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &claim), async {
+            tokio::task::block_in_place(|| gate.entered());
+            // The lease of the writer runs out.
+            fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
+            let other = another(&config, &root, address, "other").await;
+            let over = json!({"upserts": [row("a", json!("bob"))], "deletes": ["b"]});
+            assert_eq!(other.post(WRITE_KEY, "dense-fixture", &over).await.0, 200);
+            drop(other);
+            gate.release();
+        });
+        assert_eq!(
+            answer,
+            (
+                200,
+                json!({"upserted": 1, "deleted": 0, "patched": 1, "skipped": 2})
+            ),
+            "lost: {lost}"
+        );
+        let (_, manifest) = super::coordination::publication(&config).await;
+        assert_eq!(manifest.sequence, 3, "lost: {lost}");
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// What happens between the head whose answer is lost and the next try.

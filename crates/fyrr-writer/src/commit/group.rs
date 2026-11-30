@@ -10,16 +10,25 @@ mod schema;
 
 pub(crate) use schema::{change_schema, check_schema_change, drop_attribute_indexes};
 
+/// What a publication did with its envelopes.
+#[derive(Debug, Default)]
+pub(crate) struct Outcome {
+    /// The IDs of those it refuses.
+    pub(crate) rejected: Vec<String>,
+    pub(crate) applied: BTreeMap<String, crate::apply::Applied>,
+}
+
 /// Publishes `envelopes` in one publication. Returns the Lance version it serves.
-/// `rejected` gets the IDs of what it refuses, also when it fails to publish it.
+/// `outcome` is also told when it fails to publish it.
 #[allow(clippy::print_stderr)]
 pub(crate) async fn commit_one(
     config: &Config,
     stage_timings: bool,
     lease: &LeaseGuard,
     envelopes: Vec<PreparedEnvelope>,
-    rejected: &mut Vec<String>,
+    outcome: &mut Outcome,
 ) -> Result<u64> {
+    let rejected = &mut outcome.rejected;
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;
     let mut head = lease.head().await?;
@@ -159,9 +168,9 @@ pub(crate) async fn commit_one(
             )
             .await?
         }
-        None => false,
+        None => None,
     };
-    let (Some(mut dataset), true) = (dataset, verified) else {
+    let (Some(mut dataset), Some(counted)) = (dataset, verified) else {
         // What is accepted waits, but never behind a rejected one of its chain:
         // it is rejected with it, and read again.
         let mut newest = BTreeMap::new();
@@ -189,6 +198,7 @@ pub(crate) async fn commit_one(
         lease.publish(head).await?;
         return Ok(0);
     };
+    outcome.applied = counted;
     rejected.sort();
     build_indexes(
         config,
@@ -323,14 +333,14 @@ async fn verify_content(
     rejected: &mut Vec<String>,
     sequence: u64,
     written: &crate::apply::Written,
-) -> Result<bool> {
-    let mut verification = Ok(());
+) -> Result<Option<BTreeMap<String, crate::apply::Applied>>> {
+    let mut verification = Ok(BTreeMap::new());
     if head.content.is_none() {
         for envelope in envelopes {
             if matches!(envelope.payload, EnvelopePayload::Content(_)) {
                 verification = crate::apply::verified_staged(config, dataset, envelope)
                     .await
-                    .map(|_| ());
+                    .map(|_| BTreeMap::new());
                 if verification.is_err() {
                     break;
                 }
@@ -354,9 +364,9 @@ async fn verify_content(
                 crate::apply::reject(config, envelope, reason.as_str(), rejected).await?;
             }
         }
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    verification.map(Some)
 }
 
 /// Why the commit refuses `envelope`, judged on its own: none when it is

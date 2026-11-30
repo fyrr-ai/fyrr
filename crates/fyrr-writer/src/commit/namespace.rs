@@ -51,6 +51,17 @@ pub fn namespace_settings(config: &Config) -> NamespaceSettings {
     }
 }
 
+/// Whether `settings` give `id`, the key of a row of the write API, to an attribute or
+/// to the text, which no row could carry. A namespace is not created with them; one
+/// that was is served and written as before.
+pub(crate) fn takes_row_key(settings: &NamespaceSettings) -> bool {
+    let namespace = &settings.namespace;
+    namespace
+        .write_api
+        .as_ref()
+        .is_some_and(|api| api.text_attribute == "id" || namespace.attributes.contains_key("id"))
+}
+
 /// A namespace that exists: creating it again changes nothing with the same
 /// settings and is refused with other ones, which are fixed for its life.
 async fn repeat_create(
@@ -101,8 +112,9 @@ async fn create_new(
     // this check are read as they are.
     if !u64::from(settings.embedding.dimensions)
         .is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
+        || takes_row_key(&settings)
     {
-        return Err(WriterError::PublicationInvalid);
+        return Err(WriterError::SettingsInvalid);
     }
     let identity = configured_identity(config, 1)?;
     let policy = PolicyArtifact {

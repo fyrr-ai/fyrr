@@ -30,6 +30,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("prepared_rows_invalid", true),
         ("fragment_write_failed", true),
         ("chunk_profile_mismatch", false),
+        ("settings_invalid", false),
         ("namespace_settings_fixed", false),
         ("attribute_type_change_refused", false),
         ("attribute_removal_refused", false),
