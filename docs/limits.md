@@ -37,9 +37,9 @@ bound; it is what applies when the request names none.
 | `limits::MAX_CURSOR_BYTES` | 16,384 | An opaque connector cursor. |
 | `limits::MAX_REVISION_BYTES` | 256 | A source revision or a permission revision. |
 | `limits::MAX_READER_REF_BYTES` | 600 | A reader or member reference, `usr:<id>` or `grp:<id>`. |
-| `limits::MAX_ENVELOPE_BYTES` | 268,435,456 | An [envelope](architecture.md#terms), and the body of a write request; `writer.commit.group_max_bytes` where that is less. |
-| `limits::MAX_GROUP_ROWS` | 1,000,000 | Rows of one publication group. |
-| `limits::MAX_PENDING_CONTENT_ENVELOPES` | 1,000 | Content envelopes that wait for a publication; at it, a content sync is refused (`content_backpressure`). |
+| `limits::MAX_ENVELOPE_BYTES` | 268,435,456 | A connector batch, a part of a permission read, and the body of a write request; `writer.commit.group_max_bytes` where that is less. |
+| `limits::MAX_GROUP_ROWS` | 1,000,000 | Rows a publication group collects. A permission read, a members snapshot and all that waits for the first publication are published whole, whatever they hold. |
+| `limits::MAX_PENDING_CONTENT_ENVELOPES` | 1,000 | Content envelopes that wait for a publication; at it, a content sync is refused before it reads (`content_backpressure`), except `--full`. |
 | `limits::MAX_PENDING_CONTENT_BYTES` | 17,179,869,184 | Content that waits for a publication, with the same answer. |
 | `limits::mcp::MAX_QUERY_BYTES` | 4,096 | The text of one `query`. |
 | `limits::mcp::DEFAULT_SEARCH_LIMIT` | 50 | `limit` of a `search` with one `query` or a listing, default. |

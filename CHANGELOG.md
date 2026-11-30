@@ -36,13 +36,19 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - **Breaking: `writer.envelope_max_rows`, `writer.envelope_max_bytes`,
   `writer.commit.group_max_rows` and the table `[writer.backpressure]` are removed**; a
   configuration that sets one fails `config check`. Delete them: their defaults are
-  fixed. An envelope and the body of a write request hold at most 256 MiB, and a write
-  request at most 50,000 rows ([request limits](docs/http-api.md#write-documents)); a
-  publication holds at most 1,000,000 rows; a content sync is refused while 1,000
-  content envelopes or 16 GiB of content wait. `writer.commit.group_max_bytes` stays and
-  may be below 256 MiB: then it is also the limit of an envelope and of a body, as a
-  small host set `envelope_max_bytes` before. `writer.document_max_bytes` must be below
-  both.
+  fixed. A connector batch, a part of a permission read and the body of a write request
+  hold at most 256 MiB, and a write request at most 50,000 rows
+  ([request limits](docs/http-api.md#write-documents)). A publication collects at most
+  1,000,000 rows; a permission read, a members snapshot and all that waits for the first
+  publication are published whole, as before. A content sync is refused while 1,000
+  content envelopes or 16 GiB of content wait, except `--full`, as before.
+  `writer.commit.group_max_bytes` stays and may be below 256 MiB: then it also bounds
+  the batch, the part and the body, as a small host set `envelope_max_bytes` before. A
+  listing or members envelope is measured as its batch arrives, not as it is stored: one
+  a little under a small bound can be refused by the committer, as before.
+  `writer.document_max_bytes` must be below 256 MiB and the group.
+- The `local-files` connector also cuts its batches by bytes. With a bound below 256 MiB
+  a batch of 256 short files could be over it, and its sync failed.
 - A publication names the newest envelope it took of each source and kind, applied
   or refused, with its sequence: `chains` of the content manifest replaces
   `chain_applied` and `chain_resolved`. An envelope ID states its source, kind,

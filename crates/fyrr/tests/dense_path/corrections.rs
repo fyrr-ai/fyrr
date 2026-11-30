@@ -522,7 +522,10 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         .take(2)
         .collect::<Vec<_>>()
         .join("[[sources]]");
-    // One document per page: the first read takes two.
+    // The committer takes all that waits in one group. The worker has one document
+    // per page: the first read takes two.
+    let commit = root.join("commit.toml");
+    std::fs::write(&commit, &text).unwrap();
     let text = format!("{text}\n# fyrr-test-group-rows = 1\n");
     std::fs::write(&config, &text).unwrap();
     let sources = root.join("sources");
@@ -634,7 +637,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         &confirmed | &unconfirmed,
         "a later read deletes no unconfirmed envelope"
     );
-    success(&config, &["writer", "commit"]);
+    success(&commit, &["writer", "commit"]);
     assert_eq!(
         published_content(store.as_ref(), &path).await,
         confirmed,
@@ -655,7 +658,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     let restored = run(&config, &["writer", "sync"]);
     assert!(restored.status.success(), "{}", report(&restored));
     assert!(String::from_utf8_lossy(&restored.stdout).contains("\"upserts\":1"));
-    success(&config, &["writer", "commit"]);
+    success(&commit, &["writer", "commit"]);
     assert_eq!(served(&config), ["fixture document 0"]);
     // A full read whose cursor write failed resets nothing: the next read
     // starts at the cursor that is stored, and its page takes the sequence.
@@ -717,7 +720,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         restored.documents[0].expected_prior_revision, replacement.documents[0].source_revision,
         "restored A follows the durable pending B revision"
     );
-    success(&config, &["writer", "commit"]);
+    success(&commit, &["writer", "commit"]);
     let latest = success(
         &config,
         &["reader", "search", "fixture query", "--output", "content"],
@@ -734,7 +737,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     reject.store(true, Ordering::Relaxed);
     assert!(!run(&proxied, &["writer", "sync"]).status.success());
     let published = published_content(store.as_ref(), &path).await;
-    success(&config, &["writer", "commit"]);
+    success(&commit, &["writer", "commit"]);
     assert_eq!(published_content(store.as_ref(), &path).await, published);
     let latest = success(
         &config,
@@ -769,7 +772,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     assert_eq!(pending[0].cursor.start, before_applied.cursor);
     assert_eq!(pending[1].sequence, before_applied.sequence + 2);
     assert_eq!(pending[1].cursor.start, recovered.cursor);
-    success(&config, &["writer", "commit"]);
+    success(&commit, &["writer", "commit"]);
     let latest = success(
         &config,
         &["reader", "search", "fixture query", "--output", "content"],
@@ -782,7 +785,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         let output = run(&config, &["writer", "sync"]);
         assert!(output.status.success(), "{}", report(&output));
     }
-    success(&config, &["writer", "commit"]);
+    success(&commit, &["writer", "commit"]);
     std::fs::write(&file, "fixture document 0").unwrap();
     {
         let output = run(&config, &["writer", "sync"]);
@@ -798,7 +801,24 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         let output = run(&config, &["writer", "sync"]);
         assert!(output.status.success(), "{}", report(&output));
     }
-    success(&config, &["writer", "commit"]);
+    assert_eq!(pending_content(&loaded.config).await.len(), 3);
+    let sequence = async || {
+        fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .unwrap()
+            .sequence
+    };
+    let before = sequence().await;
+    success(&commit, &["writer", "commit"]);
+    assert_eq!(
+        sequence().await,
+        before + 1,
+        "A, delete and A are one group"
+    );
+    assert!(pending_content(&loaded.config).await.is_empty());
     assert_eq!(
         success(
             &config,
@@ -1000,7 +1020,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     // before two listings that nothing published confirms none of them, and the
     // listing read after it neither follows them nor counts them.
     let listing_path = path.clone().join("cursors").join("allowed-reconcile.json");
-    success(&config, &["writer", "commit"]);
+    success(&commit, &["writer", "commit"]);
     let stale_listing: fyrr_core::connector::CursorState =
         fyrr_reader::storage::read_contract(store.as_ref(), &listing_path)
             .await
@@ -1063,7 +1083,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     assert!(again.status.success(), "{}", report(&again));
     let expected: BTreeSet<_> = ids(&pending_listings(&loaded.config).await);
     assert_eq!(expected.len(), 2);
-    success(&config, &["writer", "commit"]);
+    success(&commit, &["writer", "commit"]);
     let applied = published_envelopes(store.as_ref(), &path).await;
     assert!(expected.is_subset(&applied));
     assert!(applied.is_disjoint(&ids(&lost)));

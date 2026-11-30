@@ -726,8 +726,8 @@ pub struct WriterConfig {
 }
 
 impl WriterConfig {
-    /// Bytes of one envelope and of the body of one write request, never more than a
-    /// publication group holds.
+    /// Bytes of a connector batch, of a part of a permission read and of the body of a
+    /// write request, never more than a publication group holds.
     pub fn envelope_max_bytes(&self) -> ByteSize {
         ByteSize::bytes(crate::limits::MAX_ENVELOPE_BYTES).min(self.commit.group_max_bytes)
     }

@@ -64,7 +64,7 @@ Pin `concurrency = 2` to retain the previous request and queue limits.
 | `purge_window` | `1d` | Deleted or revoked content leaves old versions and mirrors within it. Must exceed `version_grace`. |
 | `version_grace` | `1h` | Minimum retention of a version after it stopped serving. Must exceed 300 s plus `reader.max_preparation`. |
 | `max_envelope_age` | `3d` | Older pending envelopes are rejected, forcing a re-scan; a listing of which a part is applied is finished. At most 6 days: [Lance](architecture.md#terms) keeps unreferenced files for 7 days. |
-| `document_max_bytes` | `8MiB` | Larger documents are quarantined, of every source. Must be below 256 MiB and `commit.group_max_bytes`: a document never spans [envelopes](architecture.md#terms), which hold at most 256 MiB. |
+| `document_max_bytes` | `8MiB` | Larger documents are quarantined, of every source. Must be below 256 MiB and `commit.group_max_bytes`: a document never spans connector batches or [envelopes](architecture.md#terms). |
 | `threads` | absent | At least 1. Bounds the CPU threads of each writer process: its async runtime, [Lance](architecture.md#terms)'s compute runtime, the parallel-iterator pool used by vector index builds, and the full-text build (`threads / 2` workers, at least 1, each holding up to 2 GiB while building). Absent uses every CPU. `fyrr writer sync` and `serve` run up to `--jobs` provider workers, each with the same bound. On a small host start with half its cores, for example `threads = 2` on 4 CPUs and 8 GiB. |
 | `worker_memory_max_bytes` | `2GiB` | Committed-memory ceiling (`RLIMIT_DATA`) of one [provider](architecture.md#terms) worker and, separately, of the Python host that worker starts: each process may commit this much, so a worker with its host may use up to twice it. |
 | `credentials` | `{}` | Maps a provider's environment reference to a stored credential name (`fyrr writer credential`). |
@@ -73,12 +73,13 @@ Pin `concurrency = 2` to retain the previous request and queue limits.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `group_max_bytes` | `4GiB` | Bytes per publication group, which also holds at most 1,000,000 rows. Below 256 MiB it bounds an envelope too. Must hold the envelope that ends a permission read with the largest cursors (about 193 KiB; the error names the exact bytes). |
+| `group_max_bytes` | `4GiB` | Bytes per publication group, which also collects at most 1,000,000 rows; a page of content holds no more than a group. Below 256 MiB it also bounds a connector batch, a part of a permission read and the body of a write request. A listing or members envelope is measured as the batch that it came from, and one a little under a small bound can be stored over it and is then refused. Must hold the envelope that ends a permission read with the largest cursors (about 193 KiB; the error names the exact bytes). |
 | `coalescing_timer` | `1m` | `writer serve` closes a group after this long. |
 | `lease_ttl` | `1m` | Namespace lease duration. |
 
 While 1,000 content envelopes, or 16 GiB of content, wait for a publication, a content
-sync is refused (`content_backpressure`); permissions and members still publish.
+sync is refused (`content_backpressure`), except `--full`; permissions and members still
+publish. A sync that started below these bounds finishes.
 
 ### `[writer.maintenance]`, `[writer.serve]`
 
