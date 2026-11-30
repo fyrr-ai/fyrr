@@ -57,7 +57,7 @@ pub(crate) async fn write_manifest(
     carry: Option<&AttributeIndexes>,
 ) -> Result<ContentManifest> {
     let (store, root) = namespace_store(config)?;
-    let previous_manifest = previous_manifest(store.as_ref(), &root, head).await?;
+    let previous_manifest = rewritable_manifest(store.as_ref(), &root, head).await?;
     let actual = dataset.load_indices().await?;
     let fragment_rows: std::collections::HashMap<u32, u64> = dataset
         .manifest()
@@ -305,6 +305,19 @@ pub(crate) async fn write_manifest(
     Ok(manifest)
 }
 
+/// [`previous_manifest`], whose next one this build writes.
+pub(crate) async fn rewritable_manifest(
+    store: &dyn ObjectStore,
+    root: &Path,
+    head: &ServingHead,
+) -> Result<Option<ContentManifest>> {
+    let manifest = previous_manifest(store, root, head).await?;
+    if let Some(manifest) = &manifest {
+        crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
+    }
+    Ok(manifest)
+}
+
 pub(crate) async fn previous_manifest(
     store: &dyn ObjectStore,
     root: &Path,
@@ -321,9 +334,6 @@ pub(crate) async fn previous_manifest(
     } else {
         None
     };
-    if let Some(manifest) = &previous_manifest {
-        crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
-    }
     if previous_manifest
         .as_ref()
         .is_some_and(|manifest| manifest.chunk_profile != chunk_identity())

@@ -1084,7 +1084,8 @@ pub async fn commit_until_stopped(
 /// built.
 async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitReceipt, bool)> {
     let (store, root) = namespace_store(config)?;
-    let Some(manifest) = publication::previous_manifest(store.as_ref(), &root, head).await? else {
+    let manifest = publication::rewritable_manifest(store.as_ref(), &root, head).await?;
+    let Some(manifest) = manifest else {
         let receipt = CommitReceipt {
             lance_version: 0,
             publication_id: None,

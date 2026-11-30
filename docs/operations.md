@@ -421,19 +421,21 @@ not write over one, since it would drop those fields: it fails with
 `newer_release_required`. So of two builds in a rolling upgrade the older one can go
 on until the newer one has written; then only the newer one, or a later release,
 writes. This holds after a rollback of the binaries as well: readers of the older
-release go on serving, and to write again you put the newer release back. A document
+release go on serving, and to write again you put the newer release back. Until then
+nothing is published, so the rights are frozen too: a revoke, a removed member or a
+user deactivated in the directory keeps its access. A document
 that the newer release writes takes its minor at once, the serving head with the
 first lease. What the older build does with each document of a newer minor:
 
 | Document | Refused |
 | --- | --- |
-| The serving head, with the namespace lease in it | Everything that takes the lease, before any write: `writer commit` and `writer serve` (also when idle), `maintain`, `restore`, `source`, `credential`, `sync --directory`, SCIM changes (answered `503` without the code), `namespace read-only`, `namespace delete`, and the same over HTTP. `namespace copy` from it. A lease of the newer release still expires; only a build that knows its head takes it. |
-| The policy, the identity, the content manifest | The same commands where they would write the document's next generation, and `namespace copy`. An idle `commit` takes no lease; the others may have taken and returned it. `namespace delete` goes on: it rewrites none of them. For an identity, also the sync of permissions and members. |
+| The serving head, with the namespace lease in it | Everything that takes the lease, before any write: `writer commit` and `writer serve` (also when idle), `maintain`, `restore`, `source`, `credential`, `sync --directory`, SCIM changes, `namespace read-only`, `namespace delete`, and the same over HTTP. `writer sync` of a source without a cursor that has envelopes in the log, except of permissions: the new cursor is written under the namespace lease. `namespace copy` from it. A lease of the newer release still expires; only a build that knows its head takes it. |
+| The policy, the identity, the content manifest | The same commands where they would write the document's next generation, and `namespace copy`. An idle `commit` takes no lease; the others may have taken and returned it. `namespace delete` goes on: it rewrites none of them. For an identity, also the sync of permissions and members, and all of SCIM, its reads included. |
 | A stored cursor, with the lease of its source in it | `writer sync` of the source, and `namespace copy`. `commit`, `status` and `namespace delete` go on. |
 | The published API keys | `writer keys`, also for a newer major. Damaged keys are replaced. |
-| A directory snapshot, a snapshot of container grants, a stored credential | What would replace it: a directory pull or SCIM change, the commit of its source, `writer credential`. |
+| A directory snapshot, a snapshot of container grants, a stored credential | A snapshot: `commit`, a directory pull and SCIM, for the next identity is built from it. A credential: `writer credential`. |
 
-The envelope checkpoint and `history-cut.json` carry the version of the serving head.
+SCIM answers all of it with `503` and no code. The envelope checkpoint and `history-cut.json` carry the version of the serving head.
 Commands that write nothing, such as `writer status`, go on.
 
 **Not promised**: what one writer keeps for itself in its namespace. Any

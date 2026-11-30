@@ -495,9 +495,6 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
                 .checked_add(1)
                 .ok_or(ScimError::new(503, "temporarilyUnavailable"))?;
             let current = crate::directory_pull::current(config, &head).await?;
-            if let Some(current) = &current {
-                crate::lease::rewritten::<DirectorySnapshot>(current.schema_version)?;
-            }
             if current.as_ref().is_some_and(|s| s.provider != "scim") {
                 return Err(ScimError::new(409, "invalidValue"));
             }

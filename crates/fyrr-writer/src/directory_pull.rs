@@ -1,4 +1,5 @@
 //! Complete bounded directory reads. Failed or partial reads never publish.
+use crate::lease::rewritten;
 use crate::{Result, WriterError};
 use fyrr_core::{
     Contract,
@@ -30,6 +31,8 @@ pub(crate) async fn current(
         &Path::from(format!("{root}/{}", input.object)),
     )
     .await?;
+    // Before the digest, which fields this build does not know change.
+    rewritten::<DirectorySnapshot>(snapshot.schema_version)?;
     snapshot
         .validate()
         .map_err(|_| WriterError::DirectorySnapshotInvalid)?;

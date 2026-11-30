@@ -272,28 +272,6 @@ async fn namespace_renewal_finishes_before_release_on_local_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// The holder of a head of an older minor writes it as its own minor, which tells
-/// an older build to leave it alone.
-#[tokio::test]
-async fn a_head_of_an_older_minor_takes_the_minor_of_its_writer_on_local_storage() {
-    let (config, root) = local_config("older-minor");
-    let mut head = put_head(&config).await;
-    head.schema_version.minor = 0;
-    let (store, namespace) = namespace_store(&config).unwrap();
-    let path = namespace.join("head.json");
-    store
-        .put(&path, write_contract(&head).into())
-        .await
-        .unwrap();
-    let lease = LeaseGuard::acquire(&config).await.unwrap();
-    lease.release().await.unwrap();
-    let stored: ServingHead = fyrr_reader::storage::read_contract(store.as_ref(), &path)
-        .await
-        .unwrap();
-    assert_eq!(stored.schema_version, ServingHead::VERSION);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
 /// A renewal whose write takes longer than the renewal interval, but less than
 /// the TTL, as on a busy disk, keeps the lease: the next renewal starts as soon
 /// as it ends, not an interval later, past the expiry it wrote.

@@ -336,12 +336,13 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
     // A snapshot that a newer release stored is not replaced.
     let (mut head, mut identity) = artifact(&commit).await;
     let (store, root) = fyrr_reader::storage::namespace_store(config).unwrap();
-    let mut newer = published(&commit).await;
-    newer.schema_version.minor += 1;
+    let mut newer = serde_json::to_value(published(&commit).await).unwrap();
+    newer["schema_version"] = format!("{}.{}", version.major, version.minor + 1).into();
+    newer["of_a_newer_release"] = json!({"kept": true});
     for input in identity.inputs.iter_mut().flatten() {
         if input.kind == IdentityInputKind::Directory {
             input.object = "directory/newer.json".into();
-            input.digest = digest(&write_contract(&newer));
+            input.digest = digest(&serde_json::to_vec_pretty(&newer).unwrap());
         }
     }
     let path = object_store::path::Path::from(format!("{root}/directory/newer.json"));
@@ -359,6 +360,11 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
     let refused = pull(&commit, &directory);
     assert!(!refused.status.success());
     assert!(report(&refused).contains("newer_release_required"));
+    let idle = host_command(&commit)
+        .args(["writer", "commit"])
+        .output()
+        .unwrap();
+    assert!(report(&idle).contains("newer_release_required"));
     assert_eq!(artifact(&commit).await.0.identity, head.identity);
 }
 

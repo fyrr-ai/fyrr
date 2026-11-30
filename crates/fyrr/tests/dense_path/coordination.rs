@@ -1175,6 +1175,7 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
         );
         assert_eq!(leased[pointer]["digest"], fyrr_core::limits::digest(&bytes));
         searched();
+        success(&config, &["writer", "status"]);
         std::fs::write(&path, current).unwrap();
     }
     // An identity of this minor whose inputs are gone, or of a kind this build does
@@ -1221,6 +1222,7 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
     for args in [&["writer", "commit"][..], &["writer", "maintain"], &copied] {
         refused(args);
     }
+    success(&config, &["writer", "status"]);
     assert!(publications(objects()) == before);
     searched();
     std::fs::write(&manifest_path, manifest).unwrap();

@@ -92,7 +92,7 @@ pub(super) async fn writable_policy(
     root: &object_store::path::Path,
     head: &ServingHead,
 ) -> Result<PolicyArtifact, ApiError> {
-    let policy: PolicyArtifact = fyrr_reader::storage::artifact(store, root, &head.policy).await?;
+    let policy = crate::commit::rewritable_policy(store, root, head).await?;
     if policy.settings.namespace.write_api.is_none() {
         return Err(ApiError(409, "namespace_not_writable"));
     }
@@ -121,13 +121,12 @@ pub(super) async fn resolve_namespace(
         check_settings(&settings, takes_row_key(&settings))?;
         return Ok((None, settings));
     };
+    rewritten::<ServingHead>(head.schema_version)?;
     let (store, root) = fyrr_reader::storage::namespace_store(config)?;
     let policy = writable_policy(store.as_ref(), &root, &head).await?;
     let settings = changed_schema(&policy.settings, requested)?;
     // Refused before anything is embedded or written. The committer judges it
     // again, under the namespace lease, as it publishes the write.
-    rewritten::<ServingHead>(head.schema_version)?;
-    rewritten::<PolicyArtifact>(policy.schema_version)?;
     if policy.read_only {
         return Err(WriterError::NamespaceReadOnly.into());
     }

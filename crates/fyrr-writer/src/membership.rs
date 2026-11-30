@@ -335,6 +335,7 @@ async fn read_directory(
             &object_store::path::Path::from(format!("{root}/{}", input.object)),
         )
         .await?;
+        rewritten::<fyrr_core::directory::DirectorySnapshot>(snapshot.schema_version)?;
         if digest(&write_contract(&snapshot)) != input.digest
             || snapshot.namespace != config.namespace.name
             || snapshot.hashing != *hashing
@@ -530,6 +531,7 @@ async fn container_grants(
             &object_store::path::Path::from(format!("{root}/{}", input.object)),
         )
         .await?;
+        rewritten::<PreparedEnvelope>(snapshot.schema_version)?;
         if digest(&write_contract(&snapshot)) != input.digest {
             return Err(WriterError::PermissionSnapshotInvalid);
         }

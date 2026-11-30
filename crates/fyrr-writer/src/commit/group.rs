@@ -1,4 +1,4 @@
-use super::publication::previous_manifest;
+use super::publication::rewritable_manifest;
 use super::*;
 use fyrr_core::attributes::{AttributeIndexes, AttributeType, stale_analyzers};
 use fyrr_core::identity::{IdentityInput, IdentityInputKind};
@@ -35,7 +35,7 @@ pub(crate) async fn commit_one(
     if head.namespace != config.namespace.name {
         return Err(WriterError::PublicationNamespaceInvalid);
     }
-    let previous_manifest = previous_manifest(store.as_ref(), &root, &head).await?;
+    let previous_manifest = rewritable_manifest(store.as_ref(), &root, &head).await?;
     let resolved = resolved(config, &head).await?;
     let markers = RejectionFences::new(resolved.open_rejections());
     let current_policy = rewritable_policy(store.as_ref(), &root, &head).await?;
