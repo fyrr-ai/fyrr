@@ -760,9 +760,12 @@ async fn local_store_listing_tolerates_concurrent_deletes() {
                 store.put(&path, b"envelope".to_vec().into()).await.unwrap();
             }
         }
+        // The first delete waits for the first listing.
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
         let deleter = {
-            let (store, root) = (store.clone(), root.clone());
+            let (store, root, start) = (store.clone(), root.clone(), start.clone());
             std::thread::spawn(move || {
+                start.wait();
                 for index in 0..objects {
                     let name = format!("{directory}/{index:04}");
                     if round == 1 {
@@ -773,8 +776,9 @@ async fn local_store_listing_tolerates_concurrent_deletes() {
                 }
             })
         };
+        start.wait();
         let mut listings = 0;
-        while !deleter.is_finished() {
+        loop {
             let listed: Vec<ObjectMeta> = store
                 .list(Some(&prefix))
                 .try_collect()
@@ -787,9 +791,11 @@ async fn local_store_listing_tolerates_concurrent_deletes() {
                 .unwrap_or_else(|error| panic!("round {round}, delimited {listings}: {error}"));
             assert!(delimited.objects.len() <= objects);
             listings += 1;
+            if deleter.is_finished() {
+                break;
+            }
         }
         deleter.join().unwrap();
-        assert!(listings > 0);
     }
     let listed: Vec<ObjectMeta> = store.list(Some(&prefix)).try_collect().await.unwrap();
     assert_eq!(listed.len(), 1);
