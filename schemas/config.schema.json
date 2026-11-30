@@ -46,7 +46,6 @@
         "nprobes": 256,
         "mirror_max_bytes": 8589934592,
         "memory_max_bytes": "2304MiB",
-        "memory_headroom_bytes": "128MiB",
         "version_check_interval": "30s",
         "max_preparation": "15m"
       }
@@ -984,14 +983,6 @@
           "description": "Operator-pinned key endpoint; token headers never choose a URL. With\n`keycloak = true` it defaults to `<issuer>/protocol/openid-connect/certs`.",
           "default": ""
         },
-        "jwks_validity": {
-          "$ref": "#/$defs/Duration",
-          "default": "5m"
-        },
-        "jwks_refresh_interval": {
-          "$ref": "#/$defs/Duration",
-          "default": "5s"
-        },
         "scope": {
           "type": "string",
           "default": "fyrr:read"
@@ -1140,13 +1131,8 @@
         },
         "memory_max_bytes": {
           "$ref": "#/$defs/ByteSize",
-          "description": "Reader memory envelope used for native caches and generation reservations.",
+          "description": "Reader memory envelope used for native caches and generation reservations;\n128 MiB of it stay unused.",
           "default": "2304MiB"
-        },
-        "memory_headroom_bytes": {
-          "$ref": "#/$defs/ByteSize",
-          "description": "Space left unused by generation preparation for requests and allocator overhead.",
-          "default": "128MiB"
         },
         "version_check_interval": {
           "$ref": "#/$defs/Duration",
@@ -1208,13 +1194,6 @@
             }
           ],
           "description": "Bearer credential of `POST /admin/refresh`; absent, the route is not served."
-        },
-        "authorization_cache_subjects": {
-          "type": "integer",
-          "format": "uint",
-          "minimum": 1,
-          "maximum": 1024,
-          "default": 64
         },
         "user_requests_per_minute": {
           "type": "integer",
@@ -1488,25 +1467,6 @@
             "content": "15m",
             "reconcile": "1d"
           }
-        },
-        "document_max_bytes": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ByteSize"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Overrides `writer.document_max_bytes`."
-        },
-        "row_warning": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
         },
         "row_error": {
           "type": [

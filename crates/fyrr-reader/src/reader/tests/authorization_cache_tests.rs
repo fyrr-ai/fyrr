@@ -17,13 +17,13 @@ fn key(subject: &str) -> AuthorizationCacheKey {
 fn authorization_cache_budget_exact_boundary_and_held_claim() {
     let mut cache = AuthorizationCache::default();
     let claim = cache
-        .reserve(&key("one"), AUTHORIZATION_CACHE_MAX_BYTES, 1)
+        .reserve(&key("one"), AUTHORIZATION_CACHE_MAX_BYTES)
         .unwrap();
     assert_eq!(claim.num_permits(), AUTHORIZATION_CACHE_MAX_BYTES);
     assert_eq!(cache.budget.available_permits(), 0);
     let held = claim.clone();
     drop(claim);
-    assert!(cache.reserve(&key("two"), 1, 1).is_none());
+    assert!(cache.reserve(&key("two"), 1).is_none());
     drop(held);
     assert_eq!(
         cache.budget.available_permits(),
@@ -31,24 +31,23 @@ fn authorization_cache_budget_exact_boundary_and_held_claim() {
     );
     assert!(
         cache
-            .reserve(&key("two"), AUTHORIZATION_CACHE_MAX_BYTES, 1)
+            .reserve(&key("two"), AUTHORIZATION_CACHE_MAX_BYTES)
             .is_some()
     );
 }
 #[test]
-fn authorization_cache_budget_disabled_and_oversized_leave_allowance() {
+fn authorization_cache_budget_oversized_leaves_allowance() {
     let mut cache = AuthorizationCache::default();
-    assert!(cache.reserve(&key("one"), 1, 0).is_none());
     assert!(
         cache
-            .reserve(&key("one"), AUTHORIZATION_CACHE_MAX_BYTES + 1, 1)
+            .reserve(&key("one"), AUTHORIZATION_CACHE_MAX_BYTES + 1)
             .is_none()
     );
     assert_eq!(
         cache.budget.available_permits(),
         AUTHORIZATION_CACHE_MAX_BYTES
     );
-    let claim = cache.reserve(&key("one"), 4096, 1).unwrap();
+    let claim = cache.reserve(&key("one"), 4096).unwrap();
     assert_eq!(
         cache.budget.available_permits(),
         AUTHORIZATION_CACHE_MAX_BYTES - 4096
@@ -58,6 +57,37 @@ fn authorization_cache_budget_disabled_and_oversized_leave_allowance() {
         cache.budget.available_permits(),
         AUTHORIZATION_CACHE_MAX_BYTES
     );
+}
+/// Binds `count` subjects in turn, each charged `bytes` more than its smallest
+/// entry, and returns the subjects the cache holds and the bytes it accounts.
+fn fill(count: usize, bytes: usize) -> (usize, usize) {
+    let mut cache = AuthorizationCache::default();
+    for n in 0..count {
+        let key = key(&format!("{n:064}"));
+        let admission = Arc::new(Admission::nothing());
+        let incoming = key.memory_bound() + admission.memory_bound() + bytes;
+        let claim = cache.reserve(&key, incoming).unwrap();
+        cache.insert(
+            key,
+            CachedAdmission {
+                _cache_claim: claim,
+                admission,
+            },
+        );
+    }
+    let accounted = AUTHORIZATION_CACHE_MAX_BYTES - cache.budget.available_permits();
+    (cache.entries.len(), accounted)
+}
+#[test]
+fn authorization_cache_holds_1024_subjects_inside_the_byte_budget() {
+    // Small admissions: the subjects are the limit, at about 2 MiB.
+    let (subjects, accounted) = fill(1100, 0);
+    assert_eq!(subjects, 1024);
+    assert!(accounted < 2 * 1024 * 1024, "{accounted}");
+    // Large ones: the bytes are, long before 1024 subjects.
+    let (subjects, accounted) = fill(1100, 1024 * 1024);
+    assert_eq!(subjects, 127);
+    assert!(accounted <= AUTHORIZATION_CACHE_MAX_BYTES, "{accounted}");
 }
 
 fn writer(config: &std::path::Path, args: &[&str]) {

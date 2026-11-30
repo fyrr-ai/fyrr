@@ -108,7 +108,6 @@ fn checker(kind: SyncKind, max_rows: u64) -> BatchChecker {
         max_rows,
         max_bytes: 1 << 20,
         document_max_bytes: 1 << 20,
-        row_warning: None,
         row_error: None,
         retention_days: None,
     };

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .feeds import timestamp
+from .feeds import WINDOW_GAP_SECONDS, timestamp
 
 UNIT = 16 * 1024
 
@@ -74,7 +74,7 @@ def size(message):
         return UNIT + 1
 
 
-def build(messages, anchors, gap):
+def build(messages, anchors):
     ordered = sorted(
         (item for item in messages if item.eligible and item.thread is None),
         key=lambda item: item.ts,
@@ -88,7 +88,9 @@ def build(messages, anchors, gap):
         anchor = next((a.start for a in anchors if a.start <= item.ts <= a.end), item.ts)
         barrier = any(current and current[-1].ts < a.start <= item.ts for a in anchors)
         if current and (
-            item.ts - current[-1].ts > gap * 1_000_000 or bytes_used + size(item) > UNIT or barrier
+            item.ts - current[-1].ts > WINDOW_GAP_SECONDS * 1_000_000
+            or bytes_used + size(item) > UNIT
+            or barrier
         ):
             result.append(Window(start, tuple(current)))
             current, bytes_used = [], 0

@@ -18,7 +18,7 @@ fn fixture(fake: &Fake, mode: &str) -> (PathBuf, PathBuf, FixtureRoot) {
     } else {
         ""
     };
-    std::fs::write(&worker, format!("{text}\n[[sources]]\nid='slack'\ntype='slack'\npermissions='{mode}'\n{readers}document_max_bytes='64B'\n[sources.settings]\nworkspace_id='T001'\ntoken={{ env='FYRR_TEST_SLACK_TOKEN' }}\napi_endpoint='{}'\n{intervals}[sources.scope]\ninclude=['*']\n", fake.endpoint)).unwrap();
+    std::fs::write(&worker, format!("{text}\n[[sources]]\nid='slack'\ntype='slack'\npermissions='{mode}'\n{readers}[sources.settings]\nworkspace_id='T001'\ntoken={{ env='FYRR_TEST_SLACK_TOKEN' }}\napi_endpoint='{}'\n{intervals}[sources.scope]\ninclude=['*']\n", fake.endpoint)).unwrap();
     super::coordination::command(&worker, &["writer", "namespace", "create"]);
     worker_sync(&worker, &["allowed", "denied", "--full"]);
     let commit = committer_host(&worker, &root);
@@ -27,7 +27,7 @@ fn fixture(fake: &Fake, mode: &str) -> (PathBuf, PathBuf, FixtureRoot) {
         let text = std::fs::read_to_string(path).unwrap();
         std::fs::write(
             path,
-            format!("{text}\n[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n"),
+            format!("{text}\n[writer]\ndocument_max_bytes='64B'\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n"),
         )
         .unwrap();
     }

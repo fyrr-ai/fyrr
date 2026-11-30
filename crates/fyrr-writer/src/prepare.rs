@@ -217,11 +217,7 @@ pub async fn put_immutable<T: Contract>(
 }
 
 /// One document-level decision shared by quota admission and fragment preparation.
-pub fn quarantine_reason(
-    config: &Config,
-    source: &fyrr_core::config::SourceConfig,
-    change: &DocumentChange,
-) -> Option<&'static str> {
+pub fn quarantine_reason(config: &Config, change: &DocumentChange) -> Option<&'static str> {
     let text_bytes = change
         .sections
         .iter()
@@ -232,11 +228,7 @@ pub fn quarantine_reason(
     };
     if work > config.writer.commit.group_max_rows
         || estimate.saturating_add(16384) > config.writer.commit.group_max_bytes.as_u64()
-        || text_bytes
-            > source
-                .document_max_bytes
-                .unwrap_or(config.writer.document_max_bytes)
-                .as_u64()
+        || text_bytes > config.writer.document_max_bytes.as_u64()
     {
         return Some("document_oversized");
     }

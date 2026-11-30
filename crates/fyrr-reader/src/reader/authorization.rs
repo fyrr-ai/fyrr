@@ -132,12 +132,6 @@ impl PreparedReader {
         self.admission = admission.clone();
         self.admission_build_us = micros(build_started.elapsed());
         self.scope.admitted(self.head.identity.clone());
-        let cap = self
-            .config
-            .reader
-            .http
-            .as_ref()
-            .map_or(16, |h| h.authorization_cache_subjects);
         // The cache pays for the one shared admission. Workers that bind it
         // hold the same allocation, so no per-worker copy exists to charge.
         let incoming = key.memory_bound() + admission.memory_bound();
@@ -145,14 +139,13 @@ impl PreparedReader {
             .admission_cache
             .lock()
             .map_err(|_| AuthorizationUnavailable)?;
-        if let Some(claim) = cache.reserve(&key, incoming, cap) {
+        if let Some(claim) = cache.reserve(&key, incoming) {
             cache.insert(
                 key,
                 CachedAdmission {
                     _cache_claim: claim,
                     admission,
                 },
-                cap,
             );
         }
         Ok(())

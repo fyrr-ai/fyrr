@@ -38,7 +38,7 @@ fn fixture(fake: &Fake, mode: &str) -> (PathBuf, PathBuf, FixtureRoot) {
     };
     std::fs::write(&worker, format!(
         "{text}\n[[sources]]\nid='github'\ntype='github'\npermissions='{mode}'\n\
-         {authorization}document_max_bytes='64B'\n[sources.settings]\n\
+         {authorization}[sources.settings]\n\
          app_id=10\ninstallation_id=20\naccount_id=30\nprivate_key={{ env='FYRR_TEST_GITHUB_KEY' }}\n\
          api_endpoint='{}'\n{intervals}[[sources.scope.repositories]]\nid=1\nbranch='main'\n",
         fake.server.endpoint)).unwrap();
@@ -51,7 +51,7 @@ fn fixture(fake: &Fake, mode: &str) -> (PathBuf, PathBuf, FixtureRoot) {
         let text = std::fs::read_to_string(path).unwrap();
         std::fs::write(
             path,
-            format!("{text}\n[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n"),
+            format!("{text}\n[writer]\ndocument_max_bytes='64B'\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n"),
         )
         .unwrap();
     }

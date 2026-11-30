@@ -80,7 +80,7 @@ for cross-field rules; messages must never contain values.
 The connector receives a `SourceContext`: `source_id`, `permissions`
 (`"sync"` or `"fixed"`), `readers` (the fixed tokens), parsed `settings` and
 `scope`, `limits` (`max_rows`, `max_bytes`, `document_max_bytes`, optional
-row thresholds and retention) and two optional callbacks:
+row limit and retention) and two optional callbacks:
 `lookup_revisions(root_ids)` returns the published or pending revision of
 each root (at most 256 per call) and `next_revisions()` pages every published and pending `(root_id, revision)`, so a resumed sync can
 skip what fyrr already has. They answer from the process that runs your

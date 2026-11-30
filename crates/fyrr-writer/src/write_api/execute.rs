@@ -13,8 +13,6 @@ fn api_source() -> SourceConfig {
         permissions: PermissionsMode::Sync,
         readers: Vec::new(),
         intervals: SourceIntervals::default(),
-        document_max_bytes: None,
-        row_warning: None,
         row_error: None,
         retention_days: None,
         scope: Map::new(),
@@ -78,7 +76,6 @@ fn changes(
         attributes: Vec::new(),
         sections: Vec::new(),
     };
-    let source = api_source();
     let mut changes = Vec::with_capacity(rows.len() + deletes.len());
     for row in rows {
         let mut change = change(ChangeOp::Upsert, row.id.clone());
@@ -108,7 +105,7 @@ fn changes(
     }
     changes.extend(deletes.into_iter().map(|id| change(ChangeOp::Delete, id)));
     for change in &changes {
-        match crate::prepare::quarantine_reason(config, &source, change) {
+        match crate::prepare::quarantine_reason(config, change) {
             None => {}
             Some("document_oversized") => return Err(ApiError(413, "document_too_large")),
             Some(_) => return Err(ApiError(400, "document_invalid")),

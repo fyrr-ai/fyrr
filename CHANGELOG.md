@@ -65,6 +65,22 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   fields `metadata.telemetry.routing_strategy` and
   `metadata.telemetry.routing_fallback` are gone from the MCP tools, the HTTP API
   and the Python and TypeScript clients.
+- **Breaking: these keys are removed**; a file that sets one is refused
+  (`config check` fails). Delete them.
+  - `identity.oidc.jwks_validity` is always 5 minutes and `jwks_refresh_interval` 5
+    seconds, their defaults. Keys are also refused 5 minutes of wall time after their
+    fetch, so a process that was frozen or suspended does not trust older ones.
+  - `reader.http.authorization_cache_subjects` is always 1024 (the default was 64). The
+    128 MiB of the cache are the limit that matters and do not change.
+  - `reader.memory_headroom_bytes` is always 128 MiB, its default. A file that set less
+    raises its budget by the difference: `memory_max_bytes = "768MiB"` with a headroom of
+    64 MiB is `memory_max_bytes = "832MiB"`. `memory_max_bytes` must exceed 128 MiB.
+  - `sources[].document_max_bytes`: `writer.document_max_bytes` holds for every source.
+  - `sources[].row_warning`, with `row_warning` of the sync report and of the connector
+    SDK's `Limits`. `row_error` stays and stops the sync.
+  - `settings.window_gap_seconds` of a Slack source is always 300, its default. A source
+    that set another value reads its channels again and cuts them anew. A channel of
+    more than 100,000 messages cannot be read again (`slack_history_limit`).
 
 - `config check` warns when there are `[[sources]]` and no `embedding.endpoint`.
   The file stays valid: a connector's sections may carry their own vectors.

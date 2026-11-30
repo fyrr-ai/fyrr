@@ -716,7 +716,7 @@ async fn running_http_replacement(backend: Backend) {
     let root_id = format!("{namespace}-http-0");
     let first = super::coordination::publication(&commit).await.1;
     let mut reader =
-        Reader::start_configured(&worker, &root, &issuer, 1000, 1000, 2, false, true).await;
+        Reader::start_configured(&worker, &root, &issuer, 1000, 1000, false, true).await;
     let holder = issuer.token("subject-0", json!({}), json!({}));
     let grantee = issuer.token("subject-1", json!({}), json!({}));
     let fetch = json!({"source_id":"incremental","root_id":root_id});

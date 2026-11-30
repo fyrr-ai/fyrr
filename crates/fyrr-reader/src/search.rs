@@ -47,6 +47,7 @@ pub(crate) struct SelectedHit<'a> {
 }
 
 pub(crate) const AUTHORIZATION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+const AUTHORIZATION_CACHE_SUBJECTS: usize = 1024;
 
 /// Per-partition admitted row counts of one vector segment. The map names its
 /// segment but does not own the root: a cached admission must not keep a
@@ -349,15 +350,14 @@ impl AuthorizationCache {
         &mut self,
         key: &AuthorizationCacheKey,
         incoming: usize,
-        cap: usize,
     ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
-        if cap == 0 || incoming > self.max_bytes {
+        if incoming > self.max_bytes {
             return None;
         }
         self.entries.retain(|(k, _)| k != key);
         self.entries.shrink_to_fit();
         loop {
-            if self.entries.len() < cap
+            if self.entries.len() < AUTHORIZATION_CACHE_SUBJECTS
                 && let Ok(claim) = self
                     .budget
                     .clone()
@@ -369,7 +369,7 @@ impl AuthorizationCache {
             self.entries.shrink_to_fit();
         }
     }
-    fn insert(&mut self, key: AuthorizationCacheKey, value: CachedAdmission, cap: usize) {
+    fn insert(&mut self, key: AuthorizationCacheKey, value: CachedAdmission) {
         self.entries.push_back((key, Arc::new(value)));
         let estimated = self
             .entries
@@ -380,7 +380,7 @@ impl AuthorizationCache {
         // Fixed numeric operator metrics; no identity labels.
         crate::telemetry::emit(format_args!(
             "authorization_cache subjects={} estimated_private_bytes={estimated} \
-                accounted_bytes={accounted} capacity_subjects={cap} capacity_bytes={}",
+                accounted_bytes={accounted} capacity_subjects={AUTHORIZATION_CACHE_SUBJECTS} capacity_bytes={}",
             self.entries.len(),
             self.max_bytes
         ));

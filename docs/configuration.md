@@ -145,8 +145,7 @@ profile, and a change needs a fresh namespace ([upgrades](operations.md#upgrades
 | `intervals.permissions` | absent | Required for `sync`, refused for `fixed`. |
 | `intervals.members` | absent | Membership snapshot interval; refused for `fixed`. |
 | `intervals.reconcile` | `1d` | Full-ID listing interval. |
-| `document_max_bytes` | absent (`writer.document_max_bytes`) | Per-source override. |
-| `row_warning`, `row_error` | absent | Row-count thresholds per sync; `row_warning` must be below `row_error`. |
+| `row_error` | absent | A sync that would give the source more rows than this fails. |
 | `retention_days` | absent | At least 1: retention of incoming documents. |
 | `settings` | `{}` | Provider connection settings, validated by the provider's schema. |
 | `scope` | `{}` | What to sync, validated by the provider's schema. |

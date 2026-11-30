@@ -1,5 +1,6 @@
 //! Operator-pinned RS256 trust. Authentication errors expose only bounded codes.
 use crate::error::*;
+use chrono::{DateTime, Utc};
 use fyrr_core::config::{Config, OidcConfig, is_api_key_secret};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
@@ -49,10 +50,34 @@ struct Claims {
     scope: String,
     typ: Option<String>,
 }
+/// How long keys are trusted after a successful fetch.
+const JWKS_VALIDITY: Duration = Duration::from_secs(300);
+/// The least time between two fetches.
+const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// A moment on both clocks: the monotonic one may stand still while the
+/// process is frozen, and the wall clock may be set back.
+#[derive(Clone, Copy)]
+struct Moment(Instant, DateTime<Utc>);
+impl Moment {
+    fn now() -> Self {
+        Self(Instant::now(), fyrr_core::clock::now())
+    }
+    fn within(self, age: Duration) -> bool {
+        let wall = fyrr_core::clock::now().signed_duration_since(self.1);
+        self.0.elapsed() < age && wall.to_std().is_ok_and(|wall| wall < age)
+    }
+}
 struct Trust {
     keys: Option<JwkSet>,
-    fetched: Option<Instant>,
-    attempted: Option<Instant>,
+    fetched: Option<Moment>,
+    attempted: Option<Moment>,
+}
+impl Trust {
+    /// Keys that were too old once stay so, whatever the clocks say after that.
+    fn fresh(&mut self) -> bool {
+        self.fetched = self.fetched.filter(|at| at.within(JWKS_VALIDITY));
+        self.fetched.is_some()
+    }
 }
 /// The subject of an API-key bearer, if its shape is right; the shape is checked
 /// before anything is hashed. The subject says nothing about whether the key
@@ -80,19 +105,11 @@ pub(crate) struct Authenticator {
 impl Authenticator {
     /// Readiness needs fresh pinned trust; uptime alone is insufficient.
     pub(crate) async fn ready(&self) -> bool {
-        let trust = self.trust.lock().await;
-        let fresh = trust
-            .fetched
-            .is_some_and(|t| t.elapsed() < self.oidc.jwks_validity.as_duration());
-        drop(trust);
+        let fresh = self.trust.lock().await.fresh();
         if !fresh {
             let _ = self.refresh().await;
         }
-        self.trust
-            .lock()
-            .await
-            .fetched
-            .is_some_and(|t| t.elapsed() < self.oidc.jwks_validity.as_duration())
+        self.trust.lock().await.fresh()
     }
     async fn refresh(&self) -> Result<()> {
         // Unknown keys cannot queue refreshes or block verification of current keys.
@@ -102,16 +119,16 @@ impl Authenticator {
         let mut trust = self.trust.lock().await;
         if trust
             .attempted
-            .is_some_and(|t| t.elapsed() < self.oidc.jwks_refresh_interval.as_duration())
+            .is_some_and(|at| at.within(JWKS_REFRESH_INTERVAL))
         {
             return Ok(());
         }
-        trust.attempted = Some(Instant::now());
+        trust.attempted = Some(Moment::now());
         drop(trust);
         let keys = self.fetch_keys().await?;
         let mut trust = self.trust.lock().await;
         trust.keys = Some(keys);
-        trust.fetched = Some(Instant::now());
+        trust.fetched = Some(Moment::now());
         Ok(())
     }
     pub(crate) fn new(config: &Config) -> Result<Self> {
@@ -148,10 +165,8 @@ impl Authenticator {
             .as_deref()
             .filter(|k| !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_graphic()))
             .ok_or(Unauthorized)?;
-        let trust = self.trust.lock().await;
-        let fresh = trust
-            .fetched
-            .is_some_and(|t| t.elapsed() < self.oidc.jwks_validity.as_duration());
+        let mut trust = self.trust.lock().await;
+        let fresh = trust.fresh();
         let known = trust.keys.as_ref().is_some_and(|k| {
             k.keys
                 .iter()
@@ -161,11 +176,8 @@ impl Authenticator {
         if !fresh || !known {
             let _ = self.refresh().await;
         }
-        let trust = self.trust.lock().await;
-        if !trust
-            .fetched
-            .is_some_and(|t| t.elapsed() < self.oidc.jwks_validity.as_duration())
-        {
+        let mut trust = self.trust.lock().await;
+        if !trust.fresh() {
             return Err(AuthorizationUnavailable);
         }
         let keys = trust.keys.clone().ok_or(AuthorizationUnavailable)?;
@@ -297,5 +309,23 @@ mod time_tests {
         assert!(!super::times_valid(now - 1, None, now));
         assert!(super::times_valid(now + 600, Some(now), now));
         assert!(!super::times_valid(now + 600, Some(now + 1), now));
+    }
+
+    #[test]
+    fn keys_that_were_too_old_once_stay_so() {
+        let at = |age| super::Moment(std::time::Instant::now(), fyrr_core::clock::now() - age);
+        let second = chrono::Duration::seconds;
+        let mut trust = super::Trust {
+            keys: None,
+            fetched: Some(at(second(299))),
+            attempted: None,
+        };
+        assert!(trust.fresh());
+        // A fetch in the future is of a wall clock that was set back.
+        for age in [second(300), second(-1)] {
+            trust.fetched = Some(at(age));
+            assert!(!trust.fresh());
+            assert!(trust.fetched.is_none());
+        }
     }
 }

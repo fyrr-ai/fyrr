@@ -42,9 +42,8 @@ class Limits:
     max_rows: int
     #: Complete Arrow buffer bytes per content batch (`writer.envelope_max_bytes`).
     max_bytes: int
-    #: Text bytes per document (`document_max_bytes`); larger ones are quarantined.
+    #: Text bytes per document (`writer.document_max_bytes`); larger ones are quarantined.
     document_max_bytes: int
-    row_warning: int | None = None
     row_error: int | None = None
     retention_days: int | None = None
 

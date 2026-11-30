@@ -441,8 +441,7 @@ bounded between four and sixteen times the 75 candidates.
 | --- | --- | --- |
 | `nprobes` | `256` | 1–65536: the fewest vector-index partitions searched per index segment, counting only partitions that hold rows the caller may read. A caller who may read only part of the rows searches more partitions, nearest first, until they hold as many of its rows as `nprobes` partitions of average size hold; see [callers who read few rows](#callers-who-read-few-rows). |
 | `sparse_read` | `masked_scan` | How the stored vectors of candidates are read for rescoring: `masked_scan` (a scan restricted to the candidate rows) or `take_rows` (direct row reads). |
-| `memory_max_bytes` | `2304MiB` | Memory budget for native caches and for preparing a new publication. |
-| `memory_headroom_bytes` | `128MiB` | Left unused while preparing a new publication; must be smaller than `memory_max_bytes`. |
+| `memory_max_bytes` | `2304MiB` | Memory budget for native caches and for preparing a new publication. 128 MiB of it stay unused for requests and allocator overhead; it must exceed them. |
 | `fts_search_chunk` | absent (16, [Lance](architecture.md#terms)'s own default) | 1–1024 full-text partitions scored one after another by one compute task of a query. With `1`, every partition of an index segment is its own task, so one query scores several partitions at once; see [full-text partitions](#full-text-partitions). Needs a full-text index of several partitions. Does not change scores. |
 
 #### Callers who read few rows
@@ -540,7 +539,7 @@ caches are shared within the serving generation. Their memory is additional,
 not eight copies. Warm preparation adds decoded vector-index inputs and scratch;
 a publication handover reserves two warm claims and native cache capacity.
 The shared authorization cache has a separate 128 MiB allowance, and startup RSS
-and configured headroom are subtracted before allocating the preparation pool.
+and the 128 MiB headroom are subtracted before allocating the preparation pool.
 
 This derivation is an accounting allowance, not an RSS measurement. Leave space
 for active scans, embeddings, response buffers and allocator retention; measure

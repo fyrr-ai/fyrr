@@ -36,7 +36,7 @@ fn fixture(fake: &Fake, mode: &str) -> (PathBuf, PathBuf, FixtureRoot) {
     } else {
         ""
     };
-    std::fs::write(&worker, format!("{text}\n[[sources]]\nid='jira'\ntype='jira'\npermissions='{mode}'\n{readers}document_max_bytes='64B'\n[sources.settings]\nsite_url='https://synthetic.atlassian.net'\ncloud_id='11111111-1111-4111-8111-111111111111'\napi_token={{ env='FYRR_TEST_JIRA_TOKEN' }}\napi_endpoint='{}'\n{intervals}[sources.scope]\nprojects=[1]\n", fake.endpoint)).unwrap();
+    std::fs::write(&worker, format!("{text}\n[[sources]]\nid='jira'\ntype='jira'\npermissions='{mode}'\n{readers}[sources.settings]\nsite_url='https://synthetic.atlassian.net'\ncloud_id='11111111-1111-4111-8111-111111111111'\napi_token={{ env='FYRR_TEST_JIRA_TOKEN' }}\napi_endpoint='{}'\n{intervals}[sources.scope]\nprojects=[1]\n", fake.endpoint)).unwrap();
     super::coordination::command(&worker, &["writer", "namespace", "create"]);
     worker_sync(&worker, &["allowed", "denied", "--full"]);
     let commit = committer_host(&worker, &root);
@@ -45,7 +45,7 @@ fn fixture(fake: &Fake, mode: &str) -> (PathBuf, PathBuf, FixtureRoot) {
         let text = std::fs::read_to_string(path).unwrap();
         std::fs::write(
             path,
-            format!("{text}\n[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n"),
+            format!("{text}\n[writer]\ndocument_max_bytes='64B'\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n"),
         )
         .unwrap();
     }
