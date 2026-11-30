@@ -1313,3 +1313,182 @@ async fn incremental_deletes_wait_for_the_replacement_of_a_rejected_newer_listin
     assert_eq!(documents(&worker).await, ["a", "b"]);
     settled(&commit, json!([]));
 }
+
+/// Publishes, with `b` in the revision that is served: no row changes.
+fn publish_b_again(worker: &Path, commit: &Path, root: &Path, epoch: u64) {
+    input(
+        root,
+        json!({"epoch":epoch,"content":[[doc("b","r1","fixture document 1")]]}),
+    );
+    worker_sync(worker, &["incremental", "--kind", "content"]);
+    publish(commit);
+}
+
+/// The content envelope of `incremental` with `sequence`: its ID and its path.
+async fn content_link(config: &Path, sequence: u64) -> (String, object_store::path::Path) {
+    let mut found = envelopes(config).await.into_iter();
+    let link = found.find(|(_, e)| {
+        (e.source_id.as_str(), e.kind, e.sequence) == ("incremental", SyncKind::Content, sequence)
+    });
+    let (path, envelope) = link.unwrap();
+    (envelope.envelope_id, path)
+}
+
+/// A listing spares what was delivered after its read, also in the revision that
+/// is served, and deletes what was delivered before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_spares_what_was_delivered_after_its_read_on_storage() {
+    for landed in [0, 1] {
+        for at in [None, Some("/_versions/"), Some("/head.json ")] {
+            let (worker, commit, root) = published_with(&["c"]);
+            list_late(&worker, &root, &[vec![]], landed, async || {
+                publish_b_again(&worker, &commit, &root, 4);
+                // The delivery of `b` is not the end of the chain.
+                send(&worker, &root, 5, &["d"]);
+                publish(&commit);
+            })
+            .await;
+            if let Some(at) = at {
+                killed_commit(&commit, at).await;
+            }
+            publish(&commit);
+            assert_eq!(documents(&worker).await, ["a", "b", "d"], "{landed} {at:?}");
+            settled(&commit, json!([]));
+            listing(&root, 6, complete(&["a"]));
+            read_ok(&worker);
+            publish(&commit);
+            assert_eq!(documents(&worker).await, ["a"], "{landed} {at:?}");
+            settled(&commit, json!([]));
+        }
+    }
+}
+
+/// A listing that cannot see what was delivered since its read, because the
+/// manifest it was read against or a link of the chain is gone, deletes what it does
+/// not name. A delivery after that brings a document back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_that_cannot_see_the_deliveries_deletes_on_storage() {
+    for lost in ["manifest cut", "manifest", "link"] {
+        let (worker, commit, root) = published_with(&["c"]);
+        list_late(&worker, &root, &[vec![]], 0, async || {
+            publish_b_again(&worker, &commit, &root, 4);
+            send(&worker, &root, 5, &["d"]);
+            publish(&commit);
+        })
+        .await;
+        let parts = listings(&worker).await;
+        assert_eq!(parts.len(), 2);
+        let base = parts[1].base_head.clone().unwrap();
+        let loaded = fyrr_core::config::load(&commit).unwrap();
+        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let manifest = ns
+            .clone()
+            .join("publications")
+            .join(format!("{}.json", base.content_publication_id));
+        let bytes = store.get(&manifest).await.unwrap().bytes().await.unwrap();
+        match lost {
+            "manifest cut" => {
+                fyrr_core::clock::advance(std::time::Duration::from_secs(26 * 3600)).unwrap();
+                command(&commit, &["writer", "maintain"]);
+                assert!(store.head(&manifest).await.is_err(), "maintain kept it");
+            }
+            "manifest" => store.delete(&manifest).await.unwrap(),
+            _ => {
+                store
+                    .delete(&content_link(&worker, 3).await.1)
+                    .await
+                    .unwrap();
+            }
+        }
+        publish(&commit);
+        assert_eq!(documents(&worker).await, ["a", "d"], "{lost}");
+        if lost == "manifest" {
+            store.put(&manifest, bytes.into()).await.unwrap();
+        }
+        for part in &parts {
+            let state = resolved(&commit, &part.envelope_id).await;
+            assert_eq!(state, (true, false), "{lost}");
+        }
+        settled(&commit, json!([]));
+        publish_b_again(&worker, &commit, &root, 6);
+        assert_eq!(documents(&worker).await, ["a", "b", "d"], "{lost}");
+        settled(&commit, json!([]));
+    }
+}
+
+/// Of what came after its read, a listing spares a document whose new revision was
+/// quarantined, taken or waiting, and not one whose delete apply skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_delete_on_storage() {
+    let ordered =
+        json!({"id":"b","revision":"r2","texts":["fixture document 2"],"revision_order":7});
+    let delete = json!({"id":"b","delete":true,"revision_order":7});
+    let oversized = doc("b", "r3", &"x".repeat(2000));
+    for (change, taken, served) in [
+        (delete, true, &["a"][..]),
+        (oversized.clone(), true, &["a", "b"]),
+        (oversized, false, &["a", "b"]),
+    ] {
+        let (worker, commit, root) = published_with(&["c"]);
+        input(&root, json!({"epoch":2,"content":[[ordered.clone()]]}));
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        publish(&commit);
+        let text = std::fs::read_to_string(&worker).unwrap();
+        let text = text.replace("[reader]", "[writer]\ndocument_max_bytes='1KiB'\n[reader]");
+        std::fs::write(&worker, text).unwrap();
+        list_late(&worker, &root, &[vec![]], 0, async || {
+            input(&root, json!({"epoch":4,"content":[[change.clone()]]}));
+            worker_sync(&worker, &["incremental", "--kind", "content"]);
+            if taken {
+                publish(&commit);
+                assert_eq!(documents(&worker).await, ["a", "b", "c"]);
+            }
+        })
+        .await;
+        publish(&commit);
+        assert_eq!(documents(&worker).await, served, "{taken}");
+        settled(&commit, json!([]));
+    }
+}
+
+/// A storage error while a listing looks for the deliveries fails the commit, and
+/// the next one goes on with the listing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_outlasts_a_storage_error_on_storage() {
+    use crate::dense_path::corrections::{proxied, proxy_at_boundary};
+    for manifest in [true, false] {
+        let (worker, commit, root) = published_with(&["c"]);
+        list_late(&worker, &root, &[vec![]], 0, async || {
+            publish_b_again(&worker, &commit, &root, 4);
+            send(&worker, &root, 5, &["d"]);
+            publish(&commit);
+        })
+        .await;
+        let failing = if manifest {
+            let base = listings(&worker).await.pop().unwrap().base_head.unwrap();
+            format!("/publications/{}.json", base.content_publication_id)
+        } else {
+            format!("/envelopes/{}.json", content_link(&worker, 3).await.0)
+        };
+        let path = failing.clone();
+        let (endpoint, proxy) = proxy_at_boundary(
+            std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move |request, _, after| {
+                !after && request.starts_with("GET ") && request.contains(&path)
+            }),
+        );
+        let output = commit_at(&proxied(&commit, &endpoint));
+        drop(proxy);
+        assert!(!output.status.success(), "{failing}");
+        assert_eq!(documents(&worker).await, ["a", "b", "c", "d"], "{failing}");
+        fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
+        publish(&commit);
+        assert_eq!(documents(&worker).await, ["a", "b", "d"], "{failing}");
+        settled(&commit, json!([]));
+    }
+}

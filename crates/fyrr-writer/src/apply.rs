@@ -542,10 +542,13 @@ impl Steps {
 
 /// A complete listing stages at most one bounded delete group per publication.
 /// Receipting the final listing waits until every eligible root has been removed.
-/// The documents of the content in `waiting` are kept. None when a part of it is not
-/// there: it deletes nothing, and the commit refuses it.
+/// The documents of the content in `waiting`, and of the content taken since the
+/// read of the listing, are kept: a delivery in the served revision is taken
+/// without a new publication sequence, and so is one that is quarantined. None when a
+/// part of it is not there: it deletes nothing, and the commit refuses it.
 pub async fn reconcile(
     config: &Config,
+    head: &fyrr_core::publication::ServingHead,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     sequence: u64,
@@ -554,12 +557,13 @@ pub async fn reconcile(
     let EnvelopePayload::Reconcile(listing) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
-    let mut pending = BTreeSet::new();
+    let mut delivered = BTreeSet::new();
     for item in waiting {
         if item.source_id == envelope.source_id
             && let EnvelopePayload::Content(p) = item.payload
         {
-            pending.extend(p.documents.into_iter().map(|d| d.root_id));
+            delivered.extend(p.documents.into_iter().map(|d| d.root_id));
+            delivered.extend(p.quarantined.into_iter().map(|q| q.root_digest));
         }
     }
     // The parts of a listing are the links before its last one on the chain its
@@ -596,6 +600,7 @@ pub async fn reconcile(
     let mut selected = BTreeMap::new();
     let mut bytes = 16384u64;
     let mut full = false;
+    let mut taken_read = false;
     while let Some(batch) = stream
         .try_next()
         .await
@@ -603,16 +608,27 @@ pub async fn reconcile(
     {
         for row in 0..batch.num_rows() {
             let root = strings(&batch, "root_id")?.value(row);
+            let spared = |delivered: &BTreeSet<String>| {
+                delivered.contains(root) || delivered.contains(&digest(root.as_bytes()))
+            };
             let mut current = state(&batch, row)?;
             if !current.deleted
                 && (current.content_purged
                     || strings(&batch, "source_id")?.value(row) == envelope.source_id)
                 && current.publication_sequence <= listing.watermark
                 && !present.contains(root)
-                && !pending.contains(root)
+                && !spared(&delivered)
             {
                 if selected.contains_key(root) {
                     continue;
+                }
+                // Read only once there is a document to delete.
+                if !std::mem::replace(&mut taken_read, true) {
+                    let taken = crate::commit::delivered_since_read(config, head, envelope).await?;
+                    delivered.extend(taken);
+                    if spared(&delivered) {
+                        continue;
+                    }
                 }
                 // Without the rights it ends, whatever the document held.
                 current.delete(None, sequence);

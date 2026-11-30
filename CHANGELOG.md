@@ -932,6 +932,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   first read of its publication fails, the write alone is `503 unavailable` and the
   writes beside it are published; when a later one fails, the publication of all of them
   is tried again, as after any other storage error.
+- A listing no longer deletes a document that a content read delivered again in the
+  served revision, or in one that was quarantined, after the listing was read and before
+  it was committed, unless `writer maintain` has deleted the publication it was read
+  against.
 - `writer namespace create` refuses what the HTTP API refuses (`settings_invalid`): a
   namespace of the write API whose `text_attribute` is `id`, the key of a row, or that
   declares an attribute `id`. Every upsert to the first was `400 text_missing`, and no
