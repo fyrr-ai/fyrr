@@ -35,7 +35,20 @@ impl Drop for Service {
 impl Service {
     async fn start(config: &Path, root: &Path) -> Self {
         let address = free_address();
-        let text = std::fs::read_to_string(config).unwrap();
+        // The case advances the clock by days: a worker that this made due would write
+        // envelopes, which the maintenance beside it publishes instead of going on
+        // with what it deletes.
+        let text = std::fs::read_to_string(config)
+            .unwrap()
+            .replace(
+                "\"]\n[sources.scope]",
+                "\"]\n[sources.intervals]\ncontent='90d'\nreconcile='90d'\n[sources.scope]",
+            )
+            .replace(
+                "permissions='5m'\nmembers='5m'",
+                "content='90d'\nreconcile='90d'\npermissions='90d'\nmembers='90d'",
+            );
+        assert_eq!(text.matches("content='90d'").count(), 3);
         std::fs::write(config, format!("{text}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={{env='SCIM_TOKEN'}}\nsync_interval='5m'\n[writer.commit]\ncoalescing_timer='10m'\n[writer.serve.admin]\nlisten='{address}'\noperator_token={{env='OP_TOKEN'}}\n")).unwrap();
         let child = super::coordination::worker_command(config)
             .args(["writer", "serve", "--jobs", "1"])
