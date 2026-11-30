@@ -147,11 +147,12 @@ def test_an_answer_that_is_not_json_is_a_fyrr_error() -> None:
     assert (raised.value.status, raised.value.code) == (200, "invalid_json")
 
 
-def test_other_errors_are_final(slept: list[float]) -> None:
-    script = Script(httpx.Response(400, json={"error": "invalid_argument"}))
+@pytest.mark.parametrize("code", ["invalid_argument", "scan_limit_exceeded"])
+def test_other_errors_are_final(slept: list[float], code: str) -> None:
+    script = Script(httpx.Response(400, json={"error": code}))
     with pytest.raises(FyrrError) as raised:
         client(script).query("ns", {})
-    assert (raised.value.status, raised.value.code) == (400, "invalid_argument")
+    assert (raised.value.status, raised.value.code) == (400, code)
     assert slept == []
 
 

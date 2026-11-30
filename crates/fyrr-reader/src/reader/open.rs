@@ -553,7 +553,6 @@ impl PreparedReader {
             ready: true,
             state,
             publication_id: self.manifest.publication_id.clone(),
-            lance_version: self.manifest.lance_version,
             io,
             preparation_reserved_bytes: self.preparation_reservation.bytes(),
             minimum_memory_bytes: PreparationReservation::minimum_bytes(

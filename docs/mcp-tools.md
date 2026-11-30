@@ -309,7 +309,8 @@ most 64 values each, with readable document counts (one per
 `source_id`/`root_id`). More than 64 distinct values gives
 `status: "too_many"` with no values. Nulls are absent and values sort
 bytewise. The scan inspects at most `reader.filter_count_max_rows`
-authorized rows and returns `busy` rather than partial counts above it.
+authorized rows and returns `scan_limit_exceeded` rather than partial counts
+above it.
 Its only argument is `deadline_ms`, 1–300000 as for `search`.
 
 ## `aggregate`
@@ -330,7 +331,7 @@ or per group of `group_by` values. It takes the arguments of the JSON
 A document counts once, however many records it has, and the count covers
 every matching document, not one page of `search` hits. The scan is the one of
 `list_filters`: above `reader.filter_count_max_rows` authorized rows it
-answers `busy`, never a partial count. More than 1000 groups is
+answers `scan_limit_exceeded`, never a partial count. More than 1000 groups is
 `invalid_argument`.
 
 ```json
@@ -358,6 +359,7 @@ A failed tool call returns `isError: true` with a structured error
 | `stale_cursor` | no | The cursor is expired, belongs to another subject or its content version changed. |
 | `busy` | yes | The namespace concurrency cap, queue or per-call work budget is exhausted. |
 | `rate_limited` | yes | A per-user or per-group request limit was reached. |
+| `scan_limit_exceeded` | no | The scan of the request reads more rows than the reader's bound. |
 
 HTTP boundary refusals (authentication, rate, size and connection limits)
 are HTTP statuses with a body `{"error":"<code>"}`, not tool results.
@@ -370,7 +372,7 @@ Every successful tool response carries `metadata`:
 
 | Field | Meaning |
 | --- | --- |
-| `publication_id`, `content_version`, `committed_at` | The publication the request was pinned to. |
+| `publication_id`, `committed_at` | The publication the request was pinned to. |
 | `degraded` | Lanes that did not contribute: `dense` (no query embedding), `rerank`; `lexical` is reserved. |
 | `stale_version` | The answer comes from an older version than the serving head the reader last read: a newer one is published and the reader has not switched to it yet. |
 | `omitted_bytes` | Bytes clipped from the response. |

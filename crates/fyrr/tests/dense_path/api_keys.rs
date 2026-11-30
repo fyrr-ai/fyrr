@@ -884,9 +884,11 @@ async fn a_namespace_report_needs_the_admin_or_list_role() {
             assert!(body["logical_bytes"].as_u64().unwrap() > 0, "{body}");
             assert!(body["first_published_at"].is_string(), "{body}");
             assert!(body["last_write_at"].is_string(), "{body}");
-            // A connector namespace declares the columns of its metadata fields.
+            // A connector namespace declares the columns of its metadata fields,
+            // in the settings only.
+            assert!(body.get("schema").is_none(), "{body}");
             assert_eq!(
-                body["schema"],
+                body["settings"]["attributes"],
                 json!({"title":"string","team":"string","status":"string",
                     "labels":{"array":"string"},"created_at":"datetime"})
             );

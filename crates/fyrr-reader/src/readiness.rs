@@ -8,7 +8,6 @@ pub(crate) struct Readiness {
     pub(crate) ready: bool,
     pub(crate) state: GenerationState,
     pub(crate) publication_id: String,
-    pub(crate) lance_version: u64,
     pub(crate) io: IoSnapshot,
     pub(crate) preparation_reserved_bytes: u64,
     pub(crate) minimum_memory_bytes: u64,
@@ -29,7 +28,6 @@ impl Readiness {
             (self.state == GenerationState::WarmReady).into(),
         );
         wire.insert("publication_id".into(), self.publication_id.into());
-        wire.insert("lance_version".into(), self.lance_version.into());
         wire.insert("s3_requests".into(), self.io.requests.into());
         wire.insert("s3_bytes".into(), self.io.bytes.into());
         wire.insert("mirror_hits".into(), self.io.hits.into());

@@ -154,7 +154,14 @@ pub(super) fn body(result: Value) -> Value {
 pub(super) fn error(result: Value, code: &str) {
     assert_eq!(result["isError"], true, "{result}");
     assert_eq!(result["structuredContent"]["code"], code);
-    assert!(result["structuredContent"]["retryable"].is_boolean());
+    let retryable = [
+        "authorization_unavailable",
+        "storage_unavailable",
+        "busy",
+        "rate_limited",
+    ]
+    .contains(&code);
+    assert_eq!(result["structuredContent"]["retryable"], retryable);
 }
 pub(super) fn fixture() -> (PathBuf, FixtureRoot, String) {
     let (config, root) = setup();
@@ -467,7 +474,10 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         text.replace("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1"),
     )
     .unwrap();
-    error(Mcp::open(&bound).call("list_filters", json!({})), "busy");
+    error(
+        Mcp::open(&bound).call("list_filters", json!({})),
+        "scan_limit_exceeded",
+    );
     let changed=body(client.call("fetch",json!({"source_id":hit["source_id"],"root_id":hit["root_id"],"window":{"record_id":hit["record_id"],"revision":"different","start":400000,"end":400001}})));
     assert_eq!(changed["document_changed"], true);
     assert!(changed["documents"].as_array().unwrap().is_empty());
@@ -546,9 +556,11 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     std::fs::write(&other, text.replace("fixture-subject", "other-subject")).unwrap();
     let identity_only = success(&other, &["writer", "commit"]);
     assert_eq!(
-        identity_only["lance_version"],
-        fresh_split["metadata"]["content_version"]
+        identity_only["publication_id"],
+        fresh_split["metadata"]["publication_id"]
     );
+    // The publication alone names the version, not also the Lance version of it.
+    assert!(fresh_split["metadata"].get("content_version").is_none());
     error(
         Mcp::open(&other).call("fetch", json!({"cursor":fresh_split["next_cursor"]})),
         "stale_cursor",
@@ -917,8 +929,8 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     std::fs::write(&other, text.replace("fixture-subject", "other-subject")).unwrap();
     let identity_only = success(&other, &["writer", "commit"]);
     assert_eq!(
-        identity_only["lance_version"],
-        pages[0]["metadata"]["content_version"]
+        identity_only["publication_id"],
+        pages[0]["metadata"]["publication_id"]
     );
     error(
         Mcp::open(&other).call("fetch", json!({"cursor":cursor})),
@@ -1328,6 +1340,6 @@ async fn tools_aggregate_counts_as_the_json_route_does_on_storage() {
     .unwrap();
     error(
         Mcp::open(&bound).call("aggregate", json!({"aggregations": count})),
-        "busy",
+        "scan_limit_exceeded",
     );
 }

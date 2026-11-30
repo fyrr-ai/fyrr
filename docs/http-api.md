@@ -9,7 +9,7 @@
 >   structured results. Authentication, permissions, deadlines, rate limits
 >   and the scheduler are those of `/mcp`.
 > - `GET /v1/namespaces/{namespace}` [reports](#namespace-report) a
->   namespace's schema, settings, size and index state to an API key with the
+>   namespace's settings with its attributes, size and index state to an API key with the
 >   `admin` or `list` role.
 > - `GET /v1/namespaces` [lists](#listing-namespaces) the namespaces the key
 >   may act in, to the same roles.
@@ -112,9 +112,9 @@ namespace's published version, with no storage request of its own:
 | Field | Meaning |
 | --- | --- |
 | `namespace`, `publication_id` | The namespace and the content publication the answer describes. |
-| `schema` | The typed attributes of the version, name to type; `{}` when it has none. |
 | `settings` | The namespace's [settings](configuration.md), as its policy records them. |
 | `settings.dense_metric`, `settings.dense_element` | The distance (`cosine`, `squared_l2` or `dot`) and the element type (`f16` or `f32`) of the namespace's vectors, fixed when it was created. |
+| `settings.attributes` | The typed [attributes](tuning.md#namespaceattributes) of the version, name to type; absent when it has none. |
 | `settings.vectors` | The namespace's named [vector attributes](tuning.md#namespacevectors); absent when it has none. |
 | `read_only` | Whether the namespace is [frozen](#freezing-a-namespace). Unlike the rest, it is read from the current head (the one the reader's authorization checks share), because a switch is published without a new version. |
 | `rows` | Approximate live rows (a document is one or more rows). |
@@ -626,9 +626,10 @@ approximate float beyond; an `avg` is a float, and so is the `sum` of floats
 `datetime` and `uuid` values are written as in a hit's attributes.
 
 Only documents the caller may read are counted. More than
-`reader.filter_count_max_rows` readable rows answers `503 busy`, as
-[`list_filters`](mcp-tools.md#list_filters) does, which runs the same scan. More than 1000
-groups is `400 invalid_argument`: narrow the filter or group by fewer fields.
+`reader.filter_count_max_rows` readable rows is `400 scan_limit_exceeded`: narrow
+the filter. [`list_filters`](mcp-tools.md#list_filters) runs the same scan and answers
+the same code. More than 1000 groups is `400 invalid_argument`: narrow the filter or
+group by fewer fields.
 
 ## Recall
 
@@ -681,7 +682,7 @@ other errors are those of [`query`](#errors).
 
 ## Errors
 
-The nine tool error codes of [MCP tools](mcp-tools.md#errors) map to these
+The ten tool error codes of [MCP tools](mcp-tools.md#errors) map to these
 statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` and nothing else.
 
 | Code | Status | When |
@@ -695,6 +696,7 @@ statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` an
 | `stale_cursor` | `409` | The `fetch` cursor is expired, belongs to another subject or its content version changed. |
 | `busy` | `503` | The in-flight limit, the concurrency cap or the queue is exhausted. |
 | `rate_limited` | `429` | A per-user or per-group request limit was reached. |
+| `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |
 | `forbidden` | `403` | An API key lacks the role the route needs or may not act in this namespace. This code is not a tool error: only the HTTP boundary answers it. |
 | `too_many_namespaces` | `400` | The [namespace list](#listing-namespaces) matches more than 10,000 names. Only the HTTP boundary answers it. |
 

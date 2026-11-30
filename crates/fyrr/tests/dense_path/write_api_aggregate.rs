@@ -340,7 +340,7 @@ async fn identity_write_api_orders_a_listing_by_attributes_on_storage() {
 
 /// The JSON `aggregate` route counts, sums and groups the documents a caller
 /// may read: a document it may not read changes no count, minimum or group,
-/// and a selection over the row bound is `busy`.
+/// and a selection over the row bound is `scan_limit_exceeded`.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage() {
@@ -518,7 +518,7 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
         );
     }
 
-    // More readable rows than `reader.filter_count_max_rows` is `busy`.
+    // More readable rows than `reader.filter_count_max_rows` fails for good.
     let text = std::fs::read_to_string(&config).unwrap();
     let bounded = root.join("bounded.toml");
     std::fs::write(
@@ -530,9 +530,22 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
         format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
     })
     .await;
+    let refused = narrow
+        .client
+        .post(format!(
+            "{}/v1/namespaces/dense-fixture/aggregate",
+            narrow.base
+        ))
+        .bearer_auth(secret(READ_KEY))
+        .json(&json!({"aggregations": [count]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    assert!(!refused.headers().contains_key("retry-after"));
     assert_eq!(
-        ask(&narrow, json!({"aggregations": [count]})).await,
-        (503, json!({"error": "busy"}))
+        refused.json::<Value>().await.unwrap(),
+        json!({"error": "scan_limit_exceeded"})
     );
 }
 

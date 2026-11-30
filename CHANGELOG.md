@@ -9,6 +9,15 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- **Breaking:** a `list_filters` that matches more readable rows than
+  `reader.filter_count_max_rows` fails with the new code `scan_limit_exceeded`, which is
+  not retryable, instead of `busy`; so does an `aggregate`, over HTTP with `400` and no
+  `Retry-After`. `busy` still says that a queue or a budget is full.
+- **Breaking:** `metadata.content_version` is gone from the MCP tools, the HTTP API and
+  the Python and TypeScript clients, and `lance_version` from `/readyz`,
+  `POST /admin/refresh` and `fyrr reader check`: `publication_id` names the version. The
+  Lance version stays in what `fyrr writer` prints and in the serving head and the
+  content manifests.
 - **Breaking:** `writer.commit.merge_fts_segments` is removed; a configuration that
   sets it fails `config check`. Delete the line: `writer maintain` merges the
   full-text segments, as before.
@@ -472,10 +481,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `too_many_namespaces`. The route needs an API key with the `admin` or `list`
   role. See [Listing namespaces](docs/http-api.md#listing-namespaces).
 - `GET /v1/namespaces/{namespace}` on the reader reports the namespace's
-  schema, settings, approximate row count and logical bytes, the time of the
-  namespace's first publication, last write time, and the rows and bytes no
-  index covers yet. It is answered
-  from the manifest the reader holds, and needs an API key with the `admin` or
+  settings with its attributes, approximate row count and logical bytes, the time
+  of the namespace's first publication, last write time, and the rows and bytes no
+  index covers yet. It is answered from the manifest the reader holds, and needs an API key with the `admin` or
   `list` role, because its numbers are not filtered by row permissions. The
   content manifest gains `stats` (publication contract 4.1). See
   [Namespace report](docs/http-api.md#namespace-report).

@@ -997,7 +997,6 @@ pub struct FilterValue {
 pub struct ResponseMetadata {
     pub schema_version: SchemaVersion,
     pub publication_id: String,
-    pub content_version: u64,
     pub committed_at: McpTime,
     /// Lanes skipped by degradation (e.g. dense after a failed query embedding).
     pub degraded: Vec<Lane>,
@@ -1091,10 +1090,11 @@ pub enum ErrorCode {
     StaleCursor,
     Busy,
     RateLimited,
+    ScanLimitExceeded,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::InvalidArgument,
         Self::AuthorizationUnavailable,
         Self::StorageUnavailable,
@@ -1104,6 +1104,7 @@ impl ErrorCode {
         Self::StaleCursor,
         Self::Busy,
         Self::RateLimited,
+        Self::ScanLimitExceeded,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1117,6 +1118,7 @@ impl ErrorCode {
             Self::StaleCursor => "stale_cursor",
             Self::Busy => "busy",
             Self::RateLimited => "rate_limited",
+            Self::ScanLimitExceeded => "scan_limit_exceeded",
         }
     }
 
@@ -1149,6 +1151,9 @@ impl ErrorCode {
                 "the namespace concurrency cap, queue or per-call work budget is exhausted"
             }
             Self::RateLimited => "a per-user or per-group request limit was reached",
+            Self::ScanLimitExceeded => {
+                "the scan of the request reads more rows than the reader's bound"
+            }
         }
     }
 }
@@ -1211,8 +1216,8 @@ fn aggregate_description() -> String {
          group per value in key order; without it the selection is one group, which counts 0 \
          over no document. A document of several records counts once, and the count covers \
          every matching document, not a search page. More than {MAX_AGGREGATE_GROUPS} groups \
-         is invalid_argument; more readable rows than the reader's bound is busy, never a \
-         partial count. {DATA_NOT_INSTRUCTIONS}"
+         is invalid_argument; more readable rows than the reader's bound is \
+         scan_limit_exceeded, never a partial count. {DATA_NOT_INSTRUCTIONS}"
     )
 }
 

@@ -11,7 +11,6 @@ fn readiness_wire_preserves_states_degradation_and_nulls() {
                 ready: true,
                 state,
                 publication_id: "p".into(),
-                lance_version: 7,
                 io: IoSnapshot {
                     requests: 3,
                     bytes: 20,
@@ -26,7 +25,7 @@ fn readiness_wire_preserves_states_degradation_and_nulls() {
             };
             let mut legacy = json!({
                 "ready":true, "state":label, "warm_ready":warm,
-                "publication_id":"p", "lance_version":7,
+                "publication_id":"p",
                 "s3_requests":3, "s3_bytes":20, "mirror_hits":1,
                 "s3_scope":"reader-storage", "preparation_reserved_bytes":32,
                 "minimum_memory_bytes":64, "native_cache_needed_bytes":128,
