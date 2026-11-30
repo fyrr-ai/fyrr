@@ -167,7 +167,6 @@ impl PreparedReader {
             )
             .await?;
         let indexes = verify_indices(&dataset, &manifest, config).await?;
-        crate::fts_layout::report(&dataset, &indexes).await;
         let reranker = config
             .namespace
             .rerank
