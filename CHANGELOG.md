@@ -773,6 +773,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   delete names readers, as a new document is. A document deleted by an earlier
   build keeps the readers of its marker until it is deleted again.
 
+- `writer directory --snapshot` refuses a snapshot whose `state` is not the
+  published one, with `directory_snapshot_invalid`. One whose state object is
+  missing was published, and SCIM answered `503` from then on; an old SCIM state
+  came back under the key of an earlier lease epoch.
+
 - A delivery of a document as it was served, when the document is deleted,
   replaced or purged by the time it is applied, no longer fails the commit of
   every source with `changed_rows_invalid`: the delivery is refused, and the

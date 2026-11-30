@@ -93,7 +93,9 @@ The reader holds no directory clock: a published directory read is served
 until a newer publication replaces it. A manual `writer directory --snapshot`
 import is accepted under any provider. It must be built after the last
 published directory read (its `built_at` not older than that read's): an older
-one is refused as stale (`directory_snapshot_stale`). An unchanged pull or
+one is refused as stale (`directory_snapshot_stale`). A `state` in it must be
+the one of the published snapshot: one whose object is missing, and an old one,
+are refused (`directory_snapshot_invalid`). An unchanged pull or
 import publishes nothing.
 
 Keycloak directory snapshots are bounded to 100,000 users, 100,000 groups
