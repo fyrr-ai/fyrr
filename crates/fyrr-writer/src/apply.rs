@@ -32,8 +32,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Rejects `envelope` for `reason`: writes its marker and adds its ID to
-/// `rejected`, the IDs the commit in progress publishes as rejected. An
-/// envelope already in `rejected` is left as it is.
+/// `rejected`, what the commit in progress refuses. An envelope already in
+/// `rejected` is left as it is. A write of the API leaves no marker: its request is
+/// answered by the process that refuses it.
 pub async fn reject(
     config: &Config,
     envelope: &PreparedEnvelope,
@@ -41,6 +42,11 @@ pub async fn reject(
     rejected: &mut Vec<String>,
 ) -> Result<()> {
     if rejected.contains(&envelope.envelope_id) {
+        return Ok(());
+    }
+    if envelope.source_id == fyrr_core::connector::API_SOURCE_ID {
+        fyrr_reader::metrics::add(&crate::telemetry::REJECTED_ENVELOPES, &[], 1);
+        rejected.push(envelope.envelope_id.clone());
         return Ok(());
     }
     let (store, root) = namespace_store(config)?;

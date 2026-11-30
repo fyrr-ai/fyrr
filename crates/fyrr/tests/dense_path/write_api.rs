@@ -2255,125 +2255,9 @@ async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_s
     );
 }
 
-/// A `delete_where` over more documents than one write may delete is answered
-/// 409: its envelope is rejected and its receipt is unpublished, while its
-/// manifest is retained and after maintenance deleted it. An applied envelope
-/// keeps its receipt.
-#[tokio::test]
-#[ignore = "real writer on local storage; scripts/ci"]
-async fn identity_write_api_a_rejected_write_has_no_receipt_across_retention_on_storage() {
-    use super::coordination::publication;
-    use fyrr_core::limits::write::MAX_FILTER_WRITE_DOCUMENTS as MAX;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    let writer = Writer::start(&config, &root, address).await;
-    let namespace = "dense-fixture";
-    let row = |n: usize, team: &str| {
-        json!({"id": format!("d{n}"), "text": format!("text {n}"), "team": team,
-            "vector": vector(0, 16)})
-    };
-    let settings = json!({"embedding": {"dimensions": 16}, "attributes": {"team": "string"}});
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                namespace,
-                &json!({"settings": settings, "upserts": [row(0, "keep")]})
-            )
-            .await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
-    let mut rows: Vec<_> = (1..=MAX).map(|n| row(n, "big")).collect();
-    rows.push(row(MAX + 1, "extra"));
-    let upserted = writer
-        .post(WRITE_KEY, namespace, &json!({"upserts": rows}))
-        .await;
-    assert_eq!(upserted.0, 200);
-    let (_, plain) = publication(&config).await;
-    let plain_id = plain.envelope_ids[0].clone();
-    let both = json!({"field": "team", "op": "in", "value": ["big", "extra"]});
-    assert_eq!(
-        writer
-            .post(ADMIN_KEY, namespace, &json!({"delete_where": both}))
-            .await,
-        (409, json!({"error": "rejected"}))
-    );
-    let (head, manifest) = publication(&config).await;
-    let rejected_id = head
-        .rejected_envelope_ids
-        .first()
-        .or(manifest.envelope_evidence.rejected_since.first())
-        .cloned()
-        .expect("a rejected envelope");
-    // One more publication, so that the manifest above is not the served one.
-    let kept = writer
-        .post(WRITE_KEY, namespace, &json!({"upserts": [row(0, "kept")]}))
-        .await;
-    assert_eq!(kept.0, 200);
-    drop(writer);
-    let receipt = |id: &str| {
-        let output = host_command(&config)
-            .args(["writer", "commit", "--receipt", id])
-            .env("FYRR_TEST_WRITE_KEY", secret(WRITE_KEY))
-            .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
-            .env("FYRR_TEST_SCOPED_KEY", secret(SCOPED_KEY))
-            .env("FYRR_TEST_ADMIN_KEY", secret(ADMIN_KEY))
-            .env("FYRR_TEST_RECALL_KEY", secret(RECALL_KEY))
-            .env("FYRR_TEST_OPERATOR", OPERATOR)
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        match (
-            output.status.success(),
-            stderr.contains("receipt_unpublished"),
-        ) {
-            (true, _) => "published",
-            (false, true) => "unpublished",
-            (false, false) => panic!("writer commit --receipt {id}: {stderr}"),
-        }
-    };
-    assert_eq!(
-        (receipt(&rejected_id), receipt(&plain_id)),
-        ("unpublished", "published"),
-        "while the manifests are retained"
-    );
-    fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
-    for _ in 0..2 {
-        let maintain = host_command(&config)
-            .args(["writer", "maintain"])
-            .env("FYRR_TEST_WRITE_KEY", secret(WRITE_KEY))
-            .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
-            .env("FYRR_TEST_SCOPED_KEY", secret(SCOPED_KEY))
-            .env("FYRR_TEST_ADMIN_KEY", secret(ADMIN_KEY))
-            .env("FYRR_TEST_RECALL_KEY", secret(RECALL_KEY))
-            .env("FYRR_TEST_OPERATOR", OPERATOR)
-            .output()
-            .unwrap();
-        assert!(maintain.status.success());
-    }
-    let loaded = fyrr_core::config::load(&config).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    for id in [&manifest.publication_id, &plain.publication_id] {
-        let path = ns.clone().join("publications").join(format!("{id}.json"));
-        assert!(
-            matches!(
-                object_store::ObjectStoreExt::head(store.as_ref(), &path).await,
-                Err(object_store::Error::NotFound { .. })
-            ),
-            "maintenance deleted {id}"
-        );
-    }
-    assert_eq!(
-        (receipt(&rejected_id), receipt(&plain_id)),
-        ("unpublished", "published"),
-        "after maintenance deleted the manifests"
-    );
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-/// Refused writes of the API are answered 409 each time, also after a restore;
-/// the writes between them publish, and none leaves a chain or a data file.
+/// Refused writes of the API are answered 409 each time, also after a restore; the
+/// writes between them publish, and none leaves an envelope ID, a marker, a chain or
+/// a data file.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
@@ -2406,7 +2290,6 @@ async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
     }
     removed(&config, &data).await;
     let before = publication(&config).await.1;
-    assert!(before.envelope_ids.is_empty());
     assert_eq!(post(&json!({"upserts": [row(0, "kept")]})).await, one);
     assert_eq!(post(&refused).await, rejected);
     let restored = run_when_free(&config, &["writer", "restore", &before.publication_id]).await;
@@ -2421,6 +2304,14 @@ async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
     assert_eq!(stored(&config, "team = 'late'").await.num_rows(), 3);
     let manifest = publication(&config).await.1;
     assert!(manifest.chains.is_empty() && manifest.open_rejections.is_empty());
+    let evidence = &manifest.envelope_evidence;
+    for ids in [&evidence.applied_since, &evidence.rejected_since] {
+        assert_eq!(*ids, [""; 0]);
+    }
+    assert_eq!(manifest.envelope_ids, [""; 0]);
+    for prefix in ["envelopes", "rejections", "cursors"] {
+        assert!(objects(&config, prefix).is_empty(), "{prefix}");
+    }
     drop(writer);
     let status = success(&config, &["writer", "status"]);
     assert_eq!(status["blocked_sources"], json!([]), "{status}");
@@ -2901,73 +2792,261 @@ async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A write refused before the first content, when the answer of the head that
-/// refused it is lost, is judged again by the same process: its one answer is what
-/// storage holds then, a refusal while its rows are gone, a publication once they
-/// are back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
-async fn identity_write_api_a_refusal_before_the_first_content_is_answered_once_on_storage() {
+/// What happens between the head whose answer is lost and the next try.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// Another process publishes.
+    Publication,
+    /// Another process publishes, and maintenance cuts the history before that.
+    Cut,
+}
+
+/// Two writes share a publication that refuses the second, whose rows are gone
+/// meanwhile, and its head's answer is lost, the head written or not.
+async fn lost_head(written: bool, meanwhile: Meanwhile) {
     use super::corrections::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
-    for back in [false, true] {
-        let (config, root) = setup_sized(Backend::Local, 0);
-        let address = free_address();
-        configure(&config, &address, "open = true");
-        let text = std::fs::read_to_string(&config).unwrap();
-        std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
-        success(&config, &["writer", "namespace", "create"]);
-        let marked = Arc::new(AtomicBool::new(false));
-        let (gate, hook) = RequestGate::rejecting(move |request, _, after| {
-            use std::sync::atomic::Ordering::SeqCst;
-            if after && request.starts_with("PUT ") && request.contains("/rejections/") {
-                marked.store(true, SeqCst);
-            }
-            after
-                && request.starts_with("PUT ")
-                && request.contains("/head.json")
-                && marked.load(SeqCst)
-        });
-        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-        let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
-        let gate = gate; // Released before the proxy is joined.
-        let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
-        let loaded = fyrr_core::config::load(&config).unwrap().config;
-        let head = async || {
-            let head = fyrr_reader::storage::optional_head(&loaded).await;
-            head.unwrap().unwrap()
-        };
-        let lease = held_lease(&config).await;
-        let write = json!({"upserts": [{"id": "d", "text": "d", "vector": vector(0, 1024)}]});
-        let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &write), async {
-            staged(&config, 0, 1).await;
-            let rows = storage(&config).join("dataset.lance/data");
-            let kept = rows.with_file_name("kept");
-            std::fs::rename(&rows, &kept).unwrap();
-            std::fs::create_dir(&rows).unwrap();
-            lease.release().await.unwrap();
-            tokio::task::block_in_place(|| gate.entered());
-            if back {
-                std::fs::remove_dir(&rows).unwrap();
-                std::fs::rename(&kept, &rows).unwrap();
-            }
-            gate.release();
-        });
-        let head = head().await;
-        assert_eq!(head.rejected_envelope_ids, [""; 0]);
-        if back {
-            assert_eq!(answer, (200, json!({"upserted": 1, "deleted": 0})));
-            let manifest = super::coordination::publication(&config).await.1;
-            assert_eq!(manifest.envelope_ids.len(), 1);
-            assert_eq!(manifest.envelope_evidence.rejected_since, [""; 0]);
-            assert_eq!(stored(&config, "root_id = 'd'").await.num_rows(), 1);
-        } else {
-            assert_eq!(answer, (409, json!({"error": "rejected"})));
-            assert!(head.content.is_none());
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let (gate, hook) = RequestGate::rejecting(move |request, body, after| {
+        after == written
+            && request.starts_with("PUT ")
+            && request.contains("/head.json")
+            && serde_json::from_slice::<Value>(body)
+                .is_ok_and(|head| head["content"]["sequence"] == 2)
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let gate = gate; // Released before the proxy is joined.
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    let first = writer.post(WRITE_KEY, "dense-fixture", &row("first")).await;
+    assert_eq!(first.0, 200);
+    let before = objects(&config, "dataset.lance/data");
+    let lease = held_lease(&config).await;
+    let (taken, refused) = (row("taken"), row("refused"));
+    let between = async {
+        staged(&config, before.len(), 1).await;
+        let rows = objects(&config, "dataset.lance/data");
+        staged(&config, before.len(), 2).await;
+        let both = objects(&config, "dataset.lance/data");
+        let gone = both.difference(&rows).next().unwrap();
+        let file = storage(&config).join("dataset.lance/data").join(gone);
+        std::fs::rename(&file, file.with_extension("gone")).unwrap();
+        lease.release().await.unwrap();
+        tokio::task::block_in_place(|| gate.entered());
+        if meanwhile != Meanwhile::Nothing {
+            fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
+            let other = another(&config, &root, address, "other").await;
+            let answer = other.post(WRITE_KEY, "dense-fixture", &row("other")).await;
+            assert_eq!(answer.0, 200, "{answer:?}");
+            drop(other);
         }
-        drop(writer);
-        std::fs::remove_dir_all(root).unwrap();
+        if meanwhile == Meanwhile::Cut {
+            fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
+            for _ in 0..2 {
+                run_when_free(&config, &["writer", "maintain"]).await;
+            }
+        }
+        std::fs::rename(file.with_extension("gone"), &file).unwrap();
+        gate.release();
+    };
+    let second = async {
+        staged(&config, before.len(), 1).await;
+        writer.post(WRITE_KEY, "dense-fixture", &refused).await
+    };
+    let (one, two, ()) = tokio::join!(
+        writer.post(WRITE_KEY, "dense-fixture", &taken),
+        second,
+        between
+    );
+    let case = format!("written: {written}, {meanwhile:?}");
+    let ok = (200, json!({"upserted": 1, "deleted": 0}));
+    let unknown = (503, json!({"error": "outcome_unknown"}));
+    let expected = match (written, meanwhile) {
+        (true, Meanwhile::Cut) => (unknown.clone(), unknown),
+        (true, _) => (ok, (409, json!({"error": "rejected"}))),
+        // Neither was published: both are judged again, with the rows back.
+        (false, _) => (ok.clone(), ok),
+    };
+    assert_eq!((one, two), expected, "{case}");
+    let count = async |id: &str| {
+        stored(&config, &format!("root_id = '{id}'"))
+            .await
+            .num_rows()
+    };
+    assert_eq!(count("taken").await, 1, "{case}");
+    assert_eq!(count("refused").await, usize::from(!written), "{case}");
+    let other = usize::from(meanwhile != Meanwhile::Nothing);
+    assert_eq!(count("other").await, other, "{case}");
+    drop(writer);
+    let manifest = super::coordination::publication(&config).await.1;
+    if meanwhile != Meanwhile::Cut {
+        assert_eq!(manifest.sequence, 2 + other as u64, "{case}");
     }
+    assert_eq!(manifest.envelope_ids, [""; 0]);
+    assert!(objects(&config, "rejections").is_empty());
+    let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    assert!(log.contains("code=head_cas_failed"), "{log}");
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A publication whose head is served although its answer was lost is found by the
+/// next try, and each write of it gets the answer it had there, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_lost_answer_is_what_the_publication_holds_on_storage() {
+    lost_head(true, Meanwhile::Nothing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_lost_answer_is_found_behind_another_publication_on_storage() {
+    lost_head(true, Meanwhile::Publication).await;
+}
+
+/// Out of the kept history it is not known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_lost_answer_out_of_the_history_is_unknown_on_storage() {
+    lost_head(true, Meanwhile::Cut).await;
+}
+
+/// One whose head was never written is published by the next try, also after another
+/// publication took its sequence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_head_that_was_not_written_is_published_again_on_storage() {
+    lost_head(false, Meanwhile::Nothing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_head_whose_sequence_another_took_is_published_again_on_storage() {
+    lost_head(false, Meanwhile::Publication).await;
+}
+
+/// Storage fails one write of a request, before it or after it, whichever: the one
+/// answer is what storage holds, and the rows are there once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_write_that_fails_anywhere_is_answered_once_on_storage() {
+    use super::corrections::{BoundaryHook, proxied, proxy_at_boundary};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    // The writes to pass, and whether the next one fails before it or after it.
+    let fault = Arc::new(Mutex::new(None::<(usize, bool)>));
+    let armed = fault.clone();
+    let lost = Mutex::new(None::<String>);
+    let hook: BoundaryHook = Arc::new(move |request: &str, _: &[u8], after: bool| {
+        if !request.starts_with("PUT ") {
+            return false;
+        }
+        let mut lost = lost.lock().unwrap();
+        if after {
+            return lost.take_if(|at| at == request).is_some();
+        }
+        let mut armed = armed.lock().unwrap();
+        match *armed {
+            Some((0, false)) => {
+                *armed = None;
+                true
+            }
+            Some((0, true)) => {
+                *armed = None;
+                *lost = Some(request.to_owned());
+                false
+            }
+            Some((n, after)) => {
+                *armed = Some((n - 1, after));
+                false
+            }
+            None => false,
+        }
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    let first = writer.post(WRITE_KEY, "dense-fixture", &row("first")).await;
+    assert_eq!(first.0, 200);
+    let mut published = 0;
+    for after in [false, true] {
+        for writes in 0.. {
+            let id = format!("{after}-{writes}");
+            *fault.lock().unwrap() = Some((writes, after));
+            let answer = writer.post(WRITE_KEY, "dense-fixture", &row(&id)).await;
+            let failed = fault.lock().unwrap().take().is_none();
+            let rows = stored(&config, &format!("root_id = '{id}'"))
+                .await
+                .num_rows();
+            match answer.0 {
+                200 => assert_eq!(rows, 1, "{id}"),
+                503 => assert!(failed && rows <= 1, "{id}: {answer:?}, {rows} rows"),
+                _ => panic!("{id}: {answer:?}"),
+            }
+            published += usize::from(answer.0 == 200);
+            if !failed {
+                assert!(writes > 4, "{writes} writes");
+                break;
+            }
+        }
+    }
+    assert!(published > 4, "{published} of them published");
+    drop(writer);
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A write that is refused before it is applied, as its rows are gone, is answered
+/// 409 and leaves nothing, before the first content and after: no publication, no
+/// marker and no ID in the head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_refusal_before_it_is_applied_leaves_nothing_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let loaded = fyrr_core::config::load(&config).unwrap().config;
+    let write = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    for published in [None, Some(1)] {
+        let before = objects(&config, "dataset.lance/data");
+        let lease = held_lease(&config).await;
+        let body = write("refused");
+        let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &body), async {
+            staged(&config, before.len(), 1).await;
+            for gone in objects(&config, "dataset.lance/data").difference(&before) {
+                let rows = storage(&config).join("dataset.lance/data");
+                std::fs::remove_file(rows.join(gone)).unwrap();
+            }
+            lease.release().await.unwrap();
+        });
+        assert_eq!(answer, (409, json!({"error": "rejected"})));
+        let head = fyrr_reader::storage::optional_head(&loaded).await;
+        let head = head.unwrap().unwrap();
+        assert_eq!(head.content.map(|content| content.sequence), published);
+        assert_eq!(head.rejected_envelope_ids, [""; 0]);
+        assert!(objects(&config, "rejections").is_empty());
+        let answer = writer
+            .post(WRITE_KEY, "dense-fixture", &write("taken"))
+            .await;
+        assert_eq!(answer.0, 200);
+    }
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A namespace that is deleted and created again while a request for it is

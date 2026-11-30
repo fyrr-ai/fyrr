@@ -39,6 +39,38 @@ impl Write {
     }
 }
 
+/// A publication whose head failed to be written and may be served nevertheless: no
+/// other manifest of its sequence names its lease.
+struct Tried {
+    sequence: u64,
+    lease: Lease,
+    /// Its writes, and what it refused of them.
+    writes: Vec<String>,
+    refused: Vec<String>,
+}
+impl Tried {
+    /// Whether it is served, or was before what is: none when the kept history does
+    /// not reach it. Under a later lease, so that its head cannot land any more.
+    async fn published(&self, config: &Config, head: &ServingHead) -> Result<Option<bool>> {
+        let content = head.content.as_ref();
+        let Some(content) = content.filter(|content| content.sequence >= self.sequence) else {
+            return Ok(Some(false));
+        };
+        let (store, root) = namespace_store(config)?;
+        let mut chain =
+            fyrr_reader::storage::manifest_chain(store, root, Some(content.manifest.clone()));
+        while let Some(manifest) = chain.try_next().await? {
+            if manifest.sequence == self.sequence {
+                let CommitLineage { holder, epoch, .. } = &manifest.lineage;
+                return Ok(Some(
+                    (holder, epoch) == (&self.lease.holder, &self.lease.epoch),
+                ));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// When this process publishes to a namespace.
 struct Turn {
     /// Since when it has, with no gap; none when its turn is over.
@@ -117,6 +149,8 @@ async fn ask(
 pub(crate) struct Queue {
     arriving: mpsc::UnboundedReceiver<Write>,
     waiting: Vec<Write>,
+    /// By namespace, until the next try of its writes.
+    tried: BTreeMap<String, Tried>,
     /// By namespace, until it was left alone for [`GAP`].
     turns: BTreeMap<String, Turn>,
     /// By namespace, until the committer takes the lease.
@@ -132,6 +166,7 @@ impl Queue {
             Self {
                 arriving,
                 waiting: Vec::new(),
+                tried: BTreeMap::new(),
                 turns: BTreeMap::new(),
                 asked: BTreeMap::new(),
                 wake: Arc::default(),
@@ -325,6 +360,7 @@ pub(crate) async fn direct(config: &Config, queue: &mut Queue, stop: &AtomicBool
         if error == WriterError::StorageUnavailable
             && let Ok(None) = fyrr_reader::storage::optional_head(config).await
         {
+            queue.tried.remove(name);
             while let Some(at) = queue.first(name) {
                 let write = queue.waiting.remove(at);
                 write.answer(Err(WriterError::NamespaceChanged.into()));
@@ -369,8 +405,23 @@ async fn publish_groups(
         }
         let group = group(config, &head, policy.read_only, queue, begun).await?;
         if !group.is_empty() {
-            let (_, rejected) = Box::pin(commit_one(config, false, lease, group)).await?;
-            *published = Some(rejected);
+            let mut refused = Vec::new();
+            let writes = group.iter().map(|e| e.envelope_id.clone()).collect();
+            let result = Box::pin(commit_one(config, false, lease, group, &mut refused)).await;
+            if let Err(error) = result {
+                // No other error is of a head that storage may have taken.
+                if error == WriterError::HeadCasFailed {
+                    let tried = Tried {
+                        sequence: next_sequence(&head)?,
+                        lease: lease.holder().clone(),
+                        writes,
+                        refused,
+                    };
+                    queue.tried.insert(config.namespace.name.clone(), tried);
+                }
+                return Err(error);
+            }
+            *published = Some(refused);
             tick.published = true;
         }
         queue.take_in();
@@ -394,16 +445,32 @@ async fn group(
     queue: &mut Queue,
     begun: &mut Vec<Write>,
 ) -> Result<Vec<PreparedEnvelope>> {
-    let resolved = resolved(config, head).await?;
+    let name = &config.namespace.name;
+    // The answer of the try before this one may be lost: what it published stands.
+    if let Some(tried) = queue.tried.get(name) {
+        let held = |write: &Write| tried.writes.contains(&write.envelope.envelope_id);
+        // Nobody waits for it otherwise.
+        let served = match queue.waiting.iter().any(held) {
+            true => tried.published(config, head).await?,
+            false => Some(false),
+        };
+        if served != Some(false) {
+            let mut held: Vec<_> = queue.waiting.extract_if(.., |write| held(write)).collect();
+            if served.is_some() {
+                answer(&mut held, &tried.refused);
+            }
+            for write in held {
+                write.answer(Err(ApiError(503, "outcome_unknown")));
+            }
+        }
+        queue.tried.remove(name);
+    }
     let base_head = head.content.as_ref().map(|content| BaseHead {
         content_publication_id: content.publication_id.clone(),
         content_sequence: content.sequence,
         lance_version: content.lance_version,
     });
-    let sequence = base_head.as_ref().map_or(0, |base| base.content_sequence);
-    let sequence = sequence
-        .checked_add(1)
-        .ok_or(WriterError::PublicationSequenceOverflow)?;
+    let sequence = next_sequence(head)?;
     let mut envelopes: Vec<PreparedEnvelope> = Vec::new();
     let (mut rows, mut bytes) = (0u64, 0u64);
     while let Some(at) = queue.first(&config.namespace.name) {
@@ -422,13 +489,7 @@ async fn group(
         if write.reply.is_closed() {
             continue;
         }
-        // Published by a try before this one, whose answer was lost.
-        let id = &write.envelope.envelope_id;
-        if resolved.applied(id) {
-            write.answer(Ok(()));
-        } else if resolved.rejected(id) {
-            write.answer(Err(ApiError(409, "rejected")));
-        } else if write.incarnation != head.incarnation {
+        if write.incarnation != head.incarnation {
             write.answer(Err(WriterError::NamespaceChanged.into()));
         } else if read_only {
             write.answer(Err(WriterError::NamespaceReadOnly.into()));
@@ -441,6 +502,13 @@ async fn group(
         }
     }
     Ok(envelopes)
+}
+
+/// The sequence of the publication after `head`.
+fn next_sequence(head: &ServingHead) -> Result<u64> {
+    let served = head.content.as_ref().map_or(0, |content| content.sequence);
+    let next = served.checked_add(1);
+    next.ok_or(WriterError::PublicationSequenceOverflow)
 }
 
 /// The place of a write: `at` in the group that publication `sequence` takes. A
@@ -598,6 +666,45 @@ pub(crate) mod tests {
         );
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(refusal(&head.incarnation).await, (409, "namespace_changed"));
+    }
+
+    /// A try that failed is looked up only for a write of it that still waits: it is
+    /// forgotten unread when every one gave up, however far the served one is.
+    #[tokio::test]
+    async fn a_try_that_nobody_waits_for_is_not_looked_up() {
+        let (config, root) = crate::lease::tests::local_config("tried");
+        let mut head = crate::lease::tests::put_head(&config).await;
+        // No manifest is stored: a look at the history fails.
+        head.content = Some(ContentPointer {
+            publication_id: "pub-50".into(),
+            sequence: 50,
+            lance_version: 50,
+            manifest: "publications/pub-50.json".into(),
+            committed_at: fyrr_core::clock::now(),
+        });
+        for waits in [false, true] {
+            let (writes, mut queue) = Queue::new();
+            let (failed, answer) = write(&config, &head.incarnation);
+            let tried = Tried {
+                sequence: 2,
+                lease: crate::lease::new_lease(None, fyrr_core::clock::now(), TURN, b"x").unwrap(),
+                writes: vec![failed.envelope.envelope_id.clone()],
+                refused: Vec::new(),
+            };
+            queue.tried.insert(config.namespace.name.clone(), tried);
+            assert!(writes.send(failed).is_ok());
+            let kept = waits.then_some(answer);
+            let (mut next, _answer) = write(&config, &head.incarnation);
+            next.envelope.envelope_id = format!("env-{}", "1".repeat(32));
+            assert!(writes.send(next).is_ok());
+            queue.take_in();
+            let mut begun = Vec::new();
+            let group = group(&config, &head, false, &mut queue, &mut begun).await;
+            assert_eq!(group.map(|group| group.len()).ok(), (!waits).then_some(1));
+            assert_eq!(queue.tried.is_empty(), !waits);
+            drop(kept);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A lease that another holds is asked for while the committer does nothing for

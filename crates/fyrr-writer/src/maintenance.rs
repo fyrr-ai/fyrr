@@ -363,7 +363,7 @@ async fn command_recover(
     drained: &mut commit::Drained,
 ) -> Result<ServingHead> {
     commit::drain_authorization(config, lease, drained).await?;
-    commit::commit_one(config, false, lease, Vec::new()).await?;
+    commit::commit_one(config, false, lease, Vec::new(), &mut Vec::new()).await?;
     lease.head().await
 }
 
@@ -424,7 +424,7 @@ async fn restore_held(
         .await
         .map_err(|_| WriterError::RestoreHorizonExpired)?;
     // Recover an unpublished native suffix, so the restore follows the head.
-    let (recovered, _) = commit::commit_one(config, false, lease, Vec::new()).await?;
+    let recovered = commit::commit_one(config, false, lease, Vec::new(), &mut Vec::new()).await?;
     let head = lease.head().await?;
     let mut work = lineage(lease, &head);
     commit::native_step(lease, dataset.restore(), WriterError::RestoreCommitFailed).await?;
