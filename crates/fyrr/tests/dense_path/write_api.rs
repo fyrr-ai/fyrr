@@ -1630,6 +1630,45 @@ async fn identity_write_api_answers_a_damaged_head_as_a_server_error_on_storage(
         }
         std::fs::write(damaged, stored).unwrap();
     }
+    // What a newer release wrote is not this writer's to write.
+    let newer = json!({"error": "newer_release_required"});
+    let pointer = |name: &str| storage(&config).join(served[name]["object"].as_str().unwrap());
+    let identity = pointer("identity");
+    let manifest = storage(&config).join(served["content"]["manifest"].as_str().unwrap());
+    for document in [&head, &policy, &identity, &manifest] {
+        let stored = std::fs::read(document).unwrap();
+        let mut written: Value = serde_json::from_slice(&stored).unwrap();
+        let version = written["schema_version"].as_str().unwrap();
+        written["schema_version"] = version.replace('.', ".9").into();
+        let bytes = serde_json::to_vec_pretty(&written).unwrap();
+        std::fs::write(document, &bytes).unwrap();
+        let mut answers = Vec::new();
+        let mut pointed = served.clone();
+        for (field, named) in [("policy", &policy), ("identity", &identity)] {
+            if document == named {
+                pointed[field]["digest"] = fyrr_core::limits::digest(&bytes).into();
+            }
+        }
+        if document == &head {
+            answers.push(writer.deleted(ADMIN_KEY, name).await);
+        } else {
+            std::fs::write(&head, serde_json::to_vec_pretty(&pointed).unwrap()).unwrap();
+        }
+        // Not kept waiting until it gives up.
+        let posted = writer.post(WRITE_KEY, name, &rows);
+        let posted = tokio::time::timeout(std::time::Duration::from_secs(30), posted).await;
+        answers.push(posted.expect("the write is answered"));
+        if document == &head || document == &policy {
+            answers.push(writer.post(WRITE_KEY, name, &schema).await);
+            answers.push(writer.frozen(ADMIN_KEY, name, true).await);
+        }
+        for answer in answers {
+            assert_eq!(answer, (503, newer.clone()), "{}", document.display());
+        }
+        assert_eq!(std::fs::read(document).unwrap(), bytes);
+        std::fs::write(document, stored).unwrap();
+    }
+    std::fs::write(&head, serde_json::to_vec_pretty(&served).unwrap()).unwrap();
     // What the request holds stays its fault.
     let unknown = json!({"settings": {"attributs": {}}});
     assert_eq!(

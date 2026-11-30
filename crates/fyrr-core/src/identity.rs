@@ -8,10 +8,10 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::{ApiKeyRole, is_namespace_prefix};
-use crate::limits::{check_digest, check_id};
+use crate::limits::check_id;
 use crate::version::{Contract, SchemaVersion};
 
 /// The identity artifact contract version written by this build.
@@ -32,8 +32,19 @@ pub struct IdentityArtifact {
     /// raw token); principals refer to them by index.
     pub tokens: Vec<String>,
     pub principals: Vec<Principal>,
-    /// The immutable inputs this generation was built from.
-    pub inputs: Vec<IdentityInput>,
+    /// Whether it holds a published directory read. A reader configured with a
+    /// directory provider serves no other identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directory: bool,
+    /// What the writer built it from. Readers do not look at it: only the writer
+    /// refuses an identity without it, or with a form of it that it does not know.
+    #[serde(
+        default,
+        deserialize_with = "known_inputs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub inputs: Option<Vec<IdentityInput>>,
     /// Hashed issuer/subject bindings; never taken from unverified token claims.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subjects: Vec<SubjectBinding>,
@@ -69,7 +80,7 @@ pub struct SubjectBinding {
 }
 
 /// One input snapshot of the build.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityInput {
     /// `source` (a connector principal snapshot) or `directory`.
     pub kind: IdentityInputKind,
@@ -81,8 +92,16 @@ pub struct IdentityInput {
     pub read_at: DateTime<Utc>,
 }
 
+/// The inputs, or none when this build does not know their form.
+fn known_inputs<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<IdentityInput>>, D::Error> {
+    let inputs = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(inputs).ok())
+}
+
 /// The origin of an identity input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentityInputKind {
     Source,
@@ -153,9 +172,6 @@ impl Contract for IdentityArtifact {
             {
                 return Err("principal group membership invalid".into());
             }
-        }
-        for input in &self.inputs {
-            check_digest("inputs[].digest", &input.digest)?;
         }
         Ok(())
     }

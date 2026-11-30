@@ -57,7 +57,7 @@ pub(crate) async fn write_manifest(
     carry: Option<&AttributeIndexes>,
 ) -> Result<ContentManifest> {
     let (store, root) = namespace_store(config)?;
-    let previous_manifest = previous_manifest(store.as_ref(), &root, head).await?;
+    let previous_manifest = rewritable_manifest(store.as_ref(), &root, head).await?;
     let actual = dataset.load_indices().await?;
     let fragment_rows: std::collections::HashMap<u32, u64> = dataset
         .manifest()
@@ -217,8 +217,7 @@ pub(crate) async fn write_manifest(
         )[7..39]
     );
     if acl_changed {
-        let mut policy: PolicyArtifact =
-            fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+        let mut policy = rewritable_policy(store.as_ref(), &root, head).await?;
         policy.generation = head
             .policy
             .generation
@@ -303,6 +302,19 @@ pub(crate) async fn write_manifest(
         committed_at: manifest.committed_at,
     });
     head.updated_at = fyrr_core::clock::now();
+    Ok(manifest)
+}
+
+/// [`previous_manifest`], whose next one this build writes.
+pub(crate) async fn rewritable_manifest(
+    store: &dyn ObjectStore,
+    root: &Path,
+    head: &ServingHead,
+) -> Result<Option<ContentManifest>> {
+    let manifest = previous_manifest(store, root, head).await?;
+    if let Some(manifest) = &manifest {
+        crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
+    }
     Ok(manifest)
 }
 

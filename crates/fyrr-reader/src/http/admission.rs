@@ -355,6 +355,28 @@ mod tests {
         );
     }
 
+    /// A reader with a directory serves an identity that is marked to hold a read of
+    /// it, whatever the writer records of its inputs.
+    #[tokio::test]
+    async fn the_directory_marker_admits_and_the_inputs_do_not() {
+        let mut test = Fixture::new().await;
+        test.config.identity.directory.provider = fyrr_core::config::DirectoryProvider::Scim;
+        for (directory, inputs) in [
+            (true, test.identity.inputs.clone()),
+            (true, None),
+            (false, test.identity.inputs.clone()),
+            (false, None),
+        ] {
+            test.identity.directory = directory;
+            test.identity.inputs = inputs;
+            test.identity.generation += 1;
+            test.publish_identity().await;
+            let refused = test.authorize().await.err();
+            let expected = (!directory).then_some(ReaderError::AuthorizationUnavailable);
+            assert_eq!(refused, expected);
+        }
+    }
+
     #[tokio::test]
     async fn published_api_keys_decide_roles_namespaces_and_age() {
         let mut test = Fixture::new().await;

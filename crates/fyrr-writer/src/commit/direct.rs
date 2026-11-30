@@ -302,8 +302,8 @@ fn answer(begun: &mut Vec<Write>, outcome: &Outcome) {
 /// group by group, and answers them, with those that come meanwhile until the
 /// turn of the process ends: after one group when it is to go to another namespace.
 /// When a publication fails, or another holds the lease, what is not published
-/// stays in `queue` and is tried again until its requests give up. The caller ends
-/// the turn.
+/// stays in `queue` and is tried again until its requests give up, unless only a
+/// newer release can publish it. The caller ends the turn.
 pub(crate) async fn direct(config: &Config, queue: &mut Queue, stop: &AtomicBool) -> Result<Tick> {
     let name = &config.namespace.name;
     let asked = match queue.asked.remove(name) {
@@ -359,6 +359,18 @@ pub(crate) async fn direct(config: &Config, queue: &mut Queue, stop: &AtomicBool
             }
         }
         queue.waiting.splice(..0, begun);
+        if error == WriterError::NewerReleaseRequired {
+            queue.tried.remove(name);
+            while let Some(at) = queue.first(name) {
+                let write = queue.waiting.remove(at);
+                // The head of an earlier try may hold one that is still taken.
+                let refusal = match write.taken.load(Ordering::Acquire) {
+                    true => ApiError(503, "outcome_unknown"),
+                    false => error.into(),
+                };
+                write.answer(Err(refusal));
+            }
+        }
         if error == WriterError::StorageUnavailable
             && let Ok(None) = fyrr_reader::storage::optional_head(config).await
         {
@@ -387,8 +399,7 @@ async fn publish_groups(
     let (store, root) = namespace_store(config)?;
     let head = lease.head().await?;
     // The namespace as it is now, which decides whatever the requests saw.
-    let policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy = rewritable_policy(store.as_ref(), &root, &head).await?;
     let config = &config
         .with_settings(&policy.settings)
         .ok_or(WriterError::ConfigurationInvalid)?;
@@ -668,6 +679,41 @@ pub(crate) mod tests {
         );
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(refusal(&head.incarnation).await, (409, "namespace_changed"));
+    }
+
+    /// What only a newer release can publish is answered at once, and a write that an
+    /// earlier try may have published keeps its rows.
+    #[tokio::test]
+    async fn a_write_over_a_head_of_a_newer_minor_does_not_wait() {
+        let (config, root) = crate::lease::tests::local_config("newer");
+        let mut head = crate::lease::tests::put_head(&config).await;
+        head.schema_version.minor += 1;
+        let (store, ns) = namespace_store(&config).unwrap();
+        store
+            .put(&ns.join("head.json"), write_contract(&head).into())
+            .await
+            .unwrap();
+        let (writes, mut queue) = Queue::new();
+        let mut answers = Vec::new();
+        for taken in [false, true] {
+            let (write, answer) = write(&config, &head.incarnation);
+            write.taken.store(taken, Ordering::Release);
+            assert!(writes.send(write).is_ok());
+            answers.push(answer);
+        }
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            direct(&config, &mut queue, &stop).await.err(),
+            Some(WriterError::NewerReleaseRequired)
+        );
+        for (mut answer, code) in answers
+            .into_iter()
+            .zip(["newer_release_required", "outcome_unknown"])
+        {
+            let ApiError(status, answered) = answer.try_recv().unwrap().unwrap_err();
+            assert_eq!((status, answered), (503, code));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A try that failed is looked up only for a write of it that still waits: it is

@@ -1,5 +1,5 @@
 //! Per-source/per-kind cursor CAS: the lease fences cursor writes, not content publication.
-use crate::lease::{cas_put, new_lease, version_of};
+use crate::lease::{cas_put, new_lease, rewritten, version_of};
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::connector::{CursorState, SyncKind};
@@ -234,6 +234,7 @@ impl CursorLease {
                 }
             };
         let created = matches!(mode, PutMode::Create);
+        state.schema_version = rewritten::<CursorState>(state.schema_version)?;
         let now = fyrr_core::clock::now();
         if state.lease.as_ref().is_some_and(|l| l.expires_at > now) {
             return Err(WriterError::SyncBusy);
@@ -245,7 +246,6 @@ impl CursorLease {
             ttl,
             format!("{source}:{}:{}:{now}", kind.as_str(), std::process::id()).as_bytes(),
         )?);
-        state.schema_version = fyrr_core::connector::CURSOR_CONTRACT_VERSION;
         let result = cas_put(store.as_ref(), &path, &state, mode)
             .await
             .map_err(|e| match e {
@@ -300,7 +300,6 @@ impl CursorLease {
         if !self.live(&held) {
             return Err(WriterError::SyncLeaseLost);
         }
-        state.schema_version = fyrr_core::connector::CURSOR_CONTRACT_VERSION;
         state.lease = held.0.lease.clone();
         state
             .lease

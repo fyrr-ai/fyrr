@@ -1735,6 +1735,7 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
     let member = identity
         .inputs
         .iter()
+        .flatten()
         .find(|i| {
             i.kind == fyrr_core::identity::IdentityInputKind::Source
                 && !i.id.starts_with("permissions:")

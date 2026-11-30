@@ -1,4 +1,4 @@
-use super::publication::previous_manifest;
+use super::publication::rewritable_manifest;
 use super::*;
 use fyrr_core::attributes::{AttributeIndexes, AttributeType, stale_analyzers};
 use fyrr_core::identity::{IdentityInput, IdentityInputKind};
@@ -35,11 +35,10 @@ pub(crate) async fn commit_one(
     if head.namespace != config.namespace.name {
         return Err(WriterError::PublicationNamespaceInvalid);
     }
-    let previous_manifest = previous_manifest(store.as_ref(), &root, &head).await?;
+    let previous_manifest = rewritable_manifest(store.as_ref(), &root, &head).await?;
     let resolved = resolved(config, &head).await?;
     let markers = RejectionFences::new(resolved.open_rejections());
-    let current_policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let current_policy = rewritable_policy(store.as_ref(), &root, &head).await?;
     // The namespace's settings change only by a schema request: a configuration
     // that does not carry the ones the policy holds now judges no batch, rather
     // than rejecting it for good.
@@ -565,7 +564,7 @@ async fn next_identity(
     let configured = configured_identity(config, identity_generation)?;
     let mut next_identity = crate::membership::build(
         config,
-        &current_identity,
+        crate::membership::inputs(&current_identity)?,
         policy,
         envelopes,
         configured,
@@ -677,7 +676,7 @@ pub(crate) async fn idle(
             config,
             head,
             policy,
-            &identity.inputs,
+            crate::membership::inputs(&identity)?,
             &pending_of(config, head, Some(policy), None).await?,
         )
         .await?

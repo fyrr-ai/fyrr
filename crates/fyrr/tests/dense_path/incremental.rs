@@ -3548,6 +3548,7 @@ async fn incremental_bounded_member_groups_reach_the_newest_snapshot_before_firs
         let input = identity
             .inputs
             .iter()
+            .flatten()
             .find(|i| i.id == "incremental")
             .unwrap();
         let snapshot = snapshots
@@ -3828,6 +3829,7 @@ async fn incremental_empty_content_and_permissions_keep_no_members_snapshot_back
             identity
                 .inputs
                 .iter()
+                .flatten()
                 .any(|i| i.id == "incremental" && i.read_at == newest),
         );
     }
@@ -4907,6 +4909,7 @@ async fn incremental_a_permission_envelope_refused_in_the_first_publication_publ
         !identity
             .inputs
             .iter()
+            .flatten()
             .any(|input| input.id == "permissions:incremental"),
         "none of its container grants was published"
     );
@@ -4998,7 +5001,12 @@ async fn identity_inputs_of(config: &Path) -> Vec<String> {
     )
     .await
     .unwrap();
-    identity.inputs.into_iter().map(|input| input.id).collect()
+    identity
+        .inputs
+        .into_iter()
+        .flatten()
+        .map(|input| input.id)
+        .collect()
 }
 
 /// Readers that, as the row of `a` states them, are over the bytes of a group.
@@ -7230,7 +7238,11 @@ impl Run {
             fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.identity)
                 .await
                 .unwrap();
-        let input = identity.inputs.iter().find(|i| i.id == "incremental")?;
+        let input = identity
+            .inputs
+            .iter()
+            .flatten()
+            .find(|i| i.id == "incremental")?;
         let batch: fyrr_core::connector::ConnectorBatch = fyrr_writer::secrets::read(
             &loaded.config,
             store.as_ref(),

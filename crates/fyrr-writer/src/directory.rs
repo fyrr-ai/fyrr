@@ -184,8 +184,8 @@ pub async fn publish_held(
         return Err(WriterError::DirectorySnapshotInvalid);
     }
     let hash = digest(&bytes);
-    if let Some(prior) = current
-        .inputs
+    let mut inputs = crate::membership::inputs(&current)?.to_vec();
+    if let Some(prior) = inputs
         .iter()
         .find(|i| i.kind == IdentityInputKind::Directory)
         && (snapshot.built_at < prior.read_at
@@ -202,11 +202,8 @@ pub async fn publish_held(
         snapshot,
     )
     .await?;
-    let mut inputs = current.clone();
-    inputs
-        .inputs
-        .retain(|i| i.kind != IdentityInputKind::Directory);
-    inputs.inputs.push(IdentityInput {
+    inputs.retain(|i| i.kind != IdentityInputKind::Directory);
+    inputs.push(IdentityInput {
         kind: IdentityInputKind::Directory,
         id: snapshot.provider.clone(),
         object,

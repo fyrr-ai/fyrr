@@ -99,7 +99,7 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
 async fn mark(config: &Config, lease: &LeaseGuard, source: &str, purged: bool) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let head = lease.head().await?;
-    let mut policy: PolicyArtifact = artifact(store.as_ref(), &root, &head.policy).await?;
+    let mut policy = commit::rewritable_policy(store.as_ref(), &root, &head).await?;
     let known = policy.retired_sources.contains_key(source);
     if !known && policy.retired_sources.len() >= MAX_RETIRED_SOURCES {
         return Err(WriterError::RetiredSourcesFull);

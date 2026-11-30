@@ -175,7 +175,8 @@ impl ApiError {
             Json(json!({ "error": self.1 })),
         )
             .into_response();
-        if self.0 == 503 {
+        // A retry of the latter meets the same writer.
+        if self.0 == 503 && self.1 != "newer_release_required" {
             reply
                 .headers_mut()
                 .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
@@ -205,6 +206,7 @@ impl From<WriterError> for ApiError {
             WriterError::SyncBusy => Self(503, "busy"),
             WriterError::NamespaceLayoutOld => Self(409, "namespace_layout_old"),
             WriterError::StorageRootOld => Self(409, "storage_root_old"),
+            WriterError::NewerReleaseRequired => Self(503, "newer_release_required"),
             _ => Self(503, "unavailable"),
         }
     }

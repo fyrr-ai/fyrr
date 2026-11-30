@@ -1046,3 +1046,222 @@ fn coordination_status_bounded_backlog_on_storage() {
         assert_eq!(actual[field], expected[field], "status field {field}");
     }
 }
+
+/// What a newer release wrote is not written by this build, which would drop the
+/// fields it does not know: not by an idle committer, not by one that takes over
+/// its expired lease with work to commit, and not by any other command. Readers go
+/// on, and the build that knows the fields finds them as it left them.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_local_storage() {
+    let (config, root) = setup_sized(Backend::Local, 4);
+    success(&config, &["writer", "namespace", "create"]);
+    success(&config, &["writer", "keys"]);
+    worker_sync(&config, &["allowed"]);
+    success(&config, &["writer", "commit"]);
+    let storage = namespace_copy::storage_of(&config);
+    let namespace = storage.join("namespaces/dense-fixture");
+    let backup = namespace_copy::elsewhere(&config, "newer", None);
+    let read = |path: &Path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap());
+    // A newer minor of `current`, with a field that this build does not know. The
+    // file is overwritten in place: the store keeps the version tag it carries.
+    let newer = |path: &Path, current: &Value| {
+        let mut document = current.clone();
+        let (major, minor) = current["schema_version"]
+            .as_str()
+            .unwrap()
+            .split_once('.')
+            .unwrap();
+        let minor: u16 = minor.parse().unwrap();
+        document["schema_version"] = format!("{major}.{}", minor + 1).into();
+        document["of_a_newer_release"] = json!({"kept": true});
+        let bytes = serde_json::to_vec_pretty(&document).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+        bytes
+    };
+    let objects = || -> std::collections::BTreeMap<_, _> {
+        let mut files = Vec::new();
+        namespace_copy::walk(&namespace, &mut files);
+        files
+            .into_iter()
+            .map(|file| (file.clone(), std::fs::read(file).unwrap()))
+            .collect()
+    };
+    let refused = |args: &[&str]| {
+        let output = run(&config, args);
+        assert!(!output.status.success(), "{args:?}");
+        let report = report(&output);
+        assert!(
+            report.contains("newer_release_required"),
+            "{args:?}: {report}"
+        );
+    };
+    let to = backup.to_str().unwrap().to_owned();
+    let copied = ["writer", "namespace", "copy", "--to-config", &to];
+    let frozen = ["writer", "namespace", "read-only", "true"];
+    let searched = || {
+        let found = success(&config, &["reader", "search", "fixture query"]);
+        assert!(!found["hits"].as_array().unwrap().is_empty(), "{found}");
+    };
+
+    let head_path = namespace.join("head.json");
+    let head = read(&head_path).unwrap();
+    // Idle, while the lease of the newer release is live and once it has expired,
+    // and then with a source to commit.
+    let now = fyrr_core::clock::now();
+    for (expires_at, pending) in [
+        (now + chrono::TimeDelta::hours(1), false),
+        (now - chrono::TimeDelta::hours(1), false),
+        (now - chrono::TimeDelta::hours(1), true),
+    ] {
+        if pending {
+            std::fs::write(&head_path, serde_json::to_vec_pretty(&head).unwrap()).unwrap();
+            worker_sync(&config, &["denied"]);
+        }
+        let mut leased = head.clone();
+        leased["lease"] = json!({
+            "holder": format!("holder-{}", "0".repeat(32)),
+            "epoch": 7,
+            "expires_at": expires_at,
+        });
+        newer(&head_path, &leased);
+        let before = objects();
+        for args in [
+            &["writer", "commit"][..],
+            &["writer", "maintain"],
+            &frozen,
+            &copied,
+            &["writer", "source", "retire", "allowed"],
+            &[
+                "writer",
+                "namespace",
+                "delete",
+                "--delete-data",
+                "dense-fixture",
+            ],
+        ] {
+            refused(args);
+            assert!(objects() == before, "{args:?} wrote");
+        }
+        success(&config, &["writer", "status"]);
+        success(&config, &["writer", "namespace", "delete"]);
+        searched();
+    }
+
+    // Documents of the head that this build writes. The lease is a field of it.
+    for pointer in ["policy", "identity"] {
+        let path = namespace.join(head[pointer]["object"].as_str().unwrap());
+        let current = std::fs::read(&path).unwrap();
+        let bytes = newer(&path, &read(&path).unwrap());
+        let mut pointed = head.clone();
+        pointed[pointer]["digest"] = fyrr_core::limits::digest(&bytes).into();
+        let pointed = serde_json::to_vec_pretty(&pointed).unwrap();
+        std::fs::write(&head_path, &pointed).unwrap();
+        let mut before = objects();
+        refused(&["writer", "commit"]);
+        refused(&copied);
+        assert!(objects() == before, "{pointer}: the committer wrote");
+        refused(&["writer", "maintain"]);
+        if pointer == "policy" {
+            refused(&frozen);
+            refused(&["writer", "source", "retire", "allowed"]);
+        }
+        let mut after = objects();
+        let leased: Value = serde_json::from_slice(&after.remove(&head_path).unwrap()).unwrap();
+        before.remove(&head_path);
+        assert!(
+            after == before,
+            "{pointer}: more than the lease was written"
+        );
+        assert_eq!(leased[pointer]["digest"], fyrr_core::limits::digest(&bytes));
+        searched();
+        success(&config, &["writer", "status"]);
+        std::fs::write(&path, current).unwrap();
+    }
+    // An identity of this minor whose inputs are gone, or of a kind this build does
+    // not know: readers need none of them, and the writer builds no next identity
+    // from what is left.
+    let identity_path = namespace.join(head["identity"]["object"].as_str().unwrap());
+    let current = std::fs::read(&identity_path).unwrap();
+    let input =
+        json!({"kind": "elsewhere", "id": "x", "object": "x", "digest": "x", "read_at": now});
+    for inputs in [None, Some(json!([input]))] {
+        let mut identity = read(&identity_path).unwrap();
+        match inputs {
+            Some(inputs) => identity["inputs"] = inputs,
+            None => drop(identity.as_object_mut().unwrap().remove("inputs")),
+        }
+        let bytes = serde_json::to_vec_pretty(&identity).unwrap();
+        std::fs::write(&identity_path, &bytes).unwrap();
+        // The digest in the head still tells an artifact that was damaged.
+        std::fs::write(&head_path, serde_json::to_vec_pretty(&head).unwrap()).unwrap();
+        let damaged = run(&config, &["reader", "search", "fixture query"]);
+        assert!(!damaged.status.success());
+        assert!(report(&damaged).contains("authorization_unavailable"));
+        let mut pointed = head.clone();
+        pointed["identity"]["digest"] = fyrr_core::limits::digest(&bytes).into();
+        std::fs::write(&head_path, serde_json::to_vec_pretty(&pointed).unwrap()).unwrap();
+        searched();
+        let before = objects();
+        refused(&["writer", "commit"]);
+        refused(&copied);
+        assert!(objects() == before);
+        refused(&["writer", "maintain"]);
+        assert_eq!(objects().len(), before.len(), "maintenance deleted");
+    }
+    std::fs::write(&identity_path, current).unwrap();
+    std::fs::write(&head_path, serde_json::to_vec_pretty(&head).unwrap()).unwrap();
+    let manifest_path = namespace.join(head["content"]["manifest"].as_str().unwrap());
+    let manifest = std::fs::read(&manifest_path).unwrap();
+    newer(&manifest_path, &read(&manifest_path).unwrap());
+    let publications = |objects: std::collections::BTreeMap<PathBuf, Vec<u8>>| -> Vec<_> {
+        let of = |path: &PathBuf| path.starts_with(namespace.join("publications"));
+        objects.into_iter().filter(|(path, _)| of(path)).collect()
+    };
+    let before = publications(objects());
+    for args in [&["writer", "commit"][..], &["writer", "maintain"], &copied] {
+        refused(args);
+    }
+    success(&config, &["writer", "status"]);
+    assert!(publications(objects()) == before);
+    searched();
+    std::fs::write(&manifest_path, manifest).unwrap();
+
+    // The cursor and its lease, and the keys of the deployment, at any version.
+    let cursor_path = namespace.join("cursors/allowed-content.json");
+    let cursor = std::fs::read(&cursor_path).unwrap();
+    let bytes = newer(&cursor_path, &read(&cursor_path).unwrap());
+    refused(&["writer", "sync", "allowed"]);
+    refused(&copied);
+    assert_eq!(std::fs::read(&cursor_path).unwrap(), bytes);
+    std::fs::write(&cursor_path, cursor).unwrap();
+    let keys_path = storage.join("api-keys.json");
+    let mut keys = read(&keys_path).unwrap();
+    for version in [None, Some("9.0")] {
+        if let Some(version) = version {
+            keys["schema_version"] = version.into();
+        }
+        let bytes = newer(&keys_path, &keys);
+        refused(&["writer", "keys"]);
+        assert_eq!(std::fs::read(&keys_path).unwrap(), bytes);
+    }
+    let credential = ["writer", "credential", "--name", "c", "--from-env"];
+    let credential = |variable| [&credential[..], &[variable]].concat();
+    success(&config, &credential("FYRR_TEST_SECRET"));
+    let sealed = std::fs::read_dir(namespace.join("credentials")).unwrap();
+    let sealed = sealed.map(|file| file.unwrap().path()).next().unwrap();
+    let bytes = newer(&sealed, &read(&sealed).unwrap());
+    refused(&credential("FYRR_TEST_ENCRYPTION_KEY"));
+    assert_eq!(std::fs::read(&sealed).unwrap(), bytes);
+    // Damaged keys are still replaced.
+    std::fs::write(&keys_path, "{").unwrap();
+    assert_eq!(success(&config, &["writer", "keys"])["changed"], true);
+
+    // Nothing of it stands in the way of this build's own documents.
+    worker_sync(&config, &["allowed"]);
+    success(&config, &["writer", "commit"]);
+    assert_eq!(success(&config, &frozen)["changed"], true);
+    let (_, published) = publication(&config).await;
+    assert!(published.sequence > 1);
+    drop(root);
+}

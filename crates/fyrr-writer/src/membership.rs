@@ -1,4 +1,5 @@
 //! Immutable membership/container inputs, referenced by the published identity generation.
+use crate::lease::rewritten;
 use crate::{Result, WriterError};
 use fyrr_core::config::{
     ApiKeyConfig, ApiKeyRole, Config, ProcessEnvironment, is_api_key_secret, prefix_allows,
@@ -17,20 +18,28 @@ use fyrr_reader::storage::{
 use object_store::{ObjectStore, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The inputs of an identity that the next one is built from: without all of them
+/// it would lose grants, and maintenance would delete what they name.
+pub(crate) fn inputs(identity: &IdentityArtifact) -> Result<&[IdentityInput]> {
+    rewritten::<IdentityArtifact>(identity.schema_version)?;
+    let inputs = identity.inputs.as_deref();
+    inputs.ok_or(WriterError::NewerReleaseRequired)
+}
+
 /// `epoch` is that of the namespace lease the caller holds, which is in the keys
 /// of the objects written here: the epoch grows with every holder, so a delete
 /// that an older one sent cannot hit them, whenever it lands. The identity's own
 /// generation does not: a change of the inputs alone leaves it where it is.
 pub async fn build(
     config: &Config,
-    current: &IdentityArtifact,
+    inputs: &[IdentityInput],
     policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
     mut configured: IdentityArtifact,
     epoch: u64,
 ) -> Result<IdentityArtifact> {
     let (store, root) = namespace_store(config)?;
-    let mut inputs = current.inputs.clone();
+    let mut inputs = inputs.to_vec();
     // A retired source's principal snapshot is no identity input.
     inputs.retain(|input| {
         input.kind != IdentityInputKind::Source || !policy.retired_sources.contains_key(&input.id)
@@ -157,7 +166,8 @@ pub async fn build(
                     .collect(),
             })
             .collect();
-    configured.inputs = inputs;
+    configured.directory = directory.is_some();
+    configured.inputs = Some(inputs);
     Ok(configured)
 }
 
@@ -277,6 +287,7 @@ async fn permission_input(
             &object_store::path::Path::from(format!("{root}/{}", old.object)),
         )
         .await?;
+        rewritten::<PreparedEnvelope>(prior.schema_version)?;
         if let EnvelopePayload::Permissions(p) = prior.payload {
             for g in p.container_grants {
                 grants.insert(g.container_id.clone(), g);
@@ -287,6 +298,7 @@ async fn permission_input(
         grants.insert(grant.container_id.clone(), grant.clone());
     }
     let mut snapshot = envelope.clone();
+    snapshot.schema_version = rewritten::<PreparedEnvelope>(snapshot.schema_version)?;
     let EnvelopePayload::Permissions(p) = &mut snapshot.payload else {
         unreachable!()
     };
@@ -323,6 +335,7 @@ async fn read_directory(
             &object_store::path::Path::from(format!("{root}/{}", input.object)),
         )
         .await?;
+        rewritten::<fyrr_core::directory::DirectorySnapshot>(snapshot.schema_version)?;
         if digest(&write_contract(&snapshot)) != input.digest
             || snapshot.namespace != config.namespace.name
             || snapshot.hashing != *hashing
@@ -518,6 +531,7 @@ async fn container_grants(
             &object_store::path::Path::from(format!("{root}/{}", input.object)),
         )
         .await?;
+        rewritten::<PreparedEnvelope>(snapshot.schema_version)?;
         if digest(&write_contract(&snapshot)) != input.digest {
             return Err(WriterError::PermissionSnapshotInvalid);
         }
@@ -552,8 +566,7 @@ pub(crate) async fn published_members_equal(
     let (store, root) = namespace_store(config)?;
     let identity: IdentityArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.identity).await?;
-    let Some(input) = identity
-        .inputs
+    let Some(input) = inputs(&identity)?
         .iter()
         .find(|i| i.kind == IdentityInputKind::Source && i.id == source)
     else {
@@ -617,7 +630,7 @@ pub(crate) async fn published_container_grants(
     let identity: IdentityArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.identity).await?;
     let id = format!("permissions:{source}");
-    let Some(input) = identity.inputs.iter().find(|i| i.id == id) else {
+    let Some(input) = inputs(&identity)?.iter().find(|i| i.id == id) else {
         return Ok(BTreeMap::new());
     };
     let snapshot: PreparedEnvelope = fyrr_reader::storage::read_contract(
@@ -640,4 +653,39 @@ pub(crate) async fn published_container_grants(
             (grant.container_id.clone(), grant)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Container grants are stored as an envelope that replaces the one before it:
+    /// neither of a newer minor loses the fields this build does not know.
+    #[tokio::test]
+    async fn grants_of_a_newer_minor_are_not_written_again() {
+        let store = object_store::memory::InMemory::new();
+        let root = Path::from("namespace");
+        let envelope: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/prepared-envelope/permissions.json"
+        ))
+        .unwrap();
+        let EnvelopePayload::Permissions(payload) = &envelope.payload else {
+            unreachable!()
+        };
+        let mut newer = envelope.clone();
+        newer.schema_version.minor += 1;
+        let (store, root) = (&store, &root);
+        let build = async |envelope: &PreparedEnvelope, inputs: &[IdentityInput], epoch| {
+            permission_input(store, root, envelope, payload, inputs, epoch).await
+        };
+        let error = Some(WriterError::NewerReleaseRequired);
+        assert_eq!(build(&newer, &[], 1).await.err(), error);
+        let mut held = build(&envelope, &[], 1).await.unwrap();
+        build(&envelope, &[held.clone()], 2).await.unwrap();
+        let pointer = crate::prepare::put_generation(store, root, "grants", 3, &newer)
+            .await
+            .unwrap();
+        held.object = pointer.object;
+        assert_eq!(build(&envelope, &[held], 4).await.err(), error);
+    }
 }

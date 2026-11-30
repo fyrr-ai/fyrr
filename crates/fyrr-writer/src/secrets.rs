@@ -85,14 +85,15 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
     Ok(plaintext.to_vec())
 }
-pub async fn read_bytes(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<Vec<u8>> {
+async fn sealed(store: &dyn ObjectStore, path: &Path) -> Result<EncryptedSecret> {
     let object = store.get(path).await?;
     if object.meta.size > 34 * 1024 * 1024 {
         return Err(WriterError::EncryptedInputInvalid);
     }
-    let envelope = parse_contract::<EncryptedSecret>(&object.bytes().await?)
-        .map_err(|_| WriterError::EncryptedInputInvalid)?;
-    open(config, path, &envelope)
+    parse_contract(&object.bytes().await?).map_err(|_| WriterError::EncryptedInputInvalid)
+}
+pub async fn read_bytes(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<Vec<u8>> {
+    open(config, path, &sealed(store, path).await?)
 }
 /// Decryption does not replace the existing version and semantic contract checks.
 pub async fn read<T: Contract>(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<T> {
@@ -160,9 +161,9 @@ pub async fn credential_put(config: &Config, name: &str, from: &str) -> Result<s
             // Refuse old envelopes after rotation, even if a fresh source secret is supplied.
             match store.head(&path).await {
                 Ok(_) => {
-                    if read_bytes(config, store.as_ref(), &path).await?
-                        == secret.expose().as_bytes()
-                    {
+                    let held = sealed(store.as_ref(), &path).await?;
+                    crate::lease::rewritten::<EncryptedSecret>(held.schema_version)?;
+                    if open(config, &path, &held)? == secret.expose().as_bytes() {
                         return Ok(serde_json::json!({"stored":true,"changed":false}));
                     }
                 }
