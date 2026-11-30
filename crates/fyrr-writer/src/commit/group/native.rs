@@ -272,9 +272,19 @@ impl<'a> ContentWork<'a> {
                             crate::apply::reconcile(config, ds, envelope, sequence, waiting)
                                 .await?
                         else {
-                            let reason = "listing_rewind_required";
-                            crate::apply::reject(config, envelope, reason, rejected).await?;
-                            applied.retain(|e| e.envelope_id != envelope.envelope_id);
+                            // It is rejected whole: so are its parts of this pass.
+                            let mut refused = Some(envelope);
+                            while let Some(part) = refused {
+                                let reason = "listing_rewind_required";
+                                crate::apply::reject(config, part, reason, rejected).await?;
+                                applied.retain(|e| e.envelope_id != part.envelope_id);
+                                let before = part_before(part);
+                                refused = applied.iter().copied().find(|e| {
+                                    Some(&e.envelope_id) == before
+                                        && matches!(&e.payload,
+                                            EnvelopePayload::Reconcile(p) if !p.last)
+                                });
+                            }
                             continue;
                         };
                         self.acl_changed |= !keys.is_empty();

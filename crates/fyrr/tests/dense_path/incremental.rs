@@ -8103,16 +8103,13 @@ async fn incremental_a_listing_is_rejected_whole_when_one_of_its_parts_is_on_sto
             (end < parts.last().unwrap().1.sequence).then_some(end)
         });
         assert!(before.unwrap() < parts[0].1.sequence, "part {at} over age");
-        // The worker reads again from where the listing started: the cursor of
-        // its first part, in a newer generation, and that listing is applied.
+        // The worker reads the listing again whole, from no cursor, in a newer
+        // generation, and that listing is applied.
         let known = listing_envelopes(&worker).await.len();
         list_a_in_parts(&worker, &root, epoch + 2, 2);
         let replacement: Vec<_> = listing_envelopes(&worker).await.split_off(known);
         assert_eq!(replacement.len(), 2);
-        assert_eq!(
-            replacement[0].1.cursor.start, parts[0].1.cursor.start,
-            "part {at} over age"
-        );
+        assert_eq!(replacement[0].1.cursor.start, None, "part {at} over age");
         assert!(
             replacement[0].1.rejection_generation > parts[0].1.rejection_generation,
             "part {at} over age"

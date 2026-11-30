@@ -35,7 +35,7 @@ pub use copy::copy;
 pub(crate) use direct::{Queue, Write, direct};
 pub(crate) use group::{
     Outcome, VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, change_schema,
-    check_schema_change, commit_one, drop_attribute_indexes,
+    check_schema_change, commit_one, drop_attribute_indexes, part_before,
 };
 pub(crate) use namespace::create_with;
 pub use namespace::namespace_settings;

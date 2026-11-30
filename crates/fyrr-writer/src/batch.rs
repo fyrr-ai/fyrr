@@ -186,6 +186,9 @@ impl BatchChecker {
                 self.stats.members_complete = snapshot.last;
             }
             BatchBody::Listing(listing) => {
+                if batch.cursor.start.is_none() && listing.part > 0 {
+                    return Err("a listing starts at part 0".into());
+                }
                 self.stats.listed_root_ids += listing.root_ids.len() as u64;
                 self.stats.listing_complete = listing.last && listing.complete;
             }
@@ -883,5 +886,9 @@ mod tests {
         assert!(error.contains("only content batches"), "{error}");
         let mut checker = BatchChecker::new("other", SyncKind::Reconcile, limits(), None);
         assert!(checker.check(&listing, None).is_err());
+        let late = listing.replace("\"part\":0", "\"part\":1");
+        let mut checker = BatchChecker::new("src", SyncKind::Reconcile, limits(), None);
+        let error = checker.check(&late, None).expect_err("no part 0");
+        assert!(error.contains("starts at part 0"), "{error}");
     }
 }

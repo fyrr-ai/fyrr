@@ -426,33 +426,26 @@ pub(crate) async fn cleanup_held(
             (path, envelope, state)
         })
         .collect();
-    let mut keep_multipart = BTreeSet::new();
+    // What waits needs the parts before it of its read, and so does the end of an open
+    // listing: its last part is not taken, and none of it is refused.
+    let by_id: BTreeMap<_, _> = (envelopes.iter())
+        .map(|(_, envelope, _)| (envelope.envelope_id.clone(), envelope))
+        .collect();
+    let mut parts = BTreeSet::new();
     for (_, envelope, state) in &envelopes {
-        // A listing is open until its last part is taken, or one of it is refused.
         let id = &envelope.envelope_id;
         let open = matches!(&envelope.payload, EnvelopePayload::Reconcile(p) if !p.last)
             && taken
                 .watermark(&envelope.source_id, envelope.kind)
                 .is_some_and(|end| end.id == *id)
-            && !taken.open_rejections.contains(id);
-        if state.is_some() || open {
-            match &envelope.payload {
-                EnvelopePayload::Reconcile(p) => {
-                    keep_multipart.insert((
-                        envelope.source_id.clone(),
-                        envelope.kind.as_str(),
-                        p.listing_id.clone(),
-                    ));
-                }
-                EnvelopePayload::Members(p) => {
-                    keep_multipart.insert((
-                        envelope.source_id.clone(),
-                        envelope.kind.as_str(),
-                        p.snapshot_id.clone(),
-                    ));
-                }
-                _ => {}
-            }
+            && !taken.open_rejections.contains(id)
+            && !policy.retired_sources.contains_key(&envelope.source_id);
+        let mut part = (state.is_some() || open).then_some(envelope);
+        while let Some(before) = part.and_then(crate::commit::part_before) {
+            part = by_id
+                .get(before)
+                .copied()
+                .filter(|_| parts.insert(before.clone()));
         }
     }
     let mut retired = Vec::new();
@@ -460,27 +453,13 @@ pub(crate) async fn cleanup_held(
         if retired.len() as u64 >= fyrr_reader::storage::group_max_rows() {
             break;
         }
-        let multipart = match &envelope.payload {
-            EnvelopePayload::Reconcile(p) => Some(&p.listing_id),
-            EnvelopePayload::Members(p) => Some(&p.snapshot_id),
-            _ => None,
-        };
         let id = &envelope.envelope_id;
         let end = taken.watermark(&envelope.source_id, envelope.kind);
         let kept = match state {
             Some(state) => state != State::Dead,
             // Of what is taken, the watermark holds the lease generation that a new
             // cursor follows.
-            None => {
-                end.is_some_and(|end| end.id == *id)
-                    || multipart.is_some_and(|multipart| {
-                        keep_multipart.contains(&(
-                            envelope.source_id.clone(),
-                            envelope.kind.as_str(),
-                            multipart.clone(),
-                        ))
-                    })
-            }
+            None => end.is_some_and(|end| end.id == *id) || parts.contains(id),
         };
         if kept
             || crate::maintenance::age(envelope.created_at)

@@ -221,7 +221,10 @@ class Incremental(Connector):
         data = self.data()
         if "record_revisions" in data:
             self.record_revisions(data)
-        for index, part in enumerate(data.get("listing", [])):
+        # A source that resumes from its cursor, the part it yielded last.
+        resumed = data.get("resume") and (cursor or "").startswith(f"{data['epoch']}-")
+        start = int(cursor.rsplit("-", 1)[1]) + 1 if resumed else 0
+        for index, part in list(enumerate(data.get("listing", [])))[start:]:
             yield ListingBatch(
                 listing_id=str(data["epoch"]),
                 part=index,

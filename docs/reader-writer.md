@@ -80,7 +80,8 @@ sync is refused (`content_backpressure`), except `--full`; permissions and membe
 publish. A sync that started below these bounds finishes.
 
 A pending [envelope](architecture.md#terms) older than 3 days is rejected, which forces a
-re-scan; a listing of which a part is applied is finished. The lease of a namespace and
+re-scan; a listing of which a part is applied is finished, unless one of its parts is
+gone, which rejects the rest. The lease of a namespace and
 of a source's cursor expires one minute after its last renewal.
 
 ### `[writer.maintenance]`, `[writer.serve]`
