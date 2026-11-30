@@ -102,7 +102,7 @@ async fn create_new(
     if !u64::from(settings.embedding.dimensions)
         .is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
     {
-        return Err(WriterError::PublicationInvalid);
+        return Err(WriterError::SettingsInvalid);
     }
     let identity = configured_identity(config, 1)?;
     let policy = PolicyArtifact {

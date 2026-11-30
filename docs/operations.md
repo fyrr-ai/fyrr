@@ -435,7 +435,7 @@ of the CLI report the code:
 | `publication_invalid`, or `authorization_unavailable` for a policy or identity | The document is of a newer major, or damaged: for example, a process of the older release still runs after an upgrade. |
 
 The [write API](http-api.md#write-documents) answers the first two codes with
-`409`. The callers of a reader get `storage_unavailable` or
+`409`, and the last row with `503 unavailable`. The callers of a reader get `storage_unavailable` or
 `authorization_unavailable` instead.
 
 At an upgrade:

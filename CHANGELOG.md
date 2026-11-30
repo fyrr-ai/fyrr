@@ -859,6 +859,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `[namespace.write_api]` whose `text_attribute` is `id`, the key of a row, or an
   attribute `id` beside it. Such a namespace was created, and every upsert was
   `400 text_missing`. An existing one is served as before; rename the key in the file.
+- The HTTP API answers a serving head or a policy that is damaged or of a newer major
+  with `503 unavailable` on every write route. `PATCH` and `DELETE` of a namespace
+  answered `400 settings_invalid`.
 - `fyrr reader search` works with `[reader.http]` in the file: it searches as
   `identity.stdio_user`, as `reader serve` without HTTP does. It always ended with
   `authorization_unavailable`.

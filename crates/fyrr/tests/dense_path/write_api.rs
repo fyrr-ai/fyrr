@@ -128,42 +128,52 @@ impl Writer {
     /// committer holds the namespace lease.
     async fn freeze(&self, key: usize, namespace: &str, read_only: bool) -> (u16, Value) {
         for _ in 0..100 {
-            let response = self
-                .client
-                .patch(format!("{}/v1/namespaces/{namespace}", self.base))
-                .bearer_auth(secret(key))
-                .json(&json!({ "read_only": read_only }))
-                .send()
-                .await
-                .unwrap();
-            let status = response.status().as_u16();
-            if status != 503 {
-                return (status, response.json().await.unwrap_or(Value::Null));
+            let answer = self.frozen(key, namespace, read_only).await;
+            if answer.0 != 503 {
+                return answer;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the namespace lease stayed taken");
     }
 
+    async fn frozen(&self, key: usize, namespace: &str, read_only: bool) -> (u16, Value) {
+        let response = self
+            .client
+            .patch(format!("{}/v1/namespaces/{namespace}", self.base))
+            .bearer_auth(secret(key))
+            .json(&json!({ "read_only": read_only }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
     /// `DELETE /v1/namespaces/{namespace}` with the name repeated in the body,
     /// repeated while the committer holds the namespace lease.
     async fn delete(&self, key: usize, namespace: &str) -> (u16, Value) {
         for _ in 0..100 {
-            let response = self
-                .client
-                .delete(format!("{}/v1/namespaces/{namespace}", self.base))
-                .bearer_auth(secret(key))
-                .json(&json!({ "namespace": namespace }))
-                .send()
-                .await
-                .unwrap();
-            let status = response.status().as_u16();
-            if status != 503 {
-                return (status, response.json().await.unwrap_or(Value::Null));
+            let answer = self.deleted(key, namespace).await;
+            if answer.0 != 503 {
+                return answer;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the namespace lease stayed taken");
+    }
+
+    async fn deleted(&self, key: usize, namespace: &str) -> (u16, Value) {
+        let response = self
+            .client
+            .delete(format!("{}/v1/namespaces/{namespace}", self.base))
+            .bearer_auth(secret(key))
+            .json(&json!({ "namespace": namespace }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
     }
 
     pub(super) async fn post(&self, key: usize, namespace: &str, body: &Value) -> (u16, Value) {
@@ -1491,6 +1501,51 @@ async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() 
     assert!(published(&own).await);
     assert_eq!(stored(&own, "root_id = 'd2'").await.num_rows(), 1);
     assert_eq!(stored(&own, "root_id = 'd1'").await.num_rows(), 0);
+}
+
+/// A serving head or a policy that is damaged is the fault of what is stored, not of
+/// the request: every write route answers it as storage that cannot be read.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_answers_a_damaged_head_as_a_server_error_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let writer = Writer::start(&config, &root, address).await;
+    let rows = json!({"upserts": [{"id": "a", "text": "a", "vector": vector(0, 1024)}]});
+    let name = "dense-fixture";
+    assert_eq!(writer.post(WRITE_KEY, name, &rows).await.0, 200);
+    // A head put back holds no lease.
+    held_lease(&config).await.release().await.unwrap();
+    let head = storage(&config).join("head.json");
+    let served: Value = serde_json::from_slice(&std::fs::read(&head).unwrap()).unwrap();
+    let policy = storage(&config).join(served["policy"]["object"].as_str().unwrap());
+    let unavailable = (503, json!({"error": "unavailable"}));
+    let schema = json!({"settings": {"attributes": {"owner": "string"}}});
+    for damaged in [&head, &policy] {
+        let stored = std::fs::read(damaged).unwrap();
+        std::fs::write(damaged, "{}").unwrap();
+        let mut answers = vec![
+            writer.post(WRITE_KEY, name, &rows).await,
+            writer.post(WRITE_KEY, name, &schema).await,
+            writer.frozen(ADMIN_KEY, name, true).await,
+        ];
+        if damaged == &head {
+            // A deletion does not need the policy.
+            answers.push(writer.deleted(ADMIN_KEY, name).await);
+        }
+        for answer in answers {
+            assert_eq!(answer, unavailable, "{}", damaged.display());
+        }
+        std::fs::write(damaged, stored).unwrap();
+    }
+    // What the request holds stays its fault.
+    let unknown = json!({"settings": {"attributs": {}}});
+    assert_eq!(
+        writer.post(WRITE_KEY, name, &unknown).await,
+        (400, json!({"error": "settings_invalid"}))
+    );
+    assert_eq!(writer.post(WRITE_KEY, name, &rows).await.0, 200);
 }
 
 /// A writer service writes a namespace that was deleted and created again at

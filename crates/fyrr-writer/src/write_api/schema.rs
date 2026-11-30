@@ -20,7 +20,7 @@ pub(super) fn laid_over(
     base: &NamespaceSettings,
     request: Option<&Value>,
 ) -> Result<NamespaceSettings, WriterError> {
-    let invalid = WriterError::PublicationInvalid;
+    let invalid = WriterError::SettingsInvalid;
     let mut value = serde_json::to_value(base).map_err(|_| invalid)?;
     if let Some(request) = request {
         // A setting this build does not know is refused, never dropped.
@@ -78,7 +78,7 @@ pub(super) fn changed_schema(
 /// from them.
 fn check_settings(settings: &NamespaceSettings) -> Result<(), WriterError> {
     if settings.validate().is_err() || settings.namespace.row_key_taken().is_some() {
-        return Err(WriterError::PublicationInvalid);
+        return Err(WriterError::SettingsInvalid);
     }
     Ok(())
 }
@@ -192,7 +192,7 @@ pub(super) async fn add_inferred(
         }
         // Another request may have filled the schema meanwhile.
         if next.namespace.attributes.len() > fyrr_core::limits::schema::MAX_ATTRIBUTES {
-            return Err(WriterError::PublicationInvalid);
+            return Err(WriterError::SettingsInvalid);
         }
         Ok(next)
     })

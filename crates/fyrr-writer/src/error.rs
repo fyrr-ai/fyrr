@@ -49,6 +49,7 @@ writer_errors! {
     PreparedRowsInvalid => ("prepared_rows_invalid", true),
     FragmentWriteFailed => ("fragment_write_failed", true),
     ChunkProfileMismatch => ("chunk_profile_mismatch", false),
+    SettingsInvalid => ("settings_invalid", false),
     NamespaceSettingsFixed => ("namespace_settings_fixed", false),
     AttributeTypeChange => ("attribute_type_change_refused", false),
     AttributeRemoval => ("attribute_removal_refused", false),

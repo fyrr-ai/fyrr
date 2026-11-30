@@ -200,7 +200,7 @@ impl From<WriterError> for ApiError {
             WriterError::NamespaceChanged => Self(409, "namespace_changed"),
             WriterError::NamespaceNotPublished => Self(409, "namespace_not_published"),
             WriterError::CommitterBusy => Self(503, "busy"),
-            WriterError::PublicationInvalid => Self(400, "settings_invalid"),
+            WriterError::SettingsInvalid => Self(400, "settings_invalid"),
             WriterError::DocumentInvalid => Self(400, "document_invalid"),
             WriterError::SyncBusy => Self(503, "busy"),
             WriterError::NamespaceLayoutOld => Self(409, "namespace_layout_old"),
