@@ -20,6 +20,8 @@ mod members;
 mod redelivery;
 #[path = "incremental/replay.rs"]
 mod replay;
+#[path = "incremental/watermark.rs"]
+mod watermark;
 
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]

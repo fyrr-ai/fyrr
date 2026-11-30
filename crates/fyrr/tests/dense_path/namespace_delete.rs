@@ -5,7 +5,7 @@ use fyrr_core::publication::{ContentManifest, ContentPointer};
 use object_store::{PutMode, UpdateVersion};
 use std::sync::{Arc, atomic::AtomicBool};
 
-async fn export_namespace(
+pub(super) async fn export_namespace(
     store: &dyn object_store::ObjectStore,
     namespace: &object_store::path::Path,
     export: &Path,
