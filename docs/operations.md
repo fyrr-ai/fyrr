@@ -7,7 +7,8 @@
 >   response.
 > - How readers pick up new versions, what `fyrr writer maintain` does, and
 >   how to restore, retire or purge.
-> - Which changes need a fresh namespace, and how to switch to one.
+> - What a release keeps compatible, which changes need a fresh namespace, and
+>   how to switch to one.
 
 Setting a deployment up (topology, images, scheduling) is in
 [deployment](deployment.md).
@@ -385,11 +386,69 @@ broken chain, no cursor confirmed it and it publishes nothing either way, but fo
 now `fyrr writer commit` and `fyrr writer status` fail with `publication_invalid`
 for every source until it is put back ([#399](https://github.com/fyrr-ai/fyrr/issues/399)).
 
+## Compatibility
+
+From v0.2.0 on, fyrr promises compatibility for what you build on and what
+readers serve. Stored data of v0.1.x is not covered: recreate it.
+
+| Promised | Described by | Its version |
+| --- | --- | --- |
+| HTTP API | [`schemas/openapi.json`](../schemas/openapi.json) | `info.version`, that of the MCP contract |
+| MCP tools | [MCP tools](mcp-tools.md), `fixtures/mcp/tools-list.json` | `_meta["fyrr/schema_version"]` of each tool |
+| Configuration file | `schemas/config.schema.json` | `x-fyrr-schema-version` |
+| Command line | [CLI](cli.md) | none of its own |
+| Connector SDK contract | [Writing a provider](connectors/authoring.md#compatibility) | the SDK series, and the connector and provider contracts |
+| Published namespaces: the serving head, the policy artifact and what readers need of the content manifest | `schemas/` | `schema_version` in each document |
+
+Within a major, a contract only grows: a new minor adds, for example, an
+optional field, and a build reads what an older minor of its majors stored.
+Any other change takes the next major, and the [changelog](../CHANGELOG.md)
+records it.
+
+**Not promised**: what one writer keeps for itself in its namespace. Any
+release may change it, and nothing else should read it:
+
+- envelopes, the stored cursors of connectors, rejection markers and envelope
+  checkpoints;
+- the fields of a content manifest that record which envelopes were taken or
+  refused (its evidence), such as `envelope_evidence`;
+- the object keys under `members/`, `grants/` and `directory/`.
+
+**Refused by name.** A build reads one major of each stored document. It
+refuses another one before it reads the rest, and migrates nothing. The commands
+of the CLI report the code:
+
+| Error | What it means |
+| --- | --- |
+| `namespace_layout_old` | A serving head, policy, identity or content manifest is of an older major: neither readers nor the writer use the namespace. Or an envelope is: then readers go on serving and only the writer stops. |
+| `storage_root_old` | The local storage root holds `.fyrr-storage.lock` or `.fyrr-storage.stage`, which v0.1.x and earlier builds wrote. |
+| `cursor_invalid` | A stored cursor is of another major, or damaged: the reads of its source fail, and readers go on serving. |
+| `publication_invalid`, or `authorization_unavailable` for a policy or identity | The document is of a newer major, or damaged: for example, a process of the older release still runs after an upgrade. |
+
+The [write API](http-api.md#write-documents) answers the first two codes with
+`409`. The callers of a reader get `storage_unavailable` or
+`authorization_unavailable` instead.
+
+At an upgrade:
+
+1. Read the changelog for a new major. Without one, replace the binaries or
+   images.
+2. With one, [copy](#backup-and-copy) the namespace first, with the release
+   that wrote it and where a copy is supported, to have a way back. A copy converts nothing of a namespace
+   that readers refuse: a newer release refuses to copy it, too.
+3. Create the namespace again under a new name, [next to the old
+   one](#upgrades), or, for `storage_root_old`, in a new root. Sync its sources
+   again. Documents that came through the write API are written again by their
+   clients: fyrr has no source to read them from.
+4. Delete the old namespace with the release that wrote it: a newer one can
+   refuse to.
+
+When only an envelope is refused, a copy made by the new release is enough in
+place of steps 3 and 4: it takes no envelopes, and its sources are read again from the start.
+
 ## Upgrades
 
-Contracts carry `major.minor` versions; a new minor reads older data. A
-contract major needs a fresh namespace; the [changelog](../CHANGELOG.md)
-records the contract changes of each release. So does any change
+A contract major [needs a fresh namespace](#compatibility). So does any change
 of the settings a namespace is created with: the embedding `model`,
 `dimensions`, prefixes, `roles` and `send_dimensions`, the analyzer
 (`namespace.analyzer`, `fts_positions`), the vector index, composition, retrieval and the reranker's `model`,

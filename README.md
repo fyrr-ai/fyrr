@@ -105,7 +105,7 @@ indexes a Markdown folder and answers over MCP in a few commands, with no
 build.
 
 To build from source, follow the [quickstart](docs/quickstart.md) to search a Markdown folder from
-Claude Code using a private local directory. It needs Linux x86-64 and the
+Claude Code using a private local directory. It needs Linux (x86-64 or aarch64) and the
 tools git, curl, unzip, openssl, Python 3.11+, rustup, uv, a C compiler (GCC 12+ or Clang 6+), jq,
 binutils, network access and about 10 GiB free; no accounts
 or embedding keys are needed. The guide also covers adding Slack and trying
@@ -131,8 +131,9 @@ The example's top hit is `notes/backup.md`, with the answer:
 
 ## Limits
 
-- **You need a stable release.** fyrr is pre-1.0: storage formats and the
-  MCP schema may break before 1.0; data is then republished, not migrated.
+- **You need a stable release.** fyrr is pre-1.0.
+  [Compatibility](docs/operations.md#compatibility) says what it promises from
+  v0.2.0 on; a breaking format change republishes data and migrates nothing.
   [Releases](https://github.com/fyrr-ai/fyrr/releases) carry binaries, images
   and the SDK wheel.
 - **You need proven cloud connectors.** Google Drive, Notion, GitHub, Slack
