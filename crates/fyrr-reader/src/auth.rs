@@ -73,8 +73,10 @@ struct Trust {
     attempted: Option<Moment>,
 }
 impl Trust {
-    fn fresh(&self) -> bool {
-        self.fetched.is_some_and(|at| at.within(JWKS_VALIDITY))
+    /// Keys that were too old once stay so, whatever the clocks say after that.
+    fn fresh(&mut self) -> bool {
+        self.fetched = self.fetched.filter(|at| at.within(JWKS_VALIDITY));
+        self.fetched.is_some()
     }
 }
 /// The subject of an API-key bearer, if its shape is right; the shape is checked
@@ -163,7 +165,7 @@ impl Authenticator {
             .as_deref()
             .filter(|k| !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_graphic()))
             .ok_or(Unauthorized)?;
-        let trust = self.trust.lock().await;
+        let mut trust = self.trust.lock().await;
         let fresh = trust.fresh();
         let known = trust.keys.as_ref().is_some_and(|k| {
             k.keys
@@ -174,7 +176,7 @@ impl Authenticator {
         if !fresh || !known {
             let _ = self.refresh().await;
         }
-        let trust = self.trust.lock().await;
+        let mut trust = self.trust.lock().await;
         if !trust.fresh() {
             return Err(AuthorizationUnavailable);
         }
@@ -307,5 +309,23 @@ mod time_tests {
         assert!(!super::times_valid(now - 1, None, now));
         assert!(super::times_valid(now + 600, Some(now), now));
         assert!(!super::times_valid(now + 600, Some(now + 1), now));
+    }
+
+    #[test]
+    fn keys_that_were_too_old_once_stay_so() {
+        let at = |age| super::Moment(std::time::Instant::now(), fyrr_core::clock::now() - age);
+        let second = chrono::Duration::seconds;
+        let mut trust = super::Trust {
+            keys: None,
+            fetched: Some(at(second(299))),
+            attempted: None,
+        };
+        assert!(trust.fresh());
+        // A fetch in the future is of a wall clock that was set back.
+        for age in [second(300), second(-1)] {
+            trust.fetched = Some(at(age));
+            assert!(!trust.fresh());
+            assert!(trust.fetched.is_none());
+        }
     }
 }

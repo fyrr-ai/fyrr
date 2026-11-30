@@ -69,7 +69,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   - `sources[].row_warning`, with `row_warning` of the sync report and of the connector
     SDK's `Limits`. `row_error` stays and stops the sync.
   - `settings.window_gap_seconds` of a Slack source is always 300, its default. A source
-    that set another value reads its channels again and makes their windows anew.
+    that set another value reads its channels again and cuts them anew. A channel of
+    more than 100,000 messages cannot be read again (`slack_history_limit`).
 
 - `config check` warns when there are `[[sources]]` and no `embedding.endpoint`.
   The file stays valid: a connector's sections may carry their own vectors.
