@@ -1834,10 +1834,10 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
 }
 
 /// The storage requests of a writer service in each round of `rounds`: a write
-/// of one row to every namespace the round names, and what follows the answers.
-/// A round of none is an idle window.
-async fn requests_per_round(rounds: &[&[&str]]) -> Vec<Vec<String>> {
-    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+/// of one row to every namespace the round names, `conditional` or not, and what
+/// follows the answers. A round of none is an idle window.
+async fn requests_per_round(rounds: &[&[&str]], conditional: bool) -> Vec<Vec<String>> {
+    use super::write_api::{ADMIN_KEY, Writer, configure, embed};
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
@@ -1861,12 +1861,22 @@ async fn requests_per_round(rounds: &[&[&str]]) -> Vec<Vec<String>> {
         let mark = seen.len();
         let writer = &writer;
         let replies = futures::future::join_all(names.iter().map(|name| {
-            let body = json!({"upserts": [{"id": round.to_string(), "text": texts[round]}]});
-            async move { writer.post(WRITE_KEY, name, &body).await }
+            let id = round.to_string();
+            let mut body = json!({"upserts": [{"id": id, "text": texts[round]}]});
+            if conditional {
+                // Of a document that is not there: it is met.
+                body["conditions"] =
+                    json!({id: {"field": "root_id", "op": "eq", "value": "other"}});
+            }
+            async move { writer.post(ADMIN_KEY, name, &body).await }
         }))
         .await;
+        let mut applied = json!({"upserted": 1, "deleted": 0});
+        if conditional {
+            applied["skipped"] = 0.into();
+        }
         for reply in replies {
-            assert_eq!(reply, (200, json!({"upserted": 1, "deleted": 0})));
+            assert_eq!(reply, (200, applied.clone()));
         }
         // The reads that follow the answer belong to this round too.
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1911,7 +1921,10 @@ fn assert_rounds(requests: &[Vec<String>], namespaces: usize) {
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_publishing_writer_service_reads_the_evidence_checkpoint_once() {
-    assert_rounds(&requests_per_round(&[&["dense-fixture"][..]; 8]).await, 1);
+    assert_rounds(
+        &requests_per_round(&[&["dense-fixture"][..]; 8], false).await,
+        1,
+    );
 }
 
 /// The same for a service that publishes four namespaces in turn.
@@ -1919,7 +1932,7 @@ async fn a_publishing_writer_service_reads_the_evidence_checkpoint_once() {
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_writer_service_publishing_four_namespaces_reads_each_checkpoint_once() {
     let names: &[&str] = &["shop-a", "shop-b", "shop-c", "shop-d"];
-    assert_rounds(&requests_per_round(&[names; 5]).await, 4);
+    assert_rounds(&requests_per_round(&[names; 5], false).await, 4);
 }
 
 /// The storage requests of one warm API write of one row by method and kind of
@@ -1939,10 +1952,24 @@ const API_WRITE_REQUESTS: [(&str, usize); 5] = [
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn one_api_write_stays_within_its_storage_request_budget() {
+    api_write_stays_within_its_budget(false).await;
+}
+
+/// So does one with a condition: its counts cost no request.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn one_conditional_api_write_stays_within_the_same_storage_request_budget() {
+    api_write_stays_within_its_budget(true).await;
+}
+
+async fn api_write_stays_within_its_budget(conditional: bool) {
     let names = ["dense-fixture", "shop-a"];
     let (one, other) = (&names[..1], &names[1..]);
-    let mut rounds =
-        requests_per_round(&[&names, &names, one, other, one, other, one, other, &[]]).await;
+    let mut rounds = requests_per_round(
+        &[&names, &names, one, other, one, other, one, other, &[]],
+        conditional,
+    )
+    .await;
     let idle = rounds.pop().unwrap();
     assert!(idle.is_empty(), "requests of an idle window: {idle:?}");
     let writes: Vec<_> = rounds[2..]

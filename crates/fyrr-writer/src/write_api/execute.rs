@@ -1,4 +1,5 @@
 use super::*;
+use crate::apply::Applied;
 use fyrr_core::envelope::PreparedEnvelope;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
@@ -18,30 +19,6 @@ fn api_source() -> SourceConfig {
         scope: Map::new(),
         settings: Map::new(),
     }
-}
-
-/// How many of the documents `ids` the committer applied a change to: their
-/// rows of `source` carry the revision of the request. A patch or a condition
-/// the stored document did not meet leaves them as they were; a delete leaves
-/// the marker of the document in the source of its state.
-async fn committed(
-    dataset: &lance::Dataset,
-    source: &str,
-    ids: &[String],
-    revision: &str,
-) -> Result<u64, ApiError> {
-    let mut found = 0;
-    for page in ids.chunks(256) {
-        found += dataset
-            .count_rows(Some(format!(
-                "{} AND source_revision = {}",
-                crate::apply::rows_filter(source, page),
-                fyrr_reader::storage::sql(revision)
-            )))
-            .await
-            .map_err(|_| ApiError(503, "unavailable"))? as u64;
-    }
-    Ok(found)
 }
 
 /// The request's documents as the changes of one envelope, checked as the
@@ -177,26 +154,23 @@ struct CheckedRequest {
     attributes: Vec<(String, ArrayRef)>,
     upserted: u64,
     deleted: u64,
-    /// The documents of the patches and of the changes with a condition. They are
-    /// in the envelope: the committer tests each against the document as it is
-    /// then, in the order of publication, and what it did is counted.
-    patches: Vec<String>,
-    guarded_upserts: Vec<String>,
-    guarded_deletes: Vec<String>,
-    filtered: usize,
+    /// How many are patches or have a condition. The committer tests each against
+    /// the document as it is then, in the order of publication, and counts it.
+    patches: u64,
+    guarded_upserts: u64,
+    guarded_deletes: u64,
+    filtered: u64,
 }
 impl CheckedRequest {
-    fn guarded(&self) -> usize {
-        self.patches.len() + self.guarded_upserts.len() + self.guarded_deletes.len()
-    }
     /// The answer when that many of the guarded changes were applied.
-    fn answer(&self, patched: u64, upserts: u64, deletes: u64) -> WriteResponse {
-        let guarded = self.guarded() as u64;
+    fn answer(&self, applied: Applied) -> WriteResponse {
+        let guarded = self.patches + self.guarded_upserts + self.guarded_deletes;
+        let skipped = guarded - applied.patched - applied.upserted - applied.deleted;
         WriteResponse {
-            upserted: self.upserted - self.guarded_upserts.len() as u64 + upserts,
-            deleted: self.deleted - self.guarded_deletes.len() as u64 + deletes,
-            patched: (!self.patches.is_empty()).then_some(patched),
-            skipped: (guarded > 0).then_some(guarded - patched - upserts - deletes),
+            upserted: self.upserted - self.guarded_upserts + applied.upserted,
+            deleted: self.deleted - self.guarded_deletes + applied.deleted,
+            patched: (self.patches > 0).then_some(applied.patched),
+            skipped: (guarded > 0).then_some(skipped),
         }
     }
 }
@@ -238,19 +212,14 @@ async fn check(
     {
         return Err(ApiError(400, "empty_request"));
     }
-    let ids_with_condition = |ids: Vec<&String>| -> Vec<String> {
-        ids.into_iter()
-            .filter(|id| conditions.contains_key(*id))
-            .cloned()
-            .collect()
-    };
+    let guarded = |id: &String| u64::from(conditions.contains_key(id));
     Ok(CheckedRequest {
         upserted,
         deleted,
-        patches: patches.iter().map(|(id, _)| id.clone()).collect(),
-        guarded_upserts: ids_with_condition(rows.iter().map(|row| &row.id).collect()),
-        guarded_deletes: ids_with_condition(body.deletes.0.iter().collect()),
-        filtered: usize::from(filter_writes.is_some()),
+        patches: patches.len() as u64,
+        guarded_upserts: rows.iter().map(|row| guarded(&row.id)).sum(),
+        guarded_deletes: body.deletes.0.iter().map(guarded).sum(),
+        filtered: u64::from(filter_writes.is_some()),
         changes: changes(
             &config,
             rows,
@@ -364,10 +333,10 @@ pub(super) async fn execute(
     let config = &request.config;
     // Patches, filters and deletes with a condition alone, with no document
     // published, change nothing: there is nothing to publish.
-    let skippable = request.patches.len() + request.guarded_deletes.len() + request.filtered;
-    if changes.is_empty() || (skippable == changes.len() && head.content.is_none()) {
+    let skippable = request.patches + request.guarded_deletes + request.filtered;
+    if changes.is_empty() || (skippable == changes.len() as u64 && head.content.is_none()) {
         durable(config).await?;
-        return Ok(request.answer(0, 0, 0));
+        return Ok(request.answer(Applied::default()));
     }
     let envelope_id = new_id()?;
     let revision = format!("rev-{}", &envelope_id[4..20]);
@@ -389,23 +358,9 @@ pub(super) async fn execute(
         publish(queue, config, head.incarnation, envelope).await
     }
     .await;
-    settle(removals, config, published, staged)?;
+    let applied = settle(removals, config, published, staged)?;
     durable(config).await?;
-    if request.guarded() == 0 {
-        return Ok(request.answer(0, 0, 0));
-    }
-    // What the committer did, counted in what it published.
-    let head = fyrr_reader::storage::optional_head(config)
-        .await?
-        .ok_or(ApiError(503, "unavailable"))?;
-    let dataset = fyrr_reader::storage::pinned(config, &head).await?;
-    let state = crate::apply::state_source(API_SOURCE_ID);
-    let count = |source, ids| committed(&dataset, source, ids, &revision);
-    Ok(request.answer(
-        count(API_SOURCE_ID, &request.patches).await?,
-        count(API_SOURCE_ID, &request.guarded_upserts).await?,
-        count(&state, &request.guarded_deletes).await?,
-    ))
+    Ok(request.answer(applied))
 }
 
 /// The ID of a write, which no other has.
@@ -440,9 +395,9 @@ fn with_revision(mut changes: Vec<ContentChange>, revision: &str) -> Vec<Content
 fn settle(
     removals: &Removals,
     config: &Config,
-    published: Result<(), ApiError>,
+    published: Result<Applied, ApiError>,
     staged: Arc<Staged>,
-) -> Result<(), ApiError> {
+) -> Result<Applied, ApiError> {
     if published.is_err_and(|ApiError(_, code)| code != "outcome_unknown") {
         removals.spawn(config.clone(), staged);
     }
@@ -457,7 +412,7 @@ async fn publish(
     config: &Config,
     incarnation: String,
     envelope: PreparedEnvelope,
-) -> Result<(), ApiError> {
+) -> Result<Applied, ApiError> {
     let taken = Arc::new(AtomicBool::new(false));
     let (reply, answer) = oneshot::channel();
     let write = Write {

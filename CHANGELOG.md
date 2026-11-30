@@ -864,6 +864,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   answered `400 settings_invalid`.
 - `schemas/openapi.json` says that the bodies of `query`, `fetch`, `aggregate` and
   `recall` take no other members (`additionalProperties: false`), as the server does.
+- `upserted`, `deleted`, `patched` and `skipped` of a conditional write are what its
+  publication applied. They were counted in the newest head: a change that another
+  publication overwrote meanwhile was counted as skipped, and one whose condition was
+  not met as applied when `patch_where` or `delete_where` wrote its document. A
+  conditional write makes 5 fewer storage requests.
 - `fyrr reader search` works with `[reader.http]` in the file: it searches as
   `identity.stdio_user`, as `reader serve` without HTTP does. It always ended with
   `authorization_unavailable`.

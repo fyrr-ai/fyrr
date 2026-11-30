@@ -910,7 +910,8 @@ changes that applied. The filter is checked as the request arrives: a field,
 operator or value it does not allow, a reference to an attribute the namespace
 does not declare, a condition for an `id` that is not in the request or a
 reference to a row in the condition of a delete is `400 condition_invalid`.
-Like the counts of patches, these are best effort: a change that a later
+The counts are those of the publication that holds the request, whatever a
+later one writes. Like the counts of patches, these are best effort: a change that a later
 request of the same publication replaces or deletes counts as skipped.
 
 `delete_where` and `patch_where` need an [API key](identity.md#identityapi_keys)

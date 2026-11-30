@@ -888,9 +888,12 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
                 "readers": ["grp:allow"]}],
             "conditions": {"b1": never, "c1": never},
         }))
-        .await
-        .0,
-        200
+        .await,
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0, "patched": 0, "skipped": 2})
+        ),
+        "what a filter wrote is not counted"
     );
     assert!(
         hits(&config, "black scarf").contains(&"b1".to_owned()),
@@ -2901,6 +2904,71 @@ async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_
     assert!(log.contains("code=head_cas_failed"), "{log}");
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A conditional write is counted as its publication applied it, also when another
+/// process overwrites its document before the request is answered, and when the
+/// answer of the head is lost meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_counts_what_its_own_publication_applied_on_storage() {
+    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    for lost in [false, true] {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "open = true");
+        // Maintenance would publish too.
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+        let held = |request: &str, body: &[u8], after: bool| {
+            after
+                && request.starts_with("PUT ")
+                && request.contains("/head.json")
+                && serde_json::from_slice::<Value>(body)
+                    .is_ok_and(|head| head["content"]["sequence"] == 2)
+        };
+        let (gate, hook) = match lost {
+            true => RequestGate::rejecting(held),
+            false => RequestGate::new(held),
+        };
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+        let gate = gate; // Released before the proxy is joined.
+        let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+        let row = |id: &str, owner: Value| json!({"id": id, "text": id, "vector": vector(0, 1024), "owner": owner});
+        let first = json!({"settings": {"attributes": {"owner": "string"}},
+            "upserts": [row("a", Value::Null), row("b", Value::Null), row("c", json!("cy"))]});
+        assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+        let free = json!({"field": "owner", "op": "eq", "value": null});
+        let claim = json!({
+            "patches": [{"id": "a", "owner": "ann"}],
+            "upserts": [row("b", json!("ann")), row("c", json!("ann"))],
+            "deletes": ["gone"],
+            "conditions": {"a": free, "b": free, "c": free, "gone": free}});
+        let (answer, ()) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &claim), async {
+            tokio::task::block_in_place(|| gate.entered());
+            // The lease of the writer runs out.
+            fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
+            let other = another(&config, &root, address, "other").await;
+            let over = json!({"upserts": [row("a", json!("bob"))], "deletes": ["b"]});
+            assert_eq!(other.post(WRITE_KEY, "dense-fixture", &over).await.0, 200);
+            drop(other);
+            gate.release();
+        });
+        assert_eq!(
+            answer,
+            (
+                200,
+                json!({"upserted": 1, "deleted": 0, "patched": 1, "skipped": 2})
+            ),
+            "lost: {lost}"
+        );
+        let (_, manifest) = super::coordination::publication(&config).await;
+        assert_eq!(manifest.sequence, 3, "lost: {lost}");
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// What happens between the head whose answer is lost and the next try.

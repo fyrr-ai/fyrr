@@ -3,7 +3,7 @@ use super::*;
 /// Stage one bounded envelope against the actual currently published/locally rebased pin.
 /// Old fragments are not copied; native delete vectors and new fragments share one Update.
 /// A refusal of the envelope adds its ID to `rejected`; the documents it replaces
-/// are added to `written`.
+/// and those its filters may write in place of a change are added to `written`.
 pub async fn content(
     config: &Config,
     dataset: &Dataset,
@@ -47,7 +47,8 @@ pub async fn content(
     };
     // The filters are evaluated here, once, against the state this envelope
     // is applied to: what the envelopes before it left.
-    let Some(documents) = with_filter_writes(config, dataset, envelope, payload, rejected).await?
+    let Some(documents) =
+        with_filter_writes(config, dataset, envelope, payload, rejected, written).await?
     else {
         return Ok((Vec::new(), Vec::new(), false));
     };
@@ -72,7 +73,7 @@ pub async fn content(
     let mut output = Vec::new();
     let mut rows = Vec::new();
     let mut taken = Vec::new();
-    let mut replaced = Written::new();
+    let mut replaced = BTreeMap::new();
     // The rows and bytes of the stored rows a patch loads, held until they are
     // written.
     let mut held = (0u64, 0u64);
@@ -299,7 +300,7 @@ pub async fn content(
                 filter == &keys_filter(&envelope.source_id, std::slice::from_ref(root))
             })
     });
-    written.append(&mut replaced);
+    written.rows.append(&mut replaced);
     Ok((changed, write_rows(config, output).await?, acl_changed))
 }
 
@@ -343,6 +344,7 @@ async fn with_filter_writes<'a>(
     envelope: &PreparedEnvelope,
     payload: &'a ContentPayload,
     rejected: &mut Vec<String>,
+    written: &mut Written,
 ) -> Result<Option<std::borrow::Cow<'a, [EnvelopeDocument]>>> {
     let Some(writes) = &payload.filter_writes else {
         return Ok(Some(std::borrow::Cow::Borrowed(&payload.documents)));
@@ -368,7 +370,11 @@ async fn with_filter_writes<'a>(
                     reject(config, envelope, "document_invalid", rejected).await?;
                     return Ok(None);
                 }
-                Some(false) => continue,
+                Some(false) => {
+                    let change = (envelope.envelope_id.clone(), document.root_id);
+                    written.skipped.insert(change);
+                    continue;
+                }
                 Some(true) => {}
             }
         }

@@ -112,7 +112,7 @@ impl<'a> ContentWork<'a> {
                     unreachable!()
                 };
                 crate::apply::check_table(payload, None)?;
-                self.written.extend(
+                self.written.rows.extend(
                     payload
                         .documents
                         .iter()

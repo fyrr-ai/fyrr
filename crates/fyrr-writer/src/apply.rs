@@ -4,9 +4,24 @@ use futures::TryStreamExt;
 mod content_apply;
 mod row_state;
 
-/// The rows that each document, by source and root, was last replaced with in a
-/// publication.
-pub type Written = BTreeMap<(String, String), u32>;
+/// What the content of a publication wrote.
+#[derive(Debug, Default)]
+pub struct Written {
+    /// The rows that each document, by source and root, was last replaced with.
+    pub rows: BTreeMap<(String, String), u32>,
+    /// The changes, by envelope and root, whose condition was not met in an
+    /// envelope with filters, which may write the document on their own.
+    pub skipped: BTreeSet<(String, String)>,
+}
+
+/// How many of the patches and the changes with a condition of an envelope a
+/// publication applied and serves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub patched: u64,
+    pub upserted: u64,
+    pub deleted: u64,
+}
 
 pub use content_apply::content;
 pub use row_state::{
@@ -651,6 +666,8 @@ pub(crate) fn part_of<'a>(
 }
 
 /// Before visibility, independently reread declared changed roots and check logical keys/state.
+/// Returns what it applied of each envelope that has patches or conditions: one that
+/// a later envelope of this publication replaced or deleted is not counted.
 pub async fn verify_publication(
     config: &Config,
     dataset: &Dataset,
@@ -658,7 +675,8 @@ pub async fn verify_publication(
     sequence: u64,
     rejected: &[String],
     written: &Written,
-) -> Result<()> {
+) -> Result<BTreeMap<String, Applied>> {
+    let mut applied = BTreeMap::<String, Applied>::new();
     for envelope in envelopes {
         let roots = match &envelope.payload {
             EnvelopePayload::Content(p) => p
@@ -750,6 +768,7 @@ pub async fn verify_publication(
                             // whatever the others of this publication said.
                             let key = (envelope.source_id.clone(), document.root_id.clone());
                             if written
+                                .rows
                                 .get(&key)
                                 .is_some_and(|rows| *rows as usize != actual)
                             {
@@ -762,10 +781,30 @@ pub async fn verify_publication(
                         _ => {}
                     }
                 }
+                // The revision is of the request: no other wrote the document since.
+                for document in payload.documents.iter().filter(|d| {
+                    page.contains(&d.root_id)
+                        && (d.patch.is_some() || d.condition.is_some())
+                        && !written
+                            .skipped
+                            .contains(&(envelope.envelope_id.clone(), d.root_id.clone()))
+                        && states.get(&d.root_id).is_some_and(|state| {
+                            state.revision == d.source_revision
+                                && !state.content_purged
+                                && state.deleted == (d.intent == DocumentIntent::Delete)
+                        })
+                }) {
+                    let applied = applied.entry(envelope.envelope_id.clone()).or_default();
+                    *match document.intent {
+                        DocumentIntent::Patch => &mut applied.patched,
+                        DocumentIntent::Delete => &mut applied.deleted,
+                        _ => &mut applied.upserted,
+                    } += 1;
+                }
             }
         }
     }
-    Ok(())
+    Ok(applied)
 }
 
 /// Whether a stored vector has the namespace's dimension, only finite
