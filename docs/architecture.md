@@ -75,9 +75,9 @@ Published versions are retained for `writer.purge_window`; those of a
 namespace written through the write API can be restored, see
 [operations](operations.md#restore).
 
-Every artifact carries a `major.minor` contract version. An unknown major
-is refused with `publication_invalid` at startup or
-`authorization_unavailable` on a live request. A publication whose indexes or
+Every artifact carries a `major.minor` contract version, and a build refuses
+another major than its own; [compatibility](operations.md#compatibility) says
+which formats are promised and how a refusal is named. A publication whose indexes or
 settings do not match the settings recorded in the namespace's policy artifact
 is refused with `incompatible_index`. The exact formats are generated into
 `schemas/` and `fixtures/`.
@@ -104,10 +104,8 @@ first. Lance uses an atomic create-exclusive link. Staging files of a killed
 writer are removed by later writes and by every delete; a stopped writer
 keeps its file. A root that an earlier build wrote holds
 `.fyrr-storage.lock` or `.fyrr-storage.stage`; this build refuses it with
-`storage_root_old`, since that build can still write there. Recreate the
-namespaces in a new root. A namespace whose stored contracts are of an older
-major than this build writes is refused with `namespace_layout_old`, on S3 too.
-Maintenance and confirmed
+`storage_root_old`, since that build can still write there
+([compatibility](operations.md#compatibility)). Maintenance and confirmed
 source purge reap abandoned multipart uploads (`name#digits`), protecting
 files younger than ten minutes and namespaces with live source leases, and
 reaping nothing while a cursor does not parse, since it may hold a live lease;
