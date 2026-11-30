@@ -1573,9 +1573,13 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
     refuse.store(true, Ordering::SeqCst);
     write(&writer, &["after-a-failed-commit".into()]).await;
     assert!(!refuse.load(Ordering::SeqCst), "no publication was refused");
-    for command in ["maintain", "rollback"] {
-        success(&own, &["writer", command]);
-        write(&writer, &[format!("after-{command}")]).await;
+    let before = super::coordination::publication(&own).await.1;
+    for args in [
+        &["writer", "maintain"][..],
+        &["writer", "restore", &before.publication_id],
+    ] {
+        success(&own, args);
+        write(&writer, &[format!("after-{}", args[1])]).await;
         success(&own, &["writer", "verify"]);
     }
     stop.store(true, Ordering::SeqCst);
@@ -2370,7 +2374,7 @@ async fn identity_write_api_a_rejected_write_has_no_receipt_across_retention_on_
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Refused writes of the API are answered 409 each time, also after a rollback;
+/// Refused writes of the API are answered 409 each time, also after a restore;
 /// the writes between them publish, and none leaves a chain or a data file.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
@@ -2403,11 +2407,12 @@ async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
         assert_eq!(post(body).await, rejected);
     }
     removed(&config, &data).await;
-    assert!(publication(&config).await.1.envelope_ids.is_empty());
+    let before = publication(&config).await.1;
+    assert!(before.envelope_ids.is_empty());
     assert_eq!(post(&json!({"upserts": [row(0, "kept")]})).await, one);
     assert_eq!(post(&refused).await, rejected);
-    let restored = run_when_free(&config, &["writer", "rollback"]).await;
-    assert_eq!(restored["restored"], true);
+    let restored = run_when_free(&config, &["writer", "restore", &before.publication_id]).await;
+    assert_eq!(restored["from_publication"], before.publication_id);
     assert_eq!(post(&refused).await, rejected);
     for n in 1..=3 {
         assert_eq!(

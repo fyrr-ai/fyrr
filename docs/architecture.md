@@ -73,7 +73,7 @@ on a single host a [local directory](configuration.md#local-storage):
 
 Published versions are retained for `writer.purge_window`; those of a
 namespace written through the write API can be restored, see
-[operations](operations.md#restore-and-rollback).
+[operations](operations.md#restore).
 
 Every artifact carries a `major.minor` contract version. An unknown major
 is refused with `publication_invalid` at startup or

@@ -1279,7 +1279,6 @@ fn every_writer_command_rejects_invalid_cross_field_configuration() {
         vec!["commit"],
         vec!["maintain"],
         vec!["restore", "pub-00000000000000000000000000000000"],
-        vec!["rollback"],
         vec!["verify"],
         vec!["status"],
         vec!["namespace", "create"],

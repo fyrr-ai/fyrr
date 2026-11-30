@@ -6,7 +6,7 @@
 >   `fyrr reader check`, `/readyz` and the telemetry in every successful tool
 >   response.
 > - How readers pick up new versions, what `fyrr writer maintain` does, and
->   how to restore, roll back, retire or purge.
+>   how to restore, retire or purge.
 > - Which changes need a fresh namespace, and how to switch to one.
 
 Setting a deployment up (topology, images, scheduling) is in
@@ -147,22 +147,35 @@ Cleanup preserves pending work, the newest envelope of each source and kind, the
 rejected envelopes that a replacement starts from (`open_rejections`) and
 receipts. Repeat commands for further cleanup.
 
-## Restore and rollback
+## Restore
 
 ```sh
 fyrr writer restore PUBLICATION_ID      # new version from that point
-fyrr writer rollback                    # the preceding retained publication
 ```
 
-`fyrr reader check` prints the `publication_id` serving now, and every
-`fyrr writer commit` prints the latest one; keep those to restore an earlier
-point within the retention window. `fyrr writer commit --receipt ENVELOPE_ID`
-finds the publication that applied an envelope; for an envelope of a publication
-older than the retention window it only says that the envelope was applied. An
-envelope that a publication rejected has no receipt: `receipt_unpublished`.
+The ID of the publication that is served now is the `publication_id` that
+`fyrr writer commit` and `fyrr reader check` print, that the
+[namespace report](http-api.md#namespace-report) answers and that the
+[metadata](mcp-tools.md#response-metadata) of every successful reader response
+carries. A document write, `fyrr writer serve` and `fyrr writer maintain` name no
+publication: record the ID before a change that you may want to undo.
+
+No command prints the ID of an older publication. Its manifest is the object
+`<storage root>/namespaces/NAME/publications/PUBLICATION_ID.json`, and
+`committed_at` and `sequence` in it tell when it was published. Each write,
+settings change and maintenance step is a publication of its own, so the one
+before the served one often has the same documents. On local storage:
+
+```sh
+jq -r '[.committed_at, .sequence, .publication_id] | @tsv' \
+  "$STORAGE_ROOT"/namespaces/NAME/publications/pub-*.json | sort
+```
+
+A publication older than `writer.purge_window` fails with
+`restore_horizon_expired`, also while its manifest is still there.
 
 Only a namespace written through the [write API](http-api.md) is restored.
-Both publish the Lance version of the chosen publication again, as a new
+It publishes the Lance version of the chosen publication again, as a new
 version under the namespace lease: its documents come back as they were then,
 **with the readers they had then**. The namespace's current settings, policy and
 identity stay: an attribute index that the settings have switched off since is

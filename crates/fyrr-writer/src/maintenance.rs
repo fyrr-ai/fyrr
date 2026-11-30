@@ -367,15 +367,14 @@ async fn command_recover(
     lease.head().await
 }
 
-/// Publishes the version of a retained publication again, or of the one before
-/// the head's with `None`: a plain Lance restore under the namespace lease. The
-/// rows come back as they were then, with the readers they had. Only a
-/// namespace written through the write API restores; one of connector sources
-/// fails with `restore_unsupported` and recovers by a sync or `writer namespace
-/// copy`. So does one with a retired source, whose purged rows a restore would
-/// bring back.
-pub async fn restore(config: &Config, publication: Option<&str>) -> Result<serde_json::Value> {
-    if publication.is_some_and(|id| !fyrr_core::limits::prefixed_hex(id, "pub-", 32)) {
+/// Publishes the version of a retained publication again: a plain Lance restore
+/// under the namespace lease. The rows come back as they were then, with the
+/// readers they had. Only a namespace written through the write API restores; one
+/// of connector sources fails with `restore_unsupported` and recovers by a sync or
+/// `writer namespace copy`. So does one with a retired source, whose purged rows a
+/// restore would bring back.
+pub async fn restore(config: &Config, publication: &str) -> Result<serde_json::Value> {
+    if !fyrr_core::limits::prefixed_hex(publication, "pub-", 32) {
         return Err(WriterError::PublicationIdInvalid);
     }
     // Judged before the lease, so a refusal writes nothing, and again under
@@ -406,21 +405,19 @@ async fn restorable(config: &Config, head: &ServingHead) -> Result<()> {
 async fn restore_held(
     config: &Config,
     lease: &LeaseGuard,
-    publication: Option<&str>,
+    publication: &str,
 ) -> Result<serde_json::Value> {
     // Damaged history and a target that cannot come back are refused before
     // recovery writes a native version or publishes.
     let head = lease.head().await?;
     let retained = retained(config, &head).await?;
-    let target = if let Some(id) = publication {
-        retained.iter().find(|m| m.publication_id == id)
-    } else {
-        retained.get(1)
-    }
-    .filter(|m| {
-        age(m.committed_at).is_some_and(|age| age < config.writer.purge_window.as_duration())
-    })
-    .ok_or(WriterError::RestoreHorizonExpired)?;
+    let target = retained
+        .iter()
+        .find(|m| m.publication_id == publication)
+        .filter(|m| {
+            age(m.committed_at).is_some_and(|age| age < config.writer.purge_window.as_duration())
+        })
+        .ok_or(WriterError::RestoreHorizonExpired)?;
     let mut dataset = pinned(config, &head)
         .await?
         .checkout_version(target.lance_version)

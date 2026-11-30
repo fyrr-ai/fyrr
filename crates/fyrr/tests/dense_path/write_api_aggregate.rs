@@ -2293,6 +2293,7 @@ async fn identity_write_api_restores_a_version_from_before_an_attribute_was_adde
         .0,
         200
     );
+    let before = super::coordination::publication(&config).await.1;
     assert_eq!(
         post(json!({"settings": {"attributes": {"stock": "int"}}}))
             .await
@@ -2301,8 +2302,8 @@ async fn identity_write_api_restores_a_version_from_before_an_attribute_was_adde
     );
     let (_, added) = super::coordination::publication(&config).await;
     assert!(added.settings.namespace.attributes.contains_key("stock"));
-    let restored = run_when_free(&config, &["writer", "rollback"]).await;
-    assert_eq!(restored["restored"], true);
+    let restored = run_when_free(&config, &["writer", "restore", &before.publication_id]).await;
+    assert_eq!(restored["from_publication"], before.publication_id);
     // The publication has the column the namespace declares, and a reader opens it.
     let (_, manifest) = super::coordination::publication(&config).await;
     assert_eq!(
@@ -2328,11 +2329,11 @@ async fn identity_write_api_restores_a_version_from_before_an_attribute_was_adde
     );
 }
 
-/// A purge of the write API's source is not undone by a rollback: the purged
+/// A purge of the write API's source is not undone by a restore: the purged
 /// rows stay deleted.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
-async fn identity_write_api_rollback_keeps_a_purged_source_deleted_on_storage() {
+async fn identity_write_api_restore_keeps_a_purged_source_deleted_on_storage() {
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
     configure(&config, &address, "");
@@ -2341,6 +2342,7 @@ async fn identity_write_api_rollback_keeps_a_purged_source_deleted_on_storage() 
     let body = json!({"upserts": [{"id": "a", "text": "alpha", "readers": ["grp:allow"]}]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
     drop(writer);
+    let before = super::coordination::publication(&config).await.1;
     let api = fyrr_core::connector::API_SOURCE_ID;
     success(&config, &["writer", "source", "purge", api, "--confirm"]);
     assert_eq!(
@@ -2350,7 +2352,7 @@ async fn identity_write_api_rollback_keeps_a_purged_source_deleted_on_storage() 
         0
     );
     let head = super::coordination::publication(&config).await.0;
-    let output = run(&config, &["writer", "rollback"]);
+    let output = run(&config, &["writer", "restore", &before.publication_id]);
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("restore_unsupported"),
         "{}",
