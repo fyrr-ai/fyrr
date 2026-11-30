@@ -53,8 +53,6 @@ impl PreparedReader {
             publication_id: manifest.publication_id.clone(),
             schema: manifest.settings.namespace.attributes.clone(),
             settings,
-            dense_metric: manifest.settings.namespace.dense_metric,
-            dense_element: manifest.settings.namespace.dense_element,
             read_only,
             rows: stats.rows,
             logical_bytes: stats.logical_bytes,

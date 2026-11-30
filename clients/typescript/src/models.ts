@@ -497,10 +497,6 @@ export interface NamespaceReport {
   schema: Record<string, AttributeType>;
   /** The namespace's settings, as its policy records them. */
   settings: NamespaceSettings;
-  /** The distance of the vector index and the rescoring, fixed at creation. */
-  dense_metric: DenseMetric;
-  /** The element type of the stored vectors, fixed at creation. */
-  dense_element: DenseElement;
   /** Whether the namespace is frozen: writes are refused while it stays readable. */
   read_only: boolean;
   /** Approximate live rows. */
@@ -749,8 +745,8 @@ export type DenseElement = "f16" | "f32";
  * The indexes an attribute has: the scalar one unless it says otherwise, and a
  * full-text or an n-gram index when it asks for one. An attribute without an
  * index is still filtered and sorted: by a scan of the table. The settings of
- * the analyzer belong to the full-text index and are only set with it; an
- * index without one takes the namespace's text analyzer settings.
+ * the analyzer belong to the full-text index: without one they are kept and not
+ * used. An index without an analyzer takes the namespace's text analyzer settings.
  */
 export interface AttributeIndex {
   index: boolean;

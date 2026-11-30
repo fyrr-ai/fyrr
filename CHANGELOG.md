@@ -303,7 +303,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `namespace.dense_element` (`f16`, the default, or `f32`) set the distance of
   the vector index and the type a vector is stored in. Both are fixed when the
   namespace is created, recorded in its policy and manifest and reported by
-  `GET /v1/namespaces/{namespace}` as `dense_metric` and `dense_element`. The
+  `GET /v1/namespaces/{namespace}` in `settings`. The
   index build, the partition routing, the rescoring and the recall sample use
   the namespace's metric. Under `dot` Lance ranks the partitions itself, so
   `reader.routing = "rabitq"` is not used for it. A namespace with another
@@ -440,7 +440,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   (content-manifest 6.0, policy-artifact 5.0). A change of it is a schema
   change: the next maintenance builds the index again and publishes it, and the
   index it replaces serves until then. An index without an analyzer takes the
-  analyzer of the namespace. See [Analyzer](docs/tuning.md#analyzer-of-a-full-text-index).
+  analyzer of the namespace, and an analyzer without an index (`full_text` off) is
+  kept and not used. See [Analyzer](docs/tuning.md#analyzer-of-a-full-text-index).
 - The write API takes `delete_where` and `patch_where`: a filter whose matching
   documents are deleted, or patched with the attributes or readers of `set`.
   The committer evaluates it once against the state the request is applied to;
@@ -464,7 +465,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   connector document (the optional `vector` column of the document-change
   contract, version 1.4). Such a row is stored with that vector and its text is
   not embedded. A vector of another dimension, with a non-finite element or
-  all zeros is refused as `vector_invalid`. A creating request declares the
+  all zeros is refused as `vector_invalid`; a `null` one of the write API is as
+  if it was not given, also in a patch. A creating request declares the
   namespace's vector `model` and `dimensions` in `settings.embedding`, and a
   deployment whose documents all carry vectors needs no `[embedding]` table.
   See [HTTP write API](docs/http-api.md#write-documents).

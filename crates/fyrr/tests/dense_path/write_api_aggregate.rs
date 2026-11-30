@@ -1804,6 +1804,49 @@ async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on
     assert_ne!(again, segments);
     assert_eq!(recorded["note"]["analyzer"]["tokenizer"], "unicode");
     assert!(params.contains("\"base_tokenizer\":\"icu\""), "{params}");
+
+    // The index is switched off without a word about its analyzer, which stays in
+    // the settings and is not used, also when it changes: maintenance builds
+    // nothing, the reader serves and what is stored verifies.
+    for note in [
+        json!({"full_text": false}),
+        json!({"analyzer": {"tokenizer": "whitespace"}}),
+    ] {
+        assert_eq!(
+            post(json!({"settings": {"attribute_indexes": {"note": note}}})).await,
+            (200, json!({"upserted": 0, "deleted": 0}))
+        );
+        run_when_free(&config, &["writer", "maintain"]).await;
+        let (_, manifest) = super::coordination::publication(&config).await;
+        assert_eq!(
+            serde_json::to_value(&manifest.settings.namespace.attribute_indexes).unwrap(),
+            json!({"note": {"index": false, "full_text": false, "ngram": false}})
+        );
+        assert!(
+            !manifest
+                .indexes
+                .iter()
+                .any(|i| i.name == "attrfts_note_idx")
+        );
+        assert_eq!(
+            listing(
+                &config,
+                json!({"field": "note", "op": "eq", "value": "na\u{ef}ve"})
+            ),
+            ["b"]
+        );
+        assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    }
+    // Switched on again, it is built with that analyzer.
+    let on = json!({"settings": {"attribute_indexes": {"note": {"full_text": true}}}});
+    assert_eq!(post(on).await.0, 200);
+    run_when_free(&config, &["writer", "maintain"]).await;
+    let (_, _, recorded, params) = served().await;
+    assert_eq!(recorded["note"]["analyzer"]["tokenizer"], "whitespace");
+    assert!(
+        params.contains("\"base_tokenizer\":\"whitespace\""),
+        "{params}"
+    );
 }
 
 /// A restore brings back no index that the settings have switched off since: a

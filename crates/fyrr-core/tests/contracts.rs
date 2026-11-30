@@ -136,6 +136,9 @@ fn attribute_index_options_are_read_at_the_one_version() {
     assert!(parse::<PolicyArtifact>(&policy).is_ok());
     policy["settings"]["attribute_indexes"] = options;
     assert!(parse::<PolicyArtifact>(&policy).is_ok());
+    // An analyzer without its full-text index is kept.
+    policy["settings"]["attribute_indexes"]["title"]["full_text"] = json!(false);
+    assert!(parse::<PolicyArtifact>(&policy).is_ok());
     // An option is of a declared attribute, differs from the default and is one
     // its type can have: a `bytes` has no index and a number no text index.
     for (name, option) in [
@@ -145,11 +148,9 @@ fn attribute_index_options_are_read_at_the_one_version() {
         ("title", json!({"fulltext": true})),
         ("count", json!({"index": false})),
         ("count", json!({"ngram": true})),
-        // The analyzer is the full-text index's, known by its names and bounds.
-        (
-            "title",
-            json!({"ngram": true, "analyzer": {"ascii_folding": true}}),
-        ),
+        // The analyzer is of a type that can have a full-text index, known by
+        // its names and bounds.
+        ("count", json!({"analyzer": {"ascii_folding": true}})),
         (
             "title",
             json!({"full_text": true, "analyzer": {"tokenizer": "jieba"}}),

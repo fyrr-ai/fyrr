@@ -105,7 +105,7 @@ side
 way and `short` is the exact match. `dot` ranks by the dot product, so the
 longer vector wins. `squared_l2` is the squared Euclidean distance. Use the
 metric your model was trained for. The namespace report says which one a
-namespace has ([`dense_metric`](../http-api.md#namespace-report)); to change it,
+namespace has ([`settings.dense_metric`](../http-api.md#namespace-report)); to change it,
 write the rows into a new namespace.
 
 ## 4. Filter and scan exactly

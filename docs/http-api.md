@@ -113,7 +113,7 @@ namespace's published version, with no storage request of its own:
 | `namespace`, `publication_id` | The namespace and the content publication the answer describes. |
 | `schema` | The typed attributes of the version, name to type; `{}` when it has none. |
 | `settings` | The namespace's [settings](configuration.md), as its policy records them. |
-| `dense_metric`, `dense_element` | The distance (`cosine`, `squared_l2` or `dot`) and the element type (`f16` or `f32`) of the namespace's vectors, fixed when it was created. |
+| `settings.dense_metric`, `settings.dense_element` | The distance (`cosine`, `squared_l2` or `dot`) and the element type (`f16` or `f32`) of the namespace's vectors, fixed when it was created. |
 | `settings.vectors` | The namespace's named [vector attributes](tuning.md#namespacevectors); absent when it has none. |
 | `read_only` | Whether the namespace is [frozen](#freezing-a-namespace). Unlike the rest, it is read from the current head (the one the reader's authorization checks share), because a switch is published without a new version. |
 | `rows` | Approximate live rows (a document is one or more rows). |
@@ -776,7 +776,7 @@ The body is one JSON object (`application/json`, no `Content-Encoding`):
 
 | Key | Meaning |
 | --- | --- |
-| `upserts` | Rows. A row is an object with an `id` (string, its key in the namespace), its text under the key `text_attribute`, `readers` (`usr:<id>` or `grp:<id>`; ignored by an open namespace), optionally its `vector` (a list of numbers), a value for any [attribute](tuning.md#namespaceattributes), declared or [inferred](tuning.md#inferred-attributes) from the value, and a list of numbers, or `null`, for any declared [vector attribute](tuning.md#namespacevectors) (a list of such lists for a `multi` one). A row replaces the document with that `id`, readers included. |
+| `upserts` | Rows. A row is an object with an `id` (string, its key in the namespace), its text under the key `text_attribute`, `readers` (`usr:<id>` or `grp:<id>`; ignored by an open namespace), optionally its `vector` (a list of numbers; `null` is as if it was not given), a value for any [attribute](tuning.md#namespaceattributes), declared or [inferred](tuning.md#inferred-attributes) from the value, and a list of numbers, or `null`, for any declared [vector attribute](tuning.md#namespacevectors) (a list of such lists for a `multi` one). A row replaces the document with that `id`, readers included. |
 | `patches` | Rows that change a document without replacing it. A row is an object with an `id`, and the attributes to write: an [attribute](tuning.md#namespaceattributes), declared or [inferred](tuning.md#inferred-attributes) (`null` clears a declared one), `readers`, or the text under the key `text_attribute` with its `vector`. Everything a patch does not name stays as stored, the vector included, and nothing is embedded. A patch of an `id` that does not exist when the request is published is skipped and never creates a document. |
 | `deletes` | IDs to delete. An ID that does not exist is a delete of nothing. |
 | `delete_where` | A [filter](mcp-tools.md#filters): every document that matches it is deleted. The deletes by filter apply before everything else in the request, so that one request can replace the documents of a group. |
@@ -791,7 +791,7 @@ row without a vector is embedded by the [`[embedding]`](configuration.md#embeddi
 provider; without one it is `400 embedding_not_configured`. A creating request
 declares the vectors of the namespace in `settings.embedding` (`model` and
 `dimensions`, which default to the process's; the dimension is a multiple of 8 or the request is `400 settings_invalid`); a request whose rows all carry
-vectors makes 0 embedding calls and needs no `[embedding]` table. The profile `settings.embedding.fingerprint` is derived from them unless the request sends it; a fingerprint that does not match is `400 settings_invalid` for a new namespace and `409 namespace_settings_fixed` for an existing one.
+their vectors, also those of the vector attributes with `from`, makes 0 embedding calls and needs no `[embedding]` table. The profile `settings.embedding.fingerprint` is derived from them unless the request sends it; a fingerprint that does not match is `400 settings_invalid` for a new namespace and `409 namespace_settings_fixed` for an existing one.
 
 `{namespace}` names the namespace to write: any namespace under
 `<storage root>/namespaces/` that the key may write, not only
@@ -860,6 +860,8 @@ published: `409 namespace_not_published`.
 - A change of the `analyzer` of a full-text index is published at once; the index
   is built again by the next maintenance, which publishes it, and the index it
   replaces serves until then ([analyzer](tuning.md#analyzer-of-a-full-text-index)).
+  `"full_text": false` drops the index and keeps its analyzer, unused, for when
+  the index is switched on again.
 - A type is never changed and an attribute is never removed, as that would change
   what the values already stored mean: another type, also an array of another
   element type, is `409 attribute_type_change_refused`, and `null` for an
@@ -922,7 +924,8 @@ documents a filter matched. The request is `400 filter_invalid` when a filter
 names a field or a value that the namespace's schema does not allow.
 
 A patch changes the text only together with the `vector` of the new text, which
-replaces the stored one; nothing is embedded. A `vector` without the text is
+replaces the stored one; nothing is embedded. A `null` `vector` is as if it was
+not given: the stored vector stays. A `vector` without the text is
 `400 vector_not_patchable`. A text without a `vector` would keep the embedding of
 the old text: it is `400 text_not_patchable` where an
 [`[embedding]`](configuration.md#embedding) provider is configured and

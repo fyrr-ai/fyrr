@@ -411,10 +411,6 @@ class NamespaceReport(TypedDict):
     """The typed attributes of the version, name to type."""
     settings: NamespaceSettings
     """The namespace's settings, as its policy records them."""
-    dense_metric: DenseMetric
-    """The distance of the vector index and the rescoring, fixed at creation."""
-    dense_element: DenseElement
-    """The element type of the stored vectors, fixed at creation."""
     read_only: bool
     """Whether the namespace is frozen: writes are refused while it stays readable."""
     rows: int
@@ -614,8 +610,8 @@ class AttributeIndex(TypedDict):
     """The indexes an attribute has: the scalar one unless it says otherwise, and a
     full-text or an n-gram index when it asks for one. An attribute without an
     index is still filtered and sorted: by a scan of the table. The settings of
-    the analyzer belong to the full-text index and are only set with it; an
-    index without one takes the namespace's text analyzer settings.
+    the analyzer belong to the full-text index: without one they are kept and not
+    used. An index without an analyzer takes the namespace's text analyzer settings.
     """
     index: bool
     full_text: bool
