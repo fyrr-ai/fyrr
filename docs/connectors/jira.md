@@ -38,6 +38,9 @@ id = "jira-eng"
 type = "jira"
 permissions = "sync"                   # or "fixed" with readers = [...]
 
+[sources.intervals]                    # for sync only; leave out with fixed
+permissions = "15m"
+
 [sources.settings]
 site_url = "https://acme.atlassian.net"
 cloud_id = "11111111-1111-4111-8111-111111111111"

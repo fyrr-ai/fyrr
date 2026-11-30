@@ -1490,17 +1490,15 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         .unwrap();
     assert_eq!(refresh.status(), 200);
     let publication: Value = refresh.json().await.unwrap();
-    assert_eq!(
-        reader
-            .client
-            .post(format!("{}/admin/refresh", reader.base))
-            .bearer_auth("owned-http-operator-canary")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        429
-    );
+    let early = reader
+        .client
+        .post(format!("{}/admin/refresh", reader.base))
+        .bearer_auth("owned-http-operator-canary")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(early.status(), 429);
+    assert_eq!(early.headers()["retry-after"], "5");
     tokio::time::sleep(Duration::from_secs(5)).await;
     let repeated: Value = reader
         .client

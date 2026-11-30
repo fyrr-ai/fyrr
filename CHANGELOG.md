@@ -839,6 +839,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- `fyrr reader search` works with `[reader.http]` in the file: it searches as
+  `identity.stdio_user`, as `reader serve` without HTTP does. It always ended with
+  `authorization_unavailable`.
+- A `429` of `POST /admin/refresh` says `Retry-After: 5`, its own window, not 60.
 - An archived Jira issue no longer fails every listing of a source with
   `scope.projects` (`jira_listing_search_lag`, which is gone). Search does not
   return it while a direct read still does; the listing now deletes it, as it

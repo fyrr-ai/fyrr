@@ -28,7 +28,8 @@ transport; unparsable JSON frames are ignored. The stdio subject is
 `identity.stdio_user`.
 
 Streamable HTTP (`[reader.http]`): the same tools at `/mcp`, authenticated
-per request by an OIDC access token; see
+per request by an OIDC access token or an
+[API key](identity.md#identityapi_keys); see
 [HTTP login and users](http-users.md#http-boundary).
 
 The `initialize` result carries `instructions`: a short text that says

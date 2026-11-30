@@ -92,6 +92,24 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
             .is_empty()
     );
 
+    // The same subject when the file also serves HTTP, and none without one.
+    let http = root.join("http.toml");
+    let text = std::fs::read_to_string(&config).unwrap()
+        + "\n[reader.http]\nlisten='127.0.0.1:0'\npublic_url='http://127.0.0.1:1/mcp'\n";
+    std::fs::write(&http, &text).unwrap();
+    let arguments = ["reader", "search", "fixture query", "--limit", "20"];
+    assert_eq!(success(&http, &arguments)["hits"], search["hits"]);
+    let nobody = text
+        .lines()
+        .filter(|line| !line.starts_with("stdio_"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(nobody, text);
+    std::fs::write(&http, nobody).unwrap();
+    let refused = run(&http, &arguments);
+    assert!(report(&refused).contains("authorization_unavailable"));
+    assert!(!refused.status.success());
+
     let mut client = super::tools::Mcp::open(&config);
     let found = client.call("search", json!({"query": "fixture query", "limit": 20}));
     assert_eq!(found["isError"], false, "{found}");

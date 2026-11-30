@@ -18,7 +18,7 @@ pub enum ReaderCommand {
     Check,
     /// Verify and prewarm the pinned immutable files without provider calls.
     Prewarm,
-    /// Run one search and print the same JSON as MCP.
+    /// Run one search as `identity.stdio_user` and print the same JSON as MCP.
     Search {
         /// Query text; may start with `-`.
         #[arg(allow_hyphen_values = true)]
@@ -34,10 +34,15 @@ pub enum ReaderCommand {
 /// Runs a reader command.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
-    let loaded = match load(config) {
+    let mut loaded = match load(config) {
         Ok(loaded) => loaded,
         Err(code) => return code,
     };
+    // One search has one subject, that of the stdio transport, whatever the
+    // file serves: over HTTP a reader admits nobody before a request.
+    if matches!(command, ReaderCommand::Search { .. }) {
+        loaded.config.reader.http = None;
+    }
     // The HTTP reader needs a way to authenticate callers; the file stays valid
     // for the writer without one (see `Config::http_authentication_missing`).
     if matches!(command, ReaderCommand::Serve) && loaded.config.http_authentication_missing() {
