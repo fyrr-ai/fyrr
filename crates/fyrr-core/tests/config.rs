@@ -1503,25 +1503,6 @@ fn dense_metric_and_element_default_to_cosine_and_f16_and_are_recorded_when_set(
     }
 }
 #[test]
-fn a_namespace_written_through_the_api_cannot_take_the_name_of_the_row_key() {
-    let bad = |text: &str| !errors(&parse(&format!("{MINIMAL}\n{text}")).unwrap()).is_empty();
-    for (taken, free) in [
-        (
-            "[namespace.write_api]\ntext_attribute='id'",
-            "[namespace.write_api]\ntext_attribute='key'",
-        ),
-        (
-            "[namespace.write_api]\n[namespace.attributes]\nid='int'",
-            "[namespace.write_api]\n[namespace.attributes]\nkey='int'",
-        ),
-    ] {
-        assert!(bad(taken), "{taken}");
-        assert!(!bad(free), "{free}");
-    }
-    // The rows of a connector have no such key.
-    assert!(!bad("[namespace.attributes]\nid='int'"));
-}
-#[test]
 fn namespace_vectors_are_declared_with_dimensions_and_a_source_and_are_recorded() {
     let declared = format!(
         "{MINIMAL}\n[namespace.write_api]\n[namespace.attributes]\ntitle='string'\nbody='int'\n\

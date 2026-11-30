@@ -36,10 +36,10 @@ pub(crate) use group::{
     Outcome, VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, change_schema,
     check_schema_change, commit_one, drop_attribute_indexes,
 };
-pub(crate) use namespace::configured_identity;
 pub(crate) use namespace::create_with;
 pub use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;
+pub(crate) use namespace::{configured_identity, takes_row_key};
 pub use namespace::{create, delete, set_read_only, set_read_only_held};
 pub(crate) use namespace::{ensure_writable, publish_policy};
 pub(crate) use publication::{previous_manifest, publish};

@@ -273,7 +273,7 @@ The document write API refuses a value that does not fit its type with a named
 error: `attribute_type_mismatch`, `attribute_value_invalid` or
 `attribute_value_too_large` (a `string` over 4096 bytes). A schema is refused
 with `attribute_limit_exceeded` (a 129th attribute), `attribute_name_invalid` or
-`attribute_name_reserved`. A namespace with `[namespace.write_api]` cannot declare `id` (the key of a row) as an attribute or as its `text_attribute`: a request that asks for it is `400 settings_invalid`, and a file that does fails `config check`.
+`attribute_name_reserved`. No namespace that the write API writes is created with `id` (the key of a row) as an attribute or as its `text_attribute`: the request is `400 settings_invalid`, and `fyrr writer namespace create` fails with `settings_invalid`.
 
 ### Inferred attributes
 
@@ -373,7 +373,7 @@ defaults of a new namespace, recorded in it and fixed for its life.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `text_attribute` | `"text"` | The key of a row that holds its text, which is embedded when the row carries no `vector`, full-text indexed and returned as the content of its record. Not one of `attributes`, and not `id`. |
+| `text_attribute` | `"text"` | The key of a row that holds its text, which is embedded when the row carries no `vector`, full-text indexed and returned as the content of its record. Not one of `attributes`, and not `id` for a namespace that is created. |
 | `open` | `false` | `false`: a row is readable by the reader tokens it names and a row without any by nobody. `true`: every authenticated subject of the deployment reads every row. |
 
 ### `[namespace.retrieval]`

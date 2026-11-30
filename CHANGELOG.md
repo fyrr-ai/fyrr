@@ -855,10 +855,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
-- `writer namespace create` and `config check` refuse what the HTTP API refuses: a
-  `[namespace.write_api]` whose `text_attribute` is `id`, the key of a row, or an
-  attribute `id` beside it. Such a namespace was created, and every upsert was
-  `400 text_missing`. An existing one is served as before; rename the key in the file.
+- `writer namespace create` refuses what the HTTP API refuses (`settings_invalid`): a
+  namespace of the write API whose `text_attribute` is `id`, the key of a row, or that
+  declares an attribute `id`. Every upsert to the first was `400 text_missing`, and no
+  row could set the second. A namespace that has either works as before.
+- A request that creates a namespace with `settings.rerank` on a process without
+  `[namespace.rerank]` is `400 settings_invalid`, not `503 unavailable` at every repeat.
 - The HTTP API answers a serving head or a policy that is damaged or of a newer major
   with `503 unavailable` on every write route. `PATCH` and `DELETE` of a namespace
   answered `400 settings_invalid`.

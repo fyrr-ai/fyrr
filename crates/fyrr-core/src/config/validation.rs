@@ -16,9 +16,6 @@ impl LoadedConfig {
             config.embedding.dimensions,
             &mut error,
         );
-        if let Some(path) = config.namespace.settings.row_key_taken() {
-            error(path, "`id` is the key of a row of the write API".into());
-        }
         embedding(config, &mut error);
         ranges(config, &mut error);
         storage(config, &mut error);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::commit::takes_row_key;
 
 /// How long a schema change waits for the lease: tries, and the pause between them.
 const LEASE_WAIT_TRIES: u32 = 50;
@@ -69,15 +70,16 @@ pub(super) fn changed_schema(
     let next = laid_over(current, request)?;
     crate::commit::check_schema_change(current, &next)?;
     if next != *current {
-        check_settings(&next)?;
+        // One that has it already goes on.
+        check_settings(&next, takes_row_key(&next) && !takes_row_key(current))?;
     }
     Ok(next)
 }
 
 /// Settings are held to the bounds of a configuration before anything is built
 /// from them.
-fn check_settings(settings: &NamespaceSettings) -> Result<(), WriterError> {
-    if settings.validate().is_err() || settings.namespace.row_key_taken().is_some() {
+fn check_settings(settings: &NamespaceSettings, takes_row_key: bool) -> Result<(), WriterError> {
+    if settings.validate().is_err() || takes_row_key {
         return Err(WriterError::SettingsInvalid);
     }
     Ok(())
@@ -115,7 +117,7 @@ pub(super) async fn resolve_namespace(
 ) -> Result<(Option<(ServingHead, PolicyArtifact)>, NamespaceSettings), ApiError> {
     let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
         let settings = laid_over(&crate::commit::namespace_settings(config), requested)?;
-        check_settings(&settings)?;
+        check_settings(&settings, takes_row_key(&settings))?;
         return Ok((None, settings));
     };
     let (store, root) = fyrr_reader::storage::namespace_store(config)?;

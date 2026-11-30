@@ -191,9 +191,12 @@ async fn check(
         _ => AttributeSchema::new(),
     };
     settings.namespace.attributes.extend(added.clone());
-    let config = process
-        .with_settings(&settings)
-        .ok_or(ApiError(503, "unavailable"))?;
+    let config = process.with_settings(&settings).ok_or(match head {
+        // A namespace with a reranker, which this process cannot reach.
+        Some(_) => ApiError(503, "unavailable"),
+        // Only the request asks for one.
+        None => WriterError::SettingsInvalid.into(),
+    })?;
     let text_key = config
         .namespace
         .settings

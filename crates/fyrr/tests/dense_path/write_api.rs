@@ -2310,6 +2310,8 @@ async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_s
         json!({"typo": null}),
         // An array is no object, nor a stand-in for a `null` member.
         json!({"write_api": []}),
+        // A reranker, which the process has no `[namespace.rerank]` to reach.
+        json!({"rerank": {"model": "m", "candidates": 5, "weight": 0.5}}),
     ] {
         assert_eq!(
             writer
@@ -2348,24 +2350,73 @@ async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_s
     );
 }
 
-/// A namespace whose rows could not carry their text is not created, whichever way.
+/// A namespace whose rows could not carry their text, or an attribute, is not created
+/// by a file that asks for it, which is no fault of the file for what it serves.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
-async fn identity_write_api_creates_no_namespace_whose_text_is_the_row_key_on_storage() {
+async fn identity_write_api_creates_no_namespace_that_takes_the_row_key_on_storage() {
     let (config, root) = setup_sized(Backend::Local, 0);
     let text = std::fs::read_to_string(&config).unwrap();
     let base = &text[..text.find("[[sources]]").unwrap()];
-    for (attribute, created) in [("id", false), ("body", true)] {
-        let set = format!("{base}\n[namespace.write_api]\ntext_attribute = '{attribute}'\n");
-        std::fs::write(&config, set).unwrap();
-        for args in [&["config", "check"][..], &["writer", "namespace", "create"]] {
-            let output = host_command(&config).args(args).output().unwrap();
-            assert_eq!(output.status.success(), created, "{}", report(&output));
-            let shown = report(&output).contains("namespace.write_api.text_attribute");
-            assert_eq!(shown, !created, "{}", report(&output));
-        }
+    for (settings, created) in [
+        ("text_attribute = 'id'", false),
+        ("[namespace.attributes]\nid = 'int'", false),
+        (
+            "text_attribute = 'body'\n[namespace.attributes]\nkey = 'int'",
+            true,
+        ),
+    ] {
+        let file = format!("{base}\n[namespace.write_api]\n{settings}\n");
+        std::fs::write(&config, file).unwrap();
+        let run = |args: &[&str]| host_command(&config).args(args).output().unwrap();
+        let check = run(&["config", "check"]);
+        assert!(check.status.success(), "{}", report(&check));
+        let create = run(&["writer", "namespace", "create"]);
+        assert_eq!(create.status.success(), created, "{}", report(&create));
+        assert_eq!(report(&create).contains("settings_invalid"), !created);
         assert_eq!(storage(&config).join("head.json").exists(), created);
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// One that has an attribute `id` is written, read and maintained with a file that
+/// declares it: the key of a row is not the attribute, which stays null.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    embed(&root, &["blue shirt"]);
+    publish_keys(&config);
+    success(&config, &["writer", "namespace", "create"]);
+    // It was created before the rule: its first policy declares the attribute.
+    let read = |path: PathBuf| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut head: Value = read(storage(&config).join("head.json"));
+    let policy = storage(&config).join(head["policy"]["object"].as_str().unwrap());
+    let mut declared: Value = read(policy.clone());
+    declared["settings"]["attributes"]["id"] = "int".into();
+    let declared = serde_json::to_vec(&declared).unwrap();
+    head["policy"]["digest"] = fyrr_reader::embedding::digest(&declared).into();
+    std::fs::write(&policy, declared).unwrap();
+    std::fs::write(storage(&config).join("head.json"), head.to_string()).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let file = text.replace(
+        "open = true\n",
+        "open = true\n[namespace.attributes]\nid = 'int'\n",
+    );
+    std::fs::write(&config, file).unwrap();
+
+    let writer = Writer::start(&config, &root, address).await;
+    let row = json!({"upserts": [{"id": "a", "text": "blue shirt"}]});
+    let written = writer.post(WRITE_KEY, "dense-fixture", &row).await;
+    assert_eq!(written, (200, json!({"upserted": 1, "deleted": 0})));
+    assert_eq!(stored(&config, "id IS NULL").await.num_rows(), 1);
+    let more = json!({"settings": {"attributes": {"owner": "string"}}});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &more).await.0, 200);
+    assert_eq!(hits(&config, "blue shirt"), ["a"]);
+    run_when_free(&config, &["writer", "maintain"]).await;
+    drop(writer);
     std::fs::remove_dir_all(root).unwrap();
 }
 
