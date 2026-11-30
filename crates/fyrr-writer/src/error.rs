@@ -34,6 +34,7 @@ writer_errors! {
     PublicationInvalid => ("publication_invalid", false),
     EnvelopeNamespaceInvalid => ("envelope_namespace_invalid", false),
     CursorInvalid => ("cursor_invalid", false),
+    CursorBehind => ("cursor_behind", false),
     ImmutableObjectConflict => ("immutable_object_conflict", false),
     CursorNamespaceInvalid => ("cursor_namespace_invalid", false),
     SyncBusy => ("sync_busy", false),

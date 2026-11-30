@@ -71,17 +71,50 @@ pub(super) fn settled(commit: &Path, blocked: &[&str]) {
     }
 }
 
-/// Runs `command` at `config` on a storage that refuses every write after the
-/// first `writes`, as one that died there leaves it, and the time of its leases
-/// passes.
-pub(super) fn dies(
+/// What storage does to the write after the first `writes` of a process. The files
+/// of the dataset, which no answer but Lance's reads, are no writes of `After` and
+/// `Answer`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Cut {
+    /// It refuses that one and every later one, as the process died before it.
+    Before,
+    /// It takes that one, whose answer is lost, and no later one.
+    After,
+    /// It takes that one, whose answer is lost, and the later ones.
+    Answer,
+}
+
+/// Runs `command` at `config` on a storage that does `cut` to the write after the
+/// first `writes`, and the time of its leases passes. Also whether there was one.
+pub(super) fn cut(
     config: &Path,
     writes: usize,
+    cut: Cut,
     command: impl FnOnce(&Path) -> std::process::Output,
-) -> std::process::Output {
-    let seen = AtomicUsize::new(0);
+) -> (std::process::Output, bool) {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    let lost = std::sync::Mutex::new(None::<String>);
     let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
-        !after && request.starts_with("PUT ") && seen.fetch_add(1, Ordering::SeqCst) >= writes
+        if !request.starts_with("PUT ") {
+            return false;
+        }
+        let mut lost = lost.lock().unwrap();
+        if after {
+            return lost.take_if(|at| at == request).is_some();
+        }
+        let at = if cut == Cut::Before || !request.contains("/dataset.lance/") {
+            count.fetch_add(1, Ordering::SeqCst)
+        } else {
+            // Of a process that died there is no later write of any kind.
+            let written = count.load(Ordering::SeqCst);
+            return written > writes && cut == Cut::After;
+        };
+        if at == writes && cut != Cut::Before {
+            *lost = Some(request.to_owned());
+            return false;
+        }
+        at >= writes && cut != Cut::Answer
     });
     let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
@@ -91,7 +124,16 @@ pub(super) fn dies(
     let output = command(&crate::dense_path::corrections::proxied(config, &endpoint));
     drop(proxy);
     fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
-    output
+    (output, seen.load(Ordering::SeqCst) > writes)
+}
+
+/// [`cut`] as a process that died before the write leaves it.
+pub(super) fn dies(
+    config: &Path,
+    writes: usize,
+    command: impl FnOnce(&Path) -> std::process::Output,
+) -> std::process::Output {
+    cut(config, writes, Cut::Before, command).0
 }
 
 pub(super) async fn lose_cursor(config: &Path) {
@@ -218,10 +260,10 @@ async fn incremental_a_members_read_counts_once_its_cursor_write_confirmed_it_on
     let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
         .await
         .unwrap();
-    assert!(dead.iter().any(|e| !resolved.contains(&e.envelope_id)));
+    assert!(dead.iter().any(|e| !resolved.applied(&e.envelope_id)));
     let left = parts(&worker).await;
     assert!(!left.is_empty());
-    assert!(left.iter().all(|e| resolved.contains(&e.envelope_id)));
+    assert!(left.iter().all(|e| resolved.applied(&e.envelope_id)));
 }
 
 /// A worker whose lease another took over puts a snapshot late: it is not on the

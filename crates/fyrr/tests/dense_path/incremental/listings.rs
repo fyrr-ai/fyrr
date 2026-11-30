@@ -401,14 +401,10 @@ async fn incremental_a_listing_over_a_group_deletes_everything_in_steps_on_stora
     }
     assert_eq!(documents(&worker).await, ["a"]);
     settled(&commit, json!([]));
-    let applied =
-        publication(&commit).await.1.chain_applied["incremental"][&SyncKind::Reconcile].clone();
+    let applied = publication(&commit).await.1.chains["incremental"][&SyncKind::Reconcile].clone();
     assert_eq!(
         Some(applied),
-        cursor_of(&worker, SyncKind::Reconcile)
-            .await
-            .last
-            .map(|last| last.id)
+        cursor_of(&worker, SyncKind::Reconcile).await.last
     );
 }
 
@@ -487,9 +483,9 @@ async fn incremental_a_late_listing_of_a_worker_that_lost_its_lease_deletes_noth
     settled(&commit, json!([]));
 }
 
-/// A cursor put back as it was before a listing that a publication applied
-/// does not reach it: the listings of its source wait, so that none deletes,
-/// and the content and the rest of the source go on.
+/// A cursor put back as it was before a listing that a publication applied is
+/// refused: no listing of its source is written, so that none deletes, and the
+/// content and the rest of the source go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_listing_cursor_moved_back_deletes_nothing_on_storage() {
@@ -503,13 +499,12 @@ async fn incremental_a_listing_cursor_moved_back_deletes_nothing_on_storage() {
     publish(&commit);
     put_cursor(&worker, &before).await;
     listing(&root, 4, complete(&[]));
-    // The first read can meet the ID of a listing of the cursor's later state.
-    if !read(&worker).status.success() {
-        read_ok(&worker);
-    }
+    let refused = read(&worker);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("cursor_behind"));
     publish(&commit);
     assert_eq!(documents(&worker).await, ["a", "b"]);
-    settled(&commit, json!(["incremental"]));
+    settled(&commit, json!([]));
     input(
         &root,
         json!({"epoch":5,"content":[[doc("c","r1","fixture document 2")]]}),

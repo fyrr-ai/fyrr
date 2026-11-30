@@ -359,6 +359,17 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
                 }
                 latest_applied = Some(path);
             }
+            manifest
+                .chains
+                .entry(envelope.source_id)
+                .or_default()
+                .insert(
+                    envelope.kind,
+                    fyrr_core::connector::LastEnvelope {
+                        sequence: envelope.sequence,
+                        id: envelope.envelope_id.clone(),
+                    },
+                );
             manifest.envelope_ids.push(envelope.envelope_id);
         }
         // The evidence of this publication: one checkpoint of every receipt up

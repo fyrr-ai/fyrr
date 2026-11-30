@@ -1,6 +1,6 @@
 {
   "schema_version": "6.0",
-  "envelope_id": "env-6ca49aedee91c2774a574e3fe193b827",
+  "envelope_id": "env-local-docs-reconcile-0000000000000003-00000000-6ca49aedee91c2774a574e3fe193b827",
   "namespace": "acme",
   "source_id": "local-docs",
   "kind": "reconcile",

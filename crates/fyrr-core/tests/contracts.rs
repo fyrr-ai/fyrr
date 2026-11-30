@@ -53,6 +53,38 @@ fn publication_lineage_refuses_gaps_and_wrong_endpoints() {
         ids.push(ids[0].clone());
         assert!(parse::<ContentManifest>(&duplicated).is_err(), "{field}");
     }
+    // A watermark is the envelope at its own position, and a rejection has one.
+    let pristine = common::read_json("fixtures/contracts/content-manifest/manifest.json");
+    for (pointer, wrong) in [
+        ("/chains/jira-eng/content/sequence", json!(8)),
+        (
+            "/chains/jira-eng/content/id",
+            json!("env-00000000000000000000000000000000"),
+        ),
+        (
+            "/chains/jira-eng/content/id",
+            pristine["chains"]["jira-eng"]["permissions"]["id"].clone(),
+        ),
+        (
+            "/open_rejections/0",
+            json!("env-00000000000000000000000000000000"),
+        ),
+    ] {
+        let mut invalid = pristine.clone();
+        *invalid.pointer_mut(pointer).unwrap() = wrong;
+        assert!(parse::<ContentManifest>(&invalid).is_err(), "{pointer}");
+    }
+    for field in ["chains", "open_rejections"] {
+        let mut missing = pristine.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(parse::<ContentManifest>(&missing).is_err(), "{field}");
+    }
+    let mut twice = pristine["open_rejections"].clone();
+    let id = twice[0].clone();
+    twice.as_array_mut().unwrap().push(id);
+    let mut duplicated = pristine.clone();
+    duplicated["open_rejections"] = twice;
+    assert!(parse::<ContentManifest>(&duplicated).is_err());
     for field in ["applied_envelope_ids", "rejected_envelope_ids"] {
         let mut duplicated = common::read_json("fixtures/contracts/envelope-checkpoint/valid.json");
         let ids = duplicated[field].as_array_mut().unwrap();
@@ -419,8 +451,7 @@ fn add_future_fields(value: &mut Value) {
                 "config_schema",
                 "fixed_grants",
                 "attributes",
-                "chain_applied",
-                "chain_resolved",
+                "chains",
                 // Nested settings that a configuration file shares: a minor
                 // adds settings beside them, never inside them.
                 "analyzer",

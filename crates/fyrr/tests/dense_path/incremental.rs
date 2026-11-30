@@ -20,6 +20,8 @@ mod members;
 mod redelivery;
 #[path = "incremental/replay.rs"]
 mod replay;
+#[path = "incremental/watermark.rs"]
+mod watermark;
 
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]
@@ -2202,12 +2204,7 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
     damage[offset] ^= 1;
     store.put(&path, damage.into()).await.unwrap();
     publish(&commit);
-    let (_, manifest) = publication(&worker).await;
-    assert!(
-        manifest
-            .rejected_envelope_ids
-            .contains(&pending.envelope_id)
-    );
+    assert_eq!(resolved(&commit, &pending.envelope_id).await, (false, true));
     let batch = rows(&worker).await;
     assert!(
         batch
@@ -2249,11 +2246,9 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
             .await
             .unwrap();
         publish(&commit);
-        let (_, manifest) = publication(&worker).await;
-        assert!(
-            manifest
-                .rejected_envelope_ids
-                .contains(&envelope.envelope_id),
+        assert_eq!(
+            resolved(&commit, &envelope.envelope_id).await,
+            (false, true),
             "{case}"
         );
         assert_eq!(rows(&worker).await.num_rows(), 2);
@@ -3964,12 +3959,12 @@ async fn incremental_deletes_after_empty_content_over_group_bytes_are_published_
     }
 }
 
-/// A commit reads each rejection marker of the head once, the idle check before
-/// it included, and none that it writes: here empty content of three sources over
+/// A commit reads no rejection marker, the idle check before it included: the IDs
+/// of the head tell what is rejected. Here empty content of three sources over
 /// the age, one after the other.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_commit_reads_each_rejection_marker_once_on_storage() {
+async fn incremental_a_commit_reads_no_rejection_marker_on_storage() {
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     let (worker, commit, root) = fixture_host(768, false);
     drop_other_sources(&worker).await;
@@ -3991,8 +3986,8 @@ async fn incremental_a_commit_reads_each_rejection_marker_once_on_storage() {
     let observed = commit.parent().unwrap().join("observed.toml");
     let config = std::fs::read_to_string(&commit).unwrap();
     std::fs::write(&observed, config.replace(&endpoint, &proxy)).unwrap();
-    for (markers, source) in ["incremental", "second", "third"].into_iter().enumerate() {
-        input(&root, json!({"epoch":markers + 1,"content":[[]]}));
+    for (n, source) in ["incremental", "second", "third"].into_iter().enumerate() {
+        input(&root, json!({"epoch":n + 1,"content":[[]]}));
         worker_sync(&worker, &[source, "--kind", "content"]);
         let waiting = pending_envelopes(&commit).await;
         expire(&commit, &waiting[0]).await;
@@ -4002,11 +3997,7 @@ async fn incremental_a_commit_reads_each_rejection_marker_once_on_storage() {
             resolved(&commit, &waiting[0].envelope_id).await,
             (false, true)
         );
-        let mut read = reads.lock().unwrap().clone();
-        assert_eq!(read.len(), markers, "{read:?}");
-        read.sort();
-        read.dedup();
-        assert_eq!(read.len(), markers, "{read:?}");
+        assert_eq!(*reads.lock().unwrap(), [""; 0]);
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(guard);
@@ -4461,7 +4452,10 @@ async fn incremental_a_new_cursor_follows_the_lease_generations_of_the_log_on_st
         "{} after {old_generation}",
         new.lease.as_ref().unwrap().epoch
     );
-    assert_ne!(new.last.unwrap().id, old_last.id);
+    let new_last = new.last.unwrap();
+    assert!(new_last.sequence > old_last.sequence);
+    let waiting = pending_envelopes(&commit).await;
+    assert!(waiting.iter().any(|e| e.envelope_id == new_last.id));
 }
 
 /// A copy has no chain and nothing applied: its sources read again from the start.
@@ -4485,13 +4479,13 @@ async fn incremental_copy_clears_the_chain_of_the_cursors_on_storage() {
             .last
             .is_some()
     );
-    assert!(!publication(&commit).await.1.chain_applied.is_empty());
+    assert!(!publication(&commit).await.1.chains.is_empty());
     let to = super::namespace_copy::elsewhere(&worker, "chain-copy", None);
     super::namespace_copy::copied(&worker, &to);
     let copied = cursor_of(&to, SyncKind::Permissions).await;
     assert!(copied.last.is_none() && copied.cursor.is_none());
     assert!(copied.sequence > 0, "the numeric sequence is kept");
-    assert!(publication(&to).await.1.chain_applied.is_empty());
+    assert!(publication(&to).await.1.chains.is_empty());
     let _ = root;
 }
 
@@ -4666,7 +4660,7 @@ async fn incremental_content_waits_for_a_confirmed_revoke_before_any_envelope_wa
         publication(&commit)
             .await
             .1
-            .chain_applied
+            .chains
             .get("incremental")
             .is_none_or(|kinds| !kinds.contains_key(&SyncKind::Permissions))
     );
@@ -4927,7 +4921,7 @@ async fn drop_other_sources(config: &Path) {
     let loaded = fyrr_core::config::load(config).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let listed: Vec<_> = store
-        .list(Some(&ns.join("envelopes")))
+        .list(Some(&ns.clone().join("envelopes")))
         .try_collect()
         .await
         .unwrap();
@@ -4938,6 +4932,16 @@ async fn drop_other_sources(config: &Path) {
                 .unwrap();
         if envelope.source_id != "incremental" {
             store.delete(&object.location).await.unwrap();
+        }
+    }
+    // The cursors that confirmed them go too: their chains are whole, and empty.
+    for source in ["allowed", "denied"] {
+        for kind in ["content", "permissions", "members", "reconcile"] {
+            let path = ns
+                .clone()
+                .join("cursors")
+                .join(format!("{source}-{kind}.json"));
+            let _ = store.delete(&path).await;
         }
     }
 }
@@ -5092,10 +5096,11 @@ async fn put_marker(config: &Path, envelope: &PreparedEnvelope) {
         .unwrap();
 }
 
-/// What each publication, and the head after the last one, resolved of each
-/// chain, applied and refused alike, is a prefix of it: no link was resolved
-/// before an older one, which a worker that reads from the start of the rejected
-/// one would lose, and none waits behind one that is resolved.
+/// Every link that a cursor confirmed is taken once or waits, and the watermarks
+/// tell which: what is at or below one was applied by the publication that first
+/// had it there, and by no other, or the head names that it was refused; nothing
+/// above it was, and no commit is to take anything below. What a retired source
+/// left is refused, named or not.
 async fn assert_prefixes(config: &Path) {
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
@@ -5107,7 +5112,14 @@ async fn assert_prefixes(config: &Path) {
     let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
         .await
         .unwrap();
-    let manifests: Vec<_> = fyrr_reader::storage::manifest_chain(
+    let waiting: BTreeSet<_> = fyrr_writer::commit::pending(&loaded.config, &head)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.envelope_id)
+        .collect();
+    // The oldest first.
+    let mut manifests: Vec<_> = fyrr_reader::storage::manifest_chain(
         store.clone(),
         ns.clone(),
         head.content.as_ref().map(|p| p.manifest.clone()),
@@ -5115,22 +5127,18 @@ async fn assert_prefixes(config: &Path) {
     .try_collect()
     .await
     .unwrap();
-    // The sequence of the publication that resolved each envelope: what the head
-    // rejected comes after them all, what maintenance cut before them all.
-    let mut resolved_at: std::collections::BTreeMap<_, _> = head
-        .rejected_envelope_ids
-        .iter()
-        .map(|id| (id.clone(), u64::MAX))
-        .collect();
-    for manifest in manifests {
-        for id in manifest
-            .envelope_ids
-            .into_iter()
-            .chain(manifest.rejected_envelope_ids)
-        {
-            resolved_at.insert(id, manifest.sequence);
-        }
+    manifests.reverse();
+    // At most two open rejections of a chain, with a position each.
+    let mut open = std::collections::BTreeMap::new();
+    for id in resolved.open_rejections() {
+        let at = fyrr_core::envelope::chain_position(id).unwrap();
+        *open.entry((at.source_id, at.kind)).or_insert(0) += 1;
     }
+    assert!(open.values().all(|count| *count <= 2), "{open:?}");
+    let policy: fyrr_core::publication::PolicyArtifact =
+        fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.policy)
+            .await
+            .unwrap();
     let cursors: Vec<_> = store
         .list(Some(&ns.clone().join("cursors")))
         .try_collect()
@@ -5141,26 +5149,57 @@ async fn assert_prefixes(config: &Path) {
             fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
                 .await
                 .unwrap();
-        let mut newer: Option<u64> = None;
-        let mut next = cursor.last.map(|last| last.id);
+        if policy.retired_sources.contains_key(&cursor.source_id) {
+            continue;
+        }
+        let mut next = cursor.last.clone().map(|last| last.id);
+        let mut above = true;
         while let Some(id) = next.take() {
-            let at = resolved
-                .contains(&id)
-                .then(|| resolved_at.get(&id).copied().unwrap_or(0));
-            assert!(
-                newer.is_none_or(|newer| at.is_some_and(|at| at <= newer)),
-                "{id} of the {} chain of {} is resolved at {at:?}, a newer link at {newer:?}",
-                cursor.kind.as_str(),
-                cursor.source_id
+            let at = fyrr_core::envelope::chain_position(&id).unwrap();
+            assert_eq!(
+                (at.source_id, at.kind),
+                (cursor.source_id.as_str(), cursor.kind)
             );
-            newer = at;
-            // Cleanup deletes the links that are resolved, the oldest first.
+            let taken = resolved.contains(&id);
+            assert!(taken || above, "{id} waits below one that is taken");
+            above = !taken;
+            let first = manifests.iter().position(|manifest| {
+                let end = manifest.chains.get(at.source_id);
+                end.and_then(|kinds| kinds.get(&at.kind))
+                    .is_some_and(|end| at.sequence <= end.sequence)
+            });
+            let applied: Vec<_> = (0..manifests.len())
+                .filter(|n| manifests[*n].envelope_ids.contains(&id))
+                .collect();
+            assert!(
+                applied.is_empty() || applied == [first.unwrap()],
+                "{id} is applied by {applied:?}, at the watermark of {first:?}"
+            );
+            assert_eq!(taken, !waiting.contains(&id), "{id} is taken, or waits");
+            // The head before the first content, and the manifest that followed it,
+            // name of the rejections of a chain the newest, and all before it are
+            // at or below that.
+            let genesis = first.is_none_or(|n| manifests[n].previous_publication_id.is_none());
+            let named = resolved.rejected(&id)
+                || genesis
+                    && resolved.rejected_ids().any(|id| {
+                        let end = fyrr_core::envelope::chain_position(id);
+                        end.is_some_and(|end| {
+                            (end.source_id, end.kind) == (at.source_id, at.kind)
+                                && end.sequence > at.sequence
+                        })
+                    });
+            let marker = ns.clone().join("rejections").join(format!("{id}.json"));
+            assert!(
+                !taken || resolved.applied(&id) || named && store.head(&marker).await.is_ok(),
+                "{id} is neither applied nor refused"
+            );
+            // Cleanup deletes the links that are taken, the oldest first.
             let path = ns.clone().join("envelopes").join(format!("{id}.json"));
-            let Ok(link) =
-                fyrr_reader::storage::read_contract::<PreparedEnvelope>(store.as_ref(), &path)
-                    .await
-            else {
-                break;
+            let link: PreparedEnvelope = match store.get(&path).await {
+                Ok(object) => fyrr_core::parse_contract(&object.bytes().await.unwrap()).unwrap(),
+                Err(object_store::Error::NotFound { .. }) if taken => break,
+                Err(error) => panic!("{id}: {error}"),
             };
             next = link.previous;
         }
@@ -5552,7 +5591,7 @@ async fn incremental_a_replacement_is_committed_after_the_older_content_of_its_s
     );
     assert_eq!(states, [(true, false); 3]);
     assert_eq!(
-        publication(&commit).await.1.chain_applied["incremental"][&SyncKind::Content],
+        publication(&commit).await.1.chains["incremental"][&SyncKind::Content].id,
         parts[0].envelope_id
     );
 }
@@ -5650,12 +5689,11 @@ async fn listing_precedes_content(publish_older: bool, replaced: &[&str]) {
 
 /// A content link that the commit refuses while it applies it is rejected and
 /// never applied, also when it changed another document: the manifest lists it
-/// only as rejected, `chain_applied` names the link before it and
-/// `chain_resolved` names it. The replacement is applied: `chain_applied` moves
-/// on to it, and `chain_resolved` names nothing.
+/// only as rejected, and the watermark is that link: it was taken. The replacement
+/// is applied, and the watermark moves on to it.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_chain_applied_skips_a_content_link_refused_during_apply_on_storage() {
+async fn incremental_the_watermark_is_a_content_link_refused_during_apply_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let replace = |id: &str, prior: &str, revision: &str, text: &str| json!({"id":id,"revision":revision,"expected_prior_revision":prior,"texts":[text]});
@@ -5685,22 +5723,13 @@ async fn incremental_chain_applied_skips_a_content_link_refused_during_apply_on_
     assert_eq!(revisions(&stored, "b"), ["r3"]);
     let (_, manifest) = publication(&commit).await;
     assert!(manifest.envelope_ids.contains(&older.envelope_id));
-    assert!(manifest.rejected_envelope_ids.contains(&newer.envelope_id));
-    let link = &manifest.chain_applied["incremental"][&SyncKind::Content];
-    let sequence = queued
-        .iter()
-        .find(|e| &e.envelope_id == link)
-        .unwrap()
-        .sequence;
-    assert!(
-        link == &older.envelope_id && !manifest.envelope_ids.contains(&newer.envelope_id),
-        "served r2; chain_applied sequence {sequence}, expected {}; r3 applied: {}, rejected: true",
-        older.sequence,
-        manifest.envelope_ids.contains(&newer.envelope_id)
-    );
+    assert!(!manifest.envelope_ids.contains(&newer.envelope_id));
+    assert_eq!(resolved(&commit, &newer.envelope_id).await, (false, true));
+    assert_eq!(manifest.open_rejections, [newer.envelope_id.as_str()]);
+    let end = &manifest.chains["incremental"][&SyncKind::Content];
     assert_eq!(
-        manifest.chain_resolved["incremental"],
-        [(SyncKind::Content, newer.envelope_id.clone())].into()
+        (end.sequence, &end.id),
+        (newer.sequence, &newer.envelope_id)
     );
     healthy(&commit);
 
@@ -5716,10 +5745,9 @@ async fn incremental_chain_applied_skips_a_content_link_refused_during_apply_on_
     let (_, manifest) = publication(&commit).await;
     assert_eq!(manifest.envelope_ids, [replacement.envelope_id.as_str()]);
     assert_eq!(
-        manifest.chain_applied["incremental"][&SyncKind::Content],
+        manifest.chains["incremental"][&SyncKind::Content].id,
         replacement.envelope_id
     );
-    assert!(manifest.chain_resolved.is_empty());
 }
 
 /// Nothing waits and nothing is blocked.
@@ -5872,35 +5900,33 @@ async fn refused_links_cost(beside: Beside, budget: [[(usize, usize); 3]; 4]) {
     assert_eq!(resolved(&commit, &link).await, (true, false));
     assert_eq!(reads, 0, "a refused envelope was read again");
     let (_, manifest) = publication(&commit).await;
-    assert_eq!(
-        manifest.chain_ends()["incremental"].get(&SyncKind::Content),
-        Some(&link)
-    );
-    assert!(manifest.chain_resolved.is_empty());
+    assert_eq!(manifest.chains["incremental"][&SyncKind::Content].id, link);
 }
 
-/// Of each refused link, a commit reads the marker, and a status its envelope
-/// and, twice, its publication.
+/// Of each refused link a commit reads nothing, and a status its envelope and, once,
+/// its publication.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_refused_links_cost_no_envelope_read_on_storage() {
     let budget = [
-        [(70, 0), (16, 0), (71, 0)],
-        [(105, 0), (16, 0), (74, 1)],
-        [(110, 0), (16, 0), (89, 6)],
-        [(116, 0), (16, 0), (107, 12)],
+        [(64, 0), (15, 0), (65, 0)],
+        [(64, 0), (15, 0), (67, 1)],
+        [(64, 0), (15, 0), (77, 6)],
+        [(64, 0), (15, 0), (89, 12)],
     ];
     refused_links_cost(Beside::Nothing, budget).await;
 }
 
+/// Once the watermark is at its sequence, the envelope of the dead worker costs
+/// a commit nothing.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_refused_links_cost_no_envelope_read_beside_a_dead_worker_on_storage() {
     let budget = [
-        [(77, 0), (21, 0), (72, 0)],
-        [(112, 0), (21, 0), (75, 1)],
-        [(117, 0), (21, 0), (90, 6)],
-        [(123, 0), (21, 0), (108, 12)],
+        [(66, 0), (18, 0), (66, 0)],
+        [(64, 0), (15, 0), (68, 1)],
+        [(64, 0), (15, 0), (78, 6)],
+        [(64, 0), (15, 0), (90, 12)],
     ];
     refused_links_cost(Beside::Unconfirmed, budget).await;
 }
@@ -5909,18 +5935,17 @@ async fn incremental_refused_links_cost_no_envelope_read_beside_a_dead_worker_on
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_refused_links_cost_no_envelope_read_beside_an_unreadable_one_on_storage() {
     let budget = [
-        [(92, 0), (26, 0), (75, 0)],
-        [(127, 0), (26, 0), (78, 1)],
-        [(132, 0), (26, 0), (93, 6)],
-        [(138, 0), (26, 0), (111, 12)],
+        [(84, 0), (23, 0), (69, 0)],
+        [(84, 0), (23, 0), (71, 1)],
+        [(84, 0), (23, 0), (81, 6)],
+        [(84, 0), (23, 0), (93, 12)],
     ];
     refused_links_cost(Beside::Unreadable, budget).await;
 }
 
 /// A content cursor put back to a refused link after later links were applied
 /// blocks the source, also after cleanup deleted one of their envelopes: its
-/// next read writes a link under the ID of an applied one, which no commit
-/// takes again, and `writer status` reports it.
+/// next read is refused, and `writer status` reports it.
 async fn cursor_put_back_to_a_refused_link(cleaned: bool) {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
@@ -5967,13 +5992,11 @@ async fn cursor_put_back_to_a_refused_link(cleaned: bool) {
             .args(["writer", "sync", "incremental", "--kind", "content"])
             .output()
             .unwrap();
-        if epoch == 5 {
-            // It writes the ID of the first applied link, which conflicts with
-            // an envelope that is still there.
-            assert_eq!(synced.status.success(), cleaned);
-            let last = cursor_of(&worker, SyncKind::Content).await.last.unwrap();
-            assert_eq!(last.id == applied[0], cleaned);
-        }
+        assert!(String::from_utf8_lossy(&synced.stdout).contains("cursor_behind"));
+        assert_eq!(
+            cursor_of(&worker, SyncKind::Content).await.last.unwrap().id,
+            refused
+        );
         publish(&commit);
         blocked(&commit);
     }
@@ -5995,14 +6018,13 @@ async fn incremental_a_cursor_put_back_to_a_refused_link_blocks_after_cleanup_on
 }
 
 /// A content link refused before it was applied (more rows than a commit takes)
-/// is not one a publication took: the chain is walked through it, and its
-/// envelope, truncated or deleted, blocks the source.
+/// was taken as any other: the walk of the chain ends at it, and its envelope,
+/// truncated or deleted, blocks nothing.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_lost_link_refused_before_apply_blocks_its_source_on_storage() {
+async fn incremental_a_lost_link_refused_before_apply_blocks_nothing_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    let before = publication(&commit).await.1;
     let text = std::fs::read_to_string(&commit).unwrap().replace(
         "[reader]",
         "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=3\n[reader]",
@@ -6018,13 +6040,10 @@ async fn incremental_a_lost_link_refused_before_apply_blocks_its_source_on_stora
     let refused = newest_content(&worker).await;
     publish(&commit);
     let manifest = publication(&commit).await.1;
-    assert!(
-        manifest
-            .rejected_envelope_ids
-            .contains(&refused.envelope_id)
+    assert_eq!(
+        manifest.chains["incremental"][&SyncKind::Content].id,
+        refused.envelope_id
     );
-    assert_eq!(manifest.chain_applied, before.chain_applied);
-    assert!(manifest.chain_resolved.is_empty());
 
     input(
         &root,
@@ -6043,16 +6062,14 @@ async fn incremental_a_lost_link_refused_before_apply_blocks_its_source_on_stora
         .put(&path, bytes.slice(..bytes.len() / 2).into())
         .await
         .unwrap();
-    blocked(&commit);
     store.delete(&path).await.unwrap();
-    blocked(&commit);
+    let next_before = newest_content(&worker).await;
     publish(&commit);
-    blocked(&commit);
-    assert_eq!(resolved(&commit, &next.envelope_id).await, (false, false));
-    assert_eq!(revisions(&rows(&worker).await, "a"), ["r1"]);
-    store.put(&path, bytes.into()).await.unwrap();
-    publish(&commit);
-    assert_eq!(resolved(&commit, &next.envelope_id).await, (true, false));
+    assert_eq!(
+        resolved(&commit, &next_before.envelope_id).await,
+        (true, false)
+    );
+    assert_eq!(revisions(&rows(&worker).await, "a"), ["r3"]);
     healthy(&commit);
 }
 
@@ -6122,9 +6139,8 @@ async fn incremental_refused_links_survive_a_lost_cursor_and_cleanup_on_storage(
             refused.push(link);
         }
         let applied = publication(&commit).await.1;
-        assert!(!refused.contains(&applied.chain_applied["incremental"][&SyncKind::Content]));
         assert_eq!(
-            applied.chain_ends()["incremental"].get(&SyncKind::Content),
+            Some(&applied.chains["incremental"][&SyncKind::Content].id),
             refused.last()
         );
         match round {
@@ -6188,11 +6204,7 @@ async fn incremental_a_refused_link_between_applied_ones_in_bounded_groups_on_st
     assert_eq!(revisions(&stored, "b"), ["r4"]);
     assert_eq!(resolved(&commit, &refused).await, (false, true));
     let (settled, manifest) = publication(&commit).await;
-    assert_eq!(
-        manifest.chain_applied["incremental"][&SyncKind::Content],
-        last
-    );
-    assert!(manifest.chain_resolved.is_empty());
+    assert_eq!(manifest.chains["incremental"][&SyncKind::Content].id, last);
     let applied = applied_by(&commit).await;
     assert!(!applied.contains_key(&refused));
     assert!(applied[&first] < applied[&last]);
@@ -6201,8 +6213,8 @@ async fn incremental_a_refused_link_between_applied_ones_in_bounded_groups_on_st
     assert_eq!(publication(&commit).await.0.content, settled.content);
 }
 
-/// A source whose only content link was refused has no applied link: the walk
-/// ends at the refused one, so its lost cursor is reported, and heals.
+/// A source whose only content link was refused has that one as its watermark: its
+/// lost cursor is reported, and heals.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_lost_cursor_of_a_source_with_only_a_refused_link_is_reported_on_storage() {
@@ -6210,10 +6222,9 @@ async fn incremental_a_lost_cursor_of_a_source_with_only_a_refused_link_is_repor
     let refused = change_a(&worker, &root, 1, "r0").await;
     publish(&commit);
     let manifest = publication(&commit).await.1;
-    assert!(!manifest.chain_applied.contains_key("incremental"));
     assert_eq!(
-        manifest.chain_resolved["incremental"],
-        [(SyncKind::Content, refused.clone())].into()
+        manifest.chains["incremental"][&SyncKind::Content].id,
+        refused
     );
     healthy(&commit);
     lose_content_cursor(&worker).await;
@@ -6229,118 +6240,6 @@ async fn incremental_a_lost_cursor_of_a_source_with_only_a_refused_link_is_repor
     );
     publish(&commit);
     assert_eq!(revisions(&rows(&worker).await, "a"), ["r2"]);
-    healthy(&commit);
-}
-
-/// A manifest without `chain_resolved` whose `chain_applied` names a refused
-/// link, as an older build wrote it, ends the walk there and is carried as it
-/// is until the source's next link: one refused is recorded beside it, one
-/// applied replaces it.
-#[tokio::test]
-#[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_refused_link_that_chain_applied_names_is_carried_on_storage() {
-    let (worker, commit, root) = fixture();
-    publish_initial(&worker, &commit, &root);
-    let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let refused = change_a(&worker, &root, 2, "r0").await;
-    publish(&commit);
-    let mut older = publication(&commit).await.1;
-    older.chain_resolved.clear();
-    older.envelope_ids.push(refused.clone());
-    older.envelope_evidence.applied_since.push(refused.clone());
-    older
-        .chain_applied
-        .get_mut("incremental")
-        .unwrap()
-        .insert(SyncKind::Content, refused.clone());
-    let path = ns
-        .join("publications")
-        .join(format!("{}.json", older.publication_id));
-    store
-        .put(&path, fyrr_core::write_contract(&older).into())
-        .await
-        .unwrap();
-    healthy(&commit);
-    assert_eq!(resolved(&commit, &refused).await, (false, true));
-
-    std::fs::write(root.join("sources/0.txt"), "fixture document 3").unwrap();
-    worker_sync(&worker, &["allowed", "--kind", "content"]);
-    publish(&commit);
-    let manifest = publication(&commit).await.1;
-    assert_eq!(
-        manifest.chain_applied["incremental"],
-        older.chain_applied["incremental"]
-    );
-    assert!(manifest.chain_resolved.is_empty());
-    healthy(&commit);
-
-    let again = change_a(&worker, &root, 3, "r0").await;
-    publish(&commit);
-    let manifest = publication(&commit).await.1;
-    assert_eq!(
-        manifest.chain_applied["incremental"],
-        older.chain_applied["incremental"]
-    );
-    assert_eq!(
-        manifest.chain_ends()["incremental"].get(&SyncKind::Content),
-        Some(&again)
-    );
-    healthy(&commit);
-
-    let applied = change_a(&worker, &root, 4, "r1").await;
-    publish(&commit);
-    let manifest = publication(&commit).await.1;
-    assert_eq!(manifest.envelope_ids, [applied.as_str()]);
-    assert_eq!(
-        manifest.chain_applied["incremental"][&SyncKind::Content],
-        applied
-    );
-    assert!(manifest.chain_resolved.is_empty());
-    healthy(&commit);
-}
-
-/// A manifest without `chain_resolved` whose `chain_applied` names the link
-/// before refused ones, as an older writer carries the manifest of a newer one,
-/// ends the walk at the applied link: nothing is blocked or taken again, and
-/// the next refused link is recorded.
-#[tokio::test]
-#[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_refused_links_that_no_chain_resolved_names_are_walked_on_storage() {
-    let (worker, commit, root) = fixture();
-    publish_initial(&worker, &commit, &root);
-    let loaded = fyrr_core::config::load(&commit).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    for epoch in 2..=4 {
-        change_a(&worker, &root, epoch, "r0").await;
-        publish(&commit);
-    }
-    // Past the age at which cleanup deletes an envelope nothing keeps.
-    fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
-    command(&commit, &["writer", "maintain"]);
-    command(&commit, &["writer", "maintain"]);
-    let (head, mut older) = publication(&commit).await;
-    older.chain_resolved.clear();
-    store
-        .put(
-            &object_store::path::Path::from(format!("{ns}/{}", head.content.unwrap().manifest)),
-            fyrr_core::write_contract(&older).into(),
-        )
-        .await
-        .unwrap();
-    healthy(&commit);
-    let refused = change_a(&worker, &root, 5, "r0").await;
-    publish(&commit);
-    let manifest = publication(&commit).await.1;
-    assert_eq!(manifest.chain_applied, older.chain_applied);
-    assert_eq!(
-        manifest.chain_ends()["incremental"].get(&SyncKind::Content),
-        Some(&refused)
-    );
-    let applied = change_a(&worker, &root, 6, "r1").await;
-    publish(&commit);
-    assert_eq!(resolved(&commit, &applied).await, (true, false));
-    assert_eq!(revisions(&rows(&worker).await, "a"), ["x6"]);
     healthy(&commit);
 }
 
@@ -7473,10 +7372,10 @@ impl Run {
             Some(_) => publication(&self.commit)
                 .await
                 .1
-                .chain_applied
+                .chains
                 .get("incremental")
                 .and_then(|kinds| kinds.get(&SyncKind::Permissions))
-                .cloned(),
+                .map(|end| end.id.clone()),
             None => None,
         };
         let resolved_ids = fyrr_writer::commit::resolved(&loaded.config, &head)
@@ -7503,10 +7402,10 @@ impl Run {
                 Some(_) => publication(&self.commit)
                     .await
                     .1
-                    .chain_applied
+                    .chains
                     .get("incremental")
                     .and_then(|kinds| kinds.get(&kind))
-                    .cloned(),
+                    .map(|end| end.id.clone()),
                 None => None,
             };
             let cursor: Option<fyrr_core::connector::CursorState> =
@@ -7942,7 +7841,7 @@ async fn incremental_a_lost_content_cursor_after_a_rejection_reads_from_the_star
         .await
         .unwrap();
     assert!(
-        resolved.rejected_ids().next().is_some(),
+        !resolved.open_rejections().is_empty(),
         "the read of r2 is rejected as expired"
     );
     lose_content_cursor(&worker).await;
@@ -8182,12 +8081,12 @@ async fn incremental_a_listing_is_rejected_whole_when_one_of_its_parts_is_on_sto
                 .try_collect()
                 .await
                 .unwrap();
-        assert!(
-            manifests.iter().any(|manifest| parts
-                .iter()
-                .all(|(_, part)| manifest.rejected_envelope_ids.contains(&part.envelope_id))),
-            "part {at} over age"
-        );
+        let before = manifests.iter().find_map(|manifest| {
+            let end = manifest.chains["incremental"].get(&SyncKind::Reconcile);
+            let end = end.map_or(0, |end| end.sequence);
+            (end < parts.last().unwrap().1.sequence).then_some(end)
+        });
+        assert!(before.unwrap() < parts[0].1.sequence, "part {at} over age");
         // The worker reads again from where the listing started: the cursor of
         // its first part, in a newer generation, and that listing is applied.
         let known = listing_envelopes(&worker).await.len();

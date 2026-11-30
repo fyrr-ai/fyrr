@@ -526,9 +526,39 @@ impl Contract for PreparedEnvelope {
     }
 }
 
+/// Where an envelope is on its chain, as its ID states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainPosition<'a> {
+    pub source_id: &'a str,
+    pub kind: SyncKind,
+    pub sequence: u64,
+    pub rejection_generation: u32,
+}
+
+/// The position that the envelope ID `id` states: none of an ID that is no
+/// position, which nothing at a watermark holds. Read from the end, where each
+/// part has its own length, so that a source ID may hold whatever it wants.
+pub fn chain_position(id: &str) -> Option<ChainPosition<'_>> {
+    let (rest, digest) = id.strip_prefix("env-")?.rsplit_once('-')?;
+    let (rest, generation) = rest.rsplit_once('-')?;
+    let (rest, sequence) = rest.rsplit_once('-')?;
+    let (source_id, kind) = rest.rsplit_once('-')?;
+    let hex = crate::limits::lowercase_hex;
+    if source_id.is_empty() || !(hex(digest, 32) && hex(generation, 8) && hex(sequence, 16)) {
+        return None;
+    }
+    Some(ChainPosition {
+        source_id,
+        kind: SyncKind::parse(kind)?,
+        sequence: u64::from_str_radix(sequence, 16).ok()?,
+        rejection_generation: u32::from_str_radix(generation, 16).ok()?,
+    })
+}
+
 /// Derives an envelope ID from the fields that identify one sync step:
 /// namespace, source, kind, sequence, rejection generation and start cursor.
-/// Every field is length-prefixed so different splits never collide.
+/// It spells out the position on the chain ([`chain_position`]); every field is
+/// length-prefixed in the digest, so different splits never collide.
 pub fn envelope_id(
     namespace: &str,
     source_id: &str,
@@ -582,7 +612,11 @@ pub fn leased_envelope_id(
         part(&lease_generation.to_le_bytes());
     }
     let digest = hasher.finalize();
-    format!("env-{}", hex::encode(&digest[..16]))
+    format!(
+        "env-{source_id}-{}-{sequence:016x}-{rejection_generation:08x}-{}",
+        kind.as_str(),
+        hex::encode(&digest[..16])
+    )
 }
 
 #[cfg(test)]
@@ -596,7 +630,7 @@ mod tests {
             id,
             envelope_id("acme", "docs", SyncKind::Content, 7, 0, Some("c6"))
         );
-        assert_eq!(id.len(), 4 + 32);
+        assert!(id.starts_with("env-docs-content-0000000000000007-00000000-"));
         let variants = [
             envelope_id("acme", "docs", SyncKind::Content, 7, 1, Some("c6")),
             envelope_id("acme", "docs", SyncKind::Content, 8, 0, Some("c6")),
@@ -607,6 +641,56 @@ mod tests {
         ];
         for other in variants {
             assert_ne!(id, other);
+        }
+    }
+
+    #[test]
+    fn an_envelope_id_states_its_position_and_no_other() {
+        let kinds = [
+            SyncKind::Content,
+            SyncKind::Permissions,
+            SyncKind::Members,
+            SyncKind::Reconcile,
+        ];
+        // Whatever a source ID looks like, also the rest of an ID.
+        let sources = [
+            "docs",
+            "docs-content",
+            "docs-content-0000000000000001",
+            "docs-content-0000000000000001-00000000",
+            "content",
+            "-",
+            "env-docs-content-0000000000000001-00000000-00000000000000000000000000000000",
+            "_api",
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for source in sources {
+            for kind in kinds {
+                for (sequence, generation) in [(0, 0), (1, 0), (0, 1), (u64::MAX, u32::MAX)] {
+                    let id = envelope_id("acme", source, kind, sequence, generation, None);
+                    let position = ChainPosition {
+                        source_id: source,
+                        kind,
+                        sequence,
+                        rejection_generation: generation,
+                    };
+                    assert_eq!(chain_position(&id), Some(position), "{id}");
+                    assert!(seen.insert(id));
+                }
+            }
+        }
+        for id in [
+            "env-00000000000000000000000000000000",
+            "env--content-0000000000000001-00000000-00000000000000000000000000000000",
+            "env-docs-other-0000000000000001-00000000-00000000000000000000000000000000",
+            "env-docs-content-000000000000001-00000000-00000000000000000000000000000000",
+            "env-docs-content-000000000000000A-00000000-00000000000000000000000000000000",
+            "env-docs-content-0000000000000001-0000000-00000000000000000000000000000000",
+            "env-docs-content-0000000000000001-00000000-0000000000000000000000000000000",
+            "env-docs-content-+000000000000001-00000000-00000000000000000000000000000000",
+            "docs-content-0000000000000001-00000000-00000000000000000000000000000000",
+        ] {
+            assert_eq!(chain_position(id), None, "{id}");
         }
     }
 }

@@ -4,10 +4,8 @@ use lance::index::DatasetIndexInternalExt;
 use lance::table::format::IndexMetadata;
 use lance_index::metrics::NoOpMetricsCollector;
 
-/// The chained envelopes a commit took, by source, kind and ID, in sequence order.
-pub(crate) type ChainTaken = Vec<(String, SyncKind, String)>;
-
 /// Publish native work through the same immutable manifest and fenced head CAS.
+/// `applied` are the envelopes it applies; the head names those it rejects.
 /// `carry` holds the options of the indexes that stand as they were built: the
 /// manifest before's by default. An index that is not in it was built by this
 /// work, with the analyzer of the settings.
@@ -18,8 +16,7 @@ pub(crate) async fn publish(
     dataset: &Dataset,
     mut head: ServingHead,
     lineage: CommitLineage,
-    receipts: Vec<String>,
-    chained: ChainTaken,
+    applied: &[&PreparedEnvelope],
     acl_changed: bool,
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
@@ -30,8 +27,7 @@ pub(crate) async fn publish(
         &mut head,
         &lineage,
         1,
-        receipts,
-        chained,
+        applied,
         acl_changed,
         maintenance_completed,
         carry,
@@ -55,8 +51,7 @@ pub(crate) async fn write_manifest(
     head: &mut ServingHead,
     lineage: &CommitLineage,
     first_sequence: u64,
-    receipts: Vec<String>,
-    chained: ChainTaken,
+    applied: &[&PreparedEnvelope],
     acl_changed: bool,
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
@@ -202,6 +197,7 @@ pub(crate) async fn write_manifest(
             .checked_add(1)
             .ok_or(WriterError::PublicationSequenceOverflow)
     })?;
+    let receipts: Vec<_> = applied.iter().map(|e| e.envelope_id.clone()).collect();
     let publication_id = format!(
         "pub-{}",
         &digest(
@@ -244,22 +240,14 @@ pub(crate) async fn write_manifest(
         sequence,
     )
     .await?;
-    // Carried forward, and moved on by the chained envelopes this one took.
-    let (mut chain_applied, mut chain_resolved) = previous_manifest
+    // Carried forward, and moved on by what this one took.
+    let (mut chains, open) = previous_manifest
         .as_ref()
-        .map(|m| (m.chain_applied.clone(), m.chain_resolved.clone()))
+        .map(|m| (m.chains.clone(), m.open_rejections.clone()))
         .unwrap_or_default();
-    for (source, kind, id) in chained {
-        if head.rejected_envelope_ids.contains(&id) {
-            chain_resolved.entry(source).or_default().insert(kind, id);
-            continue;
-        }
-        if let Some(kinds) = chain_resolved.get_mut(&source) {
-            kinds.remove(&kind);
-        }
-        chain_applied.entry(source).or_default().insert(kind, id);
-    }
-    chain_resolved.retain(|_, kinds| !kinds.is_empty());
+    let rejected = &head.rejected_envelope_ids;
+    advance(&mut chains, receipts.iter().chain(rejected));
+    let open_rejections = open_rejections(open.iter().chain(rejected), applied);
     let manifest = ContentManifest {
         schema_version: MANIFEST_CONTRACT_VERSION,
         namespace: config.namespace.name.clone(),
@@ -289,12 +277,11 @@ pub(crate) async fn write_manifest(
         lineage: lineage.clone(),
         identity: head.identity.clone(),
         policy: head.policy.clone(),
-        rejected_envelope_ids: head.rejected_envelope_ids.clone(),
         incarnation: head.incarnation.clone(),
         envelope_evidence: evidence,
         stats,
-        chain_applied,
-        chain_resolved,
+        chains,
+        open_rejections,
     };
     let manifest_path = format!("publications/{publication_id}.json");
     put_immutable(

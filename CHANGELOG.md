@@ -9,15 +9,27 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A publication names the newest envelope it took of each source and kind, applied
+  or refused, with its sequence: `chains` of the content manifest replaces
+  `chain_applied` and `chain_resolved`. An envelope ID states its source, kind,
+  sequence and rejection generation, and what is at or below
+  the watermark is taken, which a listing alone shows. A lost cursor is made again
+  above it, and a read from a cursor below it fails with `cursor_behind`.
+  `open_rejections` replaces `rejected_envelope_ids`: at most two rejections of a
+  source and kind that no read replaced. `rejected_envelope_ids` of the head, before
+  the first content, has the same bound. A commit reads no envelope and no marker for
+  what was rejected before: 64 requests after any number of rejections instead of 105
+  after one and 116 after twelve. An envelope that was refused before it was applied
+  no longer blocks its source when it is lost, and `fyrr writer status` no longer
+  fails on a lost older manifest. A namespace with content of an unreleased build is
+  refused; recreate those. See [operations](docs/operations.md#blocked-sources).
 - `config check` warns when there are `[[sources]]` and no `embedding.endpoint`.
   The file stays valid: a connector's sections may carry their own vectors.
-
 - Document writes of the HTTP API read the published API keys once at a time: a
   process has at most one read in flight and one waiting. Requests that arrive
   during a read share the next one; until now each made its own, also an
   unauthenticated one. Requests sent one after the other still cost one storage
   request each. A removed key is refused at the next request, as before.
-
 - A document write of the HTTP API goes straight to the committer of the process
   that took it: it stores no envelope and no `_api` cursor, and nothing of it is
   kept for later. It is answered `200` after its publication, as before. One whose

@@ -18,7 +18,6 @@ pub(crate) async fn commit_one(
     stage_timings: bool,
     lease: &LeaseGuard,
     envelopes: Vec<PreparedEnvelope>,
-    read: &mut Markers,
 ) -> Result<(u64, Vec<String>)> {
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;
@@ -27,7 +26,8 @@ pub(crate) async fn commit_one(
         return Err(WriterError::PublicationNamespaceInvalid);
     }
     let previous_manifest = previous_manifest(store.as_ref(), &root, &head).await?;
-    let markers = RejectionFences::new(&envelopes, &rejection_markers(config, &head, read).await?);
+    let resolved = resolved(config, &head).await?;
+    let markers = RejectionFences::new(resolved.open_rejections());
     let current_policy: PolicyArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
     // The namespace's settings change only by a schema request: a configuration
@@ -52,10 +52,9 @@ pub(crate) async fn commit_one(
     )
     .await?;
     reject_rewound(config, &head, &rewinding, &mut envelopes, &mut rejected).await?;
-    let mut rejection_head = head.clone();
-    rejection_head.rejected_envelope_ids = rejected.clone();
-    let unconsumed = unconsumed_rejections(config, &rejection_head, &envelopes, read).await?;
-    let blocked = blocked_sources(&unconsumed, &current_policy);
+    let accepted: Vec<_> = envelopes.iter().collect();
+    let known = resolved.open_rejections().iter().chain(&rejected);
+    let blocked = blocked_sources(&open_rejections(known, &accepted), &current_policy);
     // Content that is held back is not judged: none of it is refused past one
     // that waits.
     others.retain(|e| e.kind != SyncKind::Content || !blocked.contains(&e.source_id));
@@ -133,29 +132,19 @@ pub(crate) async fn commit_one(
     work.apply_groups(&non_content, groups, sequence, &mut rejected)
         .await?;
     // An envelope refused while it was applied is rejected, never applied.
-    let mut receipts = envelopes
+    let mut applied = envelopes
         .iter()
-        .map(|e| e.envelope_id.clone())
-        .filter(|id| !rejected.contains(id))
+        .filter(|e| !rejected.contains(&e.envelope_id))
         .collect();
     work.apply_non_content(
         &mut head,
         &current_policy,
         &markers,
         non_content,
-        &mut receipts,
+        &mut applied,
         sequence,
     )
     .await?;
-    // What this publication took: applied, or refused while applied. A listing
-    // with deletes left is neither: the next commit goes on with it. A write of
-    // the API is on no chain.
-    let chained = envelopes
-        .iter()
-        .filter(|e| e.source_id != fyrr_core::connector::API_SOURCE_ID)
-        .filter(|e| receipts.contains(&e.envelope_id) || rejected.contains(&e.envelope_id))
-        .map(|e| (e.source_id.clone(), e.kind, e.envelope_id.clone()))
-        .collect();
     stage(stage_timings, "data_commit", data_start);
     let native::ContentWork {
         dataset,
@@ -194,7 +183,6 @@ pub(crate) async fn commit_one(
                 crate::apply::reject(config, envelope, reason, &mut rejected).await?;
             }
         }
-        rejected.sort();
         // No content publishes, only the rejections. A permissions envelope
         // has no rows to be checked against before the first content: it
         // waits, and its container grants are not published without them.
@@ -203,7 +191,7 @@ pub(crate) async fn commit_one(
         } else {
             head
         };
-        head.rejected_envelope_ids = rejected.clone();
+        head.rejected_envelope_ids = open_rejections(&rejected, &[]);
         head.updated_at = fyrr_core::clock::now();
         lease.publish(head).await?;
         return Ok((0, rejected));
@@ -227,8 +215,7 @@ pub(crate) async fn commit_one(
         &dataset,
         head,
         lineage,
-        receipts,
-        chained,
+        &applied,
         acl_changed,
         false,
         None,
@@ -273,26 +260,20 @@ fn rewound(rewinding: &BTreeMap<(String, SyncKind), u32>, envelope: &PreparedEnv
         .is_some_and(|generation| envelope.rejection_generation <= *generation)
 }
 
-/// The newest rejection generation of each source and kind of `candidates`
-/// that a marker rejected: an authorization envelope of no newer generation
-/// was prepared on a rewound cursor.
+/// The newest rejection generation of each source and kind with an open
+/// rejection: an authorization envelope of no newer generation was prepared on a
+/// rewound cursor.
 #[derive(Debug)]
 pub(super) struct RejectionFences {
     by_kind: BTreeMap<(String, SyncKind), u32>,
 }
 impl RejectionFences {
-    pub(super) fn new(candidates: &[PreparedEnvelope], markers: &[RejectionMarker]) -> Self {
-        let wanted: BTreeSet<_> = candidates
-            .iter()
-            .map(|e| (e.source_id.clone(), e.kind))
-            .collect();
+    pub(super) fn new(open: &[String]) -> Self {
         let mut by_kind = BTreeMap::<_, u32>::new();
-        for marker in markers {
-            let key = (marker.source_id.clone(), marker.kind);
-            if wanted.contains(&key) {
-                let fence = by_kind.entry(key).or_default();
-                *fence = (*fence).max(marker.rejection_generation);
-            }
+        for at in open.iter().filter_map(|id| chain_position(id)) {
+            let fence = by_kind.entry((at.source_id.to_owned(), at.kind));
+            let fence = fence.or_default();
+            *fence = (*fence).max(at.rejection_generation);
         }
         Self { by_kind }
     }
@@ -674,7 +655,6 @@ pub(crate) async fn idle(
     config: &Config,
     head: &ServingHead,
     policy: &PolicyArtifact,
-    read: &mut Markers,
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     // No lease, and no envelope to write an object of.
@@ -690,7 +670,6 @@ pub(crate) async fn idle(
             policy,
             &identity.inputs,
             &pending_of(config, head, Some(policy), None).await?,
-            read,
         )
         .await?
         || configured_policy(config, policy)?.is_some()
@@ -720,7 +699,6 @@ async fn waits(
     policy: &PolicyArtifact,
     inputs: &[IdentityInput],
     pending: &[PreparedEnvelope],
-    read: &mut Markers,
 ) -> Result<bool> {
     if pending.is_empty() {
         return Ok(true);
@@ -729,14 +707,9 @@ async fn waits(
     if published && pending.iter().any(|e| e.kind != SyncKind::Content) {
         return Ok(false);
     }
-    let blocked = if pending.iter().any(|e| e.kind == SyncKind::Content) {
-        blocked_sources(
-            &unconsumed_rejections(config, head, pending, read).await?,
-            policy,
-        )
-    } else {
-        BTreeSet::new()
-    };
+    let resolved = resolved(config, head).await?;
+    let reads: Vec<_> = pending.iter().collect();
+    let blocked = blocked_sources(&open_rejections(resolved.open_rejections(), &reads), policy);
     if published {
         return Ok(pending.iter().all(|e| blocked.contains(&e.source_id)));
     }
@@ -764,7 +737,7 @@ async fn waits(
     }) {
         return Ok(false);
     }
-    let fences = RejectionFences::new(pending, &rejection_markers(config, head, read).await?);
+    let fences = RejectionFences::new(resolved.open_rejections());
     // Content that is blocked here is none of the judgments below: a commit
     // leaves it as it is.
     for envelope in pending
@@ -1252,21 +1225,13 @@ mod fences_tests {
         ] {
             let mut envelope = envelope(kind);
             envelope.rejection_generation = generation;
-            let mut marker = RejectionMarker {
-                schema_version: ENVELOPE_CONTRACT_VERSION,
-                envelope_id: "env-00000000000000000000000000000001".into(),
-                source_id: "source".into(),
-                kind: envelope.kind,
-                sequence: 1,
-                rejection_generation: 3,
-                start_cursor: None,
-                reason: "fixture".into(),
+            let rejected = |source| {
+                let id = fyrr_core::envelope::envelope_id;
+                [id("acme", source, envelope.kind, 1, 3, None)]
             };
-            let candidates = std::slice::from_ref(&envelope);
-            let fences = RejectionFences::new(candidates, std::slice::from_ref(&marker));
+            let fences = RejectionFences::new(&rejected("source"));
             assert_eq!(fences.refusal(&envelope), expected, "{kind}/{generation}");
-            marker.source_id = "other".into();
-            let unrelated = RejectionFences::new(candidates, &[marker]);
+            let unrelated = RejectionFences::new(&rejected("other"));
             assert_eq!(unrelated.refusal(&envelope), None);
         }
     }

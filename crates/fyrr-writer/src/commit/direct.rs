@@ -361,7 +361,6 @@ async fn publish_groups(
         published: false,
         maintenance: None,
     };
-    let mut markers = Markers::new();
     while queue.first(&config.namespace.name).is_some() && !stop.load(Ordering::Acquire) {
         let head = lease.head().await?;
         // The group before this one is served, and the lease kept.
@@ -370,8 +369,7 @@ async fn publish_groups(
         }
         let group = group(config, &head, policy.read_only, queue, begun).await?;
         if !group.is_empty() {
-            let (_, rejected) =
-                Box::pin(commit_one(config, false, lease, group, &mut markers)).await?;
+            let (_, rejected) = Box::pin(commit_one(config, false, lease, group)).await?;
             *published = Some(rejected);
             tick.published = true;
         }

@@ -77,6 +77,17 @@ impl SyncKind {
             Self::Reconcile => "reconcile",
         }
     }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        [
+            Self::Content,
+            Self::Permissions,
+            Self::Members,
+            Self::Reconcile,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == text)
+    }
 }
 
 /// One cursor step: the cursor the batch started from and the cursor after it.

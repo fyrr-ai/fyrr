@@ -180,22 +180,24 @@ impl Writer {
     }
 }
 
-/// The objects of the configured namespace under `prefix`, on local storage.
-fn objects(config: &Path, prefix: &str) -> std::collections::BTreeSet<String> {
+/// The directory of the configured namespace, on local storage.
+fn storage(config: &Path) -> PathBuf {
     let loaded = fyrr_core::config::load(config).unwrap();
     let storage = PathBuf::from(loaded.config.storage.uri.strip_prefix("file://").unwrap());
-    std::fs::read_dir(
-        storage
-            .join("namespaces")
-            .join(&loaded.config.namespace.name)
-            .join(prefix),
-    )
-    .into_iter()
-    .flatten()
-    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-    // A file that is being written has a temporary name.
-    .filter(|name| !name.contains('#'))
-    .collect()
+    storage
+        .join("namespaces")
+        .join(&loaded.config.namespace.name)
+}
+
+/// The objects of the configured namespace under `prefix`, on local storage.
+fn objects(config: &Path, prefix: &str) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(storage(config).join(prefix))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        // A file that is being written has a temporary name.
+        .filter(|name| !name.contains('#'))
+        .collect()
 }
 
 /// Waits until `count` requests wrote the data files of their rows, which a
@@ -2294,7 +2296,7 @@ async fn identity_write_api_a_rejected_write_has_no_receipt_across_retention_on_
     let rejected_id = head
         .rejected_envelope_ids
         .first()
-        .or(manifest.rejected_envelope_ids.first())
+        .or(manifest.envelope_evidence.rejected_since.first())
         .cloned()
         .expect("a rejected envelope");
     // One more publication, so that the manifest above is not the served one.
@@ -2410,7 +2412,7 @@ async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
     }
     assert_eq!(stored(&config, "team = 'late'").await.num_rows(), 3);
     let manifest = publication(&config).await.1;
-    assert!(manifest.chain_applied.is_empty() && manifest.chain_resolved.is_empty());
+    assert!(manifest.chains.is_empty() && manifest.open_rejections.is_empty());
     drop(writer);
     let status = success(&config, &["writer", "status"]);
     assert_eq!(status["blocked_sources"], json!([]), "{status}");
@@ -2889,6 +2891,75 @@ async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_
     assert!(log.contains("code=head_cas_failed"), "{log}");
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A write refused before the first content, when the answer of the head that
+/// refused it is lost, is judged again by the same process: its one answer is what
+/// storage holds then, a refusal while its rows are gone, a publication once they
+/// are back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_refusal_before_the_first_content_is_answered_once_on_storage() {
+    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    for back in [false, true] {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "open = true");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+        success(&config, &["writer", "namespace", "create"]);
+        let marked = Arc::new(AtomicBool::new(false));
+        let (gate, hook) = RequestGate::rejecting(move |request, _, after| {
+            use std::sync::atomic::Ordering::SeqCst;
+            if after && request.starts_with("PUT ") && request.contains("/rejections/") {
+                marked.store(true, SeqCst);
+            }
+            after
+                && request.starts_with("PUT ")
+                && request.contains("/head.json")
+                && marked.load(SeqCst)
+        });
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+        let gate = gate; // Released before the proxy is joined.
+        let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+        let loaded = fyrr_core::config::load(&config).unwrap().config;
+        let head = async || {
+            let head = fyrr_reader::storage::optional_head(&loaded).await;
+            head.unwrap().unwrap()
+        };
+        let lease = held_lease(&config).await;
+        let write = json!({"upserts": [{"id": "d", "text": "d", "vector": vector(0, 1024)}]});
+        let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &write), async {
+            staged(&config, 0, 1).await;
+            let rows = storage(&config).join("dataset.lance/data");
+            let kept = rows.with_file_name("kept");
+            std::fs::rename(&rows, &kept).unwrap();
+            std::fs::create_dir(&rows).unwrap();
+            lease.release().await.unwrap();
+            tokio::task::block_in_place(|| gate.entered());
+            if back {
+                std::fs::remove_dir(&rows).unwrap();
+                std::fs::rename(&kept, &rows).unwrap();
+            }
+            gate.release();
+        });
+        let head = head().await;
+        assert_eq!(head.rejected_envelope_ids, [""; 0]);
+        if back {
+            assert_eq!(answer, (200, json!({"upserted": 1, "deleted": 0})));
+            let manifest = super::coordination::publication(&config).await.1;
+            assert_eq!(manifest.envelope_ids.len(), 1);
+            assert_eq!(manifest.envelope_evidence.rejected_since, [""; 0]);
+            assert_eq!(stored(&config, "root_id = 'd'").await.num_rows(), 1);
+        } else {
+            assert_eq!(answer, (409, json!({"error": "rejected"})));
+            assert!(head.content.is_none());
+        }
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// A namespace that is deleted and created again while a request for it is
