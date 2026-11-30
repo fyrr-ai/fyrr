@@ -411,10 +411,6 @@ class NamespaceReport(TypedDict):
     """The typed attributes of the version, name to type."""
     settings: NamespaceSettings
     """The namespace's settings, as its policy records them."""
-    dense_metric: DenseMetric
-    """The distance of the vector index and the rescoring, fixed at creation."""
-    dense_element: DenseElement
-    """The element type of the stored vectors, fixed at creation."""
     read_only: bool
     """Whether the namespace is frozen: writes are refused while it stays readable."""
     rows: int

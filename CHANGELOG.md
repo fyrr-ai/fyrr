@@ -291,7 +291,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `namespace.dense_element` (`f16`, the default, or `f32`) set the distance of
   the vector index and the type a vector is stored in. Both are fixed when the
   namespace is created, recorded in its policy and manifest and reported by
-  `GET /v1/namespaces/{namespace}` as `dense_metric` and `dense_element`. The
+  `GET /v1/namespaces/{namespace}` in `settings`. The
   index build, the partition routing, the rescoring and the recall sample use
   the namespace's metric. Under `dot` Lance ranks the partitions itself, so
   `reader.routing = "rabitq"` is not used for it. A namespace with another

@@ -497,10 +497,6 @@ export interface NamespaceReport {
   schema: Record<string, AttributeType>;
   /** The namespace's settings, as its policy records them. */
   settings: NamespaceSettings;
-  /** The distance of the vector index and the rescoring, fixed at creation. */
-  dense_metric: DenseMetric;
-  /** The element type of the stored vectors, fixed at creation. */
-  dense_element: DenseElement;
   /** Whether the namespace is frozen: writes are refused while it stays readable. */
   read_only: boolean;
   /** Approximate live rows. */

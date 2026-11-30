@@ -1912,14 +1912,6 @@
             "$ref": "#/components/schemas/NamespaceSettings",
             "description": "The namespace's settings, as its policy records them."
           },
-          "dense_metric": {
-            "$ref": "#/components/schemas/DenseMetric",
-            "description": "The distance of the vector index and the rescoring, fixed at creation."
-          },
-          "dense_element": {
-            "$ref": "#/components/schemas/DenseElement",
-            "description": "The element type of the stored vectors, fixed at creation."
-          },
           "read_only": {
             "type": "boolean",
             "description": "Whether the namespace is frozen: writes are refused while it stays readable."
@@ -1956,8 +1948,6 @@
           "publication_id",
           "schema",
           "settings",
-          "dense_metric",
-          "dense_element",
           "read_only",
           "rows",
           "logical_bytes",
