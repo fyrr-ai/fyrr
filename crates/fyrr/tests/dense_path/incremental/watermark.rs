@@ -1002,6 +1002,7 @@ async fn incremental_a_purge_deletes_the_files_no_kept_version_names_on_storage(
             break;
         }
         cuts += 1;
+        assert!(cuts < 50, "a purge that never succeeds");
     }
     assert!(cuts > 3, "{cuts} deletes of a purge");
     for envelope in [&rejected, &waits] {

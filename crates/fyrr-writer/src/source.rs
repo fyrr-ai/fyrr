@@ -207,24 +207,26 @@ pub async fn purge(config: &Config, source: &str, confirm: bool) -> Result<serde
             )
             .await?;
         }
-        crate::envelopes::discard(config, &lease, held.envelopes).await?;
         let (store, _) = namespace_store(config)?;
-        let deletion_store = store.as_ref();
-        // The cursors go last: a purge cut short walks them again to find the
-        // envelopes of the source that do not parse.
-        for paths in [&held.unreadable, &held.cursors] {
+        let store = store.as_ref();
+        let delete = async |paths: &[object_store::path::Path]| {
             crate::io::bounded(paths.iter(), |path| {
                 let lease = &lease;
                 async move {
                     lease.head().await?;
-                    match deletion_store.delete(path).await {
+                    match store.delete(path).await {
                         Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
                         Err(_) => Err(WriterError::StorageUnavailable),
                     }
                 }
             })
-            .await?;
-        }
+            .await
+        };
+        // The envelopes that do not parse go first and the cursors last: a purge cut
+        // short walks the chain from the cursor again to find them.
+        delete(&held.unreadable).await?;
+        crate::envelopes::discard(config, &lease, held.envelopes).await?;
+        delete(&held.cursors).await?;
         // The identity is rebuilt without the source's principal snapshot.
         commit::commit_one(config, false, &lease, Vec::new(), &mut Default::default()).await?;
         mark(config, &lease, source, true).await?;
