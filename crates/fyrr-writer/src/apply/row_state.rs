@@ -17,8 +17,20 @@ pub struct DocumentState {
     /// nothing and its rows take the applied state.
     pub permission: Option<PermissionState>,
 }
+impl DocumentState {
+    /// The state of the document once the publication `sequence` deletes it. Its
+    /// rights end with it: the empty statement is not `None`, which content that
+    /// states readers would define again.
+    pub(crate) fn delete(&mut self, delete_sequence: Option<u64>, sequence: u64) {
+        self.deleted = true;
+        self.content_purged = false;
+        self.delete_sequence = delete_sequence;
+        self.publication_sequence = sequence;
+        self.permission = Some(PermissionState::default());
+    }
+}
 /// Separate permission revision inside DocumentState, including for a not-yet-ingested root.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionState {
     pub revision: Option<String>,
     pub readers: Vec<String>,

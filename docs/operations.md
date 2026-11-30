@@ -133,6 +133,10 @@ removes one revoked document root per bounded step and publishes that step
 before continuing. A large revoke
 therefore needs multiple publications; permission changes are drained
 between steps.
+A document that is new or returns after a delete has no readers until a
+permissions read names them. When maintenance removes its text before, it is
+served again after its next change or `fyrr writer sync --full` of the source's
+content.
 
 ### Working space
 
@@ -298,8 +302,11 @@ under the namespace lease, that confirms what the publication took and nothing
 after it, with a lease generation above the log's. The envelopes written after
 it and never published are not confirmed. The connector loses its position too
 and reads the source again from the start; content reads are idempotent, so
-nothing is lost but the time of the rescan. Until the next read, the source's
-content waits.
+nothing is lost but the time of the rescan. A connector that replays an old log
+can bring a deleted document back; under `permissions = "sync"` it is hidden
+until a permissions read names its readers
+([Deletes and returns](connectors/authoring.md#deletes-and-returns)). Until the
+next read, the source's content waits.
 
 A lost listing cursor heals itself the same way, at the next listing: what the
 lost cursor confirmed and no publication applied deletes nothing, and the new

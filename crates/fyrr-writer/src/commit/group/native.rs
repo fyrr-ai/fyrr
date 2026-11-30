@@ -90,7 +90,8 @@ impl<'a> ContentWork<'a> {
         if let Some(ds) = &mut self.dataset {
             for envelope in non_content {
                 if matches!(envelope.payload, EnvelopePayload::Permissions(_)) {
-                    let (keys, fragments) = crate::apply::permissions(config, ds, envelope).await?;
+                    let (keys, fragments) =
+                        crate::apply::permissions(config, ds, envelope, sequence).await?;
                     apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
                 }
             }
@@ -269,7 +270,7 @@ impl<'a> ContentWork<'a> {
                         && let Some(ds) = &mut self.dataset
                     {
                         let (keys, fragments) =
-                            crate::apply::permissions(config, ds, envelope).await?;
+                            crate::apply::permissions(config, ds, envelope, sequence).await?;
                         apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
                     }
                 }

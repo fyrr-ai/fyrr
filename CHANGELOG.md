@@ -766,6 +766,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A delete ends the rights of its document. A document that a source with
+  `permissions = "sync"` deletes and delivers again, as news or from an older log
+  (`--full`, a copy, a refused envelope, a lost cursor), came back with the
+  readers it had; it is now hidden until a permissions read published after its
+  delete names readers, as a new document is. A document deleted by an earlier
+  build keeps the readers of its marker until it is deleted again.
+
 - A delivery of a document as it was served, when the document is deleted,
   replaced or purged by the time it is applied, no longer fails the commit of
   every source with `changed_rows_invalid`: the delivery is refused, and the

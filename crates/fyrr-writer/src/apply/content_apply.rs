@@ -165,8 +165,7 @@ pub async fn content(
         next.revision_order = document.revision_order.or(next.revision_order);
         if document.intent == DocumentIntent::Delete {
             acl_changed = true;
-            next.deleted = true;
-            next.delete_sequence = Some(envelope.sequence);
+            next.delete(Some(envelope.sequence), sequence);
             next.revision = document.source_revision.clone().or(next.revision);
             output.push(marker_row(
                 config.embedding.dimensions,
