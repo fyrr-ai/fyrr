@@ -314,7 +314,7 @@ After downloading the artifacts, verify and load the full image with:
 ```sh
 sha256sum --check SHA256SUMS
 image_tag="$(awk '$1 == "image_tag" {print $2}' manifest-linux-x86_64.txt)"
-docker image load --input fyrr-image-0.1.1-linux-x86_64.tar.gz
+docker image load --input fyrr-image-0.2.0-linux-x86_64.tar.gz
 docker run --rm "fyrr:$image_tag" --version
 ```
 
