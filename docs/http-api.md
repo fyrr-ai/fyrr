@@ -812,7 +812,7 @@ evidence of the 16 namespaces it published to most recently.
 
 The process that takes a request publishes it. The requests for a namespace that
 wait at once share one publication, in the order they came to the committer, up
-to `writer.commit.group_max_rows` and `group_max_bytes`. While another process
+to 1,000,000 rows and `writer.commit.group_max_bytes`. While another process
 holds the lease of the namespace (its maintenance, a restore, another writer), a
 request waits up to 10 minutes for it and is then `503 busy`, with nothing
 written. Two processes that write one namespace through the API take turns on the
@@ -937,9 +937,12 @@ not given: the stored vector stays. A `vector` without the text is
 `400 vector_not_patchable`. A text without a `vector` would keep the embedding of
 the old text: it is `400 text_not_patchable` where an
 [`[embedding]`](configuration.md#embedding) provider is configured and
-`400 embedding_not_configured` where none is. A patch keeps the stored vectors of the vector attributes, and brings none: a vector attribute in a patch is `400 vector_not_patchable`, and the `string` attribute a vector attribute is embedded from is `400 text_not_patchable`, because the stored vector would then disagree with it. Replace the document with an upsert instead. A body over `writer.envelope_max_bytes` or with more rows than
-`writer.envelope_max_rows` is `413`; the body is counted as it arrives. More than `writer.commit.group_max_rows` records
-or `group_max_bytes` is `413 request_too_large`.
+`400 embedding_not_configured` where none is. A patch keeps the stored vectors of the vector attributes, and brings none: a vector attribute in a patch is `400 vector_not_patchable`, and the `string` attribute a vector attribute is embedded from is `400 text_not_patchable`, because the stored vector would then disagree with it. Replace the document with an upsert instead.
+
+**Request limits.** A body holds at most 256 MiB (`writer.commit.group_max_bytes` where
+that is less; `413 body_too_large`, the body is counted as it arrives) and at most
+50,000 rows: upserts, patches and deletes together (`413 too_many_rows`). Its records
+must fit `writer.commit.group_max_bytes` (`413 request_too_large`).
 
 A request is published whole or refused whole, and the data files of one that is
 refused are removed beside its answer. The answer comes after the

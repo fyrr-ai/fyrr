@@ -412,6 +412,41 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
     }
     let oversized = json!({"upserts": [{"id": "x", "text": "a".repeat(16385)}]});
     assert_eq!(writer.post(WRITE_KEY, namespace, &oversized).await.0, 413);
+    let rows: Vec<_> = (0..50_001).map(|n| format!("d{n}")).collect();
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, namespace, &json!({"deletes": rows}))
+            .await,
+        (413, json!({"error": "too_many_rows"}))
+    );
+    // Refused by its length alone: no byte of the body is sent.
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let host = writer.base.strip_prefix("http://").unwrap();
+        let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "POST /v1/namespaces/{namespace}/documents HTTP/1.1\r\nHost: {host}\r\n\
+                     Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    secret(WRITE_KEY),
+                    (256 << 20) + 1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut status = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::io::BufReader::new(stream).read_line(&mut status),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(status.starts_with("HTTP/1.1 413 "), "{status}");
+    }
 
     // An upsert replaces readers and text; a delete removes the document.
     assert_eq!(
@@ -1991,8 +2026,8 @@ async fn identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_
     let limit = loaded.config.writer.worker_memory_max_bytes.as_u64();
 
     // The most rows a request may carry, each short with 100 attributes: a body
-    // of 240 MiB, under `envelope_max_bytes`.
-    let rows = loaded.config.writer.envelope_max_rows;
+    // of 240 MiB, under the limit of a body.
+    let rows = fyrr_core::limits::write::MAX_ROWS;
     let attributes: serde_json::Map<String, Value> = (0..100)
         .map(|n| (format!("a{n:03}"), json!("string")))
         .collect();
@@ -2022,7 +2057,7 @@ async fn identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_
         body.push('}');
     }
     body.push_str("]}");
-    assert!(body.len() as u64 <= loaded.config.writer.envelope_max_bytes.as_u64());
+    assert!(body.len() as u64 <= loaded.config.writer.envelope_max_bytes().as_u64());
     eprintln!("body {} MiB", body.len() >> 20);
 
     // The peak from the first byte of the body to its rows being in storage:

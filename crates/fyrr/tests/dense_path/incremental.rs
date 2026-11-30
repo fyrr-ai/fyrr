@@ -481,6 +481,72 @@ pub(super) fn publish_initial(worker: &Path, commit: &Path, root: &Path) {
     publish(commit);
 }
 
+/// A content read is refused while 1,000 content envelopes, or 16 GiB of content, of
+/// any source wait, and taken again once a publication leaves less. Permissions and
+/// a full read are never refused.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_content_is_refused_at_the_pending_bounds_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let read = |epoch: u64, arguments: &[&str]| {
+        input(
+            &root,
+            json!({"epoch":epoch,"content":[[doc("c",&format!("r{epoch}"),"fixture document 2")]],
+                "permissions":[[{"id":"a","revision":format!("p{epoch}"),"readers":["grp:group"]}]]}),
+        );
+        let output = worker_command(&worker)
+            .args(["writer", "sync", "incremental", "--kind"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success() || said.contains("content_backpressure"),
+            "{said}"
+        );
+        output.status.success()
+    };
+    assert!(read(2, &["content"]));
+    // The same content of another source, which waits for its publication.
+    let mut other = newest_content(&worker).await;
+    other.source_id = "denied".into();
+    other.previous = None;
+    for sequence in 1001..1999 {
+        other.sequence = sequence;
+        listings::put_unconfirmed(&worker, other.clone()).await;
+    }
+    assert!(read(3, &["content"]), "999 wait");
+    assert!(!read(4, &["content"]), "1,000 wait");
+    assert!(read(5, &["permissions"]));
+    publish(&commit);
+    assert!(read(6, &["content"]), "998 wait");
+
+    other.sequence = 2000;
+    let EnvelopePayload::Content(payload) = &mut other.payload else {
+        unreachable!()
+    };
+    payload.fragments.truncate(1);
+    payload.fragments[0].files.truncate(1);
+    for (bytes, taken) in [((16 << 30) - 1, true), (16 << 30, false)] {
+        for (path, envelope) in envelopes(&worker).await {
+            if envelope.source_id == "denied" && envelope.sequence > 1000 {
+                let loaded = fyrr_core::config::load(&worker).unwrap();
+                let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+                store.delete(&path).await.unwrap();
+            }
+        }
+        publish(&commit);
+        let EnvelopePayload::Content(payload) = &mut other.payload else {
+            unreachable!()
+        };
+        payload.fragments[0].files[0].size_bytes = bytes;
+        listings::put_unconfirmed(&worker, other.clone()).await;
+        assert_eq!(read(7 + u64::from(taken), &["content"]), taken, "{bytes}");
+    }
+    assert!(read(9, &["content", "--full"]));
+}
+
 /// A frozen namespace takes no content sync, whatever the source, and still
 /// commits the envelope that was prepared before the switch; thawed, it syncs
 /// again.
@@ -1317,10 +1383,9 @@ async fn incremental_sub_envelope_cursor_recovery_and_atomic_chunk_groups_on_sto
         worker_sync(&worker, &["incremental", "--kind", "content"]);
         publish(&commit);
         for config in [&worker, &commit] {
-            let text = std::fs::read_to_string(config).unwrap().replace(
-                "[reader]",
-                "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]",
-            );
+            let text = std::fs::read_to_string(config)
+                .unwrap()
+                .replace("[reader]", "# fyrr-test-group-rows = 2\n[reader]");
             std::fs::write(config, text).unwrap();
         }
         let text = "A".repeat(16384) + &"B".repeat(1000);
@@ -2745,10 +2810,9 @@ async fn incremental_permission_read_over_the_roots_of_an_envelope_publishes_who
 
     // Two roots to an envelope, two rows to a group.
     for config in [&worker, &commit] {
-        let text = std::fs::read_to_string(config).unwrap().replace(
-            "[reader]",
-            "[writer]\nenvelope_max_rows=2\n[writer.commit]\ngroup_max_rows=2\n[reader]",
-        );
+        let text = std::fs::read_to_string(config)
+            .unwrap()
+            .replace("[reader]", "# fyrr-test-group-rows = 2\n[reader]");
         std::fs::write(config, text).unwrap();
     }
     // Five roots of a marker row each are three envelopes.
@@ -2885,7 +2949,7 @@ async fn incremental_permission_read_over_the_bytes_of_a_group_publishes_whole_o
     for config in [&worker, &commit] {
         let text = std::fs::read_to_string(config).unwrap().replace(
             "[reader]",
-            "[writer]\ndocument_max_bytes='64KiB'\nenvelope_max_bytes='256KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
+            "[writer]\ndocument_max_bytes='64KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
         );
         std::fs::write(config, text).unwrap();
     }
@@ -2986,7 +3050,7 @@ async fn incremental_permission_read_whose_rewritten_rows_are_over_a_group_publi
     for config in [&worker, &commit] {
         let config_text = std::fs::read_to_string(config).unwrap().replace(
             "[reader]",
-            "[writer]\ndocument_max_bytes='192KiB'\nenvelope_max_bytes='256KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
+            "[writer]\ndocument_max_bytes='192KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
         );
         std::fs::write(config, config_text).unwrap();
     }
@@ -3019,12 +3083,10 @@ async fn incremental_a_replacement_of_a_root_over_a_group_publishes_in_steps_on_
 /// Lets `config` prepare documents of 400,000 characters, whose files are small
 /// (the text is one letter) and whose rows are over 256 KiB.
 fn large_documents(config: &Path) {
-    let text = std::fs::read_to_string(config)
-        .unwrap()
-        .replace(
-            "[reader]",
-            "[writer]\ndocument_max_bytes='512KiB'\nenvelope_max_bytes='1MiB'\n[writer.commit]\ngroup_max_bytes='1MiB'\n[reader]",
-        );
+    let text = std::fs::read_to_string(config).unwrap().replace(
+        "[reader]",
+        "[writer]\ndocument_max_bytes='512KiB'\n[writer.commit]\ngroup_max_bytes='1MiB'\n[reader]",
+    );
     std::fs::write(config, text).unwrap();
 }
 
@@ -3032,7 +3094,7 @@ fn large_documents(config: &Path) {
 fn small_group(config: &Path) {
     let text = std::fs::read_to_string(config).unwrap().replace(
         "[reader]",
-        "[writer]\ndocument_max_bytes='64KiB'\nenvelope_max_bytes='256KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
+        "[writer]\ndocument_max_bytes='64KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
     );
     std::fs::write(config, text).unwrap();
 }
@@ -3170,7 +3232,7 @@ async fn incremental_the_first_publication_writes_the_rows_of_a_permission_read_
             .unwrap()
             .replace(
                 "[reader]",
-                "[writer]\ndocument_max_bytes='192KiB'\nenvelope_max_bytes='256KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
+                "[writer]\ndocument_max_bytes='192KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
             );
         std::fs::write(config, text).unwrap();
     }
@@ -3211,7 +3273,7 @@ fn equal_limits(configs: &[&PathBuf], limit: &str) {
         let text = std::fs::read_to_string(config).unwrap().replace(
             "[reader]",
             &format!(
-                "[writer]\ndocument_max_bytes='8KiB'\nenvelope_max_bytes='{limit}'\n[writer.commit]\ngroup_max_bytes='{limit}'\n[reader]"
+                "[writer]\ndocument_max_bytes='8KiB'\n[writer.commit]\ngroup_max_bytes='{limit}'\n[reader]"
             ),
         );
         std::fs::write(config, text).unwrap();
@@ -3260,7 +3322,7 @@ async fn incremental_a_read_with_long_cursors_is_split_as_it_encodes_on_storage(
     for part in &parts {
         assert!(part.cursor.start.as_ref().unwrap().len() >= 16000);
         assert!(
-            write_contract(part).len() as u64 <= loaded.config.writer.envelope_max_bytes.as_u64()
+            write_contract(part).len() as u64 <= loaded.config.writer.envelope_max_bytes().as_u64()
         );
     }
     published_in_one(&commit, &parts).await;
@@ -3535,10 +3597,9 @@ async fn incremental_deletes_behind_a_waiting_members_snapshot_are_published_on_
 
 /// The groups of one row, and envelopes of one, that the cases here commit with.
 fn one_row_groups(commit: &Path) {
-    let config = std::fs::read_to_string(commit).unwrap().replace(
-        "[reader]",
-        "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n[reader]",
-    );
+    let config = std::fs::read_to_string(commit)
+        .unwrap()
+        .replace("[reader]", "# fyrr-test-group-rows = 1\n[reader]");
     std::fs::write(commit, config).unwrap();
 }
 
@@ -4147,10 +4208,9 @@ async fn incremental_waiting_permissions_are_judged_beside_an_oversized_snapshot
         .await
         .last
         .unwrap();
-    let text = std::fs::read_to_string(&commit).unwrap().replace(
-        "[reader]",
-        "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n[reader]",
-    );
+    let text = std::fs::read_to_string(&commit)
+        .unwrap()
+        .replace("[reader]", "# fyrr-test-group-rows = 1\n[reader]");
     std::fs::write(&commit, text).unwrap();
     publish(&commit);
     assert!(
@@ -4226,11 +4286,8 @@ async fn incremental_a_permission_envelope_of_exactly_the_bound_publishes_on_sto
             let text = text
                 .lines()
                 .map(|line| {
-                    if line.starts_with("envelope_max_bytes=")
-                        || line.starts_with("group_max_bytes=")
-                    {
-                        let key = line.split('=').next().unwrap();
-                        format!("{key}='{limit}B'")
+                    if line.starts_with("group_max_bytes=") {
+                        format!("group_max_bytes='{limit}B'")
                     } else {
                         line.to_owned()
                     }
@@ -4410,10 +4467,9 @@ async fn incremental_a_new_cursor_follows_the_lease_generations_of_the_log_on_st
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     let old = cursor_of(&worker, SyncKind::Permissions).await;
     let old_generation = old.lease.as_ref().unwrap().epoch;
-    let text = std::fs::read_to_string(&commit).unwrap().replace(
-        "[reader]",
-        "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n[reader]",
-    );
+    let text = std::fs::read_to_string(&commit)
+        .unwrap()
+        .replace("[reader]", "# fyrr-test-group-rows = 1\n[reader]");
     std::fs::write(&commit, text).unwrap();
     publish(&commit);
     let old_last = old.last.unwrap();
@@ -4957,7 +5013,7 @@ pub(super) fn small_groups(configs: &[&PathBuf]) {
     for config in configs {
         let text = std::fs::read_to_string(config).unwrap().replace(
             "[reader]",
-            "[writer]\ndocument_max_bytes='64KiB'\nenvelope_max_bytes='256KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
+            "[writer]\ndocument_max_bytes='64KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
         );
         std::fs::write(config, text).unwrap();
     }
@@ -5508,10 +5564,9 @@ async fn incremental_a_newer_read_rejected_for_its_age_never_goes_before_the_old
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     for config in [&worker, &commit] {
-        let text = std::fs::read_to_string(config).unwrap().replace(
-            "[reader]",
-            "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n[reader]",
-        );
+        let text = std::fs::read_to_string(config)
+            .unwrap()
+            .replace("[reader]", "# fyrr-test-group-rows = 1\n[reader]");
         std::fs::write(config, text).unwrap();
     }
     for (epoch, id) in [(2, "a"), (3, "b")] {
@@ -5605,7 +5660,7 @@ async fn incremental_a_permissions_read_precedes_the_older_content_beside_a_repl
     // Groups of two rows: the content takes more than one.
     let text = std::fs::read_to_string(&commit)
         .unwrap()
-        .replace("group_max_rows=3", "group_max_rows=2");
+        .replace("group-rows = 3", "group-rows = 2");
     std::fs::write(&commit, text).unwrap();
     publish(&commit);
     let at = applied_by(&commit).await;
@@ -6007,10 +6062,9 @@ async fn incremental_a_cursor_put_back_to_a_refused_link_blocks_after_cleanup_on
 async fn incremental_a_lost_link_refused_before_apply_blocks_nothing_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    let text = std::fs::read_to_string(&commit).unwrap().replace(
-        "[reader]",
-        "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=3\n[reader]",
-    );
+    let text = std::fs::read_to_string(&commit)
+        .unwrap()
+        .replace("[reader]", "# fyrr-test-group-rows = 3\n[reader]");
     std::fs::write(&commit, text).unwrap();
     let over: Vec<_> = ["c", "d", "e", "f"]
         .iter()
@@ -6166,10 +6220,9 @@ async fn incremental_refused_links_survive_a_lost_cursor_and_cleanup_on_storage(
 async fn incremental_a_refused_link_between_applied_ones_in_bounded_groups_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    let config = std::fs::read_to_string(&commit).unwrap().replace(
-        "[reader]",
-        "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n[reader]",
-    );
+    let config = std::fs::read_to_string(&commit)
+        .unwrap()
+        .replace("[reader]", "# fyrr-test-group-rows = 1\n[reader]");
     std::fs::write(&commit, config).unwrap();
     let first = change_a(&worker, &root, 2, "r1").await;
     // Expects the revision that the link before it replaced by then.
@@ -6316,10 +6369,9 @@ async fn pending_content_replacement(
 ) {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    let text = std::fs::read_to_string(&commit).unwrap().replace(
-        "[reader]",
-        "[writer]\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=3\n[reader]",
-    );
+    let text = std::fs::read_to_string(&commit)
+        .unwrap()
+        .replace("[reader]", "# fyrr-test-group-rows = 3\n[reader]");
     std::fs::write(&commit, text).unwrap();
     let before = newest_content(&worker).await.sequence;
     let over = ["c", "d", "e", "f"]
@@ -6382,9 +6434,7 @@ async fn pending_content_replacement(
     let rows = replaced.len() + 1;
     let text = std::fs::read_to_string(&worker).unwrap().replace(
         "[reader]",
-        &format!(
-            "[writer]\nenvelope_max_rows={rows}\n[writer.commit]\ngroup_max_rows={rows}\n[reader]"
-        ),
+        &format!("# fyrr-test-group-rows = {rows}\n[reader]"),
     );
     std::fs::write(&worker, text).unwrap();
     let mut documents: Vec<_> = replaced

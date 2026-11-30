@@ -2,6 +2,7 @@
 use super::*;
 use futures::TryStreamExt;
 use fyrr_core::envelope::{RejectionMarker, chain_position};
+use fyrr_core::limits::{MAX_PENDING_CONTENT_BYTES, MAX_PENDING_CONTENT_ENVELOPES};
 
 #[derive(Default)]
 pub(crate) struct CommandEvidence {
@@ -399,25 +400,12 @@ impl Preparation<'_> {
     }
 
     pub(super) fn backpressure(&self, pending: &Pending, full: bool) -> Result<()> {
-        if self.kind == SyncKind::Content && !full {
-            let count = pending.content_count;
-            let bytes = pending.content_bytes;
-            if count
-                >= self
-                    .config
-                    .writer
-                    .backpressure
-                    .max_pending_content_envelopes
-                || bytes
-                    >= self
-                        .config
-                        .writer
-                        .backpressure
-                        .max_pending_content_bytes
-                        .as_u64()
-            {
-                return Err(WriterError::ContentBackpressure);
-            }
+        if self.kind == SyncKind::Content
+            && !full
+            && (pending.content_count >= MAX_PENDING_CONTENT_ENVELOPES
+                || pending.content_bytes >= MAX_PENDING_CONTENT_BYTES)
+        {
+            return Err(WriterError::ContentBackpressure);
         }
         Ok(())
     }

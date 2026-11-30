@@ -25,6 +25,7 @@ use fyrr_core::envelope::{
 };
 use fyrr_core::http_api::WriteResponse;
 use fyrr_core::identity::ApiKeysArtifact;
+use fyrr_core::limits::write::MAX_ROWS;
 use fyrr_core::mcp::Filter;
 use fyrr_core::publication::{NamespaceSettings, PolicyArtifact, ServingHead};
 use fyrr_reader::storage::StorageError;
@@ -263,7 +264,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     {
         return Err(ApiError(415, "unsupported_media_type"));
     }
-    let max = config.writer.envelope_max_bytes.as_u64();
+    let max = config.writer.envelope_max_bytes().as_u64();
     let length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -273,12 +274,11 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     }
     let slot = api.slot.clone().lock_owned().await;
     let bytes = read_body(request.into_body(), length, max).await?;
-    let rows = config.writer.envelope_max_rows;
     // Parsed off the runtime; the body's bytes are gone once its rows exist.
     // The slot goes with the parse and comes back with it: a caller that goes
     // away does not let the next body in while this one is still in memory.
     let (parsed, exceeded, slot) = tokio::task::spawn_blocking(move || {
-        ROWS_LEFT.set(rows);
+        ROWS_LEFT.set(MAX_ROWS);
         ROWS_EXCEEDED.set(false);
         let parsed = serde_json::from_slice::<Payload>(&bytes);
         (parsed, ROWS_EXCEEDED.get(), slot)
@@ -361,6 +361,20 @@ mod tests {
     use super::schema::columns_unchanged;
     use super::*;
     use fyrr_core::http_api::{PatchWhere, WriteRequest, WriteRow};
+
+    /// A body without a length is counted as it arrives.
+    #[tokio::test]
+    async fn a_body_over_its_limit_is_refused() {
+        for (max, taken) in [(5, true), (4, false)] {
+            let body = read_body(Body::from("12345"), None, max).await;
+            match body {
+                Ok(bytes) => assert!(taken && bytes == b"12345"),
+                Err(ApiError(status, code)) => {
+                    assert!(!taken && (status, code) == (413, "body_too_large"));
+                }
+            }
+        }
+    }
 
     /// A namespace or root of an earlier fyrr is a permanent refusal: a client
     /// that retried a 503 would retry for ever.

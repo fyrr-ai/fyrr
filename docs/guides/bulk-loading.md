@@ -65,8 +65,7 @@ done
 ```
 
 Make a batch as large as is comfortable. A request is at most
-`writer.envelope_max_rows` rows (50,000 by default) and `envelope_max_bytes`,
-and a row is at most 1 MiB, with at most 16 KiB of text
+50,000 rows and 256 MiB, and a row is at most 1 MiB, with at most 16 KiB of text
 ([write documents](../http-api.md#write-documents)). A row without a `vector` is
 embedded by the `[embedding]` provider, under its spend limit, so a load of
 text rows costs what the provider charges.

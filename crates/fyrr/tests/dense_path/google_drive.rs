@@ -439,7 +439,7 @@ async fn google_drive_killed_worker_resumes_and_a_full_rescan_keeps_deletes_on_s
     // killed gets a short cursor lease: a live sync must not lose its lease
     // to a busy host.
     let text = format!(
-        "{}\n[writer]\nenvelope_max_rows = 2\n[writer.commit]\ngroup_max_rows = 4\n",
+        "{}\n# fyrr-test-group-rows = 2\n[writer.commit]\n",
         std::fs::read_to_string(&worker).unwrap()
     );
     std::fs::write(&worker, &text).unwrap();

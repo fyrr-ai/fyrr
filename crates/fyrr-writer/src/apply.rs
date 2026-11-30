@@ -227,7 +227,7 @@ pub(crate) fn hold_rows(config: &Config, held: &mut (u64, u64), batch: &RecordBa
     held.1 = held
         .1
         .saturating_add(bytes.saturating_sub(ROW_OVERHEAD_BYTES));
-    if held.0 > config.writer.commit.group_max_rows
+    if held.0 > fyrr_reader::storage::group_max_rows()
         || held.1.saturating_add(ROW_OVERHEAD_BYTES) > config.writer.commit.group_max_bytes.as_u64()
     {
         return Err(WriterError::EnvelopeBoundsInvalid);
@@ -476,7 +476,7 @@ impl Steps {
             let (count, bytes) = row_size(&[batch.slice(row, 1)])?;
             let bytes = bytes - ROW_OVERHEAD_BYTES;
             if (!self.rows.is_empty() || row > start)
-                && (self.held.0 + count > config.writer.commit.group_max_rows
+                && (self.held.0 + count > fyrr_reader::storage::group_max_rows()
                     || ROW_OVERHEAD_BYTES
                         .saturating_add(self.held.1)
                         .saturating_add(bytes)
@@ -599,12 +599,12 @@ pub async fn reconcile(
                 }
                 bytes += estimate;
                 selected.insert(root.to_owned(), current);
-                if selected.len() as u64 >= config.writer.commit.group_max_rows {
+                if selected.len() as u64 >= fyrr_reader::storage::group_max_rows() {
                     break;
                 }
             }
         }
-        if full || selected.len() as u64 >= config.writer.commit.group_max_rows {
+        if full || selected.len() as u64 >= fyrr_reader::storage::group_max_rows() {
             break;
         }
     }

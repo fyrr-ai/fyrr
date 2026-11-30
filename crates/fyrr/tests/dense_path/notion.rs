@@ -87,7 +87,7 @@ fn fixture(fake: &Fake) -> (PathBuf, PathBuf, FixtureRoot) {
         let text = std::fs::read_to_string(path).unwrap();
         std::fs::write(
             path,
-            format!("{text}\n[writer]\ndocument_max_bytes='64B'\nenvelope_max_rows=1\n[writer.commit]\ngroup_max_rows=1\n"),
+            format!("{text}\n[writer]\ndocument_max_bytes='64B'\n# fyrr-test-group-rows = 1\n"),
         )
         .unwrap();
     }

@@ -1381,11 +1381,11 @@ async fn a_crowded_index_that_no_step_can_merge_makes_no_writes_on_storage() {
     let sources = root.join("sources");
     std::fs::remove_dir_all(&sources).unwrap();
     std::fs::create_dir_all(&sources).unwrap();
-    // A commit of exactly `group_max_rows` rows keeps its fragment out of compaction.
+    // A commit of exactly the rows of a group keeps its fragment out of compaction.
     std::fs::write(
         &config,
         format!(
-            "{text}\n[writer]\nthreads = 2\nenvelope_max_rows = {COMMIT_ROWS}\n\n[writer.commit]\ngroup_max_rows = {COMMIT_ROWS}\ncoalescing_timer = \"1s\"\n\n[writer.maintenance]\nstep_max_duration = \"10m\"\n\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
+            "{text}\n[writer]\nthreads = 2\n# fyrr-test-group-rows = {COMMIT_ROWS}\n\n[writer.commit]\ncoalescing_timer = \"1s\"\n\n[writer.maintenance]\nstep_max_duration = \"10m\"\n\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
             sources.display()
         ),
     )
@@ -1503,11 +1503,11 @@ async fn maintenance_grows_the_vector_model_in_bounded_steps_on_storage() {
     let sources = root.join("sources");
     std::fs::remove_dir_all(&sources).unwrap();
     std::fs::create_dir_all(&sources).unwrap();
-    // A commit of exactly `group_max_rows` rows keeps its fragment out of compaction.
+    // A commit of exactly the rows of a group keeps its fragment out of compaction.
     std::fs::write(
         &config,
         format!(
-            "{text}\n[writer]\nthreads = 2\nenvelope_max_rows = {COMMIT_ROWS}\n\n[writer.commit]\ngroup_max_rows = {COMMIT_ROWS}\n\n[writer.maintenance]\nstep_max_duration = \"10m\"\n\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
+            "{text}\n[writer]\nthreads = 2\n# fyrr-test-group-rows = {COMMIT_ROWS}\n\n[writer.maintenance]\nstep_max_duration = \"10m\"\n\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
             sources.display()
         ),
     )

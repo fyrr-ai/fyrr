@@ -36,11 +36,12 @@ class SyncKind(StrEnum):
 
 @dataclass(frozen=True, kw_only=True)
 class Limits:
-    """Bounds from the fyrr configuration."""
+    """Bounds of fyrr and its configuration."""
 
-    #: Rows per content batch: min(envelope_max_rows, commit.group_max_rows, 256).
+    #: Rows per content batch: 256.
     max_rows: int
-    #: Complete Arrow buffer bytes per content batch (`writer.envelope_max_bytes`).
+    #: Complete Arrow buffer bytes per content batch: 256 MiB, or
+    #: `writer.commit.group_max_bytes` where that is less.
     max_bytes: int
     #: Text bytes per document (`writer.document_max_bytes`); larger ones are quarantined.
     document_max_bytes: int

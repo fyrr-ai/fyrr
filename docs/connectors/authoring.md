@@ -97,16 +97,16 @@ batch's envelope is durable. For `permissions` and `members`, fyrr holds the
 batches of a read and stores the cursor after each completed read. The roots of a
 permission read are written
 in parts of at most as many roots as a batch may hold
-(`writer.envelope_max_rows`, at most 256) and `writer.envelope_max_bytes`,
+(256) and 256 MiB (`writer.commit.group_max_bytes` where that is less),
 then an envelope that ends the read, with its cursors and no root; the
 committer publishes all of a read in one publication, or none of it, writing
-the rows it rewrites in steps within `writer.commit.group_max_rows` and
-`group_max_bytes`. A permission read that fails confirms nothing: the parts it
+the rows it rewrites in steps within 1,000,000 rows and
+`writer.commit.group_max_bytes`. A permission read that fails confirms nothing: the parts it
 wrote stay unconfirmed, are never published, and are removed by cleanup after
 `writer.max_envelope_age`; the next read starts from the cursor before it. A
-root that does not fit a part alone under `writer.envelope_max_bytes` fails
-the read the same way, as it is seen, with `permission_root_oversized`: raise
-the bound, or narrow the root's readers, and the next read publishes. Each part of a read carries the time it was
+root that does not fit a part alone fails
+the read the same way, as it is seen, with `permission_root_oversized`: narrow
+the root's readers, and the next read publishes. Each part of a read carries the time it was
 written, so a read that takes longer than `writer.max_envelope_age` is
 rejected (`envelope_expired`) and read again, every time: keep a read shorter.
 A permission read stores its cursor only when it completes, so a worker that
@@ -244,9 +244,8 @@ when a pass completed; a changed scope must restart from `None`.
 
 ## Limits and failures
 
-`context.limits.max_rows` is the minimum of `writer.envelope_max_rows`,
-`writer.commit.group_max_rows` and 256. Use the supplied limit for every
-content batch, even when the configured envelope limit is larger.
+`context.limits.max_rows` is 256. Use the supplied limit for every
+content batch.
 
 Providers run in a Python host process with a time limit, a memory limit
 and no stdin, stdout or stderr. Raise

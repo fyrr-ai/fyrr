@@ -717,28 +717,26 @@ pub struct WriterConfig {
     /// Default per-document size limit; larger documents are quarantined.
     #[serde(default = "default_document_max_bytes")]
     pub document_max_bytes: ByteSize,
-    #[serde(default = "default_envelope_max_rows")]
-    #[schemars(range(min = 1))]
-    pub envelope_max_rows: u64,
-    #[serde(default = "default_envelope_max_bytes")]
-    pub envelope_max_bytes: ByteSize,
     #[serde(default)]
     pub commit: CommitConfig,
     #[serde(default)]
     pub maintenance: MaintenanceConfig,
     #[serde(default)]
-    pub backpressure: BackpressureConfig,
-    #[serde(default)]
     pub serve: WriterServeConfig,
+}
+
+impl WriterConfig {
+    /// Bytes of a connector batch, of a part of a permission read and of the body of a
+    /// write request, never more than a publication group holds.
+    pub fn envelope_max_bytes(&self) -> ByteSize {
+        ByteSize::bytes(crate::limits::MAX_ENVELOPE_BYTES).min(self.commit.group_max_bytes)
+    }
 }
 
 /// Commit groups and the namespace lease.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CommitConfig {
-    #[serde(default = "default_group_max_rows")]
-    #[schemars(range(min = 1))]
-    pub group_max_rows: u64,
     #[serde(default = "default_group_max_bytes")]
     pub group_max_bytes: ByteSize,
     /// `fyrr writer serve` closes a group after this long.
@@ -754,17 +752,6 @@ pub struct CommitConfig {
 pub struct MaintenanceConfig {
     #[serde(default = "default_step_max_duration")]
     pub step_max_duration: ConfigDuration,
-}
-
-/// Content backpressure; permission and member work always passes.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BackpressureConfig {
-    #[serde(default = "default_max_pending_envelopes")]
-    #[schemars(range(min = 1))]
-    pub max_pending_content_envelopes: u64,
-    #[serde(default = "default_max_pending_bytes")]
-    pub max_pending_content_bytes: ByteSize,
 }
 
 /// The optional standing writer service.
@@ -1697,15 +1684,6 @@ fn default_worker_memory_max_bytes() -> ByteSize {
 fn default_document_max_bytes() -> ByteSize {
     ByteSize::mib(8)
 }
-fn default_envelope_max_rows() -> u64 {
-    50_000
-}
-fn default_envelope_max_bytes() -> ByteSize {
-    ByteSize::mib(256)
-}
-fn default_group_max_rows() -> u64 {
-    1_000_000
-}
 fn default_group_max_bytes() -> ByteSize {
     ByteSize::gib(4)
 }
@@ -1717,12 +1695,6 @@ fn default_lease_ttl() -> ConfigDuration {
 }
 fn default_step_max_duration() -> ConfigDuration {
     ConfigDuration::from_mins(5)
-}
-fn default_max_pending_envelopes() -> u64 {
-    1000
-}
-fn default_max_pending_bytes() -> ByteSize {
-    ByteSize::gib(16)
 }
 fn default_true() -> bool {
     true
@@ -1753,7 +1725,6 @@ default_from_serde!(
     WriterConfig,
     CommitConfig,
     MaintenanceConfig,
-    BackpressureConfig,
     WriterServeConfig,
     SourceIntervals
 );

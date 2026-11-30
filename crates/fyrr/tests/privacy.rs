@@ -838,7 +838,7 @@ mod providers {
         let config = sandbox.input(
             "fyrr.toml",
             &config_with(&format!(
-                "[writer]\nenvelope_max_bytes = \"2MiB\"\ndocument_max_bytes = \"1MiB\"\n{}",
+                "[writer]\ndocument_max_bytes = \"1MiB\"\n[writer.commit]\ngroup_max_bytes = \"2MiB\"\n{}",
                 source(
                     "review",
                     "sentinel-review",
@@ -1080,7 +1080,7 @@ mod providers {
         let config = sandbox.input(
             "fyrr.toml",
             &config_with(&format!(
-                "[writer]\nenvelope_max_bytes = \"2MiB\"\ndocument_max_bytes = \"1MiB\"\n{}",
+                "[writer]\ndocument_max_bytes = \"1MiB\"\n[writer.commit]\ngroup_max_bytes = \"2MiB\"\n{}",
                 source(
                     "review",
                     "sentinel-review",

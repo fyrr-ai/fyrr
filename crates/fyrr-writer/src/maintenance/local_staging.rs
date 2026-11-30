@@ -45,7 +45,7 @@ pub(crate) async fn plan(config: &Config) -> Result<Vec<PathBuf>> {
         .join(&config.namespace.name)
         .join("dataset.lance");
     let limit = config.writer.maintenance.step_max_duration.as_duration();
-    let max_files = crate::narrow_usize(config.writer.commit.group_max_rows);
+    let max_files = crate::narrow_usize(fyrr_reader::storage::group_max_rows());
     tokio::task::spawn_blocking(move || {
         let start = Instant::now();
         let now = std::time::SystemTime::from(fyrr_core::clock::now());

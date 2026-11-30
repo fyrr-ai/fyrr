@@ -902,9 +902,8 @@ async fn vector_step(
     // fragments.
     // shortcut: a fragment is encoded whole. A compacted one holds at most what `compaction_fits`,
     // half of what a step encodes against the largest model, and a write's one at most
-    // `envelope_max_rows` (50,000 by default, within an encode step up to 1,024 dimensions); a
-    // larger `envelope_max_rows`, or a wider vector column, can make one step encode more than
-    // its budget (#385).
+    // 50,000 rows (`write::MAX_ROWS`, within an encode step up to 1,024 dimensions); a wider
+    // vector column can make one step encode more than its budget (#385).
     let (mut encode, mut replaces, mut rows) = (Vec::new(), Vec::new(), 0u64);
     let mut rest = None;
     for (segment, covered) in stale {
@@ -1627,7 +1626,7 @@ async fn cleanup_versions(
     let deletion_store = store.as_ref();
     for chunk in candidates.chunks(crate::io::CONCURRENCY) {
         let remaining =
-            crate::narrow_usize(config.writer.commit.group_max_rows).saturating_sub(removed);
+            crate::narrow_usize(fyrr_reader::storage::group_max_rows()).saturating_sub(removed);
         if remaining == 0
             || start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration()
         {
@@ -1985,14 +1984,14 @@ async fn compact_one(
     let fragments = &dataset.manifest().fragments;
     let rows = |f: &lance::table::format::Fragment| f.physical_rows.unwrap_or(0) as u64;
     // shortcut: a fragment with deletions is rewritten whole, since its deleted rows must leave
-    // storage. It holds at most `envelope_max_rows` (50,000 by default) or, once compacted,
-    // `compaction_fits`; a larger `envelope_max_rows` can make this step longer.
+    // storage. It holds at most 50,000 rows (`write::MAX_ROWS`) or, once compacted,
+    // `compaction_fits`.
     let selected: BTreeSet<_> =
         if let Some(fragment) = fragments.iter().find(|f| f.deletion_file.is_some()) {
             [fragment.id].into_iter().collect()
         } else if let Some(pair) = fragments.windows(2).find(|pair| {
             pair.iter()
-                .all(|f| rows(f) < config.writer.commit.group_max_rows)
+                .all(|f| rows(f) < fyrr_reader::storage::group_max_rows())
                 && compaction_fits(config, rows(&pair[0]) + rows(&pair[1]))
         }) {
             pair.iter().map(|f| f.id).collect()

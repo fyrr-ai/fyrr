@@ -1325,7 +1325,7 @@ pub(crate) async fn commit_group(
             .filter(|e| unit.contains(&e.envelope_id) && weighs(e))
         {
             let (work, size) = envelope_work(config, envelope)?;
-            over |= work > config.writer.commit.group_max_rows
+            over |= work > fyrr_reader::storage::group_max_rows()
                 || size > config.writer.commit.group_max_bytes.as_u64();
             next_rows = next_rows.saturating_add(work);
             next_bytes = next_bytes.saturating_add(size);
@@ -1342,7 +1342,7 @@ pub(crate) async fn commit_group(
         }
         let fits = rows
             .checked_add(next_rows)
-            .is_some_and(|n| n <= config.writer.commit.group_max_rows)
+            .is_some_and(|n| n <= fyrr_reader::storage::group_max_rows())
             && bytes
                 .checked_add(next_bytes)
                 .is_some_and(|n| n <= config.writer.commit.group_max_bytes.as_u64());

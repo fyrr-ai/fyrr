@@ -57,11 +57,13 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         changes: list[Upsert | Delete] = []
-        batch_number = 0
+        width = min(256, self.context.limits.max_rows)
+        batch_number = size = 0
 
         def batch() -> ContentBatch:
-            nonlocal batch_number
+            nonlocal batch_number, size
             batch_number += 1
+            size = 0
             fingerprint = hashlib.sha256()
             fingerprint.update((cursor or "").encode())
             fingerprint.update(str(batch_number).encode())
@@ -72,11 +74,21 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
             changes.clear()
             return result
 
+        def hand(change: Upsert | Delete) -> Iterator[ContentBatch]:
+            nonlocal size
+            weight = document_changes([change]).get_total_buffer_size()
+            if changes and size + weight > self.context.limits.max_bytes:
+                yield batch()
+            changes.append(change)
+            size += weight
+            if len(changes) >= width:
+                yield batch()
+
         page: list[tuple[str, Path]] = []
         files = iter(self._files())
         while True:
             page.clear()
-            for _ in range(min(256, self.context.limits.max_rows)):
+            for _ in range(width):
                 item = next(files, None)
                 if item is None:
                     break
@@ -119,7 +131,7 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                     )
                 except UnicodeDecodeError:
                     text = "\0"
-                changes.append(
+                yield from hand(
                     Upsert(
                         root_id=root,
                         source_revision=revision,
@@ -130,8 +142,6 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                         readers=self.context.readers,
                     )
                 )
-                if len(changes) >= min(256, self.context.limits.max_rows):
-                    yield batch()
         if self.context.next_revisions:
             while revisions := self.context.next_revisions():
                 for root, _ in revisions:
@@ -141,9 +151,7 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                         raise ValueError("local_files_revision_view_unavailable")
                     if self.context.lookup_revisions([root]).get(root) is None:
                         continue
-                    changes.append(Delete(root_id=root))
-                    if len(changes) >= min(256, self.context.limits.max_rows):
-                        yield batch()
+                    yield from hand(Delete(root_id=root))
         if changes:
             yield batch()
 

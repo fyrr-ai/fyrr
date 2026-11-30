@@ -2,6 +2,7 @@
 provider test kit."""
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -241,6 +242,18 @@ def test_local_files_grants_every_configured_reader(tmp_path) -> None:
     assert (
         other.documents[0]["body"]["changes"][0]["source_revision"] != (change["source_revision"])
     )
+
+
+def test_local_files_batches_by_bytes(tmp_path) -> None:
+    for n in range(256):
+        (tmp_path / f"{n}.txt").write_text(str(n % 10) * 2048)
+    limits = replace(testkit.DEFAULT_LIMITS, max_bytes=256 << 10, document_max_bytes=64 << 10)
+    result = testkit.run_sync(
+        "local-files", "content", scope={"paths": [str(tmp_path)]}, limits=limits
+    )
+    sizes = [batch.get_total_buffer_size() for batch in result.record_batches]
+    assert sum(batch.num_rows for batch in result.record_batches) == 256
+    assert all(size > 200 << 10 for size in sizes[:-1]), "full batches"
 
 
 def test_local_files_normalizes_controls_without_changing_raw_revision_identity(tmp_path) -> None:

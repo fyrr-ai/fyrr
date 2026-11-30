@@ -26,8 +26,8 @@ from .runtime import provider_entry_point as provider_entry_point
 from .validate import ContractViolation, check_batch
 from .versions import SDK_SERIES, sdk_series
 
-#: Defaults of fyrr's `writer.envelope_max_rows`, `envelope_max_bytes` and
-#: `document_max_bytes`.
+#: Bounds for checks outside fyrr: its bytes of a batch and its default
+#: `writer.document_max_bytes`. fyrr itself gives a provider 256 rows per batch.
 DEFAULT_LIMITS = Limits(max_rows=50_000, max_bytes=256 << 20, document_max_bytes=8 << 20)
 
 
