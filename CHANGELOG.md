@@ -862,6 +862,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The HTTP API answers a serving head or a policy that is damaged or of a newer major
   with `503 unavailable` on every write route. `PATCH` and `DELETE` of a namespace
   answered `400 settings_invalid`.
+- `schemas/openapi.json` says that the bodies of `query`, `fetch`, `aggregate` and
+  `recall` take no other members (`additionalProperties: false`), as the server does.
 - `fyrr reader search` works with `[reader.http]` in the file: it searches as
   `identity.stdio_user`, as `reader serve` without HTTP does. It always ended with
   `authorization_unavailable`.

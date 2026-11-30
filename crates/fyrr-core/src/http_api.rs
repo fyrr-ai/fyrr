@@ -27,6 +27,7 @@ pub enum Consistency {
 /// The body of `POST /v1/namespaces/{namespace}/query`: the arguments of the
 /// `search` tool, `consistency` and ten members that are no tool arguments.
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct QueryRequest {
     #[schemars(flatten)]
     pub search: SearchInput,
@@ -39,6 +40,7 @@ pub struct QueryRequest {
 /// The body of `POST /v1/namespaces/{namespace}/fetch`: the arguments of the
 /// `fetch` tool and `consistency`, which is no tool argument.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct FetchRequest {
     #[schemars(flatten)]
     pub fetch: FetchInput,
@@ -49,6 +51,7 @@ pub struct FetchRequest {
 /// The body of `POST /v1/namespaces/{namespace}/aggregate`: the aggregate
 /// arguments and `consistency`.
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct AggregateRequest {
     #[schemars(flatten)]
     pub aggregate: AggregateInput,
@@ -59,6 +62,7 @@ pub struct AggregateRequest {
 /// The body of `POST /v1/namespaces/{namespace}/recall`: the recall arguments
 /// and `consistency`.
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct RecallRequest {
     #[schemars(flatten)]
     pub recall: RecallInput,
