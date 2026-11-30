@@ -241,6 +241,7 @@ fn http_reader_configuration_and_startup_keep_identity_and_credentials_private()
     }
 }
 
+#[cfg(feature = "writer")]
 #[test]
 fn directory_snapshot_errors_never_echo_private_input() {
     let mut sentinels = Sentinels::new();
@@ -250,18 +251,27 @@ fn directory_snapshot_errors_never_echo_private_input() {
         "snapshot.json",
         &format!("{{\"schema_version\":\"1.0\",\"users\":\"{marker}\"}}"),
     );
-    let config = common::example_config();
-    let result = sandbox.configured(
-        &config,
-        [
-            "writer",
-            "directory",
-            "--snapshot",
-            snapshot.to_str().unwrap(),
-        ],
-        &[],
+    let config = config_with(&format!(
+        "[identity.directory]\nprovider = \"snapshot\"\nsnapshot_file = \"{}\"\n",
+        snapshot.display()
+    ));
+    let storage = snapshot.with_file_name("storage");
+    let config = sandbox.input(
+        "fyrr.toml",
+        &config.replace(
+            "s3://fyrr-data/acme",
+            &format!("file://{}", storage.display()),
+        ),
     );
+    let created = sandbox.configured(&config, ["writer", "namespace", "create"], &[]);
+    assert!(created.status.success(), "{}", common::text(&created).1);
+    let result = sandbox.configured(&config, ["writer", "sync", "--directory"], &[]);
     assert!(!result.status.success());
+    assert!(
+        common::text(&result)
+            .1
+            .contains("directory_snapshot_invalid")
+    );
     assert_clean(
         &sentinels,
         &result,
@@ -290,7 +300,6 @@ fn dense_reader_and_namespace_paths_keep_identity_and_query_values_private() {
         vec!["writer", "status"],
         vec!["writer", "serve", "--jobs", query.as_str()],
         vec!["writer", "serve", "--timeout", "0s"],
-        vec!["writer", "directory", "--snapshot", query.as_str()],
         vec!["writer", "keys"],
         vec!["writer", "sync", "--directory"],
         vec![

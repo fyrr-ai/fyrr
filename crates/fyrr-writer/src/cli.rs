@@ -58,11 +58,6 @@ pub enum WriterCommand {
         #[arg(long, conflicts_with = "stage_timings")]
         receipt: Option<String>,
     },
-    /// Publish a complete hashed directory snapshot under the namespace lease.
-    Directory {
-        #[arg(long)]
-        snapshot: std::path::PathBuf,
-    },
     /// Publish the configured API keys of the deployment under the storage
     /// root, for the readers of every namespace. Replaces the published set.
     Keys,
@@ -281,22 +276,6 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     sync::prepared(loaded, &options, *full, *due)
                 }
             }
-            WriterCommand::Directory { snapshot } => runtime_command(async {
-                let file = std::fs::File::open(snapshot)
-                    .map_err(|_| WriterError::DirectorySnapshotUnavailable)?;
-                let mut bytes = Vec::new();
-                std::io::Read::read_to_end(
-                    &mut std::io::Read::take(file, 16 * 1024 * 1024 + 1),
-                    &mut bytes,
-                )
-                .map_err(|_| WriterError::DirectorySnapshotUnavailable)?;
-                if bytes.len() > 16 * 1024 * 1024 {
-                    return Err(WriterError::DirectorySnapshotInvalid);
-                }
-                let snapshot = fyrr_core::parse_contract(&bytes)
-                    .map_err(|_| WriterError::DirectorySnapshotInvalid)?;
-                crate::directory::publish(config, &snapshot).await
-            }),
             WriterCommand::Keys => runtime_command(crate::keys::publish(config)),
             WriterCommand::Credential { name, from_env } => {
                 runtime_command(crate::secrets::credential_put(config, name, from_env))

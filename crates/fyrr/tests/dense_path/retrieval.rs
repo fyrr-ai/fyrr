@@ -71,17 +71,7 @@ async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
                 .collect(),
         });
     }
-    let snapshot = root.join("routing-directory.json");
-    std::fs::write(&snapshot, write_contract(&directory)).unwrap();
-    success(
-        &config,
-        &[
-            "writer",
-            "directory",
-            "--snapshot",
-            snapshot.to_str().unwrap(),
-        ],
-    );
+    super::identity::pulled(&config, &directory);
     {
         let output = run(&config, &["writer", "sync"]);
         assert!(output.status.success(), "{}", report(&output));
@@ -261,21 +251,16 @@ async fn retrieval_publication_authorization_cache_budget_on_storage() {
         },
     ];
     directory.validate().unwrap();
-    let input = root.join("cache-directory.json");
-    std::fs::write(&input, write_contract(&directory)).unwrap();
-    success(
-        &config,
-        &["writer", "directory", "--snapshot", input.to_str().unwrap()],
-    );
+    super::identity::pulled(&config, &directory);
     {
         let output = run(&config, &["writer", "sync"]);
         assert!(output.status.success(), "{}", report(&output));
     }
     success(&config, &["writer", "commit"]);
-    directory.built_at = fyrr_core::clock::now();
     directory.users[0].active = false;
     directory.groups[0].members.remove(0);
-    std::fs::write(root.join("cache-revoke.json"), write_contract(&directory)).unwrap();
+    // The reader test pulls it.
+    super::identity::snapshot_config(&config, &directory);
     let binary = std::env::var_os("FYRR_ROUTING_TEST_BINARY")
         .expect("reader libtest built by real-S3 setup");
     let output = Command::new(binary)

@@ -7,9 +7,9 @@ use super::members::{
 };
 use super::*;
 use crate::dense_path::corrections::{BoundaryHook, RequestGate, proxied, proxy_at_boundary};
-use crate::dense_path::identity::{applied, import, snapshot as directory, user};
+use crate::dense_path::identity::{publish_held, snapshot as directory, user};
 use fyrr_core::directory::{DirectorySnapshot, DirectoryStatePointer};
-use fyrr_writer::{directory::publish_held, lease::LeaseGuard};
+use fyrr_writer::WriterError;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -83,26 +83,22 @@ impl Fixture {
         input(&self.root, value);
         read_ok(&self.worker);
         worker_sync(&self.worker, &["incremental", "--kind", "permissions"]);
-        self.import();
+        self.add_user();
         publish(&self.commit);
     }
 
     /// A directory snapshot of one more user, with no content publication.
-    fn import(&mut self) {
+    fn add_user(&mut self) {
         let email = format!("u{}@example.test", self.directory.users.len());
         let loaded = fyrr_core::config::load(&self.commit).unwrap();
         self.directory.users.push(user(&loaded.config, &email));
+        self.publish_directory().unwrap();
+    }
+
+    fn publish_directory(&mut self) -> Result<Value, WriterError> {
         self.directory.built_at = fyrr_core::clock::now();
-        if self.directory.state.is_none() {
-            applied(&self.commit, &self.root, &self.directory);
-            return;
-        }
-        // As SCIM publishes: an import names no state but the served one.
-        let (config, directory) = (&loaded.config, &self.directory);
-        let publish = LeaseGuard::with(config, |lease| async move {
-            publish_held(config, directory, &lease).await
-        });
-        tokio::task::block_in_place(|| Handle::current().block_on(publish)).unwrap();
+        let publish = publish_held(&self.commit, &self.directory);
+        tokio::task::block_in_place(|| Handle::current().block_on(publish))
     }
 
     /// A stored SCIM state, for a directory to name.
@@ -255,7 +251,7 @@ async fn incremental_maintain_goes_on_after_a_pass_cut_at_any_delete_on_storage(
             fixture.round(2 + cut % 2);
             let (published, _) = named(&commit).await;
             fixture.directory.state = Some(shared.clone());
-            fixture.import();
+            fixture.add_user();
             advance(25 * HOUR);
             let seen = AtomicUsize::new(0);
             let (run, proxy) = maintain_at(
@@ -279,7 +275,7 @@ async fn incremental_maintain_goes_on_after_a_pass_cut_at_any_delete_on_storage(
             if publishes {
                 fixture.round(4 + cut % 2);
             } else {
-                fixture.import();
+                fixture.add_user();
             }
             for age in [Duration::ZERO, HOUR / 2, 2 * HOUR] {
                 advance(age);
@@ -321,7 +317,7 @@ async fn incremental_maintain_refuses_a_lost_snapshot_of_the_grace_on_storage() 
     publish(&commit);
     let (objects, _) = named(&commit).await;
     fixture.directory.state = None;
-    fixture.import();
+    fixture.add_user();
     let before = input_objects(&commit).await;
     let loaded = fyrr_core::config::load(&commit).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
@@ -349,7 +345,7 @@ async fn incremental_maintain_refuses_a_lost_snapshot_of_the_grace_on_storage() 
     let path = snapshot_path(&named(&commit).await.0);
     fixture.directory.state = None;
     advance(2 * HOUR);
-    fixture.import();
+    fixture.add_user();
     let bytes = truncate(&commit, &path).await;
     assert!(!maintain(&commit).status.success());
     assert!(state(&input_objects(&commit).await));
@@ -405,9 +401,8 @@ async fn incremental_maintain_keeps_the_identity_inputs_of_a_head_in_the_grace_o
     let tick = std::thread::spawn(move || super::listings::commit_at(&tick));
     gate.entered();
     // A directory that another replaces with no content publication between them.
-    fixture.directory.built_at = fyrr_core::clock::now();
     fixture.directory.users.pop();
-    applied(&fixture.commit, &fixture.root, &fixture.directory);
+    fixture.publish_directory().unwrap();
     fixture.round(3);
     advance(HOUR / 2);
     let before = input_objects(&fixture.commit).await;
@@ -468,8 +463,8 @@ async fn incremental_a_late_delete_of_maintain_hits_nothing_named_on_storage() {
         });
         let (run, proxy) = maintain_at(&fixture.commit, hook);
         gate.entered();
-        let refused = import(&fixture.commit, &fixture.root, &fixture.directory);
-        assert!(String::from_utf8_lossy(&refused.stderr).contains("committer_busy"));
+        let refused = fixture.publish_directory();
+        assert_eq!(refused, Err(WriterError::CommitterBusy));
         advance(Duration::from_secs(120));
         fixture.round(2);
         let (again, _) = named(&fixture.commit).await;
