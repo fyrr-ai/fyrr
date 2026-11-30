@@ -80,6 +80,41 @@ fn config_check_passes_with_secrets_and_never_prints_them() {
     );
 }
 
+/// A missing endpoint fails at the first document without a vector; one that a
+/// provider's documents do not need is a valid file.
+#[test]
+fn config_check_warns_about_sources_without_an_embedding_endpoint() {
+    let example = std::fs::read_to_string(common::example_config()).expect("example");
+    let without: String = example
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("endpoint = "))
+        .collect();
+    let source_free = without.split("[[sources]]").next().expect("text");
+    let warning = "warning: embedding.endpoint: ";
+    for (name, text, warns) in [
+        ("endpoint", example.as_str(), false),
+        ("no-endpoint", without.as_str(), true),
+        ("source-free", source_free, false),
+    ] {
+        let path = temp_config(name, text);
+        let check = [
+            "--config",
+            &config_arg(&path),
+            "config",
+            "check",
+            "--no-env",
+        ];
+        let output = fyrr(&check, false);
+        let (stdout, stderr) = self::text(&output);
+        assert!(output.status.success(), "{name}: {stdout}{stderr}");
+        assert_eq!(
+            stderr.matches(warning).count(),
+            usize::from(warns),
+            "{name}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn config_check_reports_unset_secrets_by_name() {
     let path = config_arg(&common::example_config());

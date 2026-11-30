@@ -112,7 +112,7 @@ a connector section's `vector`).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `endpoint` | `""` | Base URL of the embeddings API (`…/v1`). Empty, a document without a vector is refused. |
+| `endpoint` | `""` | Base URL of the embeddings API (`…/v1`). Empty, a document without a vector is refused; `config check` warns about it when there are `[[sources]]`. |
 | `model` | `BAAI/bge-m3` | 1–512 UTF-8 bytes. |
 | `dimensions` | `1024` | 1–8192; must match the model. A new namespace needs a multiple of 8, which the dense index requires. |
 | `send_dimensions` | `false` | Send `dimensions` in the request. |
