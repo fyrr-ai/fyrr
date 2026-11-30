@@ -177,8 +177,8 @@ impl AttributeType {
 /// The indexes an attribute has: the scalar one unless it says otherwise, and a
 /// full-text or an n-gram index when it asks for one. An attribute without an
 /// index is still filtered and sorted: by a scan of the table. The settings of
-/// the analyzer belong to the full-text index and are only set with it; an
-/// index without one takes the namespace's text analyzer settings.
+/// the analyzer belong to the full-text index: without one they are kept and not
+/// used. An index without an analyzer takes the namespace's text analyzer settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttributeIndex {
@@ -380,7 +380,8 @@ pub fn check_schema(schema: &AttributeSchema) -> Result<(), AttributeError> {
 
 /// Checks the index options of a schema: each names a declared attribute and
 /// differs from the default, asks only for what the attribute's type can have,
-/// and sets the analyzer only of a full-text index, within its bounds.
+/// and sets the analyzer, within its bounds, only where the type can have a
+/// full-text index, whether it has one or not.
 pub fn check_indexes(
     schema: &AttributeSchema,
     indexes: &AttributeIndexes,
@@ -394,7 +395,7 @@ pub fn check_indexes(
                 .into_iter()
                 .any(|option| differs(option) && !kind.supports(option))
             || options.analyzer.as_ref().is_some_and(|a| !a.is_valid())
-            || (options.analyzer.is_some() && !options.full_text)
+            || (options.analyzer.is_some() && !kind.supports(IndexOption::FullText))
         {
             return Err(AttributeError::IndexInvalid);
         }
@@ -1033,6 +1034,15 @@ mod tests {
             check_indexes(&schema, &options("title", analyzed(ngram(2, 5)))),
             Ok(())
         );
+        // An analyzer without the index it belongs to is kept.
+        let unused = AttributeIndex {
+            full_text: false,
+            ..analyzed(german)
+        };
+        assert_eq!(
+            check_indexes(&schema, &options("title", unused.clone())),
+            Ok(())
+        );
         let word = |word: &str| Analyzer {
             stop_words: Some(vec![word.to_owned()]),
             ..Default::default()
@@ -1041,15 +1051,9 @@ mod tests {
             ("nope", off.clone()),
             ("title", AttributeIndex::default()),
             ("blob", off),
-            ("blob", text.clone()),
-            // An analyzer belongs to a full-text index.
-            (
-                "title",
-                AttributeIndex {
-                    analyzer: Some(german),
-                    ..text
-                },
-            ),
+            ("blob", text),
+            // An analyzer is of a type that can have a full-text index.
+            ("blob", unused),
             // Every setting is within its bounds and meant for its tokenizer.
             ("title", analyzed(ngram(0, 3))),
             ("title", analyzed(ngram(4, 3))),
@@ -1110,8 +1114,24 @@ mod tests {
         };
         assert_eq!(stale(&with(Some(folded.clone())), &with(None)), ["title"]);
         assert_eq!(stale(&with(None), &with(Some(folded.clone()))), ["title"]);
-        assert!(stale(&with(Some(folded.clone())), &with(Some(folded))).is_empty());
+        assert!(stale(&with(Some(folded.clone())), &with(Some(folded.clone()))).is_empty());
         assert!(stale(&with(None), &with(None)).is_empty());
+        // An analyzer that is not used makes nothing stale.
+        let unused = with(Some(folded.clone()))
+            .into_iter()
+            .map(|(name, options)| {
+                let full_text = false;
+                (
+                    name,
+                    AttributeIndex {
+                        full_text,
+                        ..options
+                    },
+                )
+            })
+            .collect();
+        assert!(stale(&unused, &with(None)).is_empty());
+        assert!(stale(&with(None), &unused).is_empty());
         // An index that is not built is built, not rebuilt.
         assert!(stale(&with(None), &AttributeIndexes::new()).is_empty());
     }

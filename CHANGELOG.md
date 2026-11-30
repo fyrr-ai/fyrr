@@ -428,7 +428,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   (content-manifest 6.0, policy-artifact 5.0). A change of it is a schema
   change: the next maintenance builds the index again and publishes it, and the
   index it replaces serves until then. An index without an analyzer takes the
-  analyzer of the namespace. See [Analyzer](docs/tuning.md#analyzer-of-a-full-text-index).
+  analyzer of the namespace, and an analyzer without an index (`full_text` off) is
+  kept and not used. See [Analyzer](docs/tuning.md#analyzer-of-a-full-text-index).
 - The write API takes `delete_where` and `patch_where`: a filter whose matching
   documents are deleted, or patched with the attributes or readers of `set`.
   The committer evaluates it once against the state the request is applied to;

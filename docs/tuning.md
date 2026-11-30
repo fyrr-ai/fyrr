@@ -318,9 +318,10 @@ ascii_folding = true
 ```
 
 `analyzer` sets how the full-text index of an attribute cuts a text into terms,
-instead of the analyzer of the namespace. It is an option of a `full_text` entry
-and is refused without it; the keys it does not set have the defaults below, not
-the namespace's. A text is always lowercased. Every key is optional.
+instead of the analyzer of the namespace. With `full_text = false` it is kept and
+not used, and it is used again when `full_text` is switched on; a type that can
+have no full-text index takes none. The keys it does not set have the defaults
+below, not the namespace's. A text is always lowercased. Every key is optional.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
