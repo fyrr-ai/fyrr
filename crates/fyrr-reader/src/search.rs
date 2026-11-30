@@ -8,14 +8,14 @@ use crate::error::*;
 use crate::generation::{GenerationState, MemoryPool, NativeSession, PreparationReservation};
 use crate::mirror::{MirrorLease, MirrorRequest, MirrorStore};
 use crate::retrieval::{Bonus, Candidate, Selection, compose, reciprocal_rank_fusion};
-use crate::routing::{CentroidRouter, RoutingFallback, strategy, take_probes};
+use crate::routing::take_probes;
 use crate::storage::*;
 use arrow_array::{Array, Float32Array, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use futures::TryStreamExt;
 use fyrr_core::attributes::{
     AttributeIndex, AttributeIndexes, AttributeSchema, IndexOption, possible_indexes,
 };
-use fyrr_core::config::{Config, ProcessEnvironment, RoutingStrategy};
+use fyrr_core::config::{Config, ProcessEnvironment};
 use fyrr_core::identity::IdentityArtifact;
 use fyrr_core::mcp::*;
 use fyrr_core::publication::*;
@@ -44,19 +44,6 @@ pub(crate) struct SelectedHit<'a> {
 }
 
 pub(crate) const AUTHORIZATION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
-
-fn routing_telemetry(telemetry: &mut Telemetry, fallback: Option<RoutingFallback>, rabitq: bool) {
-    let method = if rabitq {
-        RoutingMethod::Rabitq
-    } else {
-        RoutingMethod::Exact
-    };
-    telemetry.routing_strategy = Some(match telemetry.routing_strategy {
-        Some(previous) if previous != method => RoutingMethod::Mixed,
-        _ => method,
-    });
-    telemetry.routing_fallback = telemetry.routing_fallback.or(fallback);
-}
 
 /// Per-partition admitted row counts of one vector segment. The map names its
 /// segment but does not own the root: a cached admission must not keep a
@@ -461,8 +448,6 @@ pub struct PreparedReader {
     // Native v2 reconstruction allocates scratch per root. Subjects and workers
     // share these publication-bound roots; admissions are immutable and shared.
     pub(crate) vector_roots: Arc<tokio::sync::OnceCell<Vec<Arc<dyn VectorIndex>>>>,
-    pub(crate) centroid_routers:
-        Arc<tokio::sync::OnceCell<Vec<Result<CentroidRouter, RoutingFallback>>>>,
     pub(crate) mirror: Arc<MirrorStore>,
     pub(crate) mirror_pin: Arc<MirrorLease>,
     pub(crate) generation_state: GenerationState,
@@ -522,8 +507,6 @@ mod query;
 mod recall;
 #[path = "reader/report.rs"]
 mod report;
-#[path = "reader/routing.rs"]
-mod routing;
 
 /// Index opens kept in flight at once. Each is a few small reads (footers and
 /// lookup tables), and Lance bounds its own I/O below them.
@@ -764,8 +747,8 @@ mod fts_partition_tests;
 mod filter_selection_tests;
 
 #[cfg(test)]
-#[path = "reader/tests/routing_tests.rs"]
-mod routing_tests;
+#[path = "reader/tests/filtered_ann_tests.rs"]
+mod filtered_ann_tests;
 
 #[cfg(test)]
 #[path = "reader/tests/authorization_cache_tests.rs"]

@@ -1811,31 +1811,6 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
     assert_clean(&sentinels, &result, &sandbox, "status and HTTP logs");
 }
 
-#[test]
-fn routing_configuration_keeps_private_values_out_of_errors() {
-    let mut sentinels = Sentinels::new();
-    let sandbox = Sandbox::new("privacy-routing");
-    let subject = sentinels.mark("routing-subject");
-    let query = sentinels.mark("routing-query");
-    for route in ["exact", "rabitq", "auto"] {
-        let config = sandbox.input(&format!("{route}.toml"), &format!("[namespace]\nname='privacy'\n[storage]\nuri='s3://privacy'\nendpoint='http://127.0.0.1:9'\nallow_http=true\n[embedding]\nendpoint='https://cache.invalid'\n[identity]\nstdio_user='{subject}'\nhashing_key={{env='PRIVACY_ROUTING_KEY'}}\n[reader]\nrouting='{route}'\n"));
-        let result = sandbox.run(
-            [
-                "--config",
-                config.to_str().unwrap(),
-                "reader",
-                "search",
-                &query,
-            ],
-            &[
-                ("PRIVACY_ROUTING_KEY", "test-only-key"),
-                ("AWS_EC2_METADATA_DISABLED", "true"),
-            ],
-        );
-        assert_clean(&sentinels, &result, &sandbox, "routing error boundary");
-    }
-}
-
 /// The new local vector artifacts join the same stdout/stderr/file sentinel
 /// as the CLI. Provider bodies and bearer credentials never enter the cache.
 #[cfg(feature = "writer")]

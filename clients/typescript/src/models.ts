@@ -903,10 +903,6 @@ export interface Telemetry {
   rerank_us?: number | bigint | null;
   cache: CacheState;
   queue_wait_ms: number | bigint;
-  /** Effective centroid route; mixed means different routes across index deltas. */
-  routing_strategy?: RoutingMethod | null;
-  /** First optional routing failure across index deltas, never an I/O or auth error. */
-  routing_fallback?: RoutingFallback | null;
   /** Fixed stage names, microseconds; no query or identity labels. */
   stage_us?: Record<string, number | bigint>;
   /** Requests and bytes on the same bounded stages. */
@@ -929,12 +925,6 @@ export interface Telemetry {
 
 /** Cache state of the request. */
 export type CacheState = "hot" | "warm" | "cold";
-
-/** Effective routing used by this request's native vector indexes. */
-export type RoutingMethod = "exact" | "rabitq" | "mixed";
-
-/** Bounded reasons for using exact centroid routing instead of RaBitQ. */
-export type RoutingFallback = "absent" | "build_failed" | "memory_budget" | "eligible_shortlist";
 
 /** `fetch` result. */
 export interface FetchOutput {

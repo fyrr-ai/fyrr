@@ -732,9 +732,6 @@ pub struct ReaderConfig {
     #[serde(default = "default_nprobes")]
     #[schemars(range(min = 1, max = NPROBES_MAX))]
     pub nprobes: usize,
-    /// IVF centroid routing; exact stays the default until scale calibration.
-    #[serde(default)]
-    pub routing: RoutingStrategy,
     /// Full-text partitions scored by one task of a query. With 1 every
     /// partition of an index segment is its own task, so one query scores
     /// several partitions at once on spare compute threads. Absent keeps
@@ -832,16 +829,6 @@ impl DenseElement {
             Self::F32 => 4,
         }
     }
-}
-
-/// Partition routing; auto is not a measured crossover.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RoutingStrategy {
-    #[default]
-    Exact,
-    Rabitq,
-    Auto,
 }
 
 /// Writer settings: envelopes, commit, maintenance, retention.

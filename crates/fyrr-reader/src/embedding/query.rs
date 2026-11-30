@@ -138,8 +138,8 @@ impl QueryEmbeddings {
             .map(|query| self.config.dimensions as usize * 16 + query.len() * 2 + 512)
             .sum();
         // Cache-only decoding already belongs to the generation's bounded
-        // native request scratch. Requiring another claim would disable exact
-        // retrieval when optional routing consumes the remaining shared pool.
+        // native request scratch. Requiring another claim would disable
+        // retrieval when the shared pool has nothing left.
         // Live calls add provider buffers and parked requests, so their copies
         // keep a separate claim even when the process cache supplies a vector.
         let copies = if self.config.reader_live {

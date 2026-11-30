@@ -6,10 +6,10 @@ use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, embed, secret, ve
 use super::*;
 use std::time::Duration;
 
-/// A reader that routes by RaBitQ, so that its dense lane takes the
-/// partition-map path, with `settings` added to its `[reader]` table. It
-/// answers once it has mirrored the namespace.
-async fn rabitq_reader(
+/// A reader with `settings` added to its `[reader]` table. It answers once it
+/// has mirrored the namespace, so that its dense lane takes the partition-map
+/// path.
+async fn warm_reader(
     config: &Path,
     root: &Path,
     n: usize,
@@ -17,14 +17,11 @@ async fn rabitq_reader(
 ) -> super::http_mcp::Reader {
     let text = std::fs::read_to_string(config).unwrap();
     assert!(text.contains("nprobes = 1\n") && text.contains("[embedding]\n"));
-    let variant = root.join(format!("rabitq-{n}.toml"));
+    let variant = root.join(format!("warm-{n}.toml"));
     std::fs::write(
         &variant,
         text.replace("[embedding]\n", "[embedding]\ndimensions = 16\n")
-            .replace(
-                "nprobes = 1\n",
-                &format!("routing = 'rabitq'\n{settings}\n"),
-            ),
+            .replace("nprobes = 1\n", &format!("{settings}\n")),
     )
     .unwrap();
     let reader = super::http_mcp::Reader::start_appended(&variant, root, |address, base| {
@@ -104,7 +101,7 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     );
     let expected: Vec<String> = (0..10).map(|n| format!("r{:04}", n * 3)).collect();
     for (n, sparse_read) in ["masked_scan", "take_rows"].into_iter().enumerate() {
-        let reader = rabitq_reader(
+        let reader = warm_reader(
             &config,
             &root,
             n,
@@ -154,7 +151,7 @@ async fn identity_write_api_sizes_the_rescore_pool_by_the_rows_the_probes_inspec
     // of 4000 rows is 63, that of one partition's rows is below 32.
     let mut fetched = Vec::new();
     for (n, nprobes) in [65536, 1].into_iter().enumerate() {
-        let reader = rabitq_reader(&config, &root, n, &format!("nprobes = {nprobes}")).await;
+        let reader = warm_reader(&config, &root, n, &format!("nprobes = {nprobes}")).await;
         let (found, telemetry) = indexed_answer(&reader, &vector(7, 16), 2).await;
         assert_eq!(found.len(), 2, "{telemetry}");
         fetched.push(telemetry["dense_candidates_fetched"].as_u64().unwrap());

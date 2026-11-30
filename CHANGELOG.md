@@ -23,6 +23,15 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   no longer blocks its source when it is lost, and `fyrr writer status` no longer
   fails on a lost older manifest. A namespace with content of an unreleased build is
   refused; recreate those. See [operations](docs/operations.md#blocked-sources).
+- **Breaking: `reader.routing` is removed** with the RaBitQ centroid router; a
+  configuration that sets it is refused (`config check` fails). A search of the
+  vector index compares the query with every partition centroid, as `exact`, the
+  default, did. `auto` chose no other way: it needed 8,192 centroids in one index
+  segment, and the writer trains at most 4,096. `rabitq` has no replacement. The response
+  fields `metadata.telemetry.routing_strategy` and
+  `metadata.telemetry.routing_fallback` are gone from the MCP tools, the HTTP API
+  and the Python and TypeScript clients.
+
 - `config check` warns when there are `[[sources]]` and no `embedding.endpoint`.
   The file stays valid: a connector's sections may carry their own vectors.
 - Document writes of the HTTP API read the published API keys once at a time: a
@@ -305,10 +314,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   namespace is created, recorded in its policy and manifest and reported by
   `GET /v1/namespaces/{namespace}` in `settings`. The
   index build, the partition routing, the rescoring and the recall sample use
-  the namespace's metric. Under `dot` Lance ranks the partitions itself, so
-  `reader.routing = "rabitq"` is not used for it. A namespace with another
-  metric or element type is content-manifest 6.0 and policy-artifact 5.0, so
-  an older build refuses it. See
+  the namespace's metric. A namespace with another metric or element type is
+  content-manifest 6.0 and policy-artifact 5.0, so an older build refuses it. See
   [tuning](docs/tuning.md#namespace-vector-index).
 - The JSON `query` route takes `query_match`, which makes a text ranking
   require all of its terms, and `contains`, which requires a hit to hold all
