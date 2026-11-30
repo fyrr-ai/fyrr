@@ -1066,7 +1066,7 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
             "writer",
             "commit",
             "--receipt",
-            &format!("env-{}", "0".repeat(32)),
+            "env-docs-content-0000000000000001-00000000-00000000000000000000000000000000",
         ])
         .output()
         .unwrap();

@@ -75,7 +75,10 @@ async fn history_cycles_are_refused_on_storage() {
             .unwrap();
         let receipt = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            fyrr_writer::commit::receipt(&loaded, "env-ffffffffffffffffffffffffffffffff"),
+            fyrr_writer::commit::receipt(
+                &loaded,
+                "env-docs-content-0000000000000001-00000000-00000000000000000000000000000000",
+            ),
         )
         .await
         .expect("a corrupt receipt history must terminate");

@@ -29,6 +29,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   changes only where `embedding.prefix` was set: every other namespace keeps its
   vectors in the writer's cache. A namespace of an unreleased build is refused;
   recreate it. See [tuning](docs/tuning.md#namespaceretrieval).
+- A write of the HTTP API leaves no envelope ID in a publication and no rejection
+  marker: its answer is its receipt, and `fyrr writer commit --receipt` knows none of
+  it. When the answer of the head that publishes it is lost, the next try finds that
+  publication by its sequence and lease holder, and answers what it did.
 - A publication names the newest envelope it took of each source and kind, applied
   or refused, with its sequence: `chains` of the content manifest replaces
   `chain_applied` and `chain_resolved`. An envelope ID states its source, kind,

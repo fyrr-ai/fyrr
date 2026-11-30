@@ -197,7 +197,11 @@ pub(crate) async fn write_manifest(
             .checked_add(1)
             .ok_or(WriterError::PublicationSequenceOverflow)
     })?;
-    let receipts: Vec<_> = applied.iter().map(|e| e.envelope_id.clone()).collect();
+    // A write of the API is on no chain, and its request has its answer.
+    let receipts: Vec<_> = (applied.iter().map(|e| &e.envelope_id))
+        .filter(|id| chain_position(id).is_some())
+        .cloned()
+        .collect();
     let publication_id = format!(
         "pub-{}",
         &digest(

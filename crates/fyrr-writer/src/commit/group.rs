@@ -10,15 +10,16 @@ mod schema;
 
 pub(crate) use schema::{change_schema, check_schema_change, drop_attribute_indexes};
 
-/// Publishes `envelopes` in one publication. Returns the Lance version it serves
-/// and the IDs of the envelopes it refused.
+/// Publishes `envelopes` in one publication. Returns the Lance version it serves.
+/// `rejected` gets the IDs of what it refuses, also when it fails to publish it.
 #[allow(clippy::print_stderr)]
 pub(crate) async fn commit_one(
     config: &Config,
     stage_timings: bool,
     lease: &LeaseGuard,
     envelopes: Vec<PreparedEnvelope>,
-) -> Result<(u64, Vec<String>)> {
+    rejected: &mut Vec<String>,
+) -> Result<u64> {
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;
     let mut head = lease.head().await?;
@@ -40,7 +41,7 @@ pub(crate) async fn commit_one(
         .into_iter()
         .partition(|e| e.kind.is_authorization());
     let mut envelopes = Vec::new();
-    let mut rejected = head.rejected_envelope_ids.clone();
+    rejected.clone_from(&head.rejected_envelope_ids);
     let rewinding = accept_envelopes(
         config,
         &head,
@@ -48,12 +49,12 @@ pub(crate) async fn commit_one(
         &markers,
         authorization,
         &mut envelopes,
-        &mut rejected,
+        rejected,
     )
     .await?;
-    reject_rewound(config, &head, &rewinding, &mut envelopes, &mut rejected).await?;
+    reject_rewound(config, &head, &rewinding, &mut envelopes, rejected).await?;
     let accepted: Vec<_> = envelopes.iter().collect();
-    let known = resolved.open_rejections().iter().chain(&rejected);
+    let known = resolved.open_rejections().iter().chain(&*rejected);
     let blocked = blocked_sources(&open_rejections(known, &accepted), &current_policy);
     // Content that is held back is not judged: none of it is refused past one
     // that waits.
@@ -72,7 +73,7 @@ pub(crate) async fn commit_one(
         &markers,
         others,
         &mut envelopes,
-        &mut rejected,
+        rejected,
     )
     .await?;
     // Before the first content a permissions envelope has no rows to be checked
@@ -107,7 +108,7 @@ pub(crate) async fn commit_one(
     let mut work = native::ContentWork::open(config, lease, &head, acl_changed).await?;
     if envelopes.is_empty()
         && work.lineage.transactions.is_empty()
-        && rejected == head.rejected_envelope_ids
+        && on_chains(rejected) == head.rejected_envelope_ids
         && (!policy_changed || head.content.is_none())
     {
         // An idle namespace publishes nothing.
@@ -115,7 +116,7 @@ pub(crate) async fn commit_one(
             head.updated_at = fyrr_core::clock::now();
             lease.publish(head.clone()).await?;
         }
-        return Ok((head.content.map_or(0, |p| p.lance_version), rejected));
+        return Ok(head.content.map_or(0, |p| p.lance_version));
     }
     let sequence = head.content.as_ref().map_or(Ok(1), |p| {
         p.sequence
@@ -127,7 +128,7 @@ pub(crate) async fn commit_one(
         .iter()
         .filter(|e| !matches!(e.payload, EnvelopePayload::Content(_)))
         .collect();
-    work.apply_groups(&non_content, groups, sequence, &mut rejected)
+    work.apply_groups(&non_content, groups, sequence, rejected)
         .await?;
     // An envelope refused while it was applied is rejected, never applied.
     let mut applied = envelopes
@@ -154,13 +155,7 @@ pub(crate) async fn commit_one(
     let verified = match &dataset {
         Some(dataset) => {
             verify_content(
-                config,
-                dataset,
-                &head,
-                &envelopes,
-                &mut rejected,
-                sequence,
-                &written,
+                config, dataset, &head, &envelopes, rejected, sequence, &written,
             )
             .await?
         }
@@ -178,7 +173,7 @@ pub(crate) async fn commit_one(
             let key = (envelope.source_id.clone(), envelope.kind);
             if newest.get(&key).is_some_and(|n| *n > envelope.sequence) {
                 let reason = "chain_rewind_required";
-                crate::apply::reject(config, envelope, reason, &mut rejected).await?;
+                crate::apply::reject(config, envelope, reason, rejected).await?;
             }
         }
         // No content publishes, only the rejections. A permissions envelope
@@ -189,10 +184,10 @@ pub(crate) async fn commit_one(
         } else {
             head
         };
-        head.rejected_envelope_ids = open_rejections(&rejected, &[]);
+        head.rejected_envelope_ids = open_rejections(&*rejected, &[]);
         head.updated_at = fyrr_core::clock::now();
         lease.publish(head).await?;
-        return Ok((0, rejected));
+        return Ok(0);
     };
     rejected.sort();
     build_indexes(
@@ -205,7 +200,7 @@ pub(crate) async fn commit_one(
         stage_timings,
     )
     .await?;
-    head.rejected_envelope_ids = rejected.clone();
+    head.rejected_envelope_ids = on_chains(rejected);
     let publication_start = std::time::Instant::now();
     let version = publish(
         config,
@@ -220,7 +215,13 @@ pub(crate) async fn commit_one(
     )
     .await?;
     stage(stage_timings, "publication", publication_start);
-    Ok((version, rejected))
+    Ok(version)
+}
+
+/// Those of `ids` that a publication records: a write of the API is on no chain.
+fn on_chains(ids: &[String]) -> Vec<String> {
+    let recorded = ids.iter().filter(|id| chain_position(id).is_some());
+    recorded.cloned().collect()
 }
 
 /// When an authorization envelope (permissions or members) of a source is

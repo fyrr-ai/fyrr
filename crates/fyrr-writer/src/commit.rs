@@ -982,10 +982,7 @@ pub struct CommitReceipt {
 
 /// Recover a lost receipt even after a subsequent publication moved the head.
 pub async fn receipt(config: &Config, envelope_id: &str) -> Result<CommitReceipt> {
-    // That of an API write is on no chain.
-    if chain_position(envelope_id).is_none()
-        && !fyrr_core::limits::prefixed_hex(envelope_id, "env-", 32)
-    {
+    if chain_position(envelope_id).is_none() {
         return Err(WriterError::EnvelopeIdInvalid);
     }
     let (store, root) = namespace_store(config)?;
@@ -1130,7 +1127,7 @@ pub(crate) async fn drain_authorization(
         if group.is_empty() {
             return Ok(groups);
         }
-        Box::pin(commit_one(config, false, lease, group)).await?;
+        Box::pin(commit_one(config, false, lease, group, &mut Vec::new())).await?;
         groups += 1;
     }
 }
@@ -1162,7 +1159,7 @@ async fn drain(
         };
         let empty = group.is_empty();
         if !stopped {
-            commit_one(config, stage_timings, lease, group).await?;
+            commit_one(config, stage_timings, lease, group, &mut Vec::new()).await?;
         }
         if stopped
             || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
