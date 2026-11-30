@@ -124,8 +124,8 @@ pub(crate) enum State {
     /// An envelope that is not on the chain its cursor confirmed, of a lease
     /// generation not older than the cursor's: a cursor may still confirm it.
     Unconfirmed,
-    /// An envelope that is not on its chain, at or below the watermark or of an
-    /// older lease generation than the cursor's: nothing confirms it, ever.
+    /// An envelope that is not on its chain, and that [`Taken::contains`] or is of
+    /// an older lease generation than the cursor's: nothing confirms it, ever.
     Dead,
 }
 
@@ -787,7 +787,7 @@ impl Resolved {
         self.published.taken.watermark(source, kind)
     }
 
-    /// At or below the watermark of its chain: no commit takes it.
+    /// [`Taken::contains`]: no commit takes it.
     pub fn contains(&self, id: &str) -> bool {
         self.published.taken.contains(id)
     }

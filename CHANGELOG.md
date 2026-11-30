@@ -21,9 +21,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   what was rejected before: 64 requests after any number of rejections instead of 105
   after one and 116 after twelve. An envelope that was refused before it was applied
   no longer blocks its source when it is lost, and `fyrr writer status` no longer
-  fails on a lost older manifest. A namespace of an unreleased
-  build is refused; recreate it. See
-  [operations](docs/operations.md#blocked-sources).
+  fails on a lost older manifest. A namespace with content of an unreleased build is
+  refused; recreate those. See [operations](docs/operations.md#blocked-sources).
 - `config check` warns when there are `[[sources]]` and no `embedding.endpoint`.
   The file stays valid: a connector's sections may carry their own vectors.
 - Document writes of the HTTP API read the published API keys once at a time: a

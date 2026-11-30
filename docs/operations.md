@@ -259,8 +259,9 @@ source each form a chain: its cursor names the newest envelope, each envelope na
 before, and the publication names the newest one it took, applied or refused, with
 its sequence (`chains`): the watermark of that source and kind. An envelope ID
 states its source, kind, sequence and rejection generation, so that the committer
-tells from a listing which envelopes are at or below the watermark: none of those
-is ever published again. One that a worker of a retired source confirms there has no
+tells from a listing which envelopes are at or below the watermark, or of an older
+generation than an open rejection of their chain: none of those is ever published
+again. One that a worker of a retired source confirms there has no
 rejection of its own: retirement is final, and nothing of the source is published.
 Of the rejections that no complete read of a newer
 generation replaced, a publication names at most two of a source and kind, the
@@ -334,7 +335,7 @@ A lost permissions cursor does not heal: a worker does not make a new one for
 a source whose chain is left, it fails the read with `permission_cursor_lost`
 and writes nothing, so the block holds however often it tries. A chain of which a
 publication took only refused reads counts as well. Only before the
-first content, with nothing of the chain waiting, is a new one made, which reads
+first content, with nothing of the chain left above what was refused, is a new one made, which reads
 the rights again from the start. Alert on a
 non-empty `blocked_sources`.
 
