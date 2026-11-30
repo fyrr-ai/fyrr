@@ -155,3 +155,165 @@ async fn filtered_ann_on_storage() {
         other => panic!("unexpected fixture grant {other:?}"),
     }
 }
+
+/// The native search of a named attribute rescores as many rows as the search
+/// of the built-in vector's partition maps does.
+#[tokio::test]
+#[ignore = "real publication supplied by the dense_path rescore pool case"]
+async fn native_pool_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_ROUTING_CONFIG").expect("rescore pool fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    let (_, _, mut telemetry, _pin) = reader.request_prologue().await.unwrap();
+    // 1,000 rows of the subject and one it may not read.
+    assert_eq!(reader.selected_rows().max_len(), Some(1000));
+    assert!(reader.preparation_reservation.warm());
+    let named = fyrr_core::attributes::vector_index_name("image");
+    let partitions = reader
+        .manifest
+        .indexes
+        .iter()
+        .find(|index| index.name == named)
+        .and_then(|index| index.partitions)
+        .unwrap() as usize;
+    assert_eq!(partitions, 8);
+
+    // The square root of the inspected rows, from 4 to 16 rows per candidate:
+    // of all 1,000 rows, then of the 125 rows in one partition of 8.
+    for column in ["image", "vector"] {
+        assert_eq!(reader.rescore_pool(column, 2, 65536), 31, "{column}");
+        assert_eq!(reader.rescore_pool(column, 2, 1), 11, "{column}");
+        assert_eq!(reader.rescore_pool(column, 1, 65536), 16, "{column}");
+        assert_eq!(reader.rescore_pool(column, 75, 65536), 300, "{column}");
+    }
+    reader.config.namespace.settings.dense_rq_bits = 2;
+    assert_eq!(reader.rescore_pool("image", 2, 65536), 8);
+    reader.config.namespace.settings.dense_rq_bits = 1;
+
+    // Lance takes exactly `k * refine` rows from the index, and k without one.
+    let vector = |n: usize, dimensions: usize| -> Vec<f32> {
+        (0..dimensions)
+            .map(|d| (((n + 3000) * (d + 5)) as f32).sin())
+            .collect()
+    };
+    let query = Float32Array::from(vector(5000, 256));
+    for (refine, taken) in [(None, 4), (Some(2), 8), (Some(8), 32)] {
+        let mut scan = reader.dataset.scan();
+        scan.nearest("image", &query, 4).unwrap().nprobes(65536);
+        if let Some(factor) = refine {
+            scan.refine(factor);
+        }
+        let plan = scan.explain_plan(true).await.unwrap();
+        assert!(plan.contains(&format!(", k={taken}, deltas=")), "{plan}");
+    }
+
+    // 24 rows lie so close together that their one-bit codes do not order them:
+    // a pool of 8 misses the nearest ones, one of 32 holds them all.
+    let keys =
+        |rows: &[Candidate]| -> Vec<String> { rows.iter().map(|row| row.root.clone()).collect() };
+    for n in 0..24 {
+        let planted: Vec<f32> = vector(5000, 256)
+            .into_iter()
+            .zip(vector(n, 256))
+            .map(|(base, noise)| base + 0.05 * noise)
+            .collect();
+        let query = Float32Array::from(planted);
+        let mut search = async |index: bool| {
+            reader
+                .native_dense_rows("image", &query, 2, 2, index, 65536, &mut telemetry)
+                .await
+                .unwrap()
+        };
+        let (exact, _) = search(false).await;
+        let (found, by_index) = search(true).await;
+        assert!(by_index);
+        assert_eq!(keys(&found), keys(&exact), "{n}");
+    }
+
+    let query = vector(5000, 256);
+    let exact = reader
+        .dense_attribute(Some("image"), &query, true, &mut telemetry)
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), 75);
+    // A multi-vector attribute keeps the first pool, and answers.
+    if reader.is_multi(Some("tokens")) {
+        assert_eq!(reader.rescore_pool("tokens", 2, 65536), 8);
+        let rows = reader
+            .dense_attribute(Some("tokens"), &vector(7, 16), false, &mut telemetry)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 75);
+        assert_eq!(rows[0].root, "r7");
+    }
+    // A reader that has no partition maps searches the built-in vector natively.
+    reader.maps_enabled = false;
+    let (rows, by_index) = reader
+        .dense_traced(&vector(9, 16), 2, false, &mut telemetry)
+        .await
+        .unwrap();
+    assert!(by_index);
+    assert_eq!(rows.len(), 2);
+    reader.maps_enabled = true;
+
+    // A sub-query claims the room of the vectors it rescores at most: 1,200 of
+    // its attribute's dimensions, 8 bytes a number.
+    let mut claim = async |sub: serde_json::Value| {
+        let mut args: SearchInput = serde_json::from_str("{}").unwrap();
+        args.members.sub_queries = Some(vec![serde_json::from_value(sub).unwrap()]);
+        let output = reader.search_input(&args, None, None).await.unwrap();
+        assert_eq!(output.hits.len(), 2);
+        reader.response_claim.as_ref().unwrap().num_permits()
+    };
+    let built_in = claim(serde_json::json!({"vector": vector(9, 16), "limit": 2})).await;
+    let wide =
+        claim(serde_json::json!({"vector": query, "vector_attribute": "image", "limit": 2})).await;
+    // Each claim is rounded up to pages of 4 KiB.
+    assert_eq!((wide - built_in) * 4096 / (1200 * 8), 256 - 16);
+
+    // A filter that admits few rows scans them, and its pool does not grow.
+    let args: SearchInput = serde_json::from_value(serde_json::json!({
+        "query": "routing-only query",
+        "filter": {"field": "root_id", "op": "in", "value": ["r3", "r4", "r900", "hidden"]},
+    }))
+    .unwrap();
+    reader
+        .apply_filters(args.filter_tree().as_ref(), None)
+        .await
+        .unwrap();
+    assert_eq!(reader.rescore_pool("image", 2, 65536), 8);
+    let mut rows = keys(
+        &reader
+            .dense_attribute(Some("image"), &query, false, &mut telemetry)
+            .await
+            .unwrap(),
+    );
+    rows.sort();
+    assert_eq!(rows, ["r3", "r4", "r900"]);
+    reader.filter_selection = None;
+
+    // A cold reader uses no index: it answers as the exact search does.
+    let cold = PreparationReservation::cold_bytes(&config, 1001);
+    reader.preparation_reservation = PreparationReservation::acquire(
+        &config,
+        &reader.manifest,
+        1001,
+        Arc::new(tokio::sync::Semaphore::new(
+            usize::try_from(cold.div_ceil(crate::generation::PAGE_BYTES)).unwrap(),
+        )),
+    )
+    .unwrap();
+    assert!(!reader.preparation_reservation.warm());
+    let rows = reader
+        .dense_attribute(Some("image"), &query, false, &mut telemetry)
+        .await
+        .unwrap();
+    assert_eq!(keys(&rows), keys(&exact));
+    let (_, by_index) = reader
+        .dense_traced(&vector(9, 16), 2, false, &mut telemetry)
+        .await
+        .unwrap();
+    assert!(!by_index);
+}

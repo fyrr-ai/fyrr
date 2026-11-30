@@ -123,6 +123,89 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     }
 }
 
+/// The search of a named vector attribute rescores as many rows as the search
+/// of the built-in vector: more, when the probes inspect more.
+#[tokio::test]
+#[ignore = "real writer executable and reader libtest on local storage; scripts/ci"]
+async fn identity_write_api_sizes_the_rescore_pool_of_a_named_vector_attribute_on_storage() {
+    for metric in ["cosine", "dot", "squared_l2"] {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "");
+        let writer = Writer::start(&config, &root, address).await;
+        let mut vectors = json!({"image": {"dimensions": 256}});
+        // Lance takes a list of vectors under the cosine distance only.
+        if metric == "cosine" {
+            vectors["tokens"] = json!({"dimensions": 16, "multi": true});
+        }
+        let base = vector(5000, 256);
+        // The first 24 rows lie close to one another, and so does the row that
+        // the reader's user may not read.
+        let mut rows: Vec<Value> = (0..1000)
+            .map(|n| {
+                let mut image = vector(n, 256);
+                if n < 24 {
+                    image = base.iter().zip(image).map(|(b, v)| b + 0.05 * v).collect();
+                }
+                let mut row = json!({
+                    "id": format!("r{n}"), "text": format!("row {n}"), "readers": ["grp:allow"],
+                    "vector": vector(n, 16), "image": image,
+                });
+                if metric == "cosine" {
+                    row["tokens"] = json!([vector(n, 16), vector(n + 2000, 16)]);
+                }
+                row
+            })
+            .collect();
+        rows.push(json!({
+            "id": "hidden", "text": "row hidden", "readers": ["usr:nobody"],
+            "vector": vector(0, 16), "image": base,
+        }));
+        let settings = json!({
+            "embedding": {"dimensions": 16},
+            "dense_metric": metric,
+            "dense_partition_rows": 126,
+            "vectors": vectors,
+        });
+        assert_eq!(
+            writer
+                .post(
+                    WRITE_KEY,
+                    "dense-fixture",
+                    &json!({"settings": settings, "upserts": rows}),
+                )
+                .await,
+            (200, json!({"upserted": 1001, "deleted": 0}))
+        );
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replace("[embedding]\n", "[embedding]\ndimensions = 16\n")
+                .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 67108864"),
+        )
+        .unwrap();
+        let output = Command::new(
+            std::env::var_os("FYRR_ROUTING_TEST_BINARY")
+                .expect("reader libtest built by scripts/ci"),
+        )
+        .args([
+            "search::filtered_ann_tests::native_pool_on_storage",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("FYRR_TEST_ROUTING_CONFIG", &config)
+        .output()
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{metric}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// A JSON query with `fields.highlights` reports where the tokens that match
 /// the query lie in an excerpt, as the namespace's analyzer cuts and reduces
 /// them, in codepoints of the record; without it the answer is what it was.

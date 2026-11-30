@@ -256,6 +256,14 @@
       "full:fyrr:test:integration/dense_path::api_keys::bad_secret_does_not_block_revocation": {"tier": "full", "seconds": 16.63},
       "full:fyrr:test:integration/dense_path::api_keys::oidc_and_keys_coexist": {"tier": "full", "seconds": 7.006},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_crud_patch_replay_collision_and_revocation_on_storage": {"tier": "full", "seconds": 47.941}
+    },
+    "children": {
+      "full:fyrr-reader:lib:fyrr_reader/search::filtered_ann_tests::native_pool_on_storage": {
+        "tier": "full",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::write_api_query::identity_write_api_sizes_the_rescore_pool_of_a_named_vector_attribute_on_storage"
+        ]
+      }
     }
   },
   "local-github": {

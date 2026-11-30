@@ -176,8 +176,8 @@ def tree_bytes(path):
 class Corpus:
     """Rows and queries from a seed: the same call returns the same numbers."""
 
-    def __init__(self, rows, dimensions):
-        self.rows, self.dimensions = rows, dimensions
+    def __init__(self, rows, dimensions, named):
+        self.rows, self.dimensions, self.named = rows, dimensions, named
         self.centres = np.random.default_rng(1729).standard_normal(
             (CLUSTERS, dimensions), dtype=np.float32
         )
@@ -217,9 +217,10 @@ class Corpus:
                 readers += ',"usr:p1"'
             vector = ",".join([table[v + offset] for v in vectors[n].tolist()])
             text = " ".join([words[t] for t in tokens[n].tolist()])
+            named = ',"named":[%s]' % vector if self.named else ""
             rows.append(
-                '{"id":"r%d","text":"%s","readers":[%s],"vector":[%s]}'
-                % (row, text, readers, vector)
+                '{"id":"r%d","text":"%s","readers":[%s],"vector":[%s]%s}'
+                % (row, text, readers, vector, named)
             )
         return ('{"upserts":[%s]}' % ",".join(rows)).encode()
 
@@ -356,6 +357,8 @@ def write_config(
         % (name, name.upper(), "grp:all" if name == "all" else "usr:" + name)
         for name, _ in SUBJECTS
     )
+    if keys.get("named"):
+        subjects += "[namespace.vectors.named]\ndimensions = %d\n" % keys["dimensions"]
     config.write_text(
         '[namespace]\nname = "%s"\n[storage]\nuri = "file://%s"\n'
         '[embedding]\nendpoint = "http://127.0.0.1:9/v1"\nmodel = "caller-supplied"\n'
@@ -646,6 +649,8 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
                 body = {"limit": K, "output": "metadata"}
                 if lane in ("dense", "hybrid"):
                     body["vector"] = [float(x) for x in vectors[n]]
+                    if corpus.named:
+                        body["vector_attribute"] = "named"
                 if lane in ("fts", "hybrid"):
                     body["query"] = texts[n]
                 timeout = 310
@@ -986,6 +991,11 @@ def main():
     parser.add_argument("--rows", type=int, default=3000000)
     parser.add_argument("--dimensions", type=int, default=128)
     parser.add_argument(
+        "--named",
+        action="store_true",
+        help="store every vector in a named vector attribute too, and query that",
+    )
+    parser.add_argument(
         "--queries", type=int, default=100, help="warm queries per case"
     )
     parser.add_argument(
@@ -1025,6 +1035,7 @@ def main():
         secrets_ = json.loads((work / "secrets.json").read_text())
         loaded = json.loads((work / "load.json").read_text())
         args.dimensions, args.rows = secrets_["dimensions"], loaded["rows"]
+        args.named = secrets_.get("named", False)
     else:
         # Local storage refuses a path with a symlink in it.
         work = Path(tempfile.mkdtemp(prefix="scale-", dir=args.dir)).resolve()
@@ -1040,10 +1051,10 @@ def main():
             "KEY_" + n.upper() for n, _ in SUBJECTS
         ]:
             env["FYRR_BENCH_" + name] = "fyrr_key_" + secrets.token_hex(32)
-        secrets_ = {"dimensions": args.dimensions, "env": env}
+        secrets_ = {"dimensions": args.dimensions, "named": args.named, "env": env}
         (work / "secrets.json").write_text(json.dumps(secrets_))
         (work / "secrets.json").chmod(0o600)
-    corpus = Corpus(args.rows, args.dimensions)
+    corpus = Corpus(args.rows, args.dimensions, args.named)
     run = Run(args, work, secrets_)
     report = {}
     try:

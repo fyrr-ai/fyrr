@@ -169,7 +169,8 @@ impl PreparedReader {
         // Default requests retain their existing claims and executable path.
         self.response_claim =
             if args.queries.is_some() && self.selected_rows().max_len().unwrap_or(0) != 0 {
-                Some(self.batch_claim(queries.len(), queries.len() * k)?)
+                let dimensions = self.vector_dimensions(args.vector_attribute.as_deref())?;
+                Some(self.batch_claim(queries.len(), queries.len() * k, dimensions)?)
             } else {
                 None
             };
@@ -278,11 +279,12 @@ impl PreparedReader {
     }
 
     /// The claim for a batch of `queries` retrievals that answer with at most
-    /// `documents` documents.
+    /// `documents` documents and rescore vectors of at most `dimensions`.
     fn batch_claim(
         &self,
         queries: usize,
         documents: usize,
+        dimensions: u32,
     ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
         let candidate_bytes =
@@ -290,7 +292,7 @@ impl PreparedReader {
         // Expanded tie sets, decoded vectors and distance-kernel scratch.
         let bytes = queries as u64
                 * ((DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64
-                    * (candidate_bytes + u64::from(self.config.embedding.dimensions) * 8)
+                    * (candidate_bytes + u64::from(dimensions) * 8)
                     + LEXICAL_CANDIDATES as u64 * 1024u64.div_ceil(50) * candidate_bytes)
                 // Includes hydrated metadata/text, typed/JSON copies and escaped
                 // structured + textual MCP output through transport buffering.
@@ -342,7 +344,11 @@ impl PreparedReader {
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
             return Ok(self.nothing_admitted());
         }
-        self.response_claim = Some(self.batch_claim(subs.len(), documents)?);
+        let mut dimensions = 0;
+        for sub in subs {
+            dimensions = dimensions.max(self.vector_dimensions(sub.vector_attribute.as_deref())?);
+        }
+        self.response_claim = Some(self.batch_claim(subs.len(), documents, dimensions)?);
         // The vectors of the sub-queries that bring none, embedded together.
         // shortcut: a missing embedding is awaited with the execution slot
         // held, where a single query releases it; release it too if parked

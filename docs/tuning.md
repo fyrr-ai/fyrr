@@ -213,8 +213,8 @@ model embeds one text into one vector. A search takes
 instead of `vector`, and Lance scores it as one query: a row's score is the sum,
 over the query vectors, of the best cosine similarity to any vector of the row.
 The index is built as the others. Lance picks candidate rows by their quantized
-codes, then reads the stored vectors of the best of them, about as many rows as the
-[refinement](#refinement) rescores, and scores those exactly:
+codes, then reads the stored vectors of the best of them, about 300 rows (the first
+pool of the [refinement](#refinement); it does not grow), and scores those exactly:
 a returned score is exact, but a row whose codes score it too low can be
 missing, and `exact: true` scans instead of probing. A query therefore reads
 every vector of each rescored row (2 bytes per dimension, or 4 with
@@ -424,9 +424,10 @@ at their defaults unless a measurement says otherwise.
 
 The dense lane first finds candidates through the vector index, then rescores
 them with their stored vectors. The pool it rescores starts at four times the
-75 candidates. The partition-map path for a one-bit built-in vector uses the
-square root of the rows the probes inspect (at most the selected rows),
-bounded between four and sixteen times the 75 candidates.
+75 candidates. With one-bit codes it is the square root of the rows the probes
+inspect (at most the selected rows), bounded between four and sixteen times the
+75 candidates. That holds for the built-in vector and the named vector
+attributes; the pool of a multi-vector attribute does not grow.
 
 ### `[namespace]` vector index
 

@@ -9,6 +9,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A search of a named vector attribute rescores as many rows as a search of the
+  built-in vector: with one-bit codes 300 to 1,200, the square root of the rows the
+  probes inspect (300 before). A multi-vector attribute keeps 300. A batch or
+  sub-query claims memory for the dimensions of the attribute it searches.
 - **Breaking:** `writer.commit.merge_fts_segments` is removed; a configuration that
   sets it fails `config check`. Delete the line: `writer maintain` merges the
   full-text segments, as before.

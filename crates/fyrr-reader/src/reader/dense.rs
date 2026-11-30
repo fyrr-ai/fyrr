@@ -238,22 +238,7 @@ impl PreparedReader {
         if wanted == 0 {
             return Ok((Vec::new(), false));
         }
-        let mut shortlist = k * RESCORE_INITIAL;
-        if self.config.namespace.settings.dense_rq_bits == 1 {
-            // One-bit distances rank a growing pool less precisely. Grow the exact
-            // rescore pool sublinearly with the rows the probes inspect, up to the
-            // depth that the tie expansion could already reach. An index whose partitions follow its
-            // rows inspects a small share of them; one with few partitions inspects
-            // them all.
-            let inspected = self.admission.maps.as_deref().map_or(eligible, |maps| {
-                let probed: u64 = maps
-                    .iter()
-                    .map(|map| map.inspected_rows(self.config.reader.nprobes))
-                    .sum();
-                eligible.min(usize::try_from(probed).unwrap_or(usize::MAX))
-            });
-            shortlist = inspected.isqrt().clamp(shortlist, k * RESCORE_MAXIMUM);
-        }
+        let mut shortlist = self.rescore_pool("vector", k, self.config.reader.nprobes);
         // An unfiltered request and the authorization mask always use the
         // index. A filter does so when probing reads fewer bytes than the
         // exact scan of its selection, and then probes further.
@@ -459,6 +444,63 @@ impl PreparedReader {
         Ok(DenseRefinement::Rows(rows))
     }
 
+    /// How many of the best rows of a vector column's index are rescored with
+    /// their stored vectors. One-bit distances rank a growing pool less
+    /// precisely. The pool grows sublinearly with the rows the probes inspect,
+    /// up to the depth that the tie expansion could already reach. An index
+    /// whose partitions follow its rows inspects a small share of them; one
+    /// with few partitions inspects them all.
+    ///
+    /// A row of a multi-vector attribute holds any number of vectors, which no
+    /// memory claim bounds: its pool does not grow.
+    pub(super) fn rescore_pool(&self, column: &str, k: usize, nprobes: usize) -> usize {
+        let first = k * RESCORE_INITIAL;
+        let eligible = self.selected_rows().max_len().unwrap_or(0);
+        if self.config.namespace.settings.dense_rq_bits != 1
+            || self.is_multi(Some(column))
+            || eligible <= (first * first) as u64
+        {
+            return first;
+        }
+        let name = match column {
+            "vector" => Layout::VECTOR_INDEX.to_owned(),
+            _ => fyrr_core::attributes::vector_index_name(column),
+        };
+        let inspected: u64 = self
+            .indexes
+            .iter()
+            .filter(|segment| segment.name == name)
+            .map(|segment| {
+                // shortcut: counts a row without a vector in the attribute, so
+                // the pool of a sparse attribute is too large, within its bound;
+                // count the index's own rows if their reads prove slow.
+                let rows: u64 = self
+                    .dataset
+                    .fragments()
+                    .iter()
+                    .filter(|fragment| {
+                        segment.fragment_bitmap.as_ref().is_some_and(|covered| {
+                            u32::try_from(fragment.id).is_ok_and(|id| covered.contains(id))
+                        })
+                    })
+                    .filter_map(|fragment| fragment.physical_rows)
+                    .sum::<usize>() as u64;
+                let uuid = segment.uuid.to_string();
+                let partitions = self
+                    .manifest
+                    .indexes
+                    .iter()
+                    .find(|index| index.uuid == uuid)
+                    .and_then(|index| index.partitions)
+                    .map_or(1, |partitions| u64::from(partitions).max(1));
+                rows.min(rows.saturating_mul(nprobes as u64) / partitions)
+            })
+            .sum();
+        usize::try_from(inspected.min(eligible).isqrt())
+            .unwrap_or(usize::MAX)
+            .clamp(first, k * RESCORE_MAXIMUM)
+    }
+
     /// The nearest rows by Lance's own search, and whether the vector index
     /// found them: a short answer from the index is redone as an exact scan.
     #[allow(clippy::too_many_arguments)]
@@ -473,18 +515,20 @@ impl PreparedReader {
         telemetry: &mut Telemetry,
     ) -> Result<(Vec<Candidate>, bool)> {
         let bound = k * RESCORE_MAXIMUM;
-        let pool = k * RESCORE_INITIAL;
+        let first = k * RESCORE_INITIAL;
+        let pool = self.rescore_pool(column, k, nprobes);
         let eligible = usize::try_from(self.selected_rows().max_len().unwrap_or(0))
             .map_err(|_| StorageUnavailable)?;
-        // Preserve k*refine for non-tied ANN queries. At k=75 this is
-        // 100*3=300, exactly the previous 75*4=300 refinement pool.
-        let next_divisor = |n: usize, pool: usize| {
-            ((n + 1)..=pool)
-                .find(|v| pool.is_multiple_of(*v))
-                .unwrap_or(pool)
+        // Lance rescores requested * refine rows and returns the best requested
+        // ones. A divisor of the first pool makes the product exactly that
+        // pool (at k=75 it is 100*3=300) and a larger one at most the bound.
+        let next_divisor = |n: usize| {
+            ((n + 1)..=first)
+                .find(|v| first.is_multiple_of(*v))
+                .unwrap_or(first)
         };
         let mut requested = if use_index {
-            next_divisor(wanted, pool)
+            next_divisor(wanted)
         } else {
             wanted + 1
         }
@@ -510,7 +554,7 @@ impl PreparedReader {
                 self.config.namespace.settings.dense_metric,
             ));
             scan.nprobes(nprobes)
-                .refine(u32::try_from((pool / requested).max(1)).map_err(|_| InvalidArgument)?);
+                .refine(u32::try_from(pool.div_ceil(requested)).map_err(|_| InvalidArgument)?);
             let batch = scan
                 .try_into_batch()
                 .await
@@ -535,8 +579,8 @@ impl PreparedReader {
                 // The index may have given up on the way: report the scan that answered.
                 return Ok((rows, use_index));
             }
-            requested = if use_index && requested < pool {
-                next_divisor(requested, pool)
+            requested = if use_index && requested < first {
+                next_divisor(requested)
             } else {
                 requested * 2
             }
