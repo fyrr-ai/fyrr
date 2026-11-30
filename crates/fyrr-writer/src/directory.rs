@@ -153,6 +153,15 @@ pub async fn publish(config: &Config, snapshot: &DirectorySnapshot) -> Result<se
         return Err(WriterError::DirectorySnapshotInvalid);
     }
     crate::lease::LeaseGuard::with(config, |lease| async move {
+        // An imported snapshot may name the provisioning state that is served.
+        // Any other state object is missing, or is an old one under the key of
+        // an earlier epoch.
+        if snapshot.state.is_some() {
+            let served = crate::directory_pull::current(config, &lease.head().await?).await?;
+            if served.and_then(|served| served.state) != snapshot.state {
+                return Err(WriterError::DirectorySnapshotInvalid);
+            }
+        }
         publish_held(config, snapshot, &lease).await
     })
     .await
