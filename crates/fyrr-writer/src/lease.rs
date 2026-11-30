@@ -122,7 +122,10 @@ async fn free_head(
 ) -> Result<(Arc<dyn ObjectStore>, Path, UpdateVersion, ServingHead)> {
     let (store, root) = namespace_store(config)?;
     let path = root.join("head.json");
-    let object = store.get(&path).await?;
+    let object = store.get(&path).await.map_err(|error| match error {
+        object_store::Error::NotFound { .. } => WriterError::NamespaceUnavailable,
+        error => error.into(),
+    })?;
     let expected = version_of(&object.meta);
     let head: ServingHead = fyrr_reader::storage::parse_stored(
         &object.bytes().await?,
@@ -148,6 +151,14 @@ async fn free_head(
         return Err(WriterError::CommitterBusy);
     }
     Ok((store, path, expected, head))
+}
+
+/// The code every command answers with where there is no head.
+pub(crate) fn without_namespace(error: WriterError) -> WriterError {
+    match error {
+        WriterError::NamespaceUnavailable => WriterError::StorageUnavailable,
+        error => error,
+    }
 }
 
 /// A lease that is renewed until it is released.
@@ -206,13 +217,14 @@ impl LeaseGuard {
 
     /// The head, read without taking the lease: a committer that has nothing
     /// to commit never writes it. Fails as `acquire` does while another holds
-    /// the lease.
+    /// the lease, and with a code of its own when there is no head.
     pub(crate) async fn peek(config: &Config) -> Result<ServingHead> {
         Ok(free_head(config).await?.3)
     }
 
     pub async fn acquire(config: &Config) -> Result<Arc<Self>> {
-        let (store, path, expected, mut head) = free_head(config).await?;
+        let (store, path, expected, mut head) =
+            free_head(config).await.map_err(without_namespace)?;
         let now = fyrr_core::clock::now();
         let ttl = config.writer.commit.lease_ttl.as_duration();
         let lease = new_lease(

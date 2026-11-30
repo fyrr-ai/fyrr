@@ -313,6 +313,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     crate::commit::commit_until_stopped(config, *stage_timings, None)
                         .await
                         .map(|(receipt, _)| receipt)
+                        .map_err(crate::lease::without_namespace)
                 };
                 result.map(|receipt| serde_json::json!(receipt))
             }),

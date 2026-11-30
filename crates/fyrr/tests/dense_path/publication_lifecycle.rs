@@ -727,3 +727,75 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
         assert!(!body.contains(private), "{private}\n{body}");
     }
 }
+
+/// A service whose only job is the write API may have no namespace under its
+/// configured name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI service and metrics listener on local storage; scripts/ci"]
+async fn serve_says_once_that_the_configured_namespace_does_not_exist_on_storage() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (config, root) = setup();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.split("[[sources]]").next().unwrap();
+    std::fs::write(&config, text).unwrap();
+    let metrics = free_address();
+    let service = root.join("service.toml");
+    let text = format!(
+        "{text}\n[writer.commit]\ncoalescing_timer='1s'\n[writer.serve]\nmetrics_listen='{metrics}'\n"
+    );
+    std::fs::write(&service, text).unwrap();
+    // Serves until the committer counted `rounds` idle rounds.
+    let serve = async |rounds: u64| {
+        let mut command = super::coordination::worker_command(&service);
+        command.args(["writer", "serve", "--jobs", "1"]);
+        let mut process = super::coordination::CommitProcess::from_command(
+            command,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let client = reqwest::Client::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let name = "fyrr_writer_commit_rounds_total{outcome=\"idle\"} ";
+        let mut body = String::new();
+        let counted = loop {
+            let counted = body
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.parse::<u64>().ok())
+                .unwrap_or_default();
+            if counted >= rounds || std::time::Instant::now() >= deadline {
+                break counted;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let request = client
+                .get(format!("http://{metrics}/metrics"))
+                .timeout(std::time::Duration::from_secs(5));
+            if let Ok(response) = request.send().await {
+                body = response.text().await.unwrap_or_default();
+            }
+        };
+        Command::new("kill")
+            .args(["-TERM", &process.child().id().to_string()])
+            .status()
+            .unwrap();
+        let result = process.finish();
+        assert!(result.status.success(), "{}", report(&result));
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(counted >= rounds, "{counted}\n{body}\n{log}");
+        (log, body)
+    };
+    let missing = "writer_service event=namespace_unavailable\n";
+    let (log, body) = serve(3).await;
+    assert_eq!(log.matches(missing).count(), 1, "{log}");
+    assert!(!log.contains("commit_failed"), "{log}");
+    assert!(!body.contains("outcome=\"failed\""), "{body}");
+    // The commands still fail as a lease on nothing does.
+    for command in [&["commit"][..], &["source", "retire", "allowed"]] {
+        let refused = run(&config, &[&["writer"], command].concat());
+        assert_eq!(refused.status.code(), Some(1), "{}", report(&refused));
+        assert_eq!(refused.stderr, b"error: storage_unavailable\n");
+    }
+
+    success(&config, &["writer", "namespace", "create"]);
+    let (log, _) = serve(2).await;
+    assert!(log.contains("writer_service event=idle\n"), "{log}");
+    assert!(!log.contains(missing), "{log}");
+}

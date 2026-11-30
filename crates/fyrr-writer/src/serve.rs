@@ -210,6 +210,8 @@ pub async fn run(
     let mut directory_timer =
         tokio::time::interval(loaded.config.identity.directory.sync_interval.as_duration());
     directory_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Whether it was said that the configured namespace does not exist.
+    let mut missing = false;
     'serving: loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -248,6 +250,14 @@ pub async fn run(
                         Err(WriterError::CommitterBusy) => {
                             eprintln!("writer_service event=committer_busy");
                             "busy"
+                        }
+                        // The write API may serve other namespaces only. A missing
+                        // bucket is reported alike.
+                        Err(WriterError::NamespaceUnavailable) if timer_fired => {
+                            if !std::mem::replace(&mut missing, true) {
+                                eprintln!("writer_service event=namespace_unavailable");
+                            }
+                            "idle"
                         }
                         Err(error) => {
                             eprintln!("writer_service event=commit_failed code={}", error.as_str());

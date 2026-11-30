@@ -763,6 +763,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- `writer serve` says once, as `event=namespace_unavailable`, that the
+  configured namespace does not exist, and counts an idle round. It logged
+  `commit_failed code=storage_unavailable` and counted a failed round at every
+  tick, also in a deployment that serves other namespaces through the write API
+  only.
+
 - A delivery of a document as it was served, when the document is deleted,
   replaced or purged by the time it is applied, no longer fails the commit of
   every source with `changed_rows_invalid`: the delivery is refused, and the
