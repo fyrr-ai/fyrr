@@ -132,8 +132,8 @@ due pass and the wake for the head change it caused).
 A sync or a commit that has work writes what it publishes: envelopes, Lance
 data and index files, a manifest and the head. Those requests grow with the
 changed documents, not with time, but for one kind: a commit that adds a segment to a
-vector index reads every kept segment of that index twice, at the same time (a write
-of one row makes about 55 `GET`s without them, and 65, 95 and 137 with 5, 20 and 40
+vector index reads every kept segment of that index twice, the segments concurrently (a
+write of one row makes about 55 `GET`s without them, and 65, 95 and 137 with 5, 20 and 40
 segments; maintenance merges them).
 
 **Document writes of the HTTP API** read `api-keys.json` in the storage root,

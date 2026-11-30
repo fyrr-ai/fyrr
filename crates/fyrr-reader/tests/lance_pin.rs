@@ -2074,7 +2074,8 @@ async fn ngram_index_of_a_string_array_matches_within_one_element() {
         let params = InvertedIndexParams::default()
             .base_tokenizer("ngram".into())
             .ngram_min_length(3)
-            .ngram_max_length(6)
+            // Not the whole text as one n-gram, which no part holds.
+            .ngram_max_length(if prefix_only { 6 } else { 3 })
             .ngram_prefix_only(prefix_only)
             .stem(false)
             .remove_stop_words(false)
