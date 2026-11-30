@@ -220,6 +220,15 @@ async fn staged(config: &Path, before: usize, count: usize) {
     }
 }
 
+/// Waits until `count` requests wait for their publication. A request is handed to
+/// the committer before the next body is read, so the answer to an empty one comes
+/// after that: their rows alone are in storage earlier, while they are still checked.
+async fn enqueued(writer: &Writer, config: &Path, before: usize, count: usize) {
+    staged(config, before, count).await;
+    let empty = writer.post(WRITE_KEY, "dense-fixture", &json!({})).await;
+    assert_eq!(empty, (400, json!({"error": "empty_request"})));
+}
+
 /// Waits until no other data files than `before` are left: those of a refused
 /// request are removed beside its answer.
 async fn removed(config: &Path, before: &std::collections::BTreeSet<String>) {
@@ -1357,7 +1366,7 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
     let sequence = super::coordination::publication(&config).await.1.sequence;
     let owners = ["ann", "bob", "cy"];
     let release = async {
-        staged(&config, before, owners.len()).await;
+        enqueued(&writer, &config, before, owners.len()).await;
         // All three wait and none is published.
         lease.release().await.unwrap();
     };
@@ -3192,7 +3201,7 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
     let between = async {
         staged(&config, before.len(), 1).await;
         let rows = objects(&config, "dataset.lance/data");
-        staged(&config, before.len(), 2).await;
+        enqueued(&writer, &config, before.len(), 2).await;
         let both = objects(&config, "dataset.lance/data");
         let gone = both.difference(&rows).next().unwrap();
         let file = storage(&config).join("dataset.lance/data").join(gone);
@@ -3387,7 +3396,7 @@ async fn identity_write_api_a_refusal_before_it_is_applied_leaves_nothing_on_sto
         let lease = held_lease(&config).await;
         let body = write("refused");
         let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &body), async {
-            staged(&config, before.len(), 1).await;
+            enqueued(&writer, &config, before.len(), 1).await;
             for gone in objects(&config, "dataset.lance/data").difference(&before) {
                 let rows = storage(&config).join("dataset.lance/data");
                 std::fs::remove_file(rows.join(gone)).unwrap();
@@ -3458,7 +3467,7 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
             let lease = held_lease(&config).await;
             let data = objects(&config, "dataset.lance/data").len();
             let answer = post(&writer);
-            staged(&config, data, 1).await;
+            enqueued(&writer, &config, data, 1).await;
             let signal = |name: &str| {
                 let pid = writer.child.id().to_string();
                 assert!(
