@@ -1135,8 +1135,8 @@ pub(crate) async fn retained(config: &Config, head: &ServingHead) -> Result<Vec<
     Ok(keep)
 }
 
-/// Walk the whole chain, so a manifest missing before the cut is found before
-/// anything is deleted: cleanup reads the served manifest only.
+/// Walk the whole chain, so a manifest missing before the cut, or one of a newer
+/// minor, is found before anything is deleted: cleanup reads the served manifest only.
 pub(crate) async fn verify_history(config: &Config, head: &ServingHead) -> Result<()> {
     let (store, root) = namespace_store(config)?;
     let mut chain = fyrr_reader::storage::manifest_chain(
@@ -1144,7 +1144,9 @@ pub(crate) async fn verify_history(config: &Config, head: &ServingHead) -> Resul
         root,
         head.content.as_ref().map(|p| p.manifest.clone()),
     );
-    while chain.try_next().await?.is_some() {}
+    while let Some(manifest) = chain.try_next().await? {
+        crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
+    }
     Ok(())
 }
 

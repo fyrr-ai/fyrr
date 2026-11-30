@@ -1116,6 +1116,35 @@ async fn incremental_many_publications_leave_no_evidence_on_storage() {
     healthy(&commit);
 }
 
+/// Over a manifest of a newer minor, which may tell otherwise what is taken, `writer
+/// maintain` fails and deletes no envelope, also when all of them are old.
+async fn refuses_a_newer_manifest(worker: &Path, commit: &Path) {
+    let loaded = fyrr_core::config::load(worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let manifest = publication(commit).await.0.content.unwrap().manifest;
+    let path = object_store::path::Path::from(format!("{ns}/{manifest}"));
+    let current = stored(commit).await;
+    let mut newer = current.clone();
+    let version = current["schema_version"].as_str().unwrap();
+    let (major, minor) = version.split_once('.').unwrap();
+    newer["schema_version"] = format!("{major}.{}", minor.parse::<u16>().unwrap() + 1).into();
+    let put = async |manifest: &Value| {
+        let bytes = serde_json::to_vec(manifest).unwrap();
+        store.put(&path, bytes.into()).await.unwrap();
+    };
+    put(&newer).await;
+    fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
+    let log = envelope_ids(worker).await;
+    let output = host_command(commit)
+        .args(["writer", "maintain"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("newer_release_required"), "{stderr}");
+    assert_eq!(envelope_ids(worker).await, log);
+    put(&current).await;
+}
+
 /// Cleanup leaves the envelope at each watermark, whose lease generation a cursor
 /// that is lost then follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1128,6 +1157,7 @@ async fn incremental_cleanup_keeps_the_envelope_at_the_watermark_on_storage() {
             publish(&commit);
         }
         let before = cursor_of(&worker, kind).await.lease.unwrap().epoch;
+        refuses_a_newer_manifest(&worker, &commit).await;
         aged(&commit);
         let mut kept = BTreeSet::new();
         for kind in KINDS {
