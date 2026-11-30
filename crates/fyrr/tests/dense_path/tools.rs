@@ -1353,13 +1353,13 @@ type Selects = fn(usize) -> bool;
 /// that reads none, beside a document of a source with fixed readers, each count
 /// and list exactly their own under wide and narrow filters, alone and side by
 /// side; a text search between them still selects its rows, a subject whose
-/// rights change reads under the new ones, and a right revoked while a count
-/// reads or a listing hydrates refuses its answer.
+/// rights change reads under the new ones, and a right revoked while a count or
+/// a listing reads refuses its answer.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject_on_storage() {
     use super::corrections::{BoundaryHook, proxy_at_boundary};
-    use std::sync::{Arc, atomic::AtomicUsize};
+    use std::sync::{Arc, atomic::AtomicBool};
     // A key per share of the documents, and the documents it reads. Document
     // 100 is of the source with fixed readers: no project, status or label.
     let reads: [(&str, Selects); 4] = [
@@ -1430,24 +1430,22 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     writer(&config, "commit");
 
     // The key `all` keeps no right in `revoked`, which the writer publishes
-    // when the observer sees the armed read of rows.
+    // when the armed observer sees a count or a listing read the rows.
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
         text.replace("readers=['grp:all']", "readers=['grp:none']"),
     )
     .unwrap();
-    let (armed, row_reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let armed = Arc::new(AtomicBool::new(false));
     let hook: BoundaryHook = {
-        let (armed, row_reads) = (armed.clone(), row_reads.clone());
-        let (revoked, writer) = (revoked.clone(), writer.clone());
+        let (armed, revoked, writer) = (armed.clone(), revoked.clone(), writer.clone());
         Arc::new(move |request, _, after| {
             if !after
                 && request.starts_with("GET ")
                 && request.contains("/dataset.lance/data/")
-                && row_reads.fetch_add(1, Ordering::SeqCst) + 1 == armed.load(Ordering::SeqCst)
+                && armed.swap(false, Ordering::SeqCst)
             {
-                armed.store(0, Ordering::SeqCst);
                 writer(&revoked, "commit");
                 // Two version check intervals, after which every head read is newer.
                 std::thread::sleep(std::time::Duration::from_secs(3));
@@ -1683,18 +1681,14 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     assert_eq!(ask("aggregate"), Some(1));
     drop(client);
 
-    // The second reading of a page reads rows as often as the third. The last
-    // read is of the page's documents: the scan that selected them has ended.
     let second = json!({"order_by": by_key, "offset": 40, "limit": 40, "deadline_ms": 120_000});
-    listed("all", second.clone()).await;
-    row_reads.store(0, Ordering::SeqCst);
     assert_eq!(roots(&listed("all", second.clone()).await).len(), 40);
-    armed.store(row_reads.swap(0, Ordering::SeqCst), Ordering::SeqCst);
+    armed.store(true, Ordering::SeqCst);
     error(
         reader.call(&key("all"), 6, "search", second.clone()).await,
         "authorization_unavailable",
     );
-    assert_eq!(armed.load(Ordering::SeqCst), 0, "the listing read no row");
+    assert!(!armed.load(Ordering::SeqCst), "the listing read no row");
     // The next page is read under the new rights, as is a page read again.
     for offset in [0, 40, 80] {
         let mut page = second.clone();
@@ -1711,8 +1705,7 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
-    row_reads.store(0, Ordering::SeqCst);
-    armed.store(1, Ordering::SeqCst);
+    armed.store(true, Ordering::SeqCst);
     let refused = reqwest::Client::new()
         .post(format!(
             "{}/v1/namespaces/dense-fixture/aggregate",
@@ -1723,7 +1716,7 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         .send()
         .await
         .unwrap();
-    assert_eq!(armed.load(Ordering::SeqCst), 0, "the count read no row");
+    assert!(!armed.load(Ordering::SeqCst), "the count read no row");
     let status = refused.status();
     let refused: Value = refused.json().await.unwrap();
     assert_eq!(

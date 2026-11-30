@@ -1829,7 +1829,9 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
 
 /// Storage requests, other than the version check's, of the first counts and
 /// listings of a subject over `COUNTED_ROWS` rows, on an HTTP reader without a
-/// mirror.
+/// mirror. They run in this order on one reader: the listings find the index
+/// pages and the file metadata that the counts of the same subject left in
+/// memory, but no row mask.
 const COUNT_BUDGETS: [(&str, usize); 9] = [
     ("a subject's first count", 6),
     ("its first filtered count", 4),

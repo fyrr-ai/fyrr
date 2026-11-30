@@ -178,7 +178,8 @@ impl PreparedReader {
 
     /// Admits the rows of a listing's page, which its scan selected under the
     /// permission predicate, unless the mask of the grant is complete: then the
-    /// page is checked against it. The next request replaces either.
+    /// page is checked against it. The page stays until the next listing, mask
+    /// build or grant; no request that takes the mask reads it (`rows_admitted`).
     pub(crate) fn admit_page(&mut self, page: RowAddrTreeMap) {
         if !self.rows_admitted {
             self.admission = Arc::new(Admission {

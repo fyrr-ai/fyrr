@@ -133,14 +133,16 @@ impl PreparedReader {
                 .search_sub_queries(args, subs, embedding_deadline, telemetry)
                 .await;
         }
+        if args.is_listing() {
+            return self.listing(args, telemetry).await;
+        }
         let k = args.effective_limit() as usize;
 
         let stage = Instant::now();
         let filter_counters = self.mirror.counters();
         let present = self.present_vector(args.vector_attribute.as_deref(), args.has_text())?;
-        // A listing scans once, under its filter.
-        let filter = args.filter_tree().filter(|_| !args.is_listing());
-        self.apply_filters(filter.as_ref(), present).await?;
+        self.apply_filters(args.filter_tree().as_ref(), present)
+            .await?;
         self.apply_contains(args.members.contains.as_deref(), args.phrase.as_ref())
             .await?;
         let text = self.text_match(args)?;
@@ -149,9 +151,6 @@ impl PreparedReader {
             Self::fts_requires_sql_prefilter(&self.dataset, &self.indexes, &text)
                 .then_some(predicate.as_str());
         self.stage(&mut telemetry, "predicate", stage, filter_counters);
-        if args.is_listing() {
-            return self.listing(args, telemetry).await;
-        }
         // Determine participation before preparing query vectors or consulting
         // the process cache. Refused arms cannot observe shared cache membership.
         self.authorization()?;
