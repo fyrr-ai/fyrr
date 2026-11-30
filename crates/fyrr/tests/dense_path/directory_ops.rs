@@ -131,23 +131,7 @@ async fn state(config: &Path) -> ServingHead {
 
 /// The provisioning state that the published directory snapshot names.
 async fn scim_state(config: &Path) -> fyrr_core::directory::DirectoryStatePointer {
-    let (_, identity) = super::identity::artifact(config).await;
-    let input = identity
-        .inputs
-        .iter()
-        .find(|i| i.kind == fyrr_core::identity::IdentityInputKind::Directory)
-        .unwrap();
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    fyrr_writer::secrets::read::<fyrr_core::directory::DirectorySnapshot>(
-        &loaded.config,
-        store.as_ref(),
-        &object_store::path::Path::from(format!("{root}/{}", input.object)),
-    )
-    .await
-    .unwrap()
-    .state
-    .unwrap()
+    super::identity::published(config).await.state.unwrap()
 }
 
 #[tokio::test]
@@ -496,36 +480,6 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         "{epoch}: {}",
         later.object
     );
-    // An import may name the served state and no other: an old one would come
-    // back under its key, and one that is missing leaves SCIM nothing to read.
-    let loaded = fyrr_core::config::load(&commit).unwrap();
-    let mut import = super::identity::snapshot(&loaded.config, "scim");
-    let before = state(&commit).await;
-    import.hashing = super::identity::artifact(&commit).await.1.hashing;
-    let mut missing = later.clone();
-    missing.object = format!("directory/state-{}-{}.json", epoch, "0".repeat(64));
-    let mut changed = later.clone();
-    changed.digest = format!("sha256:{}", "0".repeat(64));
-    for other in [empty.clone(), missing, changed] {
-        import.state = Some(other);
-        import.built_at = fyrr_core::clock::now();
-        let refused = super::identity::import(&commit, &root, &import);
-        assert_eq!(refused.status.code(), Some(1), "{}", report(&refused));
-        assert!(
-            refused
-                .stderr
-                .ends_with(b"error: directory_snapshot_invalid\n"),
-            "{}",
-            report(&refused)
-        );
-        assert_eq!(state(&commit).await.identity, before.identity);
-    }
-    import.state = Some(later);
-    import.built_at = fyrr_core::clock::now();
-    super::identity::applied(&commit, &root, &import);
-    service
-        .request(Method::GET, "/scim/v2/Users", Value::Null, None, 200)
-        .await;
     // Maintenance keeps the snapshot and the state it names. A delete of what came
     // before that lands after its lease hits no state that has come back.
     let directory = async || {

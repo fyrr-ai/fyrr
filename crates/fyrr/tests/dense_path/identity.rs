@@ -3,7 +3,9 @@ use super::coordination::{host_command, publication, worker_sync};
 use super::incremental::{fixture, initial, input, publish, publish_initial};
 use super::tools::Mcp;
 use super::*;
-use fyrr_core::directory::{AccountLink, DirectoryGroup, DirectorySnapshot, DirectoryUser};
+use fyrr_core::directory::{
+    AccountLink, DirectoryGroup, DirectorySnapshot, DirectoryStatePointer, DirectoryUser,
+};
 use fyrr_core::identity::{IdentityArtifact, IdentityInputKind};
 use std::sync::{
     Arc,
@@ -46,26 +48,47 @@ pub(super) async fn link_account(config: &Path, source: &str, account: &str) {
         principal: principal.key.clone(),
     });
     directory.users.push(principal);
-    fyrr_writer::directory::publish(&loaded.config, &directory)
-        .await
-        .unwrap();
+    publish_held(config, &directory).await.unwrap();
 }
 
-pub(super) fn import(
+/// Publishes a directory fixture as the pull and SCIM do, with no file.
+pub(super) async fn publish_held(
     config: &Path,
-    root: &Path,
     snapshot: &DirectorySnapshot,
-) -> std::process::Output {
-    let path = root.join("directory-input.json");
-    std::fs::write(&path, write_contract(snapshot)).unwrap();
-    host_command(config)
-        .args(["writer", "directory", "--snapshot"])
-        .arg(path)
+) -> Result<Value, fyrr_writer::WriterError> {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let config = &loaded.config;
+    fyrr_writer::lease::LeaseGuard::with(config, |lease| async move {
+        fyrr_writer::directory::publish_held(config, snapshot, &lease).await
+    })
+    .await
+}
+
+/// `config` with the `snapshot` provider over a file that holds `snapshot`.
+pub(super) fn snapshot_config(config: &Path, snapshot: &DirectorySnapshot) -> PathBuf {
+    let file = config.with_file_name("directory-snapshot.json");
+    std::fs::write(&file, write_contract(snapshot)).unwrap();
+    let path = config.with_file_name("directory-snapshot.toml");
+    let text = std::fs::read_to_string(config).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "{text}\n[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n",
+            file.display()
+        ),
+    )
+    .unwrap();
+    path
+}
+
+pub(super) fn pull(config: &Path, snapshot: &DirectorySnapshot) -> std::process::Output {
+    host_command(&snapshot_config(config, snapshot))
+        .args(["writer", "sync", "--directory"])
         .output()
         .unwrap()
 }
-pub(super) fn applied(config: &Path, root: &Path, snapshot: &DirectorySnapshot) -> Value {
-    let result = import(config, root, snapshot);
+pub(super) fn pulled(config: &Path, snapshot: &DirectorySnapshot) -> Value {
+    let result = pull(config, snapshot);
     assert!(result.status.success(), "{}", report(&result));
     serde_json::from_slice(&result.stdout).unwrap()
 }
@@ -91,7 +114,7 @@ fn measured_publication(config: &Path, root: &Path, snapshot: &DirectorySnapshot
             .replace(&endpoint, &proxy),
     )
     .unwrap();
-    let output = import(&proxied, root, snapshot);
+    let output = pull(&proxied, snapshot);
     stop.store(true, Ordering::Relaxed);
     drop(thread);
     assert!(output.status.success(), "{}", report(&output));
@@ -110,6 +133,29 @@ pub(super) async fn artifact(config: &Path) -> (ServingHead, IdentityArtifact) {
     .await
     .unwrap();
     (head, identity)
+}
+
+/// The published directory snapshot.
+pub(super) async fn published(config: &Path) -> DirectorySnapshot {
+    let (_, identity) = artifact(config).await;
+    let input = identity
+        .inputs
+        .iter()
+        .find(|i| i.kind == IdentityInputKind::Directory)
+        .unwrap();
+    stored(config, &input.object).await
+}
+
+pub(super) async fn stored(config: &Path, object: &str) -> DirectorySnapshot {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    fyrr_writer::secrets::read(
+        &loaded.config,
+        store.as_ref(),
+        &object_store::path::Path::from(format!("{root}/{object}")),
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -159,13 +205,9 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
         },
     ];
     let (before, _) = artifact(&commit).await;
-    assert_eq!(
-        config.identity.directory.provider,
-        fyrr_core::config::DirectoryProvider::None
-    );
     let mut wrong_namespace = directory.clone();
     wrong_namespace.namespace = "another-namespace".into();
-    assert!(!import(&commit, &root, &wrong_namespace).status.success());
+    assert!(!pull(&commit, &wrong_namespace).status.success());
     assert_eq!(artifact(&commit).await.0.identity, before.identity);
     let mut client = Mcp::open(&worker);
     assert_eq!(
@@ -175,8 +217,15 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
             .len(),
         0
     );
-    let receipt = applied(&commit, &root, &directory);
+    // A file names no SCIM state: the pull drops it.
+    directory.state = Some(DirectoryStatePointer {
+        object: "directory/state-1-missing.json".into(),
+        digest: format!("sha256:{}", "0".repeat(64)),
+    });
+    let receipt = pulled(&commit, &directory);
     assert_eq!(receipt["changed"], true);
+    directory.state = None;
+    assert_eq!(published(&commit).await.state, None);
     let (after, identity) = artifact(&commit).await;
     assert_eq!(
         after.content, before.content,
@@ -202,7 +251,7 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
             .len(),
         2
     );
-    assert_eq!(applied(&commit, &root, &directory)["changed"], false);
+    assert_eq!(pulled(&commit, &directory)["changed"], false);
     let (retry, _) = artifact(&commit).await;
     assert_eq!(retry.identity, after.identity);
     publish(&commit);
@@ -212,8 +261,10 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
     let original = directory.clone();
     let mut conflicting = directory.clone();
     conflicting.users[0].active = false;
-    assert!(
-        !import(&commit, &root, &conflicting).status.success(),
+    conflicting.built_at = published(&commit).await.built_at;
+    assert_eq!(
+        publish_held(&commit, &conflicting).await,
+        Err(fyrr_writer::WriterError::DirectorySnapshotStale),
         "a conflicting replay cannot replace a published input"
     );
     // An inactive alias owner still makes the match ambiguous.
@@ -221,8 +272,7 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
     collision.active = false;
     collision.aliases = canonical.aliases.clone();
     directory.users.push(collision);
-    directory.built_at = fyrr_core::clock::now();
-    applied(&commit, &root, &directory);
+    pulled(&commit, &directory);
     assert_eq!(
         fixture_hits(&mut client)["structuredContent"]["hits"]
             .as_array()
@@ -235,8 +285,7 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
         user: principal_hash(config, "key", "u"),
         principal: canonical.key.clone(),
     });
-    directory.built_at = fyrr_core::clock::now();
-    applied(&commit, &root, &directory);
+    pulled(&commit, &directory);
     assert_eq!(
         fixture_hits(&mut client)["structuredContent"]["hits"]
             .as_array()
@@ -249,8 +298,7 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
         user: principal_hash(config, "key", "u"),
         principal: directory.users[1].key.clone(),
     });
-    directory.built_at = fyrr_core::clock::now();
-    applied(&commit, &root, &directory);
+    pulled(&commit, &directory);
     assert_eq!(
         fixture_hits(&mut client)["structuredContent"]["hits"]
             .as_array()
@@ -258,13 +306,13 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
             .len(),
         0
     );
-    assert!(
-        !import(&commit, &root, &original).status.success(),
+    assert_eq!(
+        publish_held(&commit, &original).await,
+        Err(fyrr_writer::WriterError::DirectorySnapshotStale),
         "stale directory cannot restore grants"
     );
     directory.users[0].active = false;
-    directory.built_at = fyrr_core::clock::now();
-    applied(&commit, &root, &directory);
+    pulled(&commit, &directory);
     assert_eq!(
         fixture_hits(&mut client)["structuredContent"]["code"],
         "authorization_unavailable"
@@ -307,7 +355,6 @@ async fn identity_large_grants_are_complete_and_over_limit_is_subject_local_on_s
             token: principal_hash(config, "tok", "grp:allow"),
             members: vec![other.key.clone()],
         });
-        directory.built_at = fyrr_core::clock::now();
         let receipt = measured_publication(&commit, &root, &directory);
         let (_, identity) = artifact(&commit).await;
         let principal = identity
@@ -361,8 +408,7 @@ async fn identity_large_grants_are_complete_and_over_limit_is_subject_local_on_s
     let lease = fyrr_writer::lease::LeaseGuard::acquire(config)
         .await
         .unwrap();
-    directory.built_at = fyrr_core::clock::now();
-    let busy = import(&commit, &root, &directory);
+    let busy = pull(&commit, &directory);
     assert_eq!(busy.status.code(), Some(75));
     lease.release().await.unwrap();
     let (unchanged, _) = artifact(&commit).await;
@@ -409,7 +455,7 @@ async fn identity_email_evidence_and_cross_issuer_bindings_on_storage() {
     first.subjects.push(issuer_a.clone());
     second.subjects.push(issuer_b.clone());
     directory.users = vec![first.clone(), second.clone()];
-    applied(&commit, &root, &directory);
+    pulled(&commit, &directory);
     let (_, identity) = artifact(&commit).await;
     assert!(
         identity
@@ -447,7 +493,6 @@ async fn identity_email_evidence_and_cross_issuer_bindings_on_storage() {
         publish(&commit);
         assert_eq!(count(&mut client), expected, "email evidence: {evidence}");
     }
-    directory.built_at = fyrr_core::clock::now();
     directory.links.push(AccountLink {
         source: "incremental".into(),
         user: principal_hash(config, "key", "u"),
@@ -455,7 +500,7 @@ async fn identity_email_evidence_and_cross_issuer_bindings_on_storage() {
     });
     // A collision within one issuer denies that binding; the other issuer remains independent.
     directory.users[1].subjects.push(issuer_a.clone());
-    applied(&commit, &root, &directory);
+    pulled(&commit, &directory);
     let (_, identity) = artifact(&commit).await;
     assert!(!identity.subjects.iter().any(|s| s.subject == issuer_a));
     assert!(
@@ -522,7 +567,7 @@ async fn identity_directory_keeps_lease_alive_during_slow_storage_on_storage() {
     )
     .unwrap();
     let (before, _) = artifact(&commit).await;
-    let result = import(&proxied, &root, &directory);
+    let result = pull(&proxied, &directory);
     stop.store(true, Ordering::Relaxed);
     drop(thread);
     assert!(
@@ -538,5 +583,5 @@ async fn identity_directory_keeps_lease_alive_during_slow_storage_on_storage() {
     assert!(after.identity.generation > before.identity.generation);
     assert_eq!(after.content, before.content);
     assert_eq!(after.policy, before.policy);
-    assert_eq!(applied(&commit, &root, &directory)["changed"], false);
+    assert_eq!(pulled(&commit, &directory)["changed"], false);
 }

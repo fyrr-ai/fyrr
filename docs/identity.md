@@ -94,13 +94,9 @@ not need either, so removing the last key still publishes and revokes it.
 | `snapshot_file` | absent | A complete directory snapshot file for `provider = "snapshot"`. |
 
 The reader holds no directory clock: a published directory read is served
-until a newer publication replaces it. A manual `writer directory --snapshot`
-import is accepted under any provider. It must be built after the last
-published directory read (its `built_at` not older than that read's): an older
-one is refused as stale (`directory_snapshot_stale`). A `state` in it must be
-the one of the published snapshot: one whose object is missing, and an old one,
-are refused (`directory_snapshot_invalid`). An unchanged pull or
-import publishes nothing.
+until a newer publication replaces it. An unchanged pull publishes nothing. A
+pull that started before the published read, by its host's clock, is refused as
+stale (`directory_snapshot_stale`).
 
 Keycloak directory snapshots are bounded to 100,000 users, 100,000 groups
 and 1,000,000 combined user/group membership edges. Each user needs two
@@ -130,6 +126,11 @@ pulls publish no directory snapshot.
   conditional writes.
 - `snapshot`: pulls a complete hashed directory snapshot from `snapshot_file`
   (`schemas/directory-snapshot.schema.json`); subject bindings name issuers.
+  `fyrr writer sync --directory` publishes the file at once. The file's
+  `built_at` and `state` are ignored: a pull publishes whatever the file holds
+  when it reads it, without SCIM state. A file of another `namespace` or
+  `hashing`, or one that breaks the schema, is refused
+  (`directory_snapshot_invalid`).
 
 ### `[identity.oidc]`
 

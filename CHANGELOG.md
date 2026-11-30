@@ -51,6 +51,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   the served one, which after a maintenance, a settings change or a refused write
   has the same documents. Use `writer restore PUBLICATION`; see
   [Restore](docs/operations.md#restore) for how to find the ID.
+- **Breaking: `writer directory --snapshot FILE` is removed.** Set
+  `provider = "snapshot"` and `snapshot_file` in `[identity.directory]` and run
+  `writer sync --directory`; for one publication under another provider, in a
+  second file passed with `--config`. The pull publishes the file as it is: its
+  `built_at` and `state` are ignored. See
+  [identity](docs/identity.md#other-directory-providers).
 - **Breaking: `reader.routing` is removed** with the RaBitQ centroid router; a
   configuration that sets it is refused (`config check` fails). A search of the
   vector index compares the query with every partition centroid, as `exact`, the
@@ -828,11 +834,6 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   readers it had; it is now hidden until a permissions read published after its
   delete names readers, as a new document is. A document deleted by an earlier
   build keeps the readers of its marker until it is deleted again.
-
-- `writer directory --snapshot` refuses a snapshot whose `state` is not the
-  published one, with `directory_snapshot_invalid`. One whose state object is
-  missing was published, and SCIM answered `503` from then on; an old SCIM state
-  came back under the key of an earlier lease epoch.
 
 - A delivery of a document as it was served, when the document is deleted,
   replaced or purged by the time it is applied, no longer fails the commit of

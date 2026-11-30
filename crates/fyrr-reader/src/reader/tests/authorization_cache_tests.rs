@@ -385,15 +385,9 @@ async fn authorization_cache_budget_on_storage() {
     )
     .await;
     held_boundary(&hooks.authorization_output, &mut revoked).await;
-    let revoke = root.join("cache-revoke.json");
     writer(
-        &config_path,
-        &[
-            "writer",
-            "directory",
-            "--snapshot",
-            revoke.to_str().unwrap(),
-        ],
+        &root.join("directory-snapshot.toml"),
+        &["writer", "sync", "--directory"],
     );
     hooks.authorization_output.release.add_permits(1);
     let reply = revoked.await.unwrap();

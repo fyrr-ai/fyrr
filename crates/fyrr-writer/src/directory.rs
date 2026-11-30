@@ -145,29 +145,7 @@ pub(crate) fn bindings(snapshot: &DirectorySnapshot) -> Vec<SubjectBinding> {
         .collect()
 }
 
-pub async fn publish(config: &Config, snapshot: &DirectorySnapshot) -> Result<serde_json::Value> {
-    snapshot
-        .validate()
-        .map_err(|_| WriterError::DirectorySnapshotInvalid)?;
-    if snapshot.namespace != config.namespace.name || snapshot.built_at > fyrr_core::clock::now() {
-        return Err(WriterError::DirectorySnapshotInvalid);
-    }
-    crate::lease::LeaseGuard::with(config, |lease| async move {
-        // An imported snapshot may name the provisioning state that is served.
-        // Any other state object is missing, or is an old one under the key of
-        // an earlier epoch.
-        if snapshot.state.is_some() {
-            let served = crate::directory_pull::current(config, &lease.head().await?).await?;
-            if served.and_then(|served| served.state) != snapshot.state {
-                return Err(WriterError::DirectorySnapshotInvalid);
-            }
-        }
-        publish_held(config, snapshot, &lease).await
-    })
-    .await
-}
-
-/// The import, pull and SCIM adapters publish through the same holder.
+/// The pull and SCIM adapters publish through the same holder.
 pub async fn publish_held(
     config: &Config,
     snapshot: &DirectorySnapshot,

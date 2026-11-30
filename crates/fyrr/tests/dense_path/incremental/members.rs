@@ -713,13 +713,13 @@ async fn delete(config: &Path, objects: &BTreeSet<String>) {
     }
 }
 
-/// What a dead worker, committer or directory import left is named by no later
+/// What a dead worker, committer or directory pull left is named by no later
 /// holder of the lease, which writes the same bytes under a key of its own: a
 /// late delete of what was left hits nothing that is served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_holder_on_storage() {
-    use crate::dense_path::identity::{applied, import, snapshot as directory, user};
+    use crate::dense_path::identity::{publish_held, pull, snapshot as directory, stored, user};
     let (worker, commit, root) = published();
     let loaded = fyrr_core::config::load(&commit).unwrap();
     let before = input_objects(&worker).await;
@@ -732,7 +732,7 @@ async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_holder_on_s
         "permission_revision":"c1","readers":["grp:group"]}]]);
     input(&root, value);
     // A worker dies before the envelope of its first part, a committer and an
-    // import before the identity that names what they wrote.
+    // directory pull before the identity that names what they wrote.
     let (refused, proxy) = refusing(&worker, "/envelopes/");
     assert!(!sync(&refused, "members").status.success());
     drop(proxy);
@@ -742,9 +742,6 @@ async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_holder_on_s
     imported
         .users
         .push(user(&loaded.config, "fixture@example.test"));
-    let mut other = imported.clone();
-    other.built_at -= chrono::Duration::seconds(1);
-    other.users.push(user(&loaded.config, "other@example.test"));
     let (refused, proxy) = refusing(&commit, "/identity/");
     let dies_committing = || {
         let died = crate::dense_path::coordination::host_command(&refused)
@@ -756,7 +753,7 @@ async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_holder_on_s
     dies_committing();
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     dies_committing();
-    assert!(!import(&refused, &root, &imported).status.success());
+    assert!(!pull(&refused, &imported).status.success());
     drop(proxy);
     fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
     let waiting: BTreeSet<_> = envelopes(&worker)
@@ -773,9 +770,15 @@ async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_holder_on_s
         .filter(|object| !before.contains(object) && !waiting.contains(object))
         .collect();
     let epoch = named(&commit).await.1.lease.unwrap().epoch;
-    // Another identity generation is published before they are done again.
+    // Another identity generation is published before they are done again, the
+    // directory with the bytes that the dead pull wrote.
+    let object = dead.iter().find(|o| o.starts_with("directory/")).unwrap();
+    imported = stored(&commit, object).await;
+    let mut other = imported.clone();
+    other.built_at -= chrono::Duration::seconds(1);
+    other.users.push(user(&loaded.config, "other@example.test"));
     for snapshot in [&other, &imported] {
-        applied(&commit, &root, snapshot);
+        publish_held(&commit, snapshot).await.unwrap();
     }
     publish(&commit);
     let (objects, _) = named(&commit).await;
@@ -810,7 +813,7 @@ async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_holder_on_s
     imported
         .users
         .push(user(&loaded.config, "other@example.test"));
-    applied(&commit, &root, &imported);
+    publish_held(&commit, &imported).await.unwrap();
     publish(&commit);
     assert!(reads(&worker));
     settled(&commit, &[]);
