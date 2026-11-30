@@ -241,7 +241,7 @@ pub struct WriteApiSettings {
     pub text_attribute: String,
     /// `false`: a row is readable by the reader tokens it names, and a row
     /// that names none by nobody. `true`: every authenticated subject of the
-    /// deployment reads every row.
+    /// deployment reads every row, and a write that names readers is refused.
     #[serde(default)]
     pub open: bool,
 }

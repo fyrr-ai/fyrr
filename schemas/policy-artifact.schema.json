@@ -615,7 +615,7 @@
         },
         "open": {
           "type": "boolean",
-          "description": "`false`: a row is readable by the reader tokens it names, and a row\nthat names none by nobody. `true`: every authenticated subject of the\ndeployment reads every row.",
+          "description": "`false`: a row is readable by the reader tokens it names, and a row\nthat names none by nobody. `true`: every authenticated subject of the\ndeployment reads every row, and a write that names readers is refused.",
           "default": false
         }
       },

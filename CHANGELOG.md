@@ -18,6 +18,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `POST /admin/refresh` and `fyrr reader check`: `publication_id` names the version. The
   Lance version stays in what `fyrr writer` prints and in the serving head and the
   content manifests.
+- **Breaking:** a namespace created with `write_api.open: true` refuses a write that
+  names `readers`, also an empty list, in an upsert, a patch or the `set` of a
+  `patch_where`: `400 readers_not_enforced`, for the whole request and with nothing
+  written. It dropped them, and every subject that may read saw the row. A client that
+  sends them without effect leaves them out; rows with readers belong in a namespace
+  that is not open. A `readers` that is no list of strings is `readers_invalid`, as
+  before.
 - **Breaking:** `writer.commit.merge_fts_segments` is removed; a configuration that
   sets it fails `config check`. Delete the line: `writer maintain` merges the
   full-text segments, as before.

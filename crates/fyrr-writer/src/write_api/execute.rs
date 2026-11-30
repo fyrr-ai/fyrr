@@ -32,12 +32,6 @@ fn changes(
     filter_writes: Option<FilterWrites>,
     attributes: &[(String, arrow_array::ArrayRef)],
 ) -> Result<Vec<ContentChange>, ApiError> {
-    let open = config
-        .namespace
-        .settings
-        .write_api
-        .as_ref()
-        .is_some_and(|api| api.open);
     let change = |op, root_id: String| DocumentChange {
         op,
         root_id,
@@ -56,9 +50,7 @@ fn changes(
     let mut changes = Vec::with_capacity(rows.len() + deletes.len());
     for row in rows {
         let mut change = change(ChangeOp::Upsert, row.id.clone());
-        if !open {
-            change.readers = row.readers;
-        }
+        change.readers = row.readers;
         change.metadata = Some(DocumentMetadata {
             source_uri: row.id,
             source_type: "api".into(),

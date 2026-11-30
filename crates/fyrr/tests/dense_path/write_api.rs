@@ -715,6 +715,94 @@ async fn identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_o
     }
 }
 
+/// An open namespace enforces no `readers`, so a write that names them is refused
+/// whole, also one that would create the namespace, and writes nothing. Its
+/// `open` never changes.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_refuses_readers_in_an_open_namespace_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    // The namespace says that it is open, not the process.
+    configure(&config, &address, "");
+    embed(&root, &["blue shirt"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let post = async |body: Value| writer.post(ADMIN_KEY, "dense-fixture", &body).await;
+    let refused = |code: &str| (400, json!({ "error": code }));
+    let settings = json!({"write_api": {"open": true}, "attributes": {"team": "string"}});
+    let plain = json!({"id": "a1", "text": "blue shirt", "vector": vector(1, 1024), "team": "t1"});
+    let mut named = plain.clone();
+    named["id"] = json!("a2");
+    named["readers"] = json!(["usr:ann"]);
+    assert_eq!(
+        post(json!({"settings": settings, "upserts": [plain, named]})).await,
+        refused("readers_not_enforced")
+    );
+    let loaded = fyrr_core::config::load(&config).unwrap().config;
+    let head = async || fyrr_reader::storage::optional_head(&loaded).await.unwrap();
+    assert!(head().await.is_none(), "nothing is created");
+    assert_eq!(
+        post(json!({"settings": settings, "upserts": [plain]})).await,
+        (200, json!({"upserted": 1, "deleted": 0}))
+    );
+
+    // The schema is in the policy. The first maintenance publishes once more,
+    // with the same policy and table version.
+    let held = async || {
+        let head = head().await.unwrap();
+        let table = head.content.unwrap().lance_version;
+        (head.policy, table, objects(&config, "dataset.lance/data"))
+    };
+    let before = held().await;
+    for (readers, code) in [
+        (json!(["usr:ann"]), "readers_not_enforced"),
+        // A token is not looked at: none is enforced.
+        (json!(["ann"]), "readers_not_enforced"),
+        // No reader at all is a permission, too.
+        (json!([]), "readers_not_enforced"),
+        // What is no list is the fault that it is in a closed namespace.
+        (json!(null), "readers_invalid"),
+        (json!("usr:ann"), "readers_invalid"),
+    ] {
+        let mut row = named.clone();
+        row["readers"] = readers.clone();
+        // It adds an attribute, which must not stay behind.
+        row["colour"] = json!("blue");
+        for body in [
+            json!({"upserts": [{"id": "a3", "text": "blue shirt", "vector": vector(1, 1024)}, row]}),
+            json!({"patches": [{"id": "a1", "colour": "blue", "readers": readers}]}),
+            json!({"patch_where": {"filter": {"field": "team", "op": "eq", "value": "t1"},
+                "set": {"team": "t2", "readers": readers}}}),
+        ] {
+            assert_eq!(post(body.clone()).await, refused(code), "{body}");
+        }
+    }
+    assert_eq!(held().await, before, "nothing is written");
+    assert_eq!(hits(&config, "blue shirt"), ["a1"]);
+    assert_eq!(
+        post(json!({"settings": {"write_api": {"open": false}}})).await,
+        (409, json!({"error": "namespace_settings_fixed"}))
+    );
+    // The same process still takes `readers` in a namespace that is not open.
+    named.as_object_mut().unwrap().remove("team");
+    for (readers, answer) in [
+        (json!(null), refused("readers_invalid")),
+        (json!([]), (200, json!({"upserted": 1, "deleted": 0}))),
+        (
+            json!(["usr:ann"]),
+            (200, json!({"upserted": 1, "deleted": 0})),
+        ),
+    ] {
+        named["readers"] = readers;
+        assert_eq!(
+            writer
+                .post(ADMIN_KEY, "shop-closed", &json!({"upserts": [named]}))
+                .await,
+            answer
+        );
+    }
+}
+
 /// A request deletes and patches every document that matches a filter, in the
 /// namespace it writes only and whatever the readers of the documents. The
 /// deletes come first, so one request replaces the documents of a team, and the

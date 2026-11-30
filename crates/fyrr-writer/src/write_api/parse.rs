@@ -173,8 +173,16 @@ struct Row {
 }
 impl Row {
     fn new(mut attributes: Map<String, Value>, config: &Config, text_key: &str) -> Self {
+        let api = config.namespace.settings.write_api.as_ref();
         let readers = attributes.remove("readers").map(|value| {
-            serde_json::from_value(value).map_err(|_| ApiError(400, "readers_invalid"))
+            let readers =
+                serde_json::from_value(value).map_err(|_| ApiError(400, "readers_invalid"))?;
+            // Everyone reads every row of an open namespace: the permission the
+            // caller asks for would not hold.
+            if api.is_some_and(|api| api.open) {
+                return Err(ApiError(400, "readers_not_enforced"));
+            }
+            Ok(readers)
         });
         let vector = attributes
             .remove("vector")
@@ -245,16 +253,8 @@ fn vector_in(value: Value, dimensions: u32, config: &Config) -> Result<Vec<f32>,
 /// change the text only with the vector of that text, which it then replaces, so
 /// that the two never disagree.
 fn patch_values(row: Row, config: &Config) -> Result<DocumentPatch, ApiError> {
-    let open = config
-        .namespace
-        .settings
-        .write_api
-        .as_ref()
-        .is_some_and(|api| api.open);
-    // An open namespace ignores readers, as an upsert does.
     let readers = row
         .readers?
-        .filter(|_| !open)
         .map(|raw| -> Result<_, ApiError> {
             // The check an upsert's readers get in its change.
             fyrr_core::connector::check_readers("readers", &raw)

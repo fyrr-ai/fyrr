@@ -110,7 +110,7 @@ pub struct NamespaceList {
 pub struct WriteRow {
     /// The row's key in the namespace.
     pub id: String,
-    /// `usr:<id>` or `grp:<id>`; ignored by an open namespace.
+    /// `usr:<id>` or `grp:<id>`; an open namespace refuses them (`readers_not_enforced`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readers: Option<Vec<String>>,
     /// The vector of the row's text, of the namespace's dimension.
