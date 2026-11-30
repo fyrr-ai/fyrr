@@ -9,11 +9,13 @@ use super::*;
 use crate::dense_path::corrections::{BoundaryHook, RequestGate, proxied, proxy_at_boundary};
 use crate::dense_path::identity::{applied, import, snapshot as directory, user};
 use fyrr_core::directory::{DirectorySnapshot, DirectoryStatePointer};
+use fyrr_writer::{directory::publish_held, lease::LeaseGuard};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
+use tokio::runtime::Handle;
 
 const HOUR: Duration = Duration::from_secs(3600);
 const PREFIXES: [&str; 3] = ["grants/", "directory/", "members/"];
@@ -91,7 +93,16 @@ impl Fixture {
         let loaded = fyrr_core::config::load(&self.commit).unwrap();
         self.directory.users.push(user(&loaded.config, &email));
         self.directory.built_at = fyrr_core::clock::now();
-        applied(&self.commit, &self.root, &self.directory);
+        if self.directory.state.is_none() {
+            applied(&self.commit, &self.root, &self.directory);
+            return;
+        }
+        // As SCIM publishes: an import names no state but the served one.
+        let (config, directory) = (&loaded.config, &self.directory);
+        let publish = LeaseGuard::with(config, |lease| async move {
+            publish_held(config, directory, &lease).await
+        });
+        tokio::task::block_in_place(|| Handle::current().block_on(publish)).unwrap();
     }
 
     /// A stored SCIM state, for a directory to name.

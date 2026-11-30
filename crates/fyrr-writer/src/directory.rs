@@ -168,7 +168,7 @@ pub async fn publish(config: &Config, snapshot: &DirectorySnapshot) -> Result<se
 }
 
 /// The import, pull and SCIM adapters publish through the same holder.
-pub(crate) async fn publish_held(
+pub async fn publish_held(
     config: &Config,
     snapshot: &DirectorySnapshot,
     lease: &crate::lease::LeaseGuard,
