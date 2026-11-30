@@ -7,7 +7,6 @@ use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope};
 use fyrr_core::limits::MAX_ENVELOPE_AGE;
-use fyrr_core::publication::ServingHead;
 use fyrr_reader::storage::{namespace_store, optional_head};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,7 +125,10 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     let (store, root) = namespace_store(config)?;
     let served = crate::commit::previous_manifest(store.as_ref(), &root, &head).await?;
     let served = served.as_ref();
-    let taken = crate::commit::Taken::new(&head, served);
+    let taken = served.map_or_else(
+        || crate::commit::Taken::of_head(&head),
+        crate::commit::Taken::of,
+    );
     let prefix = root.clone().join("envelopes");
     let mut listing = store.list(Some(&prefix)).fuse();
     let mut envelopes = 0;
@@ -215,9 +217,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     .await?;
     let (chains, applied_only): (BTreeMap<_, _>, BTreeMap<_, _>) =
         all.into_iter().partition(|(key, _)| walked.contains(key));
-    let none = crate::commit::Resolved::default();
     let facts = crate::commit::Facts {
-        resolved: &none,
         retired: &policy.retired_sources,
         chains: &chains,
     };
@@ -273,7 +273,6 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
 /// The envelopes of purged sources, found by reads alone.
 pub(crate) async fn purged_envelopes(
     config: &Config,
-    head: &ServingHead,
     policy: &fyrr_core::publication::PolicyArtifact,
 ) -> Result<Vec<(Path, PreparedEnvelope)>> {
     if !policy
@@ -283,7 +282,7 @@ pub(crate) async fn purged_envelopes(
     {
         return Ok(Vec::new());
     }
-    let (paths, _) = crate::commit::envelope_paths(config, head).await?;
+    let paths = crate::commit::envelope_paths(config).await?;
     Ok(crate::commit::read_envelopes(config, &paths)
         .await?
         .0
@@ -298,29 +297,41 @@ pub(crate) async fn purged_envelopes(
 }
 
 /// Purged sources cannot leave unpublished worker payloads in the log.
-/// Applied fragments remain pinned by retained publications and age out normally.
 /// Returns the policy of the head.
 pub(crate) async fn discard_purged(
     config: &Config,
     lease: &crate::lease::LeaseGuard,
 ) -> Result<fyrr_core::publication::PolicyArtifact> {
     let head = lease.head().await?;
-    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let (store, root) = namespace_store(config)?;
     let policy = crate::commit::rewritable_policy(store.as_ref(), &root, &head).await?;
-    let purged = purged_envelopes(config, &head, &policy).await?;
+    discard(config, lease, purged_envelopes(config, &policy).await?).await?;
+    Ok(policy)
+}
+
+/// Deletes envelopes of a source that is purged, each after its data files, but for
+/// the files that a kept version names: those age out with it.
+pub(crate) async fn discard(
+    config: &Config,
+    lease: &crate::lease::LeaseGuard,
+    purged: Vec<(Path, PreparedEnvelope)>,
+) -> Result<()> {
     if purged.is_empty() {
-        return Ok(policy);
+        return Ok(());
     }
-    let resolved = crate::commit::resolved(config, &head).await?;
+    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let kept = crate::maintenance::retained(config, &lease.head().await?).await?;
+    let named: BTreeSet<_> = (kept.iter().flat_map(|manifest| &manifest.files))
+        .map(|file| &file.path)
+        .collect();
     let mut retired = Vec::new();
     for (path, envelope) in purged {
-        if !resolved.applied(&envelope.envelope_id)
-            && let EnvelopePayload::Content(payload) = &envelope.payload
-        {
+        if let EnvelopePayload::Content(payload) = &envelope.payload {
             let files = payload
                 .fragments
                 .iter()
                 .flat_map(|fragment| &fragment.files)
+                .filter(|file| !named.contains(&file.path))
                 .collect::<Vec<_>>();
             for file in &files {
                 if !file.path.starts_with("data/") || file.path.contains("..") {
@@ -354,11 +365,11 @@ pub(crate) async fn discard_purged(
     })
     .await?;
     durability.finish().await?;
-    Ok(policy)
+    Ok(())
 }
 
 /// Deletes the envelopes that are old and over. Returns how many, and the members
-/// objects that the log named, as [`crate::commit::CleanupEvidence`] holds them.
+/// objects that the log named, none when an envelope does not parse.
 pub(crate) async fn cleanup_held(
     config: &Config,
     lease: &crate::lease::LeaseGuard,
@@ -367,7 +378,8 @@ pub(crate) async fn cleanup_held(
     discard_purged(config, lease).await?;
     let head = lease.head().await?;
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let (paths, resolved) = crate::commit::envelope_paths(config, &head).await?;
+    let paths = crate::commit::envelope_paths(config).await?;
+    let taken = crate::commit::taken(config, &head).await?;
     let (envelopes, unreadable) = crate::commit::read_envelopes(config, &paths).await?;
     // The members objects they name; none when one of them does not parse.
     let members: Option<BTreeSet<_>> = unreadable.is_empty().then(|| {
@@ -387,7 +399,7 @@ pub(crate) async fn cleanup_held(
     let listed: BTreeMap<_, _> = envelopes
         .iter()
         .filter(|(_, e)| e.namespace == config.namespace.name)
-        .filter(|(_, e)| !resolved.contains(&e.envelope_id))
+        .filter(|(_, e)| !taken.contains(&e.envelope_id))
         .map(|(_, e)| (e.envelope_id.clone(), e.clone()))
         .collect();
     let keys = (listed.values())
@@ -395,7 +407,7 @@ pub(crate) async fn cleanup_held(
         .collect();
     let (chains, _) = crate::commit::chains(
         config,
-        resolved.chains(),
+        &taken.chains,
         &policy,
         &keys,
         &BTreeSet::new(),
@@ -403,36 +415,20 @@ pub(crate) async fn cleanup_held(
     )
     .await?;
     let facts = crate::commit::Facts {
-        resolved: &resolved,
         retired: &policy.retired_sources,
         chains: &chains,
-    };
-    let on_chain = |envelope: &PreparedEnvelope| {
-        matches!(
-            chains.get(&(envelope.source_id.clone(), envelope.kind)),
-            Some(crate::commit::Chain::Whole { ids, .. }) if ids.contains(&envelope.envelope_id)
-        )
     };
     let envelopes: Vec<_> = envelopes
         .into_iter()
         .map(|(path, envelope)| {
-            let state = crate::commit::classify(&envelope, &facts);
+            let waits = !taken.contains(&envelope.envelope_id);
+            let state = waits.then(|| crate::commit::classify(&envelope, &facts));
             (path, envelope, state)
         })
         .collect();
-    let mut latest = BTreeMap::new();
     let mut keep_multipart = BTreeSet::new();
     for (_, envelope, state) in &envelopes {
-        let resolved = matches!(state, State::Applied | State::Rejected);
-        // The newest envelope that counts is one that was resolved or the
-        // cursor holds: one that is off its chain does not.
-        if resolved || on_chain(envelope) {
-            latest
-                .entry((envelope.source_id.clone(), envelope.kind.as_str()))
-                .and_modify(|seq: &mut u64| *seq = (*seq).max(envelope.sequence))
-                .or_insert(envelope.sequence);
-        }
-        if !resolved {
+        if state.is_some() {
             match &envelope.payload {
                 EnvelopePayload::Reconcile(p) => {
                     keep_multipart.insert((
@@ -462,22 +458,24 @@ pub(crate) async fn cleanup_held(
             EnvelopePayload::Members(p) => Some(&p.snapshot_id),
             _ => None,
         };
-        let key = (envelope.source_id.clone(), envelope.kind.as_str());
-        let settled = matches!(state, State::Applied | State::Rejected);
-        // A dead envelope goes whatever else says to keep it.
-        let dead = state == State::Dead;
-        let kept = latest.get(&key) == Some(&envelope.sequence)
-            || resolved.open_rejections().contains(&envelope.envelope_id)
-            || !settled
-            || on_chain(&envelope)
-            || multipart.is_some_and(|id| {
-                keep_multipart.contains(&(
-                    envelope.source_id.clone(),
-                    envelope.kind.as_str(),
-                    id.clone(),
-                ))
-            });
-        if (kept && !dead)
+        let id = &envelope.envelope_id;
+        let end = taken.watermark(&envelope.source_id, envelope.kind);
+        let kept = match state {
+            Some(state) => state != State::Dead,
+            // Of what is taken, the watermark holds the lease generation that a new
+            // cursor follows.
+            None => {
+                end.is_some_and(|end| end.id == *id)
+                    || multipart.is_some_and(|multipart| {
+                        keep_multipart.contains(&(
+                            envelope.source_id.clone(),
+                            envelope.kind.as_str(),
+                            multipart.clone(),
+                        ))
+                    })
+            }
+        };
+        if kept
             || crate::maintenance::age(envelope.created_at)
                 .is_some_and(|age| age < MAX_ENVELOPE_AGE)
         {
@@ -702,12 +700,6 @@ mod tests {
                         id: ids[rejected.end - 1].clone(),
                     },
                 );
-            // As a publication records them: its evidence covers it.
-            let evidence = &mut manifest.envelope_evidence;
-            evidence.applied_since.extend(ids[applied].iter().cloned());
-            evidence
-                .rejected_since
-                .extend(ids[rejected].iter().cloned());
             let path = format!("publications/{}.json", manifest.publication_id);
             store
                 .put(

@@ -8,6 +8,7 @@ use crate::{Result, WriterError};
 use crate::{apply, commit, lease::LeaseGuard, maintenance};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
+use fyrr_core::envelope::PreparedEnvelope;
 use fyrr_core::publication::{MAX_RETIRED_SOURCES, PolicyArtifact, RetiredSource, ServingHead};
 use fyrr_reader::storage::{artifact, namespace_store, optional_head, pinned, sql};
 use object_store::ObjectStoreExt;
@@ -48,12 +49,14 @@ fn cursor_path(
         .join(format!("{source}-{}.json", kind.as_str()))
 }
 
-/// What the namespace holds of a source: rows, envelope paths, cursor paths.
-type Holdings = (
-    usize,
-    Vec<object_store::path::Path>,
-    Vec<object_store::path::Path>,
-);
+/// What the namespace holds of a source.
+struct Holdings {
+    rows: usize,
+    envelopes: Vec<(object_store::path::Path, PreparedEnvelope)>,
+    /// Envelopes that do not parse.
+    unreadable: Vec<object_store::path::Path>,
+    cursors: Vec<object_store::path::Path>,
+}
 
 async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<Holdings> {
     let (store, root) = namespace_store(config)?;
@@ -66,17 +69,17 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
     } else {
         0
     };
-    let (paths, _) = commit::envelope_paths(config, head).await?;
+    let paths = commit::envelope_paths(config).await?;
     let (read, unreadable) = commit::read_envelopes(config, &paths).await?;
-    let mut envelopes: Vec<_> = read
+    let envelopes = read
         .into_iter()
         .filter(|(_, envelope)| envelope.source_id == source)
-        .map(|(path, _)| path)
         .collect();
+    let mut unparsed = Vec::new();
     // One that does not parse is the source's when its chains name it.
     if !unreadable.is_empty() {
         let named = commit::named_by(config, head, source).await?;
-        envelopes.extend(
+        unparsed.extend(
             unreadable
                 .intersection(&named)
                 .map(|id| root.clone().join("envelopes").join(format!("{id}.json"))),
@@ -91,7 +94,12 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
             Err(_) => return Err(WriterError::StorageUnavailable),
         }
     }
-    Ok((rows, envelopes, cursors))
+    Ok(Holdings {
+        rows,
+        envelopes,
+        unreadable: unparsed,
+        cursors,
+    })
 }
 
 /// Write the source's policy entry and move the head to it. Returns whether
@@ -129,11 +137,11 @@ async fn mark(config: &Config, lease: &LeaseGuard, source: &str, purged: bool) -
 async fn known(config: &Config, head: &ServingHead, source: &str) -> Result<Holdings> {
     fyrr_core::limits::check_id("source", source).map_err(|_| WriterError::SourceInvalid)?;
     let held = holdings(config, head, source).await?;
-    let (rows, envelopes, cursors) = &held;
     if config.sources.iter().any(|s| s.id == source)
-        || *rows > 0
-        || !envelopes.is_empty()
-        || !cursors.is_empty()
+        || held.rows > 0
+        || !held.envelopes.is_empty()
+        || !held.unreadable.is_empty()
+        || !held.cursors.is_empty()
         || retired(config, source).await?
     {
         Ok(held)
@@ -152,17 +160,18 @@ pub async fn retire(config: &Config, source: &str) -> Result<serde_json::Value> 
 }
 
 /// Without `confirm`: the plan, and nothing changes. With it: retire, delete
-/// the rows in one publication, then the envelopes and cursors, then record
+/// the rows in one publication, then the envelopes with the data files that only
+/// they name and the cursors, then record
 /// the purge. Every step is a no-op once done, so a purge that was cut short
 /// is simply run again.
 pub async fn purge(config: &Config, source: &str, confirm: bool) -> Result<serde_json::Value> {
     LeaseGuard::with(config, |lease| async move {
         let head = lease.head().await?;
-        let (rows, envelopes, cursors) = known(config, &head, source).await?;
+        let held = known(config, &head, source).await?;
         // Staging files cannot be attributed to one source. Report namespace-wide
         // abandoned uploads explicitly, rather than omitting unlisted document text.
         let staging = maintenance::local_staging::plan(config).await?;
-        let plan = serde_json::json!({"source_id":source,"rows":rows,"envelopes":envelopes.len(),"cursors":cursors.len(),"namespace_staging_files":staging.len()});
+        let plan = serde_json::json!({"source_id":source,"rows":held.rows,"envelopes":held.envelopes.len()+held.unreadable.len(),"cursors":held.cursors.len(),"namespace_staging_files":staging.len()});
         if !confirm {
             let mut plan = plan;
             plan["dry_run"] = true.into();
@@ -172,7 +181,7 @@ pub async fn purge(config: &Config, source: &str, confirm: bool) -> Result<serde
         // Recover unpublished native versions through the committer before
         // starting a new delete lineage from the serving head.
         commit::commit_one(config, false, &lease, Vec::new(), &mut Default::default()).await?;
-        if rows > 0 {
+        if held.rows > 0 {
             let head = lease.head().await?;
             let mut dataset = pinned(config, &head).await?;
             let mut work = maintenance::lineage(&lease, &head);
@@ -199,22 +208,25 @@ pub async fn purge(config: &Config, source: &str, confirm: bool) -> Result<serde
             .await?;
         }
         let (store, _) = namespace_store(config)?;
-        let deletion_store = store.as_ref();
-        // The cursors go last: a purge cut short walks them again to find the
-        // envelopes of the source that do not parse.
-        for paths in [&envelopes, &cursors] {
+        let store = store.as_ref();
+        let delete = async |paths: &[object_store::path::Path]| {
             crate::io::bounded(paths.iter(), |path| {
                 let lease = &lease;
                 async move {
                     lease.head().await?;
-                    match deletion_store.delete(path).await {
+                    match store.delete(path).await {
                         Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
                         Err(_) => Err(WriterError::StorageUnavailable),
                     }
                 }
             })
-            .await?;
-        }
+            .await
+        };
+        // The envelopes that do not parse go first and the cursors last: a purge cut
+        // short walks the chain from the cursor again to find them.
+        delete(&held.unreadable).await?;
+        crate::envelopes::discard(config, &lease, held.envelopes).await?;
+        delete(&held.cursors).await?;
         // The identity is rebuilt without the source's principal snapshot.
         commit::commit_one(config, false, &lease, Vec::new(), &mut Default::default()).await?;
         mark(config, &lease, source, true).await?;

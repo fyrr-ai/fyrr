@@ -188,7 +188,7 @@ impl CursorLease {
                 .as_ref()
                 .is_none_or(|lease| lease.expires_at == chrono::DateTime::UNIX_EPOCH)
         {
-            crate::commit::resolved(config, &head)
+            crate::commit::taken(config, &head)
                 .await?
                 .watermark(source, kind)
                 .is_none()

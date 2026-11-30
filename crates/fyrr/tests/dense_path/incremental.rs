@@ -444,9 +444,8 @@ pub(super) async fn source_roots(config: &Path, source: &str) -> Vec<String> {
 }
 pub(super) async fn envelopes(config: &Path) -> Vec<(object_store::path::Path, PreparedEnvelope)> {
     let loaded = fyrr_core::config::load(config).unwrap();
-    let (head, _) = publication(config).await;
     let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let (paths, _) = fyrr_writer::commit::envelope_paths(&loaded.config, &head)
+    let paths = fyrr_writer::commit::envelope_paths(&loaded.config)
         .await
         .unwrap();
     let mut out = Vec::new();
@@ -1747,13 +1746,7 @@ async fn rejected_authorization(kind: SyncKind) {
         &["incremental", "--kind", "permissions", "--kind", "members"],
     );
     publish(&commit);
-    let (head, _) = publication(&worker).await;
-    assert!(
-        fyrr_writer::commit::resolved(&loaded.config, &head)
-            .await
-            .unwrap()
-            .rejected(&rejected_id)
-    );
+    assert_eq!(resolved(&commit, &rejected_id).await, (false, true));
     let batch = rows(&worker).await;
     assert!(
         fyrr_writer::apply::strings(&batch, "source_revision")
@@ -1890,13 +1883,13 @@ async fn rejected_authorization(kind: SyncKind) {
             }
     }));
     publish(&commit);
-    let resolved = fyrr_writer::commit::resolved(&loaded.config, &publication(&worker).await.0)
-        .await
-        .unwrap();
-    assert!(
-        partial_ids.iter().all(|id| resolved.applied(id)),
-        "{kind:?}: partial replacement must be durably applied"
-    );
+    for id in &partial_ids {
+        assert_eq!(
+            resolved(&commit, id).await,
+            (true, false),
+            "{kind:?}: partial replacement must be durably applied"
+        );
+    }
     // A later drain must still refuse the affected content, while publishing another source.
     std::fs::write(root.join("sources/0.txt"), "fixture document 3").unwrap();
     worker_sync(&worker, &["allowed", "--kind", "content"]);
@@ -2014,11 +2007,8 @@ async fn rejected_authorization(kind: SyncKind) {
         .await
         .unwrap();
     publish(&commit);
-    let resolved = fyrr_writer::commit::resolved(&loaded.config, &publication(&worker).await.0)
-        .await
-        .unwrap();
     // No cursor confirmed it: it is neither applied nor rejected, and inert.
-    assert!(!resolved.applied(&late.envelope_id) && !resolved.rejected(&late.envelope_id));
+    assert_eq!(resolved(&commit, &late.envelope_id).await, (false, false));
     let denied = super::tools::Mcp::open(&worker)
         .call("fetch", json!({"source_id":"incremental","root_id":"a"}));
     assert_eq!(denied["structuredContent"]["documents"], json!([]));
@@ -2335,10 +2325,9 @@ async fn incremental_delta_genesis_undeclared_row_rejected_on_storage() {
         .await
         .unwrap()
         .unwrap();
-    let paths = fyrr_writer::commit::envelope_paths(&loaded.config, &head)
+    let paths = fyrr_writer::commit::envelope_paths(&loaded.config)
         .await
-        .unwrap()
-        .0;
+        .unwrap();
     for path in paths {
         let mut envelope: PreparedEnvelope =
             fyrr_reader::storage::read_contract(store.as_ref(), &path)
@@ -2485,17 +2474,32 @@ async fn put_envelope_of(
     envelope
 }
 
-/// Whether the committer applied or rejected `id`.
+/// Whether the committer applied or rejected `id`: a kept publication lists what it
+/// applied, and what is taken and has a marker is rejected. A dead one is neither.
 async fn resolved(config: &Path, id: &str) -> (bool, bool) {
+    use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let head = fyrr_reader::storage::optional_head(&loaded.config)
         .await
         .unwrap()
         .unwrap();
-    let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
-        .await
-        .unwrap();
-    (resolved.applied(id), resolved.rejected(id))
+    let manifest = head
+        .content
+        .as_ref()
+        .map(|content| content.manifest.clone());
+    let chain = fyrr_reader::storage::manifest_chain(store.clone(), ns.clone(), manifest);
+    let manifests: Vec<_> = chain.try_collect().await.unwrap();
+    let listed = |m: &ContentManifest| m.envelope_ids.iter().any(|listed| listed == id);
+    if manifests.iter().any(listed) {
+        return (true, false);
+    }
+    let taken = fyrr_writer::commit::taken(&loaded.config, &head).await;
+    let marker = ns.join("rejections").join(format!("{id}.json"));
+    (
+        false,
+        taken.unwrap().contains(id) && store.head(&marker).await.is_ok(),
+    )
 }
 
 /// A permission read is published whole or not at all: one that fails on a
@@ -5155,7 +5159,7 @@ async fn assert_prefixes(config: &Path) {
         .await
         .unwrap()
         .unwrap();
-    let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
+    let served = fyrr_writer::commit::taken(&loaded.config, &head)
         .await
         .unwrap();
     let waiting: BTreeSet<_> = fyrr_writer::commit::pending(&loaded.config, &head)
@@ -5176,7 +5180,7 @@ async fn assert_prefixes(config: &Path) {
     manifests.reverse();
     // At most two open rejections of a chain, with a position each.
     let mut open = std::collections::BTreeMap::new();
-    for id in resolved.open_rejections() {
+    for id in &served.open_rejections {
         let at = fyrr_core::envelope::chain_position(id).unwrap();
         *open.entry((at.source_id, at.kind)).or_insert(0) += 1;
     }
@@ -5206,7 +5210,7 @@ async fn assert_prefixes(config: &Path) {
                 (at.source_id, at.kind),
                 (cursor.source_id.as_str(), cursor.kind)
             );
-            let taken = resolved.contains(&id);
+            let taken = served.contains(&id);
             assert!(taken || above, "{id} waits below one that is taken");
             above = !taken;
             let first = manifests.iter().position(|manifest| {
@@ -5222,22 +5226,30 @@ async fn assert_prefixes(config: &Path) {
                 "{id} is applied by {applied:?}, at the watermark of {first:?}"
             );
             assert_eq!(taken, !waiting.contains(&id), "{id} is taken, or waits");
-            // The head before the first content, and the manifest that followed it,
-            // name of the rejections of a chain the newest, and all before it are
-            // at or below that.
-            let genesis = first.is_none_or(|n| manifests[n].previous_publication_id.is_none());
-            let named = resolved.rejected(&id)
-                || genesis
-                    && resolved.rejected_ids().any(|id| {
-                        let end = fyrr_core::envelope::chain_position(id);
-                        end.is_some_and(|end| {
-                            (end.source_id, end.kind) == (at.source_id, at.kind)
-                                && end.sequence > at.sequence
-                        })
-                    });
+            // The publication that took it, the head before the first one, names the
+            // rejections of the chain that it left open, or a newer read it applied.
+            let at_position = |id: &String| {
+                let other = fyrr_core::envelope::chain_position(id)?;
+                ((other.source_id, other.kind) == (at.source_id, at.kind))
+                    .then_some((other.rejection_generation, other.sequence))
+            };
+            let here = (at.rejection_generation, at.sequence);
+            let (open, newer): (&[String], &[String]) = match first {
+                Some(n) => (&manifests[n].open_rejections, &manifests[n].envelope_ids),
+                None => (&head.rejected_envelope_ids, &[]),
+            };
+            let open: Vec<_> = open.iter().filter_map(at_position).collect();
+            let named = open.iter().any(|(generation, _)| *generation > here.0)
+                || open.iter().min() <= Some(&here) && Some(&here) <= open.iter().max()
+                || newer
+                    .iter()
+                    .filter_map(at_position)
+                    .any(|other| other.0 > here.0);
+            // What was taken before the kept history is not told.
+            let cut = first == Some(0) && manifests[0].previous_publication_id.is_some();
             let marker = ns.clone().join("rejections").join(format!("{id}.json"));
             assert!(
-                !taken || resolved.applied(&id) || named && store.head(&marker).await.is_ok(),
+                !taken || cut || !applied.is_empty() || named && store.head(&marker).await.is_ok(),
                 "{id} is neither applied nor refused"
             );
             // Cleanup deletes the links that are taken, the oldest first.
@@ -5954,10 +5966,10 @@ async fn refused_links_cost(beside: Beside, budget: [[(usize, usize); 3]; 4]) {
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_refused_links_cost_no_envelope_read_on_storage() {
     let budget = [
-        [(64, 0), (15, 0), (65, 0)],
-        [(64, 0), (15, 0), (67, 1)],
-        [(64, 0), (15, 0), (77, 6)],
-        [(64, 0), (15, 0), (89, 12)],
+        [(63, 0), (14, 0), (65, 0)],
+        [(63, 0), (14, 0), (67, 1)],
+        [(63, 0), (14, 0), (77, 6)],
+        [(63, 0), (14, 0), (89, 12)],
     ];
     refused_links_cost(Beside::Nothing, budget).await;
 }
@@ -5968,10 +5980,10 @@ async fn incremental_refused_links_cost_no_envelope_read_on_storage() {
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_refused_links_cost_no_envelope_read_beside_a_dead_worker_on_storage() {
     let budget = [
-        [(66, 0), (18, 0), (66, 0)],
-        [(64, 0), (15, 0), (68, 1)],
-        [(64, 0), (15, 0), (78, 6)],
-        [(64, 0), (15, 0), (90, 12)],
+        [(65, 0), (17, 0), (66, 0)],
+        [(63, 0), (14, 0), (68, 1)],
+        [(63, 0), (14, 0), (78, 6)],
+        [(63, 0), (14, 0), (90, 12)],
     ];
     refused_links_cost(Beside::Unconfirmed, budget).await;
 }
@@ -5980,10 +5992,10 @@ async fn incremental_refused_links_cost_no_envelope_read_beside_a_dead_worker_on
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_refused_links_cost_no_envelope_read_beside_an_unreadable_one_on_storage() {
     let budget = [
-        [(84, 0), (23, 0), (69, 0)],
-        [(84, 0), (23, 0), (71, 1)],
-        [(84, 0), (23, 0), (81, 6)],
-        [(84, 0), (23, 0), (93, 12)],
+        [(83, 0), (22, 0), (69, 0)],
+        [(83, 0), (22, 0), (71, 1)],
+        [(83, 0), (22, 0), (81, 6)],
+        [(83, 0), (22, 0), (93, 12)],
     ];
     refused_links_cost(Beside::Unreadable, budget).await;
 }
@@ -6214,10 +6226,9 @@ async fn incremental_refused_links_survive_a_lost_cursor_and_cleanup_on_storage(
             .args(["writer", "commit", "--receipt", id])
             .output()
             .unwrap();
-        assert!(
-            !receipt.status.success()
-                && String::from_utf8_lossy(&receipt.stderr).contains("receipt_unpublished")
-        );
+        // Those before the kept history are expired.
+        let stderr = String::from_utf8_lossy(&receipt.stderr);
+        assert!(stderr.contains("receipt_unpublished") || stderr.contains("receipt_expired"));
     }
 }
 
@@ -6870,10 +6881,10 @@ impl Run {
                     .await
                     .unwrap()
                     .unwrap();
-                let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
+                let taken = fyrr_writer::commit::taken(&loaded.config, &head)
                     .await
                     .unwrap();
-                if resolved.contains(&last.id) {
+                if taken.contains(&last.id) {
                     self.trace
                         .push("crash_after_rejection (already resolved)".into());
                     return;
@@ -7422,9 +7433,6 @@ impl Run {
                 .map(|end| end.id.clone()),
             None => None,
         };
-        let resolved_ids = fyrr_writer::commit::resolved(&loaded.config, &head)
-            .await
-            .unwrap();
         let mut next = cursor.last.map(|last| last.id);
         while let Some(id) = next.take() {
             if applied.as_ref() == Some(&id) {
@@ -7474,42 +7482,6 @@ impl Run {
                 .unwrap_or_else(|_| panic!("the {} link {id} is not in the log", kind.as_str()));
                 next = link.previous;
             }
-        }
-        let listed: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(
-            object_store::ObjectStore::list(store.as_ref(), Some(&ns.clone().join("envelopes"))),
-        )
-        .await
-        .unwrap();
-        // What the evidence records as applied, before a rejection takes an
-        // envelope out of what `resolved` calls applied.
-        let mut recorded = std::collections::BTreeSet::new();
-        if head.content.is_some() {
-            let evidence = publication(&self.commit).await.1.envelope_evidence;
-            let checkpoint: fyrr_core::publication::EnvelopeCheckpoint = fyrr_core::parse_contract(
-                &store
-                    .get(&object_store::path::Path::from(format!(
-                        "{ns}/{}",
-                        evidence.checkpoint.object
-                    )))
-                    .await
-                    .unwrap()
-                    .bytes()
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            recorded.extend(checkpoint.applied_envelope_ids);
-            recorded.extend(evidence.applied_since);
-        }
-        for object in listed {
-            let envelope: PreparedEnvelope =
-                fyrr_reader::storage::read_contract(store.as_ref(), &object.location)
-                    .await
-                    .unwrap();
-            let both = envelope.kind.is_authorization()
-                && resolved_ids.rejected(&envelope.envelope_id)
-                && recorded.contains(&envelope.envelope_id);
-            assert!(!both, "{} is applied and rejected", envelope.envelope_id);
         }
         // No link of any chain was resolved before an older one.
         assert_prefixes(&self.commit).await;
@@ -7881,11 +7853,11 @@ async fn incremental_a_lost_content_cursor_after_a_rejection_reads_from_the_star
     publish(&commit);
     let (head, _) = publication(&commit).await;
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
+    let taken = fyrr_writer::commit::taken(&loaded.config, &head)
         .await
         .unwrap();
     assert!(
-        !resolved.open_rejections().is_empty(),
+        !taken.open_rejections.is_empty(),
         "the read of r2 is rejected as expired"
     );
     lose_content_cursor(&worker).await;
@@ -8162,8 +8134,14 @@ async fn incremental_a_listing_is_rejected_whole_when_one_of_its_parts_is_on_sto
 }
 
 /// Reads a listing of the parts `a`, then `rest`, the last of them complete; its
-/// worker puts `rest` only after `meanwhile`.
-async fn list_late(worker: &Path, root: &Path, rest: &[Vec<&str>], meanwhile: impl AsyncFnOnce()) {
+/// worker puts those after the first `landed` only after `meanwhile`.
+async fn list_late(
+    worker: &Path,
+    root: &Path,
+    rest: &[Vec<&str>],
+    landed: usize,
+    meanwhile: impl AsyncFnOnce(),
+) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let mut listing = vec![json!({"last":false,"complete":false,"roots":["a"]})];
     for (at, roots) in rest.iter().enumerate() {
@@ -8176,7 +8154,7 @@ async fn list_late(worker: &Path, root: &Path, rest: &[Vec<&str>], meanwhile: im
         !after
             && request.starts_with("PUT ")
             && request.contains("/envelopes/")
-            && puts.fetch_add(1, Ordering::SeqCst) == 1
+            && puts.fetch_add(1, Ordering::SeqCst) == landed
     });
     let (proxy, guard) = super::corrections::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
@@ -8191,7 +8169,7 @@ async fn list_late(worker: &Path, root: &Path, rest: &[Vec<&str>], meanwhile: im
         .spawn()
         .unwrap();
     gate.entered();
-    assert_eq!(listing_envelopes(worker).await.len(), 1);
+    assert_eq!(listing_envelopes(worker).await.len(), landed);
     meanwhile().await;
     gate.release();
     let output = late.wait_with_output().unwrap();
@@ -8209,7 +8187,7 @@ async fn list_late(worker: &Path, root: &Path, rest: &[Vec<&str>], meanwhile: im
 async fn late_listing_part(replaced: bool) {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    list_late(&worker, &root, &[vec![]], async || {
+    list_late(&worker, &root, &[vec![]], 1, async || {
         let first = listing_envelopes(&worker).await.remove(0).1.envelope_id;
         age(&worker, &first, 4).await;
         publish(&commit);
@@ -8378,20 +8356,23 @@ async fn incremental_a_late_part_of_a_begun_listing_is_finished_on_storage() {
             &worker,
             &root,
             &[vec!["x", "y"], vec!["x", "y"]],
+            2,
             async || {
                 publish(&commit);
             },
         )
         .await;
         let parts = listing_envelopes(&worker).await;
-        assert_eq!(
-            resolved(&commit, &parts[0].1.envelope_id).await,
-            (true, false)
-        );
+        for (_, part) in &parts[..2] {
+            assert_eq!(resolved(&commit, &part.envelope_id).await, (true, false));
+        }
         if aged {
-            for (_, part) in &parts[1..] {
+            // Cleanup keeps the parts that are taken, which the last one needs.
+            for (_, part) in &parts {
                 age(&worker, &part.envelope_id, 4).await;
             }
+            command(&commit, &["writer", "maintain"]);
+            command(&commit, &["writer", "maintain"]);
         } else {
             one_row_groups(&commit);
         }

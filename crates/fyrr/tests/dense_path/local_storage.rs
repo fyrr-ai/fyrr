@@ -307,40 +307,11 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
         .1;
     let mut cleaned_replay = None;
     let mut latest_applied = None;
-    // Every receipt of the template's chain: its checkpoint, the few ids since
-    // and its own envelopes. The later checkpoints of this history carry them on.
-    let mut applied: std::collections::BTreeSet<String> = template
-        .envelope_ids
-        .iter()
-        .chain(&template.envelope_evidence.applied_since)
-        .cloned()
-        .collect();
-    let template_checkpoint: fyrr_core::publication::EnvelopeCheckpoint =
-        fyrr_core::parse_contract(
-            &store
-                .get(&object_store::path::Path::from(format!(
-                    "{namespace}/{}",
-                    template.envelope_evidence.checkpoint.object
-                )))
-                .await
-                .unwrap()
-                .bytes()
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-    applied.extend(template_checkpoint.applied_envelope_ids);
-    let rejected = template_checkpoint.rejected_envelope_ids;
     let mut previous = template.publication_id.clone();
     // Valid immutable history, without thousands of unnecessary native writes.
-    // Lifetime receipt evidence exceeds the former aggregate 65,536-entry cap.
-    // The invariant is the aggregate receipt count, not publication depth.
-    // Four individually valid manifests remain below the former 65,536-ID
-    // limit, but their 70,400 distinct IDs cross it together. Keep all 33,000
-    // real envelope objects to cross the 32,768 active-object boundary too.
+    // Keep 33,000 real envelope objects, to cross the 32,768 active-object boundary.
     const PUBLICATIONS: u64 = 4;
-    const RECEIPTS_PER_PUBLICATION: u64 = 17_600;
-    const { assert!(PUBLICATIONS * RECEIPTS_PER_PUBLICATION > 65_536) };
+    const RECEIPTS_PER_PUBLICATION: u64 = 8_250;
     let mut seed = Vec::with_capacity(33_000 + PUBLICATIONS as usize);
     for offset in 1..=PUBLICATIONS {
         let mut manifest = template.clone();
@@ -362,21 +333,19 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
             );
             envelope.created_at = fyrr_core::clock::now() - chrono::Duration::days(4);
             envelope.validate().unwrap();
-            if (offset - 1) * RECEIPTS_PER_PUBLICATION + id < 33_000 {
-                let path = namespace
-                    .clone()
-                    .join("envelopes")
-                    .join(format!("{}.json", envelope.envelope_id));
-                seed.push((path.clone(), write_contract(&envelope)));
-                if cleaned_replay.is_none() {
-                    cleaned_replay = Some((
-                        path.clone(),
-                        envelope.clone(),
-                        manifest.publication_id.clone(),
-                    ));
-                }
-                latest_applied = Some(path);
+            let path = namespace
+                .clone()
+                .join("envelopes")
+                .join(format!("{}.json", envelope.envelope_id));
+            seed.push((path.clone(), write_contract(&envelope)));
+            if cleaned_replay.is_none() {
+                cleaned_replay = Some((
+                    path.clone(),
+                    envelope.clone(),
+                    manifest.publication_id.clone(),
+                ));
             }
+            latest_applied = Some(path);
             manifest
                 .chains
                 .entry(envelope.source_id)
@@ -390,30 +359,6 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
                 );
             manifest.envelope_ids.push(envelope.envelope_id);
         }
-        // The evidence of this publication: one checkpoint of every receipt up
-        // to it, the way a long history leaves it.
-        applied.extend(manifest.envelope_ids.iter().cloned());
-        let checkpoint = write_contract(&fyrr_core::publication::EnvelopeCheckpoint {
-            schema_version:
-                <fyrr_core::publication::EnvelopeCheckpoint as fyrr_core::Contract>::VERSION,
-            namespace: manifest.namespace.clone(),
-            applied_envelope_ids: applied.iter().cloned().collect(),
-            rejected_envelope_ids: rejected.clone(),
-        });
-        let object = format!("evidence/generation-{}.json", 1_000_000 + offset);
-        manifest.envelope_evidence = fyrr_core::publication::EnvelopeEvidence {
-            checkpoint: fyrr_core::publication::GenerationPointer {
-                generation: 1_000_000 + offset,
-                object: object.clone(),
-                digest: fyrr_core::limits::digest(&checkpoint),
-            },
-            applied_since: Vec::new(),
-            rejected_since: Vec::new(),
-        };
-        seed.push((
-            object_store::path::Path::from(format!("{namespace}/{object}")),
-            checkpoint,
-        ));
         manifest.validate().unwrap();
         seed.push((
             object_store::path::Path::from(format!(
@@ -428,7 +373,7 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
         pointer.manifest = format!("publications/{previous}.json");
         pointer.sequence = manifest.sequence;
     }
-    assert_eq!(seed.len(), 33_000 + 2 * PUBLICATIONS as usize);
+    assert_eq!(seed.len(), 33_000 + PUBLICATIONS as usize);
     fyrr_reader::storage::test_store::seed_local_fixture(&loaded.config, seed).unwrap();
     store
         .put(&namespace.join("head.json"), write_contract(&head).into())

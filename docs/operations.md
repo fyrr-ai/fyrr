@@ -119,9 +119,9 @@ Published versions are kept for `writer.purge_window` (one day) and at least
 one hour after they stop serving. `fyrr writer
 maintain` runs in lease-held steps: it publishes pending permission changes,
 removes unreadable rows, compacts fragments, updates indexes and deletes
-retired versions, applied envelopes, the publication manifests and
-checkpoints that only older versions named, and the member, container grant
-and directory objects that no head of the last hour names.
+retired versions, old envelopes, the publication manifests that only older
+versions named, and the member, container grant and directory objects that no
+head of the last hour names.
 `fyrr writer serve` runs it when
 the served version has a vector index with more than 64 segments and two neighbors that fit one merge step (see `writer.maintenance.step_max_duration`), or, at most once
 an hour, has fragments with deletions or has gone
@@ -145,9 +145,8 @@ content.
 A sync worker keeps a disposable SQLite index per command. Provide a
 writable `TMPDIR` or writable mirror parent; there is no working-directory
 fallback. Scratch or disk failures report `restore_working_space_exhausted`.
-Cleanup preserves pending work, the newest envelope of each source and kind, the
-rejected envelopes that a replacement starts from (`open_rejections`) and
-receipts. Repeat commands for further cleanup.
+Cleanup preserves pending work and the envelope at the watermark of each source and
+kind. Repeat commands for further cleanup.
 
 ## Restore
 
@@ -378,11 +377,11 @@ An envelope in the log that does not parse (corrupted or truncated on
 storage) blocks only the source whose chain names it, a members envelope
 included: the committer and `fyrr writer status` walk every chain then, the walk that reaches it reports its
 source in `blocked_sources`, and the other sources go on, as long as their
-cursors are there: one that does not exist yet or is lost cannot be made while
-the log holds an unreadable envelope of any source, so the first content,
-permissions or members read of another source fails with `publication_invalid`
-until the envelope is put back or purged. A first listing fails the same way only once a publication applied one
-of its source or while the namespace lease is held. The committer logs
+cursors are there: a cursor that is lost cannot be made while the log holds an
+unreadable envelope of its source and kind, as their IDs state it, so that read fails
+with `publication_invalid` until the envelope is put back or purged. A listing fails
+the same way only once a publication took one of its source or while the namespace
+lease is held. The committer logs
 `telemetry envelope=unreadable id=ID`, and the worker of that source fails,
 except at a members read or a listing, until the envelope is put back or the
 source is purged; a purge deletes the unreadable envelopes that the source's
@@ -435,16 +434,15 @@ first lease. What the older build does with each document of a newer minor:
 | The published API keys | `writer keys`, also for a newer major. Damaged keys are replaced. |
 | A directory snapshot, a snapshot of container grants, a stored credential | A snapshot: `commit`, a directory pull and SCIM, for the next identity is built from it. A credential: `writer credential`. |
 
-SCIM answers all of it with `503` and no code. The envelope checkpoint and `history-cut.json` carry the version of the serving head.
+SCIM answers all of it with `503` and no code. `history-cut.json` carries the version of the serving head.
 Commands that write nothing, such as `writer status`, go on.
 
 **Not promised**: what one writer keeps for itself in its namespace. Any
 release may change it, and nothing else should read it:
 
-- envelopes, the stored cursors of connectors, rejection markers and envelope
-  checkpoints;
+- envelopes, the stored cursors of connectors and rejection markers;
 - the fields of a content manifest that record which envelopes were taken or
-  refused (its evidence), such as `envelope_evidence`;
+  refused, such as `chains` and `open_rejections`;
 - the `inputs` of an identity artifact, from which the writer builds the next one:
   readers do not look at them, and the digest of the artifact in the serving head
   tells whether it is damaged;

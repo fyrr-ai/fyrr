@@ -7,12 +7,11 @@ use fyrr_core::connector::CursorState;
 
 /// What a copy writes before its head exists. Whatever else lies under the
 /// destination's prefix, a deletion's fence included, is not its debris.
-const DEBRIS: [&str; 6] = [
+const DEBRIS: [&str; 5] = [
     "dataset.lance/",
     "identity/",
     "policy/",
     "publications/",
-    "evidence/",
     "cursors/",
 ];
 

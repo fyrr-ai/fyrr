@@ -9,6 +9,17 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Breaking: the receipt sets are gone: `envelope_evidence` of content manifests, the
+  `envelope-checkpoint` contract and the objects under `evidence/`. The watermarks of
+  the served manifest tell what is taken. `fyrr writer commit --receipt` of an envelope
+  that the oldest kept publication or one before it took, and no kept one applied,
+  fails with `receipt_expired`, in place of a receipt without a publication. A purge of
+  a source deletes, with its envelopes, the data files of theirs that no kept version
+  names. Cleanup keeps the envelope at the
+  watermark of a source and kind, no complete read besides. A sync reads no envelope
+  that is taken, and a first read of a source none of another source twice.
+  What an unreleased build left under `evidence/` stays until the namespace is
+  deleted.
 - **Breaking:** a `list_filters` that matches more readable rows than
   `reader.filter_count_max_rows` fails with the new code `scan_limit_exceeded`, which is
   not retryable, instead of `busy`; so does an `aggregate`, over HTTP with `400` and no
@@ -243,12 +254,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   says. A required member that is `null` is still refused.
 - Each stored contract has one major, whatever a document holds. v0.2.0
   writes and reads content manifest 6.0, policy artifact 5.0, prepared
-  envelope and envelope rejection 6.0, and serving head, envelope checkpoint
-  and history cut 4.1. The majors that the older entries below name for plain
+  envelope and envelope rejection 6.0, and serving head and
+  history cut 4.1. The majors that the older entries below name for plain
   documents (manifest 4.1 and 5.0, policy 3.1 and 4.0, envelope 5.0) are no longer
   read: this build refuses any other major, an older one before it reads the
-  document. A manifest always carries `stats` and
-  `envelope_evidence`, so the namespace report always has `rows`,
+  document. A manifest always carries `stats`, so the namespace report always has `rows`,
   `logical_bytes` and `first_published_at`, never `null`. A connector batch must have
   `sections[].vector` (a contract 1.3 batch without it is refused). A
   namespace of any earlier build is refused, so recreate it.
@@ -827,10 +837,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   answer can therefore take longer. A small file that does not fit the
   mirror is still read in pages.
 - An idle `writer serve` no longer reads the whole publication history at
-  every committer tick. The committer remembers the evidence of the
-  publications it has read and reads only newer ones, and it lists and
-  reads the retained envelopes only when the history records a rejection
-  or the served manifest has a cursor rewind. With five publications, eight idle ticks made 152 storage
+  every committer tick. With five publications, eight idle ticks made 152 storage
   requests instead of 472, and the manifest reads per tick no longer grow
   with the history.
 - Building a subject's admission no longer reads the `source_id` column of
@@ -1037,17 +1044,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `fyrr reader search` accepts a query that starts with `-`, such as an issue
   title; put `--` before a query that is exactly an option name.
 - A sync worker no longer reads every publication manifest the namespace ever
-  wrote. Each publication records which envelopes its chain committed or
-  rejected: an `envelope-checkpoint` object plus the few ids since
-  (`envelope_evidence` in the content manifest, both additive), so the newest
-  manifest and one checkpoint are enough. The first publication after the
-  upgrade still walks the older chain once. `fyrr writer maintain` deletes
-  checkpoints that no retained manifest names.
-- `fyrr writer maintain` deletes the publication manifests and envelope
-  checkpoints that no publication inside `writer.purge_window` names, so
-  these no longer grow with the number of commits. `fyrr writer commit
-  --receipt` still tells that an envelope of the deleted part was applied,
-  without its publication (`publication_id` is null). The oldest manifest it
+  wrote: the newest one is enough.
+- `fyrr writer maintain` deletes the publication manifests outside
+  `writer.purge_window`, so these no longer grow with the number of commits. The oldest manifest it
   keeps is recorded first in the `history-cut` object (additive to the
   unreleased 4.0 publication contract); a walk of the history ends there, and
   a manifest missing anywhere else is `publication_invalid`.

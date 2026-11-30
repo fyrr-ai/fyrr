@@ -809,8 +809,7 @@ their vectors, also those of the vector attributes with `from`, makes 0 embeddin
 that is created. The committer looks at a namespace besides the configured one
 only while a request for it waits for its publication, so the namespaces that a
 process has written cost an idle process nothing; the configured namespace is
-looked at on every coalescing period. The writer keeps the history
-evidence of the 16 namespaces it published to most recently.
+looked at on every coalescing period.
 
 The process that takes a request publishes it. The requests for a namespace that
 wait at once share one publication, in the order they came to the committer, up

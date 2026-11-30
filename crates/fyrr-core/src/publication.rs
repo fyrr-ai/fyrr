@@ -21,7 +21,7 @@ use crate::envelope::{ChunkProfileIdentity, EmbeddingIdentity, FileRef, chain_po
 use crate::limits::{check_digest, check_id};
 use crate::version::{Contract, SchemaVersion};
 
-/// The version of the serving head, the envelope checkpoint and the history cut.
+/// The version of the serving head and the history cut.
 pub const PUBLICATION_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 1);
 /// The version of the content manifest.
 pub const MANIFEST_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
@@ -305,9 +305,6 @@ pub struct ContentManifest {
     /// The incarnation of the namespace that published this version, copied
     /// from the serving head.
     pub incarnation: String,
-    /// Which envelopes this publication and every older one committed or
-    /// rejected, so that the newest manifest is enough to tell.
-    pub envelope_evidence: EnvelopeEvidence,
     /// What the version holds.
     pub stats: PublicationStats,
     /// The watermark of each source and kind.
@@ -334,39 +331,6 @@ pub struct PublicationStats {
     /// When the namespace's first content publication was committed, carried
     /// forward by every later one.
     pub first_published_at: DateTime<Utc>,
-}
-
-/// The envelope outcomes of a publication chain up to one manifest: an
-/// immutable checkpoint of the older ones, and the few since.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct EnvelopeEvidence {
-    /// The [`EnvelopeCheckpoint`] of an older publication.
-    pub checkpoint: GenerationPointer,
-    /// Envelopes committed after the checkpoint, this publication's included.
-    pub applied_since: Vec<String>,
-    /// Envelopes rejected after the checkpoint, this publication's included.
-    pub rejected_since: Vec<String>,
-}
-
-/// Every envelope a publication chain committed or rejected, up to one
-/// publication. The committer rewrites it now and then, so the manifests
-/// never carry more than a few ids.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct EnvelopeCheckpoint {
-    pub schema_version: SchemaVersion,
-    pub namespace: String,
-    pub applied_envelope_ids: Vec<String>,
-    pub rejected_envelope_ids: Vec<String>,
-}
-
-impl Contract for EnvelopeCheckpoint {
-    const NAME: &'static str = "envelope-checkpoint";
-    const VERSION: SchemaVersion = PUBLICATION_CONTRACT_VERSION;
-    fn validate(&self) -> Result<(), String> {
-        check_id("namespace", &self.namespace)?;
-        check_unique("applied_envelope_ids", &self.applied_envelope_ids)?;
-        check_unique("rejected_envelope_ids", &self.rejected_envelope_ids)
-    }
 }
 
 /// Where `writer maintain` cut the publication chain: the manifests before
@@ -529,14 +493,6 @@ impl Contract for ContentManifest {
         if !self.envelope_ids.iter().all(|id| seen.insert(id)) {
             return Err("envelope_ids has duplicates".into());
         }
-        check_unique(
-            "envelope_evidence.applied_since",
-            &self.envelope_evidence.applied_since,
-        )?;
-        check_unique(
-            "envelope_evidence.rejected_since",
-            &self.envelope_evidence.rejected_since,
-        )?;
         for (source, kinds) in &self.chains {
             for (kind, end) in kinds {
                 if chain_position(&end.id).is_none_or(|at| {

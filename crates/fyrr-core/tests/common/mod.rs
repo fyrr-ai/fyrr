@@ -77,7 +77,6 @@ macro_rules! for_each_contract {
             $check::<fyrr_core::publication::ContentManifest>(),
             $check::<fyrr_core::publication::ServingHead>(),
             $check::<fyrr_core::publication::PolicyArtifact>(),
-            $check::<fyrr_core::publication::EnvelopeCheckpoint>(),
             $check::<fyrr_core::publication::HistoryCut>(),
             $check::<fyrr_core::identity::IdentityArtifact>(),
             $check::<fyrr_core::identity::ApiKeysArtifact>(),
