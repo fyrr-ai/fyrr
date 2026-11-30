@@ -531,10 +531,8 @@ export type ElementType = "string" | "int" | "float" | "bool" | "datetime" | "ui
 export interface NamespaceSettings {
   embedding: EmbeddingIdentity;
   rerank?: RerankSettings | null;
-  /** Candidate depths, fusion weight and batched output bounds. */
+  /** Fusion weight and output bounds. */
   retrieval: RetrievalConfig;
-  /** Document slots: fusion first, then further unique dense and lexical hits. */
-  composition: Composition;
   /** Token positions in the `searchable_text` index; a `phrase` condition needs them. */
   fts_positions: boolean;
   /**
@@ -607,7 +605,6 @@ export interface EmbeddingIdentity {
 /** Vector-affecting settings recorded with a publication's model/dimensions. */
 export interface EmbeddingSettings {
   api_style: EmbeddingApiStyle;
-  prefix: string;
   roles: EmbeddingRoles;
   send_dimensions: boolean;
 }
@@ -650,43 +647,11 @@ export interface RerankSettings {
 
 /** Retrieval policy bound into each publication's ranking identity. */
 export interface RetrievalConfig {
-  /**
-   * Float16 candidate refinement. Unset, it starts at four times the dense
-   * lane depth and, with one-bit codes, grows with the rows the probes inspect.
-   */
-  rescore_depth?: RescoreDepth | null;
   dense_weight: number;
-  dense_candidates: number | bigint;
-  lexical_candidates: number | bigint;
-  /** Soft cap per composition bucket; zero disables it. */
+  /** Soft cap of documents per source; zero disables it. */
   source_cap: number | bigint;
   /** Total unique documents in a multi-query response. */
   max_documents: number | bigint;
-}
-
-export interface RescoreDepthFixed {
-  mode: "fixed";
-  candidates: number | bigint;
-}
-
-/**
- * Expand when the exact distance gap, in the units of the namespace's
- * metric, at the retained boundary is small.
- */
-export interface RescoreDepthAdaptive {
-  mode: "adaptive";
-  min_candidates: number | bigint;
-  max_candidates: number | bigint;
-  min_gap: number;
-}
-
-export type RescoreDepth = RescoreDepthFixed | RescoreDepthAdaptive;
-
-/** Operator composition; its values are bound into the retrieval policy identity. */
-export interface Composition {
-  fusion: number | bigint;
-  dense: number | bigint;
-  lexical: number | bigint;
 }
 
 /**

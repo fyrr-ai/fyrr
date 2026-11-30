@@ -405,7 +405,7 @@ an array next to another attribute is `invalid_argument` until a newer Lance
 allows it.
 
 A known limit of an array: the text lane fetches at most about 20 elements for
-each of its `lexical_candidates` (41 for 2, 4,096 for 200), and a row appears
+each of its 200 candidates (4,096 in all), and a row appears
 once for each element that matches. A document with more matching elements than
 that fills the fetch, and the documents after it are missing from the answer
 although they belong in it. The answer reports it as `telemetry.lexical_tie_bound_hits`. Keep the elements that can match a query few,
@@ -514,14 +514,12 @@ not declared or has another type, a weight or midpoint out of range and a
 missing `origin` are `400 invalid_argument`.
 
 Boosts apply to the candidates the lanes retrieve, not to the whole namespace:
-the text lane's `namespace.retrieval.lexical_candidates` and the vector lane's
-`dense_candidates` (at least `limit`), see [tuning](tuning.md#namespaceretrieval).
+the 200 of the text lane and the 75 of the vector lane, see
+[tuning](tuning.md#namespaceretrieval).
 They are the rows the caller may read and the request's filters select, so a
 boost never reads an attribute of a document the caller cannot read. The boost
-is added to a candidate's fused score before the
-[composition](tuning.md#namespacecomposition) picks its slots, so its
-`source_cap` and slot rules still apply: a boost that adds 0 everywhere returns
-the answer a request without `boosts` returns. A document among the candidates
+is added to a candidate's fused score before the hits are picked, so
+`source_cap` still applies: a boost that adds 0 everywhere returns the answer a request without `boosts` returns. A document among the candidates
 can reach the first rank through a boost whatever its relevance rank; one
 outside them cannot. A reranker blends its score with the boosted one; with a
 reranker weight of 1 the reranker alone decides the order.
@@ -541,17 +539,15 @@ curl https://fyrr.example.com/v1/namespaces/main/query \
 
 A document holds one or more records (chunks), and the lanes rank records. By
 default a search answers with one hit per document: the record that ranks best,
-whichever lane found it. The [composition](tuning.md#namespacecomposition)
-fills its slots with the best record of each document, a document that an
-earlier slot took is skipped, and a search by vector alone keeps the first
-record of each document in the order of distance. `source_cap` counts these
+whichever lane found it. A search by vector alone keeps the first record of
+each document in the order of distance. `source_cap` counts these
 hits. The `query` route changes two things about that. Both are no argument of
 the tool: `fetch` and `/mcp` refuse them, and a request without them is
 answered exactly as before.
 
 | Member | Meaning |
 | --- | --- |
-| `group_documents` | `false` makes every record a hit of its own, so a document that matches with several records is returned with each of them. Default `true`; sending `true` changes nothing. `source_cap` and the composition's slots then count records, not documents: a source that holds many records of one document reaches its `source_cap` sooner, and the soft cap gives back the records it skipped after the others, so the answer is not strictly best first across sources. |
+| `group_documents` | `false` makes every record a hit of its own, so a document that matches with several records is returned with each of them. Default `true`; sending `true` changes nothing. `source_cap` and `limit` then count records, not documents: a source that holds many records of one document reaches its `source_cap` sooner, and the soft cap gives back the records it skipped after the others, so the answer is not strictly best first across sources. |
 | `caps` | 1–4 caps `{"attribute": ..., "max": ...}`: at most `max` hits (1–75) for each value of the attribute, taken in rank order. `author`, `project`, `source_type` and the declared `string` attributes can be capped, each once; any other name or type is `400 invalid_argument`. A hit that has no value of the attribute is not capped. The hits of every cap count together: a hit is dropped when any value of it is at its cap. |
 
 Both work for a text ranking, a vector ranking and the two fused, and for the
@@ -565,8 +561,7 @@ is the default and is never refused.
 The request's `limit` still bounds the answer. A cap is hard, unlike
 `source_cap`: a hit over it is dropped, and the next candidate takes its place,
 but there may be no next one. The caps and the records apply to the candidates
-the lanes retrieve (the text lane's `namespace.retrieval.lexical_candidates`
-and the vector lane's `dense_candidates`, at least `limit`), so an answer can be
+the lanes retrieve (200 of the text lane and 75 of the vector lane), so an answer can be
 shorter than `limit` when the candidates run out. Before a reranker reorders
 them, the caps and the records are applied to the composed candidates; the
 reranker never adds a hit. The values of a capped attribute are read only for

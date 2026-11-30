@@ -1865,7 +1865,7 @@ async fn identity_storage_writer_embedding_cache_and_failures_keep_values_privat
     });
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let bucket = std::env::var("FYRR_TEST_S3_BUCKET").unwrap();
-    let config = sandbox.input("fyrr.toml", &format!("[namespace]\nname='privacy-writer'\n[storage]\nuri='s3://{bucket}/privacy-writer-{}-{}'\nendpoint='{endpoint}'\nallow_http=true\naccess_key_id={{env='FYRR_TEST_S3_ACCESS_KEY_ID'}}\nsecret_access_key={{env='FYRR_TEST_S3_SECRET_ACCESS_KEY'}}\n[embedding]\nendpoint='{provider_endpoint}'\ndimensions=512\nsend_dimensions=true\nbatch_size=2\nmax_retries=0\ntimeout='1s'\nlocal_cache='{}'\napi_key={{env='WRITER_PRIVACY_KEY'}}\nspend={{limit_microusd=100,max_call_microusd=10}}\n[identity]\nhashing_key={{env='FYRR_TEST_S3_SECRET_ACCESS_KEY'}}\nencryption_key={{env='FYRR_TEST_ENCRYPTION_KEY'}}\n[[sources]]\nid='local'\ntype='local-files'\npermissions='fixed'\nreaders=['{reader}']\n[sources.scope]\npaths=['{}']\ninclude=['source.txt']\n", std::process::id(), fyrr_core::clock::now().timestamp_micros(), sandbox.output().join("writer-cache").display(), file.parent().unwrap().display()));
+    let config = sandbox.input("fyrr.toml", &format!("[namespace]\nname='privacy-writer'\n[storage]\nuri='s3://{bucket}/privacy-writer-{}-{}'\nendpoint='{endpoint}'\nallow_http=true\naccess_key_id={{env='FYRR_TEST_S3_ACCESS_KEY_ID'}}\nsecret_access_key={{env='FYRR_TEST_S3_SECRET_ACCESS_KEY'}}\n[embedding]\nendpoint='{provider_endpoint}'\ndimensions=512\nsend_dimensions=true\nbatch_size=2\ntimeout='1s'\nlocal_cache='{}'\napi_key={{env='WRITER_PRIVACY_KEY'}}\nspend={{limit_microusd=100,max_call_microusd=10}}\n[identity]\nhashing_key={{env='FYRR_TEST_S3_SECRET_ACCESS_KEY'}}\nencryption_key={{env='FYRR_TEST_ENCRYPTION_KEY'}}\n[[sources]]\nid='local'\ntype='local-files'\npermissions='fixed'\nreaders=['{reader}']\n[sources.scope]\npaths=['{}']\ninclude=['source.txt']\n", std::process::id(), fyrr_core::clock::now().timestamp_micros(), sandbox.output().join("writer-cache").display(), file.parent().unwrap().display()));
     let env = [("WRITER_PRIVACY_KEY", secret.as_str())];
     let created = sandbox.configured(&config, ["writer", "namespace", "create"], &env);
     assert_clean(&sentinels, &created, &sandbox, "writer embedding namespace");
@@ -1903,7 +1903,8 @@ async fn identity_storage_writer_embedding_cache_and_failures_keep_values_privat
         "writer failed embedding and retained local cache",
     );
     assert!(!failed.status.success());
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // The first attempt and its three retries.
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
     assert!(String::from_utf8_lossy(&failed.stdout).contains("embedding_provider_unavailable"));
     task.abort();
 }

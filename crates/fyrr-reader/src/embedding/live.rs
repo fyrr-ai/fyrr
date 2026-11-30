@@ -13,6 +13,9 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+/// Retries after the first attempt of a provider call.
+const MAX_RETRIES: u32 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Document,
@@ -86,8 +89,6 @@ impl EmbeddingClient {
     pub fn new(config: &EmbeddingConfig, pool: Option<Arc<Semaphore>>) -> Result<Self> {
         if config.batch_size == 0
             || u64::from(config.batch_size) > fyrr_core::config::BATCH_SIZE_MAX
-            || u64::from(config.max_retries) > fyrr_core::config::MAX_RETRIES_MAX
-            || config.prefix.len() > 4096
             || config.timeout.as_duration().is_zero()
         {
             return Err(EmbeddingConfigurationInvalid);
@@ -249,7 +250,7 @@ impl EmbeddingClient {
         deadline: Instant,
     ) -> Result<(u16, Vec<u8>)> {
         let mut last = EmbeddingProviderUnavailable;
-        for attempt in 0..=self.config.max_retries {
+        for attempt in 0..=MAX_RETRIES {
             if Instant::now() >= deadline {
                 return Err(EmbeddingTimeout);
             }
@@ -265,7 +266,7 @@ impl EmbeddingClient {
                 }
                 Err(code) => return Err(code),
             };
-            if attempt < self.config.max_retries {
+            if attempt < MAX_RETRIES {
                 let backoff_ms = 50 * (1u64 << attempt.min(5));
                 let jitter_ms = std::collections::hash_map::RandomState::new().hash_one(attempt)
                     % (backoff_ms / 2 + 1);
@@ -399,11 +400,7 @@ impl EmbeddingClient {
         }
         let input_bytes = texts
             .iter()
-            .map(|text| {
-                text.len()
-                    + self.config.prefix.len()
-                    + self.role(role).prefix.as_ref().map_or(0, String::len)
-            })
+            .map(|text| text.len() + self.role(role).prefix.as_ref().map_or(0, String::len))
             .sum::<usize>();
         if input_bytes > 64 * 1024 * 1024 {
             return Err(EmbeddingBatchInvalid);
@@ -420,11 +417,7 @@ impl EmbeddingClient {
     ) -> Result<Vec<Vec<f32>>> {
         let input_bytes = texts
             .iter()
-            .map(|text| {
-                text.len()
-                    + self.config.prefix.len()
-                    + self.role(role).prefix.as_ref().map_or(0, String::len)
-            })
+            .map(|text| text.len() + self.role(role).prefix.as_ref().map_or(0, String::len))
             .sum::<usize>();
         // Profile/batch limits bound this to 512 MiB + framing at the maximum
         // writer shape; queries are independently limited to sixteen vectors.

@@ -246,8 +246,6 @@ pub(crate) fn namespace_settings(
     error: &mut impl FnMut(&str, String),
 ) {
     dense_weight(namespace, error);
-    rescore_depth(namespace, error);
-    composition(namespace, error);
     namespace_ranges(namespace, error);
     if !namespace.analyzer.is_valid() {
         error(
@@ -363,53 +361,10 @@ fn embedding(config: &Config, error: &mut impl FnMut(&str, String)) {
             format!("must contain 1–{MODEL_MAX_BYTES} UTF-8 bytes"),
         );
     }
-    if config.embedding.prefix.len() as u64 > PREFIX_MAX_BYTES {
-        error(
-            "embedding.prefix",
-            format!("must contain at most {PREFIX_MAX_BYTES} UTF-8 bytes"),
-        );
-    }
-}
-
-fn rescore_depth(namespace: &PersistedSettings, error: &mut impl FnMut(&str, String)) {
-    match &namespace.retrieval.rescore_depth {
-        Some(RescoreDepth::Fixed { candidates }) if !(1..=1200).contains(candidates) => error(
-            "namespace.retrieval.rescore_depth",
-            "candidates must be in 1–1200".into(),
-        ),
-        Some(RescoreDepth::Adaptive {
-            min_candidates,
-            max_candidates,
-            min_gap,
-        }) if !(1..=1200).contains(min_candidates)
-            || !(1..=1200).contains(max_candidates)
-            || min_candidates > max_candidates
-            || !min_gap.is_finite()
-            || *min_gap < 0.0 =>
-        {
-            error(
-                "namespace.retrieval.rescore_depth",
-                "invalid adaptive bounds or gap".into(),
-            );
-        }
-        _ => {}
-    }
 }
 
 fn namespace_ranges(namespace: &PersistedSettings, error: &mut impl FnMut(&str, String)) {
     let ranges = [
-        (
-            "namespace.retrieval.dense_candidates".into(),
-            namespace.retrieval.dense_candidates as u64,
-            1,
-            RESULT_SLOTS_MAX,
-        ),
-        (
-            "namespace.retrieval.lexical_candidates".into(),
-            namespace.retrieval.lexical_candidates as u64,
-            1,
-            LEXICAL_CANDIDATES_MAX,
-        ),
         (
             "namespace.retrieval.source_cap".into(),
             namespace.retrieval.source_cap as u64,
@@ -445,12 +400,6 @@ fn namespace_ranges(namespace: &PersistedSettings, error: &mut impl FnMut(&str, 
 fn ranges(config: &Config, error: &mut impl FnMut(&str, String)) {
     let mut ranges = vec![
         (
-            "embedding.query_cache_max_bytes".into(),
-            config.embedding.query_cache_max_bytes,
-            0,
-            QUERY_CACHE_MAX_BYTES,
-        ),
-        (
             "embedding.dimensions".to_owned(),
             u64::from(config.embedding.dimensions),
             1,
@@ -461,12 +410,6 @@ fn ranges(config: &Config, error: &mut impl FnMut(&str, String)) {
             u64::from(config.embedding.batch_size),
             1,
             BATCH_SIZE_MAX,
-        ),
-        (
-            "embedding.max_retries".to_owned(),
-            u64::from(config.embedding.max_retries),
-            0,
-            MAX_RETRIES_MAX,
         ),
         (
             "identity.max_tokens_per_user".to_owned(),
@@ -600,24 +543,6 @@ fn reader(config: &Config, error: &mut impl FnMut(&str, String)) {
         error(
             "reader.memory_headroom_bytes",
             "must be smaller than nonzero reader.memory_max_bytes".into(),
-        );
-    }
-}
-
-fn composition(namespace: &PersistedSettings, error: &mut impl FnMut(&str, String)) {
-    let composition = &namespace.composition;
-    if !(1..=RESULT_SLOTS_MAX).contains(&(composition.fusion as u64))
-        || composition.dense as u64 >= RESULT_SLOTS_MAX
-        || composition.lexical as u64 >= RESULT_SLOTS_MAX
-        || composition
-            .fusion
-            .saturating_add(composition.dense)
-            .saturating_add(composition.lexical) as u64
-            > RESULT_SLOTS_MAX
-    {
-        error(
-            "namespace.composition",
-            format!("slots must total at most {RESULT_SLOTS_MAX} with at least one fusion slot"),
         );
     }
 }

@@ -381,7 +381,6 @@ fn published_files(arrow: &Value) -> Vec<GeneratedFile> {
                         "fingerprint": "sha256:153ebedfabc06d487f789189fc0d33b7daa637931185368c4c1d331564ad2187",
                         "settings": {
                             "api_style": "openai-compatible",
-                            "prefix": "",
                             "roles": {"document": {}, "query": {}},
                             "send_dimensions": false
                         }
@@ -392,12 +391,9 @@ fn published_files(arrow: &Value) -> Vec<GeneratedFile> {
                     "dense_partition_rows": 550,
                     "retrieval": {
                         "dense_weight": 0.5,
-                        "dense_candidates": 75,
-                        "lexical_candidates": 200,
                         "source_cap": 2,
                         "max_documents": 75
                     },
-                    "composition": {"fusion": 50, "dense": 0, "lexical": 0},
                     "attributes": {"created": "datetime", "priority": "int"},
                     "write_api": {"text_attribute": "text", "open": false}
                 }))

@@ -3,7 +3,7 @@
 > **In short**
 >
 > - `[namespace]` names the deployment (`name` is the one required key) and
->   holds the full-text, composition, retrieval and reranker settings.
+>   holds the full-text, retrieval and reranker settings.
 > - Every key but `name` is the default for a namespace created from this
 >   file. `writer namespace create` records them in the namespace, which keeps
 >   them for its life: a process with another file serves it with the
@@ -25,8 +25,7 @@ and the other `[reader]` and `[writer]` keys in
 | `name` | required | Namespace ID: lowercase letters, digits and `-`, at most 63 bytes. All objects live under it in the bucket. |
 | `fts_positions` | `false` | Stores token positions in the full-text index of `searchable_text`, which a [`phrase`](http-api.md#matching-tokens) condition needs; the index grows, see [the size of the positions](#the-size-of-the-positions). A namespace without them answers a phrase with `400 invalid_argument`. Like the analyzer it is fixed when the namespace is created. |
 | `analyzer` | `{ tokenizer = "simple", ascii_folding = false, max_token_length = 40, ngram_min_length = 3, ngram_max_length = 3, prefix_only = false }` | How the full-text index of `searchable_text` cuts a text into terms: the tokenizer, the language and the other settings of an [analyzer](#analyzer-of-a-full-text-index), set as `[namespace.analyzer]` with the keys `tokenizer`, `language`, `stop_words`, `ascii_folding`, `max_token_length`, `ngram_min_length`, `ngram_max_length` and `prefix_only`. Left out, it is the default of this row: the `simple` tokenizer, lowercase, tokens under 40 bytes, no stemming, stop words or folding, which is the analyzer of the namespace and is recorded in its policy. `fts_positions` is the one setting of the index that is not in it. Fixed when the namespace is created; see [the analyzer of the text](#the-analyzer-of-the-text). |
-| `composition` | see below | Document slots of a search response. |
-| `retrieval` | see below | Candidate depths, fusion weight and output bounds. |
+| `retrieval` | see below | Fusion weight and output bounds. |
 | `rerank` | absent | Optional hosted reranker; absent makes no reranker calls. |
 | `attributes` | `{}` | Typed attributes of the namespace: name to type, see below. |
 | `attribute_indexes` | `{}` | The attributes whose indexes are not the default: `index = false`, `full_text` and `ngram`, see below. |
@@ -215,7 +214,7 @@ instead of `vector`, and Lance scores it as one query: a row's score is the sum,
 over the query vectors, of the best cosine similarity to any vector of the row.
 The index is built as the others. Lance picks candidate rows by their quantized
 codes, then reads the stored vectors of the best of them, about as many rows as the
-[refinement](#namespaceretrieval-refinement) rescores, and scores those exactly:
+[refinement](#refinement) rescores, and scores those exactly:
 a returned score is exact, but a row whose codes score it too low can be
 missing, and `exact: true` scans instead of probing. A query therefore reads
 every vector of each rescored row (2 bytes per dimension, or 4 with
@@ -377,25 +376,16 @@ defaults of a new namespace, recorded in it and fixed for its life.
 | `text_attribute` | `"text"` | The key of a row that holds its text, which is embedded when the row carries no `vector`, full-text indexed and returned as the content of its record. Not one of `attributes`. |
 | `open` | `false` | `false`: a row is readable by the reader tokens it names and a row without any by nobody. `true`: every authenticated subject of the deployment reads every row. |
 
-### `[namespace.composition]`
-
-Fused results come first, then further unique dense and lexical hits. The
-slots total at most 75.
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `fusion` | `50` | 1–75 fused document slots. |
-| `dense` | `0` | 0–74 further dense-only document slots. |
-| `lexical` | `0` | 0–74 further lexical-only document slots. |
-
 ### `[namespace.retrieval]`
+
+A query takes 75 candidates from the dense lane and 200 from the lexical one,
+and its answer holds as many of the fused hits as its `limit` asks for (at
+most 75).
 
 | Key | Default | Range | Meaning |
 | --- | --- | --- | --- |
 | `dense_weight` | `0.5` | 0–1 | Weight of the dense lane in fusion; lexical gets the rest. |
-| `dense_candidates` | `75` | 1–75 | Dense candidates per query; a request whose `limit` is larger fetches `limit`. |
-| `lexical_candidates` | `200` | 1–200 | Lexical candidates per query. |
-| `source_cap` | `2` | 0–75 | Soft cap of documents per source in each composition bucket; `0` disables it. With [`group_documents: false`](http-api.md#grouping-and-caps) it counts records. |
+| `source_cap` | `2` | 0–75 | Soft cap of documents per source; `0` disables it. With [`group_documents: false`](http-api.md#grouping-and-caps) it counts records. |
 | `max_documents` | `75` | 1–320 | Unique documents in a multi-query response. |
 
 ### `[namespace.rerank]`
@@ -405,7 +395,7 @@ slots total at most 75.
 | `endpoint` | required | HTTPS endpoint of the reranker (loopback HTTP is allowed for a local [provider](architecture.md#terms)). |
 | `model` | required | Model name sent to the provider. |
 | `api_key` | absent | `{ env = "VAR" }`. |
-| `candidates` | required | Authorized composed documents to rerank before the request limit (1–75). |
+| `candidates` | required | Authorized fused documents to rerank before the request limit (1–75). |
 | `weight` | required | 0–1 blend of reranker order (1) and fusion order (0). |
 | `deadline` | required | One deadline for every provider call of a search (1ms–300s). |
 | `spend_limit_microusd` | required | Process-lifetime cap for the namespace, in millionths of a US dollar. Reservations are not refunded. |
@@ -425,17 +415,16 @@ redirects.
 
 ## Advanced tuning
 
-These keys change dense-search depth, probing and reader memory. Leave them
+These keys change the vector index, probing and reader memory. Leave them
 at their defaults unless a measurement says otherwise.
 
-### `[namespace.retrieval]` refinement
+### Refinement
 
-The dense lane first finds candidates through the vector index, then
-rescores them with their stored float16 vectors.
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `rescore_depth` | absent | How many index candidates are rescored. When absent, the pool starts at four times the dense lane depth. The partition-map path for a one-bit built-in vector uses the square root of the rows the probes inspect (at most the selected rows), bounded between four and sixteen times that depth. `{ mode = "fixed", candidates = N }` rescores `N` (1 to 1200), with a minimum of `dense_candidates + 1`. `{ mode = "adaptive", min_candidates, max_candidates, min_gap }` starts at `min_candidates` and doubles, up to `max_candidates`, while the score gap at the cut is below `min_gap`. |
+The dense lane first finds candidates through the vector index, then rescores
+them with their stored vectors. The pool it rescores starts at four times the
+75 candidates. The partition-map path for a one-bit built-in vector uses the
+square root of the rows the probes inspect (at most the selected rows),
+bounded between four and sixteen times the 75 candidates.
 
 ### `[namespace]` vector index
 
@@ -443,7 +432,7 @@ rescores them with their stored float16 vectors.
 | --- | --- | --- |
 | `dense_rq_bits` | `1` | 1–9: RaBitQ bits per dimension of the vector index. More bits make the index candidates closer to the exact order at the cost of a larger index. The value is recorded when the namespace is created and fixed for its life. To change it, create a new namespace. |
 | `dense_partition_rows` | `550` | 32–4096: target rows per partition of the vector index. Smaller partitions scan fewer rows per probe but give more centroids to route over and a costlier index build; larger ones do the opposite. The value is recorded when the namespace is created and fixed for its life. To change it, create a new namespace. As a namespace grows, maintenance gives its index a model of more partitions: when the rows ask for twice the partitions the newest model has, one step trains a model for the rows there are now on a sample of 64 vectors per partition, and later steps encode the older segments against it, each within [`writer.maintenance.step_max_duration`](reader-writer.md). The segments serve all the while, each with the model it has. A model grows only while its training fits half a step: up to Lance's ceiling of 4,096 partitions at 128 dimensions (reached at about 2,250,000 rows), and at 1,024 dimensions by default to the last doubling that fits about 1,720 partitions, if maintenance runs as the rows double; when more writes land between two runs than that, the model keeps its partitions ([#385](https://github.com/fyrr-ai/fyrr/issues/385)). Beyond that a partition holds more rows than the target: more than twice it above 4,500,000 rows at 128 dimensions, and from about 950,000 to 1,900,000 rows at 1,024. Lance sizes a new model by all the rows of the table, so a vector attribute of which fewer than half the rows hold a vector keeps its model. |
-| `dense_metric` | `cosine` | `cosine`, `squared_l2` or `dot`: the distance the vector index, the partition routing, the rescoring and the recall sample measure, and the one the embeddings were trained for. `cosine` ignores the length of a vector; `squared_l2` is the squared Euclidean distance; `dot` ranks by the dot product, so a longer vector ranks higher. Recorded when the namespace is created and fixed for its life, reported by the [namespace report](http-api.md#namespace-report). To change it, create a new namespace. Lance's IVF_RQ index supports all three. The `min_gap` of an adaptive `rescore_depth` is measured in the distance of the metric. |
+| `dense_metric` | `cosine` | `cosine`, `squared_l2` or `dot`: the distance the vector index, the partition routing, the rescoring and the recall sample measure, and the one the embeddings were trained for. `cosine` ignores the length of a vector; `squared_l2` is the squared Euclidean distance; `dot` ranks by the dot product, so a longer vector ranks higher. Recorded when the namespace is created and fixed for its life, reported by the [namespace report](http-api.md#namespace-report). To change it, create a new namespace. Lance's IVF_RQ index supports all three. |
 | `dense_element` | `f16` | `f16` or `f32`: the type a vector is stored in. `f16` halves the column and rounds each number to 16 bits; `f32` keeps the number as sent. Fixed like `dense_metric`. A vector must be finite and not zero; a 16-bit one must also stay so after rounding, so a number of magnitude 65520 or more (it rounds to infinity) is refused (`400 vector_invalid`) by an `f16` namespace and kept by an `f32` one. No number may exceed 1e6 in magnitude, so that a distance of the widest vector stays finite inside the index, and the squares of a vector must sum to a normal 32-bit number (a vector of numbers near 1e-20 or smaller is refused): `400 vector_invalid`. A vector that an embedding provider returns is checked the same way for the namespace's type. Lance's IVF_RQ index builds over both; 8-bit integer and 64-bit float vectors are not offered. |
 
 ### `[reader]` search and memory

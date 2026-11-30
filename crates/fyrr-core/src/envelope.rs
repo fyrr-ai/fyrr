@@ -273,8 +273,6 @@ pub struct EmbeddingIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EmbeddingSettings {
     pub api_style: EmbeddingApiStyle,
-    #[schemars(length(max = 4096), extend("x-maxUtf8Bytes" = 4096))]
-    pub prefix: String,
     pub roles: EmbeddingRoles,
     pub send_dimensions: bool,
 }
@@ -313,7 +311,9 @@ impl EmbeddingSettings {
                 model,
                 dimensions,
                 self.api_style,
-                self.prefix,
+                // The prefix both roles shared, which is gone: every other
+                // profile keeps its fingerprint, and the vectors cached under it.
+                "",
                 self.roles.document.prefix,
                 self.roles.document.input_type,
                 self.roles.query.prefix,
@@ -338,19 +338,16 @@ impl EmbeddingIdentity {
             return Err("embedding profile invalid".into());
         }
         let settings = &self.settings;
-        if settings.prefix.len() > 4096
-            || [&settings.roles.document, &settings.roles.query]
-                .iter()
-                .any(|role| {
-                    role.prefix
-                        .as_ref()
-                        .is_some_and(|prefix| prefix.len() > 4096)
-                        || role.input_type.as_ref().is_some_and(|kind| {
-                            kind.is_empty()
-                                || kind.len() > 128
-                                || kind.chars().any(char::is_control)
-                        })
-                })
+        if [&settings.roles.document, &settings.roles.query]
+            .iter()
+            .any(|role| {
+                role.prefix
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.len() > 4096)
+                    || role.input_type.as_ref().is_some_and(|kind| {
+                        kind.is_empty() || kind.len() > 128 || kind.chars().any(char::is_control)
+                    })
+            })
         {
             return Err("embedding role invalid".into());
         }

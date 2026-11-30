@@ -80,6 +80,8 @@ struct ParkedEmbedding {
     hooks: Arc<TestHooks>,
     memory: Arc<tokio::sync::Semaphore>,
     baseline_memory: usize,
+    /// Queries sent by `parked`; the cache keeps the vector of each.
+    embedded: usize,
     probe_row: u64,
     pin: Arc<crate::mirror::MirrorLease>,
     config: fyrr_core::config::Config,
@@ -89,9 +91,6 @@ struct ParkedEmbedding {
 }
 impl ParkedEmbedding {
     async fn open(timeout: &str) -> Self {
-        Self::open_with_cache(timeout, 0).await
-    }
-    async fn open_with_cache(timeout: &str, cache_bytes: u64) -> Self {
         async fn embed(
             axum::extract::State(gate): axum::extract::State<Arc<TestGate>>,
             axum::Json(request): axum::Json<Value>,
@@ -125,7 +124,6 @@ impl ParkedEmbedding {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         config.embedding.endpoint = format!("http://{}", socket.local_addr().unwrap());
         config.embedding.reader_live = true;
-        config.embedding.query_cache_max_bytes = cache_bytes;
         config.embedding.timeout = serde_json::from_value(json!(timeout)).unwrap();
         config.embedding.spend = Some(fyrr_core::config::SpendConfig {
             limit_microusd: 1000,
@@ -163,6 +161,7 @@ impl ParkedEmbedding {
             hooks,
             memory,
             baseline_memory,
+            embedded: 0,
             probe_row,
             pin,
             config,
@@ -171,10 +170,16 @@ impl ParkedEmbedding {
             server,
         }
     }
+    fn query(id: u32) -> String {
+        format!("exactneedle parked{id}")
+    }
     async fn parked(&mut self, id: u32) {
-        let args = json!({"query":"exactneedle","limit":4,"output":"metadata","deadline_ms":8000});
+        // A text of its own: a cached query vector makes no provider call.
+        let args =
+            json!({"query":Self::query(id),"limit":4,"output":"metadata","deadline_ms":8000});
         ToolCall::parse("search", args.clone()).unwrap();
         self.wire.call(id, "search", args).await;
+        self.embedded += 1;
         tokio::time::timeout(Duration::from_secs(8), self.provider.entered.notified())
             .await
             .unwrap();
@@ -201,7 +206,8 @@ impl ParkedEmbedding {
                 self.memory.available_permits(),
             )
         };
-        let expected = (pins, native, admission, self.baseline_memory);
+        let cached = self.embedded * crate::generation::pages(1024 * 4 + 512) as usize;
+        let expected = (pins, native, admission, self.baseline_memory - cached);
         tokio::time::timeout(Duration::from_secs(8), async {
             // Worker return and response-claim release happen on separate
             // tasks. Only worker return signals request_finished.
@@ -748,7 +754,7 @@ async fn request_filters_preserve_base_admission_and_worker_reuse_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real publication and shared embedding cache over MCP"]
 async fn empty_selection_metadata_does_not_reveal_query_cache_on_storage() {
-    let mut fixture = ParkedEmbedding::open_with_cache("10s", 1024 * 1024).await;
+    let mut fixture = ParkedEmbedding::open("10s").await;
     fixture.parked(1).await;
     fixture.provider.release.add_permits(1);
     let primed = fixture.wire.reply().await;
@@ -759,7 +765,8 @@ async fn empty_selection_metadata_does_not_reveal_query_cache_on_storage() {
         .await;
     assert_eq!(fixture.wire.reply().await["id"], 900);
     let mut metadata = Vec::new();
-    for (id, query) in [(2, "exactneedle"), (3, "never-cached-probe")] {
+    let cached_query = ParkedEmbedding::query(1);
+    for (id, query) in [(2, cached_query.as_str()), (3, "never-cached-probe")] {
         fixture
             .wire
             .call(
@@ -792,7 +799,7 @@ async fn empty_selection_metadata_does_not_reveal_query_cache_on_storage() {
             4,
             "search",
             json!({
-                "query":"exactneedle", "limit":4, "output":"metadata", "deadline_ms":8000
+                "query":cached_query, "limit":4, "output":"metadata", "deadline_ms":8000
             }),
         )
         .await;

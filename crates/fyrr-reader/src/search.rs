@@ -7,7 +7,10 @@ use crate::embedding::{self, digest};
 use crate::error::*;
 use crate::generation::{GenerationState, MemoryPool, NativeSession, PreparationReservation};
 use crate::mirror::{MirrorLease, MirrorRequest, MirrorStore};
-use crate::retrieval::{Bonus, Candidate, Selection, compose, reciprocal_rank_fusion};
+use crate::retrieval::{
+    Bonus, Candidate, DENSE_CANDIDATES, LEXICAL_CANDIDATES, RESCORE_INITIAL, RESCORE_MAXIMUM,
+    Selection, compose, reciprocal_rank_fusion,
+};
 use crate::routing::take_probes;
 use crate::storage::*;
 use arrow_array::{Array, Float32Array, RecordBatch, StringArray, UInt32Array, UInt64Array};

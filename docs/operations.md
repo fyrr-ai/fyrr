@@ -392,7 +392,7 @@ contract major needs a fresh namespace; the [changelog](../CHANGELOG.md)
 records the contract changes of each release. So does any change
 of the settings a namespace is created with: the embedding `model`,
 `dimensions`, prefixes, `roles` and `send_dimensions`, the analyzer
-(`namespace.analyzer`, `fts_positions`), the vector index, composition, retrieval and the reranker's `model`,
+(`namespace.analyzer`, `fts_positions`), the vector index, retrieval and the reranker's `model`,
 `candidates`, `weight` and `text_chars`. `writer namespace create` records them from the
 configuration file. A process whose file differs still serves the namespace
 with the settings it was created with, and creating the namespace again with

@@ -9,7 +9,7 @@ fn configured(config: &Path, provider: &Provider, cap: u64) -> PathBuf {
     let text = configure_embedding(
         &std::fs::read_to_string(config).unwrap(),
         &format!(
-            "endpoint = '{}'\nreader_live = true\napi_key = {{env='FYRR_TEST_SECRET'}}\ntimeout = '1s'\nmax_retries = 0\nspend = {{limit_microusd={cap},max_call_microusd=10}}",
+            "endpoint = '{}'\nreader_live = true\napi_key = {{env='FYRR_TEST_SECRET'}}\ntimeout = '1s'\nspend = {{limit_microusd={cap},max_call_microusd=10}}",
             provider.endpoint
         ),
     );
@@ -138,7 +138,7 @@ fn writer_config(
     let text = configure_embedding(
         &text,
         &format!(
-            "endpoint='{}'\ndimensions={dimensions}\nsend_dimensions=true\nbatch_size={batch}\nreader_live=true\nlocal_cache='{}'\napi_key={{env='FYRR_TEST_SECRET'}}\nmax_retries=1\ntimeout='1s'\nspend={{limit_microusd={cap},max_call_microusd=10}}\nroles={{document={{input_type='document'}},query={{input_type='query'}}}}",
+            "endpoint='{}'\ndimensions={dimensions}\nsend_dimensions=true\nbatch_size={batch}\nreader_live=true\nlocal_cache='{}'\napi_key={{env='FYRR_TEST_SECRET'}}\ntimeout='1s'\nspend={{limit_microusd={cap},max_call_microusd=10}}\nroles={{document={{input_type='document'}},query={{input_type='query'}}}}",
             provider.endpoint,
             root.join("writer-cache").display()
         ),
@@ -370,7 +370,7 @@ fn small_writer_fixture(provider: &Provider, cap: u64) -> (PathBuf, FixtureRoot)
 async fn tools_writer_embedding_failures_deadline_spend_and_no_partial_stage_on_storage() {
     let provider = Provider::open().await;
     for (mode, cap, code, calls) in [
-        (3, 1000, "embedding_provider_unavailable", 2),
+        (3, 1000, "embedding_provider_unavailable", 4),
         (4, 1000, "embedding_timeout", 1),
         (2, 1000, "embedding_invalid", 1),
         (1, 1000, "embedding_model_mismatch", 0),

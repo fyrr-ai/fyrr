@@ -1,8 +1,17 @@
-//! Complete-union logistic-z scoring, document grouping, value caps and slot composition.
+//! Complete-union logistic-z scoring, document grouping and value caps.
 use crate::error::*;
-use fyrr_core::config::{Composition, RetrievalConfig};
+use fyrr_core::config::RetrievalConfig;
 use fyrr_core::mcp::Fusion;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Dense candidates of a query: what a request `limit` may ask for.
+pub(crate) const DENSE_CANDIDATES: usize = fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize;
+/// Lexical candidates of a query.
+pub(crate) const LEXICAL_CANDIDATES: usize = 200;
+/// Rows rescored at first, per dense candidate.
+pub(crate) const RESCORE_INITIAL: usize = 4;
+/// Rows rescored at most, per dense candidate.
+pub(crate) const RESCORE_MAXIMUM: usize = 16;
 
 /// An authorized lane row; text is loaded only after document selection.
 #[derive(Debug, Clone)]
@@ -55,8 +64,8 @@ fn normalize(rows: &mut [Candidate]) {
         };
     }
 }
-/// What a request changes in the selection of hits beyond the namespace's
-/// composition. The default is today's: the best record of each document.
+/// What a request changes in the selection of hits. The default is today's:
+/// the best record of each document.
 #[derive(Debug, Default)]
 pub(crate) struct Selection {
     /// Every record is a hit of its own, not only the best of its document.
@@ -165,7 +174,6 @@ pub(crate) fn dense_only(
 pub(crate) fn compose(
     dense: Vec<Candidate>,
     lexical: Vec<Candidate>,
-    config: &Composition,
     limit: usize,
     retrieval: &RetrievalConfig,
     bonus: &Bonus,
@@ -198,68 +206,42 @@ pub(crate) fn compose(
             entry.distance = entry.distance.or(row.distance);
         }
     }
-    // The boosts weigh in the fused score, before the composition picks its slots.
+    // The boosts weigh in the fused score, before the hits are picked.
     for row in union.values_mut() {
         row.score += bonus.get(&row.row_id).copied().unwrap_or(0.0);
     }
-    let fusion = selection.group(ranked(union.values().cloned().collect())?);
-    let dense = selection.group(dense);
-    let lexical = selection.group(lexical);
     let mut selected = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut skipped = Vec::new();
     let mut tally = Tally::new(selection);
-    for (rows, slots) in [
-        (fusion, config.fusion),
-        (dense, config.dense),
-        (lexical, config.lexical),
-    ] {
-        let mut sources = BTreeMap::<String, usize>::new();
-        let mut skipped = Vec::new();
-        let mut added = 0;
-        for row in rows {
-            if added == slots {
-                break;
-            }
-            if seen.contains(&selection.unit(&row)) || tally.full(&row) {
-                continue;
-            }
-            if retrieval.source_cap != 0
-                && sources.get(&row.source).copied().unwrap_or(0) == retrieval.source_cap
-            {
-                skipped.push(row);
-                continue;
-            }
-            seen.insert(selection.unit(&row));
-            tally.take(&row);
-            *sources.entry(row.source.clone()).or_default() += 1;
-            selected.push(row);
-            added += 1;
+    let mut sources = BTreeMap::<String, usize>::new();
+    for row in selection.group(ranked(union.into_values().collect())?) {
+        if selected.len() == limit {
+            break;
         }
-        // The source cap spreads each bucket's head; it never shortens the bucket.
-        // A cap on a value does: a row over it is no hit.
-        for row in skipped {
-            if added == slots {
-                break;
-            }
-            if tally.full(&row) {
-                continue;
-            }
-            seen.insert(selection.unit(&row));
-            tally.take(&row);
-            selected.push(row);
-            added += 1;
+        if tally.full(&row) {
+            continue;
         }
+        let of_source = sources.entry(row.source.clone()).or_default();
+        if retrieval.source_cap != 0 && *of_source == retrieval.source_cap {
+            skipped.push(row);
+            continue;
+        }
+        *of_source += 1;
+        tally.take(&row);
+        selected.push(row);
     }
-    for row in &mut selected {
-        // Reserved slots retain the union score, rather than exposing lane normalization.
-        let fused = union
-            .get(&(row.source.clone(), row.root.clone(), row.record.clone()))
-            .ok_or(StorageUnavailable)?;
-        row.score = fused.score;
-        row.lexical = fused.lexical;
-        row.distance = fused.distance;
+    // The source cap spreads the head of the answer; it never shortens the answer.
+    // A cap on a value does: a row over it is no hit.
+    for row in skipped {
+        if selected.len() == limit {
+            break;
+        }
+        if tally.full(&row) {
+            continue;
+        }
+        tally.take(&row);
+        selected.push(row);
     }
-    selected.truncate(limit);
     Ok(selected)
 }
 

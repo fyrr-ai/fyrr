@@ -6,7 +6,7 @@
 //!   of their major and ignore fields they do not know, so contract structs never
 //!   use `deny_unknown_fields`. Fields added in a minor version need a default.
 //!   The settings a namespace shares with its configuration file (`analyzer`,
-//!   `retrieval`, `composition`) do deny them there; a minor adds a setting
+//!   `retrieval`) do deny them there; a minor adds a setting
 //!   beside them, never inside.
 //! - Any other change bumps the major version. Readers reject an unknown major
 //!   before looking at the rest of the document, and data is republished

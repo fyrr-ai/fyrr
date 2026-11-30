@@ -143,13 +143,15 @@ impl PreparedReader {
         &self,
         attribute: Option<&str>,
         vector: &[f32],
-        k: usize,
         exact: bool,
         telemetry: &mut Telemetry,
     ) -> Result<Vec<Candidate>> {
         match attribute {
-            None => Ok(self.dense_traced(vector, k, exact, telemetry).await?.0),
-            Some(name) => self.dense_named(name, vector, k, exact, telemetry).await,
+            None => Ok(self
+                .dense_traced(vector, DENSE_CANDIDATES, exact, telemetry)
+                .await?
+                .0),
+            Some(name) => self.dense_named(name, vector, exact, telemetry).await,
         }
     }
 
@@ -163,16 +165,12 @@ impl PreparedReader {
         &self,
         column: &str,
         vector: &[f32],
-        k: usize,
         exact: bool,
         telemetry: &mut Telemetry,
     ) -> Result<Vec<Candidate>> {
         self.validate_query(Some(column), vector)?;
-        if !(1..=75).contains(&k) {
-            return Err(InvalidArgument);
-        }
         self.authorization()?;
-        let wanted = k.min(
+        let wanted = DENSE_CANDIDATES.min(
             usize::try_from(self.selected_rows().max_len().unwrap_or(0))
                 .map_err(|_| StorageUnavailable)?,
         );
@@ -205,7 +203,7 @@ impl PreparedReader {
                 column,
                 query.as_ref(),
                 wanted,
-                k,
+                DENSE_CANDIDATES,
                 self.preparation_reservation.warm() && self.filter_selection.is_none() && !exact,
                 self.config.reader.nprobes,
                 telemetry,
@@ -229,7 +227,7 @@ impl PreparedReader {
             self.config.embedding.dimensions,
             self.config.namespace.settings.dense_element,
         )?;
-        if !(1..=75).contains(&k) {
+        if !(1..=DENSE_CANDIDATES).contains(&k) {
             return Err(InvalidArgument);
         }
         self.authorization()?;
@@ -240,9 +238,8 @@ impl PreparedReader {
         if wanted == 0 {
             return Ok((Vec::new(), false));
         }
-        let retrieval = &self.config.namespace.settings.retrieval;
-        let mut shortlist = retrieval.rescore_initial(k);
-        if retrieval.rescore_depth.is_none() && self.config.namespace.settings.dense_rq_bits == 1 {
+        let mut shortlist = k * RESCORE_INITIAL;
+        if self.config.namespace.settings.dense_rq_bits == 1 {
             // One-bit distances rank a growing pool less precisely. Grow the exact
             // rescore pool sublinearly with the rows the probes inspect, up to the
             // depth that the tie expansion could already reach. An index whose partitions follow its
@@ -255,9 +252,7 @@ impl PreparedReader {
                     .sum();
                 eligible.min(usize::try_from(probed).unwrap_or(usize::MAX))
             });
-            shortlist = inspected
-                .isqrt()
-                .clamp(shortlist, retrieval.rescore_maximum(k));
+            shortlist = inspected.isqrt().clamp(shortlist, k * RESCORE_MAXIMUM);
         }
         // An unfiltered request and the authorization mask always use the
         // index. A filter does so when probing reads fewer bytes than the
@@ -371,8 +366,7 @@ impl PreparedReader {
         shortlist: usize,
         telemetry: &mut Telemetry,
     ) -> Result<DenseRefinement> {
-        let retrieval = &self.config.namespace.settings.retrieval;
-        let tie_bound = k * 16;
+        let tie_bound = k * RESCORE_MAXIMUM;
 
         let sparse_start = Instant::now();
         let sparse_counters = self.mirror.counters();
@@ -428,15 +422,6 @@ impl PreparedReader {
         let mut ranked: Vec<_> = (0..batch.num_rows()).collect();
         ranked.sort_unstable_by(|a, b| distances.value(*a).total_cmp(&distances.value(*b)));
         telemetry.dense_candidates_fetched += batch.num_rows() as u64;
-        if ranked.len() > wanted
-            && let Some(next) = retrieval.rescore_expand(
-                shortlist,
-                k,
-                (distances.value(ranked[wanted]) - distances.value(ranked[wanted - 1])) as f64,
-            )
-        {
-            return Ok(DenseRefinement::Expand(next));
-        }
         let unresolved = ranked.len() > wanted
             && ranked.len() >= shortlist
             && (ranked.len() as u64) < self.selected_rows().max_len().unwrap_or(0)
@@ -487,9 +472,8 @@ impl PreparedReader {
         nprobes: usize,
         telemetry: &mut Telemetry,
     ) -> Result<(Vec<Candidate>, bool)> {
-        let bound = k * 16;
-        let retrieval = &self.config.namespace.settings.retrieval;
-        let mut pool = retrieval.rescore_initial(k);
+        let bound = k * RESCORE_MAXIMUM;
+        let pool = k * RESCORE_INITIAL;
         let eligible = usize::try_from(self.selected_rows().max_len().unwrap_or(0))
             .map_err(|_| StorageUnavailable)?;
         // Preserve k*refine for non-tied ANN queries. At k=75 this is
@@ -533,15 +517,6 @@ impl PreparedReader {
                 .map_err(|_| StorageUnavailable)?;
             let mut rows = Self::lane_rows(&batch, "_distance", true, self.selected_rows())?;
             telemetry.dense_candidates_fetched += rows.len() as u64;
-            if use_index
-                && rows.len() > wanted
-                && let Some(next) =
-                    retrieval.rescore_expand(pool, k, rows[wanted - 1].score - rows[wanted].score)
-            {
-                pool = next;
-                requested = next_divisor(wanted, pool).min(eligible);
-                continue;
-            }
             if rows.len() < wanted && use_index {
                 use_index = false;
                 requested = (wanted + 1).min(eligible);

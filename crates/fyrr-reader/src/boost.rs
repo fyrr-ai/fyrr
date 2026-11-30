@@ -1,6 +1,5 @@
 //! Attribute and recency boosts: weighted terms added to the relevance score of
-//! the candidates a query's lanes return, before the composition picks its
-//! slots.
+//! the candidates a query's lanes return, before the hits are picked.
 use crate::error::*;
 use crate::retrieval::{Bonus, Candidate, lane_row_ids};
 use crate::search::{PreparedReader, ids};

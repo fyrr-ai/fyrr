@@ -12,6 +12,21 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - **Breaking:** `writer.commit.merge_fts_segments` is removed; a configuration that
   sets it fails `config check`. Delete the line: `writer maintain` merges the
   full-text segments, as before.
+- Breaking: these keys are gone, and a file that sets one fails `config check`.
+  `namespace.retrieval.rescore_depth`: the rescore pool follows its default rule.
+  `namespace.retrieval.dense_candidates` and `lexical_candidates`: a query takes 75
+  and 200. `[namespace.composition]`: an answer holds as many fused hits as its
+  `limit` asks for, so a `limit` of 75 returns up to 75 where `fusion = 50` cut it at
+  50, and a reranker with `candidates` above 50 gets them; an answer of at most 50
+  hits is as before. The reserved slots `dense` and `lexical` have no successor.
+  `embedding.prefix`: put it in front of `roles.document.prefix` and
+  `roles.query.prefix`. `embedding.query_cache_max_bytes`: 16 MiB.
+  `embedding.max_retries`: 3. The policy and the manifest do not record the removed
+  settings, the HTTP API refuses them in `settings` (`settings_invalid`), and the
+  schemas and the generated clients follow. The fingerprint of an embedding profile
+  changes only where `embedding.prefix` was set: every other namespace keeps its
+  vectors in the writer's cache. A namespace of an unreleased build is refused;
+  recreate it. See [tuning](docs/tuning.md#namespaceretrieval).
 - A publication names the newest envelope it took of each source and kind, applied
   or refused, with its sequence: `chains` of the content manifest replaces
   `chain_applied` and `chain_resolved`. An envelope ID states its source, kind,
@@ -142,10 +157,6 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `logical_bytes` and `first_published_at`, never `null`. A connector batch must have
   `sections[].vector` (a contract 1.3 batch without it is refused). A
   namespace of any earlier build is refused, so recreate it.
-- `rescore_depth` has no `legacy` mode. Leave it unset for the default: four
-  times the dense lane depth, which for one-bit codes grows with the rows the
-  probes inspect. A configuration that sets `{ mode = "legacy" }` is refused.
-  See [tuning](docs/tuning.md).
 - A local put no longer opens a root lock file.
 - `fyrr writer commit` holds the content of a source whose permissions
   cursor is lost also when its configuration does not list the source.

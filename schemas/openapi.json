@@ -2043,34 +2043,16 @@
           },
           "retrieval": {
             "$ref": "#/components/schemas/RetrievalConfig",
-            "description": "Candidate depths, fusion weight and batched output bounds.",
+            "description": "Fusion weight and output bounds.",
             "default": {
               "dense_weight": 0.5,
-              "dense_candidates": 75,
-              "lexical_candidates": 200,
               "source_cap": 2,
               "max_documents": 75
             },
             "required": [
               "dense_weight",
-              "dense_candidates",
-              "lexical_candidates",
               "source_cap",
               "max_documents"
-            ]
-          },
-          "composition": {
-            "$ref": "#/components/schemas/Composition",
-            "description": "Document slots: fusion first, then further unique dense and lexical hits.",
-            "default": {
-              "fusion": 50,
-              "dense": 0,
-              "lexical": 0
-            },
-            "required": [
-              "fusion",
-              "dense",
-              "lexical"
             ]
           },
           "fts_positions": {
@@ -2160,7 +2142,6 @@
         "required": [
           "embedding",
           "retrieval",
-          "composition",
           "fts_positions",
           "analyzer",
           "dense_rq_bits",
@@ -2203,11 +2184,6 @@
           "api_style": {
             "$ref": "#/components/schemas/EmbeddingApiStyle"
           },
-          "prefix": {
-            "type": "string",
-            "maxLength": 4096,
-            "x-maxUtf8Bytes": 4096
-          },
           "roles": {
             "$ref": "#/components/schemas/EmbeddingRoles"
           },
@@ -2217,7 +2193,6 @@
         },
         "required": [
           "api_style",
-          "prefix",
           "roles",
           "send_dimensions"
         ],
@@ -2310,17 +2285,6 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "rescore_depth": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/RescoreDepth"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Float16 candidate refinement. Unset, it starts at four times the dense\nlane depth and, with one-bit codes, grows with the rows the probes inspect."
-          },
           "dense_weight": {
             "type": "number",
             "format": "double",
@@ -2328,25 +2292,11 @@
             "maximum": 1,
             "default": 0.5
           },
-          "dense_candidates": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 1,
-            "maximum": 75,
-            "default": 75
-          },
-          "lexical_candidates": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 1,
-            "maximum": 200,
-            "default": 200
-          },
           "source_cap": {
             "type": "integer",
             "format": "uint",
             "minimum": 0,
-            "description": "Soft cap per composition bucket; zero disables it.",
+            "description": "Soft cap of documents per source; zero disables it.",
             "maximum": 75,
             "default": 2
           },
@@ -2361,99 +2311,10 @@
         },
         "required": [
           "dense_weight",
-          "dense_candidates",
-          "lexical_candidates",
           "source_cap",
           "max_documents"
         ],
         "description": "Retrieval policy bound into each publication's ranking identity."
-      },
-      "RescoreDepth": {
-        "oneOf": [
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "mode": {
-                "type": "string",
-                "const": "fixed"
-              },
-              "candidates": {
-                "type": "integer",
-                "format": "uint",
-                "minimum": 0
-              }
-            },
-            "required": [
-              "mode",
-              "candidates"
-            ]
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "mode": {
-                "type": "string",
-                "const": "adaptive"
-              },
-              "min_candidates": {
-                "type": "integer",
-                "format": "uint",
-                "minimum": 0
-              },
-              "max_candidates": {
-                "type": "integer",
-                "format": "uint",
-                "minimum": 0
-              },
-              "min_gap": {
-                "type": "number",
-                "format": "double"
-              }
-            },
-            "required": [
-              "mode",
-              "min_candidates",
-              "max_candidates",
-              "min_gap"
-            ],
-            "description": "Expand when the exact distance gap, in the units of the namespace's\nmetric, at the retained boundary is small."
-          }
-        ]
-      },
-      "Composition": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "fusion": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 1,
-            "maximum": 75,
-            "default": 50
-          },
-          "dense": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0,
-            "maximum": 74,
-            "default": 0
-          },
-          "lexical": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0,
-            "maximum": 74,
-            "default": 0
-          }
-        },
-        "required": [
-          "fusion",
-          "dense",
-          "lexical"
-        ],
-        "description": "Operator composition; its values are bound into the retrieval policy identity."
       },
       "Analyzer": {
         "type": "object",

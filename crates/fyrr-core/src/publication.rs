@@ -44,7 +44,7 @@ pub struct NamespaceSettings {
 
 /// The settings whose members a stored document names too: a file may leave
 /// one out for its default, a stored document may not.
-const COMPLETE_MEMBERS: [&str; 3] = ["retrieval", "composition", "analyzer"];
+const COMPLETE_MEMBERS: [&str; 2] = ["retrieval", "analyzer"];
 
 /// A stored document names every setting that has a default in a file, and
 /// every member of the settings in [`COMPLETE_MEMBERS`].
@@ -143,8 +143,8 @@ impl NamespaceSettings {
     }
 
     /// Refuses a stored document that leaves a setting out, which this build
-    /// would fill with its own default, and a `retrieval`, `composition` or
-    /// `analyzer` that leaves out one of its members.
+    /// would fill with its own default, and a `retrieval` or `analyzer` that
+    /// leaves out one of its members.
     fn check_complete(document: &serde_json::Value) -> Result<(), String> {
         let stored = document.get("settings").and_then(|s| s.as_object());
         let defaults = PersistedSettings::defaults();

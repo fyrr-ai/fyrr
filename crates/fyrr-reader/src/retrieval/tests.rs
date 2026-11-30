@@ -59,7 +59,6 @@ fn a_search_without_text_keeps_the_order_by_distance_whatever_the_weights() {
     let fused = compose(
         vec![row("a", "z", "1", 0.2), row("a", "y", "1", 0.9)],
         vec![],
-        &Composition::default(),
         10,
         &none,
         &Bonus::new(),
@@ -77,7 +76,6 @@ fn a_fused_hit_keeps_the_raw_lexical_score_and_distance_of_its_lanes() {
     let fused = compose(
         dense,
         lexical,
-        &Composition::default(),
         10,
         &RetrievalConfig::default(),
         &Bonus::new(),
@@ -95,22 +93,16 @@ fn a_fused_hit_keeps_the_raw_lexical_score_and_distance_of_its_lanes() {
 
 #[test]
 fn composition_cases() {
-    let slots = Composition {
-        fusion: 1,
-        dense: 3,
-        lexical: 0,
-    };
-    for (name, dense, lexical, config, expected, scores) in [
+    for (name, dense, lexical, expected, scores) in [
         (
             "constant lanes and union before grouping",
             vec![row("a", "x", "1", 4.0), row("b", "y", "1", 4.0)],
             vec![row("a", "x", "2", 9.0)],
-            Composition::default(),
             Ok(vec![("a", "x", "1"), ("b", "y", "1")]),
             vec![0.25, 0.25],
         ),
         (
-            "source cap and unique document slots",
+            "source cap and unique documents",
             vec![
                 row("a", "same", "same", 3.0),
                 row("a", "two", "1", 2.0),
@@ -118,12 +110,11 @@ fn composition_cases() {
                 row("b", "same", "same", 0.0),
             ],
             vec![],
-            slots.clone(),
             Ok(vec![
                 ("a", "same", "same"),
                 ("a", "two", "1"),
-                ("a", "three", "1"),
                 ("b", "same", "same"),
+                ("a", "three", "1"),
             ]),
             vec![],
         ),
@@ -131,7 +122,6 @@ fn composition_cases() {
             "nonfinite score",
             vec![row("a", "x", "1", f64::NAN)],
             vec![],
-            slots,
             Err(ReaderError::StorageUnavailable),
             vec![],
         ),
@@ -139,8 +129,7 @@ fn composition_cases() {
         let result = compose(
             dense,
             lexical,
-            &config,
-            if expected.is_err() { 1 } else { 75 },
+            75,
             &RetrievalConfig::default(),
             &Bonus::new(),
             &Selection::default(),
@@ -160,44 +149,30 @@ fn composition_cases() {
             }
         }
     }
-    let rows: Vec<_> = (0..50)
-        .map(|i| row("a", &format!("{i:02}"), "0", 50.0 - f64::from(i)))
+    let single: Vec<_> = (0..80)
+        .map(|i| row("a", &format!("{i:02}"), "0", 80.0 - f64::from(i)))
         .collect();
-    let single = compose(
-        rows.clone(),
-        vec![],
-        &Composition::default(),
-        50,
-        &RetrievalConfig::default(),
-        &Bonus::new(),
-        &Selection::default(),
-    )
-    .unwrap();
-    assert_eq!(single.len(), 50);
-    assert!(
-        single
-            .iter()
-            .enumerate()
-            .all(|(i, r)| r.root == format!("{i:02}"))
-    );
-    let mut multi = rows;
+    let mut multi = single.clone();
     multi.extend([row("b", "b1", "0", -1.0), row("b", "b2", "0", -2.0)]);
-    for (name, rows, limit) in [
-        ("spread and refill", multi, 50),
-        ("limit after composition", single, 3),
+    for (spread, rows, limit) in [
+        (false, &single, 3),
+        (false, &single, 50),
+        (false, &single, 75),
+        (true, &multi, 50),
+        (true, &multi, 75),
     ] {
         let result = compose(
-            rows,
+            rows.clone(),
             vec![],
-            &Composition::default(),
             limit,
             &RetrievalConfig::default(),
             &Bonus::new(),
             &Selection::default(),
         )
         .unwrap();
-        assert_eq!(result.len(), limit, "{name}");
-        if limit == 50 {
+        // The answer holds as many hits as the request asks for.
+        assert_eq!(result.len(), limit);
+        if spread {
             assert_eq!(
                 result
                     .iter()
@@ -213,6 +188,13 @@ fn composition_cases() {
                     .enumerate()
                     .all(|(i, r)| r.root == format!("{:02}", i + 2))
             );
+        } else {
+            assert!(
+                result
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| r.root == format!("{i:02}"))
+            );
         }
     }
     for (weight, first) in [
@@ -223,11 +205,6 @@ fn composition_cases() {
     ] {
         let dense = vec![row("a", "dense", "0", 2.0), row("a", "shared", "0", 1.0)];
         let lexical = vec![row("b", "lexical", "0", 2.0), row("a", "shared", "0", 1.0)];
-        let config = Composition {
-            fusion: 75,
-            dense: 0,
-            lexical: 0,
-        };
         let retrieval = RetrievalConfig {
             source_cap: 0,
             dense_weight: weight,
@@ -236,7 +213,6 @@ fn composition_cases() {
         let result = compose(
             dense,
             lexical,
-            &config,
             75,
             &retrieval,
             &Bonus::new(),
@@ -320,7 +296,6 @@ fn a_bonus_lifts_a_row_outside_the_limit_and_zero_bonuses_change_nothing() {
         compose(
             vec![],
             lexical(),
-            &Composition::default(),
             limit,
             &capped,
             bonus,
@@ -415,16 +390,7 @@ fn a_cap_per_value_drops_the_hits_over_it_whatever_selects_them() {
         ..RetrievalConfig::default()
     };
     // The cap is hard: the limit does not bring the third hit of x back.
-    let by_text = compose(
-        vec![],
-        rows(),
-        &Composition::default(),
-        10,
-        &uncapped,
-        &Bonus::new(),
-        &selection,
-    )
-    .unwrap();
+    let by_text = compose(vec![], rows(), 10, &uncapped, &Bonus::new(), &selection).unwrap();
     assert_eq!(keys(&by_text), ["d0:1", "d1:1", "d3:1"]);
     // The source cap skips d2 and d3 first; the rows it gives back honour the
     // cap: d2 fills the second place of x, so d3 is no hit.
@@ -435,7 +401,6 @@ fn a_cap_per_value_drops_the_hits_over_it_whatever_selects_them() {
     let by_source = compose(
         vec![],
         rows(),
-        &Composition::default(),
         10,
         &spread,
         &Bonus::new(),
@@ -492,16 +457,7 @@ fn a_hit_is_a_record_only_when_the_request_asks_for_every_record() {
         caps: vec![],
     };
     let run = |selection: &Selection| {
-        compose(
-            rows(),
-            vec![],
-            &Composition::default(),
-            10,
-            &uncapped,
-            &Bonus::new(),
-            selection,
-        )
-        .unwrap()
+        compose(rows(), vec![], 10, &uncapped, &Bonus::new(), selection).unwrap()
     };
     assert_eq!(keys(&run(&Selection::default())), ["d0:1", "d1:1"]);
     assert_eq!(keys(&run(&every)), ["d0:1", "d0:2", "d1:1", "d0:3"]);

@@ -25,7 +25,6 @@
       "fingerprint": "sha256:153ebedfabc06d487f789189fc0d33b7daa637931185368c4c1d331564ad2187",
       "settings": {
         "api_style": "openai-compatible",
-        "prefix": "",
         "roles": {
           "document": {},
           "query": {}

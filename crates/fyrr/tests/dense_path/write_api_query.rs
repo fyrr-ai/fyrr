@@ -69,23 +69,18 @@ async fn indexed_answer(
 async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage() {
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
-    // The dense lane answers with exactly the 10 rows asked for, so a cut
-    // before the key order would keep an arbitrary 10 of the tie.
-    configure(
-        &config,
-        &address,
-        "[namespace.retrieval]\ndense_candidates = 10",
-    );
+    configure(&config, &address, "");
     let writer = Writer::start(&config, &root, address).await;
     // 3,000 rows written in reverse key order; the reader may read every third
-    // of them, more than the first rescore pool. The first 60 share the query's
-    // vector, so 20 readable rows tie at the cutoff of the top 10; the others
-    // lie farther away.
+    // of them, more than the first rescore pool. The first 600 share the query's
+    // vector, so 200 readable rows tie at the cutoff of the 75 that the dense
+    // lane answers with; the others lie farther away. A cut before the key
+    // order would keep an arbitrary 75 of the tie.
     let rows: Vec<Value> = (0..3000)
         .rev()
         .map(|n| {
             let reader = if n % 3 == 0 { "usr:x" } else { "usr:other" };
-            let vector = if n < 60 { vec![0.5; 16] } else { vector(n, 16) };
+            let vector = if n < 600 { vec![0.5; 16] } else { vector(n, 16) };
             json!({"id": format!("r{n:04}"), "text": format!("row {n}"), "vector": vector, "readers": [reader]})
         })
         .collect();
@@ -99,7 +94,7 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
             .await,
         (200, json!({"upserted": 3000, "deleted": 0}))
     );
-    let expected: Vec<String> = (0..10).map(|n| format!("r{:04}", n * 3)).collect();
+    let expected: Vec<String> = (0..75).map(|n| format!("r{:04}", n * 3)).collect();
     for (n, sparse_read) in ["masked_scan", "take_rows"].into_iter().enumerate() {
         let reader = warm_reader(
             &config,
@@ -108,59 +103,24 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
             &format!("nprobes = 65536\nsparse_read = '{sparse_read}'"),
         )
         .await;
-        let (found, telemetry) = indexed_answer(&reader, &[0.5; 16], 10).await;
+        let (found, telemetry) = indexed_answer(&reader, &[0.5; 16], 75).await;
         assert_eq!(found, expected, "{sparse_read}: {telemetry}");
-        // The refinement ranked the first pool, 40 of the 1,000 rows the reader
-        // may read, and the tie of 20 fit in it.
-        assert_eq!(telemetry["dense_candidates_fetched"], 40, "{telemetry}");
+        // The refinement ranked the first pool, 300 of the 1,000 rows the reader
+        // may read, and the tie of 200 fit in it.
+        assert_eq!(telemetry["dense_candidates_fetched"], 300, "{telemetry}");
         assert!(
             telemetry.get("dense_tie_bound_hits").is_none(),
             "{telemetry}"
         );
+        // A fused answer holds as many hits as the limit asks for, too.
+        let fused = async |limit: usize| {
+            let body = json!({"query": "row", "vector": vec![0.5; 16], "limit": limit, "output": "metadata"});
+            roots(&ask(&reader, body).await)
+        };
+        let deepest = fused(75).await;
+        assert_eq!(deepest.len(), 75);
+        assert_eq!(fused(50).await, deepest[..50]);
     }
-}
-
-/// The rescore pool grows with the square root of the rows the probes
-/// inspect: every row when every partition is probed, a share of them when
-/// few are.
-#[tokio::test]
-#[ignore = "real writer and reader executables on local storage; scripts/ci"]
-async fn identity_write_api_sizes_the_rescore_pool_by_the_rows_the_probes_inspect_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(
-        &config,
-        &address,
-        "[namespace.retrieval]\ndense_candidates = 2",
-    );
-    let writer = Writer::start(&config, &root, address).await;
-    let rows: Vec<Value> = (0..4000)
-        .map(|n| json!({"id": format!("d{n}"), "text": format!("row {n}"), "vector": vector(n, 16), "readers": ["usr:x"]}))
-        .collect();
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({"settings": {"embedding": {"dimensions": 16}}, "upserts": rows}),
-            )
-            .await,
-        (200, json!({"upserted": 4000, "deleted": 0}))
-    );
-    // At two candidates the pool starts at 8 and ends at 32: the square root
-    // of 4000 rows is 63, that of one partition's rows is below 32.
-    let mut fetched = Vec::new();
-    for (n, nprobes) in [65536, 1].into_iter().enumerate() {
-        let reader = warm_reader(&config, &root, n, &format!("nprobes = {nprobes}")).await;
-        let (found, telemetry) = indexed_answer(&reader, &vector(7, 16), 2).await;
-        assert_eq!(found.len(), 2, "{telemetry}");
-        fetched.push(telemetry["dense_candidates_fetched"].as_u64().unwrap());
-    }
-    assert_eq!(fetched[0], 32, "every partition probed");
-    assert!(
-        (8..32).contains(&fetched[1]),
-        "one partition probed: {fetched:?}"
-    );
 }
 
 /// A JSON query with `fields.highlights` reports where the tokens that match
@@ -357,19 +317,14 @@ async fn identity_write_api_text_follows_the_namespace_analyzer_on_storage() {
 }
 
 /// A search takes its query vector from the request instead of the embedding
-/// provider, scans exactly when asked, fetches as many candidates as its limit
-/// asks for, and stays inside the filter and the caller's permissions.
+/// provider, scans exactly when asked, and stays inside the filter and the
+/// caller's permissions.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_storage() {
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
-    // Two dense candidates: only the request limit can fetch more.
-    configure(
-        &config,
-        &address,
-        "[namespace.retrieval]\ndense_candidates = 2",
-    );
+    configure(&config, &address, "");
     let writer = Writer::start(&config, &root, address).await;
     let texts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
     let mut upserts: Vec<Value> = texts
@@ -402,8 +357,7 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
     let query = vector(1, 1024);
     let calls = root.embedding.calls();
 
-    // A vector without text searches the dense lane alone, and the limit, not
-    // the two configured candidates, sets how deep it reads.
+    // A vector without text searches the dense lane alone.
     let approximate = listed(json!({"vector": query, "limit": 5}));
     assert_eq!(approximate.len(), 5);
     assert_eq!(approximate[0], "b");
@@ -1014,19 +968,13 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
 async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_on_storage() {
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
-    // Two lexical candidates: the top two documents of a ranking, whatever the
-    // number of elements of an array that match.
-    configure(
-        &config,
-        &address,
-        "[namespace.retrieval]\nlexical_candidates = 2",
-    );
+    configure(&config, &address, "");
     embed(&root, &["zeta", "alpha", "alpha beta"]);
     let writer = Writer::start(&config, &root, address).await;
     // `d` matches every ranking best but the caller may not read it. No text
     // holds the query: only the attributes do.
     let rows = [
-        ("a", "alpha", "beta", json!(vec!["alpha"; 30]), "usr:x"),
+        ("a", "alpha", "beta", json!(vec!["alpha"; 300]), "usr:x"),
         (
             "b",
             "beta",
@@ -1127,7 +1075,7 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
         ["b", "c"]
     );
     // Several attributes score the sum of their weighted scores, and the weights
-    // decide the top two of the three documents that match: the subject
+    // decide the order of the three documents that match: the subject
     // outweighs the body, or the body the subject.
     let subject_first = lexical(
         "alpha",
@@ -1136,14 +1084,15 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
     )
     .await;
     assert_eq!(subject_first[0], "a");
-    assert_eq!(subject_first.len(), 2);
+    assert_eq!(subject_first.len(), 3);
     let body_first = lexical(
         "alpha",
         json!([by("subject", 1.0), by("body", 10.0)]),
         "any",
     )
     .await;
-    assert_eq!(sorted(body_first), ["b", "c"]);
+    assert_eq!(body_first[2], "a");
+    assert_eq!(sorted(body_first), ["a", "b", "c"]);
     // `searchable_text` is one of the attributes, and the weight defaults to 1.
     let with_text = json!([{"attribute": "searchable_text"}, by("subject", 2.0)]);
     assert_eq!(lexical("alpha", with_text, "any").await, ["a"]);
@@ -1152,12 +1101,12 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
     // "beta": no element of `a` or `c` holds both, `b` has one that does.
     let tags = json!([{"attribute": "tags"}]);
     assert_eq!(lexical("alpha beta", tags.clone(), "all").await, ["b"]);
-    // A document with several matching elements is one candidate. `a` has 30
+    // A document with several matching elements is one candidate. `a` has 300
     // elements that outscore every one of `b` and `c`: more than a first fetch
-    // for two candidates holds, and within the bound of the fetch (41), so the
-    // refill finds the two best documents, `a` and then `b`, whose best element
+    // for 200 candidates holds, and within the bound of the fetch (4,096), so
+    // the refill finds all three documents, `a` and then `b`, whose best element
     // outscores that of `c`.
-    assert_eq!(lexical("alpha", tags.clone(), "any").await, ["a", "b"]);
+    assert_eq!(lexical("alpha", tags.clone(), "any").await, ["a", "b", "c"]);
     // `contains` takes an array the same way.
     let contained = ask(
         &reader,
@@ -1188,7 +1137,7 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
             .0,
         200
     );
-    assert_eq!(lexical("alpha", tags, "any").await, ["a", "f"]);
+    assert_eq!(lexical("alpha", tags, "any").await, ["a", "f", "b", "c"]);
     let weighted = json!([by("subject", 3.0), by("body", 1.0)]);
     let by_several = lexical("alpha", weighted, "any").await;
     assert!(by_several.contains(&"f".to_owned()), "{by_several:?}");
@@ -1572,13 +1521,13 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
     let provider = super::rerank::Provider::open().await;
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
-    // Room for five provider calls of at most 10 millionths of a dollar.
+    // Room for six provider calls of at most 10 millionths of a dollar.
     configure(
         &config,
         &address,
         &format!(
             "[namespace.rerank]\nendpoint='{}'\nmodel='fixture-rerank'\napi_key={{env='FYRR_TEST_SECRET'}}\n\
-             candidates=10\nweight=1\ndeadline='5s'\nspend_limit_microusd=55\nmax_call_cost_microusd=10\n",
+             candidates=75\nweight=1\ndeadline='5s'\nspend_limit_microusd=65\nmax_call_cost_microusd=10\n",
             provider.endpoint
         ),
     );
@@ -1711,12 +1660,31 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
     );
     assert_eq!(provider.calls(), 5);
 
+    // The provider scores as many fused candidates as the namespace asks for,
+    // whatever the limit of the request.
+    let fillers: Vec<Value> = (0..80)
+        .map(|n| json!({"id": format!("f{n}"), "text": "filler", "vector": vector(100 + n, 1024), "readers": ["usr:x"]}))
+        .collect();
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &json!({"upserts": fillers}))
+            .await
+            .0,
+        200
+    );
+    let pooled = json!({"query": "filler", "vector": vector(100, 1024), "limit": 4,
+                        "output": "metadata", "consistency": "strong"});
+    assert_eq!(roots(&ask(&reader, pooled).await).len(), 4);
+    assert_eq!(provider.calls(), 6);
+    assert_eq!(documents(&last_request()).len(), 75);
+
     // The spend limit is the namespace's, whoever asks: the next call is not
     // made and the answer says so.
+    let fused = roots(&ask(&reader, search(json!({"enabled": false}))).await);
     let spent = ask(&reader, search(json!({"query": "again"}))).await;
     assert_eq!(roots(&spent), fused);
     assert_eq!(spent.1["metadata"]["degraded"], json!(["rerank"]));
-    assert_eq!(provider.calls(), 5);
+    assert_eq!(provider.calls(), 6);
 }
 
 /// A namespace declares named vector attributes beside the built-in `vector`,
@@ -1729,12 +1697,7 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
 async fn identity_write_api_searches_named_vector_attributes_on_storage() {
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
-    // Two dense candidates: only the request limit can fetch more.
-    configure(
-        &config,
-        &address,
-        "[namespace.retrieval]\ndense_candidates = 2",
-    );
+    configure(&config, &address, "");
     let writer = Writer::start(&config, &root, address).await;
     let ids = ["a", "b", "c", "d", "e", "f"];
     let mut upserts: Vec<Value> = Vec::new();

@@ -9,7 +9,6 @@ async fn filtered_dense(
     nprobes: usize,
 ) -> (Vec<Candidate>, Telemetry) {
     reader.config.reader.nprobes = nprobes;
-    reader.config.namespace.settings.retrieval.dense_candidates = k;
     let args: SearchInput = serde_json::from_value(serde_json::json!({
         "query":"routing-only query", "sources":sources, "limit":10
     }))
@@ -58,7 +57,7 @@ async fn filtered_ann_on_storage() {
     let mut reader = PreparedReader::open(&config).await.unwrap();
     // Each segment has 8 partitions. A filter takes the index when probing
     // reads fewer bytes than the exact scan of its selection: a 1-bit RaBitQ
-    // code (144 B) per probed row plus 4 * dense_candidates stored vectors
+    // code (144 B) per probed row plus 4 * k stored vectors
     // (2 KiB) against one stored vector per selected row. Every selection
     // below holds at least 400 rows at k <= 10, so each one takes the index,
     // except (f), whose larger k makes the exact scan cheaper.
@@ -95,6 +94,15 @@ async fn filtered_ann_on_storage() {
                 assert!(searched_index(&t), "{t:?}");
                 assert_eq!(rows.len(), 10);
             }
+            // The rescore pool grows with the square root of the rows the
+            // probes inspect, from 4 to 16 rows per candidate: 8 to 32 at two.
+            // The root of 4401 rows is 66, that of one probe's rows below 32.
+            let (rows, t) = filtered_dense(&mut reader, ALL, 2, 65536).await;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(t.dense_candidates_fetched, 32, "{t:?}");
+            let (rows, t) = filtered_dense(&mut reader, ALL, 2, 1).await;
+            assert_eq!(rows.len(), 2);
+            assert!((8..32).contains(&t.dense_candidates_fetched), "{t:?}");
             // (b) 4000 selected rows likewise.
             let (rows, t) = filtered_dense(&mut reader, ALL, 10, 65536).await;
             assert!(searched_index(&t), "{t:?}");
