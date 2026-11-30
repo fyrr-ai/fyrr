@@ -219,9 +219,9 @@ not create.
   published data is then republished, not migrated. A released 5.0 that
   became 5.1 for an additive change stays 5.1 for further additive changes
   and becomes 6.0 after a breaking one. Which contracts and interfaces are
-promised to users, and which stored formats stay internal, is in
-[compatibility](docs/operations.md#compatibility). The SDK's `versions.py` must match the
-  contracts it ships. The configuration schema has its own
+  promised to users, and which stored formats stay internal, is in
+  [compatibility](docs/operations.md#compatibility). The SDK's `versions.py`
+  must match the contracts it ships. The configuration schema has its own
   `x-fyrr-schema-version`, currently `6.0` (S3 and local storage).
   `schemas/openapi.json`, the OpenAPI description of the HTTP API, is
   generated from the request and response types of the `/v1/` routes
