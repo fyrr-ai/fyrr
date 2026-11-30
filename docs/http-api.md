@@ -9,7 +9,7 @@
 >   structured results. Authentication, permissions, deadlines, rate limits
 >   and the scheduler are those of `/mcp`.
 > - `GET /v1/namespaces/{namespace}` [reports](#namespace-report) a
->   namespace's schema, settings, size and index state to an API key with the
+>   namespace's settings with its attributes, size and index state to an API key with the
 >   `admin` or `list` role.
 > - `GET /v1/namespaces` [lists](#listing-namespaces) the namespaces the key
 >   may act in, to the same roles.
@@ -112,9 +112,9 @@ namespace's published version, with no storage request of its own:
 | Field | Meaning |
 | --- | --- |
 | `namespace`, `publication_id` | The namespace and the content publication the answer describes. |
-| `schema` | The typed attributes of the version, name to type; `{}` when it has none. |
 | `settings` | The namespace's [settings](configuration.md), as its policy records them. |
 | `settings.dense_metric`, `settings.dense_element` | The distance (`cosine`, `squared_l2` or `dot`) and the element type (`f16` or `f32`) of the namespace's vectors, fixed when it was created. |
+| `settings.attributes` | The typed [attributes](tuning.md#namespaceattributes) of the version, name to type; absent when it has none. |
 | `settings.vectors` | The namespace's named [vector attributes](tuning.md#namespacevectors); absent when it has none. |
 | `read_only` | Whether the namespace is [frozen](#freezing-a-namespace). Unlike the rest, it is read from the current head (the one the reader's authorization checks share), because a switch is published without a new version. |
 | `rows` | Approximate live rows (a document is one or more rows). |

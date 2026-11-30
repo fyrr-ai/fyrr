@@ -110,10 +110,10 @@ a source is a command.
 
 ## Know what an agent knew
 
-Every successful response carries `publication_id`, `content_version` and
-`committed_at` in its [metadata](mcp-tools.md#response-metadata). Write them
-to the run log next to the change the agent produced. When nobody reads the
-diff, this is the record of which tickets and decisions the agent could see.
+Every successful response carries `publication_id` and `committed_at` in its
+[metadata](mcp-tools.md#response-metadata). Write them to the run log next to
+the change the agent produced. When nobody reads the diff, this is the record of
+which tickets and decisions the agent could see.
 
 A retained publication of a write API namespace can be served again with
 `fyrr writer restore PUBLICATION`

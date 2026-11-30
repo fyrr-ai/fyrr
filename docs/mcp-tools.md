@@ -372,7 +372,7 @@ Every successful tool response carries `metadata`:
 
 | Field | Meaning |
 | --- | --- |
-| `publication_id`, `content_version`, `committed_at` | The publication the request was pinned to. |
+| `publication_id`, `committed_at` | The publication the request was pinned to. |
 | `degraded` | Lanes that did not contribute: `dense` (no query embedding), `rerank`; `lexical` is reserved. |
 | `stale_version` | The answer comes from an older version than the serving head the reader last read: a newer one is published and the reader has not switched to it yet. |
 | `omitted_bytes` | Bytes clipped from the response. |

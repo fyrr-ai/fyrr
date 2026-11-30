@@ -997,7 +997,6 @@ pub struct FilterValue {
 pub struct ResponseMetadata {
     pub schema_version: SchemaVersion,
     pub publication_id: String,
-    pub content_version: u64,
     pub committed_at: McpTime,
     /// Lanes skipped by degradation (e.g. dense after a failed query embedding).
     pub degraded: Vec<Lane>,

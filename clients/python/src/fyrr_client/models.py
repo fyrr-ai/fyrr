@@ -407,8 +407,6 @@ class NamespaceReport(TypedDict):
     """
     namespace: str
     publication_id: str
-    schema: dict[str, AttributeType]
-    """The typed attributes of the version, name to type."""
     settings: NamespaceSettings
     """The namespace's settings, as its policy records them."""
     read_only: bool
@@ -423,11 +421,6 @@ class NamespaceReport(TypedDict):
     """The data that an index of the version does not cover yet."""
     last_write_at: str
     """When the version was published."""
-
-
-class AttributeTypeArray(TypedDict):
-    """A list of values of one scalar type, written `{"array": "string"}`."""
-    array: ElementType
 
 
 class NamespaceSettings(TypedDict):
@@ -575,6 +568,11 @@ class Analyzer(TypedDict):
     """Only with the `ngram` tokenizer: only the n-grams that start a token."""
 
 
+class AttributeTypeArray(TypedDict):
+    """A list of values of one scalar type, written `{"array": "string"}`."""
+    array: ElementType
+
+
 class AttributeIndex(TypedDict):
     """The indexes an attribute has: the scalar one unless it says otherwise, and a
     full-text or an n-gram index when it asks for one. An attribute without an
@@ -683,7 +681,6 @@ class ResponseMetadata(TypedDict):
     """Metadata on every response."""
     schema_version: SchemaVersion
     publication_id: str
-    content_version: int
     committed_at: McpTime
     degraded: list[Lane]
     """Lanes skipped by degradation (e.g. dense after a failed query embedding)."""
@@ -864,14 +861,6 @@ AggregateOp: TypeAlias = Literal["count", "sum", "avg", "min", "max"]
 WriteRow: TypeAlias = dict[str, Any]
 
 
-# The type of an attribute.
-AttributeType: TypeAlias = Literal["string", "bool", "int", "float", "datetime", "uint", "uuid", "bytes"] | AttributeTypeArray
-
-
-# The type of the elements of an array: every scalar type but `bytes`.
-ElementType: TypeAlias = Literal["string", "int", "float", "bool", "datetime", "uint", "uuid"]
-
-
 # Fixed protocol identity recorded in persisted embedding settings.
 EmbeddingApiStyle: TypeAlias = Literal["openai-compatible"]
 
@@ -890,6 +879,14 @@ DenseMetric: TypeAlias = Literal["cosine", "squared_l2", "dot"]
 
 # The element type of a stored vector. A 16-bit float halves the vector
 DenseElement: TypeAlias = Literal["f16", "f32"]
+
+
+# The type of an attribute.
+AttributeType: TypeAlias = Literal["string", "bool", "int", "float", "datetime", "uint", "uuid", "bytes"] | AttributeTypeArray
+
+
+# The type of the elements of an array: every scalar type but `bytes`.
+ElementType: TypeAlias = Literal["string", "int", "float", "bool", "datetime", "uint", "uuid"]
 
 
 # Contract schema version `<major>.<minor>`. Readers accept any minor of their major and reject other majors.

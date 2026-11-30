@@ -254,15 +254,9 @@ impl Reader {
                     .collect();
                 assert_eq!(
                     keys,
-                    [
-                        "ready",
-                        "publication_id",
-                        "lance_version",
-                        "state",
-                        "warm_ready"
-                    ]
-                    .into_iter()
-                    .collect(),
+                    ["ready", "publication_id", "state", "warm_ready"]
+                        .into_iter()
+                        .collect(),
                     "unauthenticated readiness excludes storage and memory counters"
                 );
                 return reader;

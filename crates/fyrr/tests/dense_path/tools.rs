@@ -556,9 +556,11 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     std::fs::write(&other, text.replace("fixture-subject", "other-subject")).unwrap();
     let identity_only = success(&other, &["writer", "commit"]);
     assert_eq!(
-        identity_only["lance_version"],
-        fresh_split["metadata"]["content_version"]
+        identity_only["publication_id"],
+        fresh_split["metadata"]["publication_id"]
     );
+    // The publication alone names the version, not also the Lance version of it.
+    assert!(fresh_split["metadata"].get("content_version").is_none());
     error(
         Mcp::open(&other).call("fetch", json!({"cursor":fresh_split["next_cursor"]})),
         "stale_cursor",
@@ -927,8 +929,8 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     std::fs::write(&other, text.replace("fixture-subject", "other-subject")).unwrap();
     let identity_only = success(&other, &["writer", "commit"]);
     assert_eq!(
-        identity_only["lance_version"],
-        pages[0]["metadata"]["content_version"]
+        identity_only["publication_id"],
+        pages[0]["metadata"]["publication_id"]
     );
     error(
         Mcp::open(&other).call("fetch", json!({"cursor":cursor})),

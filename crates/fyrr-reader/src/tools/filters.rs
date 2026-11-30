@@ -273,7 +273,6 @@ impl PreparedReader {
         ResponseMetadata {
             schema_version: MCP_CONTRACT_VERSION,
             publication_id: self.manifest.publication_id.clone(),
-            content_version: self.manifest.lance_version,
             committed_at: McpTime(self.manifest.committed_at),
             degraded: vec![],
             stale_version: false,

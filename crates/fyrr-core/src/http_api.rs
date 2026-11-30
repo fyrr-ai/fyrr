@@ -10,7 +10,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::attributes::AttributeSchema;
 use crate::mcp::{AggregateInput, FetchInput, Filter, QueryMembers, RecallInput, SearchInput};
 use crate::publication::NamespaceSettings;
 
@@ -76,8 +75,6 @@ pub struct RecallRequest {
 pub struct NamespaceReport {
     pub namespace: String,
     pub publication_id: String,
-    /// The typed attributes of the version, name to type.
-    pub schema: AttributeSchema,
     /// The namespace's settings, as its policy records them.
     pub settings: NamespaceSettings,
     /// Whether the namespace is frozen: writes are refused while it stays readable.

@@ -1905,13 +1905,6 @@
           "publication_id": {
             "type": "string"
           },
-          "schema": {
-            "type": "object",
-            "additionalProperties": {
-              "$ref": "#/components/schemas/AttributeType"
-            },
-            "description": "The typed attributes of the version, name to type."
-          },
           "settings": {
             "$ref": "#/components/schemas/NamespaceSettings",
             "description": "The namespace's settings, as its policy records them."
@@ -1950,7 +1943,6 @@
         "required": [
           "namespace",
           "publication_id",
-          "schema",
           "settings",
           "read_only",
           "rows",
@@ -1960,74 +1952,6 @@
           "last_write_at"
         ],
         "description": "What `GET /v1/namespaces/{namespace}` answers: what the reader holds of the\nnamespace's published version."
-      },
-      "AttributeType": {
-        "oneOf": [
-          {
-            "type": "string",
-            "enum": [
-              "string",
-              "bool"
-            ]
-          },
-          {
-            "type": "string",
-            "const": "int",
-            "description": "64-bit signed integer."
-          },
-          {
-            "type": "string",
-            "const": "float",
-            "description": "64-bit float."
-          },
-          {
-            "type": "string",
-            "const": "datetime",
-            "description": "An RFC 3339 string in requests, stored as UTC microseconds."
-          },
-          {
-            "type": "string",
-            "const": "uint",
-            "description": "64-bit unsigned integer."
-          },
-          {
-            "type": "string",
-            "const": "uuid",
-            "description": "A UUID as 8-4-4-4-12 hexadecimal digits in requests, stored in 16 bytes."
-          },
-          {
-            "type": "string",
-            "const": "bytes",
-            "description": "Base64 in requests. Stored, never filtered, sorted or indexed."
-          },
-          {
-            "type": "object",
-            "properties": {
-              "array": {
-                "$ref": "#/components/schemas/ElementType"
-              }
-            },
-            "required": [
-              "array"
-            ],
-            "additionalProperties": false,
-            "description": "A list of values of one scalar type, written `{\"array\": \"string\"}`."
-          }
-        ],
-        "description": "The type of an attribute."
-      },
-      "ElementType": {
-        "type": "string",
-        "enum": [
-          "string",
-          "int",
-          "float",
-          "bool",
-          "datetime",
-          "uint",
-          "uuid"
-        ],
-        "description": "The type of the elements of an array: every scalar type but `bytes`."
       },
       "NamespaceSettings": {
         "type": "object",
@@ -2459,6 +2383,74 @@
         ],
         "description": "The element type of a stored vector. A 16-bit float halves the vector\ncolumn; a 32-bit one keeps the numbers the caller sent."
       },
+      "AttributeType": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "string",
+              "bool"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "int",
+            "description": "64-bit signed integer."
+          },
+          {
+            "type": "string",
+            "const": "float",
+            "description": "64-bit float."
+          },
+          {
+            "type": "string",
+            "const": "datetime",
+            "description": "An RFC 3339 string in requests, stored as UTC microseconds."
+          },
+          {
+            "type": "string",
+            "const": "uint",
+            "description": "64-bit unsigned integer."
+          },
+          {
+            "type": "string",
+            "const": "uuid",
+            "description": "A UUID as 8-4-4-4-12 hexadecimal digits in requests, stored in 16 bytes."
+          },
+          {
+            "type": "string",
+            "const": "bytes",
+            "description": "Base64 in requests. Stored, never filtered, sorted or indexed."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "array": {
+                "$ref": "#/components/schemas/ElementType"
+              }
+            },
+            "required": [
+              "array"
+            ],
+            "additionalProperties": false,
+            "description": "A list of values of one scalar type, written `{\"array\": \"string\"}`."
+          }
+        ],
+        "description": "The type of an attribute."
+      },
+      "ElementType": {
+        "type": "string",
+        "enum": [
+          "string",
+          "int",
+          "float",
+          "bool",
+          "datetime",
+          "uint",
+          "uuid"
+        ],
+        "description": "The type of the elements of an array: every scalar type but `bytes`."
+      },
       "AttributeIndex": {
         "type": "object",
         "additionalProperties": false,
@@ -2836,11 +2828,6 @@
           "publication_id": {
             "type": "string"
           },
-          "content_version": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
           "committed_at": {
             "$ref": "#/components/schemas/McpTime"
           },
@@ -2868,7 +2855,6 @@
         "required": [
           "schema_version",
           "publication_id",
-          "content_version",
           "committed_at",
           "degraded",
           "stale_version",

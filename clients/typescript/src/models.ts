@@ -493,8 +493,6 @@ export interface NamespaceList {
 export interface NamespaceReport {
   namespace: string;
   publication_id: string;
-  /** The typed attributes of the version, name to type. */
-  schema: Record<string, AttributeType>;
   /** The namespace's settings, as its policy records them. */
   settings: NamespaceSettings;
   /** Whether the namespace is frozen: writes are refused while it stays readable. */
@@ -510,17 +508,6 @@ export interface NamespaceReport {
   /** When the version was published. */
   last_write_at: string;
 }
-
-/** A list of values of one scalar type, written `{"array": "string"}`. */
-export interface AttributeTypeArray {
-  array: ElementType;
-}
-
-/** The type of an attribute. */
-export type AttributeType = "string" | "bool" | "int" | "float" | "datetime" | "uint" | "uuid" | "bytes" | AttributeTypeArray;
-
-/** The type of the elements of an array: every scalar type but `bytes`. */
-export type ElementType = "string" | "int" | "float" | "bool" | "datetime" | "uint" | "uuid";
 
 /**
  * The index and retrieval settings a namespace is created with and keeps for
@@ -706,6 +693,17 @@ export type DenseMetric = "cosine" | "squared_l2" | "dot";
  */
 export type DenseElement = "f16" | "f32";
 
+/** A list of values of one scalar type, written `{"array": "string"}`. */
+export interface AttributeTypeArray {
+  array: ElementType;
+}
+
+/** The type of an attribute. */
+export type AttributeType = "string" | "bool" | "int" | "float" | "datetime" | "uint" | "uuid" | "bytes" | AttributeTypeArray;
+
+/** The type of the elements of an array: every scalar type but `bytes`. */
+export type ElementType = "string" | "int" | "float" | "bool" | "datetime" | "uint" | "uuid";
+
 /**
  * The indexes an attribute has: the scalar one unless it says otherwise, and a
  * full-text or an n-gram index when it asks for one. An attribute without an
@@ -842,7 +840,6 @@ export interface Truncation {
 export interface ResponseMetadata {
   schema_version: SchemaVersion;
   publication_id: string;
-  content_version: number | bigint;
   committed_at: McpTime;
   /** Lanes skipped by degradation (e.g. dense after a failed query embedding). */
   degraded: Lane[];

@@ -1021,7 +1021,7 @@ async fn readiness(State(state): State<HttpState>) -> Response {
     readiness.retain(|key, _| {
         matches!(
             key.as_str(),
-            "ready" | "publication_id" | "lance_version" | "state" | "warm_ready"
+            "ready" | "publication_id" | "state" | "warm_ready"
         )
     });
     let status = if readiness["ready"] == true {
