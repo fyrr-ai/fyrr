@@ -362,6 +362,7 @@ async fn incremental_late_parts_are_above_the_watermark_on_storage() {
         &worker,
         &root,
         &[vec!["x", "y"], vec!["x", "y"]],
+        1,
         async || {
             publish(&commit);
             let first = listing_envelopes(&worker).await;
@@ -802,10 +803,11 @@ async fn incremental_a_read_of_a_rejected_generation_is_refused_on_storage() {
 }
 
 /// A manifest without watermarks, or without its open rejections, is refused: it is
-/// never read as one that took nothing, or rejected nothing.
+/// never read as one that took nothing, or rejected nothing, and nothing is deleted.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_manifest_without_watermarks_is_refused_on_storage() {
+    use futures::TryStreamExt;
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let loaded = fyrr_core::config::load(&worker).unwrap();
@@ -813,6 +815,22 @@ async fn incremental_a_manifest_without_watermarks_is_refused_on_storage() {
     let manifest = publication(&commit).await.0.content.unwrap().manifest;
     let path = object_store::path::Path::from(format!("{ns}/{manifest}"));
     let whole = stored(&commit).await;
+    let objects = async || {
+        let mut paths = Vec::new();
+        for prefix in ["envelopes", "identity", "policy", "publications"] {
+            let listed = store.list(Some(&ns.clone().join(prefix)));
+            paths.extend(
+                listed
+                    .map_ok(|o| o.location)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap(),
+            );
+        }
+        paths.sort();
+        paths
+    };
+    let before = objects().await;
     for field in ["chains", "open_rejections"] {
         let mut older = whole.clone();
         older.as_object_mut().unwrap().remove(field);
@@ -820,7 +838,8 @@ async fn incremental_a_manifest_without_watermarks_is_refused_on_storage() {
             .put(&path, serde_json::to_vec(&older).unwrap().into())
             .await
             .unwrap();
-        for args in [["writer", "commit"], ["writer", "status"]] {
+        for action in ["commit", "status", "maintain"] {
+            let args = ["writer", action];
             let output = host_command(&commit).args(args).output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
@@ -830,5 +849,332 @@ async fn incremental_a_manifest_without_watermarks_is_refused_on_storage() {
         }
         let output = sync(&worker, SyncKind::Content);
         assert!(String::from_utf8_lossy(&output.stdout).contains("publication_invalid"));
+        assert_eq!(objects().await, before);
     }
+}
+
+/// What `writer commit --receipt` answers of `id`: the publication, or the code.
+fn receipt(commit: &Path, id: &str) -> Result<String, String> {
+    let output = host_command(commit)
+        .args(["writer", "commit", "--receipt", id])
+        .output()
+        .unwrap();
+    if output.status.success() {
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            answer["envelope_ids"]
+                .as_array()
+                .unwrap()
+                .contains(&id.into())
+        );
+        return Ok(answer["publication_id"].as_str().unwrap().into());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let code = stderr.lines().rfind(|line| line.starts_with("error: "));
+    Err(code.unwrap()["error: ".len()..].to_owned())
+}
+
+/// Content of another source, published.
+fn published_elsewhere(worker: &Path, commit: &Path, root: &Path, text: usize) {
+    let file = root.join("sources/0.txt");
+    std::fs::write(file, format!("fixture document {text}")).unwrap();
+    worker_sync(worker, &["allowed", "--kind", "content"]);
+    publish(commit);
+}
+
+/// A receipt is of an envelope that a kept publication applied. One that was refused,
+/// that is dead or that waits has none, and of one that was taken before the kept
+/// history nothing is known, unless its rejection is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_receipts_inside_and_outside_the_kept_history_on_storage() {
+    let (worker, commit, root) = listings::published();
+    // Of the first publication, which took the content of the other sources.
+    let (_, first) = (envelopes(&worker).await.into_iter())
+        .find(|(_, e)| e.source_id == "allowed" && e.kind == SyncKind::Content)
+        .unwrap();
+    let dead_first = twin(&worker, &first.envelope_id, |g| g + 1).await;
+    let applied = read(&worker, &root, 2, SyncKind::Content).await.id;
+    publish(&commit);
+    let by = publication(&commit).await.1.publication_id;
+    let dead = twin(&worker, &applied, |g| g + 1).await;
+    read(&worker, &root, 3, SyncKind::Permissions).await;
+    let refused = expire_all(&commit).await;
+    publish(&commit);
+    read(&worker, &root, 4, SyncKind::Permissions).await;
+    publish(&commit);
+    let open_one = change_a(&worker, &root, 5, "r0").await;
+    publish(&commit);
+    assert_eq!(open(&commit).await, std::slice::from_ref(&open_one));
+    let unpublished = Err("receipt_unpublished".to_owned());
+    let expired = Err("receipt_expired".to_owned());
+    let waits = read(&worker, &root, 6, SyncKind::Members).await.id;
+    for (id, answer) in [
+        (&applied, Ok(by.clone())),
+        (&dead, unpublished.clone()),
+        (&dead_first, unpublished.clone()),
+        (&refused[0], unpublished.clone()),
+        (&open_one, unpublished.clone()),
+        (&waits, unpublished.clone()),
+    ] {
+        assert_eq!(receipt(&commit, id), answer, "inside: {id}");
+    }
+    published_elsewhere(&worker, &commit, &root, 2);
+    fyrr_core::clock::advance(std::time::Duration::from_secs(25 * 3600)).unwrap();
+    published_elsewhere(&worker, &commit, &root, 3);
+    for _ in 0..2 {
+        command(&commit, &["writer", "maintain"]);
+    }
+    let waits = read(&worker, &root, 7, SyncKind::Members).await.id;
+    for (id, answer) in [
+        (&applied, expired.clone()),
+        (&dead, expired.clone()),
+        (&dead_first, expired.clone()),
+        (&refused[0], expired.clone()),
+        (&open_one, unpublished.clone()),
+        (&waits, unpublished.clone()),
+    ] {
+        assert_eq!(receipt(&commit, id), answer, "outside: {id}");
+    }
+    assert_eq!(
+        receipt(&commit, &format!("env-{}", "0".repeat(32))),
+        Err("envelope_id_invalid".into())
+    );
+}
+
+/// What a worker of a purged source puts late goes with its data files, also what is
+/// at or below the watermark: a dead one, or one that was refused and replaced. The
+/// files that a kept version names stay until it goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_purge_deletes_the_files_no_kept_version_names_on_storage() {
+    use futures::TryStreamExt;
+    // The first publication takes the data files of its envelopes as they are.
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, false, "watermark", setup);
+    let applied = read(&worker, &root, 1, SyncKind::Content).await.id;
+    publish(&commit);
+    let refused = change_a(&worker, &root, 3, "r0").await;
+    publish(&commit);
+    read(&worker, &root, 4, SyncKind::Content).await;
+    publish(&commit);
+    assert_eq!(open(&commit).await, [""; 0]);
+    let of = |log: &[(object_store::path::Path, PreparedEnvelope)], id: &str| {
+        let found = log.iter().find(|(_, e)| e.envelope_id == id);
+        found.unwrap().1.clone()
+    };
+    let log = envelopes(&worker).await;
+    let (taken, rejected) = (of(&log, &applied), of(&log, &refused));
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let data = |name: &str| object_store::path::Path::from(format!("{ns}/dataset.lance/{name}"));
+    let file = |e: &PreparedEnvelope| match &e.payload {
+        EnvelopePayload::Content(payload) => payload.fragments[0].files[0].path.clone(),
+        _ => unreachable!(),
+    };
+    command(
+        &commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    let kept = file(&taken);
+    store.head(&data(&kept)).await.unwrap();
+    // Each with a data file of its own, but for the one that was applied.
+    let mut gone = Vec::new();
+    for (n, (from, sequence, generation)) in [
+        (&taken, taken.sequence, 9),
+        (&rejected, rejected.sequence, 0),
+        (&taken, taken.sequence + 50, 9),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut late = from.clone();
+        late.sequence = sequence;
+        late.lease_generation += generation;
+        let EnvelopePayload::Content(payload) = &mut late.payload else {
+            unreachable!()
+        };
+        let path = &mut payload.fragments[0].files[0].path;
+        let name = format!("data/late-{n}.lance");
+        let bytes = store
+            .get(&data(&kept))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        store.put(&data(&name), bytes.into()).await.unwrap();
+        path.clone_from(&name);
+        gone.push(name);
+        listings::put_unconfirmed(&worker, late).await;
+    }
+    listings::put_unconfirmed(&worker, taken).await;
+    publish(&commit);
+    for name in &gone {
+        assert!(store.head(&data(name)).await.is_err(), "{name} is left");
+    }
+    store.head(&data(&kept)).await.unwrap();
+    let left = envelopes(&commit).await;
+    assert!(left.iter().all(|(_, e)| e.source_id != "incremental"));
+    fyrr_core::clock::advance(std::time::Duration::from_secs(25 * 3600)).unwrap();
+    published_elsewhere(&worker, &commit, &root, 2);
+    for _ in 0..3 {
+        command(&commit, &["writer", "maintain"]);
+    }
+    assert!(store.head(&data(&kept)).await.is_err(), "{kept} is left");
+    let files: Vec<_> = store
+        .list(Some(&ns.clone().join("evidence")))
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(files.is_empty());
+}
+
+/// After many publications a namespace has no object that grows with them but those
+/// that maintenance cuts, the served manifest is as small as before, and a rejected
+/// permissions read still holds back the content of its source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_many_publications_leave_no_evidence_on_storage() {
+    use futures::TryStreamExt;
+    const PUBLICATIONS: u64 = 30;
+    let (worker, commit, root) = listings::published();
+    read(&worker, &root, 2, SyncKind::Permissions).await;
+    expire_all(&commit).await;
+    publish(&commit);
+    let rejections = open(&commit).await;
+    let held = read(&worker, &root, 3, SyncKind::Content).await;
+    let before = stored(&commit).await;
+    let texts = [&worker, &commit].map(|config| std::fs::read_to_string(config).unwrap());
+    one_row_groups(&worker);
+    one_row_groups(&commit);
+    for n in 0..PUBLICATIONS {
+        let file = root.join(format!("sources/new-{n}.txt"));
+        std::fs::write(file, "fixture document 7").unwrap();
+    }
+    worker_sync(&worker, &["allowed", "--kind", "content"]);
+    publish(&commit);
+    let after = stored(&commit).await;
+    let sequence = |manifest: &Value| manifest["sequence"].as_u64().unwrap();
+    assert!(
+        sequence(&after) >= sequence(&before) + PUBLICATIONS,
+        "{after}"
+    );
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let evidence: Vec<_> = store
+        .list(Some(&ns.join("evidence")))
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(evidence.is_empty());
+    for field in ["chains", "open_rejections", "envelope_ids"] {
+        let size = |manifest: &Value| manifest[field].to_string().len();
+        assert!(size(&after) <= size(&before) + 200, "{field}: {after}");
+    }
+    assert_eq!(open(&commit).await, rejections);
+    assert_eq!(resolved(&commit, &held.id).await, (false, false));
+    for (config, text) in [&worker, &commit].into_iter().zip(&texts) {
+        std::fs::write(config, text).unwrap();
+    }
+    read(&worker, &root, 4, SyncKind::Permissions).await;
+    publish(&commit);
+    assert_eq!(resolved(&commit, &held.id).await, (true, false));
+    healthy(&commit);
+}
+
+/// Cleanup leaves the envelope at each watermark, whose lease generation a cursor
+/// that is lost then follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_cleanup_keeps_the_envelope_at_the_watermark_on_storage() {
+    for kind in [SyncKind::Content, SyncKind::Members, SyncKind::Reconcile] {
+        let (worker, commit, root) = all_kinds().await;
+        for epoch in 3..6 {
+            read(&worker, &root, epoch, kind).await;
+            publish(&commit);
+        }
+        let before = cursor_of(&worker, kind).await.lease.unwrap().epoch;
+        aged(&commit);
+        let mut kept = BTreeSet::new();
+        for kind in KINDS {
+            kept.insert(watermark(&commit, kind).await.unwrap().1);
+        }
+        let log = envelope_ids(&worker).await;
+        let own: BTreeSet<_> = log
+            .into_iter()
+            .filter(|id| id.starts_with("env-incremental-"))
+            .collect();
+        assert_eq!(own, kept, "{kind:?}");
+        lose_cursor(&worker, kind).await;
+        read(&worker, &root, 7, kind).await;
+        let after = cursor_of(&worker, kind).await.lease.unwrap().epoch;
+        assert!(after > before, "{kind:?}: {after} after {before}");
+        publish(&commit);
+        healthy(&commit);
+    }
+}
+
+/// The first reads of a new source read no envelope that is taken, and none twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_the_first_read_of_a_source_reads_what_waits_once_on_storage() {
+    let (worker, commit, root) = all_kinds().await;
+    let taken = envelope_ids(&worker).await;
+    for kind in KINDS {
+        read(&worker, &root, 3, kind).await;
+    }
+    let waits: BTreeSet<_> = envelope_ids(&worker).await;
+    let waits: BTreeSet<_> = waits.difference(&taken).cloned().collect();
+    add_source(&worker, "second");
+    for kind in KINDS {
+        let (counted, requests, _proxy) = observed(&worker);
+        worker_sync(&counted, &["second", "--kind", kind.as_str()]);
+        let requests = requests.lock().unwrap().clone();
+        let count = |id: &String| {
+            let name = format!("/envelopes/{id}.json ");
+            let reads = requests
+                .iter()
+                .filter(|r| r.starts_with("GET ") && r.contains(&name));
+            reads.count()
+        };
+        for id in &taken {
+            assert_eq!(count(id), 0, "{kind:?}: {id}");
+        }
+        for id in &waits {
+            assert!(count(id) <= 1, "{kind:?}: {id} {}", count(id));
+        }
+    }
+    publish(&commit);
+    healthy(&commit);
+}
+
+/// A manifest of the build before, which still names its receipt sets, is read as any
+/// other, and maintenance deletes nothing of what it names there.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_manifest_with_receipt_sets_is_read_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let manifest = publication(&commit).await.0.content.unwrap().manifest;
+    let path = object_store::path::Path::from(format!("{ns}/{manifest}"));
+    let sets = ns.clone().join("evidence").join("1-x.json");
+    store.put(&sets, "{}".into()).await.unwrap();
+    let mut older = stored(&commit).await;
+    older["envelope_evidence"] = json!({
+        "checkpoint": {"generation": 1, "object": "evidence/1-x.json", "digest": "x"},
+        "applied_since": [], "rejected_since": []});
+    store
+        .put(&path, serde_json::to_vec(&older).unwrap().into())
+        .await
+        .unwrap();
+    healthy(&commit);
+    let next = read(&worker, &root, 2, SyncKind::Content).await;
+    publish(&commit);
+    assert_eq!(resolved(&commit, &next.id).await, (true, false));
+    command(&commit, &["writer", "maintain"]);
+    store.head(&sets).await.unwrap();
+    healthy(&commit);
 }

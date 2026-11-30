@@ -118,6 +118,7 @@ writer_errors! {
     PublicationNamespaceInvalid => ("publication_namespace_invalid", false),
     PublicationUnavailable => ("publication_unavailable", false),
     ReceiptUnpublished => ("receipt_unpublished", false),
+    ReceiptExpired => ("receipt_expired", false),
     RestoreHistoryIdentityChanged => ("restore_history_identity_changed", false),
     RestoreWorkingSpaceExhausted => ("restore_working_space_exhausted", false),
     RetiredSourcesFull => ("retired_sources_full", false),

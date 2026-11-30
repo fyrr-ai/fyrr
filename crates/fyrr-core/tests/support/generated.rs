@@ -18,7 +18,7 @@ use fyrr_core::mcp::{
     error_codes, tools_list,
 };
 use fyrr_core::provider::SDK_SERIES;
-use fyrr_core::publication::{EnvelopeCheckpoint, HistoryCut, PolicyArtifact};
+use fyrr_core::publication::{HistoryCut, PolicyArtifact};
 use fyrr_core::schemas::config_schema;
 use fyrr_core::version::Contract;
 
@@ -402,16 +402,6 @@ fn published_files(arrow: &Value) -> Vec<GeneratedFile> {
                 row_acl_sequence: None,
                 retired_sources: Default::default(),
                 read_only: false,
-            }))
-            .unwrap_or_else(|_| unreachable!("JSON serialization is UTF-8")),
-        },
-        GeneratedFile {
-            path: "fixtures/contracts/envelope-checkpoint/valid.json".into(),
-            contents: String::from_utf8(fyrr_core::write_contract(&EnvelopeCheckpoint {
-                schema_version: <EnvelopeCheckpoint as Contract>::VERSION,
-                namespace: "acme".into(),
-                applied_envelope_ids: vec!["env-jira-eng-content-000000000000002a-00000001-ab0dc87cb67ccdbb62a36a806c0cd6c5".into()],
-                rejected_envelope_ids: vec!["env-jira-eng-permissions-0000000000000007-00000001-c0ffee00c0ffee00c0ffee00c0ffee00".into()],
             }))
             .unwrap_or_else(|_| unreachable!("JSON serialization is UTF-8")),
         },

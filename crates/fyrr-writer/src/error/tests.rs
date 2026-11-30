@@ -99,6 +99,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("publication_namespace_invalid", false),
         ("publication_unavailable", false),
         ("receipt_unpublished", false),
+        ("receipt_expired", false),
         ("restore_history_identity_changed", false),
         ("restore_working_space_exhausted", false),
         ("retired_sources_full", false),

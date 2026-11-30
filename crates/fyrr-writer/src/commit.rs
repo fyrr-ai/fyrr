@@ -65,7 +65,7 @@ async fn pending_of(
     mut drained: Option<&mut Drained>,
 ) -> Result<Vec<PreparedEnvelope>> {
     let (store, root) = namespace_store(config)?;
-    let resolved = resolved(config, head).await?;
+    let known = taken(config, head).await?;
     let listed: Vec<_> = store
         .list(Some(&root.join("envelopes")))
         .try_collect()
@@ -73,11 +73,7 @@ async fn pending_of(
     let listed: BTreeMap<_, _> = listed
         .into_iter()
         .filter(|object| {
-            !object
-                .location
-                .filename()
-                .and_then(|n| n.strip_suffix(".json"))
-                .is_some_and(|id| resolved.contains(id))
+            !envelope_id_of(&object.location).is_some_and(|id| known.contains(id))
                 && drained
                     .as_ref()
                     .is_none_or(|drained| drained.get(&object.location) != Some(object))
@@ -92,16 +88,16 @@ async fn pending_of(
             return Err(WriterError::EnvelopeNamespaceInvalid);
         }
         // One stored under another name is resolved by the ID it holds.
-        let taken = !resolved.contains(&envelope.envelope_id);
+        let waits = !known.contains(&envelope.envelope_id);
         match drained.as_deref_mut() {
-            Some(drained) if !taken || !envelope.kind.is_authorization() => {
+            Some(drained) if !waits || !envelope.kind.is_authorization() => {
                 drained.insert(path.clone(), listed[&path].clone());
             }
-            _ if taken => result.push(envelope),
+            _ if waits => result.push(envelope),
             _ => {}
         }
     }
-    let mut result = confirmed(config, head, policy, result, &unreadable, &resolved).await?;
+    let mut result = confirmed(config, head, policy, result, &unreadable, &known).await?;
     result.sort_by(|a, b| (&a.source_id, a.sequence).cmp(&(&b.source_id, b.sequence)));
     crate::telemetry::pending_envelopes(&config.namespace.name, result.len());
     Ok(result)
@@ -111,10 +107,9 @@ async fn pending_of(
 /// status` and the worker match on [`classify`], and on nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
-    /// A publication applied it.
-    Applied,
-    /// A publication rejected it.
-    Rejected,
+    /// [`Taken::contains`] it: a publication applied or rejected it, or it is a dead
+    /// one beside one that was.
+    Taken,
     /// The committer publishes it, or rejects it, at its next commit.
     Pending,
     /// It waits until its chain is whole, and content or a listing also until
@@ -125,15 +120,15 @@ pub(crate) enum State {
     /// An envelope that is not on the chain its cursor confirmed, of a lease
     /// generation not older than the cursor's: a cursor may still confirm it.
     Unconfirmed,
-    /// An envelope that is not on its chain, and that [`Taken::contains`] or is of
-    /// an older lease generation than the cursor's: nothing confirms it, ever.
+    /// An envelope that is not on its chain, of an older lease generation than the
+    /// cursor's: nothing confirms it, ever.
     Dead,
 }
 
 /// What [`classify`] reads beside the envelope. A caller whose envelopes are
-/// all unresolved passes an empty [`Resolved`].
+/// not taken passes an empty [`Taken`].
 pub(crate) struct Facts<'a> {
-    pub(crate) resolved: &'a Resolved,
+    pub(crate) taken: &'a Taken,
     pub(crate) retired: &'a BTreeMap<String, RetiredSource>,
     /// The chains [`chains`] walked, by source and kind.
     pub(crate) chains: &'a BTreeMap<(String, SyncKind), Chain>,
@@ -158,15 +153,9 @@ pub(crate) enum Chain {
 /// which may hold a removal; members wait on nothing.
 pub(crate) fn classify(envelope: &impl Link, facts: &Facts) -> State {
     let (id, source, kind) = (envelope.id(), envelope.source_id(), envelope.kind());
-    if facts.resolved.rejected(id) {
-        return State::Rejected;
-    }
-    if facts.resolved.applied(id) {
-        return State::Applied;
-    }
     let chain = |kind| facts.chains.get(&(source.to_owned(), kind));
     let own = match chain(kind) {
-        _ if facts.resolved.contains(id) => State::Dead,
+        _ if facts.taken.contains(id) => State::Taken,
         _ if facts.retired.contains_key(source) => State::Pending,
         Some(Chain::Whole { ids, .. }) if ids.contains(id) => State::Pending,
         Some(Chain::Whole { generation, .. }) if envelope.lease_generation() < *generation => {
@@ -266,8 +255,8 @@ pub(crate) fn every_chain(config: &Config) -> Vec<(String, SyncKind)> {
 
 /// The envelopes of `pending` that [`classify`] finds pending, with the links
 /// of a chain that the walk read by ID and no listing showed. The chain is read
-/// by ID, never from a listing. `resolved` tells an envelope that was applied
-/// or rejected; every one of `pending` is unresolved. `unreadable` holds the
+/// by ID, never from a listing. `taken` tells what a publication took; none of
+/// `pending` is. `unreadable` holds the
 /// IDs of listed envelopes that do not parse: every chain is walked then, so
 /// that the source whose chain names one is blocked, and only that one. One
 /// that no chain names and no broken chain can hold could hide a revoke: the
@@ -278,7 +267,7 @@ pub(crate) async fn confirmed(
     policy: Option<&PolicyArtifact>,
     pending: Vec<PreparedEnvelope>,
     unreadable: &BTreeSet<String>,
-    resolved: &Resolved,
+    taken: &Taken,
 ) -> Result<Vec<PreparedEnvelope>> {
     let mut keys: BTreeSet<_> = pending
         .iter()
@@ -303,22 +292,14 @@ pub(crate) async fn confirmed(
         .into_iter()
         .map(|e| (e.envelope_id.clone(), e))
         .collect();
-    let (chains, links) = chains(
-        config,
-        resolved.chains(),
-        policy,
-        &keys,
-        unreadable,
-        &listed,
-    )
-    .await?;
+    let (chains, links) = chains(config, &taken.chains, policy, &keys, unreadable, &listed).await?;
     let mut kept: Vec<_> = links
         .into_iter()
         .filter(|link| !listed.contains_key(&link.envelope_id))
         .collect();
     kept.extend(listed.into_values());
     let facts = Facts {
-        resolved: &Resolved::default(),
+        taken: &Taken::default(),
         retired: &policy.retired_sources,
         chains: &chains,
     };
@@ -581,56 +562,61 @@ pub(crate) async fn chain_log(config: &Config, source: &str, kind: SyncKind) -> 
     let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
         return Ok(log);
     };
-    let (paths, resolved) = envelope_paths(config, &head).await?;
-    log.watermark = resolved.watermark(source, kind).cloned();
+    let (mut paths, taken) = envelope_paths(config, &head).await?;
+    log.watermark = taken.watermark(source, kind).cloned();
     // Before the first content nothing was applied: what was refused is read again.
     log.left = log.watermark.is_some() && head.content.is_some();
     for at in (log.watermark.iter().map(|end| &end.id))
-        .chain(resolved.open_rejections())
+        .chain(&taken.open_rejections)
         .filter_map(|id| chain_position(id))
         .filter(|at| (at.source_id, at.kind) == (source, kind))
     {
         log.sequence = log.sequence.max(at.sequence);
         log.rejection_generation = log.rejection_generation.max(at.rejection_generation);
     }
+    paths.retain(|path| {
+        let at = envelope_id_of(path).and_then(chain_position);
+        at.is_some_and(|at| (at.source_id, at.kind) == (source, kind))
+    });
     let (read, unreadable) = read_envelopes(config, &paths).await?;
-    // An envelope that does not parse may be one of this chain's, of a
-    // sequence or generation a new cursor must exceed.
+    // One of this chain's that does not parse may be of a generation a new cursor
+    // must exceed.
     if !unreadable.is_empty() {
         return Err(WriterError::PublicationInvalid);
     }
-    for (path, envelope) in read {
-        if envelope.source_id != source || envelope.kind != kind {
-            continue;
-        }
+    for (_, envelope) in read {
         log.generation = log.generation.max(envelope.lease_generation);
         log.sequence = log.sequence.max(envelope.sequence);
         log.rejection_generation = log.rejection_generation.max(envelope.rejection_generation);
-        log.left |= envelope.lease_generation > 0
-            && !path
-                .filename()
-                .and_then(|n| n.strip_suffix(".json"))
-                .is_some_and(|id| resolved.contains(id));
+        log.left |= envelope.lease_generation > 0 && !taken.contains(&envelope.envelope_id);
     }
     Ok(log)
 }
 
-pub async fn envelope_paths(config: &Config, head: &ServingHead) -> Result<(Vec<Path>, Resolved)> {
+/// The ID that the name of an object of the log states.
+pub(crate) fn envelope_id_of(path: &Path) -> Option<&str> {
+    path.filename()?.strip_suffix(".json")
+}
+
+pub async fn envelope_paths(
+    config: &Config,
+    head: &ServingHead,
+) -> Result<(Vec<Path>, Arc<Taken>)> {
     let (store, root) = namespace_store(config)?;
-    let resolved = resolved(config, head).await?;
+    let taken = taken(config, head).await?;
     let paths: Vec<_> = store
         .list(Some(&root.clone().join("envelopes")))
         .try_collect()
         .await?;
-    Ok((paths.into_iter().map(|p| p.location).collect(), resolved))
+    Ok((paths.into_iter().map(|p| p.location).collect(), taken))
 }
 
 /// What the served head took of each chain, and the rejections that nothing
 /// replaced.
 #[derive(Debug, Default)]
-pub(crate) struct Taken {
+pub struct Taken {
     pub(crate) chains: Chains,
-    open_rejections: Vec<String>,
+    pub open_rejections: Vec<String>,
 }
 
 impl Taken {
@@ -650,13 +636,13 @@ impl Taken {
         }
     }
 
-    fn watermark(&self, source: &str, kind: SyncKind) -> Option<&LastEnvelope> {
+    pub(crate) fn watermark(&self, source: &str, kind: SyncKind) -> Option<&LastEnvelope> {
         self.chains.get(source)?.get(&kind)
     }
 
     /// Whether `id` is at or below the watermark of its chain, or of an older
     /// generation than an open rejection of it, which no link above has.
-    pub(crate) fn contains(&self, id: &str) -> bool {
+    pub fn contains(&self, id: &str) -> bool {
         chain_position(id).is_some_and(|at| {
             let open = self
                 .open_rejections
@@ -668,6 +654,15 @@ impl Taken {
                     .filter(|open| (open.source_id, open.kind) == (at.source_id, at.kind))
                     .any(|open| open.rejection_generation > at.rejection_generation)
         })
+    }
+
+    /// The oldest open rejection of `source` and `kind`, where its replacement starts.
+    pub(crate) fn rewind(&self, source: &str, kind: SyncKind) -> Option<&String> {
+        let open = self.open_rejections.iter().filter_map(|id| {
+            let at = chain_position(id)?;
+            ((at.source_id, at.kind) == (source, kind)).then_some((at.sequence, id))
+        });
+        open.min().map(|(_, id)| id)
     }
 }
 
@@ -734,243 +729,51 @@ fn replaced(rejected: &ChainPosition, reads: &[&PreparedEnvelope]) -> bool {
     })
 }
 
-/// The envelopes the served head resolved, as [`resolved`] reads them.
-#[derive(Debug, Default)]
-pub struct Resolved {
-    /// What the served manifest records.
-    published: Arc<Published>,
-    /// What the head rejected before the first publication.
-    head_rejected: BTreeSet<String>,
-}
-
-/// What one manifest took, and what its evidence records of it and every older
-/// one: the checkpoint it names, which the manifests that name it share, and the
-/// IDs since.
-#[derive(Debug, Default)]
-struct Published {
-    checkpoint: Arc<Ids>,
-    since: Ids,
-    taken: Taken,
-}
-
-#[derive(Debug, Default)]
-struct Ids {
-    applied: BTreeSet<String>,
-    rejected: BTreeSet<String>,
-}
-
-impl Published {
-    fn applied(&self, id: &str) -> bool {
-        self.checkpoint.applied.contains(id) || self.since.applied.contains(id)
-    }
-
-    fn rejected(&self, id: &str) -> bool {
-        self.checkpoint.rejected.contains(id) || self.since.rejected.contains(id)
-    }
-}
-
-impl Resolved {
-    /// Applied by a publication and rejected by none.
-    pub fn applied(&self, id: &str) -> bool {
-        self.published.applied(id) && !self.rejected(id)
-    }
-
-    /// Rejected by a publication, or by the head before its next one.
-    pub fn rejected(&self, id: &str) -> bool {
-        self.head_rejected.contains(id) || self.published.rejected(id)
-    }
-
-    pub(crate) fn chains(&self) -> &Chains {
-        &self.published.taken.chains
-    }
-
-    pub(crate) fn watermark(&self, source: &str, kind: SyncKind) -> Option<&LastEnvelope> {
-        self.published.taken.watermark(source, kind)
-    }
-
-    /// [`Taken::contains`]: no commit takes it.
-    pub fn contains(&self, id: &str) -> bool {
-        self.published.taken.contains(id)
-    }
-
-    pub fn open_rejections(&self) -> &[String] {
-        &self.published.taken.open_rejections
-    }
-
-    /// The oldest open rejection of `source` and `kind`, where its replacement starts.
-    pub(crate) fn rewind(&self, source: &str, kind: SyncKind) -> Option<&String> {
-        let open = self.open_rejections().iter().filter_map(|id| {
-            let at = chain_position(id)?;
-            ((at.source_id, at.kind) == (source, kind)).then_some((at.sequence, id))
-        });
-        open.min().map(|(_, id)| id)
-    }
-
-    pub fn applied_ids(&self) -> impl Iterator<Item = &String> {
-        let published = &self.published;
-        published
-            .checkpoint
-            .applied
-            .union(&published.since.applied)
-            .filter(|id| !self.rejected(id))
-    }
-
-    pub fn rejected_ids(&self) -> impl Iterator<Item = &String> {
-        let published = &self.published;
-        let rejected: BTreeSet<_> = self
-            .head_rejected
-            .iter()
-            .chain(&published.checkpoint.rejected)
-            .chain(&published.since.rejected)
-            .collect();
-        rejected.into_iter()
-    }
-}
-
-/// The evidence this process read last of each namespace, by storage and
-/// incarnation, least recently used first: the manifest it was read from, the
-/// checkpoint that manifest names, and what they record. A manifest is
-/// immutable and names its checkpoint by digest, so an idle tick reads
-/// neither again, and a new publication reads only its manifest while the
-/// checkpoint stays. A process that serves many namespaces keeps the newest
-/// `PUBLISHED_MAX` of them.
+/// What this process read last of each namespace, by storage and incarnation, least
+/// recently used first: a manifest is immutable, so an idle tick reads it once. A
+/// process that serves many namespaces keeps the newest `TAKEN_MAX` of them.
 struct Held {
     namespace: (String, String),
     manifest: String,
-    checkpoint: GenerationPointer,
-    published: Arc<Published>,
+    taken: Arc<Taken>,
 }
-static PUBLISHED: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
-const PUBLISHED_MAX: usize = 16;
+static TAKEN: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
+const TAKEN_MAX: usize = 16;
 
-/// What the served head resolved: the evidence of its manifest, which covers
-/// that publication and every older one (the checkpoint it names and the IDs
-/// since), and what the head rejected after it. The only reader of envelope
-/// evidence: no older manifest is read.
-pub async fn resolved(config: &Config, head: &ServingHead) -> Result<Resolved> {
-    resolved_of(config, head, None).await
-}
-
-/// As [`resolved`], from the served manifest when the caller has read it.
-async fn resolved_of(
-    config: &Config,
-    head: &ServingHead,
-    served: Option<&ContentManifest>,
-) -> Result<Resolved> {
-    let head_rejected = head.rejected_envelope_ids.iter().cloned().collect();
+/// What the served head took: its manifest tells it of every older one.
+pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
     let Some(pointer) = &head.content else {
-        return Ok(Resolved {
-            published: Arc::new(Published {
-                taken: Taken::new(head, None),
-                ..Published::default()
-            }),
-            head_rejected,
-        });
+        return Ok(Arc::new(Taken::new(head, None)));
     };
     let namespace = (dataset_uri(config), head.incarnation.clone());
-    let held = {
-        let mut cache = PUBLISHED
-            .lock()
-            .map_err(|_| WriterError::RuntimeUnavailable)?;
-        let at = cache.iter().position(|held| held.namespace == namespace);
-        at.map(|at| {
-            let held = cache.remove(at);
-            let found = (
-                held.manifest.clone(),
-                held.checkpoint.clone(),
-                held.published.clone(),
-            );
-            cache.push(held);
-            found
-        })
-    };
-    if let Some((manifest, _, published)) = &held
-        && *manifest == pointer.manifest
+    let cache = || TAKEN.lock().map_err(|_| WriterError::RuntimeUnavailable);
     {
-        return Ok(Resolved {
-            published: published.clone(),
-            head_rejected,
-        });
+        let mut cache = cache()?;
+        if let Some(at) = cache.iter().position(|held| held.namespace == namespace) {
+            let held = cache.remove(at);
+            let taken = held.taken.clone();
+            let served = held.manifest == pointer.manifest;
+            cache.push(held);
+            if served {
+                return Ok(taken);
+            }
+        }
     }
     let (store, root) = namespace_store(config)?;
-    let read;
-    let manifest = match served {
-        Some(manifest) => manifest,
-        None => {
-            read = fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest)
-                .await?;
-            &read
-        }
-    };
-    let evidence = manifest.envelope_evidence.clone();
-    let checkpoint = match held {
-        Some((_, held, published)) if held == evidence.checkpoint => published.checkpoint.clone(),
-        // Maintenance keeps the checkpoint of every retained manifest.
-        _ => {
-            let checkpoint = read_checkpoint(store.as_ref(), &root, &evidence.checkpoint)
-                .await?
-                .ok_or(WriterError::PublicationInvalid)?;
-            Arc::new(Ids {
-                applied: checkpoint.applied_envelope_ids.into_iter().collect(),
-                rejected: checkpoint.rejected_envelope_ids.into_iter().collect(),
-            })
-        }
-    };
-    let published = Arc::new(Published {
-        checkpoint,
-        since: Ids {
-            applied: evidence.applied_since.into_iter().collect(),
-            rejected: evidence.rejected_since.into_iter().collect(),
-        },
-        taken: Taken::new(head, Some(manifest)),
-    });
-    let mut cache = PUBLISHED
-        .lock()
-        .map_err(|_| WriterError::RuntimeUnavailable)?;
+    let manifest =
+        fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
+    let taken = Arc::new(Taken::new(head, Some(&manifest)));
+    let mut cache = cache()?;
     cache.retain(|held| held.namespace != namespace);
-    if cache.len() >= PUBLISHED_MAX {
+    if cache.len() >= TAKEN_MAX {
         cache.remove(0);
     }
     cache.push(Held {
         namespace,
         manifest: pointer.manifest.clone(),
-        checkpoint: evidence.checkpoint,
-        published: published.clone(),
+        taken: taken.clone(),
     });
-    Ok(Resolved {
-        published,
-        head_rejected,
-    })
-}
-
-/// The checkpoint a manifest names. `None` when maintenance removed it as
-/// superseded. A checkpoint that is not the one named is an error, never skipped.
-pub(crate) async fn read_checkpoint(
-    store: &dyn ObjectStore,
-    root: &Path,
-    pointer: &GenerationPointer,
-) -> Result<Option<EnvelopeCheckpoint>> {
-    if !pointer.object.starts_with("evidence/") || pointer.object.contains("..") {
-        return Err(WriterError::PublicationInvalid);
-    }
-    let bytes = match store
-        .get(&Path::from(format!("{root}/{}", pointer.object)))
-        .await
-    {
-        Ok(object) => object
-            .bytes()
-            .await
-            .map_err(|_| WriterError::StorageUnavailable)?,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
-        Err(_) => return Err(WriterError::StorageUnavailable),
-    };
-    if digest(&bytes) != pointer.digest {
-        return Err(WriterError::PublicationInvalid);
-    }
-    Ok(Some(fyrr_reader::storage::parse_stored(
-        &bytes,
-        fyrr_reader::storage::StorageError::PublicationInvalid,
-    )?))
+    Ok(taken)
 }
 
 /// A receipt is a projection of a published manifest, never a stored artifact.
@@ -993,8 +796,9 @@ pub async fn receipt(config: &Config, envelope_id: &str) -> Result<CommitReceipt
     if head.namespace != config.namespace.name {
         return Err(WriterError::PublicationNamespaceInvalid);
     }
-    // The retained publications name the one that applied it.
-    let mut served = None;
+    // The kept publications name the one that applied it.
+    let mut oldest = None;
+    let mut open = false;
     let mut chain = fyrr_reader::storage::manifest_chain(
         store,
         root,
@@ -1011,20 +815,18 @@ pub async fn receipt(config: &Config, envelope_id: &str) -> Result<CommitReceipt
                 envelope_ids: manifest.envelope_ids,
             });
         }
-        served.get_or_insert(manifest);
+        open |= manifest.open_rejections.iter().any(|id| id == envelope_id);
+        oldest = Some(manifest);
     }
-    // Maintenance deleted the publications outside the purge window; the
-    // evidence still tells that the envelope was applied, not by which one.
-    if !resolved_of(config, &head, served.as_ref())
-        .await?
-        .applied(envelope_id)
-    {
-        return Err(WriterError::ReceiptUnpublished);
-    }
-    Ok(CommitReceipt {
-        lance_version: 0,
-        publication_id: None,
-        envelope_ids: vec![envelope_id.to_owned()],
+    // What the oldest kept one had taken, a publication before it may have applied.
+    let gone = oldest.is_some_and(|manifest| {
+        manifest.previous_publication_id.is_some()
+            && Taken::new(&head, Some(&manifest)).contains(envelope_id)
+    });
+    Err(if gone && !open {
+        WriterError::ReceiptExpired
+    } else {
+        WriterError::ReceiptUnpublished
     })
 }
 
@@ -1189,8 +991,8 @@ pub(crate) async fn commit_group(
     head: &ServingHead,
     policy: &PolicyArtifact,
 ) -> Result<Vec<PreparedEnvelope>> {
-    let resolved = resolved(config, head).await?;
-    let published = resolved.open_rejections();
+    let taken = taken(config, head).await?;
+    let published = &taken.open_rejections;
     // A replacement that is pending replaces a rejection for the order of its key.
     let reads: Vec<_> = pending.iter().collect();
     let unresolved = open_rejections(published, &reads);
@@ -1199,7 +1001,7 @@ pub(crate) async fn commit_group(
     // except before the first content, when the authorization waits in every group:
     // the replacement is committed with the content, or rejected and it waits again.
     let held_by = if head.content.is_none() {
-        unresolved.as_slice()
+        &unresolved
     } else {
         published
     };
@@ -1664,7 +1466,7 @@ fn blocked_sources(rejections: &[String], policy: &PolicyArtifact) -> BTreeSet<S
 #[cfg(test)]
 mod classify_tests {
     use super::*;
-    use State::*;
+    use State::{Blocked, Dead, Pending, Unconfirmed};
 
     /// Every state of every kind: what `classify` makes of an envelope of
     /// `source`, ID `on`, lease generation 1, beside the cursor's generation 2.
@@ -1693,203 +1495,65 @@ mod classify_tests {
         use SyncKind::{Content, Members, Permissions, Reconcile};
         let broken = |kind| Some((kind, Chain::Broken));
         let on = |kind, ids: &[&str], generation| Some((kind, whole(ids, generation)));
-        // kind, source, applied, rejected, the chain walked, state
-        type Case = (
-            SyncKind,
-            &'static str,
-            &'static [&'static str],
-            &'static [&'static str],
-            Option<(SyncKind, Chain)>,
-            State,
-        );
+        // kind, source, the chain walked, state
+        type Case = (SyncKind, &'static str, Option<(SyncKind, Chain)>, State);
         let cases: Vec<Case> = vec![
-            (Content, "source", &["on"], &[], None, Applied),
-            (
-                Reconcile,
-                "source",
-                &["on"],
-                &[],
-                broken(Permissions),
-                Applied,
-            ),
-            (Members, "source", &["on"], &[], None, Applied),
-            (
-                Permissions,
-                "source",
-                &["on"],
-                &[],
-                on(Permissions, &["on"], 2),
-                Applied,
-            ),
-            (Content, "source", &["on"], &["on"], None, Rejected),
-            (Reconcile, "source", &[], &["on"], None, Rejected),
-            (Members, "source", &["on"], &["on"], None, Rejected),
-            (Permissions, "retired", &[], &["on"], None, Rejected),
-            (
-                Content,
-                "source",
-                &[],
-                &[],
-                on(Content, &["on"], 2),
-                Pending,
-            ),
-            (Content, "retired", &[], &[], None, Pending),
-            (
-                Reconcile,
-                "source",
-                &[],
-                &[],
-                on(Reconcile, &["on"], 2),
-                Pending,
-            ),
-            (Reconcile, "retired", &[], &[], None, Pending),
-            (
-                Members,
-                "source",
-                &[],
-                &[],
-                on(Members, &["on"], 2),
-                Pending,
-            ),
-            (Members, "retired", &[], &[], None, Pending),
-            (
-                Permissions,
-                "source",
-                &[],
-                &[],
-                on(Permissions, &["on"], 2),
-                Pending,
-            ),
-            (Permissions, "retired", &[], &[], None, Pending),
+            (Content, "source", on(Content, &["on"], 2), Pending),
+            (Content, "retired", None, Pending),
+            (Reconcile, "source", on(Reconcile, &["on"], 2), Pending),
+            (Reconcile, "retired", None, Pending),
+            (Members, "source", on(Members, &["on"], 2), Pending),
+            (Members, "retired", None, Pending),
+            (Permissions, "source", on(Permissions, &["on"], 2), Pending),
+            (Permissions, "retired", None, Pending),
             // A link of a broken chain waits.
-            (Reconcile, "source", &[], &[], broken(Reconcile), Blocked),
-            (Content, "source", &[], &[], broken(Content), Blocked),
-            (Members, "source", &[], &[], broken(Members), Blocked),
-            (
-                Permissions,
-                "source",
-                &[],
-                &[],
-                broken(Permissions),
-                Blocked,
-            ),
+            (Reconcile, "source", broken(Reconcile), Blocked),
+            (Content, "source", broken(Content), Blocked),
+            (Members, "source", broken(Members), Blocked),
+            (Permissions, "source", broken(Permissions), Blocked),
             // An envelope off its chain never publishes.
-            (Content, "source", &[], &[], None, Unconfirmed),
-            (
-                Content,
-                "source",
-                &[],
-                &[],
-                broken(Permissions),
-                Unconfirmed,
-            ),
-            (
-                Content,
-                "source",
-                &[],
-                &[],
-                on(Content, &["other"], 1),
-                Unconfirmed,
-            ),
-            (
-                Content,
-                "source",
-                &[],
-                &[],
-                on(Content, &["other"], 2),
-                Dead,
-            ),
-            (Reconcile, "source", &[], &[], None, Unconfirmed),
+            (Content, "source", None, Unconfirmed),
+            (Content, "source", broken(Permissions), Unconfirmed),
+            (Content, "source", on(Content, &["other"], 1), Unconfirmed),
+            (Content, "source", on(Content, &["other"], 2), Dead),
+            (Reconcile, "source", None, Unconfirmed),
+            (Reconcile, "source", broken(Permissions), Unconfirmed),
             (
                 Reconcile,
                 "source",
-                &[],
-                &[],
-                broken(Permissions),
-                Unconfirmed,
-            ),
-            (
-                Reconcile,
-                "source",
-                &[],
-                &[],
                 on(Reconcile, &["other"], 1),
                 Unconfirmed,
             ),
-            (
-                Reconcile,
-                "source",
-                &[],
-                &[],
-                on(Reconcile, &["other"], 2),
-                Dead,
-            ),
-            (Members, "source", &[], &[], None, Unconfirmed),
-            (
-                Members,
-                "source",
-                &[],
-                &[],
-                on(Members, &["other"], 1),
-                Unconfirmed,
-            ),
-            (
-                Members,
-                "source",
-                &[],
-                &[],
-                on(Members, &["other"], 2),
-                Dead,
-            ),
-            (Permissions, "source", &[], &[], None, Unconfirmed),
+            (Reconcile, "source", on(Reconcile, &["other"], 2), Dead),
+            (Members, "source", None, Unconfirmed),
+            (Members, "source", on(Members, &["other"], 1), Unconfirmed),
+            (Members, "source", on(Members, &["other"], 2), Dead),
+            (Permissions, "source", None, Unconfirmed),
             (
                 Permissions,
                 "source",
-                &[],
-                &[],
                 on(Permissions, &["other"], 1),
                 Unconfirmed,
             ),
-            (
-                Permissions,
-                "source",
-                &[],
-                &[],
-                on(Permissions, &["other"], 2),
-                Dead,
-            ),
+            (Permissions, "source", on(Permissions, &["other"], 2), Dead),
         ];
-        for (kind, source, applied, rejected, chain, state) in cases {
+        for (kind, source, chain, state) in cases {
             let mut envelope = base.clone();
             envelope.kind = kind;
             envelope.source_id = source.into();
             envelope.envelope_id = "on".into();
             envelope.lease_generation = 1;
-            let (applied, rejected, chains) = (set(applied), set(rejected), chains(source, chain));
-            let resolved = Resolved {
-                published: Arc::new(Published {
-                    checkpoint: Arc::new(Ids {
-                        applied: applied.clone(),
-                        rejected: rejected.clone(),
-                    }),
-                    ..Published::default()
-                }),
-                head_rejected: BTreeSet::new(),
-            };
+            let chains = chains(source, chain);
             let facts = Facts {
-                resolved: &resolved,
+                taken: &Taken::default(),
                 retired: &retired,
                 chains: &chains,
             };
-            assert_eq!(
-                classify(&envelope, &facts),
-                state,
-                "{kind:?} of {source}, applied {applied:?}, rejected {rejected:?}"
-            );
+            assert_eq!(classify(&envelope, &facts), state, "{kind:?} of {source}");
         }
-        // An envelope at or below the watermark that nothing resolved is dead,
-        // whatever its chain and lease generation; the next one is not.
-        for (at, state) in [(1, Dead), (2, Dead), (3, Pending)] {
+        // An envelope at or below the watermark is taken, whatever its chain and lease
+        // generation, also of a retired source; the next one is not.
+        for (at, state) in [(1, State::Taken), (2, State::Taken), (3, Pending)] {
             let mut envelope = base.clone();
             envelope.source_id = "source".into();
             envelope.lease_generation = 9;
@@ -1897,15 +1561,11 @@ mod classify_tests {
                 fyrr_core::envelope::envelope_id("acme", "source", base.kind, sequence, 0, None)
             };
             envelope.envelope_id = id(at);
-            let mut published = Published::default();
-            advance(&mut published.taken.chains, [&id(2)]);
-            let resolved = Resolved {
-                published: Arc::new(published),
-                head_rejected: BTreeSet::new(),
-            };
+            let mut taken = Taken::default();
+            advance(&mut taken.chains, [&id(2)]);
             let chains = chains("source", on(base.kind, &[&envelope.envelope_id], 2));
             let facts = Facts {
-                resolved: &resolved,
+                taken: &taken,
                 retired: &retired,
                 chains: &chains,
             };
@@ -1931,7 +1591,7 @@ mod classify_tests {
                 (("source".to_owned(), beside), Chain::Broken),
             ]);
             let facts = Facts {
-                resolved: &Resolved::default(),
+                taken: &Taken::default(),
                 retired: &retired,
                 chains: &chains,
             };
@@ -1941,157 +1601,8 @@ mod classify_tests {
 }
 
 #[cfg(test)]
-mod evidence_tests {
+mod taken_tests {
     use super::*;
-
-    fn ids(prefix: char, count: usize) -> Vec<String> {
-        (0..count)
-            .map(|i| format!("env-{prefix}{i:031x}"))
-            .collect()
-    }
-
-    /// A namespace whose newest manifest carries evidence over a checkpoint of
-    /// `old` applied ids and `since` applied ids since; the manifest it
-    /// names as its predecessor is not stored.
-    async fn namespace(
-        old: usize,
-        since: usize,
-    ) -> (Config, ServingHead, ContentManifest, Vec<String>) {
-        let (config, _root) = crate::lease::tests::local_config("acme");
-        let mut manifest: ContentManifest = serde_json::from_str(include_str!(
-            "../../../fixtures/contracts/content-manifest/manifest.json"
-        ))
-        .unwrap();
-        let head: ServingHead = serde_json::from_str(include_str!(
-            "../../../fixtures/contracts/serving-head/head.json"
-        ))
-        .unwrap();
-        let (store, root) = namespace_store(&config).unwrap();
-        let applied = ids('a', old);
-        let checkpoint = EnvelopeCheckpoint {
-            schema_version: <EnvelopeCheckpoint as fyrr_core::Contract>::VERSION,
-            namespace: "acme".into(),
-            applied_envelope_ids: applied.clone(),
-            rejected_envelope_ids: ids('b', 1),
-        };
-        manifest.envelope_evidence = EnvelopeEvidence {
-            checkpoint: crate::prepare::put_generation(
-                store.as_ref(),
-                &root,
-                "evidence",
-                1,
-                &checkpoint,
-            )
-            .await
-            .unwrap(),
-            applied_since: ids('c', since),
-            rejected_since: Vec::new(),
-        };
-        store
-            .put(
-                &Path::from(format!("{root}/publications/pub-000042.json")),
-                write_contract(&manifest).into(),
-            )
-            .await
-            .unwrap();
-        (config, head, manifest, applied)
-    }
-
-    fn set(ids: impl IntoIterator<Item = String>) -> BTreeSet<String> {
-        ids.into_iter().collect()
-    }
-
-    /// The newest manifest's evidence answers for the whole chain: the older
-    /// manifest it names, which is not stored, is never read.
-    #[tokio::test]
-    async fn a_manifest_with_evidence_ends_the_walk_of_the_chain() {
-        let (config, mut head, manifest, applied) = namespace(3, 2).await;
-        assert!(manifest.previous_publication_id.is_some());
-        head.rejected_envelope_ids = ids('d', 1);
-        let resolved = resolved(&config, &head).await.unwrap();
-        let expected = set(applied.into_iter().chain(ids('c', 2)));
-        assert_eq!(set(resolved.applied_ids().cloned()), expected);
-        let rejected = set(ids('b', 1).into_iter().chain(ids('d', 1)));
-        assert_eq!(set(resolved.rejected_ids().cloned()), rejected);
-    }
-
-    /// "Applied" is applied and rejected by none: an envelope a publication
-    /// lists as both, or that the head rejected since, is rejected.
-    #[tokio::test]
-    async fn an_envelope_also_rejected_is_not_applied() {
-        let (config, mut head, _, applied) = namespace(3, 0).await;
-        head.rejected_envelope_ids = vec![applied[0].clone()];
-        let resolved = resolved(&config, &head).await.unwrap();
-        assert!(resolved.rejected(&applied[0]) && !resolved.applied(&applied[0]));
-        assert!(resolved.applied(&applied[1]) && !resolved.rejected(&applied[1]));
-    }
-
-    /// Ids gather in the manifests until a new checkpoint takes them over,
-    /// with every older receipt.
-    #[tokio::test]
-    async fn a_new_checkpoint_takes_over_the_ids_that_gathered() {
-        let (config, head, manifest, applied) = namespace(3, publication::CHECKPOINT_IDS - 2).await;
-        let (store, root) = namespace_store(&config).unwrap();
-        let receipts = ids('e', 1);
-        let carried = publication::envelope_evidence(
-            &config,
-            store.as_ref(),
-            &root,
-            &head,
-            Some(&manifest),
-            &receipts,
-            43,
-        )
-        .await
-        .unwrap();
-        assert_eq!(carried.checkpoint, manifest.envelope_evidence.checkpoint);
-        assert_eq!(carried.applied_since.len(), publication::CHECKPOINT_IDS - 1);
-        let receipts = ids('e', 2);
-        let rolled = publication::envelope_evidence(
-            &config,
-            store.as_ref(),
-            &root,
-            &head,
-            Some(&manifest),
-            &receipts,
-            43,
-        )
-        .await
-        .unwrap();
-        assert!(rolled.applied_since.is_empty() && rolled.rejected_since.is_empty());
-        let checkpoint: EnvelopeCheckpoint =
-            fyrr_reader::storage::artifact(store.as_ref(), &root, &rolled.checkpoint)
-                .await
-                .unwrap();
-        let expected = set(applied
-            .into_iter()
-            .chain(ids('c', publication::CHECKPOINT_IDS - 2))
-            .chain(receipts));
-        assert_eq!(set(checkpoint.applied_envelope_ids), expected);
-        assert_eq!(checkpoint.rejected_envelope_ids, ids('b', 1));
-    }
-
-    /// The checkpoint of the served manifest is always kept: one that is
-    /// missing, or not the one named, stops the read.
-    #[tokio::test]
-    async fn a_missing_or_wrong_checkpoint_is_refused() {
-        let (config, head, manifest, _) = namespace(3, 2).await;
-        let (store, root) = namespace_store(&config).unwrap();
-        let object = Path::from(format!(
-            "{root}/{}",
-            manifest.envelope_evidence.checkpoint.object
-        ));
-        store.put(&object, "{}".into()).await.unwrap();
-        assert_eq!(
-            resolved(&config, &head).await.err(),
-            Some(WriterError::PublicationInvalid)
-        );
-        store.delete(&object).await.unwrap();
-        assert_eq!(
-            resolved(&config, &head).await.err(),
-            Some(WriterError::PublicationInvalid)
-        );
-    }
 
     fn at(source: &str, kind: SyncKind, sequence: u64, generation: u32) -> String {
         fyrr_core::envelope::envelope_id("acme", source, kind, sequence, generation, None)

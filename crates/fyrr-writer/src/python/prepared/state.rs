@@ -11,7 +11,7 @@ pub(crate) struct CommandEvidence {
 
 struct Snapshot {
     identity: ServingHead,
-    published: crate::commit::Resolved,
+    published: Arc<crate::commit::Taken>,
     index: crate::scratch::index::Index,
 }
 
@@ -40,7 +40,7 @@ impl CommandEvidence {
             return Ok(());
         }
         self.snapshot = None;
-        let published = rt.block_on(crate::commit::resolved(config, head))?;
+        let published = rt.block_on(crate::commit::taken(config, head))?;
         let index = crate::scratch::index::Index::command(config)?;
         self.snapshot = Some(Snapshot {
             identity,
@@ -56,7 +56,7 @@ impl CommandEvidence {
         config: &fyrr_core::config::Config,
         rt: &tokio::runtime::Runtime,
         head: &ServingHead,
-    ) -> Result<&crate::commit::Resolved> {
+    ) -> Result<&crate::commit::Taken> {
         self.refresh(config, rt, head)?;
         let snapshot = self.snapshot.as_ref();
         Ok(&snapshot.ok_or(WriterError::PublicationInvalid)?.published)
@@ -80,7 +80,7 @@ fn interval(
 /// ID of the rejected envelope and its rejection generation. None once a read of a
 /// newer generation goes on.
 fn rewind(
-    published: &crate::commit::Resolved,
+    published: &crate::commit::Taken,
     source: &str,
     kind: SyncKind,
     state: &CursorState,
@@ -217,10 +217,14 @@ impl Preparation<'_> {
         let mut content_count = 0;
         let mut content_bytes = 0;
         // The content of this source, decided once the chain its cursor
-        // confirmed is known: (path, ID, previous, bytes, resolved).
+        // confirmed is known: (path, ID, previous, bytes).
         let mut own_content = Vec::new();
         for object in objects {
             let path = object.location;
+            // What is taken is none of what waits.
+            if crate::commit::envelope_id_of(&path).is_some_and(|id| published.contains(id)) {
+                continue;
+            }
             let stamp = serde_json::to_string(&(
                 object.e_tag.as_ref(),
                 object.version.as_ref(),
@@ -255,7 +259,6 @@ impl Preparation<'_> {
                 }
                 envelope
             };
-            let resolved = published.contains(&envelope.envelope_id);
             if envelope.namespace != self.config.namespace.name {
                 return Err(WriterError::EnvelopeNamespaceInvalid);
             }
@@ -264,29 +267,20 @@ impl Preparation<'_> {
                 _ => 0,
             };
             if envelope.source_id == self.source.id && envelope.kind == SyncKind::Content {
-                own_content.push((
-                    path,
-                    envelope.envelope_id,
-                    envelope.previous,
-                    bytes,
-                    resolved,
-                ));
+                own_content.push((path, envelope.envelope_id, envelope.previous, bytes));
                 continue;
             }
-            if !resolved && envelope.kind == SyncKind::Content {
+            if envelope.kind == SyncKind::Content {
                 content_count += 1;
                 content_bytes += bytes;
             }
-            if envelope.source_id == self.source.id
-                && envelope.kind != SyncKind::Members
-                && !resolved
-            {
+            if envelope.source_id == self.source.id && envelope.kind != SyncKind::Members {
                 source_pending = true;
             }
         }
         // Content of this source counts only on the chain from its cursor: an
         // envelope that no cursor write confirmed never publishes.
-        if unlisted || own_content.iter().any(|(.., resolved)| !resolved) {
+        if unlisted || !own_content.is_empty() {
             let state = if self.kind == SyncKind::Content {
                 Some(cursor.clone())
             } else {
@@ -341,12 +335,11 @@ impl Preparation<'_> {
                     id.clone(),
                     envelope.previous.clone(),
                     content_bytes_of(payload),
-                    false,
                 ));
                 next = envelope.previous;
             }
-            for (path, id, _, bytes, resolved) in own_content {
-                if resolved || !on_chain.contains(&id) {
+            for (path, id, _, bytes) in own_content {
+                if !on_chain.contains(&id) {
                     continue;
                 }
                 source_pending = true;

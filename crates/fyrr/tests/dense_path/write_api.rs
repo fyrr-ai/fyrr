@@ -2599,10 +2599,6 @@ async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
     assert_eq!(stored(&config, "team = 'late'").await.num_rows(), 3);
     let manifest = publication(&config).await.1;
     assert!(manifest.chains.is_empty() && manifest.open_rejections.is_empty());
-    let evidence = &manifest.envelope_evidence;
-    for ids in [&evidence.applied_since, &evidence.rejected_since] {
-        assert_eq!(*ids, [""; 0]);
-    }
     assert_eq!(manifest.envelope_ids, [""; 0]);
     for prefix in ["envelopes", "rejections", "cursors"] {
         assert!(objects(&config, prefix).is_empty(), "{prefix}");

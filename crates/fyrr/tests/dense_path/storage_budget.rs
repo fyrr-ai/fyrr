@@ -1609,21 +1609,15 @@ async fn a_sync_worker_reads_no_more_manifests_as_the_history_grows() {
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
 
-    // Maintenance deletes the checkpoints no retained manifest names, and only
-    // those: the publication that is served keeps its own.
+    // Maintenance deletes the manifests that are not retained, and only those: more
+    // than the 64 deletes between two revocation boundaries.
     use futures::TryStreamExt;
     let loaded = fyrr_core::config::load(&config).unwrap();
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let evidence = namespace.clone().join("evidence");
-    let named: Vec<_> = store.list(Some(&evidence)).try_collect().await.unwrap();
-    assert_eq!(named.len(), 1, "one checkpoint for a history this short");
-    // More than the 64 deletes between two revocation boundaries.
+    let publications = namespace.clone().join("publications");
+    let named: Vec<_> = store.list(Some(&publications)).try_collect().await.unwrap();
     let strays: Vec<_> = (0..130)
-        .map(|i| {
-            evidence
-                .clone()
-                .join(format!("{i}-{}.json", "0".repeat(64)))
-        })
+        .map(|i| publications.clone().join(format!("pub-{i:032x}.json")))
         .collect();
     for stray in &strays {
         store.put(stray, "{}".into()).await.unwrap();
@@ -1635,9 +1629,9 @@ async fn a_sync_worker_reads_no_more_manifests_as_the_history_grows() {
             Err(object_store::Error::NotFound { .. })
         ));
     }
-    let kept: Vec<_> = store.list(Some(&evidence)).try_collect().await.unwrap();
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].location, named[0].location);
+    for kept in named {
+        store.head(&kept.location).await.unwrap();
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1893,34 +1887,31 @@ async fn requests_per_round(rounds: &[&[&str]], conditional: bool) -> Vec<Vec<St
 /// about 20 for each publication since the segments were merged.
 const WRITE_INDEX_READS: usize = 20;
 
-/// A round after the first reads no evidence checkpoint, and of the indexes
-/// only the newest segments: the older ones stay in the namespace's session.
+/// A round after the first reads of the indexes only the newest segments: the older
+/// ones stay in the namespace's session.
 fn assert_rounds(requests: &[Vec<String>], namespaces: usize) {
     let reads: Vec<_> = requests
         .iter()
         .map(|requests| {
-            ["GET evidence/", "GET dataset.lance/_indices/"].map(|prefix| {
-                requests
-                    .iter()
-                    .filter(|request| request.starts_with(prefix))
-                    .count()
-            })
+            requests
+                .iter()
+                .filter(|request| request.starts_with("GET dataset.lance/_indices/"))
+                .count()
         })
         .collect();
     assert!(
-        reads[1..].iter().all(
-            |[evidence, indexes]| *evidence == 0 && *indexes <= WRITE_INDEX_READS * namespaces
-        ),
-        "GET evidence/ and GET _indices/ per round: {reads:?}"
+        reads[1..]
+            .iter()
+            .all(|indexes| *indexes <= WRITE_INDEX_READS * namespaces),
+        "GET _indices/ per round: {reads:?}"
     );
 }
 
-/// A writer service that publishes one namespace again and again reads its
-/// evidence checkpoint once, not at every publication, and no index segment
-/// again and again. It holds the checkpoint of every namespace it published.
+/// A writer service that publishes one namespace again and again reads no index
+/// segment again and again.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
-async fn a_publishing_writer_service_reads_the_evidence_checkpoint_once() {
+async fn a_publishing_writer_service_reads_the_newest_index_segments() {
     assert_rounds(
         &requests_per_round(&[&["dense-fixture"][..]; 8], false).await,
         1,
@@ -1930,7 +1921,7 @@ async fn a_publishing_writer_service_reads_the_evidence_checkpoint_once() {
 /// The same for a service that publishes four namespaces in turn.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
-async fn a_writer_service_publishing_four_namespaces_reads_each_checkpoint_once() {
+async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_of_each() {
     let names: &[&str] = &["shop-a", "shop-b", "shop-c", "shop-d"];
     assert_rounds(&requests_per_round(&[names; 5], false).await, 4);
 }
@@ -2121,7 +2112,7 @@ async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() 
 }
 
 /// What `writer status` and `writer commit --receipt` read of the publication
-/// chain and its evidence, on a namespace with four retained publications.
+/// chain, on a namespace with four retained publications.
 /// Each manifest is named by its place in the chain, `p0` the served one.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
@@ -2172,9 +2163,7 @@ async fn status_and_receipts_read_the_chain_no_more_than_main() {
                         });
                     Some(format!("p{at}"))
                 } else {
-                    request
-                        .starts_with("GET evidence/")
-                        .then(|| "evidence".to_owned())
+                    None
                 }
             })
             .collect::<Vec<_>>()
@@ -2192,9 +2181,8 @@ async fn status_and_receipts_read_the_chain_no_more_than_main() {
     );
 }
 
-/// What `writer status` reads of the publication chain, its cut and its
-/// evidence when no envelope is stored: there is nothing to resolve, so it
-/// does not walk the retained chain, whole or trimmed.
+/// What `writer status` reads of the publication chain and its cut when no envelope is
+/// stored.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
@@ -2230,8 +2218,7 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
     let seen = Seen::default();
     let stop = Arc::new(AtomicBool::new(false));
     let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    // GETs of one status: the served manifest, the most of any older one, the
-    // cut and evidence.
+    // GETs of one status: the served manifest, the most of any older one and the cut.
     let read = |config: &Path| {
         let mark = seen.len();
         let status = success(
@@ -2253,8 +2240,7 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
         let served = manifests.remove(first.unwrap()).unwrap();
         let older = manifests.into_values().max().unwrap_or(0);
         let count = |part: &str| requests.iter().filter(|r| r.starts_with(part)).count();
-        let cut = count("GET history-cut.json");
-        [served, older, cut, count("GET evidence/")]
+        [served, older, count("GET history-cut.json")]
     };
     let intact = read(&copy);
     let purged = read(&config);
@@ -2278,7 +2264,7 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
     // once.
     assert_eq!(
         [intact, purged, trimmed, trimmed_purged],
-        [[1, 1, 1, 0]; 4],
-        "[served, an older one, cut, evidence] GETs: intact, purged, trimmed, trimmed and purged"
+        [[1, 1, 1]; 4],
+        "[served, an older one, cut] GETs: intact, purged, trimmed, trimmed and purged"
     );
 }

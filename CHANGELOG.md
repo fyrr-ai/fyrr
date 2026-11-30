@@ -9,6 +9,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Breaking: the receipt sets are gone: `envelope_evidence` of content manifests, the
+  `envelope-checkpoint` contract and the objects under `evidence/`. The watermarks of
+  the served manifest tell what is taken. `fyrr writer commit --receipt` of an envelope
+  that a publication older than the kept history took fails with `receipt_expired`,
+  in place of a receipt without a publication. A purge of a source deletes the data
+  files of its envelopes that no kept version names. Cleanup keeps the envelope at the
+  watermark of a source and kind, no complete read besides. A sync reads no envelope
+  that is taken, and a first read of a source none of another source twice.
+  What an unreleased build left under `evidence/` stays until the namespace is
+  deleted.
 - **Breaking:** a `list_filters` that matches more readable rows than
   `reader.filter_count_max_rows` fails with the new code `scan_limit_exceeded`, which is
   not retryable, instead of `busy`; so does an `aggregate`, over HTTP with `400` and no
@@ -236,12 +246,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   says. A required member that is `null` is still refused.
 - Each stored contract has one major, whatever a document holds. v0.2.0
   writes and reads content manifest 6.0, policy artifact 5.0, prepared
-  envelope and envelope rejection 6.0, and serving head, envelope checkpoint
-  and history cut 4.1. The majors that the older entries below name for plain
+  envelope and envelope rejection 6.0, and serving head and
+  history cut 4.1. The majors that the older entries below name for plain
   documents (manifest 4.1 and 5.0, policy 3.1 and 4.0, envelope 5.0) are no longer
   read: this build refuses any other major, an older one before it reads the
-  document. A manifest always carries `stats` and
-  `envelope_evidence`, so the namespace report always has `rows`,
+  document. A manifest always carries `stats`, so the namespace report always has `rows`,
   `logical_bytes` and `first_published_at`, never `null`. A connector batch must have
   `sections[].vector` (a contract 1.3 batch without it is refused). A
   namespace of any earlier build is refused, so recreate it.

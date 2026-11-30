@@ -464,11 +464,11 @@ async fn maintenance_retired_source_commits_are_fenced_on_storage() {
         .await
         .unwrap()
         .unwrap();
-    let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
+    let taken = fyrr_writer::commit::taken(&loaded.config, &head)
         .await
         .unwrap();
     assert!(
-        resolved.rejected(&pending),
+        taken.open_rejections.contains(&pending),
         "the pending envelope is rejected"
     );
     assert_eq!(
@@ -1002,11 +1002,7 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
             old.publication_id
         );
     }
-    let checkpoints = control_objects(&commit, "evidence").await;
-    assert!(
-        checkpoints <= publications,
-        "{checkpoints} checkpoints for {publications} retained publications"
-    );
+    assert_eq!(control_objects(&commit, "evidence").await, 0);
     // The policy and identity generations the head and every retained
     // publication name are there, as a reader holding one of them needs; the
     // older ones are gone, and a second run deletes nothing more.
@@ -1056,26 +1052,30 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
         ],
         generations
     );
-    // Retained publications keep their receipts; the deleted part answers from
-    // the evidence, without its publication; an envelope never applied does not.
+    // Retained publications keep their receipts; what the deleted part took is
+    // expired; an envelope never taken is unpublished.
     for id in kept.iter().flat_map(|m| &m.envelope_ids) {
         assert!(
             command(&commit, &["writer", "commit", "--receipt", id])["publication_id"].is_string()
         );
     }
-    let lost = command(&commit, &["writer", "commit", "--receipt", &oldest]);
-    assert!(lost["publication_id"].is_null());
-    assert_eq!(lost["envelope_ids"], json!([oldest]));
-    let unknown = host_command(&commit)
-        .args([
-            "writer",
-            "commit",
-            "--receipt",
+    for (id, code) in [
+        (oldest.as_str(), "receipt_expired"),
+        (
             "env-docs-content-0000000000000001-00000000-00000000000000000000000000000000",
-        ])
-        .output()
-        .unwrap();
-    assert!(!unknown.status.success());
+            "receipt_unpublished",
+        ),
+    ] {
+        let answer = host_command(&commit)
+            .args(["writer", "commit", "--receipt", id])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&answer.stderr);
+        assert!(
+            !answer.status.success() && stderr.contains(code),
+            "{stderr}"
+        );
+    }
     // The envelopes still in the log are still known to have been applied.
     assert_eq!(
         command(&commit, &["writer", "status"])["pending_envelopes"],
@@ -1713,11 +1713,11 @@ async fn maintenance_reads_a_pending_content_envelope_a_bounded_number_of_times(
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A revision conflict is rejected, never applied: its receipt is unpublished
-/// while the manifest is retained and after maintenance deleted it.
+/// A revision conflict is rejected, never applied: it has no receipt while the
+/// manifest is retained, and nothing tells once maintenance deleted it.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_retention() {
+async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_then_expired() {
     let (worker, commit, root) =
         incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8));
     input(
@@ -1732,15 +1732,17 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_rete
         .first()
         .expect("the writer rejected the conflict");
     assert!(!manifest.envelope_ids.contains(id));
-    let unpublished = || {
+    let fails_with = |error: &str| {
         let output = host_command(&commit)
             .args(["writer", "commit", "--receipt", id])
             .output()
             .unwrap();
-        !output.status.success()
-            && String::from_utf8_lossy(&output.stderr).contains("receipt_unpublished")
+        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(error)
     };
-    assert!(unpublished(), "while the manifest is retained");
+    assert!(
+        fails_with("receipt_unpublished"),
+        "while the manifest is retained"
+    );
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let (store, ns) = fyrr_reader::storage::namespace_store(&config).unwrap();
     let path = ns
@@ -1760,7 +1762,7 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_rete
         store.head(&path).await,
         Err(object_store::Error::NotFound { .. })
     ));
-    assert!(unpublished(), "after retention");
+    assert!(fails_with("receipt_expired"), "after retention");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1814,10 +1816,10 @@ async fn maintenance_status_warns_of_a_missing_retained_manifest_near_the_purge_
 }
 
 /// On a namespace with a short history, status and a retained receipt read the
-/// publications and no evidence checkpoint, as often as main at most.
+/// publications as often as main at most.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn maintenance_status_and_a_receipt_read_no_evidence_checkpoint() {
+async fn maintenance_status_and_a_receipt_read_no_more_publications_than_main() {
     let (worker, commit, root) =
         incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8));
     input(
@@ -1842,24 +1844,26 @@ async fn maintenance_status_and_a_receipt_read_no_evidence_checkpoint() {
         hook,
     );
     let observed = proxied(&commit, &endpoint);
-    // The GETs of publications and of evidence checkpoints since the last call.
-    let counts = || {
+    // The GETs of publications since the last call.
+    let count = || {
         let reads = std::mem::take(&mut *reads.lock().unwrap());
-        ["/publications/", "/evidence/"]
-            .map(|part| reads.iter().filter(|read| read.contains(part)).count())
+        reads
+            .iter()
+            .filter(|read| read.contains("/publications/"))
+            .count()
     };
     assert_eq!(
         command(&observed, &["writer", "status"])["pending_envelopes"],
         0
     );
-    let status = counts();
+    let status = count();
     let receipt = command(&observed, &["writer", "commit", "--receipt", id]);
     assert_eq!(receipt["publication_id"], manifest.publication_id);
-    let receipt = counts();
+    let receipt = count();
     std::fs::remove_dir_all(root).unwrap();
-    // Main: [7, 0] and [1, 0].
+    // Main: 7 and 1.
     assert!(
-        status[0] <= 7 && status[1] == 0 && receipt == [1, 0],
-        "[publications, evidence] GETs: writer status {status:?}, receipt {receipt:?}"
+        status <= 7 && receipt == 1,
+        "writer status {status}, receipt {receipt}"
     );
 }

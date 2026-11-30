@@ -257,13 +257,17 @@ async fn incremental_a_members_read_counts_once_its_cursor_write_confirmed_it_on
         .await
         .unwrap()
         .unwrap();
-    let resolved = fyrr_writer::commit::resolved(&loaded.config, &head)
+    // The newest one that was taken is all that is left.
+    let taken = fyrr_writer::commit::taken(&loaded.config, &head)
         .await
         .unwrap();
-    assert!(dead.iter().any(|e| !resolved.applied(&e.envelope_id)));
+    assert!(dead.iter().all(|e| taken.contains(&e.envelope_id)));
     let left = parts(&worker).await;
-    assert!(!left.is_empty());
-    assert!(left.iter().all(|e| resolved.applied(&e.envelope_id)));
+    let ids: Vec<_> = left.iter().map(|e| &e.envelope_id).collect();
+    assert_eq!(
+        ids,
+        [&cursor_of(&worker, SyncKind::Members).await.last.unwrap().id]
+    );
 }
 
 /// A worker whose lease another took over puts a snapshot late: it is not on the

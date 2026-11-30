@@ -233,16 +233,6 @@ pub(crate) async fn write_manifest(
         )
         .await?;
     }
-    let evidence = envelope_evidence(
-        config,
-        store.as_ref(),
-        &root,
-        head,
-        previous_manifest.as_ref(),
-        &receipts,
-        sequence,
-    )
-    .await?;
     // Carried forward, and moved on by what this one took.
     let (mut chains, open) = previous_manifest
         .as_ref()
@@ -281,7 +271,6 @@ pub(crate) async fn write_manifest(
         identity: head.identity.clone(),
         policy: head.policy.clone(),
         incarnation: head.incarnation.clone(),
-        envelope_evidence: evidence,
         stats,
         chains,
         open_rejections,
@@ -442,60 +431,4 @@ async fn file_inventory(
         .map(|(path, size_bytes)| FileRef { path, size_bytes })
         .collect();
     Ok(files)
-}
-
-/// A checkpoint is rewritten when this many ids have gathered in the manifests.
-pub(super) const CHECKPOINT_IDS: usize = 256;
-
-/// What the chain ending at this publication records: the checkpoint of its
-/// older part and the few ids since. Receipts live as long as the namespace, so
-/// the checkpoint grows with it; the manifests, which readers fetch, stay small.
-// Each rewrite leaves the older checkpoints to `writer maintain`, which deletes
-// those no retained manifest names.
-pub(super) async fn envelope_evidence(
-    config: &Config,
-    store: &dyn ObjectStore,
-    root: &Path,
-    head: &ServingHead,
-    previous: Option<&ContentManifest>,
-    receipts: &[String],
-    sequence: u64,
-) -> Result<EnvelopeEvidence> {
-    if let Some(old) = previous.map(|manifest| &manifest.envelope_evidence) {
-        let applied_since: BTreeSet<_> =
-            old.applied_since.iter().chain(receipts).cloned().collect();
-        let rejected_since: BTreeSet<_> = old
-            .rejected_since
-            .iter()
-            .chain(&head.rejected_envelope_ids)
-            .cloned()
-            .collect();
-        if applied_since.len() + rejected_since.len() < CHECKPOINT_IDS {
-            return Ok(EnvelopeEvidence {
-                checkpoint: old.checkpoint.clone(),
-                applied_since: applied_since.into_iter().collect(),
-                rejected_since: rejected_since.into_iter().collect(),
-            });
-        }
-    }
-    // The chain up to the previous publication.
-    let chain = resolved(config, head).await?;
-    let checkpoint = EnvelopeCheckpoint {
-        schema_version: <EnvelopeCheckpoint as fyrr_core::Contract>::VERSION,
-        namespace: config.namespace.name.clone(),
-        applied_envelope_ids: chain
-            .applied_ids()
-            .chain(receipts)
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
-        rejected_envelope_ids: chain.rejected_ids().cloned().collect(),
-    };
-    Ok(EnvelopeEvidence {
-        checkpoint: crate::prepare::put_generation(store, root, "evidence", sequence, &checkpoint)
-            .await?,
-        applied_since: Vec::new(),
-        rejected_since: Vec::new(),
-    })
 }

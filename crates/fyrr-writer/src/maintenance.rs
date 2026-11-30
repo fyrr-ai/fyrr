@@ -1112,7 +1112,7 @@ async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -
 }
 
 /// Keep the publication window and, independently, the grace after retirement.
-async fn retained(config: &Config, head: &ServingHead) -> Result<Vec<ContentManifest>> {
+pub(crate) async fn retained(config: &Config, head: &ServingHead) -> Result<Vec<ContentManifest>> {
     let (store, root) = namespace_store(config)?;
     let mut chain = fyrr_reader::storage::manifest_chain(
         store,
@@ -1136,7 +1136,7 @@ async fn retained(config: &Config, head: &ServingHead) -> Result<Vec<ContentMani
 }
 
 /// Walk the whole chain, so a manifest missing before the cut is found before
-/// anything is deleted: cleanup reads the evidence of the head only.
+/// anything is deleted: cleanup reads the served manifest only.
 pub(crate) async fn verify_history(config: &Config, head: &ServingHead) -> Result<()> {
     let (store, root) = namespace_store(config)?;
     let mut chain = fyrr_reader::storage::manifest_chain(
@@ -1148,12 +1148,10 @@ pub(crate) async fn verify_history(config: &Config, head: &ServingHead) -> Resul
     Ok(())
 }
 
-/// Delete the publication manifests and envelope checkpoints that no retained
-/// manifest names, and the policy and identity generations older than any a
-/// retained manifest or the head names. The oldest retained manifest is recorded as the cut first:
-/// the walks of the chain end there, and a manifest missing anywhere else is a
-/// lost one. A walk that starts at a manifest older than the window finds its
-/// checkpoint gone and reads the manifests instead, so what is deleted is
+/// Delete the publication manifests that are not retained, and the policy and
+/// identity generations older than any a retained manifest or the head names. The
+/// oldest retained manifest is recorded as the cut first: the walks of the chain end
+/// there, and a manifest missing anywhere else is a lost one. What is deleted is
 /// history no restore or receipt reaches. Like the other steps, the pass is
 /// bounded by `step_max_duration`, listing included, meets the revocation
 /// boundary every 64 deletes and ends when the head publishes; what it leaves,
@@ -1172,11 +1170,7 @@ async fn superseded_history(
         }
         let mut named: BTreeSet<_> = kept
             .iter()
-            .flat_map(|manifest| {
-                [format!("publications/{}.json", manifest.publication_id)]
-                    .into_iter()
-                    .chain([manifest.envelope_evidence.checkpoint.object.clone()])
-            })
+            .map(|manifest| format!("publications/{}.json", manifest.publication_id))
             .collect();
         // Record the cut before anything goes: a crash leaves older manifests
         // that the next pass deletes, never a chain with a hole.
@@ -1184,15 +1178,6 @@ async fn superseded_history(
             && oldest.previous_publication_id.is_some()
         {
             let (store, root) = namespace_store(config)?;
-            // The cut manifest's evidence stands for the manifests before it:
-            // an earlier pass with a shorter window may have deleted it, and a
-            // checkpoint that does not read is no stand-in either.
-            if commit::read_checkpoint(store.as_ref(), &root, &oldest.envelope_evidence.checkpoint)
-                .await?
-                .is_none()
-            {
-                return Ok(0);
-            }
             let path = root.join(HISTORY_CUT_OBJECT);
             // Read with its version: the write replaces exactly this cut, so a
             // writer that lost the lease cannot move a newer one back.
@@ -1272,7 +1257,6 @@ async fn superseded_history(
         let mut deleted = 0;
         for (prefix, floor) in [
             ("publications", None),
-            ("evidence", None),
             ("policy", Some(policy_floor)),
             ("identity", Some(identity_floor)),
         ] {
@@ -1569,15 +1553,13 @@ async fn cleanup_versions(
         ..Default::default()
     };
     // Native cleanup doesn't know prepared envelopes. Filter its candidates under
-    // the namespace lease; protect every remaining log fragment, including rejects.
+    // the namespace lease; protect every fragment of what no publication took.
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let (paths, resolved) = commit::envelope_paths(config, head).await?;
+    let (paths, taken) = commit::envelope_paths(config, head).await?;
     let (envelopes, _) = commit::read_envelopes(config, &paths).await?;
     let mut protected = BTreeSet::new();
     for (_, envelope) in envelopes {
-        if resolved.contains(&envelope.envelope_id)
-            && !resolved.open_rejections().contains(&envelope.envelope_id)
-        {
+        if taken.contains(&envelope.envelope_id) {
             continue;
         }
         if let EnvelopePayload::Content(payload) = envelope.payload {

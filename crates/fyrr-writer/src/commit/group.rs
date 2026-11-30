@@ -36,8 +36,8 @@ pub(crate) async fn commit_one(
         return Err(WriterError::PublicationNamespaceInvalid);
     }
     let previous_manifest = rewritable_manifest(store.as_ref(), &root, &head).await?;
-    let resolved = resolved(config, &head).await?;
-    let markers = RejectionFences::new(resolved.open_rejections());
+    let taken = taken(config, &head).await?;
+    let markers = RejectionFences::new(&taken.open_rejections);
     let current_policy = rewritable_policy(store.as_ref(), &root, &head).await?;
     // The namespace's settings change only by a schema request: a configuration
     // that does not carry the ones the policy holds now judges no batch, rather
@@ -62,7 +62,7 @@ pub(crate) async fn commit_one(
     .await?;
     reject_rewound(config, &head, &rewinding, &mut envelopes, rejected).await?;
     let accepted: Vec<_> = envelopes.iter().collect();
-    let known = resolved.open_rejections().iter().chain(&*rejected);
+    let known = taken.open_rejections.iter().chain(&*rejected);
     let blocked = blocked_sources(&open_rejections(known, &accepted), &current_policy);
     // Content that is held back is not judged: none of it is refused past one
     // that waits.
@@ -493,10 +493,12 @@ async fn accept_envelopes(
     let mut rewinding = BTreeMap::new();
     // The listing parts after one that a publication applied.
     let mut begun = BTreeSet::new();
-    let resolved = resolved(config, head).await?;
+    let taken = taken(config, head).await?;
     for envelope in envelopes {
         let before = part_before(&envelope).filter(|_| !envelope.kind.is_authorization());
-        if before.is_some_and(|id| resolved.applied(id) || begun.contains(id)) {
+        // Before one that is not taken is the watermark: refused, it is open.
+        let refused = |id: &String| taken.open_rejections.contains(id) || rejected.contains(id);
+        if before.is_some_and(|id| taken.contains(id) || begun.contains(id)) {
             begun.insert(envelope.envelope_id.clone());
         }
         // An authorization envelope that follows a rejected one of its source
@@ -505,7 +507,7 @@ async fn accept_envelopes(
         // part that follows a rejected one, also one that lands later.
         let reason = if rewound(&rewinding, &envelope) {
             Some("authorization_rewind_required")
-        } else if before.is_some_and(|id| resolved.rejected(id) || rejected.contains(id)) {
+        } else if before.is_some_and(refused) {
             Some("listing_rewind_required")
         } else {
             // The age and the bounds of a listing are judged until a publication
@@ -712,9 +714,9 @@ async fn waits(
     if published && pending.iter().any(|e| e.kind != SyncKind::Content) {
         return Ok(false);
     }
-    let resolved = resolved(config, head).await?;
+    let taken = taken(config, head).await?;
     let reads: Vec<_> = pending.iter().collect();
-    let blocked = blocked_sources(&open_rejections(resolved.open_rejections(), &reads), policy);
+    let blocked = blocked_sources(&open_rejections(&taken.open_rejections, &reads), policy);
     if published {
         return Ok(pending.iter().all(|e| blocked.contains(&e.source_id)));
     }
@@ -742,7 +744,7 @@ async fn waits(
     }) {
         return Ok(false);
     }
-    let fences = RejectionFences::new(resolved.open_rejections());
+    let fences = RejectionFences::new(&taken.open_rejections);
     // Content that is blocked here is none of the judgments below: a commit
     // leaves it as it is.
     for envelope in pending
