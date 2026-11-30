@@ -24,6 +24,7 @@ pub async fn content(
     }
     let staged = match verified_staged(config, dataset, envelope).await {
         Ok(rows) => rows,
+        Err(WriterError::StorageUnavailable) => return Err(WriterError::StorageUnavailable),
         Err(reason) => {
             reject(config, envelope, reason.as_str(), rejected).await?;
             return Ok((Vec::new(), Vec::new(), false));

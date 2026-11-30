@@ -15,6 +15,8 @@ pub(crate) use schema::{change_schema, check_schema_change, drop_attribute_index
 pub(crate) struct Outcome {
     /// The IDs of those it refuses.
     pub(crate) rejected: Vec<String>,
+    /// The IDs of the API's writes that end unpublished, as their rows were not read.
+    pub(crate) unread: Vec<String>,
     pub(crate) applied: BTreeMap<String, crate::apply::Applied>,
 }
 
@@ -28,7 +30,6 @@ pub(crate) async fn commit_one(
     envelopes: Vec<PreparedEnvelope>,
     outcome: &mut Outcome,
 ) -> Result<u64> {
-    let rejected = &mut outcome.rejected;
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;
     let mut head = lease.head().await?;
@@ -49,7 +50,7 @@ pub(crate) async fn commit_one(
         .into_iter()
         .partition(|e| e.kind.is_authorization());
     let mut envelopes = Vec::new();
-    rejected.clone_from(&head.rejected_envelope_ids);
+    outcome.rejected.clone_from(&head.rejected_envelope_ids);
     let rewinding = accept_envelopes(
         config,
         &head,
@@ -57,9 +58,10 @@ pub(crate) async fn commit_one(
         &markers,
         authorization,
         &mut envelopes,
-        rejected,
+        outcome,
     )
     .await?;
+    let rejected = &mut outcome.rejected;
     reject_rewound(config, &head, &rewinding, &mut envelopes, rejected).await?;
     let accepted: Vec<_> = envelopes.iter().collect();
     let known = taken.open_rejections.iter().chain(&*rejected);
@@ -81,9 +83,10 @@ pub(crate) async fn commit_one(
         &markers,
         others,
         &mut envelopes,
-        rejected,
+        outcome,
     )
     .await?;
+    let rejected = &mut outcome.rejected;
     // Before the first content a permissions envelope has no rows to be checked
     // against: it waits, and none of its grants is prepared, while the rest of
     // the commit (its rejections, identity and policy) is published.
@@ -335,7 +338,9 @@ async fn verify_content(
     written: &crate::apply::Written,
 ) -> Result<Option<BTreeMap<String, crate::apply::Applied>>> {
     let mut verification = Ok(BTreeMap::new());
-    if head.content.is_none() {
+    // A first publication of the API is applied like a later one.
+    let bulk = head.content.is_none() && config.namespace.settings.write_api.is_none();
+    if bulk {
         for envelope in envelopes {
             if matches!(envelope.payload, EnvelopePayload::Content(_)) {
                 verification = crate::apply::verified_staged(config, dataset, envelope)
@@ -354,7 +359,7 @@ async fn verify_content(
         .await;
     }
     if let Err(reason) = verification {
-        if head.content.is_some() {
+        if !bulk {
             return Err(reason);
         }
         // A failed genesis bulk is still invisible. Reject and rewind its source
@@ -416,7 +421,7 @@ async fn refusal(
                 {
                     Some("envelope_profile_mismatch")
                 } else {
-                    crate::apply::verify_files(config, p)
+                    crate::apply::verify_files(config, envelope, p)
                         .await
                         .err()
                         .map(WriterError::as_str)
@@ -479,8 +484,8 @@ async fn superseded(
     Ok(false)
 }
 
-/// Judges `envelopes`: each goes into `accepted`, or is rejected into
-/// `rejected`. Returns the sources and authorization kinds with an envelope
+/// Judges `envelopes`: each goes into `accepted`, or is rejected or unread in
+/// `outcome`. Returns the sources and authorization kinds with an envelope
 /// rejected in this pass, with the newest rejection generation rejected.
 async fn accept_envelopes(
     config: &Config,
@@ -489,8 +494,11 @@ async fn accept_envelopes(
     markers: &RejectionFences,
     envelopes: Vec<PreparedEnvelope>,
     accepted: &mut Vec<PreparedEnvelope>,
-    rejected: &mut Vec<String>,
+    outcome: &mut Outcome,
 ) -> Result<BTreeMap<(String, SyncKind), u32>> {
+    let Outcome {
+        rejected, unread, ..
+    } = outcome;
     let mut rewinding = BTreeMap::new();
     // The listing parts after one that a publication applied.
     let mut begun = BTreeSet::new();
@@ -520,6 +528,12 @@ async fn accept_envelopes(
                         || !begun.contains(&envelope.envelope_id)
                 })
         };
+        if reason == Some(WriterError::StorageUnavailable.as_str())
+            && envelope.source_id == fyrr_core::connector::API_SOURCE_ID
+        {
+            unread.push(envelope.envelope_id);
+            continue;
+        }
         if let Some(reason) = reason {
             crate::apply::reject(config, &envelope, reason, rejected).await?;
             // A listing is rejected whole: so are its parts before this one.
