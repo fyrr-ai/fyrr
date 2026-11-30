@@ -106,7 +106,7 @@ handles, required state, commands, and observable proof.
 
 The document write API (`POST /v1/namespaces/{namespace}/documents` on
 `fyrr writer serve`), the MCP tool `list_filters`, maintenance and
-recovery (`writer maintain`, `verify`, `restore`, `rollback`, `source
+recovery (`writer maintain`, `verify`, `restore`, `source
 retire`, `source purge`, namespace `copy`, `delete`, `read-only`), S3
 storage, OIDC login, directories and the cloud connectors. A proof that
 needs one of them says so and adds its feature file.

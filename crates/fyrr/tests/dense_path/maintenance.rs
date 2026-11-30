@@ -254,16 +254,14 @@ async fn maintenance_restore_refuses_a_namespace_of_connector_sources_on_storage
     let copied = publication(&copy).await.1.publication_id;
     let refused = async |config: &Path, target: &str| {
         let head = publication(config).await.0;
-        for args in [
-            vec!["writer", "rollback"],
-            vec!["writer", "restore", target],
-        ] {
-            let output = host_command(config).args(&args).output().unwrap();
-            assert!(!output.status.success(), "{args:?}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("restore_unsupported"), "{stderr}");
-            assert_eq!(publication(config).await.0, head);
-        }
+        let output = host_command(config)
+            .args(["writer", "restore", target])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("restore_unsupported"), "{stderr}");
+        assert_eq!(publication(config).await.0, head);
     };
     refused(&commit, &first.publication_id).await;
     refused(&copy, &copied).await;

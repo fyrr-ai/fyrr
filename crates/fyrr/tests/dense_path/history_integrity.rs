@@ -107,7 +107,7 @@ async fn history_cycles_are_refused_on_storage() {
 #[ignore = "local storage history and recovery boundary; scripts/ci"]
 async fn history_checks_order_before_recovery_on_storage() {
     // A restore runs only on a write API namespace.
-    for command in ["maintain", "restore", "rollback"] {
+    for command in ["maintain", "restore"] {
         // Sequence 0 stands for an ancestor that is not there at all.
         for ancestor_sequence in [0, 2, 3] {
             history_order_case(command, ancestor_sequence).await;
@@ -221,10 +221,9 @@ async fn history_order_case(command: &str, ancestor_sequence: u64) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A refused restore or rollback publishes nothing, also after an interrupted
-/// native commit: it neither recovers the unpublished versions nor moves the
-/// head. One that is not refused recovers them and publishes its target, which
-/// for a rollback is the publication before the served one.
+/// A refused restore publishes nothing, also after an interrupted native commit:
+/// it neither recovers the unpublished versions nor moves the head. One that is
+/// not refused recovers them and publishes its target.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn a_refused_restore_publishes_nothing_on_storage() {
@@ -280,17 +279,12 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
     let native = interrupted().await;
     let absent = format!("pub-{:032x}", 1);
     refused(&native, &["writer", "restore", &absent]).await;
-    // Nothing precedes the served publication.
-    refused(&native, &["writer", "rollback"]).await;
 
     write("b", "bravo").await;
     let (_, second) = publication(&config).await;
     interrupted().await;
-    let restored = success(&config, &["writer", "rollback"]);
-    assert_eq!(
-        restored["from_publication"],
-        json!(second.previous_publication_id)
-    );
+    let restored = success(&config, &["writer", "restore", &first.publication_id]);
+    assert_eq!(restored["from_publication"], first.publication_id);
     assert_eq!(
         super::write_api::stored(&config, "true").await.num_rows(),
         1,
@@ -300,7 +294,7 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
     assert_eq!(
         manifest.sequence,
         second.sequence + 2,
-        "the recovery and the rollback"
+        "the recovery and the restore"
     );
 
     // A retained publication whose version is gone.
@@ -321,6 +315,5 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
     // Every publication is older than the purge window.
     fyrr_core::clock::advance(std::time::Duration::from_secs(25 * 3600)).unwrap();
     refused(&native, &["writer", "restore", &first.publication_id]).await;
-    refused(&native, &["writer", "rollback"]).await;
     std::fs::remove_dir_all(root).unwrap();
 }

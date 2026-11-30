@@ -230,13 +230,6 @@ async fn incremental_maintain_deletes_superseded_identity_inputs_on_storage() {
         assert_eq!(of(&requests, &format!("DELETE {kind}")), 0, "{requests:?}");
     }
     assert_eq!(input_objects(&commit).await, left);
-    let failed = |args: &[&str], code: &str| {
-        let output = host_command(&commit).args(args).output().unwrap();
-        assert!(!output.status.success());
-        let text = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(text.contains(code), "{text}");
-    };
-    failed(&["writer", "rollback"], "restore_unsupported");
     fixture.serves(12).await;
 }
 

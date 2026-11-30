@@ -304,7 +304,6 @@ fn dense_reader_and_namespace_paths_keep_identity_and_query_values_private() {
         vec!["writer", "maintain"],
         vec!["writer", "verify"],
         vec!["writer", "restore", query.as_str()],
-        vec!["writer", "rollback"],
         vec!["writer", "source", "retire", query.as_str()],
         vec!["writer", "source", "purge", query.as_str()],
         vec!["writer", "source", "purge", query.as_str(), "--confirm"],

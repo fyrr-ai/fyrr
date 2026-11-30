@@ -26,6 +26,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   no longer blocks its source when it is lost, and `fyrr writer status` no longer
   fails on a lost older manifest. A namespace with content of an unreleased build is
   refused; recreate those. See [operations](docs/operations.md#blocked-sources).
+- **Breaking: `writer rollback` is removed.** It restored the publication before
+  the served one, which after a maintenance, a settings change or a refused write
+  has the same documents. Use `writer restore PUBLICATION`; see
+  [Restore](docs/operations.md#restore) for how to find the ID.
 - **Breaking: `reader.routing` is removed** with the RaBitQ centroid router; a
   configuration that sets it is refused (`config check` fails). A search of the
   vector index compares the query with every partition centroid, as `exact`, the
@@ -54,8 +58,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   of an earlier build before this one starts on the same namespace. See
   [HTTP write API](docs/http-api.md#write-documents).
 
-- `writer restore` and `writer rollback` are a plain Lance restore under the
-  namespace lease, for a namespace written through the write API only: its
+- `writer restore` is a plain Lance restore under the namespace lease, for a namespace written through the write API only: its
   documents come back with the readers they had then. A namespace of connector
   sources fails with `restore_unsupported`; sync it again or copy a backup back
   with `writer namespace copy`. The restore that rewrote every row with the
@@ -834,10 +837,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   prefix, and what a command left of it could lie inside another namespace's
   storage.
 
-- A refused `writer restore` or `writer rollback` publishes nothing, as
-  documented: after an interrupted commit it published the recovery of the
-  served version first. A rollback that recovers one restores the publication
-  before the served one; it restored the served one again.
+- A refused `writer restore` publishes nothing, as documented: after an
+  interrupted commit it published the recovery of the served version first.
 
 - A fetch cursor belongs to one incarnation of its namespace. One issued before
   a namespace was deleted and created again answered with text of the new

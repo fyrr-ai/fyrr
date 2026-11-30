@@ -117,7 +117,7 @@ diff, this is the record of which tickets and decisions the agent could see.
 
 A retained publication of a write API namespace can be served again with
 `fyrr writer restore PUBLICATION`
-([restore and rollback](operations.md#restore-and-rollback)), so a failed
+([restore](operations.md#restore)), so a failed
 run can be repeated against the same content.
 
 ## Feed the results back

@@ -93,8 +93,6 @@ pub enum WriterCommand {
         /// Retained publication ID to restore through a new fenced Lance commit.
         publication: String,
     },
-    /// Restore the preceding retained publication of a write API namespace.
-    Rollback,
     /// Verify the full published content on demand.
     Verify,
     /// Create or delete the namespace.
@@ -393,9 +391,8 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             }
             WriterCommand::Status => runtime_command(crate::envelopes::status(config)),
             WriterCommand::Restore { publication } => {
-                runtime_command(crate::maintenance::restore(config, Some(publication)))
+                runtime_command(crate::maintenance::restore(config, publication))
             }
-            WriterCommand::Rollback => runtime_command(crate::maintenance::restore(config, None)),
             WriterCommand::Source {
                 action: SourceAction::Retire { source },
             } => runtime_command(crate::source::retire(config, source)),
