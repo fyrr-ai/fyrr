@@ -123,11 +123,9 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
     let (store, root) = namespace_store(config)?;
-    // The walk of the retained chain, at most once and only for an envelope to
-    // resolve: without one, status reads no older manifest here. A lost retained
-    // manifest fails the walk.
-    let walk = tokio::sync::OnceCell::new();
-    let resolve = || walk.get_or_try_init(|| crate::commit::resolved_by_walk(config, &head));
+    let served = crate::commit::previous_manifest(store.as_ref(), &root, &head).await?;
+    let served = served.as_ref();
+    let taken = crate::commit::Taken::new(&head, served);
     let prefix = root.clone().join("envelopes");
     let mut listing = store.list(Some(&prefix)).fuse();
     let mut envelopes = 0;
@@ -149,7 +147,6 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
         }
         #[cfg(test)]
         tests::page(paths.len());
-        let (_, resolved) = resolve().await?;
         for path in paths {
             // One decoded envelope at a time, and a 128-path page; ObjectStore's
             // listing also retains its own bounded service page.
@@ -160,7 +157,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
                     Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
                         envelopes += 1;
                         let id = path.filename().and_then(|n| n.strip_suffix(".json"));
-                        if let Some(id) = id.filter(|id| !resolved.contains(id)) {
+                        if let Some(id) = id.filter(|id| !taken.contains(id)) {
                             unreadable.insert(id.to_owned());
                         }
                         continue;
@@ -169,8 +166,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
                 };
             envelopes += 1;
             // By the decoded ID: one stored under an alias counts as it.
-            if !resolved.contains(&envelope.envelope_id)
-                && envelope.namespace == config.namespace.name
+            if !taken.contains(&envelope.envelope_id) && envelope.namespace == config.namespace.name
             {
                 let body: &PreparedEnvelope = &envelope;
                 unresolved.insert(body.envelope_id.clone(), StatusLink::from(body));
@@ -199,19 +195,8 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     // listed in this configuration or not: it breaks when its cursor goes,
     // whatever is pending, and `blocked_sources` names it. A broken members or
     // listing chain holds nothing until an envelope of it waits, which walks it.
-    let unwalked;
-    let served = match walk.get() {
-        Some((served, _)) => served.as_ref(),
-        None => {
-            unwalked = crate::commit::previous_manifest(store.as_ref(), &root, &head).await?;
-            unwalked.as_ref()
-        }
-    };
-    if served.is_some_and(|m| m.chunk_profile != crate::prepare::chunk_identity()) {
-        return Err(WriterError::ChunkProfileMismatch);
-    }
-    let chain_ends = served.map(|m| m.chain_ends()).unwrap_or_default();
-    let taken_chains = chain_ends
+    let taken_chains = taken
+        .chains
         .iter()
         .flat_map(|(source, kinds)| kinds.keys().map(move |kind| (source.clone(), *kind)))
         .filter(|(_, kind)| !matches!(kind, SyncKind::Members | SyncKind::Reconcile));
@@ -220,12 +205,11 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     // fails the commit.
     let (all, links) = crate::commit::chains(
         config,
-        &chain_ends,
+        &taken.chains,
         &policy,
         &keys,
         &unreadable,
         &unresolved,
-        &|_: &str| -> Result<bool> { Ok(false) },
     )
     .await?;
     let (chains, applied_only): (BTreeMap<_, _>, BTreeMap<_, _>) =
@@ -238,16 +222,11 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     };
     let pending_state = |e: &StatusLink| crate::commit::classify(e, &facts) == State::Pending;
     let mut pending = unresolved.values().filter(|e| pending_state(e)).count();
-    // A link the walk read by ID, which no listing showed, is pending when no
-    // publication resolved it, as the committer applies it.
-    for link in links
+    // A link the walk read by ID, which no listing showed, is pending too.
+    pending += links
         .iter()
-        .filter(|link| !unresolved.contains_key(&link.id))
-    {
-        if pending_state(link) && !resolve().await?.1.contains(&link.id) {
-            pending += 1;
-        }
-    }
+        .filter(|link| !unresolved.contains_key(&link.id) && pending_state(link))
+        .count();
     // A source whose chain does not reach what a publication took publishes
     // nothing of its permissions, content or listings until it is whole again.
     let blocked_sources: BTreeSet<&String> = chains
@@ -388,12 +367,18 @@ pub(crate) async fn cleanup_held(
     discard_purged(config, lease).await?;
     let head = lease.head().await?;
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let crate::commit::CleanupEvidence {
-        resolved,
-        unresolved,
-        envelopes,
-        members,
-    } = crate::commit::cleanup_evidence(config, &head).await?;
+    let (paths, resolved) = crate::commit::envelope_paths(config, &head).await?;
+    let (envelopes, unreadable) = crate::commit::read_envelopes(config, &paths).await?;
+    // The members objects they name; none when one of them does not parse.
+    let members: Option<BTreeSet<_>> = unreadable.is_empty().then(|| {
+        let payloads = envelopes.iter().map(|(_, envelope)| &envelope.payload);
+        payloads
+            .filter_map(|payload| match payload {
+                EnvelopePayload::Members(part) => Some(part.snapshot_object.clone()),
+                _ => None,
+            })
+            .collect()
+    });
     let policy: fyrr_core::publication::PolicyArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
     // The chains are walked as the committer walks them: what is on
@@ -402,21 +387,19 @@ pub(crate) async fn cleanup_held(
     let listed: BTreeMap<_, _> = envelopes
         .iter()
         .filter(|(_, e)| e.namespace == config.namespace.name)
+        .filter(|(_, e)| !resolved.contains(&e.envelope_id))
         .map(|(_, e)| (e.envelope_id.clone(), e.clone()))
         .collect();
-    let keys = listed
-        .values()
-        .filter(|e| !resolved.contains(&e.envelope_id))
+    let keys = (listed.values())
         .map(|e| (e.source_id.clone(), e.kind))
         .collect();
     let (chains, _) = crate::commit::chains(
         config,
-        resolved.chain_ends(),
+        resolved.chains(),
         &policy,
         &keys,
         &BTreeSet::new(),
         &listed,
-        &|id: &str| -> Result<bool> { Ok(resolved.contains(id)) },
     )
     .await?;
     let facts = crate::commit::Facts {
@@ -437,7 +420,6 @@ pub(crate) async fn cleanup_held(
             (path, envelope, state)
         })
         .collect();
-    let mut latest_applied = BTreeMap::new();
     let mut latest = BTreeMap::new();
     let mut keep_multipart = BTreeSet::new();
     for (_, envelope, state) in &envelopes {
@@ -446,12 +428,6 @@ pub(crate) async fn cleanup_held(
         // cursor holds: one that is off its chain does not.
         if resolved || on_chain(envelope) {
             latest
-                .entry((envelope.source_id.clone(), envelope.kind.as_str()))
-                .and_modify(|seq: &mut u64| *seq = (*seq).max(envelope.sequence))
-                .or_insert(envelope.sequence);
-        }
-        if *state == State::Applied && crate::apply::complete_read(envelope) {
-            latest_applied
                 .entry((envelope.source_id.clone(), envelope.kind.as_str()))
                 .and_modify(|seq: &mut u64| *seq = (*seq).max(envelope.sequence))
                 .or_insert(envelope.sequence);
@@ -487,13 +463,12 @@ pub(crate) async fn cleanup_held(
             _ => None,
         };
         let key = (envelope.source_id.clone(), envelope.kind.as_str());
-        let resolved = matches!(state, State::Applied | State::Rejected);
+        let settled = matches!(state, State::Applied | State::Rejected);
         // A dead envelope goes whatever else says to keep it.
         let dead = state == State::Dead;
         let kept = latest.get(&key) == Some(&envelope.sequence)
-            || unresolved.contains(&envelope.envelope_id)
-            || latest_applied.get(&key) == Some(&envelope.sequence)
-            || !resolved
+            || resolved.open_rejections().contains(&envelope.envelope_id)
+            || !settled
             || on_chain(&envelope)
             || multipart.is_some_and(|id| {
                 keep_multipart.contains(&(
@@ -710,13 +685,23 @@ mod tests {
             )
             .await
             .unwrap();
-        for (applied, rejected) in [(0..50, 100..130), (50..100, 130..160)] {
+        for (applied, rejected) in [(0..50, 50..80), (80..130, 130..170)] {
             manifest.previous_publication_id = Some(manifest.publication_id.clone());
             manifest.sequence += 1;
             manifest.publication_id = format!("status-proof-{}", manifest.sequence);
             manifest.committed_at = fyrr_core::clock::now();
             manifest.envelope_ids = ids[applied.clone()].to_vec();
-            manifest.rejected_envelope_ids = ids[rejected.clone()].to_vec();
+            manifest
+                .chains
+                .entry(seed.source_id.clone())
+                .or_default()
+                .insert(
+                    seed.kind,
+                    fyrr_core::connector::LastEnvelope {
+                        sequence: seed.sequence + 1000 + rejected.end as u64 - 1,
+                        id: ids[rejected.end - 1].clone(),
+                    },
+                );
             // As a publication records them: its evidence covers it.
             let evidence = &mut manifest.envelope_evidence;
             evidence.applied_since.extend(ids[applied].iter().cloned());
@@ -739,9 +724,6 @@ mod tests {
                 committed_at: manifest.committed_at,
             });
         }
-        head.rejected_envelope_ids
-            .extend(ids[160..170].iter().cloned());
-        head.rejected_envelope_ids.push(ids[0].clone()); // Duplicate authority must not double-count.
         store
             .put(
                 &root.clone().join("head.json"),

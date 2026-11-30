@@ -2,9 +2,9 @@
   "schema_version": "4.1",
   "namespace": "acme",
   "applied_envelope_ids": [
-    "env-ab0dc87cb67ccdbb62a36a806c0cd6c5"
+    "env-jira-eng-content-000000000000002a-00000001-ab0dc87cb67ccdbb62a36a806c0cd6c5"
   ],
   "rejected_envelope_ids": [
-    "env-c0ffee00c0ffee00c0ffee00c0ffee00"
+    "env-jira-eng-permissions-0000000000000007-00000001-c0ffee00c0ffee00c0ffee00c0ffee00"
   ]
 }

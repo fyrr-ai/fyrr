@@ -933,13 +933,13 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
     assert!(!refused.status.success());
     assert_eq!(control_objects(&commit, "envelopes").await, envelopes);
     assert!(String::from_utf8_lossy(&refused.stderr).contains("publication_invalid"));
-    // So does every other reader of the chain, `writer status` among them.
-    let status = host_command(&commit)
-        .args(["writer", "status"])
-        .output()
-        .unwrap();
-    assert!(!status.status.success());
-    assert!(String::from_utf8_lossy(&status.stderr).contains("publication_invalid"));
+    // `writer status` reads no older manifest but for the warning.
+    let status = command(&commit, &["writer", "status"]);
+    assert_eq!(status["pending_envelopes"], pending);
+    assert_eq!(
+        status["warnings"],
+        json!(["physical_purge_deadline_at_risk"])
+    );
     for manifest in chain.iter().filter(|m| m.publication_id != lost) {
         store.head(&path(&manifest.publication_id)).await.unwrap();
     }
@@ -1711,8 +1711,7 @@ async fn maintenance_reads_a_pending_content_envelope_a_bounded_number_of_times(
 }
 
 /// A revision conflict is rejected, never applied: its receipt is unpublished
-/// while the manifest is retained and after maintenance deleted it. A manifest
-/// of an older build that lists it as applied too answers the same.
+/// while the manifest is retained and after maintenance deleted it.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_retention() {
@@ -1726,7 +1725,7 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_rete
     publish(&commit);
     let (_, manifest) = publication(&commit).await;
     let id = manifest
-        .rejected_envelope_ids
+        .open_rejections
         .first()
         .expect("the writer rejected the conflict");
     assert!(!manifest.envelope_ids.contains(id));
@@ -1744,20 +1743,6 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_rete
     let path = ns
         .join("publications")
         .join(format!("{}.json", manifest.publication_id));
-    let mut older = manifest.clone();
-    older.chain_resolved.clear();
-    older.envelope_ids.push(id.clone());
-    older.envelope_evidence.applied_since.push(id.clone());
-    older
-        .chain_applied
-        .entry("incremental".into())
-        .or_default()
-        .insert(fyrr_core::connector::SyncKind::Content, id.clone());
-    store
-        .put(&path, fyrr_core::write_contract(&older).into())
-        .await
-        .unwrap();
-    assert!(unpublished(), "listed as applied and rejected");
     input(
         &root,
         json!({"epoch":2,"content":[[doc("b","r1","fixture document 1")]]}),
@@ -1776,11 +1761,11 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_across_rete
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A retained manifest that is missing fails `writer status`, also when the
-/// purge warning is due anyway.
+/// A retained manifest that is missing is no error of `writer status`, which warns,
+/// also when the purge warning is due anyway; `writer maintain` refuses it.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn maintenance_status_refuses_a_missing_retained_manifest_near_the_purge_window() {
+async fn maintenance_status_warns_of_a_missing_retained_manifest_near_the_purge_window() {
     let (worker, commit, root) =
         incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8));
     let (_, prior) = publication(&commit).await;
@@ -1804,24 +1789,24 @@ async fn maintenance_status_refuses_a_missing_retained_manifest_near_the_purge_w
         )
         .await
         .unwrap();
+    let warns = || {
+        let status = command(&commit, &["writer", "status"]);
+        assert_eq!(status["pending_envelopes"], 0, "{status}");
+        assert_eq!(
+            status["warnings"],
+            json!(["physical_purge_deadline_at_risk"]),
+            "{status}"
+        );
+    };
+    warns();
     let window = config.writer.purge_window.as_duration();
     fyrr_core::clock::advance(window - config.writer.version_grace.as_duration() / 2).unwrap();
-    assert!(
-        (fyrr_core::clock::now() - prior.committed_at)
-            .to_std()
-            .unwrap()
-            < window
-    );
-    let status = host_command(&commit)
-        .args(["writer", "status"])
+    warns();
+    let maintain = host_command(&commit)
+        .args(["writer", "maintain"])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&status.stderr);
-    assert!(
-        !status.status.success() && stderr.contains("publication_invalid"),
-        "writer status: {} {stderr}",
-        status.status
-    );
+    assert!(String::from_utf8_lossy(&maintain.stderr).contains("publication_invalid"));
     std::fs::remove_dir_all(root).unwrap();
 }
 

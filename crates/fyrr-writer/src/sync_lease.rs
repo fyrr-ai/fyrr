@@ -31,6 +31,27 @@ fn cursor_path(root: &Path, source: &str, kind: SyncKind) -> Path {
         .join(format!("{source}-{}.json", kind.as_str()))
 }
 
+/// The lease of no worker, whose generation the next one follows.
+fn expired(generation: u64) -> Option<fyrr_core::publication::Lease> {
+    (generation > 0).then(|| fyrr_core::publication::Lease {
+        holder: String::new(),
+        epoch: generation,
+        expires_at: chrono::DateTime::UNIX_EPOCH,
+    })
+}
+
+/// Makes `state` a cursor that confirms the watermark and nothing after it.
+fn follow(state: &mut CursorState, log: crate::commit::ChainLog) -> Result<()> {
+    state.sequence = log.sequence;
+    state.rejection_generation = log
+        .rejection_generation
+        .checked_add(1)
+        .ok_or(WriterError::RejectionGenerationOverflow)?;
+    state.last = log.watermark;
+    state.lease = expired(log.generation);
+    Ok(())
+}
+
 impl CursorLease {
     pub(crate) fn with<T, E>(
         rt: &tokio::runtime::Runtime,
@@ -118,10 +139,8 @@ impl CursorLease {
         source: &str,
     ) -> Result<CursorState> {
         let kind = SyncKind::Permissions;
-        let crate::commit::ChainLog {
-            left, generation, ..
-        } = crate::commit::chain_log(config, source, kind).await?;
-        if left {
+        let log = crate::commit::chain_log(config, source, kind).await?;
+        if log.left {
             return Err(
                 if Self::read(config, store, path, source, kind)
                     .await?
@@ -134,11 +153,11 @@ impl CursorLease {
             );
         }
         let mut state = crate::prepare::initial_cursor(config, source, kind);
-        state.lease = (generation > 0).then(|| fyrr_core::publication::Lease {
-            holder: String::new(),
-            epoch: generation,
-            expires_at: chrono::DateTime::UNIX_EPOCH,
-        });
+        if log.watermark.is_some() {
+            follow(&mut state, log)?;
+        } else {
+            state.lease = expired(log.generation);
+        }
         Ok(state)
     }
 
@@ -171,12 +190,11 @@ impl CursorLease {
         {
             crate::commit::resolved(config, &head)
                 .await?
-                .chain_ends()
-                .get(source)
-                .is_none_or(|kinds| !kinds.contains_key(&kind))
+                .watermark(source, kind)
+                .is_none()
         } else {
             let log = crate::commit::chain_log(config, source, kind).await?;
-            log.sequence == 0 && log.applied.is_none()
+            log.sequence == 0 && log.watermark.is_none()
         };
         if new {
             return Ok((state, None));
@@ -184,27 +202,7 @@ impl CursorLease {
         let guard = crate::lease::LeaseGuard::acquire(config).await?;
         let built = async {
             let log = crate::commit::chain_log(config, source, kind).await?;
-            let markers = crate::commit::rejection_markers(
-                config,
-                &guard.head().await?,
-                &mut Default::default(),
-            )
-            .await?;
-            let markers = markers
-                .iter()
-                .filter(|m| m.source_id == source && m.kind == kind);
-            state.sequence = log.sequence;
-            state.rejection_generation = markers
-                .map(|m| m.rejection_generation)
-                .fold(log.rejection_generation, u32::max)
-                .checked_add(1)
-                .ok_or(WriterError::RejectionGenerationOverflow)?;
-            state.last = log.applied;
-            state.lease = (log.generation > 0).then(|| fyrr_core::publication::Lease {
-                holder: String::new(),
-                epoch: log.generation,
-                expires_at: chrono::DateTime::UNIX_EPOCH,
-            });
+            follow(&mut state, log)?;
             Ok(state)
         }
         .await;

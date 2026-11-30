@@ -363,14 +363,7 @@ async fn command_recover(
     drained: &mut commit::Drained,
 ) -> Result<ServingHead> {
     commit::drain_authorization(config, lease, drained).await?;
-    commit::commit_one(
-        config,
-        false,
-        lease,
-        Vec::new(),
-        &mut commit::Markers::new(),
-    )
-    .await?;
+    commit::commit_one(config, false, lease, Vec::new()).await?;
     lease.head().await
 }
 
@@ -434,14 +427,7 @@ async fn restore_held(
         .await
         .map_err(|_| WriterError::RestoreHorizonExpired)?;
     // Recover an unpublished native suffix, so the restore follows the head.
-    let (recovered, _) = commit::commit_one(
-        config,
-        false,
-        lease,
-        Vec::new(),
-        &mut commit::Markers::new(),
-    )
-    .await?;
+    let (recovered, _) = commit::commit_one(config, false, lease, Vec::new()).await?;
     let head = lease.head().await?;
     let mut work = lineage(lease, &head);
     commit::native_step(lease, dataset.restore(), WriterError::RestoreCommitFailed).await?;
@@ -463,8 +449,7 @@ async fn restore_held(
         &dataset,
         head,
         work,
-        Vec::new(),
-        Default::default(),
+        &[],
         true,
         false,
         // The indexes stand as the restored publication built them.
@@ -653,8 +638,7 @@ async fn maintain_held(
             &dataset,
             head,
             work,
-            Vec::new(),
-            Default::default(),
+            &[],
             false,
             true,
             Some(&built),
@@ -1039,19 +1023,7 @@ async fn merge_step(
     if dataset.version().version == before {
         return Ok(None);
     }
-    commit::publish(
-        config,
-        lease,
-        &dataset,
-        head,
-        work,
-        Vec::new(),
-        Default::default(),
-        false,
-        false,
-        None,
-    )
-    .await?;
+    commit::publish(config, lease, &dataset, head, work, &[], false, false, None).await?;
     Ok(Some(rows))
 }
 
@@ -1131,8 +1103,7 @@ async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -
             &dataset,
             head.clone(),
             work,
-            Vec::new(),
-            Default::default(),
+            &[],
             true,
             false,
             None,
@@ -1604,15 +1575,13 @@ async fn cleanup_versions(
     // Native cleanup doesn't know prepared envelopes. Filter its candidates under
     // the namespace lease; protect every remaining log fragment, including rejects.
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let commit::CleanupEvidence {
-        resolved,
-        unresolved,
-        envelopes,
-        ..
-    } = commit::cleanup_evidence(config, head).await?;
+    let (paths, resolved) = commit::envelope_paths(config, head).await?;
+    let (envelopes, _) = commit::read_envelopes(config, &paths).await?;
     let mut protected = BTreeSet::new();
     for (_, envelope) in envelopes {
-        if resolved.contains(&envelope.envelope_id) && !unresolved.contains(&envelope.envelope_id) {
+        if resolved.contains(&envelope.envelope_id)
+            && !resolved.open_rejections().contains(&envelope.envelope_id)
+        {
             continue;
         }
         if let EnvelopePayload::Content(payload) = envelope.payload {
@@ -1844,15 +1813,19 @@ pub(crate) async fn purge_warnings(
                 return Ok(false);
             };
             // A maintenance that cut the history meanwhile ends the walk.
-            let Some(manifest) = fyrr_reader::storage::read_older_manifest(
+            let older = fyrr_reader::storage::read_older_manifest(
                 store.as_ref(),
                 &root,
                 &format!("publications/{id}.json"),
                 cut.as_ref(),
             )
-            .await?
-            else {
-                return Ok(false);
+            .await;
+            let manifest = match older {
+                Ok(Some(manifest)) => manifest,
+                Ok(None) => return Ok(false),
+                // What a lost manifest kept is not known.
+                Err(fyrr_reader::storage::StorageError::PublicationInvalid) => return Ok(true),
+                Err(error) => return Err(error.into()),
             };
             if old(manifest.committed_at) {
                 if revoked_at.contains(&manifest.sequence) {
@@ -2092,19 +2065,7 @@ async fn compact_one(
         )
         .await?;
         commit::record_transaction(&dataset, &mut work, before).await?;
-        commit::publish(
-            config,
-            lease,
-            &dataset,
-            head,
-            work,
-            Vec::new(),
-            Default::default(),
-            false,
-            false,
-            None,
-        )
-        .await
+        commit::publish(config, lease, &dataset, head, work, &[], false, false, None).await
     };
     within_step(config, step).await?;
     crate::telemetry::compaction_done(rewritten, start.elapsed());

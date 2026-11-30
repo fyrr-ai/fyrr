@@ -143,8 +143,9 @@ content.
 A sync worker keeps a disposable SQLite index per command. Provide a
 writable `TMPDIR` or writable mirror parent; there is no working-directory
 fallback. Scratch or disk failures report `restore_working_space_exhausted`.
-Cleanup preserves pending work, unresolved rejections, latest complete reads
-and receipts. Repeat commands for further cleanup.
+Cleanup preserves pending work, the newest envelope of each source and kind, the
+rejected envelopes that a replacement starts from (`open_rejections`) and
+receipts. Repeat commands for further cleanup.
 
 ## Restore and rollback
 
@@ -158,8 +159,7 @@ fyrr writer rollback                    # the preceding retained publication
 point within the retention window. `fyrr writer commit --receipt ENVELOPE_ID`
 finds the publication that applied an envelope; for an envelope of a publication
 older than the retention window it only says that the envelope was applied. An
-envelope that a publication rejected, also one it lists as applied, has no
-receipt: `receipt_unpublished`.
+envelope that a publication rejected has no receipt: `receipt_unpublished`.
 
 Only a namespace written through the [write API](http-api.md) is restored.
 Both publish the Lance version of the chosen publication again, as a new
@@ -256,9 +256,20 @@ and cursors; each step is idempotent, so an interrupted purge is run again.
 
 The content, the permission reads, the members reads and the listings of a
 source each form a chain: its cursor names the newest envelope, each envelope names the one
-before, and the publication names the newest one it took: applied
-(`chain_applied`), or refused while it was applied, such as a revision conflict
-(`chain_resolved`). An envelope that no cursor confirmed
+before, and the publication names the newest one it took, applied or refused, with
+its sequence (`chains`): the watermark of that source and kind. An envelope ID
+states its source, kind, sequence and rejection generation, so that the committer
+tells from a listing which envelopes are at or below the watermark: none of those
+is ever published again. One that a worker of a retired source confirms there has no
+rejection of its own: retirement is final, and nothing of the source is published.
+Of the rejections that no complete read of a newer
+generation replaced, a publication names at most two of a source and kind, the
+oldest and the newest of the newest generation (`open_rejections`): the worker
+reads again from where the oldest started, and the content of a source with a
+rejected permissions or members read waits until the replacement is published.
+However many reads are rejected, a newer one takes the place of an older one there.
+Before the first content the head holds them (`rejected_envelope_ids`), under the
+same bound. An envelope that no cursor confirmed
 (a read that failed, or whose worker died before it wrote its cursor) is not on
 the chain and publishes none of its document changes, a members read none of
 its removals or additions, and a listing deletes
@@ -269,14 +280,7 @@ API stores no envelope and no cursor: a write whose process died before its
 publication is gone, and its client gets no answer and repeats it. An attribute
 that such a write added to the schema is published before its rows, and stays.
 The data files of its rows, which no version names, are removed by the first
-maintenance once they are 7 days old. An envelope of the write API that an
-unreleased build left unpublished is not looked at by the writes of this one, and
-blocks nothing: it counts in `pending_envelopes` until the next commit of its
-namespace (`fyrr writer commit`, or the `coalescing_timer` of the configured
-namespace) takes it. Where a write changed a document of it since, an upsert of
-that document refuses it whole, and a patch, or a change with a condition, of that
-document is skipped or applied by its own rules, with the rest of the envelope
-published. Create such a namespace again.
+maintenance once they are 7 days old.
 
 Cursor objects (`cursors/SOURCE_ID-KIND.json`) and envelopes
 (`envelopes/ID.json`) are internal: never delete, copy, edit or restore them
@@ -299,7 +303,7 @@ until an envelope of it waits.
 
 A lost content cursor heals itself: the next content read makes a new cursor,
 under the namespace lease, that confirms what the publication took and nothing
-after it, with a lease generation above the log's. The envelopes written after
+after it, with a lease generation above the log's and a sequence above both. The envelopes written after
 it and never published are not confirmed. The connector loses its position too
 and reads the source again from the start; content reads are idempotent, so
 nothing is lost but the time of the rescan. A connector that replays an old log
@@ -328,20 +332,24 @@ source while a members envelope waits.
 
 A lost permissions cursor does not heal: a worker does not make a new one for
 a source whose chain is left, it fails the read with `permission_cursor_lost`
-and writes nothing, so the block holds however often it tries. Alert on a
+and writes nothing, so the block holds however often it tries. A chain of which a
+publication took only refused reads counts as well. Only before the
+first content, with nothing of the chain waiting, is a new one made, which reads
+the rights again from the start. Alert on a
 non-empty `blocked_sources`.
 
 Otherwise the only recovery from a broken chain is to purge the source (`fyrr writer source purge SOURCE_ID
 --confirm`), which is final, and configure it again under a new source ID: it
 reads its content and rights from the start. Putting back an older copy of a
-cursor is not supported and is not detected: the reads after the copy are
-lost, so their rights changes, revocations included, are published only when
-the connector reports them again, and when a publication already carries one
-of them the source stays blocked until it is purged. A listing cursor put back
-never deletes a document: the listings after the copy do not count, a read
+cursor is not supported. Below the watermark it is refused: the read fails with
+`cursor_behind` until the newer cursor is back or the source is purged, and the chain
+is broken. It writes no envelope and moves no cursor; it only takes the lease of the
+cursor and gives it back, two writes of the cursor object. One that is not below it is not detected: the reads
+after the copy are lost, so their rights changes, revocations included, are published
+only when the connector reports them again. A listing cursor put back
+never deletes a document: the listings after the copy do not count, and a read
 after it can fail with `immutable_object_conflict` for each lease generation
-after the copy that left the next envelope, and the listings stay blocked when
-a publication already carries one of them.
+after the copy that left the next envelope.
 
 An envelope in the log that does not parse (corrupted or truncated on
 storage) blocks only the source whose chain names it, a members envelope

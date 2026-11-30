@@ -87,12 +87,6 @@
     "policy": {
       "$ref": "#/$defs/GenerationPointer"
     },
-    "rejected_envelope_ids": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
     "incarnation": {
       "type": "string",
       "description": "The incarnation of the namespace that published this version, copied\nfrom the serving head."
@@ -105,49 +99,34 @@
       "$ref": "#/$defs/PublicationStats",
       "description": "What the version holds."
     },
-    "chain_applied": {
+    "chains": {
       "type": "object",
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
           "content": {
-            "type": "string"
+            "$ref": "#/$defs/LastEnvelope"
           },
           "members": {
-            "type": "string"
+            "$ref": "#/$defs/LastEnvelope"
           },
           "permissions": {
-            "type": "string"
+            "$ref": "#/$defs/LastEnvelope"
           },
           "reconcile": {
-            "type": "string"
+            "$ref": "#/$defs/LastEnvelope"
           }
         }
       },
-      "description": "The newest envelope of each source and kind that this publication and\nevery older one applied. The committer walks the chain of the cursor back\nto it, or to the newer one that `chain_resolved` names."
+      "description": "The watermark of each source and kind."
     },
-    "chain_resolved": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "content": {
-            "type": "string"
-          },
-          "members": {
-            "type": "string"
-          },
-          "permissions": {
-            "type": "string"
-          },
-          "reconcile": {
-            "type": "string"
-          }
-        }
+    "open_rejections": {
+      "type": "array",
+      "items": {
+        "type": "string"
       },
-      "description": "The newest envelope of each source and kind that this publication and\nevery older one took, applied or refused while they applied it, where\nit is not the one `chain_applied` names."
+      "description": "The rejected envelopes that no complete read of a newer rejection\ngeneration replaced: of a source and kind at most the oldest and the newest\nof the newest generation, which tell where the replacement starts and\nwhether the watermark was refused."
     }
   },
   "required": [
@@ -167,7 +146,9 @@
     "policy",
     "incarnation",
     "envelope_evidence",
-    "stats"
+    "stats",
+    "chains",
+    "open_rejections"
   ],
   "description": "A content publication manifest.",
   "title": "ContentManifest",
@@ -1076,6 +1057,24 @@
         "first_published_at"
       ],
       "description": "The size of a published version and when its namespace was first published."
+    },
+    "LastEnvelope": {
+      "type": "object",
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sequence",
+        "id"
+      ],
+      "description": "An envelope a cursor confirmed."
     }
   },
   "x-fyrr-contract": "content-manifest",

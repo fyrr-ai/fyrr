@@ -16,7 +16,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{PersistedSettings, RerankSettings};
-use crate::envelope::{ChunkProfileIdentity, EmbeddingIdentity, FileRef};
+use crate::connector::{LastEnvelope, SyncKind};
+use crate::envelope::{ChunkProfileIdentity, EmbeddingIdentity, FileRef, chain_position};
 use crate::limits::{check_digest, check_id};
 use crate::version::{Contract, SchemaVersion};
 
@@ -301,8 +302,6 @@ pub struct ContentManifest {
     /// Pins immutable membership/container inputs through the identity artifact.
     pub identity: GenerationPointer,
     pub policy: GenerationPointer,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rejected_envelope_ids: Vec<String>,
     /// The incarnation of the namespace that published this version, copied
     /// from the serving head.
     pub incarnation: String,
@@ -311,17 +310,19 @@ pub struct ContentManifest {
     pub envelope_evidence: EnvelopeEvidence,
     /// What the version holds.
     pub stats: PublicationStats,
-    /// The newest envelope of each source and kind that this publication and
-    /// every older one applied. The committer walks the chain of the cursor back
-    /// to it, or to the newer one that `chain_resolved` names.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub chain_applied: BTreeMap<String, BTreeMap<crate::connector::SyncKind, String>>,
-    /// The newest envelope of each source and kind that this publication and
-    /// every older one took, applied or refused while they applied it, where
-    /// it is not the one `chain_applied` names.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub chain_resolved: BTreeMap<String, BTreeMap<crate::connector::SyncKind, String>>,
+    /// The watermark of each source and kind.
+    pub chains: Chains,
+    /// The rejected envelopes that no complete read of a newer rejection
+    /// generation replaced: of a source and kind at most the oldest and the newest
+    /// of the newest generation, which tell where the replacement starts and
+    /// whether the watermark was refused.
+    pub open_rejections: Vec<String>,
 }
+
+/// The newest envelope of each source and kind that a publication took, applied or
+/// refused: no commit takes one at or below it, and the committer walks the chain
+/// of the cursor back to it.
+pub type Chains = BTreeMap<String, BTreeMap<SyncKind, LastEnvelope>>;
 
 /// The size of a published version and when its namespace was first published.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -407,16 +408,6 @@ fn check_unique(field: &str, ids: &[String]) -> Result<(), String> {
 }
 
 impl ContentManifest {
-    /// The newest envelope of the chain of each source and kind that a
-    /// publication took, where a walk of the chain ends.
-    pub fn chain_ends(&self) -> BTreeMap<String, BTreeMap<crate::connector::SyncKind, String>> {
-        let mut ends = self.chain_applied.clone();
-        for (source, kinds) in self.chain_resolved.clone() {
-            ends.entry(source).or_default().extend(kinds);
-        }
-        ends
-    }
-
     /// Whether this publication was built with the settings its namespace
     /// records. The built indexes are the manifest's own record.
     pub fn built_with(&self, settings: &NamespaceSettings) -> bool {
@@ -470,7 +461,9 @@ pub struct ServingHead {
     /// The single committer's lease; renewals change the ETag, not what is served.
     pub lease: Option<Lease>,
     pub updated_at: DateTime<Utc>,
-    /// Rejection references before the first content publication exists.
+    /// Rejection references before the first content publication exists: of a
+    /// source and kind at most those that `open_rejections` of a manifest would
+    /// hold, the newest of which is its watermark.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected_envelope_ids: Vec<String>,
     /// A random identifier written once by `namespace create`. A namespace
@@ -544,6 +537,23 @@ impl Contract for ContentManifest {
             "envelope_evidence.rejected_since",
             &self.envelope_evidence.rejected_since,
         )?;
+        for (source, kinds) in &self.chains {
+            for (kind, end) in kinds {
+                if chain_position(&end.id).is_none_or(|at| {
+                    (at.source_id, at.kind, at.sequence) != (source.as_str(), *kind, end.sequence)
+                }) {
+                    return Err("chains: an ID is of another position".into());
+                }
+            }
+        }
+        check_unique("open_rejections", &self.open_rejections)?;
+        if self
+            .open_rejections
+            .iter()
+            .any(|id| chain_position(id).is_none())
+        {
+            return Err("open_rejections: an ID has no position".into());
+        }
         let lineage = &self.lineage;
         check_id("lineage.holder", &lineage.holder)?;
         if lineage.epoch == 0 {

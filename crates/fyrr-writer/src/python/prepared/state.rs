@@ -1,7 +1,7 @@
 //! Pending envelope discovery and preparation gates.
 use super::*;
 use futures::TryStreamExt;
-use fyrr_core::envelope::RejectionMarker;
+use fyrr_core::envelope::{RejectionMarker, chain_position};
 
 #[derive(Default)]
 pub(crate) struct CommandEvidence {
@@ -11,7 +11,6 @@ pub(crate) struct CommandEvidence {
 struct Snapshot {
     identity: ServingHead,
     published: crate::commit::Resolved,
-    markers: Vec<RejectionMarker>,
     index: crate::scratch::index::Index,
 }
 
@@ -41,34 +40,25 @@ impl CommandEvidence {
         }
         self.snapshot = None;
         let published = rt.block_on(crate::commit::resolved(config, head))?;
-        let markers = rt.block_on(crate::commit::markers(
-            config,
-            &published,
-            &mut Default::default(),
-        ))?;
         let index = crate::scratch::index::Index::command(config)?;
         self.snapshot = Some(Snapshot {
             identity,
             published,
-            markers,
             index,
         });
         Ok(())
     }
 
-    /// The rejection markers the head's publications record.
-    fn markers(
+    /// What the head's publication took.
+    fn published(
         &mut self,
         config: &fyrr_core::config::Config,
         rt: &tokio::runtime::Runtime,
         head: &ServingHead,
-    ) -> Result<&[RejectionMarker]> {
+    ) -> Result<&crate::commit::Resolved> {
         self.refresh(config, rt, head)?;
-        Ok(&self
-            .snapshot
-            .as_ref()
-            .ok_or(WriterError::PublicationInvalid)?
-            .markers)
+        let snapshot = self.snapshot.as_ref();
+        Ok(&snapshot.ok_or(WriterError::PublicationInvalid)?.published)
     }
 }
 
@@ -85,21 +75,18 @@ fn interval(
     .map(|i| i.as_duration())
 }
 
-/// The markers a read of `kind` has not yet consumed.
-fn unconsumed<'a>(
-    markers: &'a [RejectionMarker],
+/// Where the read that replaces what was rejected of `source` and `kind` starts: the
+/// ID of the rejected envelope and its rejection generation. None once a read of a
+/// newer generation goes on.
+fn rewind(
+    published: &crate::commit::Resolved,
     source: &str,
     kind: SyncKind,
     state: &CursorState,
-) -> Vec<&'a RejectionMarker> {
-    markers
-        .iter()
-        .filter(|m| {
-            m.source_id == source
-                && m.kind == kind
-                && m.rejection_generation >= state.rejection_generation
-        })
-        .collect()
+) -> Option<(String, u32)> {
+    let id = published.rewind(source, kind)?;
+    let generation = chain_position(id)?.rejection_generation;
+    (generation >= state.rejection_generation).then(|| (id.clone(), generation))
 }
 
 /// Whether the last completed read is younger than the kind's interval.
@@ -149,13 +136,13 @@ pub(super) fn idle_until(
         return Ok(None);
     };
     if recovering(kind, &state)
-        || !unconsumed(
-            evidence.markers(config, rt, &head)?,
+        || rewind(
+            evidence.published(config, rt, &head)?,
             &source.id,
             kind,
             &state,
         )
-        .is_empty()
+        .is_some()
         || !within_interval(&state, interval(source, kind))
     {
         return Ok(None);
@@ -184,7 +171,7 @@ pub(super) struct Pending {
     pub(super) store: Arc<dyn ObjectStore>,
     content_count: u64,
     content_bytes: u64,
-    markers: Vec<RejectionMarker>,
+    rewind: Option<(String, u32)>,
 }
 
 impl Preparation<'_> {
@@ -198,15 +185,19 @@ impl Preparation<'_> {
         let mut source_pending = false;
         evidence.refresh(self.config, self.rt, head)?;
         let Snapshot {
-            published,
-            markers,
-            index,
-            ..
+            published, index, ..
         } = evidence
             .snapshot
             .as_ref()
             .ok_or(WriterError::PublicationInvalid)?;
         let cursor = self.rt.block_on(self.lease.state())?;
+        // What a cursor below the watermark writes would be taken for published.
+        if let Some(end) = published.watermark(&self.source.id, self.kind)
+            && !(cursor.last.as_ref())
+                .is_some_and(|last| last == end || last.sequence > end.sequence)
+        {
+            return Err(WriterError::CursorBehind);
+        }
         let (store, root) = fyrr_reader::storage::namespace_store(self.config)?;
         // Always discover new envelopes; only immutable, fingerprinted bodies are
         // reused. A members read or a listing needs none of them: its cursor holds
@@ -315,8 +306,8 @@ impl Preparation<'_> {
             let mut on_chain = std::collections::BTreeSet::new();
             let mut next = state.and_then(|state| state.last).map(|last| last.id);
             while let Some(id) = next.take() {
-                // Nothing before one that a publication applied is pending.
-                if published.applied(&id) || !on_chain.insert(id.clone()) {
+                // Nothing before one that a publication took is pending.
+                if published.contains(&id) || !on_chain.insert(id.clone()) {
                     break;
                 }
                 if let Some(previous) = links.get(&id) {
@@ -349,7 +340,7 @@ impl Preparation<'_> {
                     id.clone(),
                     envelope.previous.clone(),
                     content_bytes_of(payload),
-                    published.contains(&id),
+                    false,
                 ));
                 next = envelope.previous;
             }
@@ -370,13 +361,12 @@ impl Preparation<'_> {
             paths,
             source_pending,
             content_paths,
-            confirmed_waits: cursor
-                .last
+            confirmed_waits: (cursor.last.as_ref())
                 .is_some_and(|last| !published.contains(&last.id)),
             store,
             content_count,
             content_bytes,
-            markers: markers.clone(),
+            rewind: rewind(published, &self.source.id, self.kind, &cursor),
         })
     }
 
@@ -389,20 +379,20 @@ impl Preparation<'_> {
     ) -> Result<(CursorState, bool, bool)> {
         let mut state = self.rt.block_on(self.lease.state())?;
         let interval = interval(self.source, self.kind);
-        let markers = unconsumed(&durable.markers, &self.source.id, self.kind, &state);
-        if let Some(oldest) = markers.iter().min_by_key(|m| m.sequence) {
-            state.cursor.clone_from(&oldest.start_cursor);
-            state.rejection_generation = markers
-                .iter()
-                .map(|m| m.rejection_generation)
-                .fold(oldest.rejection_generation, std::cmp::max)
-                .max(state.rejection_generation)
+        if let Some((id, generation)) = &durable.rewind {
+            let (store, root) = fyrr_reader::storage::namespace_store(self.config)?;
+            let path = root.join("rejections").join(format!("{id}.json"));
+            let marker: RejectionMarker = self
+                .rt
+                .block_on(fyrr_reader::storage::read_contract(store.as_ref(), &path))?;
+            state.cursor = marker.start_cursor;
+            state.rejection_generation = generation
                 .checked_add(1)
                 .ok_or(WriterError::RejectionGenerationOverflow)?;
             self.rt.block_on(self.lease.write(state.clone()))?;
         }
         let replaces = recovering(self.kind, &state);
-        if due && markers.is_empty() && !replaces && within_interval(&state, interval) {
+        if due && durable.rewind.is_none() && !replaces && within_interval(&state, interval) {
             return Ok((state, true, false));
         }
         Ok((state, false, replaces))

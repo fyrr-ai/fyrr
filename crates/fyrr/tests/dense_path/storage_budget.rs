@@ -2126,7 +2126,7 @@ async fn status_and_receipts_read_the_chain_no_more_than_main() {
         let committed = success(&config, &["writer", "commit"]);
         ids.push(committed["envelope_ids"][0].as_str().unwrap().to_owned());
     }
-    // Status walks the whole chain first, so it names every manifest.
+    // Status walks the whole chain for its warning, so it names every manifest.
     let mut names = Vec::<String>::new();
     let mut read = |args: &[&str]| {
         let mark = seen.len();
@@ -2157,11 +2157,10 @@ async fn status_and_receipts_read_the_chain_no_more_than_main() {
     let oldest = read(&["writer", "commit", "--receipt", &ids[0]]);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     std::fs::remove_dir_all(root).unwrap();
-    // Status: the walk of the chain, which gives the served manifest to the
-    // chains and the purge check, and the walk of that check. A whole chain needs no evidence checkpoint.
+    // Status: the served manifest, and the walk of the purge check.
     assert_eq!(
         [status.join(" "), newest.join(" "), oldest.join(" ")],
-        ["p0 p1 p2 p3 p1 p2 p3", "p0", "p0 p1 p2 p3"],
+        ["p0 p1 p2 p3", "p0", "p0 p1 p2 p3"],
         "writer status, the newest receipt, the oldest receipt"
     );
 }

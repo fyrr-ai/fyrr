@@ -1,7 +1,7 @@
 {
   "schema_version": "6.0",
-  "envelope_id": "env-c0ffee00c0ffee00c0ffee00c0ffee00",
-  "source_id": "docs",
+  "envelope_id": "env-jira-eng-permissions-0000000000000007-00000001-c0ffee00c0ffee00c0ffee00c0ffee00",
+  "source_id": "jira-eng",
   "kind": "permissions",
   "sequence": 7,
   "rejection_generation": 1,

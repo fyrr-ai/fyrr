@@ -414,8 +414,8 @@ fn published_files(arrow: &Value) -> Vec<GeneratedFile> {
             contents: String::from_utf8(fyrr_core::write_contract(&EnvelopeCheckpoint {
                 schema_version: <EnvelopeCheckpoint as Contract>::VERSION,
                 namespace: "acme".into(),
-                applied_envelope_ids: vec!["env-ab0dc87cb67ccdbb62a36a806c0cd6c5".into()],
-                rejected_envelope_ids: vec!["env-c0ffee00c0ffee00c0ffee00c0ffee00".into()],
+                applied_envelope_ids: vec!["env-jira-eng-content-000000000000002a-00000001-ab0dc87cb67ccdbb62a36a806c0cd6c5".into()],
+                rejected_envelope_ids: vec!["env-jira-eng-permissions-0000000000000007-00000001-c0ffee00c0ffee00c0ffee00c0ffee00".into()],
             }))
             .unwrap_or_else(|_| unreachable!("JSON serialization is UTF-8")),
         },
@@ -437,8 +437,8 @@ fn published_files(arrow: &Value) -> Vec<GeneratedFile> {
             path: "fixtures/contracts/envelope-rejection/valid.json".into(),
             contents: String::from_utf8(fyrr_core::write_contract(&RejectionMarker {
                 schema_version: <RejectionMarker as Contract>::VERSION,
-                envelope_id: "env-c0ffee00c0ffee00c0ffee00c0ffee00".into(),
-                source_id: "docs".into(),
+                envelope_id: "env-jira-eng-permissions-0000000000000007-00000001-c0ffee00c0ffee00c0ffee00c0ffee00".into(),
+                source_id: "jira-eng".into(),
                 kind: fyrr_core::connector::SyncKind::Permissions,
                 sequence: 7,
                 rejection_generation: 1,

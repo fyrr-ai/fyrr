@@ -258,7 +258,7 @@ impl<'a> ContentWork<'a> {
         current_policy: &PolicyArtifact,
         markers: &RejectionFences,
         non_content: Vec<&PreparedEnvelope>,
-        receipts: &mut Vec<String>,
+        applied: &mut Vec<&PreparedEnvelope>,
         sequence: u64,
     ) -> Result<()> {
         let config = self.config;
@@ -290,7 +290,7 @@ impl<'a> ContentWork<'a> {
                         self.acl_changed |= !keys.is_empty();
                         apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
                         if !finished {
-                            receipts.retain(|id| id != &envelope.envelope_id);
+                            applied.retain(|e| e.envelope_id != envelope.envelope_id);
                         }
                     }
                 }

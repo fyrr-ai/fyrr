@@ -15,6 +15,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("publication_invalid", false),
         ("envelope_namespace_invalid", false),
         ("cursor_invalid", false),
+        ("cursor_behind", false),
         ("immutable_object_conflict", false),
         ("cursor_namespace_invalid", false),
         ("sync_busy", false),

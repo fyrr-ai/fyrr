@@ -44,7 +44,7 @@
       "items": {
         "type": "string"
       },
-      "description": "Rejection references before the first content publication exists."
+      "description": "Rejection references before the first content publication exists: of a\nsource and kind at most those that `open_rejections` of a manifest would\nhold, the newest of which is its watermark."
     },
     "incarnation": {
       "type": "string",
