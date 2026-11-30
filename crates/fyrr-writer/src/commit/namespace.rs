@@ -33,7 +33,8 @@ pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<Id
             .into_iter()
             .collect(),
         tokens,
-        inputs: Vec::new(),
+        directory: false,
+        inputs: Some(Vec::new()),
         subjects: Vec::new(),
     })
 }

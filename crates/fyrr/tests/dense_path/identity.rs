@@ -141,6 +141,7 @@ pub(super) async fn published(config: &Path) -> DirectorySnapshot {
     let input = identity
         .inputs
         .iter()
+        .flatten()
         .find(|i| i.kind == IdentityInputKind::Directory)
         .unwrap();
     stored(config, &input.object).await
@@ -236,6 +237,7 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
         identity
             .inputs
             .iter()
+            .flatten()
             .any(|input| input.kind == IdentityInputKind::Directory)
     );
     assert_eq!(identity.subjects.len(), 1);
@@ -399,10 +401,12 @@ async fn identity_large_grants_are_complete_and_over_limit_is_subject_local_on_s
             .is_empty()
     );
     let (head, identity) = artifact(&commit).await;
+    assert!(identity.directory);
     assert!(
         identity
             .inputs
             .iter()
+            .flatten()
             .any(|i| i.kind == IdentityInputKind::Directory)
     );
     let lease = fyrr_writer::lease::LeaseGuard::acquire(config)

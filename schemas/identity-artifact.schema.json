@@ -29,12 +29,12 @@
         "$ref": "#/$defs/Principal"
       }
     },
+    "directory": {
+      "type": "boolean",
+      "description": "Whether it holds a published directory read. A reader configured with a\ndirectory provider serves no other identity."
+    },
     "inputs": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/IdentityInput"
-      },
-      "description": "The immutable inputs this generation was built from."
+      "description": "What the writer built it from. Readers do not look at it: only the writer\nrefuses an identity without it, or with a form of it that it does not know."
     },
     "subjects": {
       "type": "array",
@@ -50,8 +50,7 @@
     "generation",
     "hashing",
     "tokens",
-    "principals",
-    "inputs"
+    "principals"
   ],
   "description": "One identity artifact generation.",
   "title": "IdentityArtifact",
@@ -110,46 +109,6 @@
         "tokens"
       ],
       "description": "A canonical user and the indexes of its tokens in `tokens`."
-    },
-    "IdentityInput": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "$ref": "#/$defs/IdentityInputKind",
-          "description": "`source` (a connector principal snapshot) or `directory`."
-        },
-        "id": {
-          "type": "string",
-          "description": "Source ID, or the directory provider name."
-        },
-        "object": {
-          "type": "string",
-          "description": "Object key of the immutable snapshot, relative to the namespace root."
-        },
-        "digest": {
-          "type": "string"
-        },
-        "read_at": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "object",
-        "digest",
-        "read_at"
-      ],
-      "description": "One input snapshot of the build."
-    },
-    "IdentityInputKind": {
-      "type": "string",
-      "enum": [
-        "source",
-        "directory"
-      ],
-      "description": "The origin of an identity input."
     },
     "SubjectBinding": {
       "type": "object",

@@ -676,7 +676,7 @@ pub(crate) async fn idle(
             config,
             head,
             policy,
-            &identity.inputs,
+            crate::membership::inputs(&identity)?,
             &pending_of(config, head, Some(policy), None).await?,
         )
         .await?

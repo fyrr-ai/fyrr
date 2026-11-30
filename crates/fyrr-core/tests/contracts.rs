@@ -971,6 +971,41 @@ fn unknown_arrow_field_names_are_not_diagnostics() {
     assert!(!error.contains("PRIVATE-extra-field"), "{error}");
 }
 
+/// What readers need of an identity does not depend on the record of the writer:
+/// it may be absent, or of a form that this build does not know.
+#[test]
+fn an_identity_is_read_whatever_its_inputs_are() {
+    let file = "fixtures/contracts/identity-artifact/artifact.json";
+    let current: IdentityArtifact = parse(&common::read_json(file)).unwrap();
+    assert!(current.inputs.is_some());
+    let mut kind = common::read_json(file);
+    kind["inputs"][0]["kind"] = json!("of a newer release");
+    let mut absent = common::read_json(file);
+    absent.as_object_mut().unwrap().remove("inputs");
+    let mut pointer = common::read_json(file);
+    pointer["inputs"] = json!({"object": "inputs/27.json"});
+    let mut shape = common::read_json(file);
+    shape["inputs"][1]["object"] = json!(7);
+    for document in [kind, absent, pointer, shape] {
+        let read: IdentityArtifact = parse(&document).unwrap();
+        let expected = IdentityArtifact {
+            inputs: None,
+            ..current.clone()
+        };
+        assert_eq!(read, expected, "{document}");
+    }
+    // No other required field may be absent.
+    for field in ["namespace", "generation", "hashing", "tokens", "principals"] {
+        let mut document = common::read_json(file);
+        document.as_object_mut().unwrap().remove(field);
+        assert!(parse::<IdentityArtifact>(&document).is_err(), "{field}");
+    }
+    // Without its marker the identity holds no directory read.
+    let mut unmarked = common::read_json(file);
+    unmarked.as_object_mut().unwrap().remove("directory");
+    assert!(!parse::<IdentityArtifact>(&unmarked).unwrap().directory);
+}
+
 #[test]
 fn identity_groups_and_subject_bindings_fail_closed() {
     let mut value = common::read_json("fixtures/contracts/identity-artifact/artifact.json");

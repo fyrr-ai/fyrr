@@ -18,10 +18,12 @@ use fyrr_reader::storage::{
 use object_store::{ObjectStore, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The inputs of an identity that the next one is built from.
+/// The inputs of an identity that the next one is built from: without all of them
+/// it would lose grants, and maintenance would delete what they name.
 pub(crate) fn inputs(identity: &IdentityArtifact) -> Result<&[IdentityInput]> {
     rewritten::<IdentityArtifact>(identity.schema_version)?;
-    Ok(&identity.inputs)
+    let inputs = identity.inputs.as_deref();
+    inputs.ok_or(WriterError::NewerReleaseRequired)
 }
 
 /// `epoch` is that of the namespace lease the caller holds, which is in the keys
@@ -164,7 +166,8 @@ pub async fn build(
                     .collect(),
             })
             .collect();
-    configured.inputs = inputs;
+    configured.directory = directory.is_some();
+    configured.inputs = Some(inputs);
     Ok(configured)
 }
 

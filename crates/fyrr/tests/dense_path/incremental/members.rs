@@ -679,7 +679,12 @@ pub(super) async fn named(config: &Path) -> (BTreeSet<String>, ServingHead) {
         fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.identity)
             .await
             .unwrap();
-    let objects = identity.inputs.into_iter().map(|i| i.object).collect();
+    let objects = identity
+        .inputs
+        .into_iter()
+        .flatten()
+        .map(|i| i.object)
+        .collect();
     (objects, head)
 }
 

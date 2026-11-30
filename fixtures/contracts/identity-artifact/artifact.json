@@ -30,6 +30,7 @@
       ]
     }
   ],
+  "directory": true,
   "inputs": [
     {
       "kind": "directory",

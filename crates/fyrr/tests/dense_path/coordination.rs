@@ -1177,6 +1177,38 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
         searched();
         std::fs::write(&path, current).unwrap();
     }
+    // An identity of this minor whose inputs are gone, or of a kind this build does
+    // not know: readers need none of them, and the writer builds no next identity
+    // from what is left.
+    let identity_path = namespace.join(head["identity"]["object"].as_str().unwrap());
+    let current = std::fs::read(&identity_path).unwrap();
+    let input =
+        json!({"kind": "elsewhere", "id": "x", "object": "x", "digest": "x", "read_at": now});
+    for inputs in [None, Some(json!([input]))] {
+        let mut identity = read(&identity_path).unwrap();
+        match inputs {
+            Some(inputs) => identity["inputs"] = inputs,
+            None => drop(identity.as_object_mut().unwrap().remove("inputs")),
+        }
+        let bytes = serde_json::to_vec_pretty(&identity).unwrap();
+        std::fs::write(&identity_path, &bytes).unwrap();
+        // The digest in the head still tells an artifact that was damaged.
+        std::fs::write(&head_path, serde_json::to_vec_pretty(&head).unwrap()).unwrap();
+        let damaged = run(&config, &["reader", "search", "fixture query"]);
+        assert!(!damaged.status.success());
+        assert!(report(&damaged).contains("authorization_unavailable"));
+        let mut pointed = head.clone();
+        pointed["identity"]["digest"] = fyrr_core::limits::digest(&bytes).into();
+        std::fs::write(&head_path, serde_json::to_vec_pretty(&pointed).unwrap()).unwrap();
+        searched();
+        let before = objects();
+        refused(&["writer", "commit"]);
+        refused(&copied);
+        assert!(objects() == before);
+        refused(&["writer", "maintain"]);
+        assert_eq!(objects().len(), before.len(), "maintenance deleted");
+    }
+    std::fs::write(&identity_path, current).unwrap();
     std::fs::write(&head_path, serde_json::to_vec_pretty(&head).unwrap()).unwrap();
     let manifest_path = namespace.join(head["content"]["manifest"].as_str().unwrap());
     let manifest = std::fs::read(&manifest_path).unwrap();

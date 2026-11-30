@@ -512,7 +512,12 @@ async fn identity_inputs(config: &Path) -> std::collections::BTreeSet<String> {
     )
     .await
     .unwrap();
-    identity.inputs.into_iter().map(|input| input.id).collect()
+    identity
+        .inputs
+        .into_iter()
+        .flatten()
+        .map(|input| input.id)
+        .collect()
 }
 
 fn envelopes_of_incremental(

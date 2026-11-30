@@ -33,6 +33,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   before. A document that is written again takes the minor of its writer: a policy, and
   the policy, identity and cursors of a copy, kept the one they were read with.
   See [compatibility](docs/operations.md#compatibility).
+- Readers need nothing of the writer's `inputs` in the identity artifact: an identity
+  without them, or with a form of them that a build does not know, is served, and only
+  the writer refuses it (`newer_release_required`). `directory` marks an identity that
+  holds a published directory read, which a reader with a directory provider requires.
+  The contract 2.0 is unreleased and takes no step. With a directory provider, readers
+  refuse the identity of an unreleased build (`authorization_unavailable`); recreate
+  the namespace.
 - **Breaking:** `writer.commit.merge_fts_segments` is removed; a configuration that
   sets it fails `config check`. Delete the line: `writer maintain` merges the
   full-text segments, as before.

@@ -888,10 +888,7 @@ pub fn directory_published(
     identity: &fyrr_core::identity::IdentityArtifact,
 ) -> bool {
     config.identity.directory.provider == fyrr_core::config::DirectoryProvider::None
-        || identity
-            .inputs
-            .iter()
-            .any(|i| i.kind == fyrr_core::identity::IdentityInputKind::Directory)
+        || identity.directory
 }
 
 /// The Lance session of each namespace this process writes, by dataset URI,
