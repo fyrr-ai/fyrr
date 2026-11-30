@@ -523,14 +523,15 @@ impl Steps {
 
 /// A complete listing stages at most one bounded delete group per publication.
 /// Receipting the final listing waits until every eligible root has been removed.
-/// The documents of the content in `waiting` are kept.
+/// The documents of the content in `waiting` are kept. None when a part of it is not
+/// there: it deletes nothing, and the commit refuses it.
 pub async fn reconcile(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     sequence: u64,
     waiting: Vec<PreparedEnvelope>,
-) -> Result<(Vec<String>, Vec<serde_json::Value>, bool)> {
+) -> Result<Option<(Vec<String>, Vec<serde_json::Value>, bool)>> {
     let EnvelopePayload::Reconcile(listing) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
@@ -550,13 +551,13 @@ pub async fn reconcile(
     let mut previous = envelope.previous.clone();
     for part in (0..listing.part).rev() {
         let Some(id) = previous else {
-            return Ok((Vec::new(), Vec::new(), true));
+            return Ok(None);
         };
         let Some(before) = crate::commit::stored_link(store.as_ref(), &root, &id).await? else {
-            return Ok((Vec::new(), Vec::new(), true));
+            return Ok(None);
         };
         let Some(p) = part_of(&before, part, envelope) else {
-            return Ok((Vec::new(), Vec::new(), true));
+            return Ok(None);
         };
         present.extend(p.root_ids.iter().cloned());
         previous = before.previous;
@@ -624,7 +625,7 @@ pub async fn reconcile(
         }
     }
     if selected.is_empty() {
-        return Ok((Vec::new(), Vec::new(), true));
+        return Ok(Some((Vec::new(), Vec::new(), true)));
     }
     let mut changed = Vec::new();
     let mut rows = Vec::new();
@@ -641,7 +642,7 @@ pub async fn reconcile(
             &current,
         )?);
     }
-    Ok((changed, write_rows(config, rows).await?, false))
+    Ok(Some((changed, write_rows(config, rows).await?, false)))
 }
 
 /// What `envelope` lists as part `at` of the listing that `last` ends: none when

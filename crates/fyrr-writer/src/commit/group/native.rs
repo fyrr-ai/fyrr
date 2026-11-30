@@ -234,6 +234,7 @@ impl<'a> ContentWork<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn apply_non_content(
         &mut self,
         head: &mut ServingHead,
@@ -241,6 +242,7 @@ impl<'a> ContentWork<'a> {
         markers: &RejectionFences,
         non_content: Vec<&PreparedEnvelope>,
         applied: &mut Vec<&PreparedEnvelope>,
+        rejected: &mut Vec<String>,
         sequence: u64,
     ) -> Result<()> {
         let config = self.config;
@@ -266,9 +268,15 @@ impl<'a> ContentWork<'a> {
                         {
                             continue;
                         }
-                        let (keys, fragments, finished) =
+                        let Some((keys, fragments, finished)) =
                             crate::apply::reconcile(config, ds, envelope, sequence, waiting)
-                                .await?;
+                                .await?
+                        else {
+                            let reason = "listing_rewind_required";
+                            crate::apply::reject(config, envelope, reason, rejected).await?;
+                            applied.retain(|e| e.envelope_id != envelope.envelope_id);
+                            continue;
+                        };
                         self.acl_changed |= !keys.is_empty();
                         apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
                         if !finished {

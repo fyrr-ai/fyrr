@@ -428,7 +428,14 @@ pub(crate) async fn cleanup_held(
         .collect();
     let mut keep_multipart = BTreeSet::new();
     for (_, envelope, state) in &envelopes {
-        if state.is_some() {
+        // A listing is open until its last part is taken, or one of it is refused.
+        let id = &envelope.envelope_id;
+        let open = matches!(&envelope.payload, EnvelopePayload::Reconcile(p) if !p.last)
+            && taken
+                .watermark(&envelope.source_id, envelope.kind)
+                .is_some_and(|end| end.id == *id)
+            && !taken.open_rejections.contains(id);
+        if state.is_some() || open {
             match &envelope.payload {
                 EnvelopePayload::Reconcile(p) => {
                     keep_multipart.insert((

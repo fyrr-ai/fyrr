@@ -149,6 +149,7 @@ pub(crate) async fn commit_one(
         &markers,
         non_content,
         &mut applied,
+        rejected,
         sequence,
     )
     .await?;
