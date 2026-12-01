@@ -574,12 +574,8 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         pending_content(&loaded.config).await.is_empty(),
         "no cursor write confirmed the envelope"
     );
-    let cursor: fyrr_core::connector::CursorState = fyrr_reader::storage::read_contract(
-        store.as_ref(),
-        &path.clone().join("cursors").join("allowed-content.json"),
-    )
-    .await
-    .unwrap();
+    let cursor_path = path.clone().join("cursors").join("allowed-content.json");
+    let cursor = cursor_state(store.as_ref(), &cursor_path).await;
     assert_eq!(
         cursor.sequence, 0,
         "the lease exists, but no cursor progress was saved"
@@ -620,15 +616,9 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     );
     assert_eq!(unconfirmed.len(), 2);
     reject.store(false, Ordering::Relaxed);
-    {
-        let output = run(&config, &["writer", "sync"]);
-        assert!(output.status.success(), "{}", report(&output));
-    }
+    synced(&config);
     std::fs::write(&second, "fixture document 2").unwrap();
-    {
-        let output = run(&config, &["writer", "sync"]);
-        assert!(output.status.success(), "{}", report(&output));
-    }
+    synced(&config);
     let confirmed = ids(&pending_content(&loaded.config).await);
     assert_eq!(confirmed.len(), 4);
     assert!(confirmed.is_disjoint(&unconfirmed));
@@ -662,11 +652,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     assert_eq!(served(&config), ["fixture document 0"]);
     // A full read whose cursor write failed resets nothing: the next read
     // starts at the cursor that is stored, and its page takes the sequence.
-    let cursor_path = path.clone().join("cursors").join("allowed-content.json");
-    let before_reset: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
-            .await
-            .unwrap();
+    let before_reset = cursor_state(store.as_ref(), &cursor_path).await;
     assert!(before_reset.cursor.is_some());
     std::fs::write(&file, "fixture document 1").unwrap();
     reject.store(true, Ordering::Relaxed);
@@ -675,10 +661,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
             .status
             .success()
     );
-    let retained: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
-            .await
-            .unwrap();
+    let retained = cursor_state(store.as_ref(), &cursor_path).await;
     assert_eq!(retained.sequence, before_reset.sequence);
     assert_eq!(retained.cursor, before_reset.cursor);
     assert_eq!(
@@ -690,16 +673,10 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     let restarted = run(&config, &["writer", "sync"]);
     assert!(restarted.status.success(), "{}", report(&restarted));
     assert!(String::from_utf8_lossy(&restarted.stdout).contains("\"upserts\":1"));
-    let recovered: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
-            .await
-            .unwrap();
+    let recovered = cursor_state(store.as_ref(), &cursor_path).await;
     assert_eq!(recovered.sequence, before_reset.sequence + 1);
     std::fs::write(&file, "fixture document 0").unwrap();
-    {
-        let output = run(&config, &["writer", "sync"]);
-        assert!(output.status.success(), "{}", report(&output));
-    }
+    synced(&config);
     let pending = pending_content(&loaded.config).await;
     assert_eq!(pending.len(), 2);
     assert_eq!(pending[0].sequence, before_reset.sequence + 1);
@@ -729,10 +706,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     assert_eq!(latest["hits"][0]["content"], "fixture document 0");
     // Cron may commit before the failed sync is restarted. The commit leaves
     // the unconfirmed envelope out, and the restarted sync reads its page again.
-    let before_applied: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
-            .await
-            .unwrap();
+    let before_applied = cursor_state(store.as_ref(), &cursor_path).await;
     std::fs::write(&file, "fixture document 1").unwrap();
     reject.store(true, Ordering::Relaxed);
     assert!(!run(&proxied, &["writer", "sync"]).status.success());
@@ -745,10 +719,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     );
     assert_eq!(latest["hits"].as_array().unwrap().len(), 1);
     assert_eq!(latest["hits"][0]["content"], "fixture document 0");
-    let retained: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
-            .await
-            .unwrap();
+    let retained = cursor_state(store.as_ref(), &cursor_path).await;
     assert_eq!(retained.sequence, before_applied.sequence);
     assert_eq!(retained.cursor, before_applied.cursor);
     assert_eq!(
@@ -759,10 +730,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     let restarted = run(&config, &["writer", "sync"]);
     assert!(restarted.status.success(), "{}", report(&restarted));
     assert!(String::from_utf8_lossy(&restarted.stdout).contains("\"upserts\":1"));
-    let recovered: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &cursor_path)
-            .await
-            .unwrap();
+    let recovered = cursor_state(store.as_ref(), &cursor_path).await;
     assert_eq!(recovered.sequence, before_applied.sequence + 1);
     std::fs::write(&file, "fixture document 0").unwrap();
     success(&config, &["writer", "sync"]);
@@ -781,26 +749,14 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     assert_eq!(latest["hits"][0]["content"], "fixture document 0");
     // Establish B, then A -> delete -> A before the next single commit.
     std::fs::write(&file, "fixture document 1").unwrap();
-    {
-        let output = run(&config, &["writer", "sync"]);
-        assert!(output.status.success(), "{}", report(&output));
-    }
+    synced(&config);
     success(&commit, &["writer", "commit"]);
     std::fs::write(&file, "fixture document 0").unwrap();
-    {
-        let output = run(&config, &["writer", "sync"]);
-        assert!(output.status.success(), "{}", report(&output));
-    }
+    synced(&config);
     std::fs::remove_file(&file).unwrap();
-    {
-        let output = run(&config, &["writer", "sync"]);
-        assert!(output.status.success(), "{}", report(&output));
-    }
+    synced(&config);
     std::fs::write(&file, "fixture document 0").unwrap();
-    {
-        let output = run(&config, &["writer", "sync"]);
-        assert!(output.status.success(), "{}", report(&output));
-    }
+    synced(&config);
     assert_eq!(pending_content(&loaded.config).await.len(), 3);
     let sequence = async || {
         fyrr_reader::storage::optional_head(&loaded.config)
@@ -1021,10 +977,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     // listing read after it neither follows them nor counts them.
     let listing_path = path.clone().join("cursors").join("allowed-reconcile.json");
     success(&commit, &["writer", "commit"]);
-    let stale_listing: fyrr_core::connector::CursorState =
-        fyrr_reader::storage::read_contract(store.as_ref(), &listing_path)
-            .await
-            .unwrap();
+    let stale_listing = cursor_state(store.as_ref(), &listing_path).await;
     let listed = served(&config);
     let list = ["writer", "sync", "--kind", "reconcile"];
     for _ in 0..2 {
@@ -1091,28 +1044,41 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     assert_eq!(served(&config), listed, "no listing deleted a document");
 }
 
-#[test]
-#[ignore = "final authorization on real executable/local-storage; scripts/ci"]
-fn correction_inflight_identity_change_on_storage() {
+#[track_caller]
+fn synced(config: &Path) {
+    let output = run(config, &["writer", "sync"]);
+    assert!(output.status.success(), "{}", report(&output));
+}
+
+async fn cursor_state(
+    store: &dyn object_store::ObjectStore,
+    path: &object_store::path::Path,
+) -> fyrr_core::connector::CursorState {
+    fyrr_reader::storage::read_contract(store, path)
+        .await
+        .unwrap()
+}
+
+/// A published one-document namespace whose configuration is what `edit` makes of
+/// the fixture's, its text, and the configuration that revokes the reader.
+fn revocable(edit: impl Fn(String) -> String) -> (PathBuf, FixtureRoot, String, PathBuf) {
     let (config, root) = setup();
     let text = std::fs::read_to_string(&config).unwrap();
-    let text = text
-        .split("[[sources]]")
-        .take(2)
-        .collect::<Vec<_>>()
-        .join("[[sources]]");
+    let text = edit(
+        text.split("[[sources]]")
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("[[sources]]"),
+    );
     std::fs::write(&config, &text).unwrap();
     let sources = root.join("sources");
     std::fs::remove_dir_all(&sources).unwrap();
     std::fs::create_dir(&sources).unwrap();
     std::fs::write(sources.join("0.txt"), "fixture document 0").unwrap();
     success(&config, &["writer", "namespace", "create"]);
-    {
-        let output = run(&config, &["writer", "sync"]);
-        assert!(output.status.success(), "{}", report(&output));
-    }
+    synced(&config);
     success(&config, &["writer", "commit"]);
-    let revoked = root.join("partial-revoke.toml");
+    let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
         text.replace(
@@ -1121,6 +1087,13 @@ fn correction_inflight_identity_change_on_storage() {
         ),
     )
     .unwrap();
+    (config, root, text, revoked)
+}
+
+#[test]
+#[ignore = "final authorization on real executable/local-storage; scripts/ci"]
+fn correction_inflight_identity_change_on_storage() {
+    let (config, root, text, revoked) = revocable(|text| text);
     let revoke = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
@@ -1215,34 +1188,8 @@ fn correction_inflight_identity_change_on_storage() {
 // The mirror is deliberately too small to retain immutable files, ensuring a
 // real retrieval read reaches the proxy after the admission head read.
 fn retrieval_error_during_identity_change(query: Option<&str>) {
-    let (config, root) = setup();
-    let text = std::fs::read_to_string(&config).unwrap();
-    let text = text
-        .split("[[sources]]")
-        .take(2)
-        .collect::<Vec<_>>()
-        .join("[[sources]]")
-        .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 1");
-    std::fs::write(&config, &text).unwrap();
-    let sources = root.join("sources");
-    std::fs::remove_dir_all(&sources).unwrap();
-    std::fs::create_dir(&sources).unwrap();
-    std::fs::write(sources.join("0.txt"), "fixture document 0").unwrap();
-    success(&config, &["writer", "namespace", "create"]);
-    {
-        let output = run(&config, &["writer", "sync"]);
-        assert!(output.status.success(), "{}", report(&output));
-    }
-    success(&config, &["writer", "commit"]);
-    let revoked = root.join("revoked.toml");
-    std::fs::write(
-        &revoked,
-        text.replace(
-            "stdio_readers = [\"grp:allow\"]",
-            "stdio_readers = [\"grp:deny\"]",
-        ),
-    )
-    .unwrap();
+    let (_, root, text, revoked) =
+        revocable(|text| text.replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 1"));
     let heads = Arc::new(HeadReads::default());
     let failures = Arc::new(Mutex::new(0));
     let stop = Arc::new(AtomicBool::new(false));
