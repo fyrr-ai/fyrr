@@ -3438,6 +3438,60 @@ async fn identity_write_api_creates_no_namespace_over_what_a_deleted_one_left_on
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A write that the fence of a deletion refused, and that looks for the fence when the
+/// deletion has ended, creates the namespace: nothing is left under its prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_creates_a_namespace_as_its_deletion_ends_on_storage() {
+    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let serve = "[writer.serve]\nmaintenance=false\n# fyrr-test-lease-ttl = 3s\n";
+    std::fs::write(&config, text + serve).unwrap();
+    // The write has listed what is there, and asks whether a deletion runs.
+    let (gate, hook) = RequestGate::new(|request, _, after| {
+        !after && request.starts_with("GET ") && request.contains("/.namespace-delete.json")
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    success(&config, &["writer", "namespace", "create"]);
+    let mut deletion = host_command(&config)
+        .args([
+            "writer",
+            "namespace",
+            "delete",
+            "--delete-data",
+            "dense-fixture",
+        ])
+        .spawn()
+        .unwrap();
+    while storage(&config).join("head.json").exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let body = json!({"upserts": [{"id": "a", "text": "a", "vector": vector(0, 1024)}]});
+    let ended = async {
+        let ended = tokio::task::spawn_blocking(move || {
+            gate.entered();
+            let status = deletion.wait().unwrap();
+            gate.release();
+            (status.success(), gate)
+        });
+        ended.await.unwrap()
+    };
+    let (answer, (deleted, gate)) =
+        tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &body), ended);
+    assert!(deleted);
+    assert_eq!(answer, (200, json!({"upserted": 1, "deleted": 0})));
+    drop(writer);
+    drop(gate);
+    drop(guard);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Where the store does not honor `If-Match` on DELETE, a deletion over HTTP can
 /// never succeed, and its answer says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

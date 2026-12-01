@@ -225,13 +225,24 @@ async fn publish_settings(
     let (store, root) = fyrr_reader::storage::namespace_store(config)?;
     match &existing {
         Some(head) => add_inferred(config, head, &request.added).await?,
-        None => match crate::commit::create_with(config, request.settings.clone()).await {
-            // A repeated request finds the namespace, or that its deletion has ended.
-            Err(WriterError::NamespaceDeleting) if crate::commit::in_use(config).await? => {
-                return Err(ApiError(503, "unavailable"));
+        None => {
+            let mut repeated = false;
+            loop {
+                match crate::commit::create_with(config, request.settings.clone()).await {
+                    // A repeated request finds the namespace, or that its deletion has
+                    // ended.
+                    Err(WriterError::NamespaceDeleting)
+                        if crate::commit::in_use(config).await? =>
+                    {
+                        return Err(ApiError(503, "unavailable"));
+                    }
+                    // What refused it may have been the fence of a deletion that has
+                    // ended since.
+                    Err(WriterError::NamespaceDeleting) if !repeated => repeated = true,
+                    created => break created?,
+                }
             }
-            created => created?,
-        },
+        }
     }
     let head = fyrr_reader::storage::optional_head(config)
         .await?
