@@ -1,7 +1,9 @@
 //! Optional scheduling; all durable state remains in S3 and the published head.
+use crate::maintenance::{Due, Run};
 use crate::worker::{Job, Running};
 use crate::{Result, WriterError};
-use fyrr_core::config::{DirectoryProvider, LoadedConfig};
+use fyrr_core::config::{Config, DirectoryProvider, LoadedConfig};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -210,6 +212,7 @@ pub async fn run(
     let mut directory_timer =
         tokio::time::interval(loaded.config.identity.directory.sync_interval.as_duration());
     directory_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut runs = Runs::new();
     'serving: loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -220,26 +223,32 @@ pub async fn run(
             },
             // The timer commits the configured namespace; the writes of the API wait
             // for no timer.
-            timer_fired = round(&mut timer, &mut queue), if loaded.config.writer.serve.committer => {
-                let namespaces = if timer_fired {
-                    vec![loaded.config.clone()]
-                } else {
-                    queue.namespaces().iter().map(|name| crate::write_api::named(&loaded.config, name)).collect()
+            round = next_round(&mut timer, &mut queue, !runs.is_empty()), if loaded.config.writer.serve.committer => {
+                let namespaces = match round {
+                    Round::Timer => vec![loaded.config.clone()],
+                    Round::Writes => queue.namespaces().iter().map(|name| crate::write_api::named(&loaded.config, name)).collect(),
+                    Round::Pause => Vec::new(),
                 };
+                let mut ended = Vec::new();
                 for config in namespaces {
+                    let name = &config.namespace.name;
                     let began = std::time::Instant::now();
-                    let tick = if timer_fired {
+                    let tick = if let Round::Timer = round {
                         crate::commit::commit_until_stopped(&config, false, Some(&stop)).await.map(|(_, tick)| tick)
                     } else {
-                        crate::commit::direct(&config, &mut queue, &stop).await
+                        let one_group = runs.iter().any(|(of, run)| of == name && run.next_step());
+                        crate::commit::direct(&config, &mut queue, one_group, &stop).await
                     };
                     let failed = tick.is_err();
-                    let mut maintenance = None;
                     let outcome = match tick {
                         Ok(tick) => {
                             let outcome = if tick.published { "published" } else { "idle" };
                             eprintln!("writer_service event={outcome}");
-                            maintenance = tick.maintenance;
+                            // The tick judged this from the manifest it read anyway. Of writes that
+                            // gave up it read none.
+                            if loaded.config.writer.serve.maintenance && (tick.published || matches!(round, Round::Timer)) {
+                                note(&mut runs, name, &tick.maintenance);
+                            }
                             if tick.published {
                                 fyrr_reader::metrics::observe(&crate::telemetry::COMMIT_DURATION, &[], began.elapsed());
                             }
@@ -258,26 +267,16 @@ pub async fn run(
                     if stop.load(Ordering::Acquire) {
                         break 'serving;
                     }
-                    // The tick judged this from the manifest it read anyway. A signal
-                    // waits for the maintenance in progress, as it does for a commit group.
-                    if let Some(config) = maintenance.filter(|_| loaded.config.writer.serve.maintenance) {
-                        match crate::maintenance::maintain(&config).await {
-                            Ok(done) => {
-                                eprintln!("writer_service event=maintained");
-                                for (step, key) in [("compaction", "compaction_steps"), ("index_merge", "index_merge_steps")] {
-                                    let steps = done[key].as_i64().unwrap_or(0);
-                                    fyrr_reader::metrics::add(&crate::telemetry::MAINTENANCE_STEPS, &[("step", step)], steps);
-                                }
-                            }
-                            Err(WriterError::CommitterBusy) => eprintln!("writer_service event=committer_busy"),
-                            Err(_) => eprintln!("writer_service event=maintenance_failed"),
-                        }
-                        if stop.load(Ordering::Acquire) {
-                            break 'serving;
-                        }
-                    }
-                    if !timer_fired {
-                        queue.end(&config.namespace.name, failed);
+                    ended.push((config.namespace.name.clone(), failed));
+                }
+                let written = matches!(round, Round::Writes);
+                maintain(&loaded.config, &mut runs, &mut queue, written, &stop).await;
+                if stop.load(Ordering::Acquire) {
+                    break 'serving;
+                }
+                if written {
+                    for (name, failed) in ended {
+                        queue.end(&name, failed);
                     }
                 }
             }
@@ -301,11 +300,75 @@ pub async fn run(
     Ok(serde_json::json!({"stopped":true}))
 }
 
-/// The next commit round: at the coalescing timer (`true`), or of the writes.
-async fn round(timer: &mut tokio::time::Interval, queue: &mut crate::commit::Queue) -> bool {
+enum Round {
+    /// The coalescing timer fired.
+    Timer,
+    /// There is a write of the API to publish.
+    Writes,
+    /// Nothing came for the gap in which another process takes a lease: maintenance goes on.
+    Pause,
+}
+
+async fn next_round(
+    timer: &mut tokio::time::Interval,
+    queue: &mut crate::commit::Queue,
+    maintains: bool,
+) -> Round {
     tokio::select! {
-        _ = timer.tick() => true,
-        () = queue.ready() => false,
+        _ = timer.tick() => Round::Timer,
+        () = queue.ready() => Round::Writes,
+        () = tokio::time::sleep(crate::commit::GAP), if maintains => Round::Pause,
+    }
+}
+
+/// The runs of maintenance that are not over, by namespace, the one whose turn is next first.
+type Runs = VecDeque<(String, Run)>;
+
+/// Begins the run of `namespace` that is `due`, unless it has one.
+fn note(runs: &mut Runs, namespace: &str, due: &Due) {
+    if let Some((_, run)) = runs.iter_mut().find(|(name, _)| name == namespace) {
+        run.note(due);
+    } else if due.any() {
+        let mut run = Run::default();
+        run.note(due);
+        runs.push_back((namespace.to_owned(), run));
+    }
+}
+
+/// A turn of each run, until a write waits. After a round of writes (`written`) only
+/// what keeps a namespace bounded is done, one step of it, and what is overdue.
+#[allow(clippy::print_stderr)]
+async fn maintain(
+    config: &Config,
+    runs: &mut Runs,
+    queue: &mut crate::commit::Queue,
+    written: bool,
+    stop: &AtomicBool,
+) {
+    let mut waits =
+        || stop.load(Ordering::Acquire) || crate::write_api::schema_change_waits() || queue.waits();
+    for _ in 0..runs.len() {
+        let Some((name, mut run)) = runs.pop_front() else {
+            break;
+        };
+        let one_step = written && !run.overdue();
+        if one_step && !run.next_step() {
+            runs.push_back((name, run));
+            continue;
+        }
+        let namespace = crate::write_api::named(config, &name);
+        match crate::maintenance::turn(&namespace, &mut run, one_step, &mut waits).await {
+            Ok(true) => eprintln!("writer_service event=maintained"),
+            Ok(false) => runs.push_back((name, run)),
+            Err(WriterError::CommitterBusy) => {
+                eprintln!("writer_service event=committer_busy");
+                runs.push_back((name, run));
+            }
+            Err(_) => eprintln!("writer_service event=maintenance_failed"),
+        }
+        if waits() {
+            break;
+        }
     }
 }
 

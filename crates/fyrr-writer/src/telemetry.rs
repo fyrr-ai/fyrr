@@ -100,6 +100,7 @@ pub(crate) fn chain_blocked(source: &str, kind: fyrr_core::connector::SyncKind) 
 /// vector index, `merge` of another (whose rows are the table's).
 #[allow(clippy::print_stderr)]
 pub(crate) fn index_merge_done(kind: &str, rows: u64, took: std::time::Duration) {
+    fyrr_reader::metrics::add(&MAINTENANCE_STEPS, &[("step", "index_merge")], 1);
     let seconds = took.as_secs_f64();
     let rate = rows as f64 / seconds.max(0.001);
     eprintln!(
@@ -110,6 +111,7 @@ pub(crate) fn index_merge_done(kind: &str, rows: u64, took: std::time::Duration)
 /// A compaction step that finished, with the rows it rewrote.
 #[allow(clippy::print_stderr)]
 pub(crate) fn compaction_done(rows: u64, took: std::time::Duration) {
+    fyrr_reader::metrics::add(&MAINTENANCE_STEPS, &[("step", "compaction")], 1);
     eprintln!(
         "telemetry compaction=done rows={rows} seconds={:.1}",
         took.as_secs_f64()

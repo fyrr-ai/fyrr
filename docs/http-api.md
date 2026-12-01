@@ -819,7 +819,7 @@ looked at on every coalescing period.
 The process that takes a request publishes it. The requests for a namespace that
 wait at once share one publication, in the order they came to the committer, up
 to 1,000,000 rows and `writer.commit.group_max_bytes`. While another process
-holds the lease of the namespace (its maintenance, a restore, another writer), a
+holds the lease of the namespace (a [step of maintenance](operations.md#maintenance-and-waiting-writes), a restore, another writer), a
 request waits up to 10 minutes for it and is then `503 busy`, with nothing
 written. Two processes that write one namespace through the API take turns on the
 lease: one whose clients never pause publishes for about 10 seconds and then

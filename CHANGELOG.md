@@ -9,6 +9,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Maintenance runs in turns: `fyrr writer serve` gives the namespace lease up at the end of
+  a step when a write to any of its namespaces or a schema change waits, and `fyrr writer
+  maintain`, too, after 10 seconds, so a write waits behind at most one step
+  (`writer.maintenance.step_max_duration`), not behind a run. An index with more than 64
+  segments is merged first. Under writes without a pause, one step follows a publication: the
+  merge of one such index, or one join of fragments; the rest of a run waits for a pause of
+  0.55 seconds, or for the timer. A run that has been due for an hour goes first. A run
+  whose version cleanup was incomplete no longer records its completion. A missing
+  attribute index is built first, in a publication of its own. See
+  [maintenance and waiting writes](docs/operations.md#maintenance-and-waiting-writes).
 - A filtered dense search on one-bit codes rescores 1,200 stored vectors, not 300, when
   the filter leaves rows whose compressed distances are flat: those of a query whose own
   neighborhood it excludes. More of their nearest rows are found, and such a query reads up to

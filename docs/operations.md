@@ -126,7 +126,8 @@ head of the last hour names.
 the served version has a vector index with more than 64 segments and two neighbors that fit one merge step (see `writer.maintenance.step_max_duration`), or, at most once
 an hour, has fragments with deletions or has gone
 `writer.purge_window` minus one hour (or three days, if shorter) without it; `writer.serve.maintenance =
-false` turns that off. That cadence does not bound how long deleted content
+false` turns that off. A write that comes meanwhile waits for
+[one step](#maintenance-and-waiting-writes). That cadence does not bound how long deleted content
 stays in retained old versions: run `writer maintain` often enough that it
 physically leaves namespace storage within the purge window. Both give the
 vector index of a grown namespace a model of more partitions, in steps (see
@@ -139,6 +140,51 @@ A document that is new or returns after a delete has no readers until a
 permissions read names them. When maintenance removes its text before, it is
 served again after its next change or `fyrr writer sync --full` of the source's
 content.
+
+### Maintenance and waiting writes
+
+Maintenance runs in turns under the namespace lease. A turn of `fyrr writer
+serve` ends at the first boundary between two steps where a write to any
+namespace of its process waits, a request waits for a lease to change a schema,
+or the process is asked to stop; every turn, also of `fyrr writer maintain`, ends
+after the step in which it has held the lease for 10 seconds, since a process
+cannot see what waits in another. The lease is released, the write is published,
+and the run goes on once no write came for 0.55 seconds, or at the next
+`writer.commit.coalescing_timer`. `fyrr writer maintain` leaves the lease for
+0.55 seconds between its turns and waits for it when another process has it by
+then. The steps of a run:
+
+1. attribute indexes that are missing or have another analyzer;
+2. one merge of the index with the most segments, while one has more than 64;
+3. compaction: fragments with deletions, then joins of neighbors;
+4. the merges of the other indexes;
+5. version, envelope and history cleanup, and the publication that records the
+   completion (`maintenance_completed_at` of the manifest).
+
+While writes follow each other without a pause, a turn comes after a publication
+only for a step of 1 or 2, or, once the crowded indexes are merged, for one
+join: at most 13 steps in 64 publications for the 12 indexes of a namespace
+without attributes, each of which one write meets. That keeps an index near 64
+segments, and the fragments near 128 and what one round of writes adds. A round that finds an
+index crowded publishes for up to 10 seconds before its first step; the rounds after it publish one group each.
+
+The rest of a run, which deletes what is purgeable, then waits for a pause or for
+the timer, and for one hour at most: a run that has been due for longer goes first. Each of its turns works for
+`writer.maintenance.step_max_duration` before it looks at waiting writes, so a
+write waits for that and the step that follows. The hour counts from when the process finds
+the run due, and again after a restart or a failed run; a run due since the purge
+window counts from there. What is deleted of a fragment that is newer than the
+run waits for the next one. A run whose version
+cleanup was cut short (by its row or time limit) records no completion, and
+stays due if it was.
+
+A write so waits behind at most one step of maintenance, or one part of its cleanup:
+`writer.maintenance.step_max_duration` (5 minutes by default) is its time limit, and a part of the cleanup has up to four
+such limits. Not promised: no wait at all; a step that cannot stop at its limit (training a
+vector model, building attribute indexes); a write that needs the lease in its
+request, as one that adds an attribute, beyond the 5 seconds it waits
+(`503 busy`); a lease whose release was lost, which is free after 60 seconds; and
+the content of connector sources, which waits for the timer.
 
 ### Working space
 

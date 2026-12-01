@@ -1,6 +1,7 @@
 use super::*;
 use crate::commit::takes_row_key;
 use crate::lease::rewritten;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How long a schema change waits for the lease: tries, and the pause between them.
 const LEASE_WAIT_TRIES: u32 = 50;
@@ -219,10 +220,32 @@ pub(super) fn columns_unchanged(predicted: &[String], actual: &[String]) -> Resu
     }
 }
 
+/// The requests of the process that wait for a lease to change a schema, which the queue
+/// of the committer does not hold.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn schema_change_waits() -> bool {
+    WAITING.load(Ordering::Acquire) > 0
+}
+
+struct Waits;
+impl Waits {
+    fn new() -> Self {
+        WAITING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for Waits {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Changes the schema of the namespace under the lease. The committer holds the
 /// lease while it publishes, and a request it answered may not have released it
 /// yet: it waits for it a moment. A namespace that was replaced since `incarnation`
 /// is refused.
+/// Maintenance gives it up at its next boundary.
 /// Boxed: the future of `execute` is at the compiler's depth limit.
 pub(super) fn change_schema_waiting<'a>(
     config: &'a Config,
@@ -231,6 +254,7 @@ pub(super) fn change_schema_waiting<'a>(
 ) -> futures::future::BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         let mut waited = 0;
+        let mut waits = None;
         loop {
             let changed = crate::commit::change_schema(config, |held, current| {
                 same_namespace(held, incarnation)?;
@@ -240,6 +264,7 @@ pub(super) fn change_schema_waiting<'a>(
             match changed {
                 Err(WriterError::CommitterBusy) if waited < LEASE_WAIT_TRIES => {
                     waited += 1;
+                    waits.get_or_insert_with(Waits::new);
                     tokio::time::sleep(LEASE_WAIT).await;
                 }
                 other => break other,

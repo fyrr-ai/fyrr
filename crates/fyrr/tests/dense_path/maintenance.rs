@@ -12,6 +12,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "maintenance/turns.rs"]
+mod turns;
+
 pub(super) fn reader_config(worker: &Path, root: &Path, mode: &str) -> PathBuf {
     let host = root.join(format!("reader-{mode}"));
     std::fs::create_dir(&host).unwrap();
@@ -1405,12 +1408,20 @@ async fn a_crowded_index_that_no_step_can_merge_makes_no_writes_on_storage() {
             success(&config, &["writer", "commit"]);
         }
     }
-    let output = run_with(
-        &config,
-        &["writer", "maintain"],
-        &[("FYRR_TEST_STEP_ROWS", "15")],
-    );
-    assert!(output.status.success(), "{}", report(&output));
+    // A run deletes as many files as a group has rows, and the last one is complete.
+    for left in (0..10).rev() {
+        let output = run_with(
+            &config,
+            &["writer", "maintain"],
+            &[("FYRR_TEST_STEP_ROWS", "15")],
+        );
+        assert!(output.status.success(), "{}", report(&output));
+        let manifest = publication(&config).await.1;
+        if manifest.maintenance_completed_at.is_some() {
+            break;
+        }
+        assert!(left > 0, "{}", report(&output));
+    }
     assert_eq!(
         vector_segment_rows(&config, None).await,
         [COMMIT_ROWS; COMMITS]
