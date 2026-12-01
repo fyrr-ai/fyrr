@@ -9,9 +9,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
-- A compaction step of `writer maintain` joins every run of neighboring fragments that
-  fits the step, not two fragments, and rewrites all fragments with deletions that fit
-  together. 64 publications of one row join in one step of the run after the one that
+- A compaction step of `writer maintain` joins the runs of neighboring fragments that
+  fit it, at most 128 fragments, not two, and rewrites up to 64 fragments with deletions
+  that fit together. After one that ran out of time, the run goes on with steps of the
+  size before. 64 publications of one row join in one step of the run after the one that
   merged their index segments, not in 32. A run no longer stops at two neighbors that
   Lance does not join. A step is priced with the bytes of
   its data files, for the indexes that are no vector index and for the vectors of a

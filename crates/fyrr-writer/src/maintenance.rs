@@ -201,12 +201,30 @@ fn largest_model(config: &Config, dimensions: usize) -> usize {
         .min(ceiling)
 }
 
+/// What a compaction step rewrites: fragments, their rows and the bytes of their data files.
+#[derive(Clone, Copy, Default)]
+struct Extent {
+    fragments: usize,
+    rows: u64,
+    bytes: u64,
+}
+
+impl Extent {
+    fn and(self, other: Self) -> Self {
+        Self {
+            fragments: self.fragments + other.fragments,
+            rows: self.rows + other.rows,
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+}
+
 /// Whether one compaction step may rewrite `rows` in data files of `bytes`. Lance encodes them
 /// again into every vector index, so they must fit half a step against the largest models of all
 /// of them at once: no fragment it makes outgrows a later encode step, nor the half of one that
 /// the step that trains encodes. 107,000 rows for one column of 128 dimensions by default. With
 /// the rest of the work, the other indexes included, they must fit the step's whole main work.
-fn compaction_fits(config: &Config, (rows, bytes): (u64, u64)) -> bool {
+fn compaction_fits(config: &Config, Extent { rows, bytes, .. }: Extent) -> bool {
     let settings = &config.namespace.settings;
     let encode: f64 = settings
         .vectors
@@ -501,6 +519,8 @@ async fn maintain_held(
     let version = |head: &ServingHead| head.content.as_ref().map_or(0, |p| p.lance_version);
     let mut skipped = Vec::new();
     let mut compacted = 0;
+    // A run starts at little more than this many publications, so that one step joins them.
+    let mut most = INDEX_SEGMENT_LIMIT;
     let mut merged = 0;
     let mut vector_steps = 0;
     loop {
@@ -512,10 +532,18 @@ async fn maintain_held(
         if within_step(config, purge_denied(config, lease, &head)).await? {
             continue;
         }
-        if !compact_step(config, lease, dataset, head).await? {
-            break;
+        let step = Box::pin(compact_step(config, lease, dataset, head, most));
+        match within_step(config, step).await {
+            Ok(true) => compacted += 1,
+            Ok(false) => break,
+            // A wide step that ran out of time: the run goes on with the smallest ones, so that it
+            // gets past the compaction wherever those fit.
+            Err(WriterError::MaintenanceStepDeadline) if most > 1 => {
+                command_recover(config, lease, drained).await?;
+                most = 1;
+            }
+            Err(error) => return Err(error),
         }
-        compacted += 1;
     }
     // One index name per interruptible step: `vector_step` for a vector index, a merge of all
     // the segments for any other.
@@ -1874,8 +1902,8 @@ pub(crate) async fn purge_warnings(
 #[cfg(test)]
 mod merge_run_tests {
     use super::{
-        INDEX_SEGMENT_LIMIT, REWRITE_BYTES_PER_SECOND, compaction_fits, crowded_pair_rows, due,
-        first_run, merge_skipped, skip_merge,
+        Extent, INDEX_SEGMENT_LIMIT, REWRITE_BYTES_PER_SECOND, compaction_fits, crowded_pair_rows,
+        due, merge_skipped, runs, skip_merge,
     };
 
     #[test]
@@ -1888,6 +1916,17 @@ mod merge_run_tests {
             ))
             .unwrap()
             .config
+        };
+        let compaction_fits = |config, (rows, bytes)| {
+            let fragments = 1;
+            compaction_fits(
+                config,
+                Extent {
+                    fragments,
+                    rows,
+                    bytes,
+                },
+            )
         };
         // One column of 128 dimensions: 107,288 rows fit half a 5-minute step against a model of
         // 4,096 partitions.
@@ -1918,21 +1957,29 @@ mod merge_run_tests {
     }
 
     #[test]
-    fn a_run_is_the_first_neighbors_that_fit_together() {
-        let fits = |(rows, _): (u64, u64)| rows <= 10;
+    fn the_runs_of_a_step_are_the_neighbors_that_fit_it_together() {
         let run = |rows: &[u64]| {
-            let sizes: Vec<_> = rows.iter().map(|&rows| (rows, 0)).collect();
-            first_run(&sizes, fits)
+            let size = |&rows| Extent {
+                fragments: 1,
+                rows,
+                bytes: 0,
+            };
+            let sizes: Vec<_> = rows.iter().map(size).collect();
+            let runs = runs(&sizes, &mut Extent::default(), |all| all.rows <= 10);
+            let ends = runs.iter().map(|run| (run.start, run.end));
+            ends.collect::<Vec<_>>()
         };
-        assert_eq!(run(&[]), None);
-        assert_eq!(run(&[1]), None);
-        assert_eq!(run(&[1, 1, 1]), Some(0..3));
-        assert_eq!(run(&[4, 4, 4]), Some(0..2));
-        // A fragment too large for its neighbor, or for a step, stays.
-        assert_eq!(run(&[9, 4, 4, 4]), Some(1..3));
-        assert_eq!(run(&[11, 11, 5, 5]), Some(2..4));
-        assert_eq!(run(&[9, 9, 9]), None);
-        assert_eq!(run(&[9, 2, 9]), None);
+        assert!(run(&[]).is_empty());
+        assert!(run(&[1]).is_empty());
+        assert_eq!(run(&[1, 1, 1]), [(0, 3)]);
+        assert_eq!(run(&[4, 4, 4]), [(0, 2)]);
+        // A fragment too large for its neighbor, or for a step, stays, and the rest goes on.
+        assert_eq!(run(&[9, 4, 4, 4]), [(1, 3)]);
+        assert_eq!(run(&[11, 11, 5, 5]), [(2, 4)]);
+        assert_eq!(run(&[4, 4, 11, 1, 1]), [(0, 2), (3, 5)]);
+        assert!(run(&[9, 9, 9]).is_empty());
+        assert!(run(&[9, 2, 9]).is_empty());
+        assert_eq!(run(&[1; 30]), [(0, 10)]);
     }
 
     #[test]
@@ -2005,38 +2052,44 @@ mod merge_run_tests {
     }
 }
 
-/// The rows and the bytes of two.
-fn both(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
-    (a.0 + b.0, a.1.saturating_add(b.1))
-}
-
-/// The first run of two or more neighbors that fits a step, as long as it fits.
-fn first_run(
-    sizes: &[(u64, u64)],
-    fits: impl Fn((u64, u64)) -> bool,
-) -> Option<std::ops::Range<usize>> {
-    let (mut start, mut run) = (0, (0, 0));
-    for (end, size) in sizes.iter().enumerate() {
-        let wider = both(run, *size);
-        if fits(wider) {
-            run = wider;
-        } else if end - start > 1 {
-            return Some(start..end);
-        } else {
-            (start, run) = (end, *size);
+/// The runs of two or more neighbors that fit a step together with `all`, each as long as it fits,
+/// and with them in `all`.
+fn runs(
+    sizes: &[Extent],
+    all: &mut Extent,
+    fits: impl Fn(Extent) -> bool,
+) -> Vec<std::ops::Range<usize>> {
+    let (mut runs, mut start, mut run) = (Vec::new(), 0, Extent::default());
+    for (end, &size) in sizes.iter().enumerate() {
+        if fits(all.and(run).and(size)) {
+            run = run.and(size);
+            continue;
         }
+        if end - start > 1 {
+            *all = all.and(run);
+            runs.push(start..end);
+        }
+        (start, run) = (end, size);
     }
-    (sizes.len() - start > 1).then_some(start..sizes.len())
+    if sizes.len() - start > 1 {
+        *all = all.and(run);
+        runs.push(start..sizes.len());
+    }
+    runs
 }
 
-/// What the next compaction step rewrites, none if there is nothing left: all that fits one step.
-/// Fragments with deletions come first. Without any, each run of small neighbors becomes one
-/// fragment.
+/// What the next compaction step rewrites, none if there is nothing left. Fragments with deletions
+/// come first: those that fit one step, at most `most`. Without any, runs of small neighbors that
+/// fit one step, at most `most` pairs; each becomes one fragment.
 ///
 /// Lance joins neighbors only if the same segments of every index answer for them. Each
 /// publication and each step adds its own segment to every index, so publications of one
 /// fragment join once a run has merged the indexes, in the next one.
-async fn compaction_tasks(config: &Config, dataset: &Dataset) -> Result<Vec<CompactionTask>> {
+async fn compaction_tasks(
+    config: &Config,
+    dataset: &Dataset,
+    most: usize,
+) -> Result<Vec<CompactionTask>> {
     use lance::table::format::Fragment;
     let fragments = &dataset.manifest().fragments;
     let size = |fragment: &Fragment| {
@@ -2044,27 +2097,27 @@ async fn compaction_tasks(config: &Config, dataset: &Dataset) -> Result<Vec<Comp
             let bytes = file.file_size_bytes.get();
             bytes.map_or(u64::MAX, std::num::NonZero::get)
         });
-        (
-            fragment.physical_rows.unwrap_or(0) as u64,
-            bytes.fold(0, u64::saturating_add),
-        )
+        Extent {
+            fragments: 1,
+            rows: fragment.physical_rows.unwrap_or(0) as u64,
+            bytes: bytes.fold(0, u64::saturating_add),
+        }
     };
-    let fits = |size| compaction_fits(config, size);
     // shortcut: a fragment with deletions is rewritten whole, since its deleted rows must leave
     // storage. It holds at most 50,000 rows (`write::MAX_ROWS`) or, once compacted,
     // `compaction_fits`.
     let mut selected = BTreeSet::new();
-    let mut all = (0, 0);
+    let mut all = Extent::default();
     for fragment in fragments.iter().filter(|f| f.deletion_file.is_some()) {
-        let more = both(all, size(fragment));
-        if selected.is_empty() || fits(more) {
+        let more = all.and(size(fragment));
+        if selected.is_empty() || more.fragments <= most && compaction_fits(config, more) {
             selected.insert(fragment.id);
             all = more;
         }
     }
     let joins = selected.is_empty();
     if joins {
-        let small = |f: &&Fragment| size(f).0 < fyrr_reader::storage::group_max_rows();
+        let small = |f: &&Fragment| size(f).rows < fyrr_reader::storage::group_max_rows();
         selected.extend(fragments.iter().filter(small).map(|f| f.id));
     }
     let options = CompactionOptions {
@@ -2084,12 +2137,13 @@ async fn compaction_tasks(config: &Config, dataset: &Dataset) -> Result<Vec<Comp
     if !joins {
         return Ok(plan.compaction_tasks().collect());
     }
-    // A planned task is all the neighbors that may join: the step takes the run that fits of each.
+    // A planned task is all the neighbors that may join: the step takes the runs that fit.
+    let fits = |size: Extent| size.fragments <= 2 * most && compaction_fits(config, size);
     let mut tasks = Vec::new();
-    for mut task in plan.compaction_tasks() {
+    for task in plan.compaction_tasks() {
         let sizes: Vec<_> = task.task.fragments.iter().map(size).collect();
-        if let Some(run) = first_run(&sizes, |size| fits(both(all, size))) {
-            all = sizes[run.clone()].iter().copied().fold(all, both);
+        for run in runs(&sizes, &mut all, fits) {
+            let mut task = task.clone();
             task.task.fragments = task.task.fragments[run].to_vec();
             tasks.push(task);
         }
@@ -2097,13 +2151,15 @@ async fn compaction_tasks(config: &Config, dataset: &Dataset) -> Result<Vec<Comp
     Ok(tasks)
 }
 
+/// One compaction step, of at most `most` fragments with deletions or pairs.
 async fn compact_step(
     config: &Config,
     lease: &LeaseGuard,
     mut dataset: Dataset,
     head: ServingHead,
+    most: usize,
 ) -> Result<bool> {
-    let tasks = compaction_tasks(config, &dataset).await?;
+    let tasks = compaction_tasks(config, &dataset, most).await?;
     if tasks.is_empty() {
         return Ok(false);
     }
@@ -2114,51 +2170,48 @@ async fn compact_step(
         .sum();
     let start = std::time::Instant::now();
     let mut work = lineage(lease, &head);
-    let step = async {
-        let mut groups = Vec::new();
-        for task in &tasks {
-            let rewritten = task
-                .execute(&dataset)
-                .await
-                .map_err(|_| WriterError::CompactionFailed)?;
-            groups.push(RewriteGroup {
-                old_fragments: rewritten.original_fragments,
-                new_fragments: rewritten.new_fragments,
-            });
-        }
-        let before = dataset.version().version;
-        // A rewrite leaves changed fragments unindexed. Append deltas below,
-        // without the remapper's extra reservation commit or stale rebase.
-        dataset = commit::native_step(
-            lease,
-            Dataset::commit(
-                dataset_uri(config).as_str(),
-                Operation::Rewrite {
-                    groups,
-                    rewritten_indices: Vec::new(),
-                    frag_reuse_index: None,
-                },
-                Some(before),
-                Some(prepare::store_params(config)?),
-                None,
-                dataset.session(),
-                false,
-            ),
-            WriterError::CompactionCommitFailed,
-        )
-        .await?;
-        commit::record_transaction(&dataset, &mut work, before).await?;
-        let before = dataset.version().version;
-        crate::commit::native_step(
-            lease,
-            dataset.optimize_indices(&OptimizeOptions::append()),
-            WriterError::IndexBuildFailed,
-        )
-        .await?;
-        commit::record_transaction(&dataset, &mut work, before).await?;
-        commit::publish(config, lease, &dataset, head, work, &[], false, false, None).await
-    };
-    within_step(config, step).await?;
+    let mut groups = Vec::new();
+    for task in &tasks {
+        let rewritten = task
+            .execute(&dataset)
+            .await
+            .map_err(|_| WriterError::CompactionFailed)?;
+        groups.push(RewriteGroup {
+            old_fragments: rewritten.original_fragments,
+            new_fragments: rewritten.new_fragments,
+        });
+    }
+    let before = dataset.version().version;
+    // A rewrite leaves changed fragments unindexed. Append deltas below,
+    // without the remapper's extra reservation commit or stale rebase.
+    dataset = commit::native_step(
+        lease,
+        Dataset::commit(
+            dataset_uri(config).as_str(),
+            Operation::Rewrite {
+                groups,
+                rewritten_indices: Vec::new(),
+                frag_reuse_index: None,
+            },
+            Some(before),
+            Some(prepare::store_params(config)?),
+            None,
+            dataset.session(),
+            false,
+        ),
+        WriterError::CompactionCommitFailed,
+    )
+    .await?;
+    commit::record_transaction(&dataset, &mut work, before).await?;
+    let before = dataset.version().version;
+    crate::commit::native_step(
+        lease,
+        dataset.optimize_indices(&OptimizeOptions::append()),
+        WriterError::IndexBuildFailed,
+    )
+    .await?;
+    commit::record_transaction(&dataset, &mut work, before).await?;
+    commit::publish(config, lease, &dataset, head, work, &[], false, false, None).await?;
     crate::telemetry::compaction_done(rewritten, start.elapsed());
     Ok(true)
 }
