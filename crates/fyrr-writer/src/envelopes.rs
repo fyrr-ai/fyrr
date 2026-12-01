@@ -5,7 +5,7 @@ use crate::{Result, WriterError};
 use futures::{StreamExt, TryStreamExt};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
-use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope};
+use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope, chain_position};
 use fyrr_core::limits::MAX_ENVELOPE_AGE;
 use fyrr_reader::storage::{namespace_store, optional_head};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
@@ -275,25 +275,22 @@ pub(crate) async fn purged_envelopes(
     config: &Config,
     policy: &fyrr_core::publication::PolicyArtifact,
 ) -> Result<Vec<(Path, PreparedEnvelope)>> {
-    if !policy
-        .retired_sources
-        .values()
-        .any(|source| source.purged_at.is_some())
-    {
+    let purged = |source: &str| {
+        let retired = policy.retired_sources.get(source);
+        retired.is_some_and(|source| source.purged_at.is_some())
+    };
+    if !policy.retired_sources.keys().any(|source| purged(source)) {
         return Ok(Vec::new());
     }
-    let paths = crate::commit::envelope_paths(config).await?;
-    Ok(crate::commit::read_envelopes(config, &paths)
-        .await?
-        .0
-        .into_iter()
-        .filter(|(_, envelope)| {
-            policy
-                .retired_sources
-                .get(&envelope.source_id)
-                .is_some_and(|source| source.purged_at.is_some())
-        })
-        .collect())
+    let mut paths = crate::commit::envelope_paths(config).await?;
+    // An ID states its source: an envelope of one that is not purged is not read.
+    paths.retain(|path| {
+        let at = crate::commit::envelope_id_of(path).and_then(chain_position);
+        at.is_none_or(|at| purged(at.source_id))
+    });
+    let (mut read, _) = crate::commit::read_envelopes(config, &paths).await?;
+    read.retain(|(_, envelope)| purged(&envelope.source_id));
+    Ok(read)
 }
 
 /// Purged sources cannot leave unpublished worker payloads in the log.

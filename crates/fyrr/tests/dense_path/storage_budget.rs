@@ -1322,6 +1322,68 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The idle window of a committer without workers.
+fn idle_committer(commit: &Path, root: &Path) -> (Vec<String>, usize, usize) {
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
+    let text = std::fs::read_to_string(commit).unwrap();
+    let text = text.split("[[sources]]").next().unwrap().replace(
+        "[writer.commit]\n",
+        "[writer.serve]\nmaintenance=false\n[writer.commit]\ncoalescing_timer='1s'\n",
+    );
+    let service = root.join("service.toml");
+    std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
+    let log = root.join("service.log");
+    let mut service = Service(
+        Command::new(crate::common::binary())
+            .arg("--config")
+            .arg(&service)
+            .args(["writer", "serve", "--jobs", "1"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        stop.clone(),
+    );
+    let (_, _, requests, ticks, published) = watch_idle(&mut service.0, &seen, &log);
+    drop(service);
+    (requests, ticks, published)
+}
+
+/// After a purge an idle tick reads no envelope of the sources that are left: the
+/// log is listed, and an ID states its source.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn an_idle_writer_service_after_a_purge_stays_within_its_storage_request_budget() {
+    use super::coordination::{command, worker_sync};
+    use super::incremental::{doc, fixture, input, publish, publish_initial, small_groups};
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    for epoch in 2..7 {
+        let content = [[doc("c", &format!("r{epoch}"), "fixture document 2")]];
+        input(&root, json!({"epoch":epoch,"content":content}));
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        publish(&commit);
+    }
+    command(
+        &commit,
+        &["writer", "source", "purge", "allowed", "--confirm"],
+    );
+    publish(&commit);
+    small_groups(&[&commit]);
+    let status = success(&commit, &["writer", "status"]);
+    assert!(status["envelopes"].as_u64() > Some(6), "{status}");
+    let (requests, ticks, published) = idle_committer(&commit, &root);
+    let bodies = requests.iter().filter(|r| r.contains(" envelopes/env-"));
+    assert_eq!(bodies.count(), 0, "{requests:#?}");
+    // The members of the source, and the listing for what a worker of the purged
+    // source put late.
+    assert_idle_window(requests, ticks, published, 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// What one idle tick adds to `IDLE_TICK_BUDGET` while one content envelope is
 /// held back by a permissions read of two parts that was rejected: the envelope,
 /// the two cursors and the two parts (5 measured), and one more read of a dataset
@@ -1349,32 +1411,7 @@ async fn an_idle_writer_service_with_held_back_content_stays_within_its_storage_
         json!({"epoch":3,"content":[[doc("c","r1","fixture document 2")]]}),
     );
     worker_sync(&worker, &["incremental", "--kind", "content"]);
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    // A committer without workers.
-    let text = std::fs::read_to_string(&commit).unwrap();
-    let text = text.split("[[sources]]").next().unwrap().replace(
-        "[writer.commit]\n",
-        "[writer.serve]\nmaintenance=false\n[writer.commit]\ncoalescing_timer='1s'\n",
-    );
-    let service = root.join("service.toml");
-    std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
-    let log = root.join("service.log");
-    let mut service = Service(
-        Command::new(crate::common::binary())
-            .arg("--config")
-            .arg(&service)
-            .args(["writer", "serve", "--jobs", "1"])
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap(),
-        stop.clone(),
-    );
-    let (_, _, requests, ticks, published) = watch_idle(&mut service.0, &seen, &log);
-    drop(service);
+    let (requests, ticks, published) = idle_committer(&commit, &root);
     let status = success(&commit, &["writer", "status"]);
     assert_eq!(status["pending_envelopes"], 1, "{status}");
     assert_idle_window(requests, ticks, published, HELD_BACK_TICK_BUDGET);
