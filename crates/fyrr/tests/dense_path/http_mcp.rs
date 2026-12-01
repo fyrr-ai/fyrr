@@ -671,16 +671,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     blocked(&entered).await;
     held.entered();
     snapshot.users[1].active = false;
-    snapshot.built_at = fyrr_core::clock::now();
-    std::fs::write(root.join("http-directory.json"), write_contract(&snapshot)).unwrap();
-    assert!(
-        host_command(&commit)
-            .args(["writer", "sync", "--directory"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    publish_directory(&commit, &root, &mut snapshot);
     assert_ne!(
         super::coordination::publication(&commit).await.0.identity,
         previous_identity,
@@ -709,16 +700,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     held.entered();
     snapshot.users[0].subjects.clear();
     snapshot.users[2].subjects.push(subject.clone());
-    snapshot.built_at = fyrr_core::clock::now();
-    std::fs::write(root.join("http-directory.json"), write_contract(&snapshot)).unwrap();
-    assert!(
-        host_command(&commit)
-            .args(["writer", "sync", "--directory"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    publish_directory(&commit, &root, &mut snapshot);
     assert_ne!(
         super::coordination::publication(&commit).await.0.identity,
         previous_identity,
@@ -775,16 +757,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     // Deliberately outlast the former two-second timer before publishing.
     tokio::time::sleep(Duration::from_secs(3)).await;
     snapshot.users[2].subjects.retain(|s| s != &subject);
-    snapshot.built_at = fyrr_core::clock::now();
-    std::fs::write(root.join("http-directory.json"), write_contract(&snapshot)).unwrap();
-    assert!(
-        host_command(&commit)
-            .args(["writer", "sync", "--directory"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    publish_directory(&commit, &root, &mut snapshot);
     assert_ne!(
         super::coordination::publication(&commit).await.0.identity,
         previous_identity,
@@ -812,16 +785,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     snapshot.users[0].subjects.push(
         fyrr_writer::directory::subject_key(&loaded.config, &issuer.url, "subject-linked").unwrap(),
     );
-    snapshot.built_at = fyrr_core::clock::now();
-    std::fs::write(root.join("http-directory.json"), write_contract(&snapshot)).unwrap();
-    assert!(
-        host_command(&commit)
-            .args(["writer", "sync", "--directory"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    publish_directory(&commit, &root, &mut snapshot);
     stall_before.store(false, Ordering::SeqCst);
 
     // A linked subject shares its canonical user's bucket. Authenticated
@@ -1108,6 +1072,17 @@ pub(super) async fn fixture_with_documents(
         .unwrap();
     assert!(pull.status.success(), "{}", report(&pull));
     (worker, commit, root, snapshot)
+}
+/// Publishes the directory `snapshot` as of now.
+#[track_caller]
+fn publish_directory(commit: &Path, root: &Path, snapshot: &mut DirectorySnapshot) {
+    snapshot.built_at = fyrr_core::clock::now();
+    std::fs::write(root.join("http-directory.json"), write_contract(snapshot)).unwrap();
+    let pull = host_command(commit)
+        .args(["writer", "sync", "--directory"])
+        .output()
+        .unwrap();
+    assert!(pull.status.success(), "{}", report(&pull));
 }
 #[tokio::test]
 #[ignore = "real HTTP MCP executable, pinned JWKS and local storage; scripts/ci"]
@@ -1586,16 +1561,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     assert_eq!(refreshed["publication_id"], updated["publication_id"]);
     // Revocation is published by the real pull and observed by the running process.
     snapshot.users[0].active = false;
-    snapshot.built_at = fyrr_core::clock::now();
-    std::fs::write(root.join("http-directory.json"), write_contract(&snapshot)).unwrap();
-    assert!(
-        host_command(&commit)
-            .args(["writer", "sync", "--directory"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    publish_directory(&commit, &root, &mut snapshot);
     assert_eq!(
         reader
             .rpc(&tokens[0], 9, "tools/list", json!({}))
