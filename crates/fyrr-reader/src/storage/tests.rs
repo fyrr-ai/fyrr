@@ -53,11 +53,13 @@ fn ec2_metadata_opt_out_preserves_other_credential_sources() {
     );
 }
 
-/// Counts the reads of a store whose head a test replaces.
-#[derive(Debug)]
+/// Counts the reads of a store whose head a test replaces, and answers each
+/// with the object as it was when the read began, `delay` later.
+#[derive(Debug, Clone)]
 struct CountedReads {
-    inner: object_store::memory::InMemory,
-    reads: std::sync::atomic::AtomicU64,
+    inner: Arc<object_store::memory::InMemory>,
+    reads: Arc<std::sync::atomic::AtomicU64>,
+    delay: std::time::Duration,
 }
 impl std::fmt::Display for CountedReads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -72,7 +74,11 @@ impl ObjectStore for CountedReads {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.get_opts(location, options).await
+        let result = self.inner.get_opts(location, options).await;
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        result
     }
     async fn put_opts(
         &self,
@@ -130,8 +136,9 @@ impl Heads {
         .unwrap();
         let heads = Self {
             store: Arc::new(CountedReads {
-                inner: object_store::memory::InMemory::new(),
+                inner: Default::default(),
                 reads: Default::default(),
+                delay: std::time::Duration::ZERO,
             }),
             root: Path::from("namespace"),
             head,
@@ -152,6 +159,13 @@ impl Heads {
             .await
             .unwrap();
         head
+    }
+    /// The store of these heads, whose reads take `seconds`.
+    fn slow(&self, seconds: u64) -> CountedReads {
+        CountedReads {
+            delay: std::time::Duration::from_secs(seconds),
+            ..self.store.as_ref().clone()
+        }
     }
     fn reads(&self) -> u64 {
         self.store.reads.load(std::sync::atomic::Ordering::SeqCst)
@@ -222,10 +236,7 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
     let store = heads.store();
     // A read that started first finishes last, with the older head.
-    let slow = SlowReads {
-        inner: heads.store.clone(),
-        delay: std::time::Duration::from_secs(5),
-    };
+    let slow = heads.slow(5);
     let older = tokio::spawn({
         let (cache, root) = (cache.clone(), heads.root.clone());
         async move { cache.read_fresh(&slow, &root).await }
@@ -267,10 +278,7 @@ async fn an_older_read_is_not_held_after_a_newer_read_failed() {
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
     let store = heads.store();
-    let slow: Arc<dyn ObjectStore> = Arc::new(SlowReads {
-        inner: heads.store.clone(),
-        delay: std::time::Duration::from_secs(5),
-    });
+    let slow: Arc<dyn ObjectStore> = Arc::new(heads.slow(5));
     // A check shares a slow read that was answered before a publication.
     let older = tokio::spawn({
         let (cache, slow, root) = (cache.clone(), slow.clone(), heads.root.clone());
@@ -296,10 +304,7 @@ async fn an_older_read_is_not_held_after_a_newer_read_failed() {
 async fn an_abandoned_shared_read_is_never_handed_to_a_later_check() {
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
-    let slow: Arc<dyn ObjectStore> = Arc::new(SlowReads {
-        inner: heads.store.clone(),
-        delay: std::time::Duration::from_secs(5),
-    });
+    let slow: Arc<dyn ObjectStore> = Arc::new(heads.slow(5));
     // The only check waiting for a shared read is cancelled; the read ends.
     let abandoned = tokio::spawn({
         let (cache, slow, root) = (cache.clone(), slow.clone(), heads.root.clone());
@@ -322,10 +327,7 @@ async fn an_abandoned_shared_read_is_never_handed_to_a_later_check() {
 async fn a_shared_read_that_outlasts_the_age_limit_is_not_served() {
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
-    let slow: Arc<dyn ObjectStore> = Arc::new(SlowReads {
-        inner: heads.store.clone(),
-        delay: std::time::Duration::from_secs(90),
-    });
+    let slow: Arc<dyn ObjectStore> = Arc::new(heads.slow(90));
     // A check starts a read that is answered with the head as it is now, but
     // only after 90 s: longer than a head may be used for.
     let first = tokio::spawn({
@@ -374,71 +376,6 @@ fn checks_read_the_head_themselves_after_two_version_check_intervals() {
         age("[reader]\nversion_check_interval='10m'"),
         std::time::Duration::from_secs(60)
     );
-}
-
-/// Answers a head read with the object as it was when the read began, late.
-#[derive(Debug)]
-struct SlowReads {
-    inner: Arc<CountedReads>,
-    delay: std::time::Duration,
-}
-impl std::fmt::Display for SlowReads {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("slow reads")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for SlowReads {
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        let result = self.inner.get_opts(location, options).await;
-        tokio::time::sleep(self.delay).await;
-        result
-    }
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, options).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
-    }
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-    fn list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
 }
 
 #[tokio::test]

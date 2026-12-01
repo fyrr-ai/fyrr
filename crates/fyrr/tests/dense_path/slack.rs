@@ -1,61 +1,33 @@
 //! Slack through the actual worker/reader and owned RustFS, using the one HTTP fake.
-use super::coordination::{committer_host, worker_command, worker_sync};
 use super::incremental::{publish, source_roots};
+use super::synthetic::{FIXED, SYNC, Server as Fake, connector_fixture};
 use super::*;
 
-use super::synthetic::Server as Fake;
-
-fn fixture(fake: &Fake, mode: &str) -> (PathBuf, PathBuf, FixtureRoot) {
-    let (worker, root) = setup();
-    let text = std::fs::read_to_string(&worker).unwrap();
-    let readers = if mode == "fixed" {
-        "readers=['grp:allow']\n"
-    } else {
-        ""
-    };
-    let intervals = if mode == "sync" {
-        "[sources.intervals]\npermissions='15m'\nmembers='15m'\n"
-    } else {
-        ""
-    };
-    std::fs::write(&worker, format!("{text}\n[[sources]]\nid='slack'\ntype='slack'\npermissions='{mode}'\n{readers}[sources.settings]\nworkspace_id='T001'\ntoken={{ env='FYRR_TEST_SLACK_TOKEN' }}\napi_endpoint='{}'\n{intervals}[sources.scope]\ninclude=['*']\n", fake.endpoint)).unwrap();
-    super::coordination::command(&worker, &["writer", "namespace", "create"]);
-    worker_sync(&worker, &["allowed", "denied", "--full"]);
-    let commit = committer_host(&worker, &root);
-    publish(&commit);
-    for path in [&worker, &commit] {
-        let text = std::fs::read_to_string(path).unwrap();
-        std::fs::write(
-            path,
-            format!("{text}\n[writer]\ndocument_max_bytes='64B'\n# fyrr-test-group-rows = 2\n"),
-        )
-        .unwrap();
-    }
-    (worker, commit, root)
+fn fixture(fake: &Fake, permissions: &str) -> (PathBuf, PathBuf, FixtureRoot) {
+    connector_fixture(
+        &format!(
+            "[[sources]]\nid='slack'\ntype='slack'\n{permissions}\n[sources.settings]\n\
+             workspace_id='T001'\ntoken={{ env='FYRR_TEST_SLACK_TOKEN' }}\n\
+             api_endpoint='{}'\n[sources.scope]\ninclude=['*']",
+            fake.endpoint
+        ),
+        2,
+    )
 }
 fn sync(worker: &Path, args: &[&str]) -> Output {
-    worker_command(worker)
-        .env("FYRR_TEST_SLACK_TOKEN", "xoxp-synthetic-only")
-        .args(["writer", "sync", "slack"])
-        .args(args)
-        .output()
-        .unwrap()
+    let credential = ("FYRR_TEST_SLACK_TOKEN", "xoxp-synthetic-only");
+    super::synthetic::sync(worker, "slack", credential, args)
 }
+#[track_caller]
 fn synced(worker: &Path, args: &[&str]) -> Value {
-    let output = sync(worker, args);
-    assert!(
-        output.status.success(),
-        "Slack worker failed: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    super::synthetic::synced(&sync(worker, args))
 }
 
 #[tokio::test]
 #[ignore = "actual worker/reader and local storage; coordinator Cargo slot"]
 async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
     let fake = Fake::start("slack/fake_slack.py");
-    let (worker, commit, _root) = fixture(&fake, "fixed");
+    let (worker, commit, _root) = fixture(&fake, FIXED);
     let first = fake.call("post", json!({"text":"fixture document 0","seconds":400}));
     fake.call("post", json!({"text":"fixture document 1","seconds":400}));
     fake.call("post", json!({"text":"fixture document 2","seconds":400}));
@@ -111,7 +83,7 @@ async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn slack_sync_silent_content_and_revoke_on_storage() {
     let fake = Fake::start("slack/fake_slack.py");
-    let (worker, commit, _root) = fixture(&fake, "sync");
+    let (worker, commit, _root) = fixture(&fake, SYNC);
     fake.call(
         "channel",
         json!({"identity":"C001","name":"private-room","private":true}),

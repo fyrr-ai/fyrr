@@ -4,6 +4,7 @@
 //! docs/connectors/google-drive.md §6.
 use super::coordination::{command, committer_host, earlier_release, worker_command, worker_sync};
 use super::incremental::{envelopes, publish, roots, row_readers, source_rows};
+use super::synthetic::FIXED;
 use super::tools::Mcp;
 use super::*;
 use fyrr_core::connector::SyncKind;
@@ -15,7 +16,6 @@ const OWNER: &str = "owner@example.test";
 /// The stdio subject of the reader; the Directory snapshot links it by e-mail.
 const READER: &str = "fixture@example.test";
 const SCOPE: &str = "owners=['owner@example.test']";
-const FIXED: &str = "permissions='fixed'\nreaders=['grp:allow']";
 const SYNC: &str = "permissions='sync'\nintervals={ permissions='5m', members='5m' }";
 
 /// The fake Drive as a process. It ends with the test: on drop, or when its

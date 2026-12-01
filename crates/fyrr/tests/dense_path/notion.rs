@@ -5,8 +5,9 @@
 //! Page texts are `fixture document N`. A standalone page is indexed as its
 //! title above that text, which the fixture's embedding service knows by the
 //! vector of the text itself. The writer's `document_max_bytes` is 64 bytes.
-use super::coordination::{committer_host, earlier_release, worker_command, worker_sync};
+use super::coordination::{earlier_release, worker_command};
 use super::incremental::{publish, source_roots};
+use super::synthetic::{FIXED, connector_fixture};
 use super::*;
 
 /// The fake Notion as a process; it ends when this is dropped.
@@ -56,62 +57,33 @@ impl Fake {
 /// The dense fixture plus a Notion source rooted at the fake's `root` page,
 /// one document per envelope; the worker's config and the committer's.
 fn fixture(fake: &Fake) -> (PathBuf, PathBuf, FixtureRoot) {
-    let (config, root) = setup();
     let root_page = fake
         .server
         .call("page", json!({"name": "root", "title": "Handbook"}));
-    let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(
-        &config,
-        format!(
-            "{text}\n[[sources]]\nid='notion'\ntype='notion'\npermissions='fixed'\n\
-             readers=['grp:allow']\n[sources.settings]\n\
+    let (worker, commit, root) = connector_fixture(
+        &format!(
+            "[[sources]]\nid='notion'\ntype='notion'\n{FIXED}\n[sources.settings]\n\
              token={{ env='FYRR_TEST_NOTION_TOKEN' }}\napi_endpoint='{}'\n[sources.scope]\n\
-             root_pages=['{}']\n",
+             root_pages=['{}']",
             fake.server.endpoint,
             root_page.as_str().unwrap()
         ),
-    )
-    .unwrap();
+        1,
+    );
     root.embedding.insert_both(
         "Name: fixture document 5",
         root.embedding.vector("fixture document 5"),
     );
-    super::coordination::command(&config, &["writer", "namespace", "create"]);
-    worker_sync(&config, &["allowed", "denied", "--full"]);
-    let commit = committer_host(&config, &root);
-    publish(&commit);
-    // The resume proof needs one Notion document per envelope. Its unrelated
-    // dense baseline uses normal batching, then both hosts adopt these limits.
-    for path in [&config, &commit] {
-        let text = std::fs::read_to_string(path).unwrap();
-        std::fs::write(
-            path,
-            format!("{text}\n[writer]\ndocument_max_bytes='64B'\n# fyrr-test-group-rows = 1\n"),
-        )
-        .unwrap();
-    }
-    (config, commit, root)
+    (worker, commit, root)
 }
 
-fn sync(config: &Path, fake: &Fake, args: &[&str]) -> Output {
-    worker_command(config)
-        .env("FYRR_TEST_NOTION_TOKEN", &fake.token)
-        .args(["writer", "sync", "notion"])
-        .args(args)
-        .output()
-        .unwrap()
+fn sync(worker: &Path, fake: &Fake, args: &[&str]) -> Output {
+    let credential = ("FYRR_TEST_NOTION_TOKEN", fake.token.as_str());
+    super::synthetic::sync(worker, "notion", credential, args)
 }
-
-fn synced(config: &Path, fake: &Fake, args: &[&str]) -> Value {
-    let output = sync(config, fake, args);
-    assert!(
-        output.status.success(),
-        "notion sync {args:?}: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("single JSON result")
+#[track_caller]
+fn synced(worker: &Path, fake: &Fake, args: &[&str]) -> Value {
+    super::synthetic::synced(&sync(worker, fake, args))
 }
 
 fn sorted(mut ids: Vec<String>) -> Vec<String> {

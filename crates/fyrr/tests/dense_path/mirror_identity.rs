@@ -409,16 +409,7 @@ async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version
     let http_cursor = next_page(reader.call(&key.secret, 1, "fetch", fetch.clone()).await);
     let stdio_cursor = next_page(client.call("fetch", fetch.clone()));
     let json_fetch = async |reader: &Reader, body: &Value| {
-        let response = reader
-            .client
-            .post(format!("{}/v1/namespaces/dense-fixture/fetch", reader.base))
-            .bearer_auth(&key.secret)
-            .json(body)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        (status, response.json::<Value>().await.unwrap())
+        reader.post(&key.secret, "dense-fixture/fetch", body).await
     };
     // The same incarnation serves them, in these processes and in others.
     let mut other = Reader::start_appended(&config, &root, key_http).await;

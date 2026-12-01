@@ -192,6 +192,13 @@ impl Reader {
         })
         .await
     }
+    /// Starts `reader serve` on `config` with HTTP and its defaults.
+    pub(super) async fn start_http(config: &Path, root: &Path) -> Self {
+        Self::start_appended(config, root, |address, base| {
+            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+        })
+        .await
+    }
     /// Starts `reader serve` on `config` with the text `appended` builds for
     /// the reserved listen address and public base URL.
     pub(super) async fn start_appended(
@@ -266,6 +273,26 @@ impl Reader {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("HTTP reader startup");
+    }
+    /// `POST /v1/namespaces/{path}` as `key`: the status and the body.
+    pub(super) async fn post(
+        &self,
+        key: impl std::fmt::Display,
+        path: &str,
+        body: &Value,
+    ) -> (u16, Value) {
+        let response = self
+            .client
+            .post(format!("{}/v1/namespaces/{path}", self.base))
+            .bearer_auth(key)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        (
+            response.status().as_u16(),
+            response.json::<Value>().await.unwrap(),
+        )
     }
     pub(super) async fn rpc(
         &self,

@@ -1,6 +1,6 @@
 //! GitHub through the real worker and owned RustFS, using the one synthetic HTTP fake.
-use super::coordination::{committer_host, worker_command, worker_sync};
 use super::incremental::{publish, source_roots};
+use super::synthetic::{FIXED, SYNC, connector_fixture};
 use super::*;
 
 struct Fake {
@@ -23,63 +23,32 @@ impl Fake {
             .insert_both(&indexed, root.embedding.vector(text));
     }
 }
-fn fixture(fake: &Fake, mode: &str) -> (PathBuf, PathBuf, FixtureRoot) {
-    let (worker, root) = setup();
-    let text = std::fs::read_to_string(&worker).unwrap();
-    let authorization = if mode == "fixed" {
-        "readers=['grp:allow']\n"
-    } else {
-        ""
-    };
-    let intervals = if mode == "sync" {
-        "[sources.intervals]\npermissions='15m'\nmembers='15m'\n"
-    } else {
-        ""
-    };
-    std::fs::write(&worker, format!(
-        "{text}\n[[sources]]\nid='github'\ntype='github'\npermissions='{mode}'\n\
-         {authorization}[sources.settings]\n\
-         app_id=10\ninstallation_id=20\naccount_id=30\nprivate_key={{ env='FYRR_TEST_GITHUB_KEY' }}\n\
-         api_endpoint='{}'\n{intervals}[[sources.scope.repositories]]\nid=1\nbranch='main'\n",
-        fake.server.endpoint)).unwrap();
-    super::coordination::command(&worker, &["writer", "namespace", "create"]);
-    // Bootstrap with normal batches; one-row batches are needed only for the connector replay test.
-    worker_sync(&worker, &["allowed", "denied", "--full"]);
-    let commit = committer_host(&worker, &root);
-    publish(&commit);
-    for path in [&worker, &commit] {
-        let text = std::fs::read_to_string(path).unwrap();
-        std::fs::write(
-            path,
-            format!("{text}\n[writer]\ndocument_max_bytes='64B'\n# fyrr-test-group-rows = 1\n"),
-        )
-        .unwrap();
-    }
-    (worker, commit, root)
+fn fixture(fake: &Fake, permissions: &str) -> (PathBuf, PathBuf, FixtureRoot) {
+    connector_fixture(
+        &format!(
+            "[[sources]]\nid='github'\ntype='github'\n{permissions}\n[sources.settings]\n\
+             app_id=10\ninstallation_id=20\naccount_id=30\n\
+             private_key={{ env='FYRR_TEST_GITHUB_KEY' }}\napi_endpoint='{}'\n\
+             [[sources.scope.repositories]]\nid=1\nbranch='main'",
+            fake.server.endpoint
+        ),
+        1,
+    )
 }
 fn sync(worker: &Path, fake: &Fake, kinds: &[&str]) -> Output {
-    worker_command(worker)
-        .env("FYRR_TEST_GITHUB_KEY", &fake.key)
-        .args(["writer", "sync", "github"])
-        .args(kinds)
-        .output()
-        .unwrap()
+    let credential = ("FYRR_TEST_GITHUB_KEY", fake.key.as_str());
+    super::synthetic::sync(worker, "github", credential, kinds)
 }
+#[track_caller]
 fn synced(worker: &Path, fake: &Fake, kinds: &[&str]) -> Value {
-    let output = sync(worker, fake, kinds);
-    assert!(
-        output.status.success(),
-        "GitHub worker failed: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    super::synthetic::synced(&sync(worker, fake, kinds))
 }
 
 #[tokio::test]
 #[ignore = "real worker and local storage; coordinator Cargo slot"]
 async fn github_fixed_replay_quarantine_scope_and_reconcile_on_storage() {
     let fake = Fake::start();
-    let (worker, commit, root) = fixture(&fake, "fixed");
+    let (worker, commit, root) = fixture(&fake, FIXED);
     for number in 1..=3 {
         fake.topic(&root, number, &format!("fixture document {}", number - 1));
     }
@@ -144,7 +113,7 @@ async fn github_fixed_replay_quarantine_scope_and_reconcile_on_storage() {
 #[ignore = "real worker and local storage; coordinator Cargo slot"]
 async fn github_title_only_word_is_found_by_lexical_search_on_storage() {
     let fake = Fake::start();
-    let (worker, commit, root) = fixture(&fake, "fixed");
+    let (worker, commit, root) = fixture(&fake, FIXED);
     fake.server.call(
         "topic",
         json!({"repo_id":1,"kind":"pr","number":5,"body":"fixture document 9",
@@ -176,7 +145,7 @@ async fn github_title_only_word_is_found_by_lexical_search_on_storage() {
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn github_sync_silent_content_and_revoke_on_storage() {
     let fake = Fake::start();
-    let (worker, commit, root) = fixture(&fake, "sync");
+    let (worker, commit, root) = fixture(&fake, SYNC);
     fake.topic(&root, 1, "fixture document 0");
     fake.server
         .call("collaborator", json!({"repo_id":1,"user_id":7}));

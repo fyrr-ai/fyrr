@@ -1,13 +1,21 @@
 //! Jira through the actual worker/reader and owned RustFS, using the one HTTP fake.
 //! Synced proofs cover published content, section audiences and revocation.
-use super::coordination::{committer_host, worker_command, worker_sync};
 use super::incremental::{publish, source_roots};
+use super::synthetic::{FIXED, SYNC, Server as Fake, connector_fixture};
 use super::*;
 
-use super::synthetic::Server as Fake;
-
-fn fixture(fake: &Fake, mode: &str) -> (PathBuf, PathBuf, FixtureRoot) {
-    let (worker, root) = setup();
+fn fixture(fake: &Fake, permissions: &str) -> (PathBuf, PathBuf, FixtureRoot) {
+    let (worker, commit, root) = connector_fixture(
+        &format!(
+            "[[sources]]\nid='jira'\ntype='jira'\n{permissions}\n[sources.settings]\n\
+             site_url='https://synthetic.atlassian.net'\n\
+             cloud_id='11111111-1111-4111-8111-111111111111'\n\
+             api_token={{ env='FYRR_TEST_JIRA_TOKEN' }}\napi_endpoint='{}'\n\
+             [sources.scope]\nprojects=[1]",
+            fake.endpoint
+        ),
+        2,
+    );
     // The summary section opens with the issue key (`P1-<id>`); the fake
     // embedder knows only registered texts.
     for row in 0..5 {
@@ -25,56 +33,22 @@ fn fixture(fake: &Fake, mode: &str) -> (PathBuf, PathBuf, FixtureRoot) {
             root.embedding.vector(&text),
         );
     }
-    let text = std::fs::read_to_string(&worker).unwrap();
-    let readers = if mode == "fixed" {
-        "readers=['grp:allow']\n"
-    } else {
-        ""
-    };
-    let intervals = if mode == "sync" {
-        "[sources.intervals]\npermissions='15m'\nmembers='15m'\n"
-    } else {
-        ""
-    };
-    std::fs::write(&worker, format!("{text}\n[[sources]]\nid='jira'\ntype='jira'\npermissions='{mode}'\n{readers}[sources.settings]\nsite_url='https://synthetic.atlassian.net'\ncloud_id='11111111-1111-4111-8111-111111111111'\napi_token={{ env='FYRR_TEST_JIRA_TOKEN' }}\napi_endpoint='{}'\n{intervals}[sources.scope]\nprojects=[1]\n", fake.endpoint)).unwrap();
-    super::coordination::command(&worker, &["writer", "namespace", "create"]);
-    worker_sync(&worker, &["allowed", "denied", "--full"]);
-    let commit = committer_host(&worker, &root);
-    publish(&commit);
-    for path in [&worker, &commit] {
-        let text = std::fs::read_to_string(path).unwrap();
-        std::fs::write(
-            path,
-            format!("{text}\n[writer]\ndocument_max_bytes='64B'\n# fyrr-test-group-rows = 2\n"),
-        )
-        .unwrap();
-    }
     (worker, commit, root)
 }
 fn sync(worker: &Path, args: &[&str]) -> Output {
-    worker_command(worker)
-        .env("FYRR_TEST_JIRA_TOKEN", "jira-synthetic-only")
-        .args(["writer", "sync", "jira"])
-        .args(args)
-        .output()
-        .unwrap()
+    let credential = ("FYRR_TEST_JIRA_TOKEN", "jira-synthetic-only");
+    super::synthetic::sync(worker, "jira", credential, args)
 }
 #[track_caller]
 fn synced(worker: &Path, args: &[&str]) -> Value {
-    let output = sync(worker, args);
-    assert!(
-        output.status.success(),
-        "Jira worker failed: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    super::synthetic::synced(&sync(worker, args))
 }
 
 #[tokio::test]
 #[ignore = "actual worker/reader and local storage; coordinator Cargo slot"]
 async fn jira_fixed_issues_comments_quarantine_and_reconcile_on_storage() {
     let fake = Fake::start("jira/fake_jira.py");
-    let (worker, commit, _root) = fixture(&fake, "fixed");
+    let (worker, commit, _root) = fixture(&fake, FIXED);
     for id in 101..104 {
         fake.call("issue", json!({"identity":id,"summary":format!("fixture document {}", id-101),"description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
     }
@@ -128,7 +102,7 @@ async fn jira_fixed_issues_comments_quarantine_and_reconcile_on_storage() {
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
     let fake = Fake::start("jira/fake_jira.py");
-    let (worker, commit, _root) = fixture(&fake, "sync");
+    let (worker, commit, _root) = fixture(&fake, SYNC);
     fake.call("issue",json!({"identity":101,"summary":"fixture document 0","description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
     fake.call("comment",json!({"issue":101,"identity":201,"body":"fixture document 1","visibility":{"type":"group","identifier":"g1"}}));
     super::identity::link_account(
@@ -207,7 +181,7 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn jira_sync_archived_issue_is_deleted_and_returns_hidden_until_its_rights_on_storage() {
     let fake = Fake::start("jira/fake_jira.py");
-    let (worker, commit, _root) = fixture(&fake, "sync");
+    let (worker, commit, _root) = fixture(&fake, SYNC);
     for id in [101, 102, 103] {
         fake.call("issue", json!({"identity":id,"summary":format!("fixture document {}", id-101),"description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
     }
@@ -264,7 +238,7 @@ async fn jira_sync_archived_issue_is_deleted_and_returns_hidden_until_its_rights
 #[ignore = "actual worker/reader and local storage; coordinator Cargo slot"]
 async fn jira_issue_key_attribute_finds_one_issue_for_a_permitted_subject_on_storage() {
     let fake = Fake::start("jira/fake_jira.py");
-    let (worker, commit, _root) = fixture(&fake, "fixed");
+    let (worker, commit, _root) = fixture(&fake, FIXED);
     for (id, summary) in [(101, "fixture document 0"), (102, "fixture document 1")] {
         fake.call("issue", json!({"identity":id,"summary":summary,"description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
     }

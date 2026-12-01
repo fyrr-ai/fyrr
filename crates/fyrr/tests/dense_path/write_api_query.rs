@@ -238,24 +238,8 @@ async fn identity_write_api_highlights_the_tokens_an_excerpt_matches_on_storage(
             .await,
         (200, json!({"upserted": 1, "deleted": 0}))
     );
-    let mut reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
-    let post = async |body: Value| -> (u16, Value) {
-        let response = reader
-            .client
-            .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
-            .bearer_auth(secret(READ_KEY))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        (
-            response.status().as_u16(),
-            response.json::<Value>().await.unwrap(),
-        )
-    };
+    let mut reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let post = async |body: Value| ask(&reader, body).await;
     let ask = async |query: &str, fields: Value| {
         let mut body = json!({"query": query, "vector": vector(0, 1024)});
         if !fields.is_null() {
@@ -365,21 +349,11 @@ async fn identity_write_api_text_follows_the_namespace_analyzer_on_storage() {
     assert!(params.contains("\"base_tokenizer\":\"icu\""), "{params}");
     assert!(params.contains("\"language\":\"German\""), "{params}");
 
-    let mut reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let mut reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let post = async |body: Value| -> Value {
-        let response = reader
-            .client
-            .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
-            .bearer_auth(secret(READ_KEY))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        response.json::<Value>().await.unwrap()
+        let answer = ask(&reader, body).await;
+        assert_eq!(answer.0, 200);
+        answer.1
     };
     // The roots the text lane found, and the highlights of the first hit.
     let ask = async |query: &str, vector_seed: usize| {
@@ -498,18 +472,9 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
 
 /// `POST /v1/namespaces/dense-fixture/query` as the read key.
 pub(super) async fn ask(reader: &super::http_mcp::Reader, body: Value) -> (u16, Value) {
-    let response = reader
-        .client
-        .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
-        .bearer_auth(secret(READ_KEY))
-        .json(&body)
-        .send()
+    reader
+        .post(secret(READ_KEY), "dense-fixture/query", &body)
         .await
-        .unwrap();
-    (
-        response.status().as_u16(),
-        response.json::<Value>().await.unwrap(),
-    )
 }
 
 fn roots(answer: &(u16, Value)) -> Vec<String> {
@@ -547,10 +512,7 @@ async fn identity_write_api_fuses_the_sub_queries_of_a_query_as_it_asks_on_stora
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let search = |fusion: Value| {
         let mut body = json!({"queries": ["alpha", "bravo"], "limit": 4, "output": "metadata"});
         if !fusion.is_null() {
@@ -719,10 +681,7 @@ async fn identity_write_api_answers_sub_queries_with_their_own_filters_limits_an
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let tag = |value: &str| json!({"field": "tag", "op": "eq", "value": value});
     let sub = |query: &str, filter: Value, limit: u32| {
         let mut sub = json!({"query": query, "limit": limit});
@@ -944,10 +903,7 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let with = |mut body: Value, contains: Value| {
         body["output"] = json!("metadata");
         body["contains"] = contains;
@@ -1140,10 +1096,7 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     // The documents the text lane scored, best first.
     let lexical = async |query: &str, attributes: Value, query_match: &str| {
         let mut body = json!({"query": query, "output": "metadata", "fields": {"scores": true},
@@ -1347,10 +1300,7 @@ async fn identity_write_api_boosts_a_ranking_by_an_attribute_and_by_recency_on_s
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let ask_with = async |mut body: Value, boosts: Value| {
         body["output"] = json!("metadata");
         if !boosts.is_null() {
@@ -1503,10 +1453,7 @@ async fn identity_write_api_caps_the_hits_per_attribute_value_on_storage() {
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let ask_with = async |mut body: Value, members: Value| {
         body["output"] = json!("metadata");
         for (name, member) in members.as_object().into_iter().flatten() {
@@ -1668,10 +1615,7 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let search = |rerank: Value| {
         let mut body = json!({"query": "alpha", "limit": 4, "output": "metadata"});
         if !rerank.is_null() {
@@ -2202,10 +2146,7 @@ async fn multi_vector_case(element: &str, background: usize) {
     }
     // A sub-query of the JSON query route takes them as `search` does, and
     // refuses the same.
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let sub = |vectors: Value| {
         json!({
             "sub_queries": [{"vectors": vectors, "vector_attribute": "tokens", "limit": 10}],
@@ -2331,10 +2272,7 @@ async fn identity_write_api_requires_a_phrase_of_the_text_on_storage() {
             .await,
         (200, json!({"upserted": 5, "deleted": 0}))
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let with = |mut body: Value, phrase: Value| {
         body["output"] = json!("metadata");
         body["phrase"] = phrase;
@@ -2418,10 +2356,7 @@ async fn identity_write_api_refuses_a_phrase_on_a_namespace_without_positions_on
             .await,
         (200, json!({"upserted": 1, "deleted": 0}))
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let body = json!({"query": "alpha", "output": "metadata"});
     assert_eq!(roots(&ask(&reader, body.clone()).await), ["a"]);
     for ranking in [

@@ -1351,71 +1351,51 @@ fn the_text_analyzer_is_one_effective_setting_of_the_publication() {
         "namespace.analyzer",
     );
 }
-#[test]
-fn dense_rq_bits_defaults_to_one_bit_and_is_bounded() {
-    let legacy = parse(MINIMAL).unwrap().config.namespace;
-    assert_eq!(legacy.settings.dense_rq_bits, 1);
-    for good in ["1", "5", "9"] {
-        let configured =
-            parse(&MINIMAL.replace("[namespace]", &format!("[namespace]\ndense_rq_bits={good}")))
-                .unwrap();
+/// The namespace setting `key` is `default` unless set, takes `good` and refuses `bad`.
+fn bounded(
+    key: &str,
+    value: impl Fn(&fyrr_core::config::NamespaceConfig) -> String,
+    default: &str,
+    good: [&str; 3],
+    bad: [&str; 2],
+) {
+    let with = |set: &str| {
+        parse(&MINIMAL.replace("[namespace]", &format!("[namespace]\n{key}={set}"))).unwrap()
+    };
+    assert_eq!(value(&parse(MINIMAL).unwrap().config.namespace), default);
+    for good in good {
+        let configured = with(good);
         assert!(errors(&configured).is_empty());
-        assert_eq!(
-            configured
-                .config
-                .namespace
-                .settings
-                .dense_rq_bits
-                .to_string(),
-            good
-        );
+        assert_eq!(value(&configured.config.namespace), good);
     }
-    for bad in ["0", "10"] {
-        let rejected =
-            parse(&MINIMAL.replace("[namespace]", &format!("[namespace]\ndense_rq_bits={bad}")))
-                .unwrap();
+    for bad in bad {
         assert!(
-            errors(&rejected)
+            errors(&with(bad))
                 .iter()
-                .any(|error| error.contains("namespace.dense_rq_bits")),
+                .any(|error| error.contains(&format!("namespace.{key}"))),
             "{bad}"
         );
     }
 }
 #[test]
+fn dense_rq_bits_defaults_to_one_bit_and_is_bounded() {
+    bounded(
+        "dense_rq_bits",
+        |namespace| namespace.settings.dense_rq_bits.to_string(),
+        "1",
+        ["1", "5", "9"],
+        ["0", "10"],
+    );
+}
+#[test]
 fn dense_partition_rows_defaults_to_550_and_is_bounded() {
-    let legacy = parse(MINIMAL).unwrap().config.namespace;
-    assert_eq!(legacy.settings.dense_partition_rows, 550);
-    for good in ["32", "1000", "4096"] {
-        let configured = parse(&MINIMAL.replace(
-            "[namespace]",
-            &format!("[namespace]\ndense_partition_rows={good}"),
-        ))
-        .unwrap();
-        assert!(errors(&configured).is_empty());
-        assert_eq!(
-            configured
-                .config
-                .namespace
-                .settings
-                .dense_partition_rows
-                .to_string(),
-            good
-        );
-    }
-    for bad in ["31", "4097"] {
-        let rejected = parse(&MINIMAL.replace(
-            "[namespace]",
-            &format!("[namespace]\ndense_partition_rows={bad}"),
-        ))
-        .unwrap();
-        assert!(
-            errors(&rejected)
-                .iter()
-                .any(|error| error.contains("namespace.dense_partition_rows")),
-            "{bad}"
-        );
-    }
+    bounded(
+        "dense_partition_rows",
+        |namespace| namespace.settings.dense_partition_rows.to_string(),
+        "550",
+        ["32", "1000", "4096"],
+        ["31", "4097"],
+    );
 }
 #[test]
 fn the_effective_configuration_shows_the_vector_defaults() {
