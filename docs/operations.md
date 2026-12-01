@@ -126,7 +126,8 @@ head of the last hour names.
 the served version has a vector index with more than 64 segments and two neighbors that fit one merge step (see `writer.maintenance.step_max_duration`), or, at most once
 an hour, has fragments with deletions or has gone
 `writer.purge_window` minus one hour (or three days, if shorter) without it; `writer.serve.maintenance =
-false` turns that off. That cadence does not bound how long deleted content
+false` turns that off; see also
+[waiting writes](#maintenance-and-waiting-writes). That cadence does not bound how long deleted content
 stays in retained old versions: run `writer maintain` often enough that it
 physically leaves namespace storage within the purge window. Both give the
 vector index of a grown namespace a model of more partitions, in steps (see
@@ -139,6 +140,45 @@ A document that is new or returns after a delete has no readers until a
 permissions read names them. When maintenance removes its text before, it is
 served again after its next change or `fyrr writer sync --full` of the source's
 content.
+
+### Maintenance and waiting writes
+
+Maintenance runs in turns: between two steps it gives the namespace lease up,
+also from time to time when no write waits, for another process that may wait
+for it, and goes on later. In order, a run reads the history of publications,
+builds the attribute indexes that are missing or have another analyzer, merges
+crowded indexes, compacts, merges the other indexes and cleans up, and its
+last publication records the completion (`maintenance_completed_at` of the
+manifest). A run whose version cleanup left something records none and goes
+on. While writes follow each other without a pause, only one step comes after
+a round of them: an index build, the merge of a crowded index, or a join that
+those merges made possible. The rest waits for a pause, for a
+`writer.commit.coalescing_timer` that finds no write waiting, or until the run
+is late.
+
+A write that `writer serve` can publish waits behind at most one maintenance
+step of its namespace: the one in progress, or one that starts after a round
+of writes. No further step starts before the write is published. The
+exceptions: a run that is late (due for an hour) works `step_max_duration`
+first, and a namespace maintained by another process or an admin command keeps
+its lease until that ends.
+
+Steps of the vector indexes and of compaction are sized to
+`step_max_duration`, but a fragment is rewritten or encoded whole. A merge of
+any other index, the full-text ones included, is one step over all its
+segments, and the purge of a document root is one step; both are ended after
+`step_max_duration`, without a result unless the head was already accepted and
+only its answer is late. Not bounded by it: building attribute
+indexes, for the first time or for another analyzer, which is one step over
+the whole table for all of them together; training a vector model once it
+runs; permission changes that are published at a boundary and the recovery at
+the start of a turn; and, each as a whole, the last publication, history,
+cleanup passes, staging and retention.
+
+Segments and fragments are bounded while two neighboring fragments fit one
+step and the merges of the indexes end in one. No bound is given on when
+deleted content leaves storage. A late run goes first; a process that stops,
+or whose steps fail, defers it.
 
 ### Working space
 

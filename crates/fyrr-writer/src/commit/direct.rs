@@ -16,10 +16,10 @@ use tokio::time::Instant;
 const RETRY: Duration = Duration::from_millis(500);
 /// How long a process publishes to a namespace with no gap of [`GAP`], and
 /// holds its lease for writes that the committer does not come to.
-const TURN: Duration = Duration::from_secs(10);
+pub(crate) const TURN: Duration = Duration::from_secs(10);
 /// How long it leaves the lease then: a process that waits for it tries again
 /// meanwhile, after [`RETRY`].
-const GAP: Duration = Duration::from_millis(550);
+pub(crate) const GAP: Duration = Duration::from_millis(550);
 
 /// A request that waits for its publication. Its rows are data files that no
 /// version of the table names, so a write that is dropped leaves nothing.
@@ -31,6 +31,8 @@ pub(crate) struct Write {
     /// Set by the committer as it begins to publish the write, and by the request
     /// as it gives up waiting: a request that finds it set does not know.
     pub(crate) taken: Arc<AtomicBool>,
+    /// It waited while a turn of maintenance ran.
+    pub(crate) passed: bool,
     /// Closed once the request gave up. What is served of it, or why it was refused.
     pub(crate) reply: oneshot::Sender<std::result::Result<Applied, ApiError>>,
 }
@@ -78,6 +80,8 @@ struct Turn {
     began: Option<Instant>,
     /// Since when it may go on, or from when on it may begin again.
     due: Instant,
+    /// Its turn is over: it leaves the lease to another process, not to its own maintenance.
+    gap: bool,
 }
 
 /// The lease of a namespace that another process holds, asked for beside what
@@ -220,6 +224,38 @@ impl Queue {
         due
     }
 
+    /// Whether there is a namespace to go to, now or after its gap.
+    pub(crate) fn waits(&mut self) -> bool {
+        self.take_in();
+        let now = Instant::now();
+        self.names().any(|name| self.waits_for(name, now))
+    }
+
+    fn waits_for(&self, namespace: &str, now: Instant) -> bool {
+        let gap = !self.asks(namespace) && self.turns.get(namespace).is_some_and(|turn| turn.gap);
+        gap || self.is_due(namespace, now)
+    }
+
+    /// A turn of maintenance ended: no other one goes before the writes that wait now.
+    pub(crate) fn pass(&mut self) {
+        self.take_in();
+        for write in &mut self.waiting {
+            write.passed = true;
+        }
+    }
+
+    /// Whether a write is to be published now that a turn went before.
+    pub(crate) fn passed(&self) -> bool {
+        let now = Instant::now();
+        let mut passed = self.waiting.iter().filter(|write| write.passed);
+        passed.any(|write| self.waits_for(&write.namespace, now))
+    }
+
+    /// Whether the lease of `namespace` is asked for.
+    pub(crate) fn asks(&self, namespace: &str) -> bool {
+        self.asked.contains_key(namespace)
+    }
+
     /// A name for each write, and for each lease asked for.
     fn names(&self) -> impl Iterator<Item = &String> {
         let waiting = self.waiting.iter().map(|w| &w.namespace);
@@ -251,6 +287,7 @@ impl Queue {
         let new = Turn {
             began: None,
             due: since,
+            gap: false,
         };
         let turn = self.turns.entry(namespace.to_owned()).or_insert(new);
         *turn.began.get_or_insert(since) + TURN
@@ -266,6 +303,7 @@ impl Queue {
                 (false, false) => Duration::ZERO,
             };
             turn.due = Instant::now() + wait;
+            turn.gap = over && !failed;
             if !wait.is_zero() {
                 turn.began = None;
             }
@@ -302,11 +340,17 @@ fn answer(begun: &mut Vec<Write>, outcome: &Outcome) {
 
 /// Publishes the writes of `queue` to the namespace of `config` under one lease,
 /// group by group, and answers them, with those that come meanwhile until the
-/// turn of the process ends: after one group when it is to go to another namespace.
+/// turn of the process ends: after one group when it is to go to another namespace, or with
+/// `one_group`, when a step of maintenance is to come after each.
 /// When a publication fails, or another holds the lease, what is not published
 /// stays in `queue` and is tried again until its requests give up, unless only a
 /// newer release can publish it. The caller ends the turn.
-pub(crate) async fn direct(config: &Config, queue: &mut Queue, stop: &AtomicBool) -> Result<Tick> {
+pub(crate) async fn direct(
+    config: &Config,
+    queue: &mut Queue,
+    one_group: bool,
+    stop: &AtomicBool,
+) -> Result<Tick> {
     let name = &config.namespace.name;
     let asked = match queue.asked.remove(name) {
         Some(asked) => asked.take().await,
@@ -319,7 +363,7 @@ pub(crate) async fn direct(config: &Config, queue: &mut Queue, stop: &AtomicBool
         }
         return Ok(Tick {
             published: false,
-            maintenance: None,
+            maintenance: Due::default(),
         });
     }
     let (held, since) = match asked {
@@ -329,7 +373,8 @@ pub(crate) async fn direct(config: &Config, queue: &mut Queue, stop: &AtomicBool
             (Held::acquire(config).await, since)
         }
     };
-    let until = queue.begin(name, since);
+    let turn = queue.begin(name, since);
+    let until = if one_group { since } else { turn };
     let mut begun = Vec::new();
     let mut published = None;
     let result =
@@ -410,7 +455,7 @@ async fn publish_groups(
     }
     let mut tick = Tick {
         published: false,
-        maintenance: None,
+        maintenance: Due::default(),
     };
     while queue.first(&config.namespace.name).is_some() && !stop.load(Ordering::Acquire) {
         let head = lease.head().await?;
@@ -445,8 +490,7 @@ async fn publish_groups(
         }
     }
     if tick.published {
-        let (_, due) = served_receipt(config, &lease.head().await?).await?;
-        tick.maintenance = due.then(|| config.clone());
+        (_, tick.maintenance) = served_receipt(config, &lease.head().await?).await?;
     }
     Ok(tick)
 }
@@ -593,15 +637,16 @@ pub(crate) mod tests {
         }
     }
 
-    type Answer = oneshot::Receiver<std::result::Result<Applied, ApiError>>;
+    pub(crate) type Answer = oneshot::Receiver<std::result::Result<Applied, ApiError>>;
 
-    fn write(config: &Config, incarnation: &str) -> (Write, Answer) {
+    pub(crate) fn write(config: &Config, incarnation: &str) -> (Write, Answer) {
         let (reply, answer) = oneshot::channel();
         let write = Write {
             namespace: config.namespace.name.clone(),
             incarnation: incarnation.into(),
             envelope: envelope(config),
             taken: Arc::default(),
+            passed: false,
             reply,
         };
         (write, answer)
@@ -646,7 +691,7 @@ pub(crate) mod tests {
         assert!(writes.send(held).is_ok());
         let lease = crate::lease::LeaseGuard::acquire(config).await.unwrap();
         assert_eq!(
-            direct(config, &mut queue, &stop).await.err(),
+            direct(config, &mut queue, false, &stop).await.err(),
             Some(WriterError::CommitterBusy)
         );
         assert_eq!(lease.head().await.unwrap().content, None);
@@ -654,21 +699,21 @@ pub(crate) mod tests {
         assert!(answer.try_recv().is_err() && !queue.waiting[0].taken.load(Ordering::Acquire));
         // Its request gives up, and the lease is free.
         drop(answer);
-        let tick = direct(config, &mut queue, &stop).await.unwrap();
+        let tick = direct(config, &mut queue, false, &stop).await.unwrap();
         assert!(!tick.published && queue.waiting.is_empty());
 
         // A publication that fails leaves the write as it was: this namespace has
         // no identity.
         let (failing, mut answer) = write(config, &head.incarnation);
         assert!(writes.send(failing).is_ok());
-        assert!(direct(config, &mut queue, &stop).await.is_err());
+        assert!(direct(config, &mut queue, false, &stop).await.is_err());
         assert!(answer.try_recv().is_err() && !queue.waiting[0].taken.load(Ordering::Acquire));
 
         let refusal = async |incarnation: &str| {
             let (writes, mut queue) = Queue::new();
             let (write, answer) = write(config, incarnation);
             assert!(writes.send(write).is_ok());
-            let tick = direct(config, &mut queue, &stop).await;
+            let tick = direct(config, &mut queue, false, &stop).await;
             assert!(queue.waiting.is_empty() && !tick.is_ok_and(|tick| tick.published));
             let ApiError(status, code) = answer.await.unwrap().unwrap_err();
             (status, code)
@@ -705,7 +750,7 @@ pub(crate) mod tests {
         }
         let stop = AtomicBool::new(false);
         assert_eq!(
-            direct(&config, &mut queue, &stop).await.err(),
+            direct(&config, &mut queue, false, &stop).await.err(),
             Some(WriterError::NewerReleaseRequired)
         );
         for (mut answer, code) in answers
@@ -775,7 +820,7 @@ pub(crate) mod tests {
             }
         };
         let other = Held::acquire(&config).await.unwrap();
-        let busy = direct(&config, &mut queue, &stop).await.err();
+        let busy = direct(&config, &mut queue, false, &stop).await.err();
         assert_eq!(busy, Some(WriterError::CommitterBusy));
         queue.end(name, true);
         tokio::time::sleep(RETRY * 3).await;
@@ -793,14 +838,14 @@ pub(crate) mod tests {
         assert!(!free().await);
         // What waited gave up.
         drop(answer);
-        let tick = direct(&config, &mut queue, &stop).await.unwrap();
+        let tick = direct(&config, &mut queue, false, &stop).await.unwrap();
         assert!(!tick.published && queue.namespaces().is_empty() && free().await);
 
         // The committer stops meanwhile.
         let (waits, _answer) = write(&config, "");
         assert!(writes.send(waits).is_ok());
         let other = Held::acquire(&config).await.unwrap();
-        assert!(direct(&config, &mut queue, &stop).await.is_err());
+        assert!(direct(&config, &mut queue, false, &stop).await.is_err());
         // Passed over: others had the lease for a turn and more.
         tokio::time::sleep(TURN + 4 * GAP).await;
         other.release().await.unwrap();
@@ -865,7 +910,8 @@ pub(crate) mod tests {
         tokio::time::advance(TURN).await;
         queue.end(name, false);
         let ended = Instant::now();
-        assert!(!due(&mut queue));
+        // The gap is another process's, not that of this one's maintenance.
+        assert!(!due(&mut queue) && queue.waits());
         queue.ready().await;
         assert!(ended.elapsed() >= GAP && due(&mut queue));
         assert_eq!(queue.begin(name, Instant::now()), Instant::now() + TURN);
@@ -876,7 +922,7 @@ pub(crate) mod tests {
         assert_eq!(queue.begin(name, Instant::now()), Instant::now() + TURN);
         queue.end(name, true);
         let failed = Instant::now();
-        assert!(!due(&mut queue));
+        assert!(!due(&mut queue) && !queue.waits());
         queue.ready().await;
         assert!(failed.elapsed() >= RETRY && due(&mut queue));
         // It counts from when the lease was taken.

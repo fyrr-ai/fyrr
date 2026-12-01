@@ -48,6 +48,7 @@ use parse::{
     Patches, Payload, ROWS_EXCEEDED, ROWS_LEFT, Upsert, checked, checked_filter_writes,
     inferred_attributes,
 };
+pub(crate) use schema::schema_change_waits;
 use schema::{
     add_inferred, attribute_order, change_schema_waiting, changed_schema, columns_unchanged,
     resolve_namespace, same_namespace, writable_policy,

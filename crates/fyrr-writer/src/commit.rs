@@ -1,6 +1,7 @@
 //! Single-writer publication. The serving-head CAS is the sole visibility point.
 
 use crate::lease::LeaseGuard;
+use crate::maintenance::Due;
 use crate::prepare::{chunk_identity, put_immutable, store_params};
 use crate::{Result, WriterError};
 use futures::TryStreamExt;
@@ -32,7 +33,7 @@ mod namespace;
 mod publication;
 
 pub use copy::copy;
-pub(crate) use direct::{Queue, Write, direct};
+pub(crate) use direct::{GAP, Queue, TURN, Write, direct};
 pub(crate) use group::{
     Outcome, VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, change_schema,
     check_schema_change, commit_one, drop_attribute_indexes, part_before,
@@ -874,10 +875,8 @@ pub async fn receipt(config: &Config, envelope_id: &str) -> Result<CommitReceipt
 pub struct Tick {
     /// It took the lease and published, rather than finding nothing to commit.
     pub published: bool,
-    /// Set when the served version has work for `writer maintain`: the
-    /// configuration carrying the namespace's settings, as this tick judged
-    /// commits by, since maintenance fails on a configuration that differs.
-    pub maintenance: Option<Config>,
+    /// What maintenance the served version shows due.
+    pub(crate) maintenance: Due,
 }
 
 /// A service stops only between fully published groups, then releases its lease.
@@ -901,29 +900,29 @@ pub async fn commit_until_stopped(
         return Err(WriterError::ApiNamespaceHasSources);
     }
     if group::idle(config, &head, &policy).await? {
-        let (receipt, maintenance_due) = served_receipt(config, &head).await?;
+        let (receipt, maintenance) = served_receipt(config, &head).await?;
         let tick = Tick {
             published: false,
-            maintenance: maintenance_due.then(|| config.clone()),
+            maintenance,
         };
         return Ok((receipt, tick));
     }
-    let (receipt, maintenance_due) = crate::lease::LeaseGuard::with(config, |lease| async move {
+    let (receipt, maintenance) = crate::lease::LeaseGuard::with(config, |lease| async move {
         drain(config, stage_timings, &lease, stop, (head.policy, policy)).await
     })
     .await?;
     let tick = Tick {
         published: true,
-        maintenance: maintenance_due.then(|| config.clone()),
+        maintenance,
     };
     Ok((receipt, tick))
 }
 
-/// The receipt of the served publication, and whether that manifest, which
-/// the receipt reads anyway, shows maintenance due. It fails as a commit does
+/// The receipt of the served publication, and what maintenance that manifest, which
+/// the receipt reads anyway, shows due. It fails as a commit does
 /// when the configuration no longer matches the namespace that publication
 /// built.
-async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitReceipt, bool)> {
+async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitReceipt, Due)> {
     let (store, root) = namespace_store(config)?;
     let manifest = publication::rewritable_manifest(store.as_ref(), &root, head).await?;
     let Some(manifest) = manifest else {
@@ -932,7 +931,7 @@ async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitRe
             publication_id: None,
             envelope_ids: Vec::new(),
         };
-        return Ok((receipt, false));
+        return Ok((receipt, Due::default()));
     };
     let due = crate::maintenance::due(config, &manifest);
     let receipt = CommitReceipt {
@@ -987,7 +986,7 @@ async fn drain(
     lease: &LeaseGuard,
     stop: Option<&std::sync::atomic::AtomicBool>,
     (pointer, policy): (GenerationPointer, PolicyArtifact),
-) -> Result<(CommitReceipt, bool)> {
+) -> Result<(CommitReceipt, Due)> {
     let waiting = async |head: ServingHead| {
         let policy = (head.policy == pointer).then_some(&policy);
         pending_of(config, &head, policy, None).await

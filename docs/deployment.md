@@ -350,7 +350,7 @@ fyrr writer serve --jobs 4 --timeout 10m
 It syncs each source's kinds when their configured intervals are due, pulls
 the directory on its interval, and commits every
 `writer.commit.coalescing_timer` (60 s). `SIGINT` or `SIGTERM` stops the
-workers, finishes the current commit group or maintenance run and releases the
+workers, finishes the current commit group or maintenance turn and releases the
 lease. It also runs `fyrr writer maintain` when the served version needs it
 (too many index segments at once; fragments with deletions, or no maintenance
 for longer than the windows after which retired versions and applied envelopes

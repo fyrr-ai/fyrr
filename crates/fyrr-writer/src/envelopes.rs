@@ -317,7 +317,7 @@ pub(crate) async fn discard(
         return Ok(());
     }
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let kept = crate::maintenance::retained(config, &lease.head().await?).await?;
+    let kept = crate::maintenance::retained(config, &lease.head().await?, None).await?;
     let named: BTreeSet<_> = (kept.iter().flat_map(|manifest| &manifest.files))
         .map(|file| &file.path)
         .collect();
@@ -366,28 +366,18 @@ pub(crate) async fn discard(
 }
 
 /// Deletes the envelopes that are old and over. Returns how many, and the members
-/// objects that the log named, none when an envelope does not parse.
+/// objects that the rest of the log names, none when an envelope does not parse.
 pub(crate) async fn cleanup_held(
     config: &Config,
     lease: &crate::lease::LeaseGuard,
 ) -> Result<(usize, Option<BTreeSet<String>>)> {
-    crate::maintenance::verify_history(config, &lease.head().await?).await?;
     discard_purged(config, lease).await?;
     let head = lease.head().await?;
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
     let paths = crate::commit::envelope_paths(config).await?;
     let taken = crate::commit::taken(config, &head).await?;
     let (envelopes, unreadable) = crate::commit::read_envelopes(config, &paths).await?;
-    // The members objects they name; none when one of them does not parse.
-    let members: Option<BTreeSet<_>> = unreadable.is_empty().then(|| {
-        let payloads = envelopes.iter().map(|(_, envelope)| &envelope.payload);
-        payloads
-            .filter_map(|payload| match payload {
-                EnvelopePayload::Members(part) => Some(part.snapshot_object.clone()),
-                _ => None,
-            })
-            .collect()
-    });
+    let mut members = BTreeSet::new();
     let policy: fyrr_core::publication::PolicyArtifact =
         fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
     // The chains are walked as the committer walks them: what is on
@@ -447,9 +437,6 @@ pub(crate) async fn cleanup_held(
     }
     let mut retired = Vec::new();
     for (path, envelope, state) in envelopes {
-        if retired.len() as u64 >= fyrr_reader::storage::group_max_rows() {
-            break;
-        }
         let id = &envelope.envelope_id;
         let end = taken.watermark(&envelope.source_id, envelope.kind);
         let kept = match state {
@@ -459,9 +446,13 @@ pub(crate) async fn cleanup_held(
             None => end.is_some_and(|end| end.id == *id) || parts.contains(id),
         };
         if kept
+            || retired.len() as u64 >= fyrr_reader::storage::group_max_rows()
             || crate::maintenance::age(envelope.created_at)
                 .is_some_and(|age| age < MAX_ENVELOPE_AGE)
         {
+            if let EnvelopePayload::Members(part) = envelope.payload {
+                members.insert(part.snapshot_object);
+            }
             continue;
         }
         retired.push(path);
@@ -475,7 +466,7 @@ pub(crate) async fn cleanup_held(
     .await?
     .len();
     durability.finish().await?;
-    Ok((deleted, members))
+    Ok((deleted, unreadable.is_empty().then_some(members)))
 }
 
 #[cfg(test)]
