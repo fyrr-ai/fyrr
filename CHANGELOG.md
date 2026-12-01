@@ -17,6 +17,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   cleanup was incomplete no longer records its completion, and goes on. A missing
   attribute index is built first, in a publication of its own. See
   [maintenance and waiting writes](docs/operations.md#maintenance-and-waiting-writes).
+- A content or permissions sync reads no envelope of another source, where it read each
+  that waited. The first read of a kind of a source, and one whose cursor is lost, reads
+  the envelopes of that kind one at a time, and a permissions read that is refused with
+  `permission_cursor_lost` after a publication reads none.
 - A filtered dense search on one-bit codes rescores 1,200 stored vectors, not 300, when
   the filter leaves rows whose compressed distances are flat: those of a query whose own
   neighborhood it excludes. More of their nearest rows are found, and such a query reads up to
@@ -48,7 +52,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   a source deletes, with its envelopes, the data files of theirs that no kept version
   names. Cleanup keeps the envelope at the
   watermark of a source and kind, no complete read besides. A sync reads no envelope
-  that is taken, and a first read of a source none of another source twice.
+  that is taken.
   What an unreleased build left under `evidence/` stays until the namespace is
   deleted.
 - Lance 15.0.0 (from 14.0.3). The text score of a hit in a part

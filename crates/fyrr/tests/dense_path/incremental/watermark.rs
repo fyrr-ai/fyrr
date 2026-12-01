@@ -1178,17 +1178,16 @@ async fn incremental_cleanup_keeps_the_envelope_at_the_watermark_on_storage() {
     }
 }
 
-/// The first reads of a new source read no envelope that is taken, and none twice.
+/// The first reads of a new source read no envelope that is taken, and none of
+/// another source that waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_the_first_read_of_a_source_reads_what_waits_once_on_storage() {
+async fn incremental_the_first_read_of_a_source_reads_none_of_another_on_storage() {
     let (worker, commit, root) = all_kinds().await;
-    let taken = envelope_ids(&worker).await;
     for kind in KINDS {
         read(&worker, &root, 3, kind).await;
     }
-    let waits: BTreeSet<_> = envelope_ids(&worker).await;
-    let waits: BTreeSet<_> = waits.difference(&taken).cloned().collect();
+    let others = envelope_ids(&worker).await;
     add_source(&worker, "second");
     for kind in KINDS {
         let (counted, requests, _proxy) = observed(&worker);
@@ -1201,15 +1200,34 @@ async fn incremental_the_first_read_of_a_source_reads_what_waits_once_on_storage
                 .filter(|r| r.starts_with("GET ") && r.contains(&name));
             reads.count()
         };
-        for id in &taken {
+        for id in &others {
             assert_eq!(count(id), 0, "{kind:?}: {id}");
-        }
-        for id in &waits {
-            assert!(count(id) <= 1, "{kind:?}: {id} {}", count(id));
         }
     }
     publish(&commit);
     healthy(&commit);
+}
+
+/// A permissions read refused for its lost cursor before the first content reads one
+/// envelope, whatever the head took of its chain.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_lost_permissions_cursor_reads_what_waits_first_on_storage() {
+    let (worker, commit, root) = fixture_host(768, false);
+    drop_other_sources(&worker).await;
+    for epoch in 1..=3 {
+        read(&worker, &root, epoch, SyncKind::Permissions).await;
+    }
+    expire_all(&commit).await;
+    publish(&commit);
+    read(&worker, &root, 4, SyncKind::Permissions).await;
+    lose_cursor(&worker, SyncKind::Permissions).await;
+    let (counted, requests, _proxy) = observed(&worker);
+    let refused = sync(&counted, SyncKind::Permissions);
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("permission_cursor_lost"));
+    let mut reads = requests.lock().unwrap().clone();
+    reads.retain(|r| r.starts_with("GET ") && r.contains("/envelopes/env-"));
+    assert_eq!(reads.len(), 1, "{reads:?}");
 }
 
 /// A manifest of the build before, which still names its receipt sets, is read as any

@@ -1569,6 +1569,156 @@ async fn a_sync_worker_reads_no_more_manifests_as_the_history_grows() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Listings of the envelope log, and reads of an envelope, of the first read of a
+/// source among 128 waiting envelopes of others: its check and its preparation list
+/// once each and read only envelopes of the source, the check those of its kind, twice
+/// for a lost cursor, and the preparation those that wait. A permissions read that is refused because its
+/// cursor is lost reads at most one of them, and after a publication neither lists
+/// nor reads the log.
+const FIRST_READS: [(&str, [usize; 2]); 6] = [
+    ("content, nothing of its own in the log", [2, 0]),
+    ("permissions, three content envelopes wait", [2, 3]),
+    ("permissions, its cursor lost before a publication", [1, 1]),
+    ("content, its cursor lost, three of six wait", [3, 15]),
+    ("permissions, its cursor lost after a publication", [0, 0]),
+    ("three kinds in one command, four envelopes wait", [3, 4]),
+];
+
+#[tokio::test]
+#[ignore = "real worker and local storage; scripts/ci"]
+async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
+    let setup = setup_sized(Backend::Local, 8);
+    let (worker, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let template = incremental::envelopes(&worker).await.swap_remove(0).1;
+    let others = (0..128).map(|n| {
+        let mut envelope = template.clone();
+        envelope.source_id = "other".into();
+        envelope.sequence = n + 1;
+        envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
+            &envelope.namespace,
+            &envelope.source_id,
+            envelope.kind,
+            envelope.sequence,
+            envelope.rejection_generation,
+            envelope.cursor.start.as_deref(),
+            envelope.lease_generation,
+        );
+        let path = ns.clone().join("envelopes");
+        let path = path.join(format!("{}.json", envelope.envelope_id));
+        (path, write_contract(&envelope))
+    });
+    fyrr_reader::storage::test_store::seed_local_fixture(&loaded.config, others.collect()).unwrap();
+
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
+    let observed = corrections::proxied(&worker, &proxy);
+    let mut found = Vec::new();
+    // `error` is what refuses the read.
+    let mut sync = |kinds: &[&str], error: Option<&str>| {
+        let mark = seen.len();
+        let output = coordination::worker_command(&observed)
+            .args(["writer", "sync", "incremental"])
+            .args(kinds.iter().flat_map(|kind| ["--kind", kind]))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            error.is_none(),
+            "{}",
+            report(&output)
+        );
+        if let Some(error) = error {
+            assert!(report(&output).contains(error), "{}", report(&output));
+        }
+        let requests = seen.all(mark);
+        let count = |part: &str| requests.iter().filter(|r| r.starts_with(part)).count();
+        found.push([count("LIST envelopes"), count("GET envelopes/")]);
+    };
+    let content = |epoch: u64| {
+        let text = format!("fixture document {epoch}");
+        let content = json!([[incremental::doc("a", &format!("r{epoch}"), &text)]]);
+        incremental::input(&root, json!({"epoch":epoch,"content":content}));
+    };
+    let permissions = |epoch: u64| {
+        let readers = if epoch.is_multiple_of(2) {
+            "grp:even"
+        } else {
+            "grp:odd"
+        };
+        let root_rights = json!({"id":"a","revision":format!("p{epoch}"),"readers":[readers]});
+        incremental::input(&root, json!({"epoch":epoch,"permissions":[[root_rights]]}));
+    };
+    let plain = |kind| coordination::worker_sync(&worker, &["incremental", "--kind", kind]);
+    let cursor = |kind| {
+        ns.clone()
+            .join("cursors")
+            .join(format!("incremental-{kind}.json"))
+    };
+    let lost = async |kind| {
+        let bytes = store
+            .get(&cursor(kind))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        store.delete(&cursor(kind)).await.unwrap();
+        bytes
+    };
+
+    content(1);
+    sync(&["content"], None);
+    for epoch in [2, 3] {
+        content(epoch);
+        plain("content");
+    }
+    permissions(4);
+    sync(&["permissions"], None);
+    for epoch in [5, 6] {
+        permissions(epoch);
+        plain("permissions");
+    }
+    let kept = lost("permissions").await;
+    sync(&["permissions"], Some("permission_cursor_lost"));
+    store
+        .put(&cursor("permissions"), kept.into())
+        .await
+        .unwrap();
+    incremental::publish(&commit);
+    for epoch in [7, 8, 9] {
+        content(epoch);
+        plain("content");
+    }
+    // A content envelope of the publication is in the log, too.
+    lost("content").await;
+    content(10);
+    sync(&["content"], None);
+    let kept = lost("permissions").await;
+    sync(&["permissions"], Some("permission_cursor_lost"));
+    store
+        .put(&cursor("permissions"), kept.into())
+        .await
+        .unwrap();
+    incremental::input(&root, json!({"epoch":10}));
+    sync(&["content", "permissions", "members"], None);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        found,
+        FIRST_READS.map(|(_, budget)| budget),
+        "[listings, reads] of {:?}",
+        FIRST_READS.map(|(read, _)| read)
+    );
+    incremental::publish(&commit);
+    let rows = incremental::rows(&worker).await;
+    let revisions = fyrr_writer::apply::strings(&rows, "source_revision").unwrap();
+    assert_eq!(revisions.value(0), "r10");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A permissions read whose batches change nothing writes the cursor three times: to
 /// take its lease, with the end of the read, and to give the lease back.
 #[tokio::test]

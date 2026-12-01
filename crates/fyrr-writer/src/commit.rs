@@ -594,6 +594,8 @@ pub(crate) struct ChainLog {
     pub(crate) rejection_generation: u32,
 }
 
+/// Reads the envelopes of the chain in the log one at a time, those that wait first. A
+/// permissions chain that is left is read no further: it makes no new cursor.
 pub(crate) async fn chain_log(config: &Config, source: &str, kind: SyncKind) -> Result<ChainLog> {
     let mut log = ChainLog {
         left: false,
@@ -605,11 +607,14 @@ pub(crate) async fn chain_log(config: &Config, source: &str, kind: SyncKind) -> 
     let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
         return Ok(log);
     };
-    let mut paths = envelope_paths(config).await?;
     let taken = taken(config, &head).await?;
     log.watermark = taken.watermark(source, kind).cloned();
     // Before the first content nothing was applied: what was refused is read again.
     log.left = log.watermark.is_some() && head.content.is_some();
+    let lost = |log: &ChainLog| kind == SyncKind::Permissions && log.left;
+    if lost(&log) {
+        return Ok(log);
+    }
     for at in (log.watermark.iter().map(|end| &end.id))
         .chain(&taken.open_rejections)
         .filter_map(|id| chain_position(id))
@@ -618,21 +623,24 @@ pub(crate) async fn chain_log(config: &Config, source: &str, kind: SyncKind) -> 
         log.sequence = log.sequence.max(at.sequence);
         log.rejection_generation = log.rejection_generation.max(at.rejection_generation);
     }
+    let mut paths = envelope_paths(config).await?;
     paths.retain(|path| {
         let at = envelope_id_of(path).and_then(chain_position);
         at.is_some_and(|at| (at.source_id, at.kind) == (source, kind))
     });
-    let (read, unreadable) = read_envelopes(config, &paths).await?;
-    // One of this chain's that does not parse may be of a generation a new cursor
-    // must exceed.
-    if !unreadable.is_empty() {
-        return Err(WriterError::PublicationInvalid);
-    }
-    for (_, envelope) in read {
+    paths.sort_by_key(|path| envelope_id_of(path).is_some_and(|id| taken.contains(id)));
+    for path in paths {
+        // One of this chain's that does not parse may be of a generation a new cursor
+        // must exceed.
+        let (mut read, _) = read_envelopes(config, &[path]).await?;
+        let (_, envelope) = read.pop().ok_or(WriterError::PublicationInvalid)?;
         log.generation = log.generation.max(envelope.lease_generation);
         log.sequence = log.sequence.max(envelope.sequence);
         log.rejection_generation = log.rejection_generation.max(envelope.rejection_generation);
         log.left |= envelope.lease_generation > 0 && !taken.contains(&envelope.envelope_id);
+        if lost(&log) {
+            break;
+        }
     }
     Ok(log)
 }
