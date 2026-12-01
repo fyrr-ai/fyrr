@@ -62,6 +62,9 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
         cache: template.admission_cache.clone(),
         budget: template.preparation_budget.clone(),
     };
+    let overtaken = template.head_cache.past(template.manifest.sequence);
+    // A newer publication met by the open may have revoked rows of this one.
+    let first_check = overtaken.then_some(Duration::from_secs(1));
     let template = Some(template);
     let (reload, control) = mpsc::channel::<oneshot::Sender<Result<Value>>>(1);
     std::thread::spawn(move || {
@@ -87,7 +90,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 .as_duration()
                 .min(Duration::from_secs(30));
             let started = Instant::now();
-            let next_check = started + interval;
+            let next_check = started + first_check.map_or(interval, |d| d.min(interval));
             let warm_cancel = CancellationToken::new();
             let next_warm = Instant::now();
             let warm_loss = if template
@@ -553,8 +556,8 @@ impl Scheduler {
         let outdated = self.stalled.is_some_and(|at| self.check_started < at);
         // A check from before the request that woke the namespace likewise.
         let early = self.woke.is_some_and(|at| self.check_started < at);
-        // A check that lost to a newer head, or that started before a strong
-        // read arrived, leaves that read waiting for the next one.
+        // A check whose namespace was replaced meanwhile, or that started before
+        // a strong read arrived, leaves that read waiting for the next one.
         let superseded = matches!(prepared, Ok(Err(PreparationSuperseded)));
         let behind = self
             .pending
@@ -579,6 +582,10 @@ impl Scheduler {
                 self.idle = workers;
                 let reader = self.template.insert(new);
                 self.context.adopt(reader);
+                // A newer publication that this preparation met may have revoked its rows.
+                if reader.head_cache.past(reader.manifest.sequence) {
+                    self.next_check = self.next_check.min(Instant::now() + Duration::from_secs(1));
+                }
                 self.handover = false;
                 *self.served.write().await = reader.readiness_state();
                 log_refresh("ready", reader.manifest.sequence);

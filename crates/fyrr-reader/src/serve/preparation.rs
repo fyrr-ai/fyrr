@@ -199,14 +199,6 @@ pub(super) fn prepare_version(
             for _ in 0..crate::generation::PreparationReservation::worker_count(config) {
                 workers.push_back(prepared.worker().await?);
             }
-            let latest = context.head_cache.read_fresh(store.as_ref(), &root).await?;
-            if latest
-                .content
-                .as_ref()
-                .is_none_or(|p| p.publication_id != prepared.manifest.publication_id)
-            {
-                return Err(PreparationSuperseded);
-            }
             Ok(Some((prepared, workers)))
         };
         tokio::time::timeout(MAX_PREPARATION, preparation)

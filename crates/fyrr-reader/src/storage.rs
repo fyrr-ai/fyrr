@@ -88,6 +88,12 @@ impl HeadCache {
     pub(crate) fn new(config: &Config) -> Self {
         Self::for_file(config, "head.json")
     }
+    /// Whether the held head names a later publication than `sequence`.
+    pub(crate) fn past(&self, sequence: u64) -> bool {
+        let state = crate::sync::lock(&self.state);
+        let live = state.held.as_ref().and_then(|h| h.head.content.as_ref());
+        live.is_some_and(|live| live.sequence > sequence)
+    }
     /// A zero age reads the head for every check; only test suites ask for it.
     #[cfg(test)]
     pub(crate) fn with_interval(max_age: std::time::Duration) -> Self {

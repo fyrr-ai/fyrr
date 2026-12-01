@@ -220,6 +220,23 @@ impl PreparedReader {
         if reader.config.reader.http.is_none() {
             reader.rebuild_admission().await?;
         }
+        // The dataset is opened by URI and version, which a namespace created
+        // again in its place reuses: its rows are never served under the policy
+        // of the namespace it replaced. A newer publication of the same namespace
+        // is for the next version check; the requests check their grants against
+        // the head read here.
+        let latest = reader
+            .head_cache
+            .read_fresh(reader.control_store.as_ref(), &reader.control_root)
+            .await?;
+        if !Self::same_lineage(
+            &latest,
+            &reader.manifest.publication_id,
+            reader.manifest.sequence,
+            &reader.manifest.incarnation,
+        ) {
+            return Err(PreparationSuperseded);
+        }
         reader
             .mirror
             .evict_unpinned()

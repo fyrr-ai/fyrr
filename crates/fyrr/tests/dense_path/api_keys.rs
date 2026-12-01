@@ -1135,6 +1135,157 @@ async fn an_idle_namespace_answers_from_a_head_read_after_its_request() {
     reader.stop().await;
 }
 
+/// A namespace replaced while its first request opens it is refused, and the
+/// next request opens the one that replaced it: no row of it is served under
+/// the policy of the first.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real writer, HTTP reader executable and local storage; scripts/ci"]
+async fn a_namespace_replaced_during_its_first_open_is_not_served_under_the_old_policy() {
+    let mut deployment = Deployment::new().await;
+    deployment.without_directory();
+    let key = |readers| Key::new("nm-open-p4z", "FYRR_TEST_API_KEY_OPEN", 66, readers);
+    let (old, new) = (key("usr:u1"), key("usr:u2"));
+    let published = deployment.publish(&[&old], &[&old], "");
+    assert!(published.status.success(), "{}", report(&published));
+    let name = deployment.sibling("open", &[&old]);
+    let sibling = deployment.root.join("open.toml");
+    let first = super::coordination::publication(&sibling).await.1;
+
+    let (gate, hook) = super::mirror_identity::held_open(&name);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (endpoint, proxy) =
+        super::corrections::proxy_at_boundary("local-storage".into(), stop, hook);
+    let observed = deployment.root.join("observed.toml");
+    std::fs::write(
+        &observed,
+        std::fs::read_to_string(deployment.shipped())
+            .unwrap()
+            .replace("local-storage", &endpoint),
+    )
+    .unwrap();
+    let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
+    let opening = tokio::spawn(
+        reader
+            .client
+            .post(format!("{}/v1/namespaces/{name}/query", reader.base))
+            .bearer_auth(&old.secret)
+            .json(&json!({"query":"fixture query","deadline_ms":120_000}))
+            .timeout(Duration::from_secs(120))
+            .send(),
+    );
+    gate.entered();
+    let deleted = writer(&super::namespace_delete::quick_lease(&sibling), &[&old])
+        .args(["writer", "namespace", "delete", "--delete-data", &name])
+        .output()
+        .unwrap();
+    assert!(deleted.status.success(), "{}", report(&deleted));
+    assert_eq!(deployment.sibling("open", &[&new]), name);
+    let second = super::coordination::publication(&sibling).await.1;
+    assert_eq!(second.lance_version, first.lance_version);
+    assert_ne!(second.incarnation, first.incarnation);
+    gate.release();
+
+    let refused = opening.await.unwrap().unwrap();
+    assert_eq!(refused.status().as_u16(), 503);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    assert_eq!(
+        refused.json::<Value>().await.unwrap(),
+        json!({"error":"authorization_unavailable"})
+    );
+    let (status, body) = path_query(&reader, &new.secret, &name).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits_of(&body), [deployment.doc(2)]);
+    assert_eq!(body["metadata"]["publication_id"], second.publication_id);
+    reader.stop().await;
+    drop(gate);
+    drop(proxy);
+}
+
+/// A reload that a newer publication overtakes serves the one it prepared, and
+/// the requests after it check their grants against the head the reload read
+/// last: a row that the newer one revokes is not served until the next check.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real writer, HTTP reader executable and local storage; scripts/ci"]
+async fn a_revocation_that_overtakes_a_reload_binds_the_request_after_it() {
+    let mut deployment = Deployment::new().await;
+    deployment.without_directory();
+    let key = Key::new("nm-over-p4z", "FYRR_TEST_API_KEY_OVER", 67, "usr:u1");
+    let published = deployment.publish(&[&key], &[&key], "");
+    assert!(published.status.success(), "{}", report(&published));
+    let first = super::coordination::publication(&deployment.worker).await.1;
+    let deliver = |kind: &str, delivered: Value| {
+        super::incremental::input(&deployment.root, delivered);
+        super::coordination::worker_sync(&deployment.worker, &["incremental", "--kind", kind]);
+        let committed = writer(&deployment.commit, &[&key])
+            .args(["writer", "commit"])
+            .output()
+            .unwrap();
+        assert!(committed.status.success(), "{}", report(&committed));
+    };
+
+    let (gate, hook) = super::mirror_identity::held_head(first.sequence + 1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (endpoint, proxy) =
+        super::corrections::proxy_at_boundary("local-storage".into(), stop, hook);
+    let observed = deployment.root.join("observed.toml");
+    std::fs::write(
+        &observed,
+        std::fs::read_to_string(deployment.shipped())
+            .unwrap()
+            .replace("local-storage", &endpoint),
+    )
+    .unwrap();
+    let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
+    let (status, body) = path_query(&reader, &key.secret, &deployment.namespace).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits_of(&body), [deployment.doc(1)]);
+
+    let mut changed = super::incremental::doc(&deployment.doc(3), "r2", "fixture document 3");
+    changed["readers"] = json!(["usr:u3"]);
+    deliver("content", json!({"epoch":2,"content":[[changed]]}));
+    let reload = tokio::spawn(
+        reader
+            .client
+            .post(format!("{}/admin/refresh", reader.base))
+            .bearer_auth("owned-http-operator-canary")
+            .timeout(Duration::from_secs(120))
+            .send(),
+    );
+    gate.entered();
+    deliver(
+        "permissions",
+        json!({"epoch":3,"permissions":[[{"id":deployment.doc(1),"revision":"p2","readers":["usr:u3"]}]]}),
+    );
+    gate.release();
+    let reloaded = reload.await.unwrap().unwrap();
+    assert_eq!(reloaded.status().as_u16(), 200);
+    let (status, body) = path_query(&reader, &key.secret, &deployment.namespace).await;
+    // Refused, or answered from the newer publication once a check took it.
+    assert!(
+        matches!(status, 200 | 503) && hits_of(&body).is_empty(),
+        "answered {status} {body}"
+    );
+    // That check does not wait for the periodic one, which is up to 30 s away.
+    let newest = super::coordination::publication(&deployment.worker).await.1;
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let (status, body) = path_query(&reader, &key.secret, &deployment.namespace).await;
+        assert!(hits_of(&body).is_empty(), "answered {status} {body}");
+        if status == 200 {
+            assert_eq!(body["metadata"]["publication_id"], newest.publication_id);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still {status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    reader.stop().await;
+    drop(gate);
+    drop(proxy);
+}
+
 /// A field of the last line the reader reported about its memory envelope.
 fn accounting(log: &str, field: &str) -> u64 {
     log.lines()
