@@ -1100,34 +1100,7 @@ async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -
         }
         let root = apply::strings(&rows, "root_id")?.value(0).to_owned();
         let filter = apply::keys_filter(&source.id, std::slice::from_ref(&root));
-        let rows = dataset
-            .scan()
-            .filter(&filter)
-            .map_err(|_| WriterError::ChangedRowsInvalid)?
-            .try_into_batch()
-            .await
-            .map_err(|_| WriterError::ChangedRowScanFailed)?;
-        let mut readable = Vec::new();
-        if source.permissions != fyrr_core::config::PermissionsMode::Fixed {
-            for row in 0..rows.num_rows() {
-                if !apply::tokens(&rows, row)?.is_empty() {
-                    readable.push(rows.slice(row, 1));
-                }
-            }
-        }
-        if readable.is_empty() {
-            let mut state = apply::state(&rows, 0)?;
-            state.content_purged = true;
-            readable.push(apply::marker_row(
-                config.embedding.dimensions,
-                config.namespace.settings.dense_element,
-                &source.id,
-                &root,
-                &state,
-            )?);
-        }
-        // A partial section revoke retains admitted chunks and their canonical state.
-        let output = apply::write_rows(config, readable).await?;
+        let output = purged(config, &dataset, source, &root).await?;
         let mut work = lineage(lease, head);
         commit::apply_staged(config, &mut dataset, lease, &mut work, vec![filter], output).await?;
         let before = dataset.version().version;
@@ -1153,6 +1126,56 @@ async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -
         return Ok(true);
     }
     Ok(false)
+}
+
+/// What is left of the document `root`: its readable rows, written in steps, or its
+/// state marker.
+async fn purged(
+    config: &Config,
+    dataset: &Dataset,
+    source: &fyrr_core::config::SourceConfig,
+    root: &String,
+) -> Result<Vec<serde_json::Value>> {
+    let mut scan = dataset.scan();
+    scan.filter(&apply::keys_filter(&source.id, std::slice::from_ref(root)))
+        .map_err(|_| WriterError::ChangedRowsInvalid)?;
+    let mut stream = apply::in_steps(&mut scan)
+        .try_into_stream()
+        .await
+        .map_err(|_| WriterError::ChangedRowScanFailed)?;
+    let mut steps = apply::Steps::default();
+    let (mut state, mut readable) = (None, false);
+    while let Some(rows) = stream
+        .try_next()
+        .await
+        .map_err(|_| WriterError::ChangedRowScanFailed)?
+    {
+        for row in 0..rows.num_rows() {
+            if state.is_none() {
+                state = Some(apply::state(&rows, row)?);
+            }
+            // A partial section revoke retains admitted chunks and their canonical state.
+            if source.permissions != fyrr_core::config::PermissionsMode::Fixed
+                && !apply::tokens(&rows, row)?.is_empty()
+            {
+                readable = true;
+                steps.push(config, rows.slice(row, 1)).await?;
+            }
+        }
+    }
+    if !readable {
+        let mut state = state.ok_or(WriterError::ChangedRowsInvalid)?;
+        state.content_purged = true;
+        let marker = apply::marker_row(
+            config.embedding.dimensions,
+            config.namespace.settings.dense_element,
+            &source.id,
+            root,
+            &state,
+        )?;
+        steps.push(config, marker).await?;
+    }
+    steps.finish(config).await
 }
 
 /// Keep the publication window and, independently, the grace after retirement.
@@ -1905,6 +1928,77 @@ pub(crate) async fn purge_warnings(
     } else {
         Vec::new()
     })
+}
+
+#[cfg(test)]
+mod purge_tests {
+    use super::*;
+    use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, StringArray};
+    use std::sync::Arc;
+
+    /// A purge keeps the readable rows of every step that it reads of a document, and
+    /// its marker when no row of any is readable.
+    #[tokio::test]
+    async fn a_purge_reads_every_step_of_a_document() {
+        let directory = crate::repo()
+            .join("target")
+            .canonicalize()
+            .unwrap()
+            .join(format!("purge-steps-{}", std::process::id()));
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='purge'\n[storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [[sources]]\nid='one'\ntype='test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\n",
+            directory.display()
+        ))
+        .unwrap()
+        .config;
+        let count = 2 * apply::STEP_ROWS + 1;
+        // Of three steps all rows but the first are readable, the last alone, or none.
+        for (readable, kept) in [(1..count, count - 1), (count - 1..count, 1), (0..0, 1)] {
+            std::fs::remove_dir_all(&directory).ok();
+            let rows: Vec<_> = (0..count)
+                .map(|n| {
+                    let (dimensions, element) = (
+                        config.embedding.dimensions,
+                        config.namespace.settings.dense_element,
+                    );
+                    let state = apply::DocumentState::default();
+                    let row = apply::marker_row(dimensions, element, "one", "root", &state);
+                    let row = row.unwrap();
+                    let readers: Vec<String> = match readable.contains(&n) {
+                        true => vec!["tok:a".into()],
+                        false => Vec::new(),
+                    };
+                    let readers = prepare::string_lists(std::iter::once(&readers[..]));
+                    let set: [(&str, ArrayRef); 2] = [
+                        ("source_id", Arc::new(StringArray::from(vec!["one"]))),
+                        ("readers", Arc::new(readers)),
+                    ];
+                    let mut columns = row.columns().to_vec();
+                    for (name, column) in set {
+                        columns[row.schema().index_of(name).unwrap()] = column;
+                    }
+                    RecordBatch::try_new(row.schema(), columns).unwrap()
+                })
+                .collect();
+            let schema = rows[0].schema();
+            let rows = arrow_select::concat::concat_batches(&schema, &rows).unwrap();
+            let rows = RecordBatchIterator::new([Ok(rows)], schema);
+            let dataset = Dataset::write(rows, directory.join("read").to_str().unwrap(), None)
+                .await
+                .unwrap();
+            let left = purged(&config, &dataset, &config.sources[0], &"root".into())
+                .await
+                .unwrap();
+            let rows: u64 = (left.iter())
+                .map(|f| f["physical_rows"].as_u64().unwrap())
+                .sum();
+            assert_eq!(rows, kept as u64, "{readable:?}");
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }
 
 #[cfg(test)]

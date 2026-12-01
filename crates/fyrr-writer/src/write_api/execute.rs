@@ -73,8 +73,9 @@ fn changes(
         changes.push(change);
     }
     changes.extend(deletes.into_iter().map(|id| change(ChangeOp::Delete, id)));
+    let source = api_source();
     for change in &changes {
-        match crate::prepare::quarantine_reason(config, change) {
+        match crate::prepare::quarantine_reason(config, &source, change) {
             None => {}
             Some("document_oversized") => return Err(ApiError(413, "document_too_large")),
             Some(_) => return Err(ApiError(400, "document_invalid")),
@@ -103,7 +104,7 @@ fn changes(
         })
     }));
     changes.extend(filter_writes.map(|writes| ContentChange::Where(Box::new(writes))));
-    crate::prepare::check_atomic(config, &changes, attributes)?;
+    crate::prepare::check_atomic(config, &source, &changes, attributes)?;
     Ok(changes)
 }
 

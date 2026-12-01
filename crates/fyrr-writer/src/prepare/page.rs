@@ -105,7 +105,7 @@ pub(super) async fn stage(
             ContentChange::Present(_) | ContentChange::Where(_) => None,
         })
         .filter(|change| {
-            change.op == ChangeOp::Upsert && quarantine_reason(config, change).is_none()
+            change.op == ChangeOp::Upsert && quarantine_reason(config, source, change).is_none()
         })
         .flat_map(|change| change.sections.iter())
         .filter(|section| section.vector.is_none())
@@ -278,7 +278,7 @@ impl PageRows {
                 return Ok(());
             }
         };
-        if let Some(reason) = quarantine_reason(config, &change) {
+        if let Some(reason) = quarantine_reason(config, page.source, &change) {
             self.quarantined.push(QuarantineEntry {
                 root_digest: digest(change.root_id.as_bytes()),
                 revision_digest: digest(change.source_revision.as_deref().unwrap_or("").as_bytes()),
