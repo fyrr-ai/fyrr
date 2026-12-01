@@ -44,7 +44,7 @@ tokio = { version = "1.53", default-features = false, features = ["rt-multi-thre
 toml = { version = "1.2.1", default-features = false, features = ["parse", "display", "serde", "std"] }
 # Validates golden fixtures (dev) and, in the writer, source settings against
 # connector providers' config schemas.
-jsonschema = { version = "0.61.2", default-features = false }
+jsonschema = { version = "0.63.2", default-features = false }
 futures = { version = "0.3", default-features = false, features = ["std"] }
 # Already in the graph through Lance; used for deterministic IDs and digests.
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
@@ -75,7 +75,7 @@ axum = { version = "=0.8.9", default-features = false, features = ["http1", "tok
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
 hyper = { version = "=1.13.0", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "service"] }
-rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "=3.12.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["aws_lc_rs"] }
 tokio-util = { version = "=0.7.20", default-features = false, features = ["codec", "rt"] }
 ring = { version = "=0.17.14", default-features = false, features = ["std", "alloc"] }
