@@ -705,7 +705,7 @@ async fn turn_held(
     if !turn.one_step && !run.verified {
         // Before anything is recovered or deleted.
         run.verified = verify_history(config, &began, run, turn).await?;
-        if !run.verified {
+        if !run.verified || turn.waited_for() {
             return Ok(Outcome::GoesOn);
         }
     }

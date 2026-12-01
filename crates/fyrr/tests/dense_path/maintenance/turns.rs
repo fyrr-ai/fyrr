@@ -907,7 +907,9 @@ async fn maintenance_bounds_two_busy_namespaces_on_storage() {
             most_fragments = most_fragments.max(data);
         }
         let round = rounds.into_values().max().unwrap();
-        let steps = configs.len() * (indexes + 1);
+        // A merge for each index and the joins of up to 3 * 128 fragments, the last of which finds
+        // none: a round of both comes before each.
+        let steps = configs.len() * (indexes + 4);
         assert!(
             most_segments <= 64 + round + steps,
             "{most_segments} segments, {round}"
@@ -1129,4 +1131,65 @@ async fn maintenance_of_a_replaced_namespace_has_its_own_age_on_storage() {
     let found = initial.sequence;
     assert_eq!(rows(found + 1).await, initial.stats.rows);
     assert_eq!(rows(found + 2).await, initial.stats.rows + 1);
+}
+
+/// A write that waits while a turn reads the last manifest of the history is published before the
+/// first step, also when that turn read no other one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_lets_a_write_pass_at_the_end_of_the_history_on_storage() {
+    let fixture = Fixture::new().await;
+    let oldest = history(&fixture.config).await[0].publication_id.clone();
+    let first = fixture.pending;
+    let held: Arc<[AtomicBool; 2]> = Arc::default();
+    let go: Arc<[AtomicBool; 2]> = Arc::default();
+    let watch = {
+        let (held, go) = (held.clone(), go.clone());
+        Watch::also(u64::MAX, move |watch, request| {
+            if !request.starts_with("GET ") || !request.contains(&oldest) {
+                return;
+            }
+            let served = watch.served(NAMESPACE);
+            for (turn, sequence) in [first, first + 1].into_iter().enumerate() {
+                if served == sequence && !held[turn].swap(true, Ordering::SeqCst) {
+                    until(&go[turn]);
+                }
+            }
+        })
+    };
+    let (_guard, writer) = fixture.serve(&watch).await;
+    post(&writer, &row("w0")).await;
+    reached(&held[0]).await;
+    let mut turn = 0;
+    loop {
+        let before = publication(&fixture.config).await.1;
+        let data = objects(&fixture.config, "dataset.lance/data").len();
+        let body = row(&format!("turn-{turn}"));
+        tokio::join!(post(&writer, &body), async {
+            enqueued(&writer, &fixture.config, data, 1).await;
+            go[turn].store(true, Ordering::SeqCst);
+        });
+        let next = fixture.publication(before.sequence + 1).await;
+        assert_eq!(next.stats.rows, before.stats.rows + 1, "turn {turn}");
+        turn += 1;
+        // Once the walk is at its end, no turn reads the history again.
+        if turn == held.len() || !read_again(&held[turn], &fixture).await {
+            break;
+        }
+    }
+    fixture.completed().await;
+}
+
+/// Whether the manifest is read again before the run completes.
+async fn read_again(held: &AtomicBool, fixture: &Fixture) -> bool {
+    let began = Instant::now();
+    while !held.load(Ordering::SeqCst) {
+        let manifest = publication(&fixture.config).await.1;
+        if manifest.maintenance_completed_at.is_some() {
+            return false;
+        }
+        assert!(began.elapsed() < LIMIT, "{}", fixture.log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
 }

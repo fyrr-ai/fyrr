@@ -150,10 +150,11 @@ builds the attribute indexes that are missing or have another analyzer, merges
 crowded indexes, compacts, merges the other indexes and cleans up, and its
 last publication records the completion (`maintenance_completed_at` of the
 manifest). A run whose version cleanup left something records none and goes
-on. While writes follow each other without a pause, only a step of the first
-merges, or a join they made possible, comes after a round of them; the rest
-waits for a pause, for `writer.commit.coalescing_timer`, or until the run is
-late.
+on. While writes follow each other without a pause, only one step comes after
+a round of them: an index build, the merge of a crowded index, or a join that
+those merges made possible. The rest waits for a pause, for a
+`writer.commit.coalescing_timer` that finds no write waiting, or until the run
+is late.
 
 A write that `writer serve` can publish waits behind at most one maintenance
 step of its namespace: the one in progress, or one that starts after a round
@@ -162,13 +163,21 @@ exceptions: a run that is late (due for an hour) works `step_max_duration`
 first, and a namespace maintained by another process or an admin command keeps
 its lease until that ends.
 
-Index and compaction steps are sized to `step_max_duration`; other parts (the
-last publication, history, cleanup passes, staging, retention) are not bounded
-by it.
+Steps of the vector indexes and of compaction are sized to
+`step_max_duration`, but a fragment is rewritten or encoded whole. A merge of
+any other index, the full-text ones included, is one step over all its
+segments, and the purge of a document root is one step; both end without a
+result after `step_max_duration`. Not bounded by it: building attribute
+indexes, for the first time or for another analyzer, which is one step over
+the whole table for all of them together; training a vector model once it
+runs; permission changes that are published at a boundary and the recovery at
+the start of a turn; and, each as a whole, the last publication, history,
+cleanup passes, staging and retention.
 
 Segments and fragments are bounded while two neighboring fragments fit one
-step. No bound is given on when deleted content leaves storage. A late run goes
-first; a process that stops, or whose steps fail, defers it.
+step and the merges of the indexes end in one. No bound is given on when
+deleted content leaves storage. A late run goes first; a process that stops,
+or whose steps fail, defers it.
 
 ### Working space
 
