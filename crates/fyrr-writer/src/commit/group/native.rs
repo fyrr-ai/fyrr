@@ -90,17 +90,36 @@ impl<'a> ContentWork<'a> {
                 created = true;
             }
             if let Some(ds) = &mut self.dataset {
-                for envelope in group {
-                    let (keys, fragments, narrowed) = crate::apply::content(
-                        config,
-                        ds,
-                        envelope,
-                        sequence,
-                        rejected,
-                        &mut self.written,
-                    )
-                    .await?;
-                    self.acl_changed |= narrowed;
+                // No two connector envelopes of a group name one root: each is applied to
+                // what the group found, and the group is one change of the dataset. A
+                // write of the API may depend on those before it.
+                let api = config.namespace.settings.write_api.is_some();
+                for step in group.chunks(if api { 1 } else { group.len() }) {
+                    let mut roots = BTreeMap::<&str, Vec<String>>::new();
+                    let mut fragments = Vec::new();
+                    for envelope in step {
+                        lease.head().await?;
+                        let (changed, rows, narrowed) = crate::apply::content(
+                            config,
+                            ds,
+                            envelope,
+                            sequence,
+                            rejected,
+                            &mut self.written,
+                        )
+                        .await?;
+                        self.acl_changed |= narrowed;
+                        roots
+                            .entry(&envelope.source_id)
+                            .or_default()
+                            .extend(changed);
+                        fragments.extend(rows);
+                    }
+                    roots.retain(|_, roots| !roots.is_empty());
+                    let keys = roots
+                        .iter()
+                        .map(|(source, roots)| crate::apply::keys_filter(source, roots))
+                        .collect();
                     apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
                 }
                 continue;

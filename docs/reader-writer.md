@@ -72,7 +72,7 @@ Pin `concurrency = 2` to retain the previous request and queue limits.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `group_max_bytes` | `4GiB` | Bytes per publication group, which also collects at most 1,000,000 rows; a page of content holds no more than a group. Below 256 MiB it also bounds a connector batch, a part of a permission read and the body of a write request. A listing or members envelope is measured as the batch that it came from, and one a little under a small bound can be stored over it and is then refused. Must hold the envelope that ends a permission read with the largest cursors (about 193 KiB; the error names the exact bytes). |
+| `group_max_bytes` | `4GiB` | Bytes per publication group, which also collects at most 1,000,000 rows and 1,000 envelopes, but for [what is published whole](limits.md); a page of content holds no more than a group. Below 256 MiB it also bounds a connector batch, a part of a permission read and the body of a write request. A listing or members envelope is measured as the batch that it came from, and one a little under a small bound can be stored over it and is then refused. Must hold the envelope that ends a permission read with the largest cursors (about 193 KiB; the error names the exact bytes). |
 | `coalescing_timer` | `1m` | `writer serve` closes a group after this long. |
 
 While 1,000 content envelopes of a source, or 16 GiB of its content, wait for a

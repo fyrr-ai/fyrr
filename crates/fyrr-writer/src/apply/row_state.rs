@@ -214,13 +214,10 @@ pub async fn states(
         scan.project(&["root_id", "source_revision", "metadata_json", "readers"])
             .map_err(|_| WriterError::ChangedRowsInvalid)?
             .filter(&keys_filter(source, page))
-            .map_err(|_| WriterError::ChangedRowsInvalid)?
-            .batch_size(256)
-            .batch_readahead(1)
-            .fragment_readahead(1);
+            .map_err(|_| WriterError::ChangedRowsInvalid)?;
         // The rows of a page are read in batches: a root of many rows is never
         // held whole.
-        let mut stream = scan
+        let mut stream = in_steps(&mut scan)
             .try_into_stream()
             .await
             .map_err(|_| WriterError::ChangedRowScanFailed)?;

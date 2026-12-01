@@ -301,7 +301,8 @@ API stores no envelope and no cursor: a write whose process died before its
 publication is gone, and its client gets no answer and repeats it. An attribute
 that such a write added to the schema is published before its rows, and stays.
 The data files of its rows, which no version names, are removed by the first
-maintenance once they are 7 days old.
+maintenance once they are 7 days old; so are those that a commit of connector
+envelopes wrote before it failed or its process died.
 
 Cursor objects (`cursors/SOURCE_ID-KIND.json`) and envelopes
 (`envelopes/ID.json`) are internal: never delete, copy, edit or restore them

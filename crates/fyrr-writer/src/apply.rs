@@ -444,11 +444,8 @@ pub async fn permissions(
         state.permission = Some(permission.clone());
         let mut scan = dataset.scan();
         scan.filter(&filter)
-            .map_err(|_| WriterError::ChangedRowsInvalid)?
-            .batch_size(STEP_ROWS)
-            .batch_readahead(1)
-            .fragment_readahead(1);
-        let mut stream = scan
+            .map_err(|_| WriterError::ChangedRowsInvalid)?;
+        let mut stream = in_steps(&mut scan)
             .try_into_stream()
             .await
             .map_err(|_| WriterError::ChangedRowScanFailed)?;
@@ -487,8 +484,27 @@ pub async fn permissions(
     Ok((changed, steps.finish(config).await?))
 }
 
-/// The rows of a root a permission replacement reads at a time.
-pub(crate) const STEP_ROWS: usize = 256;
+/// The rows that a scan of rows with their metadata reads at a time, and about the
+/// bytes of them.
+pub(crate) const STEP_ROWS: usize = 64;
+const STEP_BYTES: u64 = 64 * 1024 * 1024;
+/// What the metadata of a row holds at most, escaped as JSON: the IDs of its document's
+/// containers, the tokens of these and of its readers, and those of its section.
+const MAX_ROW_METADATA: usize =
+    fyrr_core::limits::MAX_READERS * ((2 * fyrr_core::limits::MAX_ID_BYTES + 3) + 3 * 80);
+// Lance reads the rows of a step that it found without an index as one batch, whatever
+// their bytes: a column of them fits an Arrow array.
+const _: () = assert!(STEP_ROWS * MAX_ROW_METADATA < i32::MAX as usize);
+
+/// Reads `scan` a step at a time, in one place for every scan of the commit that reads
+/// the metadata of rows. With a bound on bytes Lance joins the batches of no two
+/// fragments that an index found.
+fn in_steps(scan: &mut lance::dataset::scanner::Scanner) -> &lance::dataset::scanner::Scanner {
+    scan.batch_size(STEP_ROWS)
+        .batch_size_bytes(STEP_BYTES)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+}
 
 /// Rows written in steps of at most a group's rows and bytes, or of one row
 /// that is over them alone: the rows of a step not yet written, and the
@@ -701,6 +717,22 @@ pub(crate) fn part_of<'a>(
     }
 }
 
+/// The roots that one scan of [`verify_publication`] reads: a document of each
+/// envelope of a group (`MAX_PENDING_CONTENT_ENVELOPES`), whose fragments no index
+/// covers yet.
+const PAGE_ROOTS: usize = 1_000;
+
+/// What a scan of [`verify_publication`] found of a root.
+#[derive(Default)]
+struct Found {
+    /// Without the permission, which the digest holds: its readers may be many.
+    state: DocumentState,
+    digest: String,
+    /// The IDs of its content rows, and of its state rows.
+    records: BTreeSet<String>,
+    markers: BTreeSet<String>,
+}
+
 /// Before visibility, independently reread declared changed roots and check logical keys/state.
 /// Returns what it applied of each envelope that has patches or conditions: one that
 /// a later envelope of this publication replaced or deleted is not counted.
@@ -713,33 +745,42 @@ pub async fn verify_publication(
     written: &Written,
 ) -> Result<BTreeMap<String, Applied>> {
     let mut applied = BTreeMap::<String, Applied>::new();
+    // What the envelopes say of each root, by source: its rows are read once, however
+    // many of them name it, and in one scan with those of a document of every other
+    // envelope of a group.
+    let mut named = BTreeMap::<&str, BTreeMap<&str, Vec<_>>>::new();
     for envelope in envelopes {
-        let roots = match &envelope.payload {
-            EnvelopePayload::Content(p) => p
-                .documents
-                .iter()
-                .map(|d| d.root_id.clone())
-                .collect::<Vec<_>>(),
-            EnvelopePayload::Permissions(p) => {
-                p.documents.iter().map(|d| d.root_id.clone()).collect()
+        match &envelope.payload {
+            EnvelopePayload::Content(p) => {
+                let roots = named.entry(&envelope.source_id).or_default();
+                for document in &p.documents {
+                    let said = roots.entry(&document.root_id).or_default();
+                    said.push((envelope, document));
+                }
             }
-            _ => Vec::new(),
-        };
-        for page in roots.chunks(256) {
+            EnvelopePayload::Permissions(p) => {
+                let roots = named.entry(&envelope.source_id).or_default();
+                for document in &p.documents {
+                    roots.entry(&document.root_id).or_default();
+                }
+            }
+            _ => {}
+        }
+    }
+    for (source_id, named) in named {
+        let marker_source = state_source(source_id);
+        let roots: Vec<_> = named.keys().map(|root| (*root).to_owned()).collect();
+        for page in roots.chunks(PAGE_ROOTS) {
             // The rows of a page are read in batches: a root of many rows is
             // never held whole.
             let mut scan = dataset.scan();
-            scan.filter(&keys_filter(&envelope.source_id, page))
-                .map_err(|_| WriterError::ChangedRowsInvalid)?
-                .batch_size(STEP_ROWS)
-                .batch_readahead(1)
-                .fragment_readahead(1);
-            let mut stream = scan
+            scan.filter(&keys_filter(source_id, page))
+                .map_err(|_| WriterError::ChangedRowsInvalid)?;
+            let mut stream = in_steps(&mut scan)
                 .try_into_stream()
                 .await
                 .map_err(|_| WriterError::ChangedRowsInvalid)?;
-            let mut keys = BTreeSet::new();
-            let mut states: BTreeMap<String, DocumentState> = BTreeMap::new();
+            let mut found = BTreeMap::<String, Found>::new();
             while let Some(batch) = stream
                 .try_next()
                 .await
@@ -749,7 +790,23 @@ pub async fn verify_publication(
                     let root = strings(&batch, "root_id")?.value(row);
                     let record = strings(&batch, "record_id")?.value(row);
                     let source = strings(&batch, "source_id")?.value(row);
-                    if !keys.insert((source.to_owned(), root.to_owned(), record.to_owned())) {
+                    let mut current = state(&batch, row)?;
+                    let digest = digest(
+                        &serde_json::to_vec(&current)
+                            .map_err(|_| WriterError::DocumentStateInvalid)?,
+                    );
+                    current.permission = None;
+                    let seen = found.entry(root.to_owned()).or_insert_with(|| Found {
+                        state: current.clone(),
+                        digest: digest.clone(),
+                        ..Default::default()
+                    });
+                    let records = if source == marker_source {
+                        &mut seen.markers
+                    } else {
+                        &mut seen.records
+                    };
+                    if !records.insert(record.to_owned()) {
                         return Err(WriterError::DuplicateChangedRows);
                     }
                     let vector = batch
@@ -760,18 +817,18 @@ pub async fn verify_publication(
                     if !valid_vector(vector.as_ref(), config.embedding.dimensions) {
                         return Err(WriterError::ChangedRowsInvalid);
                     }
-                    let current = state(&batch, row)?;
-                    if states.get(root).is_some_and(|old| old != &current) {
+                    if seen.digest != digest {
                         return Err(WriterError::DocumentStateInvalid);
                     }
-                    states.insert(root.to_owned(), current.clone());
-                    if source == state_source(&envelope.source_id) {
+                    if source == marker_source {
                         if !tokens(&batch, row)?.is_empty()
                             || !strings(&batch, "searchable_text")?.value(row).is_empty()
                         {
                             return Err(WriterError::TombstoneInvalid);
                         }
-                    } else if current.deleted
+                        continue;
+                    }
+                    if current.deleted
                         || strings(&batch, "searchable_text")?.value(row).is_empty()
                         || current.revision.as_deref()
                             != Some(strings(&batch, "source_revision")?.value(row))
@@ -780,33 +837,24 @@ pub async fn verify_publication(
                     }
                 }
             }
-            if let EnvelopePayload::Content(payload) = &envelope.payload {
-                for document in payload
-                    .documents
-                    .iter()
-                    .filter(|d| page.contains(&d.root_id) && d.intent == DocumentIntent::Replace)
-                {
-                    match states.get(document.root_id.as_str()) {
-                        Some(state)
+            for (envelope, document) in page.iter().flat_map(|root| &named[root.as_str()]) {
+                let found = found.get(&document.root_id);
+                if document.intent == DocumentIntent::Replace {
+                    match found {
+                        Some(Found { state, records, .. })
                             if state.publication_sequence == sequence
                                 && !state.deleted
                                 // A purged document stays its marker, whatever
                                 // the stale content says: it has no rows to count.
                                 && !state.content_purged =>
                         {
-                            let actual = keys
-                                .iter()
-                                .filter(|(source, root, _)| {
-                                    *source == envelope.source_id && *root == document.root_id
-                                })
-                                .count();
                             // The rows are of the last change that wrote any,
                             // whatever the others of this publication said.
-                            let key = (envelope.source_id.clone(), document.root_id.clone());
+                            let key = (source_id.to_owned(), document.root_id.clone());
                             if written
                                 .rows
                                 .get(&key)
-                                .is_some_and(|rows| *rows as usize != actual)
+                                .is_some_and(|rows| *rows as usize != records.len())
                             {
                                 return Err(WriterError::ChangedRowsInvalid);
                             }
@@ -818,18 +866,16 @@ pub async fn verify_publication(
                     }
                 }
                 // The revision is of the request: no other wrote the document since.
-                for document in payload.documents.iter().filter(|d| {
-                    page.contains(&d.root_id)
-                        && (d.patch.is_some() || d.condition.is_some())
-                        && !written
-                            .skipped
-                            .contains(&(envelope.envelope_id.clone(), d.root_id.clone()))
-                        && states.get(&d.root_id).is_some_and(|state| {
-                            state.revision == d.source_revision
-                                && !state.content_purged
-                                && state.deleted == (d.intent == DocumentIntent::Delete)
-                        })
-                }) {
+                if (document.patch.is_some() || document.condition.is_some())
+                    && !written
+                        .skipped
+                        .contains(&(envelope.envelope_id.clone(), document.root_id.clone()))
+                    && found.is_some_and(|Found { state, .. }| {
+                        state.revision == document.source_revision
+                            && !state.content_purged
+                            && state.deleted == (document.intent == DocumentIntent::Delete)
+                    })
+                {
                     let applied = applied.entry(envelope.envelope_id.clone()).or_default();
                     *match document.intent {
                         DocumentIntent::Patch => &mut applied.patched,
@@ -890,6 +936,275 @@ mod tests {
             hold_rows(&config, &mut held, &batch),
             Err(WriterError::EnvelopeBoundsInvalid)
         ));
+    }
+
+    /// What a publication of envelopes of one document each, one more than a page of
+    /// roots, is refused for, at its first and at its last root, and at a root that
+    /// another envelope of the publication names too.
+    #[tokio::test]
+    async fn a_publication_of_many_envelopes_is_verified_at_every_root() {
+        let directory = crate::repo()
+            .join("target")
+            .canonicalize()
+            .unwrap()
+            .join(format!("apply-verify-{}", std::process::id()));
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='verify'\n[storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n",
+            directory.display()
+        ))
+        .unwrap()
+        .config;
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/content.json");
+        let base: PreparedEnvelope =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        let envelope = |source: &str, root: &str, n: usize| {
+            let mut envelope = base.clone();
+            envelope.source_id = source.into();
+            envelope.envelope_id = format!("{source}-{n}");
+            if let EnvelopePayload::Content(payload) = &mut envelope.payload {
+                payload.documents.truncate(1);
+                payload.documents[0].root_id = root.into();
+                payload.documents[0].intent = DocumentIntent::Replace;
+            }
+            envelope
+        };
+        let roots: Vec<_> = (0..=PAGE_ROOTS)
+            .map(|n| format!("r\u{fd}-{n:04}"))
+            .collect();
+        let mut envelopes: Vec<_> = (roots.iter().enumerate())
+            .map(|(n, root)| envelope("one", root, n))
+            .collect();
+        envelopes.push(envelope("one", &roots[PAGE_ROOTS], PAGE_ROOTS + 1));
+        envelopes.push(envelope("two", &roots[0], PAGE_ROOTS + 2));
+        let applied = DocumentState {
+            revision: Some("r1".into()),
+            publication_sequence: 7,
+            ..Default::default()
+        };
+        // A row as the documents above have it, with the columns of `set` replaced.
+        let row = |source: &str, root: &str, state: &DocumentState, set: &[(&str, &str)]| {
+            let row = marker_row(8, DenseElement::F32, source, root, state).unwrap();
+            let mut columns = row.columns().to_vec();
+            let text = [("source_id", source), ("searchable_text", "text")];
+            for (name, value) in text.iter().chain(set) {
+                let at = row.schema().index_of(name).unwrap();
+                columns[at] = if *name == "vector" {
+                    let zero = [0.0f32; 8];
+                    crate::prepare::vector_column(DenseElement::F32, 8, [&zero[..]].into_iter())
+                } else {
+                    Arc::new(StringArray::from(vec![*value]))
+                };
+            }
+            RecordBatch::try_new(row.schema(), columns).unwrap()
+        };
+        let mut served: Vec<_> = (roots.iter())
+            .map(|root| row("one", root, &applied, &[]))
+            .collect();
+        served.push(row("two", &roots[0], &applied, &[]));
+        let verify = async |rows: &[RecordBatch], changes: &[PreparedEnvelope], counted| {
+            std::fs::remove_dir_all(&directory).ok();
+            let schema = rows[0].schema();
+            let rows = arrow_select::concat::concat_batches(&schema, rows).unwrap();
+            let batches = RecordBatchIterator::new([Ok(rows)], schema);
+            let dataset = Dataset::write(batches, directory.to_str().unwrap(), None)
+                .await
+                .unwrap();
+            let mut written = Written::default();
+            for root in &roots {
+                written.rows.insert(("one".into(), root.clone()), counted);
+            }
+            verify_publication(&config, &dataset, changes, 7, &[], &written)
+                .await
+                .err()
+        };
+        assert_eq!(verify(&served, &envelopes, 1).await, None);
+        assert_eq!(
+            verify(&served, &envelopes, 2).await,
+            Some(WriterError::ChangedRowsInvalid),
+            "the rows a document was replaced with"
+        );
+        let deleted = DocumentState {
+            deleted: true,
+            ..applied.clone()
+        };
+        let older = DocumentState {
+            publication_sequence: 6,
+            ..applied.clone()
+        };
+        let marker = state_source("one");
+        for (at, root) in [(0, &roots[0]), (PAGE_ROOTS, &roots[PAGE_ROOTS])] {
+            use WriterError::*;
+            let good = || row("one", root, &applied, &[]);
+            for (rows, error) in [
+                (vec![], Some(ChangedRowsInvalid)),
+                (vec![good(), good()], Some(DuplicateChangedRows)),
+                (
+                    vec![good(), row("one", root, &older, &[("record_id", "b")])],
+                    Some(DocumentStateInvalid),
+                ),
+                (
+                    vec![row("one", root, &deleted, &[])],
+                    Some(ChangedRowsInvalid),
+                ),
+                (
+                    vec![row("one", root, &applied, &[("source_revision", "r0")])],
+                    Some(ChangedRowsInvalid),
+                ),
+                (
+                    vec![row("one", root, &applied, &[("searchable_text", "")])],
+                    Some(ChangedRowsInvalid),
+                ),
+                (
+                    vec![row("one", root, &applied, &[("vector", "")])],
+                    Some(ChangedRowsInvalid),
+                ),
+                (
+                    vec![row(&marker, root, &deleted, &[])],
+                    Some(TombstoneInvalid),
+                ),
+                (
+                    vec![row(&marker, root, &deleted, &[("searchable_text", "")])],
+                    None,
+                ),
+                // A document that a later publication sequence does not claim.
+                (vec![row("one", root, &older, &[])], None),
+            ] {
+                let mut all = served.clone();
+                all.splice(at..=at, rows);
+                assert_eq!(verify(&all, &envelopes, 1).await, error, "{root}");
+            }
+        }
+        // A root that only permissions name is read too.
+        let mut permissions = envelopes[..1].to_vec();
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/permissions.json");
+        let mut read: PreparedEnvelope =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        read.source_id = "one".into();
+        if let EnvelopePayload::Permissions(payload) = &mut read.payload {
+            payload.documents.truncate(1);
+            payload.documents[0].root_id.clone_from(&roots[PAGE_ROOTS]);
+        }
+        permissions.push(read);
+        served.push(row("one", &roots[PAGE_ROOTS], &applied, &[]));
+        assert_eq!(
+            verify(&served, &permissions, 1).await,
+            Some(WriterError::DuplicateChangedRows)
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A step of a scan holds at most its rows, and where the indexes of the published
+    /// table find them, those of one fragment, however many fragments have few: the rows
+    /// of wide documents together are more than one array holds.
+    #[tokio::test]
+    async fn a_step_is_bounded_with_and_without_an_index() {
+        use lance::index::DatasetIndexExt;
+        let directory = crate::repo()
+            .join("target")
+            .canonicalize()
+            .unwrap()
+            .join(format!("apply-joins-{}", std::process::id()));
+        let roots: Vec<_> = (0..32).map(|n| format!("root-{n}")).collect();
+        // Of the fragments, all, half or none are indexed, as in a later publication and
+        // in the first.
+        for indexed in [32, 16, 0] {
+            std::fs::remove_dir_all(&directory).ok();
+            for (n, root) in roots.iter().enumerate() {
+                let state = DocumentState::default();
+                let row = marker_row(8, DenseElement::F32, "one", root, &state).unwrap();
+                let rows =
+                    arrow_select::concat::concat_batches(&row.schema(), &vec![row.clone(); 4]);
+                let rows = RecordBatchIterator::new([rows], row.schema());
+                let params = WriteParams {
+                    mode: lance::dataset::WriteMode::Append,
+                    ..Default::default()
+                };
+                let mut written = Dataset::write(rows, directory.to_str().unwrap(), Some(params))
+                    .await
+                    .unwrap();
+                if n + 1 == indexed {
+                    use lance_index::IndexType::{BTree, Bitmap};
+                    for (column, index) in [("root_id", BTree), ("source_id", Bitmap)] {
+                        let params = lance_index::scalar::ScalarIndexParams::default();
+                        written
+                            .create_index(&[column], index, None, &params, true)
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            let dataset = Dataset::open(directory.to_str().unwrap()).await.unwrap();
+            let mut scan = dataset.scan();
+            scan.filter(&keys_filter("one", &roots)).unwrap();
+            let batches: Vec<_> = in_steps(&mut scan)
+                .try_into_stream()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let rows: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
+            assert_eq!(rows.iter().sum::<usize>(), 4 * 32, "{indexed}");
+            let step = if indexed > 0 { 4 } else { STEP_ROWS };
+            assert!(rows.iter().all(|rows| *rows <= step), "{indexed}: {rows:?}");
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The state of a document of more rows than a batch holds is that of all of them.
+    #[tokio::test]
+    async fn the_state_of_a_document_is_read_from_every_batch_of_its_rows() {
+        let directory = crate::repo()
+            .join("target")
+            .canonicalize()
+            .unwrap()
+            .join(format!("apply-state-{}", std::process::id()));
+        let state = DocumentState::default();
+        let rows = |states: &[&DocumentState]| {
+            let rows: Vec<_> = (states.iter().enumerate())
+                .map(|(n, state)| {
+                    let row = marker_row(8, DenseElement::F32, "one", "root", state).unwrap();
+                    let mut columns = row.columns().to_vec();
+                    let schema = row.schema();
+                    let at = |name| schema.index_of(name).unwrap();
+                    columns[at("record_id")] = Arc::new(StringArray::from(vec![n.to_string()]));
+                    let readers = [vec![format!("tok:{n}")]];
+                    let readers = readers.iter().map(Vec::as_slice);
+                    columns[at("readers")] = Arc::new(crate::prepare::string_lists(readers));
+                    RecordBatch::try_new(schema.clone(), columns).unwrap()
+                })
+                .collect();
+            let schema = rows[0].schema();
+            let rows = arrow_select::concat::concat_batches(&schema, &rows).unwrap();
+            RecordBatchIterator::new([Ok(rows)], schema)
+        };
+        let read = async |states: &[&DocumentState]| {
+            std::fs::remove_dir_all(&directory).ok();
+            let dataset = Dataset::write(rows(states), directory.to_str().unwrap(), None)
+                .await
+                .unwrap();
+            content_apply::content_state(&dataset, "one", &["root".into()]).await
+        };
+        let mut states = vec![&state; 2 * STEP_ROWS + 1];
+        let (found, readers) = read(&states).await.unwrap();
+        assert_eq!(found, BTreeMap::from([("root".to_owned(), state.clone())]));
+        assert_eq!(readers.len(), states.len());
+        let last = (2 * STEP_ROWS).to_string();
+        assert_eq!(
+            readers[&("root".to_owned(), last.clone())],
+            [format!("tok:{last}")]
+        );
+        let other = DocumentState {
+            publication_sequence: 1,
+            ..Default::default()
+        };
+        *states.last_mut().unwrap() = &other;
+        assert_eq!(
+            read(&states).await.err(),
+            Some(WriterError::DocumentStateInvalid)
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[tokio::test]

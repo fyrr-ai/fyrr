@@ -4,6 +4,7 @@ use super::*;
 /// Old fragments are not copied; native delete vectors and new fragments share one Update.
 /// A refusal of the envelope adds its ID to `rejected`; the documents it replaces
 /// and those its filters may write in place of a change are added to `written`.
+/// Returns the roots it changes, their new rows and whether it narrows who reads them.
 pub async fn content(
     config: &Config,
     dataset: &Dataset,
@@ -158,10 +159,7 @@ pub async fn content(
             }
             continue;
         }
-        changed.push(keys_filter(
-            &envelope.source_id,
-            std::slice::from_ref(&document.root_id),
-        ));
+        changed.push(document.root_id.clone());
         let mut next = old.cloned().unwrap_or_default();
         next.publication_sequence = sequence;
         next.revision_order = document.revision_order.or(next.revision_order);
@@ -295,12 +293,9 @@ pub async fn content(
             &config.namespace.settings.vectors,
         )?);
     }
-    acl_changed |= readers.iter().any(|((root, _), readers)| {
-        !readers.is_empty()
-            && changed.iter().any(|filter| {
-                filter == &keys_filter(&envelope.source_id, std::slice::from_ref(root))
-            })
-    });
+    acl_changed |= readers
+        .iter()
+        .any(|((root, _), readers)| !readers.is_empty() && changed.contains(root));
     written.rows.append(&mut replaced);
     Ok((changed, write_rows(config, output).await?, acl_changed))
 }
@@ -484,7 +479,7 @@ async fn matching(
 }
 
 type RecordReaders = BTreeMap<(String, String), Vec<String>>;
-async fn content_state(
+pub(super) async fn content_state(
     dataset: &Dataset,
     source: &str,
     roots: &[String],
@@ -492,35 +487,37 @@ async fn content_state(
     let mut previous = BTreeMap::new();
     let mut previous_readers = BTreeMap::new();
     for page in roots.chunks(256) {
-        let batch = dataset
-            .scan()
-            .project(&[
-                "root_id",
-                "record_id",
-                "readers",
-                "source_revision",
-                "metadata_json",
-            ])
+        let mut scan = dataset.scan();
+        scan.project(&["root_id", "record_id", "readers", "metadata_json"])
             .map_err(|_| WriterError::ChangedRowsInvalid)?
             .filter(&keys_filter(source, page))
-            .map_err(|_| WriterError::ChangedRowsInvalid)?
-            .try_into_batch()
+            .map_err(|_| WriterError::ChangedRowsInvalid)?;
+        // The rows of a page are read in batches: the readers of all of them may be
+        // more than one batch can hold.
+        let mut stream = in_steps(&mut scan)
+            .try_into_stream()
             .await
             .map_err(|_| WriterError::ChangedRowScanFailed)?;
-        for row in 0..batch.num_rows() {
-            let root = strings(&batch, "root_id")?.value(row).to_owned();
-            let value = state(&batch, row)?;
-            if previous.get(&root).is_some_and(|old| old != &value) {
-                return Err(WriterError::DocumentStateInvalid);
+        while let Some(batch) = stream
+            .try_next()
+            .await
+            .map_err(|_| WriterError::ChangedRowScanFailed)?
+        {
+            for row in 0..batch.num_rows() {
+                let root = strings(&batch, "root_id")?.value(row).to_owned();
+                let value = state(&batch, row)?;
+                if previous.get(&root).is_some_and(|old| old != &value) {
+                    return Err(WriterError::DocumentStateInvalid);
+                }
+                previous.insert(root, value);
+                previous_readers.insert(
+                    (
+                        strings(&batch, "root_id")?.value(row).to_owned(),
+                        strings(&batch, "record_id")?.value(row).to_owned(),
+                    ),
+                    tokens(&batch, row)?,
+                );
             }
-            previous.insert(root, value);
-            previous_readers.insert(
-                (
-                    strings(&batch, "root_id")?.value(row).to_owned(),
-                    strings(&batch, "record_id")?.value(row).to_owned(),
-                ),
-                tokens(&batch, row)?,
-            );
         }
     }
 
