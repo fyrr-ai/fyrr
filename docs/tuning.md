@@ -479,7 +479,10 @@ codes 16 stored vectors per candidate when the compressed distances are flat: th
 excludes the rows near the query leaves rows that are all about as far as each
 other, which one-bit codes cannot order. The choice of the path counts the usual
 pool, so near the point where both cost the same the index can read the bytes of up to
-900 stored vectors more than the exact scan.
+900 stored vectors more than the exact scan. A filtered query holds 1,200 vectors more
+often than without this rule (37.5 MiB at 8,192 dimensions of `f32`), and a single query
+holds them outside any memory reservation of its own, as it could before when its
+candidates tied.
 
 A small selection therefore stays exact; a larger one takes the index and
 returns approximate candidates, with about the recall of an unfiltered search
