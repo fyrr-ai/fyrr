@@ -9,6 +9,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A compaction step of `writer maintain` joins every run of neighboring fragments that
+  fits the step, not two fragments, and rewrites all fragments with deletions that fit
+  together. 64 publications of one row join in one step of the run after the one that
+  merged their index segments, not in 32. A run no longer stops at two neighbors that
+  Lance does not join. A step is priced with the bytes of
+  its data files, for the indexes that are no vector index and for the vectors of a
+  multi-vector attribute, so it takes fewer rows than before where those are many. See
+  [`step_max_duration`](docs/reader-writer.md).
 - Breaking: the receipt sets are gone: `envelope_evidence` of content manifests, the
   `envelope-checkpoint` contract and the objects under `evidence/`. The watermarks of
   the served manifest tell what is taken. `fyrr writer commit --receipt` of an envelope
