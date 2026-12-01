@@ -29,6 +29,7 @@ with `400 vector_invalid` after every row before the last was bound.
   scripts/s3-fixture start; eval "$(scripts/s3-fixture env)"
   scripts/bench-write --storage fixture; scripts/s3-fixture stop
   FYRR_BENCH_S3_URI=s3://bucket/prefix scripts/bench-write --storage s3
+  scripts/bench-write --writes 400 --max-seconds 1380   # a capped run of single-row writes
 
 The S3 modes use the fixture's or the environment's credentials (`s3` reads
 the AWS credential chain; `FYRR_BENCH_S3_REGION` overrides the region). Output
@@ -134,7 +135,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--binary", default=str(ROOT / "target/release/fyrr"))
     parser.add_argument("--storage", choices=("local", "fixture", "s3"), default="local")
+    parser.add_argument("--writes", type=int, help="only single-row writes, this many")
+    parser.add_argument(
+        "--max-seconds", type=float, default=float("inf"), help="start no write of a size after"
+    )
     args = parser.parse_args()
+    plan = ((1, args.writes),) if args.writes else PLAN
     binary = Path(args.binary).resolve()
 
     # Local storage refuses a path with a symlink in it, and `target` may be one.
@@ -204,7 +210,7 @@ def main():
         rows = Rows()
         path = "/v1/namespaces/%s/documents"
         # The namespaces exist, with one row each, before anything is timed.
-        for ns, _ in PLAN:
+        for ns, _ in plan:
             ns = "bench-%d" % ns
             for _ in range(600):
                 try:
@@ -238,7 +244,7 @@ def main():
             )
 
         # One strong read of every namespace opens it, outside the timing.
-        for ns, _ in PLAN:
+        for ns, _ in plan:
             status, answer, _t = fetch("bench-%d" % ns, "bench-%d-warm-0" % ns)
             assert status == 200 and answer["documents"], (status, answer)
 
@@ -250,12 +256,16 @@ def main():
         def maintenance_runs():
             return serve_log.read_text().count("event=maintained")
 
-        for batch, count in PLAN:
+        for batch, count in plan:
             maintained = maintenance_runs()
             ns = "bench-%d" % batch
             writes, reads, totals = [], [], []
             timed_out, slow_with_maintenance = 0, 0
+            ends = time.perf_counter() + args.max_seconds
             for n in range(count):
+                if time.perf_counter() > ends:
+                    count = n
+                    break
                 body = rows.body("%s-w%d" % (ns, n), batch)
                 before = maintenance_runs()
                 status, answer, elapsed = write.call("POST", path % ns, write_key, body)
@@ -296,7 +306,7 @@ def main():
                     m: round(c / len(reads), 2) for m, c in sorted(reader_ops.take().items())
                 },
             }
-            if batch == PLAN[0][0]:
+            if batch == plan[0][0]:
                 status = subprocess.run(
                     [*base, "writer", "status"],
                     env=env,
@@ -313,7 +323,7 @@ def main():
 
         # Receiving and binding the body, on the largest batch: the same rows,
         # refused after they were read and scanned, and after they were bound.
-        big = PLAN[-1][0]
+        big = plan[-1][0]
         ns = "bench-%d" % big
         text = rows.body(ns + "-probe", big)
         conditions = b',"conditions":{"x":{"field":"x","op":"eq","value":1}}}'
