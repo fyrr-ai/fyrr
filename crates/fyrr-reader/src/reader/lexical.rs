@@ -144,8 +144,7 @@ impl PreparedReader {
         let mut fetched = 0;
         loop {
             let mut scan = dataset.scan();
-            scan.project(&["source_id", "root_id", "record_id"])
-                .map_err(|_| IncompatibleIndex)?;
+            scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
             // The mask narrows top-k. Flat tail/overlay scoring of several attributes
             // and of an array also needs SQL admission before collecting N, avgdl and
             // term frequency.
@@ -163,10 +162,21 @@ impl PreparedReader {
                 .try_into_batch()
                 .await
                 .map_err(|_| StorageUnavailable)?;
-            let mut rows = Self::lane_rows(&batch, "_score", false, eligible)?;
+            let scores = column::<Float32Array>(&batch, "_score", SearchResultInvalid)?;
+            let mut rows = Vec::with_capacity(batch.num_rows());
+            for (id, score) in ids(&batch)?.values().iter().zip(scores.values()) {
+                if !eligible.selected(*id) {
+                    return Err(AuthorizationUnavailable);
+                }
+                if !score.is_finite() {
+                    return Err(StorageUnavailable);
+                }
+                rows.push((*id, *score));
+            }
+            rows.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
             fetched += rows.len() as u64;
             let saturated = rows.len() == requested;
-            let cutoff = rows.last().map(|row| row.score);
+            let cutoff = rows.last().map(|row| row.1);
             // The best element ranks a row. An array indexed per element returns
             // a row once for each element that matches, and the fetch is bounded:
             // one row of more matching elements than `fetch_bound` fills it, and
@@ -176,18 +186,39 @@ impl PreparedReader {
             // Lift it with a claim for a larger fetch when arrays of thousands of
             // matching elements are common.
             let mut seen = std::collections::HashSet::new();
-            rows.retain(|row| seen.insert(row.row_id));
+            rows.retain(|row| seen.insert(row.0));
             let unresolved = saturated
                 && (rows.len() <= limit
-                    || cutoff
-                        .is_some_and(|cutoff| rows[limit - 1].score.total_cmp(&cutoff).is_eq()));
-            if !unresolved || requested == fetch_bound {
-                rows.truncate(limit);
-                // At the bound only the fetched subset is stable-key ordered;
-                // telemetry explicitly records incomplete cutoff-tie coverage.
-                return Ok((rows, fetched, u64::from(unresolved)));
+                    || cutoff.is_some_and(|cutoff| rows[limit - 1].1.total_cmp(&cutoff).is_eq()));
+            if unresolved && requested != fetch_bound {
+                requested = (requested * 4).min(fetch_bound);
+                continue;
             }
-            requested = (requested * 2).min(fetch_bound);
+            // Only rows at or above the cutoff need document keys. Include every
+            // boundary tie so that the stable-key order decides among them.
+            if rows.len() > limit {
+                let cutoff = rows[limit - 1].1;
+                rows.truncate(rows.partition_point(|row| row.1.total_cmp(&cutoff).is_ge()));
+            }
+            rows.sort_unstable_by_key(|row| row.0);
+            let selected: Vec<_> = rows.iter().map(|row| row.0).collect();
+            let projection = dataset
+                .schema()
+                .project_preserve_system_columns(&["source_id", "root_id", "record_id", "_rowid"])
+                .map_err(|_| IncompatibleIndex)?;
+            let keys = dataset
+                .take_rows(&selected, projection)
+                .await
+                .map_err(|_| StorageUnavailable)?;
+            if ids(&keys)?.values().as_ref() != selected.as_slice() {
+                return Err(SearchResultInvalid);
+            }
+            let scores = Float32Array::from_iter_values(rows.into_iter().map(|row| row.1));
+            let mut rows = Self::scored_lane_rows(&keys, &scores, false, eligible)?;
+            rows.truncate(limit);
+            // At the bound only the fetched subset is stable-key ordered;
+            // telemetry explicitly records incomplete cutoff-tie coverage.
+            return Ok((rows, fetched, u64::from(unresolved)));
         }
     }
     pub(super) fn lane_rows(
