@@ -21,17 +21,15 @@ impl PreparedReader {
     }
     /// Opens a namespace inside the memory envelope of a reader that is already
     /// running, with `authorization_bytes` for its subject cache. With
-    /// `first`, its files go to the directory there, to share its budget with the
-    /// other mirrors in it, its caches are the ones there, and a namespace of
-    /// another incarnation is refused; without it, the files go to a directory
-    /// of the namespace.
+    /// `mirror`, its files go to that directory, to share its budget with the
+    /// other mirrors there; without it, to a directory of the namespace.
     pub(crate) async fn open_in(
         config: &Config,
         budget: MemoryPool,
         authorization_bytes: usize,
-        first: Option<FirstOpen>,
+        mirror: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let mut reader = Self::open_shared(config, None, budget, first).await?;
+        let mut reader = Self::open_shared(config, None, budget, mirror).await?;
         // Nothing has used the cache yet: an HTTP reader builds no admission at open.
         reader.admission_cache = Arc::new(std::sync::Mutex::new(
             AuthorizationCache::with_max_bytes(authorization_bytes),
@@ -57,14 +55,13 @@ impl PreparedReader {
         config: &Config,
         shared: Option<SharedReaderResources>,
         preparation_budget: MemoryPool,
-        first: Option<FirstOpen>,
+        mirror_directory: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         let (store, root) = namespace_store(config)?;
         let options = config
             .storage
             .object_store_options(&ProcessEnvironment)
             .map_err(|_| StorageConfigurationInvalid)?;
-        let incarnation = first.as_ref().map(|first| first.incarnation.clone());
         let (
             shared_session,
             mirror,
@@ -88,14 +85,10 @@ impl PreparedReader {
                 Some(head),
             )
         } else {
-            let (directory, heads, identities) = match first {
-                Some(first) => (Some(first.mirror), first.heads, first.identities),
-                None => (None, crate::storage::HeadCache::new(config), Arc::default()),
-            };
             (
                 None,
                 Arc::new(MirrorStore::new(
-                    match directory {
+                    match mirror_directory {
                         Some(directory) => directory,
                         // A directory of the namespace, in a private root.
                         None => {
@@ -112,8 +105,8 @@ impl PreparedReader {
                 Arc::new(std::sync::Mutex::new(AuthorizationCache::default())),
                 None,
                 Arc::default(),
-                identities,
-                heads,
+                Arc::default(),
+                crate::storage::HeadCache::new(config),
                 None,
             )
         };
@@ -129,10 +122,6 @@ impl PreparedReader {
         };
         if head.namespace != config.namespace.name {
             return Err(AuthorizationUnavailable);
-        }
-        // A caller was admitted to the incarnation that its head named.
-        if incarnation.is_some_and(|incarnation| head.incarnation != incarnation) {
-            return Err(PreparationSuperseded);
         }
         let pointer = head.content.as_ref().ok_or(PublicationUnavailable)?;
         let (manifest, policy, identity) = Self::read_publication(

@@ -382,8 +382,8 @@ Every successful tool response carries `metadata`:
 the local mirror and nothing of object storage, and `hot` when it read neither. A read
 counts from the arrival of the request: that of the head or the identity alone, which
 admit the caller, makes it `cold`, as does the open of a namespace. A version
-check, which is the reader's own, does not count, also when the request waits for
-one. `s3_requests` counts from the start of the search, so it can be 0 when `cache` is
+check, which is the reader's own, and a read that another request makes do not
+count, also when the request waits for one. `s3_requests` counts from the start of the search, so it can be 0 when `cache` is
 `cold`. A search without hits reports no work: `hot`, and every counter 0.
 
 Search responses omit `stage_us` and `rerank_us` and keep `queue_wait_ms`

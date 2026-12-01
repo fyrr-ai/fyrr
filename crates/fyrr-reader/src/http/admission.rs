@@ -42,11 +42,12 @@ impl Admission {
             .await?;
         Ok(())
     }
-    pub(super) async fn head(&self) -> Result<ServingHead, ReaderError> {
+    /// Whether it holds a head that a check may use, with no read of storage.
+    pub(super) async fn holds_head(&self) -> bool {
         self.heads
-            .read(&self.store, &self.root)
+            .held(self.store.as_ref(), &self.root)
             .await
-            .map_err(Into::into)
+            .is_ok()
     }
     /// The head as storage holds it now, for readiness.
     pub(super) async fn fresh_head(&self) -> Result<ServingHead, ReaderError> {
@@ -55,12 +56,13 @@ impl Admission {
             .await
             .map_err(Into::into)
     }
-    /// The identity `pointer` names, and whether it was read from storage.
+    /// The identity `pointer` names; sets `read` when it read storage for it.
     pub(super) async fn identity(
         &self,
         config: &Config,
         pointer: &GenerationPointer,
-    ) -> Result<(Arc<IdentityArtifact>, bool), ReaderError> {
+        read: &mut bool,
+    ) -> Result<Arc<IdentityArtifact>, ReaderError> {
         let mut cached = self.cached_identity.lock().await;
         if let Some((bound, identity)) = cached.as_ref()
             && bound == pointer
@@ -70,8 +72,9 @@ impl Admission {
             {
                 return Err(AuthorizationUnavailable);
             }
-            return Ok((identity.clone(), false));
+            return Ok(identity.clone());
         }
+        *read = true;
         let identity: IdentityArtifact =
             crate::storage::artifact(self.store.as_ref(), &self.root, pointer).await?;
         if identity.namespace != config.namespace.name || identity.generation != pointer.generation
@@ -80,7 +83,7 @@ impl Admission {
         }
         let identity = Arc::new(identity);
         *cached = Some((pointer.clone(), identity.clone()));
-        Ok((identity, true))
+        Ok(identity)
     }
     /// Whether `subject` may use a route that needs one of `roles` in the
     /// namespace `name`, from the published keys alone, before anything of the
@@ -155,12 +158,11 @@ impl Admission {
         ),
         ReaderError,
     > {
-        let held = self.heads.copy();
-        let read_head = held.is_none();
-        let head = match held {
-            Some(head) => head,
-            None => self.head().await?,
-        };
+        let mut read = false;
+        let head = self
+            .heads
+            .read_for(&self.store, &self.root, &mut read)
+            .await?;
         let now = fyrr_core::clock::now();
         self.grant(subject, roles, &config.namespace.name).await?;
         let live = head.namespace == config.namespace.name
@@ -171,7 +173,7 @@ impl Admission {
         if !live && subject.api_key.is_none() {
             return Err(AuthorizationUnavailable);
         }
-        let (identity, read_identity) = self.identity(config, &head.identity).await?;
+        let identity = self.identity(config, &head.identity, &mut read).await?;
         let live = live && crate::storage::directory_published(config, &identity);
         let principal =
             identity
@@ -200,12 +202,7 @@ impl Admission {
                     .ok_or(AuthorizationUnavailable)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok((
-            principal.key.clone(),
-            groups,
-            head.identity,
-            read_head || read_identity,
-        ))
+        Ok((principal.key.clone(), groups, head.identity, read))
     }
 }
 
@@ -331,6 +328,43 @@ mod tests {
         }
     }
 
+    /// A request that is admitted by what another read meanwhile stored has
+    /// read nothing itself.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_request_that_reads_counts_a_read_of_storage() {
+        let mut test = Fixture::new().await;
+        let slow = object_store::throttle::ThrottledStore::new(
+            object_store::memory::InMemory::new(),
+            object_store::throttle::ThrottleConfig {
+                wait_get_per_call: std::time::Duration::from_secs(1),
+                ..Default::default()
+            },
+        );
+        for (path, bytes) in [
+            ("namespace/head.json".to_owned(), write_contract(&test.head)),
+            (
+                format!("namespace/{}", test.head.identity.object),
+                write_contract(&test.identity),
+            ),
+        ] {
+            slow.put(&Path::from(path), bytes.into()).await.unwrap();
+        }
+        test.admission = Admission::new(
+            Arc::new(slow),
+            Path::from("namespace"),
+            Arc::default(),
+            crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60)),
+            test.admission.api_keys.clone(),
+        );
+        assert!(test.authorize().await.unwrap().3);
+        assert!(!test.authorize().await.unwrap().3);
+        // The held head is too old, and the identity is the one held.
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        let (reads, joins) = tokio::join!(test.authorize(), test.authorize());
+        assert_eq!([reads.unwrap().3, joins.unwrap().3], [true, false]);
+        assert!(!test.authorize().await.unwrap().3);
+    }
+
     #[tokio::test]
     async fn repeated_admission_reads_fresh_head_without_refetching_identity() {
         let test = Fixture::new().await;
@@ -355,15 +389,15 @@ mod tests {
         );
         let before = test.mirror.totals().requests;
         let identity = shared
-            .identity(&test.config, &test.head.identity)
+            .identity(&test.config, &test.head.identity, &mut false)
             .await
             .unwrap();
         let cached = test
             .admission
-            .identity(&test.config, &test.head.identity)
+            .identity(&test.config, &test.head.identity, &mut false)
             .await
             .unwrap();
-        assert!(Arc::ptr_eq(&identity.0, &cached.0));
+        assert!(Arc::ptr_eq(&identity, &cached));
         assert_eq!(
             test.mirror.totals().requests,
             before,

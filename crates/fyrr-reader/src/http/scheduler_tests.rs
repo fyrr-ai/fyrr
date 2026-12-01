@@ -37,7 +37,6 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
                 config: config.clone(),
                 admission: admission.clone(),
                 service: service.clone(),
-                incarnation: String::new(),
             }),
             tokio::sync::mpsc::unbounded_channel().0,
         )),

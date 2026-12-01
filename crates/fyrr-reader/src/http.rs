@@ -84,8 +84,6 @@ struct Served {
     config: Config,
     admission: Arc<admission::Admission>,
     service: crate::serve::McpService,
-    /// The incarnation it was opened as.
-    incarnation: String,
 }
 impl Served {
     /// The admission of `reader`; every namespace shares the deployment's API keys.
@@ -103,13 +101,10 @@ impl Served {
     }
 }
 
-/// A namespace that is not open yet: its head, as it was found, and the caches
-/// of the head and the identity that admit callers until it is, and after.
+/// What admits callers to a prewarm of a namespace that is not open yet.
 struct Opening {
     config: Config,
     admission: admission::Admission,
-    incarnation: String,
-    heads: crate::storage::HeadCache,
     identities: crate::storage::ArtifactCache<fyrr_core::identity::IdentityArtifact>,
 }
 
@@ -135,7 +130,7 @@ struct Namespaces {
     api_keys: crate::storage::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
     configured: Arc<Served>,
     open: std::sync::Mutex<Open<Served>>,
-    /// The namespaces that prewarms are opening: each holds a place in `open`.
+    /// The namespaces that a prewarm waits for.
     opening: std::sync::Mutex<BTreeMap<String, Arc<Opening>>>,
     /// One per live namespace, held by its scheduler until it ends.
     slots: Arc<Semaphore>,
@@ -156,8 +151,8 @@ impl Drop for Slot {
         self.closed.notify_waiters();
     }
 }
-/// How long an open, and a prewarm from its request on, may take.
-fn preparation_limit() -> Duration {
+/// How long a prewarm may wait and keep a namespace awake.
+fn prewarm_limit() -> Duration {
     #[cfg(feature = "test-store")]
     if let Some(limit) = crate::storage::test_store::preparation_limit() {
         return limit;
@@ -305,178 +300,159 @@ impl Namespaces {
         }
         Ok(self.cell(name, false)?.and_then(|cell| cell.get().cloned()))
     }
-    /// The namespace `name`, found by one read of its head, which is all it
-    /// costs and keeps nothing; `None` when it has no head or no content.
-    async fn find(&self, name: &str) -> Result<Option<Opening>> {
-        let config = self.config(name);
-        let Some((heads, head)) = crate::storage::HeadCache::first(&config).await? else {
-            return Ok(None);
-        };
-        let (store, root) = crate::storage::namespace_store(&config)?;
-        let identities = crate::storage::ArtifactCache::default();
-        Ok(Some(Opening {
-            admission: admission::Admission::new(
-                store,
-                root,
-                identities.clone(),
-                heads.clone(),
-                self.api_keys.clone(),
-            ),
-            config,
-            incarnation: head.incarnation,
-            heads,
-            identities,
-        }))
-    }
-    /// The namespace `name`, opened if it is not, and whether it was not;
-    /// `None` as for [`Self::find`]. The open outlives a request that gives up
-    /// on it.
+    /// The namespace `name`, opened if it is not; `None` when it has no head
+    /// or no content. A namespace that cannot be served costs one read of its
+    /// head and nothing is kept for it. The open outlives a request that gives
+    /// up on it. Whether this request read storage for it comes with it.
     async fn get(self: &Arc<Self>, name: &str) -> Result<Option<(Arc<Served>, bool)>> {
         if let Some(served) = self.opened(name)? {
             return Ok(Some((served, false)));
         }
-        let Some(opening) = self.find(name).await? else {
+        if crate::storage::optional_head(&self.config(name))
+            .await?
+            .is_none_or(|head| head.content.is_none())
+        {
             return Ok(None);
-        };
+        }
         let Some(cell) = self.cell(name, true)? else {
             unreachable!("a place is made on request");
         };
-        let this = self.clone();
-        tokio::spawn(async move { this.open(&opening, &cell).await })
+        let (this, name) = (self.clone(), name.to_owned());
+        tokio::spawn(async move {
+            cell.get_or_try_init(|| async move {
+                // A namespace that is closing holds its place until it is gone.
+                let permit = tokio::time::timeout(IO_TIMEOUT, this.slots.clone().acquire_owned())
+                    .await
+                    .map_err(|_| Busy)?
+                    .map_err(|_| Busy)?;
+                let config = this.config(&name);
+                // The mirror of the configured namespace: one budget for all.
+                let mirror =
+                    crate::search::PreparedReader::mirror_dataset_directory(&this.process)?;
+                let slot = Slot {
+                    closed: this.closed.clone(),
+                    _permit: permit,
+                };
+                let reader = loop {
+                    let reader = crate::search::PreparedReader::open_in(
+                        &config,
+                        this.budget.clone(),
+                        crate::search::AUTHORIZATION_CACHE_MAX_BYTES / MAX_OPEN_NAMESPACES,
+                        Some(mirror.clone()),
+                    )
+                    .await?;
+                    let funded = reader.readiness_state();
+                    if funded.state != crate::generation::GenerationState::Cold
+                        && !funded.cache_degraded
+                    {
+                        break reader;
+                    }
+                    // The envelope is shared by every open namespace: one it
+                    // cannot fund in full takes the memory of the least
+                    // recently used one that serves nothing, once that has ended.
+                    let closed = this.closed.notified();
+                    tokio::pin!(closed);
+                    closed.as_mut().enable();
+                    if !this.close_idle(None, "memory_budget") {
+                        break reader;
+                    }
+                    drop(reader);
+                    let _ = tokio::time::timeout(IO_TIMEOUT, closed).await;
+                };
+                let config = reader.config.clone();
+                let admission = Served::admission_of(&reader, this.api_keys.clone());
+                let room = crate::serve::Room {
+                    name: name.clone(),
+                    asks: this.asks.clone(),
+                    reply: Arc::default(),
+                };
+                let service = crate::serve::start_guarded(reader, slot, true, Some(room)).await?;
+                Ok(Arc::new(Served {
+                    config,
+                    admission,
+                    service,
+                }))
+            })
             .await
-            .map_err(|_| StorageUnavailable)?
-            .map(|served| Some((served, true)))
-    }
-    /// Opens a namespace in its place, once for all who ask. One that takes
-    /// longer than a preparation may gives its place up.
-    async fn open(
-        self: &Arc<Self>,
-        opening: &Opening,
-        cell: &tokio::sync::OnceCell<Arc<Served>>,
-    ) -> Result<Arc<Served>> {
-        let this = self.clone();
-        let name = &opening.config.namespace.name;
-        let open = cell.get_or_try_init(|| async move {
-            // A namespace that is closing holds its place until it is gone.
-            let permit = tokio::time::timeout(IO_TIMEOUT, this.slots.clone().acquire_owned())
-                .await
-                .map_err(|_| Busy)?
-                .map_err(|_| Busy)?;
-            // The mirror of the configured namespace: one budget for all.
-            let mirror = crate::search::PreparedReader::mirror_dataset_directory(&this.process)?;
-            let slot = Slot {
-                closed: this.closed.clone(),
-                _permit: permit,
-            };
-            let reader = loop {
-                let reader = crate::search::PreparedReader::open_in(
-                    &opening.config,
-                    this.budget.clone(),
-                    crate::search::AUTHORIZATION_CACHE_MAX_BYTES / MAX_OPEN_NAMESPACES,
-                    Some(crate::search::FirstOpen {
-                        mirror: mirror.clone(),
-                        incarnation: opening.incarnation.clone(),
-                        heads: opening.heads.clone(),
-                        identities: opening.identities.clone(),
-                    }),
-                )
-                .await?;
-                let funded = reader.readiness_state();
-                if funded.state != crate::generation::GenerationState::Cold
-                    && !funded.cache_degraded
-                {
-                    break reader;
-                }
-                // The envelope is shared by every open namespace: one it
-                // cannot fund in full takes the memory of the least
-                // recently used one that serves nothing, once that has ended.
-                let closed = this.closed.notified();
-                tokio::pin!(closed);
-                closed.as_mut().enable();
-                if !this.close_idle(None, "memory_budget") {
-                    break reader;
-                }
-                drop(reader);
-                let _ = tokio::time::timeout(IO_TIMEOUT, closed).await;
-            };
-            let config = reader.config.clone();
-            let admission = Served::admission_of(&reader, this.api_keys.clone());
-            let incarnation = reader.manifest.incarnation.clone();
-            let room = crate::serve::Room {
-                name: name.to_owned(),
-                asks: this.asks.clone(),
-                reply: Arc::default(),
-            };
-            let service = crate::serve::start_guarded(reader, slot, true, Some(room)).await?;
-            Ok(Arc::new(Served {
-                config,
-                admission,
-                service,
-                incarnation,
-            }))
-        });
-        tokio::time::timeout(preparation_limit(), open)
-            .await
-            .map_err(|_| PreparationDeadline)?
             .cloned()
+        })
+        .await
+        .map_err(|_| StorageUnavailable)?
+        .map(|served| Some((served, true)))
     }
     /// The namespace `name` for a request to prewarm it, which does not wait for
-    /// its open: the open one, the one that a prewarm is opening, or one that is
-    /// found; `None` as for [`Self::find`].
+    /// its open: the open one, or what admits callers to one that is not, read
+    /// anew when a prewarm that waits for it holds none young enough; `None` as
+    /// for [`Self::get`].
     async fn named(&self, name: &str) -> Result<Option<Named>> {
-        // In this order: what is no longer opening has been opened.
-        let opening = crate::sync::lock(&self.opening).get(name).cloned();
-        if let Some(opening) = opening {
-            return Ok(Some(Named::Opening(opening)));
+        let known = crate::sync::lock(&self.opening).get(name).cloned();
+        if let Some(opening) = &known
+            && opening.admission.holds_head().await
+        {
+            return Ok(Some(Named::Opening(opening.clone())));
         }
         if let Some(served) = self.opened(name)? {
             return Ok(Some(Named::Served(served)));
         }
-        Ok(self
-            .find(name)
-            .await?
-            .map(|found| Named::Opening(Arc::new(found))))
+        let config = self.config(name);
+        let Some(heads) = crate::storage::HeadCache::first(&config).await? else {
+            return Ok(None);
+        };
+        let identities = known.map_or_else(Arc::default, |known| known.identities.clone());
+        let (store, root) = crate::storage::namespace_store(&config)?;
+        let found = Arc::new(Opening {
+            admission: admission::Admission::new(
+                store,
+                root,
+                identities.clone(),
+                heads,
+                self.api_keys.clone(),
+            ),
+            config,
+            identities,
+        });
+        if let Some(known) = crate::sync::lock(&self.opening).get_mut(name) {
+            known.clone_from(&found);
+        }
+        Ok(Some(Named::Opening(found)))
     }
-    /// Opens and warms a namespace in the background, unless a prewarm is
-    /// opening it already. It takes a place as any request does, and `Busy`
-    /// when there is none. It ends with the namespace it was asked for, and
-    /// when its time is up.
+    /// Opens a namespace in the background, as a query does, and asks it to
+    /// warm, unless a prewarm waits for it already. `Busy` without a place. It
+    /// waits no longer than a preparation may take; the open goes on.
     fn prewarm(self: &Arc<Self>, asked: &Arc<Opening>) -> Result<()> {
-        let until = tokio::time::Instant::now() + preparation_limit();
+        let until = tokio::time::Instant::now() + prewarm_limit();
         let name = asked.config.namespace.name.clone();
         let mut opening = crate::sync::lock(&self.opening);
         if opening.contains_key(&name) {
             return Ok(());
         }
-        let Some(cell) = self.cell(&name, true)? else {
-            unreachable!("a place is made on request");
-        };
+        let place = self.cell(&name, true)?;
         opening.insert(name.clone(), asked.clone());
         drop(opening);
         let held = Prewarming {
             namespaces: self.clone(),
             name,
         };
-        let asked = asked.clone();
         tokio::spawn(async move {
             let Prewarming { namespaces, name } = &held;
-            let warming = match namespaces.open(&asked, &cell).await {
-                // A query opened the namespace that took its place.
-                Ok(served) if served.incarnation != asked.incarnation => return,
-                Ok(served) => served.service.prewarm(until),
-                Err(code) => Err(code),
+            let opened = tokio::time::timeout_at(until, namespaces.get(name)).await;
+            drop(place);
+            let warming = match opened {
+                Ok(Ok(Some((served, _)))) => served.service.prewarm(until),
+                Ok(Ok(None)) => return,
+                Ok(Err(code)) => Err(code),
+                Err(_) => Err(PreparationDeadline),
             };
-            match warming {
-                Ok(()) | Err(PreparationSuperseded) => {}
-                Err(code) => crate::telemetry::emit(format_args!(
+            if let Err(code) = warming {
+                crate::telemetry::emit(format_args!(
                     "telemetry namespace=prewarm_failed reason={code} name={name}"
-                )),
+                ));
             }
         });
         Ok(())
     }
 }
-/// A prewarm that opens a namespace, until it has or could not.
+/// A prewarm that waits for a namespace to open.
 struct Prewarming {
     namespaces: Arc<Namespaces>,
     name: String,
@@ -1159,11 +1135,9 @@ async fn readiness(State(state): State<HttpState>) -> Response {
     if head.namespace != state.config.namespace.name
         || !state
             .admission
-            .identity(&state.config, &head.identity)
+            .identity(&state.config, &head.identity, &mut false)
             .await
-            .is_ok_and(|(identity, _)| {
-                crate::storage::directory_published(&state.config, &identity)
-            })
+            .is_ok_and(|identity| crate::storage::directory_published(&state.config, &identity))
     {
         return error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable);
     }
@@ -1247,7 +1221,7 @@ async fn prewarm(State(state): State<HttpState>, request: Request) -> Response {
     }
     let started = match named {
         Named::Served(served) => {
-            let until = tokio::time::Instant::now() + preparation_limit();
+            let until = tokio::time::Instant::now() + prewarm_limit();
             served.service.prewarm(until)
         }
         Named::Opening(opening) => state.namespaces.prewarm(&opening),
@@ -1385,7 +1359,6 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
         asks: asks.clone(),
         reply: Arc::default(),
     };
-    let incarnation = reader.manifest.incarnation.clone();
     let service = crate::serve::start_guarded(reader, (), false, Some(room)).await?;
     let namespaces = Arc::new(Namespaces::new(
         process,
@@ -1395,7 +1368,6 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
             config: config.clone(),
             admission: admission.clone(),
             service: service.clone(),
-            incarnation,
         }),
         asks,
     ));

@@ -773,8 +773,8 @@ impl Prewarmed {
     }
 }
 
-/// A prewarm costs what the first request of a namespace costs, a repeated one
-/// nothing while the namespace opens and while it is warmed, and a caller it
+/// A prewarm costs what the first request of a namespace costs and the reads that
+/// admit its caller before the open, a repeated one nothing while the namespace opens and while it is warmed, and a caller it
 /// refuses the head and the identity.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "real executable and local storage; scripts/ci"]
@@ -806,10 +806,15 @@ async fn a_prewarm_stays_within_the_budget_of_a_first_request() {
     test.repeat().await;
     test.hold.release();
     test.warmed(Prewarmed::NAME, 20).await;
-    // The caller's head read, the two of the open and the one that ends the
-    // warming, besides the version checks.
+    // Besides what a query costs, whose open admits it, the identity and a head
+    // read that admit the caller; one more head ends the warming.
     let checks = usize::try_from(started.elapsed().as_secs() / 30).unwrap();
-    within("a prewarm", test.seen.since(mark), OPEN_BUDGET, 4 + checks);
+    within(
+        "a prewarm",
+        test.seen.since(mark),
+        OPEN_BUDGET + 1,
+        5 + checks,
+    );
 
     let mark = test.seen.len();
     let (status, body) = test.post(6, "query").await;

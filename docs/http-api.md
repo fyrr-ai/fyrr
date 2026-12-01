@@ -133,7 +133,8 @@ read nothing from object storage.
   published revocation so binds these requests as it binds a query. While the
   namespace is open its version checks keep the head young. One for a namespace
   that is warm does nothing, or reads the head if the namespace was idle.
-- **Room.** It uses what a first query uses, no more: one of the 8 places, the memory budget
+- **Room.** It opens the namespace as a first query does, with a read of the head and the
+  identity before that: one of the 8 places, the memory budget
   and the mirror budget of the [routes](#routes), and it closes only a namespace that serves
   no request. When every place is taken it answers `503 busy`. When the memory or the mirror has
   no room, or the open fails, that shows only in the log
@@ -143,11 +144,10 @@ read nothing from object storage.
   longer than any other that is idle, and can be closed before its first query.
 - **Idle.** A namespace with a prewarm in progress keeps checking its version and goes on
   until it is warm, its warming fails or 15 minutes have passed since the request. Then
-  it makes no request until the next one, as any idle namespace. An open that has not
-  ended by then, whoever asked for it, gives its place up.
+  it makes no request until the next one, as any idle namespace.
 - **Changes.** A version published meanwhile is warmed instead of the one before. A
-  prewarm ends without a word when its namespace is deleted or another is
-  created in its place: the caller was not admitted to that one.
+  namespace created in place of a deleted one is opened and warmed like any open one; the
+  prewarm returns no row, and every later request is authorized by itself.
 
 ## Namespace report
 
