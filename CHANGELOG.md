@@ -932,6 +932,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - A content sync counts only the content of its own source toward the 1,000 envelopes or
   16 GiB that may wait (`content_backpressure`). A source whose content waits, as while
   its rejected permissions read is not replaced, stopped the content syncs of all.
+- A write that creates a namespace over objects that a deleted one left is
+  `409 namespace_not_empty`, whatever the objects are. It was `503 unavailable` with
+  `Retry-After` for ever, unless they were envelopes. While the deletion runs it is
+  `503 unavailable`, as before.
+- `DELETE /v1/namespaces/{namespace}` on a store without conditional delete is
+  `409 conditional_delete_unsupported`, not `503 unavailable` with `Retry-After`.
+- `fyrr writer namespace delete` ends with `namespace_deleting` (over HTTP
+  `409 namespace_not_empty`) when a listed object is not removed by a delete, as the
+  folder marker `x/` on S3. It listed and deleted it without end.
+- A permissions read that changes nothing writes its cursor once less.
 - A listing with `rerank` is `400 invalid_argument`, as one with `boosts` or `caps` is,
   unless it sets `enabled` to `false`. The reranker was ignored.
 - `contains_any`, `contains_all` and `contains_none` take `-0.0` and `0.0` of an array

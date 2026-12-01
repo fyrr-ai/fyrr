@@ -107,23 +107,6 @@ fn changes(
     Ok(changes)
 }
 
-/// The namespace is not to be created over what a deleted one left: its
-/// envelopes would be published into the new one.
-async fn leftovers(
-    store: &dyn object_store::ObjectStore,
-    root: &object_store::path::Path,
-) -> Result<(), ApiError> {
-    match store
-        .list(Some(&root.clone().join("envelopes")))
-        .next()
-        .await
-    {
-        None => Ok(()),
-        Some(Ok(_)) => Err(ApiError(409, "namespace_not_empty")),
-        Some(Err(_)) => Err(ApiError(503, "unavailable")),
-    }
-}
-
 /// Every success answer follows what was written being durable.
 async fn durable(config: &Config) -> Result<(), ApiError> {
     fyrr_reader::storage::observed_durability(config)?
@@ -243,8 +226,22 @@ async fn publish_settings(
     match &existing {
         Some(head) => add_inferred(config, head, &request.added).await?,
         None => {
-            leftovers(store.as_ref(), &root).await?;
-            crate::commit::create_with(config, request.settings.clone()).await?;
+            let mut repeated = false;
+            loop {
+                match crate::commit::create_with(config, request.settings.clone()).await {
+                    // A repeated request finds the namespace, or that its deletion has
+                    // ended.
+                    Err(WriterError::NamespaceDeleting)
+                        if crate::commit::in_use(config).await? =>
+                    {
+                        return Err(ApiError(503, "unavailable"));
+                    }
+                    // What refused it may have been the fence of a deletion that has
+                    // ended since.
+                    Err(WriterError::NamespaceDeleting) if !repeated => repeated = true,
+                    created => break created?,
+                }
+            }
         }
     }
     let head = fyrr_reader::storage::optional_head(config)

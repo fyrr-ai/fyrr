@@ -1672,6 +1672,41 @@ async fn a_sync_worker_reads_no_more_manifests_as_the_history_grows() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A permissions read whose batches change nothing writes the cursor three times: to
+/// take its lease, with the end of the read, and to give the lease back.
+#[tokio::test]
+#[ignore = "real worker and local storage; scripts/ci"]
+async fn a_permissions_read_that_changes_nothing_writes_its_cursor_three_times() {
+    let setup = setup_sized(Backend::Local, 8);
+    let (worker, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
+    incremental::publish_initial(&worker, &commit, &root);
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
+    incremental::input(
+        &root,
+        json!({"epoch":2,"permissions":[[{"id":"a","revision":"p1","readers":["grp:group"]}]]}),
+    );
+    coordination::worker_sync(
+        &corrections::proxied(&worker, &proxy),
+        &["incremental", "--kind", "permissions"],
+    );
+    let mut writes = seen.all(0);
+    writes.retain(|request| writes_storage(request));
+    assert_eq!(writes, ["PUT cursors/incremental-permissions.json"; 3]);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let path = ns.join("cursors").join("incremental-permissions.json");
+    let cursor: fyrr_core::connector::CursorState =
+        fyrr_reader::storage::read_contract(store.as_ref(), &path)
+            .await
+            .unwrap();
+    assert_eq!(cursor.cursor.as_deref(), Some("2-0"));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Rows per request, requests, and rows per partition of the merged-index
 /// fixture below. Eight bits of a 1,024-dimension vector make a file of
 /// partitions of 6,000 rows larger than the 2 MiB below which the mirror copies

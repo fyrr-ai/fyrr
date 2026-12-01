@@ -544,6 +544,51 @@ async fn interrupted_delete_finishes_when_run_again_on_local_storage() {
     assert!(created.status.success(), "{}", report(&created));
 }
 
+/// A listed key that a delete does not remove, as of the folder marker `marker/` on S3,
+/// which is listed as `marker`, ends the deletion with an error. Once it is gone, the
+/// deletion run again finishes.
+#[tokio::test]
+#[ignore = "real CLI namespace deletion on local storage"]
+async fn delete_ends_when_a_listed_key_is_not_removed_on_local_storage() {
+    use futures::TryStreamExt;
+    let (_, commit, _root) = without_sources();
+    let config = fyrr_core::config::load(&commit).unwrap().config;
+    let commit = quick_lease(&commit);
+    let name = config.namespace.name.clone();
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    let marker = namespace.clone().join("marker");
+    let listing = format!("list-type=2&prefix={namespace}/ ");
+    let listed: corrections::ResponseTransform = Arc::new(move |request, response| {
+        if request.contains(&listing) {
+            corrections::rewrite_ok_body(response, |body| {
+                let mut objects: Vec<Value> = serde_json::from_slice(body).unwrap();
+                objects.push(
+                    json!({"location": marker.as_ref(), "size": 0, "e_tag": null,
+                    "version": null, "last_modified": fyrr_core::clock::now()}),
+                );
+                *body = serde_json::to_vec(&objects).unwrap();
+                true
+            });
+        }
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (proxy, guard) = corrections::proxy_transform(endpoint, stop.clone(), listed, None);
+    let marked = corrections::proxied(&commit, &proxy);
+    let args = ["writer", "namespace", "delete", "--delete-data", &name];
+    let output = CommitProcess::spawn_command(&marked, &args, stop).finish_bounded();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("namespace_deleting"), "{said}");
+    let left: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
+    assert_eq!(left.len(), 1, "the fence: {left:?}");
+    drop(guard);
+    let resumed = delete_command(&commit, &["delete", "--delete-data", &name]);
+    assert!(resumed.status.success(), "{}", report(&resumed));
+    let left: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 #[tokio::test]
 #[ignore = "real writer HTTP namespace deletion on local storage"]
 async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage() {

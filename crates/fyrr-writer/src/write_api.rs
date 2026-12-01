@@ -199,6 +199,10 @@ impl From<WriterError> for ApiError {
             WriterError::AttributeTypeChange => Self(409, "attribute_type_change_refused"),
             WriterError::AttributeRemoval => Self(409, "attribute_removal_refused"),
             WriterError::NamespaceChanged => Self(409, "namespace_changed"),
+            WriterError::NamespaceDeleting => Self(409, "namespace_not_empty"),
+            WriterError::ConditionalDeleteUnsupported => {
+                Self(409, "conditional_delete_unsupported")
+            }
             WriterError::NamespaceNotPublished => Self(409, "namespace_not_published"),
             WriterError::CommitterBusy => Self(503, "busy"),
             WriterError::SettingsInvalid => Self(400, "settings_invalid"),
