@@ -601,15 +601,10 @@ pub async fn reconcile(
         present.extend(p.root_ids.iter().cloned());
         previous = before.previous;
     }
-    let mut scan = dataset.scan();
-    scan.project(&["source_id", "root_id", "metadata_json"])
-        .map_err(|_| WriterError::ListingInvalid)?
-        .filter(&crate::source::rows_filter(&envelope.source_id))
-        .map_err(|_| WriterError::ListingInvalid)?;
     // Listing necessarily visits all IDs, but projects no text/vector and bounds the delete output.
     // Of the markers only a purged document's holds rights that a delete ends: a permissions
     // read may name a document before its first content.
-    let mut stream = scan
+    let mut stream = listing_scan(dataset, &envelope.source_id)?
         .try_into_stream()
         .await
         .map_err(|_| WriterError::ChangedRowScanFailed)?;
@@ -694,6 +689,21 @@ pub async fn reconcile(
         )?);
     }
     Ok(Some((changed, write_rows(config, rows).await?, false)))
+}
+
+/// The rows of a source that a listing is held against: all of them, so the scan keeps
+/// Lance's rows of a batch and its read-ahead. With the bound on bytes, as in
+/// [`in_steps`], Lance joins no two fragments that an index found; read early, rows that
+/// no index finds are not fetched apart, as one batch whatever their bytes.
+fn listing_scan(dataset: &Dataset, source: &str) -> Result<lance::dataset::scanner::Scanner> {
+    let mut scan = dataset.scan();
+    scan.project(&["source_id", "root_id", "metadata_json"])
+        .map_err(|_| WriterError::ListingInvalid)?
+        .filter(&crate::source::rows_filter(source))
+        .map_err(|_| WriterError::ListingInvalid)?
+        .materialization_style(lance::dataset::scanner::MaterializationStyle::AllEarly)
+        .batch_size_bytes(STEP_BYTES);
+    Ok(scan)
 }
 
 /// What `envelope` lists as part `at` of the listing that `last` ends: none when
@@ -1096,7 +1106,8 @@ mod tests {
 
     /// A step of a scan holds at most its rows, and where the indexes of the published
     /// table find them, those of one fragment, however many fragments have few: the rows
-    /// of wide documents together are more than one array holds.
+    /// of wide documents together are more than one array holds. The scan of a listing
+    /// never joins fragments.
     #[tokio::test]
     async fn a_step_is_bounded_with_and_without_an_index() {
         use lance::index::DatasetIndexExt;
@@ -1135,19 +1146,22 @@ mod tests {
                 }
             }
             let dataset = Dataset::open(directory.to_str().unwrap()).await.unwrap();
-            let mut scan = dataset.scan();
-            scan.filter(&keys_filter("one", &roots)).unwrap();
-            let batches: Vec<_> = in_steps(&mut scan)
-                .try_into_stream()
-                .await
-                .unwrap()
-                .try_collect()
-                .await
-                .unwrap();
-            let rows: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
-            assert_eq!(rows.iter().sum::<usize>(), 4 * 32, "{indexed}");
-            let step = if indexed > 0 { 4 } else { STEP_ROWS };
-            assert!(rows.iter().all(|rows| *rows <= step), "{indexed}: {rows:?}");
+            let mut step = dataset.scan();
+            step.filter(&keys_filter("one", &roots)).unwrap();
+            let in_step = if indexed > 0 { 4 } else { STEP_ROWS };
+            let listing = listing_scan(&dataset, "one").unwrap();
+            for (scan, most) in [(in_steps(&mut step), in_step), (&listing, 4)] {
+                let batches: Vec<_> = scan
+                    .try_into_stream()
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let rows: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
+                assert_eq!(rows.iter().sum::<usize>(), 4 * 32, "{indexed}");
+                assert!(rows.iter().all(|rows| *rows <= most), "{indexed}: {rows:?}");
+            }
         }
         std::fs::remove_dir_all(&directory).unwrap();
     }
