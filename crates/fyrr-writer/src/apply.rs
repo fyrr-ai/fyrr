@@ -275,28 +275,42 @@ pub(crate) fn row_size(rows: &[RecordBatch]) -> Result<(u64, u64)> {
         .iter()
         .flat_map(|b| b.columns())
         .try_fold(ROW_OVERHEAD_BYTES, |sum, a| {
-            let bytes = if let Some(list) = a.as_any().downcast_ref::<ListArray>() {
-                let mut bytes = (list.len() as u64 + 1) * 4 + list.len().div_ceil(8) as u64;
-                for row in 0..list.len() {
-                    if !list.is_null(row) {
-                        bytes += list
-                            .value(row)
-                            .to_data()
-                            .get_slice_memory_size()
-                            .map_err(|_| WriterError::ChangedRowsInvalid)?
-                            as u64;
-                    }
-                }
-                bytes
-            } else {
-                a.to_data()
-                    .get_slice_memory_size()
-                    .map_err(|_| WriterError::ChangedRowsInvalid)? as u64
-            };
-            sum.checked_add(bytes)
+            sum.checked_add(column_size(a)?)
                 .ok_or(WriterError::EnvelopeBoundsInvalid)
         })?;
     Ok((count, bytes))
+}
+
+fn column_size(a: &ArrayRef) -> Result<u64> {
+    if let Some(list) = a.as_any().downcast_ref::<ListArray>() {
+        let mut bytes = (list.len() as u64 + 1) * 4 + list.len().div_ceil(8) as u64;
+        for row in 0..list.len() {
+            if !list.is_null(row) {
+                bytes += list
+                    .value(row)
+                    .to_data()
+                    .get_slice_memory_size()
+                    .map_err(|_| WriterError::ChangedRowsInvalid)? as u64;
+            }
+        }
+        return Ok(bytes);
+    }
+    let bytes = a.to_data().get_slice_memory_size();
+    Ok(bytes.map_err(|_| WriterError::ChangedRowsInvalid)? as u64)
+}
+
+/// What a column of strings holds at most in one batch: the offsets of its array, and
+/// of the strings of its lists, have 32 bits.
+pub(crate) const COLUMN_BYTES: u64 = 3 * 512 * 1024 * 1024;
+
+/// Whether the offsets of an array of `kind` count bytes.
+fn of_strings(kind: &arrow_schema::DataType) -> bool {
+    use arrow_schema::DataType::{Binary, List, Utf8};
+    match kind {
+        Utf8 | Binary => true,
+        List(item) => matches!(item.data_type(), Utf8 | Binary),
+        _ => false,
+    }
 }
 /// Genesis deletes need the same published tombstone authority as later Updates.
 pub async fn initial_deletes(
@@ -506,14 +520,28 @@ fn in_steps(scan: &mut lance::dataset::scanner::Scanner) -> &lance::dataset::sca
         .fragment_readahead(1)
 }
 
-/// Rows written in steps of at most a group's rows and bytes, or of one row
-/// that is over them alone: the rows of a step not yet written, and the
-/// fragments of those written.
-#[derive(Default)]
+/// Rows written in steps of at most a group's rows and bytes, and of no column of
+/// strings over [`COLUMN_BYTES`], or of one row that is over them alone: the rows of
+/// a step not yet written, and the fragments of those written.
 pub(crate) struct Steps {
     rows: Vec<RecordBatch>,
     held: (u64, u64),
+    /// The bytes of each column of strings held, and their bound.
+    columns: Vec<u64>,
+    column: u64,
     fragments: Vec<serde_json::Value>,
+}
+
+impl Default for Steps {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            held: (0, 0),
+            columns: Vec::new(),
+            column: COLUMN_BYTES,
+            fragments: Vec::new(),
+        }
+    }
 }
 
 impl Steps {
@@ -523,10 +551,22 @@ impl Steps {
     pub(crate) async fn push(&mut self, config: &Config, batch: RecordBatch) -> Result<()> {
         let mut start = 0;
         for row in 0..batch.num_rows() {
-            let (count, bytes) = row_size(&[batch.slice(row, 1)])?;
-            let bytes = bytes - ROW_OVERHEAD_BYTES;
+            let one = batch.slice(row, 1);
+            let sizes = one.columns().iter().map(column_size);
+            let mut sizes = sizes.collect::<Result<Vec<_>>>()?;
+            let bytes = sizes.iter().sum::<u64>();
+            for (size, field) in sizes.iter_mut().zip(one.schema().fields()) {
+                if !of_strings(field.data_type()) {
+                    *size = 0;
+                }
+            }
+            if self.columns.len() < sizes.len() {
+                self.columns.resize(sizes.len(), 0);
+            }
             if (!self.rows.is_empty() || row > start)
-                && (self.held.0 + count > fyrr_reader::storage::group_max_rows()
+                && (self.held.0 + 1 > fyrr_reader::storage::group_max_rows()
+                    || (self.columns.iter().zip(&sizes))
+                        .any(|(held, size)| held + size > self.column)
                     || ROW_OVERHEAD_BYTES
                         .saturating_add(self.held.1)
                         .saturating_add(bytes)
@@ -537,10 +577,14 @@ impl Steps {
                 }
                 start = row;
                 self.held = (0, 0);
+                self.columns.fill(0);
                 let full = std::mem::take(&mut self.rows);
                 self.fragments.extend(write_fragments(config, full).await?);
             }
-            self.held = (self.held.0 + count, self.held.1.saturating_add(bytes));
+            self.held = (self.held.0 + 1, self.held.1.saturating_add(bytes));
+            for (held, size) in self.columns.iter_mut().zip(sizes) {
+                *held += size;
+            }
         }
         if batch.num_rows() > start {
             self.rows.push(batch.slice(start, batch.num_rows() - start));
@@ -1265,11 +1309,38 @@ mod tests {
             .iter()
             .map(|f| f["physical_rows"].as_u64().unwrap())
             .collect();
-        std::fs::remove_dir_all(&directory).ok();
         assert_eq!(
             sizes,
             [2, 2, 1],
             "each step is within the bounds of a group"
         );
+        // Under the default bounds of a group, two of five rows with 100 KiB of
+        // metadata fit the bound of a column, three do not.
+        let wide = |root: &str| {
+            let state = DocumentState {
+                revision: Some("r".repeat(100 * 1024)),
+                ..Default::default()
+            };
+            let element = config.namespace.settings.dense_element;
+            marker_row(config.embedding.dimensions, element, "source", root, &state).unwrap()
+        };
+        let rows: Vec<_> = (0..5).map(|n| wide(&format!("root-{n}"))).collect();
+        let batch = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::gib(4);
+        for rows in [vec![batch], rows] {
+            let mut steps = Steps {
+                column: 250 * 1024,
+                ..Default::default()
+            };
+            for batch in rows {
+                steps.push(&config, batch).await.unwrap();
+            }
+            let fragments = steps.finish(&config).await.unwrap();
+            let sizes: Vec<_> = (fragments.iter())
+                .map(|f| f["physical_rows"].as_u64().unwrap())
+                .collect();
+            assert_eq!(sizes, [2, 2, 1], "no column of a step is over its bound");
+        }
+        std::fs::remove_dir_all(&directory).ok();
     }
 }

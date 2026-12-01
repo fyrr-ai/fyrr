@@ -938,9 +938,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
-- A listing is compared with documents of many readers or containers in batches that fit
-  in memory one by one. The commit that applied it failed, and every later one, once the
-  rights of those that Lance read together passed 2 GiB.
+- Documents of many records with many readers or containers stop no commit. A listing is
+  compared with them in batches that fit in memory one by one, and what a permissions read
+  rewrites of them is written in steps whose columns hold at most 1.5 GiB: each failed the
+  commit and every later one past 2 GiB. A sync splits a page of them, where the worker
+  ended, and quarantines a document that is over that alone (`document_oversized`); a
+  write request that is over it is refused (`413 request_too_large`).
 - A content sync counts only the content of its own source toward the 1,000 envelopes or
   16 GiB that may wait (`content_backpressure`). A source whose content waits, as while
   its rejected permissions read is not replaced, stopped the content syncs of all.

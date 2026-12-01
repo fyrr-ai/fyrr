@@ -223,10 +223,11 @@ pub fn quarantine_reason(config: &Config, change: &DocumentChange) -> Option<&'s
         .iter()
         .map(|s| s.text.len() as u64)
         .sum::<u64>();
-    let Ok((work, estimate)) = weigh_change(config, change) else {
+    let Ok((work, estimate, column)) = weigh_change(config, change) else {
         return Some(WriterError::DocumentInvalid.as_str());
     };
     if work > fyrr_reader::storage::group_max_rows()
+        || column > crate::apply::COLUMN_BYTES
         || estimate.saturating_add(16384) > config.writer.commit.group_max_bytes.as_u64()
         || text_bytes > config.writer.document_max_bytes.as_u64()
     {
@@ -285,23 +286,25 @@ impl std::fmt::Debug for ContentChange {
 }
 
 /// The records one change writes and its estimated size, the unit of an envelope's bounds.
-fn weigh(config: &Config, change: &ContentChange) -> Result<(u64, u64)> {
+/// The rows of `change`, its bytes in an envelope, and those of the widest column of
+/// strings of its rows, as [`weigh_change`] bounds it.
+fn weigh(config: &Config, change: &ContentChange) -> Result<(u64, u64, u64)> {
     match change {
         ContentChange::Write(change, condition) => {
-            let (work, estimate) = weigh_change(config, change)?;
+            let (work, estimate, column) = weigh_change(config, change)?;
             let condition = match condition {
                 Some(condition) => serde_json::to_vec(condition)
                     .map_err(|_| WriterError::DocumentInvalid)?
                     .len() as u64,
                 None => 0,
             };
-            Ok((work, estimate + condition))
+            Ok((work, estimate + condition, column))
         }
         // The documents it matches are not known yet: only the committer's
         // check of the records it really writes can refuse them.
         ContentChange::Where(writes) => {
             let encoded = serde_json::to_vec(writes).map_err(|_| WriterError::DocumentInvalid)?;
-            Ok((1, encoded.len() as u64))
+            Ok((1, encoded.len() as u64, 0))
         }
         ContentChange::Present(document) => {
             let encoded = serde_json::to_vec(document).map_err(|_| WriterError::DocumentInvalid)?;
@@ -312,21 +315,12 @@ fn weigh(config: &Config, change: &ContentChange) -> Result<(u64, u64)> {
             } else {
                 record_estimate(config)
             };
-            Ok((1, encoded.len() as u64 + row))
+            Ok((1, encoded.len() as u64 + row, 0))
         }
     }
 }
 
-fn weigh_change(config: &Config, change: &DocumentChange) -> Result<(u64, u64)> {
-    let work = if change.op == ChangeOp::Delete {
-        1
-    } else {
-        change
-            .sections
-            .iter()
-            .map(|s| crate::chunk::chunks(&s.text).len() as u64)
-            .sum::<u64>()
-    };
+fn weigh_change(config: &Config, change: &DocumentChange) -> Result<(u64, u64, u64)> {
     let encoded = serde_json::to_vec(change).map_err(|_| WriterError::DocumentInvalid)?;
     // Every record of the document holds its connector map.
     let map = match change
@@ -339,11 +333,52 @@ fn weigh_change(config: &Config, change: &DocumentChange) -> Result<(u64, u64)> 
             .len() as u64,
         None => 0,
     };
+    let (mut work, mut column) = (1, 0u64);
+    if change.op != ChangeOp::Delete {
+        work = 0;
+        // Every record holds the metadata of the document with its rights: the token of
+        // each reader and container, and the ID of each container.
+        let json = |value: &[String]| serde_json::to_vec(value).map(|json| json.len() as u64);
+        let distinct =
+            |ids: &[String]| ids.iter().collect::<std::collections::BTreeSet<_>>().len() as u64;
+        let tokens = distinct(&change.readers) + distinct(&change.containers);
+        let metadata = RECORD_METADATA_BYTES
+            + serde_json::to_vec(&change.metadata).map_or(0, |json| json.len() as u64)
+            + [&change.source_revision, &change.permission_revision]
+                .into_iter()
+                .flatten()
+                .map(|revision| 2 * revision.len() as u64)
+                .sum::<u64>()
+            + TOKEN_BYTES * tokens
+            + json(&change.containers).map_err(|_| WriterError::DocumentInvalid)?;
+        // The rows of a fixed source hold the readers of its configuration.
+        let fixed = config.sources.iter().map(|s| s.readers.len()).max();
+        let attributes = json(&change.attributes).map_err(|_| WriterError::DocumentInvalid)?;
+        for section in &change.sections {
+            let records = crate::chunk::chunks(&section.text).len() as u64;
+            // A section's own readers are in the metadata, too.
+            let (own, readers) = match &section.readers {
+                Some(own) => (own.len() as u64, own.len() as u64),
+                None => (0, (change.readers.len() + change.containers.len()) as u64),
+            };
+            let widest = (metadata.saturating_sub(map) + TOKEN_BYTES * own)
+                .max(TOKEN_BYTES * readers.max(fixed.unwrap_or(0) as u64))
+                .max(attributes);
+            work += records;
+            column = column.saturating_add(records.saturating_mul(widest));
+        }
+    }
     Ok((
         work,
         encoded.len() as u64 + work.saturating_mul(record_estimate(config).saturating_add(map)),
+        column,
     ))
 }
+
+/// A hashed reader as JSON, and the metadata of a record but for what its document
+/// states: IDs, digests, counts and names.
+const TOKEN_BYTES: u64 = "\"tok:\",".len() as u64 + 64;
+const RECORD_METADATA_BYTES: u64 = 512;
 
 /// What a record adds to the size of an envelope besides its change. A
 /// multi-vector attribute adds none: a record holds as many vectors as it
@@ -430,9 +465,11 @@ pub fn check_atomic(
     attributes: &[(String, ArrayRef)],
 ) -> Result<()> {
     let mut bytes = BASE_BYTES.saturating_add(listed_bytes(config, attributes));
+    let mut column = 0u64;
     for change in changes {
-        let (_, estimate) = weigh(config, change)?;
+        let (_, estimate, widest) = weigh(config, change)?;
         bytes = bytes.saturating_add(estimate);
+        column = column.saturating_add(widest);
     }
     let patches = changes
         .iter()
@@ -445,7 +482,8 @@ pub fn check_atomic(
         config.writer.commit.group_max_bytes.as_u64(),
         bytes,
     ));
-    if bytes > config.writer.commit.group_max_bytes.as_u64() {
+    if bytes > config.writer.commit.group_max_bytes.as_u64() || column > crate::apply::COLUMN_BYTES
+    {
         return Err(WriterError::EnvelopeBoundsInvalid);
     }
     Ok(())
@@ -537,18 +575,22 @@ fn pages(config: &Config, changes: Vec<ContentChange>) -> Result<Vec<Vec<Content
     let mut page = Vec::new();
     let mut rows = 0u64;
     let mut bytes = 16384u64;
+    let mut column = 0u64;
     for change in changes {
-        let (work, estimate) = weigh(config, &change)?;
+        let (work, estimate, widest) = weigh(config, &change)?;
         if !page.is_empty()
             && (rows.saturating_add(work) > fyrr_reader::storage::group_max_rows()
+                || column.saturating_add(widest) > crate::apply::COLUMN_BYTES
                 || bytes.saturating_add(estimate) > config.writer.commit.group_max_bytes.as_u64())
         {
             pages.push(std::mem::take(&mut page));
             rows = 0;
             bytes = 16384;
+            column = 0;
         }
         rows = rows.saturating_add(work);
         bytes = bytes.saturating_add(estimate);
+        column = column.saturating_add(widest);
         page.push(change);
     }
     if !page.is_empty() || pages.is_empty() {
@@ -1529,6 +1571,41 @@ mod tests {
                 (page.len() * 3 * stored) as u64 <= config.writer.commit.group_max_bytes.as_u64()
             );
         }
+    }
+    /// Each record holds the rights of its document: what one Arrow array cannot hold of
+    /// them is on no page, though the changes themselves are small.
+    #[test]
+    fn a_page_holds_the_rights_of_every_record_within_one_array() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='rights'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n",
+        )
+        .unwrap()
+        .config;
+        // 16,384 containers of 512 bytes in each of `records` records.
+        let change = |id: &str, records: usize| -> DocumentChange {
+            let containers: Vec<_> = (0..fyrr_core::limits::MAX_READERS)
+                .map(|n| format!("{n:0>512}"))
+                .collect();
+            let sections: Vec<_> = (0..records)
+                .map(|n| serde_json::json!({"text": "a", "location": {"kind": "heading", "label": n.to_string()}}))
+                .collect();
+            let change: DocumentChange = serde_json::from_value(serde_json::json!({
+                "op": "upsert", "root_id": id, "source_revision": "r1",
+                "metadata": {"source_uri": "u", "source_type": "t", "labels": []},
+                "containers": containers, "sections": sections,
+            }))
+            .unwrap();
+            change
+        };
+        assert_eq!(quarantine_reason(&config, &change("a", 100)), None);
+        let over = quarantine_reason(&config, &change("a", 200));
+        assert_eq!(over, Some("document_oversized"));
+        let write = |id| ContentChange::Write(Box::new(change(id, 100)), None);
+        assert!(check_atomic(&config, &[write("a")], &[]).is_ok());
+        assert!(check_atomic(&config, &[write("a"), write("b")], &[]).is_err());
+        let pages = pages(&config, vec![write("a"), write("b")]).unwrap();
+        assert_eq!(pages.len(), 2);
     }
     #[tokio::test]
     async fn only_a_table_of_this_major_with_connector_maps_is_committed() {

@@ -949,7 +949,7 @@ the old text: it is `400 text_not_patchable` where an
 **Request limits.** A body holds at most 256 MiB (`writer.commit.group_max_bytes` where
 that is less; `413 body_too_large`, the body is counted as it arrives) and at most
 50,000 rows: upserts, patches and deletes together (`413 too_many_rows`). Its records
-must fit `writer.commit.group_max_bytes` (`413 request_too_large`).
+must fit `writer.commit.group_max_bytes`, and the readers of its rows 1.5 GiB as stored (`413 request_too_large`).
 
 A request is published whole or refused whole, and the data files of one that is
 refused are removed beside its answer. The answer comes after the
