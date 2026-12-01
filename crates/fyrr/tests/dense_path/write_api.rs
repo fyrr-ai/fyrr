@@ -108,14 +108,7 @@ impl Writer {
                 std::fs::read_to_string(root.join("service.stderr")).unwrap()
             );
             // Up when it answers, even a refusal: the namespace may not exist yet.
-            let probe = writer
-                .client
-                .post(format!(
-                    "{}/v1/namespaces/dense-fixture/documents",
-                    writer.base
-                ))
-                .send()
-                .await;
+            let probe = writer.documents("dense-fixture").send().await;
             if probe.is_ok_and(|response| response.status() == 401) {
                 return writer;
             }
@@ -176,10 +169,15 @@ impl Writer {
         (status, response.json().await.unwrap_or(Value::Null))
     }
 
+    /// `POST /v1/namespaces/{namespace}/documents`, not sent yet.
+    fn documents(&self, namespace: &str) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/v1/namespaces/{namespace}/documents", self.base))
+    }
+
     pub(super) async fn post(&self, key: usize, namespace: &str, body: &Value) -> (u16, Value) {
         let response = self
-            .client
-            .post(format!("{}/v1/namespaces/{namespace}/documents", self.base))
+            .documents(namespace)
             .bearer_auth(secret(key))
             .json(body)
             .send()
@@ -188,6 +186,15 @@ impl Writer {
         let status = response.status().as_u16();
         (status, response.json().await.unwrap_or(Value::Null))
     }
+}
+
+/// The writer of an empty namespace on local storage, configured with `extra`.
+pub(super) async fn started(extra: &str) -> (PathBuf, FixtureRoot, Writer) {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, extra);
+    let writer = Writer::start(&config, &root, address).await;
+    (config, root, writer)
 }
 
 /// The directory of the configured namespace, on local storage.
@@ -283,11 +290,8 @@ pub(super) fn hits(config: &Path, query: &str) -> Vec<String> {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["blue shirt", "red hat", "green coat"]);
-    let writer = Writer::start(&config, &root, address).await;
     let namespace = "dense-fixture";
     let create = json!({
         "settings": {"attributes": {"price": "float", "stock": "int"}},
@@ -300,11 +304,7 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
 
     // Authentication and the shape of a request come before anything is written.
     let unkeyed = writer
-        .client
-        .post(format!(
-            "{}/v1/namespaces/{namespace}/documents",
-            writer.base
-        ))
+        .documents(namespace)
         .json(&create)
         .send()
         .await
@@ -317,11 +317,7 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
         "a name that is no namespace name"
     );
     let gzip = writer
-        .client
-        .post(format!(
-            "{}/v1/namespaces/{namespace}/documents",
-            writer.base
-        ))
+        .documents(namespace)
         .bearer_auth(secret(WRITE_KEY))
         .header("Content-Encoding", "gzip")
         .json(&create)
@@ -541,11 +537,8 @@ pub(super) async fn run_when_free(config: &Path, args: &[&str]) -> Value {
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_on_storage() {
     use arrow_array::Array;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["blue shirt", "red hat", "green coat"]);
-    let writer = Writer::start(&config, &root, address).await;
     let post = async |body: Value| writer.post(WRITE_KEY, "dense-fixture", &body).await;
     assert_eq!(
         post(json!({
@@ -730,12 +723,9 @@ async fn identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_o
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_refuses_readers_in_an_open_namespace_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
     // The namespace says that it is open, not the process.
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["blue shirt"]);
-    let writer = Writer::start(&config, &root, address).await;
     let post = async |body: Value| writer.post(ADMIN_KEY, "dense-fixture", &body).await;
     let refused = |code: &str| (400, json!({ "error": code }));
     let settings = json!({"write_api": {"open": true}, "attributes": {"team": "string"}});
@@ -819,9 +809,7 @@ async fn identity_write_api_refuses_readers_in_an_open_namespace_on_storage() {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filter_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(
         &root,
         &[
@@ -833,7 +821,6 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
             "grey vest",
         ],
     );
-    let writer = Writer::start(&config, &root, address).await;
     let post = async |body: Value| writer.post(ADMIN_KEY, "dense-fixture", &body).await;
     let team = |name: &str| json!({"field": "team", "op": "eq", "value": name});
     assert_eq!(
@@ -1073,10 +1060,7 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_storage() {
     use fyrr_core::limits::write::MAX_FILTER_WRITE_DOCUMENTS as MAX;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, _root, writer) = started("open = true").await;
     let namespace = "dense-fixture";
     // Vectors of 16 numbers keep the thousands of rows small. The namespace is
     // created by a small request; the many documents come after its indexes.
@@ -1151,11 +1135,8 @@ async fn identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["blue shirt", "red hat", "green coat"]);
-    let writer = Writer::start(&config, &root, address).await;
     let post = async |body: Value| writer.post(ADMIN_KEY, "dense-fixture", &body).await;
     let newer = json!({"field": "modified", "op": "lt", "value": {"row": "modified"}});
     assert_eq!(
@@ -1345,11 +1326,8 @@ async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_st
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condition_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["blue shirt"]);
-    let writer = Writer::start(&config, &root, address).await;
     assert_eq!(
         writer
             .post(
@@ -1424,11 +1402,8 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_published_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, writer) = started("open = true").await;
     embed(&root, &["blue shirt", "red hat", "green coat"]);
-    let writer = Writer::start(&config, &root, address).await;
     let namespace = "dense-fixture";
     assert_eq!(
         writer
@@ -1542,11 +1517,8 @@ async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_publ
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, writer) = started("open = true").await;
     embed(&root, &["blue shirt", "red hat"]);
-    let writer = Writer::start(&config, &root, address).await;
     let (kept, doomed) = ("dense-fixture", "shop-doomed");
     for (name, text) in [(kept, "blue shirt"), (doomed, "red hat")] {
         assert_eq!(
@@ -1612,10 +1584,7 @@ async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() 
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_answers_a_damaged_head_as_a_server_error_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, _root, writer) = started("open = true").await;
     let rows = json!({"upserts": [{"id": "a", "text": "a", "vector": vector(0, 1024)}]});
     let name = "dense-fixture";
     assert_eq!(writer.post(WRITE_KEY, name, &rows).await.0, 200);
@@ -1971,10 +1940,7 @@ pub(super) fn vector(n: usize, dimensions: usize) -> Vec<f32> {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_stores_the_vectors_a_caller_supplies_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, root, writer) = started("open = true").await;
     let namespace = "dense-fixture";
     let rows = json!({"upserts": [
         {"id": "a", "text": "alpha", "vector": vector(0, 1024)},
@@ -2121,10 +2087,7 @@ async fn identity_write_api_without_embedding_settings_takes_only_vectors_on_sto
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn identity_write_api_ends_a_first_publication_of_identical_vectors_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    let writer = Writer::start(&config, &root, address).await;
+    let (_config, root, writer) = started("open = true").await;
     let rows: Vec<Value> = (0..600)
         .map(
             |n| json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vec![0.5; 16]}),
@@ -2183,11 +2146,8 @@ async fn identity_write_api_refuses_whole_and_keeps_connector_namespaces_apart_o
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_open_namespace_is_read_by_every_subject_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, writer) = started("open = true").await;
     embed(&root, &["blue shirt", "red hat"]);
-    let writer = Writer::start(&config, &root, address).await;
     assert_eq!(
         writer
             .post(
@@ -2218,11 +2178,8 @@ fn peak_memory(pid: u32) -> u64 {
 #[ignore = "real writer executable on local storage, 240 MiB body; scripts/ci"]
 #[allow(clippy::print_stderr)]
 async fn identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["same text", "small text"]);
-    let writer = Writer::start(&config, &root, address).await;
     let loaded = fyrr_core::config::load(&config).unwrap();
     let limit = loaded.config.writer.worker_memory_max_bytes.as_u64();
 
@@ -2328,10 +2285,7 @@ async fn identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_maintains_a_sparse_vector_attribute_on_storage() {
     const ROWS: usize = 1_100;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, root, writer) = started("").await;
     for first in [0, ROWS] {
         let mut upserts = Vec::new();
         for n in first..first + ROWS {
@@ -2378,10 +2332,7 @@ async fn identity_write_api_maintains_a_sparse_vector_attribute_on_storage() {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_builds_a_vector_index_when_the_first_vector_arrives_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, _root, writer) = started("open = true").await;
     let settings = json!({"vectors": {"image": {"dimensions": 16}}});
     assert_eq!(
         writer
@@ -2430,10 +2381,7 @@ async fn identity_write_api_builds_a_vector_index_when_the_first_vector_arrives_
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, _root, writer) = started("").await;
     let namespace = "dense-fixture";
     let upsert = json!([{"id": "a", "text": "alpha beta", "vector": vector(0, 1024)}]);
     // The shape of an earlier build and a misspelled key are refused, never
@@ -2571,10 +2519,7 @@ async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_
 async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
     use super::coordination::publication;
     use fyrr_core::limits::write::MAX_FILTER_WRITE_DOCUMENTS as MAX;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, root, writer) = started("open = true").await;
     let namespace = "dense-fixture";
     let row = |n: usize, team: &str| {
         json!({"id": format!("d{n}"), "text": format!("text {n}"), "team": team,
@@ -2631,10 +2576,7 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
     use super::coordination::publication;
     const WRITERS: usize = 8;
     const REQUESTS: usize = 4;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, root, writer) = started("open = true").await;
     let one = (200, json!({"upserted": 2, "deleted": 0}));
     // Every request also writes `shared`.
     let request = |id: &str| {
@@ -2707,10 +2649,7 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    let mut writer = Writer::start(&config, &root, address).await;
+    let (config, root, mut writer) = started("open = true").await;
     let one = (200, json!({"upserted": 1, "deleted": 0}));
     let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
     let first = row("first");
@@ -2720,11 +2659,9 @@ async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_stor
             .await
             .num_rows()
     };
-    let url = format!("{}/v1/namespaces/dense-fixture/documents", writer.base);
     let send = |id: &str| {
         writer
-            .client
-            .post(&url)
+            .documents("dense-fixture")
             .bearer_auth(secret(WRITE_KEY))
             .json(&row(id))
             .send()
@@ -3775,11 +3712,7 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
         let post = |writer: &Writer| {
             tokio::spawn(
                 writer
-                    .client
-                    .post(format!(
-                        "{}/v1/namespaces/{namespace}/documents",
-                        writer.base
-                    ))
+                    .documents(namespace)
                     .bearer_auth(secret(WRITE_KEY))
                     .json(&row("new"))
                     .send(),
@@ -3911,11 +3844,7 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
             {"id": "kept", "text": "green coat", "price": 1.5}, {"id": "new", "text": "green coat"}]});
         let unanswered = tokio::spawn(
             writer
-                .client
-                .post(format!(
-                    "{}/v1/namespaces/{namespace}/documents",
-                    writer.base
-                ))
+                .documents(namespace)
                 .bearer_auth(secret(WRITE_KEY))
                 .json(&request)
                 .send(),

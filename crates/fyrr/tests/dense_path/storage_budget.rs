@@ -81,6 +81,78 @@ impl Seen {
     }
 }
 
+/// Writes `text` to `path` with its storage behind `hook`: the path, the flag to
+/// set before an observed process is killed, and the observer's guard.
+fn behind(
+    path: PathBuf,
+    text: &str,
+    hook: BoundaryHook,
+) -> (PathBuf, Arc<AtomicBool>, super::corrections::ProxyGuard) {
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    std::fs::write(&path, text.replace(&endpoint, &observed)).unwrap();
+    (path, stop, observer)
+}
+
+/// The text of `config` for a reader that checks the head every `interval`.
+fn checked_every(config: &Path, interval: &str) -> String {
+    std::fs::read_to_string(config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "")
+        .replace(
+            "[reader]",
+            &format!("[reader]\nversion_check_interval = '{interval}'"),
+        )
+}
+
+/// Publishes the document `kept.txt`; the query `ledger` has its vector.
+fn publish_kept(config: &Path, root: &FixtureRoot) {
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(config, &["writer", "namespace", "create"]);
+    sync_texts(config, root, &[("kept.txt", KEPT)]);
+    success(config, &["writer", "commit"]);
+}
+
+/// Runs `args` with the API key `budget` that `config` declares.
+fn with_budget_key(config: &Path, args: &[&str], key: &str) {
+    let output = super::coordination::host_command(config)
+        .args(args)
+        .env("FYRR_BUDGET_KEY", key)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+}
+
+/// A published one-document namespace and its API key, which holds `rights`:
+/// the configuration, its text, the name and the key. The reader has the
+/// longest interval: no check of its own during the test.
+fn keyed(rights: &str) -> (PathBuf, FixtureRoot, String, String, String) {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let key = format!("fyrr_key_{:064}", 6);
+    let text = format!(
+        "{}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\n{rights}\n",
+        checked_every(&config, "30s")
+    );
+    std::fs::write(&config, &text).unwrap();
+    let namespace = fyrr_core::config::load(&config)
+        .unwrap()
+        .config
+        .namespace
+        .name;
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
+    // The commit binds the declared key to the namespace, so it reads the key.
+    with_budget_key(&config, &["writer", "commit"], &key);
+    with_budget_key(&config, &["writer", "keys"], &key);
+    (config, root, text, namespace, key)
+}
+
 /// Asserts one phase against its budget, printing what it requested.
 #[allow(clippy::print_stderr)]
 fn within(phase: &str, (heads, others): (usize, Vec<String>), budget: usize, heads_allowed: usize) {
@@ -143,23 +215,13 @@ async fn a_running_reader_stays_within_its_storage_request_budget() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("[reader]", "[reader]\nversion_check_interval = '1s'");
+    let text = checked_every(&config, "1s");
     std::fs::write(&config, &text).unwrap();
-    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    root.embedding.insert_both("ledger", vector);
-    success(&config, &["writer", "namespace", "create"]);
-    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
-    success(&config, &["writer", "commit"]);
+    publish_kept(&config, &root);
 
     // Only the reader runs behind the observer; the writer keeps `config`.
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let reader = root.join("observed.toml");
-    std::fs::write(&reader, text.replace(&endpoint, &observed)).unwrap();
+    let (reader, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
 
     // Open, the first search and warming.
     let started = std::time::Instant::now();
@@ -232,7 +294,6 @@ const ATTRIBUTE_OPEN_BUDGET: usize = 2;
 /// its first search and warms the generation.
 async fn open_requests(attributes: usize) -> usize {
     let (config, root) = setup_on(Backend::Local);
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let kinds = ["string", "int", "float", "bool", "datetime"];
     let declared: Vec<_> = (0..attributes)
         .map(|n| (format!("attribute_{n}"), kinds[n % kinds.len()]))
@@ -242,16 +303,9 @@ async fn open_requests(attributes: usize) -> usize {
         .replace("# fyrr-test-head-check = every", "")
         .replace("[reader]", "[reader]\nversion_check_interval = '1s'");
     std::fs::write(&config, &text).unwrap();
-    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    root.embedding.insert_both("ledger", vector);
-    success(&config, &["writer", "namespace", "create"]);
-    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
-    success(&config, &["writer", "commit"]);
+    publish_kept(&config, &root);
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let reader = root.join("observed.toml");
-    std::fs::write(&reader, text.replace(&endpoint, &observed)).unwrap();
+    let (reader, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let started = std::time::Instant::now();
     let mut client = super::tools::Mcp::open(&reader);
     served(&mut client).unwrap();
@@ -307,13 +361,9 @@ const _: () =
 /// search, warms the generation, and answers a first search of each attribute.
 async fn vector_open_requests(vectors: usize) -> usize {
     let (config, root) = setup_on(Backend::Local);
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let address = free_address();
     super::write_api::configure(&config, &address, "open = true");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("[reader]", "[reader]\nversion_check_interval = '1s'");
+    let text = checked_every(&config, "1s");
     std::fs::write(&config, &text).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector.clone());
@@ -335,10 +385,7 @@ async fn vector_open_requests(vectors: usize) -> usize {
     assert_eq!(answer, (200, json!({"upserted": 1, "deleted": 0})));
     drop(writer);
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let reader = root.join("observed.toml");
-    std::fs::write(&reader, text.replace(&endpoint, &observed)).unwrap();
+    let (reader, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let started = std::time::Instant::now();
     let mut client = super::tools::Mcp::open(&reader);
     served(&mut client).unwrap();
@@ -416,20 +463,13 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("[reader]", "[reader]\nversion_check_interval = '1s'");
+    let text = checked_every(&config, "1s");
     let text = format!(
         "{text}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nreaders=['usr:budget']\n\
          [[identity.api_keys]]\nname='outside'\nkey={{env='FYRR_BUDGET_OUTSIDE'}}\nreaders=['usr:out']\nnamespace_prefix='zz'\n"
     );
     std::fs::write(&config, &text).unwrap();
-    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    root.embedding.insert_both("ledger", vector);
-    success(&config, &["writer", "namespace", "create"]);
-    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
-    success(&config, &["writer", "commit"]);
+    publish_kept(&config, &root);
     let keys = super::coordination::host_command(&config)
         .args(["writer", "keys"])
         .env("FYRR_BUDGET_KEY", format!("fyrr_key_{:064}", 6))
@@ -454,12 +494,9 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     assert!(committed.status.success(), "{}", report(&committed));
 
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let observed_config = root.join("observed.toml");
-    std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let started = std::time::Instant::now();
-    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
+    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
     // Requests that carry a key nobody published read no keys.
     let secret = format!("fyrr_key_{:064}", 7);
     for _ in 0..20 {
@@ -596,45 +633,11 @@ const REPORT_READS: usize = 2;
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_namespace_report_reads_at_most_the_head_and_one_manifest() {
-    let (config, root) = setup_on(Backend::Local);
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let key = format!("fyrr_key_{:064}", 6);
-    // The longest interval of a reader: no check of its own during the test.
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("[reader]", "[reader]\nversion_check_interval = '30s'");
-    let text = format!(
-        "{text}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nroles=['list']\n"
-    );
-    std::fs::write(&config, &text).unwrap();
-    let namespace = fyrr_core::config::load(&config)
-        .unwrap()
-        .config
-        .namespace
-        .name;
-    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    root.embedding.insert_both("ledger", vector);
-    success(&config, &["writer", "namespace", "create"]);
-    let writer = |args: &[&str]| {
-        let output = super::coordination::host_command(&config)
-            .args(args)
-            .env("FYRR_BUDGET_KEY", &key)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", report(&output));
-    };
-    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
-    writer(&["writer", "commit"]);
-    writer(&["writer", "keys"]);
+    let (_, root, text, namespace, key) = keyed("roles=['list']");
 
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let observed_config = root.join("observed.toml");
-    std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
-    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
     let ask = || {
         reader
             .client
@@ -711,11 +714,8 @@ async fn warming_fills_the_vector_index_files_before_the_others() {
             observe(request, body, after)
         })
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
-    let observed_config = root.join("observed.toml");
-    std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
-    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
+    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
     seen.settle();
     let files = files.lock().unwrap().clone();
     let last = files
@@ -742,42 +742,11 @@ const LIST_REQUESTS: usize = 1;
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn listing_namespaces_is_one_delimited_listing() {
-    let (config, root) = setup_on(Backend::Local);
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let key = format!("fyrr_key_{:064}", 7);
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("[reader]", "[reader]\nversion_check_interval = '30s'");
-    let text = format!(
-        "{text}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nroles=['list']\n"
-    );
-    std::fs::write(&config, &text).unwrap();
-    let namespace = fyrr_core::config::load(&config)
-        .unwrap()
-        .config
-        .namespace
-        .name;
-    success(&config, &["writer", "namespace", "create"]);
-    let writer = |args: &[&str]| {
-        let output = super::coordination::host_command(&config)
-            .args(args)
-            .env("FYRR_BUDGET_KEY", &key)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", report(&output));
-    };
-    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
-    writer(&["writer", "commit"]);
-    writer(&["writer", "keys"]);
+    let (_, root, text, namespace, key) = keyed("roles=['list']");
 
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let observed_config = root.join("observed.toml");
-    std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
-    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
     let ask = || {
         reader
             .client
@@ -826,39 +795,7 @@ const STRONG_HEAD_READS: usize = 1;
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
-    let (config, root) = setup_on(Backend::Local);
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let key = format!("fyrr_key_{:064}", 6);
-    // The longest interval of a reader: no check of its own during the test.
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("[reader]", "[reader]\nversion_check_interval = '30s'");
-    let text = format!(
-        "{text}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nreaders=['usr:budget']\n"
-    );
-    std::fs::write(&config, &text).unwrap();
-    let namespace = fyrr_core::config::load(&config)
-        .unwrap()
-        .config
-        .namespace
-        .name;
-    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    root.embedding.insert_both("ledger", vector);
-    success(&config, &["writer", "namespace", "create"]);
-    // The commit binds the declared key to the namespace, so it reads the key.
-    let writer = |args: &[&str]| {
-        let output = super::coordination::host_command(&config)
-            .args(args)
-            .env("FYRR_BUDGET_KEY", &key)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", report(&output));
-    };
-    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
-    writer(&["writer", "commit"]);
-    writer(&["writer", "keys"]);
+    let (config, root, text, namespace, key) = keyed("readers=['usr:budget']");
 
     let seen = Seen::default();
     let unreadable = Arc::new(AtomicBool::new(false));
@@ -873,11 +810,8 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
                 || (!after && head && unreadable.load(std::sync::atomic::Ordering::SeqCst))
         })
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
-    let observed_config = root.join("observed.toml");
-    std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
-    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
+    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
     let ask = |consistency: Option<&str>| {
         let mut body = json!({"query":"ledger"});
         if let Some(level) = consistency {
@@ -946,7 +880,7 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
 
     // A write acknowledged before the request: the held view lacks it, a strong read has it.
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
-    writer(&["writer", "commit"]);
+    with_budget_key(&config, &["writer", "commit"], &key);
     let second = super::coordination::publication(&config)
         .await
         .1
@@ -985,11 +919,7 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
 async fn revoke_binds_a_request_two_intervals_later_while_the_version_check_waits() {
     use std::sync::atomic::Ordering;
     let (config, root) = setup_on(Backend::Local);
-    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    root.embedding.insert_both("ledger", vector);
-    success(&config, &["writer", "namespace", "create"]);
-    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
-    success(&config, &["writer", "commit"]);
+    publish_kept(&config, &root);
 
     let seen = Seen::default();
     let held = Arc::new(AtomicBool::new(false));
@@ -1240,10 +1170,7 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
 
     // Only the service runs behind the observer.
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let service = root.join("service.toml");
-    std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let log = root.join("service.log");
     let mut service = Service(
         Command::new(crate::common::binary())
@@ -1304,17 +1231,13 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
 
 /// The idle window of a committer without workers.
 fn idle_committer(commit: &Path, root: &Path) -> (Vec<String>, usize, usize) {
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
     let text = std::fs::read_to_string(commit).unwrap();
     let text = text.split("[[sources]]").next().unwrap().replace(
         "[writer.commit]\n",
         "[writer.serve]\nmaintenance=false\n[writer.commit]\ncoalescing_timer='1s'\n",
     );
-    let service = root.join("service.toml");
-    std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let log = root.join("service.log");
     let mut service = Service(
         Command::new(crate::common::binary())
@@ -1414,10 +1337,7 @@ async fn an_idle_writer_service_that_wrote_to_many_namespaces_stays_within_the_b
         .replace("# fyrr-test-head-check = every", "")
         .replace("coalescing_timer='10m'", "coalescing_timer='1s'");
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let service = root.join("service.toml");
-    std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let mut writer = Writer::start(&service, &root, address).await;
 
     let names = ["dense-fixture", "shop-a", "shop-b", "shop-c", "shop-d"];
@@ -1589,10 +1509,7 @@ async fn a_sync_worker_reads_no_more_manifests_as_the_history_grows() {
 
     // Only the sync workers run behind the observer.
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let worker = root.join("worker.toml");
-    std::fs::write(&worker, text.replace(&endpoint, &observed)).unwrap();
+    let (worker, stop, _observer) = behind(root.join("worker.toml"), &text, seen.hook());
 
     let mut texts = Vec::new();
     for history in HISTORY {
@@ -1944,13 +1861,9 @@ async fn a_count_and_a_listing_read_no_vector_index() {
         .collect();
     assert!(!vector.is_empty());
 
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let observed_config = root.join("observed.toml");
-    std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
-    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
     seen.settle();
     let count = json!([{"op": "count"}]);
     let filter = json!({"field": "n", "op": "lt", "value": 10});
@@ -2033,10 +1946,7 @@ async fn requests_per_round(rounds: &[&[&str]], conditional: bool) -> Vec<Vec<St
         .unwrap()
         .replace("# fyrr-test-head-check = every", "");
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let service = root.join("service.toml");
-    std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let writer = Writer::start(&service, &root, address).await;
     let texts: Vec<String> = (0..rounds.len())
         .map(|i| format!("ledger entry {i}"))
@@ -2207,7 +2117,6 @@ async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() 
     use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, secret};
     const UNKNOWN: usize = 999;
     let (config, root) = setup_on(Backend::Local);
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let address = free_address();
     configure(&config, &address, "open = true");
     let seen = Seen::default();
@@ -2225,11 +2134,8 @@ async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() 
         }
         refuse
     });
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
-    let service = root.join("service.toml");
     let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(&service, text.replace(&endpoint, &observed)).unwrap();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, hook);
     let writer = Writer::start(&service, &root, address).await;
     let row = json!({"upserts": [{"id": "a", "text": "ledger"}]});
     let reads = |mark| {
@@ -2326,10 +2232,7 @@ async fn status_and_receipts_read_the_chain_no_more_than_main() {
     root.embedding.insert_both("ledger", vector);
     success(&config, &["writer", "namespace", "create"]);
     let seen = Seen::default();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
-    let proxied = root.join("proxied.toml");
-    std::fs::write(&proxied, text.replace(&endpoint, &observed)).unwrap();
+    let (proxied, stop, _observer) = behind(root.join("proxied.toml"), &text, seen.hook());
     let mut texts = Vec::new();
     let mut ids = Vec::new();
     for i in 0..4 {

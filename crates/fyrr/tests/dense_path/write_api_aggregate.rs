@@ -4,7 +4,7 @@
 use super::tools::{Mcp, body, error};
 use super::write_api::{
     ADMIN_KEY, READ_KEY, RECALL_KEY, WRITE_KEY, Writer, configure, embed, hits, run_when_free,
-    secret, stored, vector,
+    secret, started, stored, vector,
 };
 use super::*;
 use std::time::Instant;
@@ -270,12 +270,9 @@ async fn identity_write_api_holds_recall_under_dot_on_32_bit_vectors_on_storage(
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_orders_a_listing_by_attributes_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     let texts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
     embed(&root, &texts);
-    let writer = Writer::start(&config, &root, address).await;
     let row = |id: &str, text: &str, price: Option<f64>, stock: Option<i64>, readers: &str| {
         let mut row = json!({"id": id, "text": text, "readers": [readers]});
         row["price"] = json!(price);
@@ -359,12 +356,9 @@ async fn identity_write_api_orders_a_listing_by_attributes_on_storage() {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     let texts = ["alpha", "bravo", "charlie", "delta", "echo"];
     embed(&root, &texts);
-    let writer = Writer::start(&config, &root, address).await;
     let upserts = [
         json!({"id": "a", "text": texts[0], "readers": ["usr:x"],
                "price": 3.0, "stock": 2, "tag": "red", "seen": "2026-01-02T03:04:05Z"}),
@@ -553,12 +547,9 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_reports_recall_to_an_admin_key_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     let texts = ["alpha", "bravo", "charlie", "delta", "echo"];
     embed(&root, &texts);
-    let writer = Writer::start(&config, &root, address).await;
     let upserts = [
         json!({"id": "a", "text": texts[0], "readers": ["usr:x"], "tag": "red"}),
         json!({"id": "b", "text": texts[1], "readers": ["usr:x"], "tag": "red"}),
@@ -659,12 +650,9 @@ async fn identity_write_api_reports_recall_to_an_admin_key_on_storage() {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_filters_strings_by_prefix_substring_and_expression_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     let texts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
     embed(&root, &texts);
-    let writer = Writer::start(&config, &root, address).await;
     // The values hold what a pattern must not take for syntax: `%`, `_`, a
     // quote and a backslash. Row e is unreadable and row d has no value.
     let notes = [
@@ -864,12 +852,9 @@ async fn identity_write_api_takes_the_two_zeros_of_an_array_for_one_on_storage()
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     let texts = ["alpha", "bravo", "charlie", "delta", "echo"];
     embed(&root, &texts);
-    let writer = Writer::start(&config, &root, address).await;
     let uuid = |n: u64| json!(format!("00000000-0000-0000-0000-{n:012x}"));
     // The two values of each array type as stored, and as a filter writes them.
     let arrays = [
@@ -1206,12 +1191,9 @@ async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_returns_the_attributes_vectors_and_scores_a_query_asks_for_on_storage()
 {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     let texts = ["alpha", "bravo", "charlie", "golf"];
     embed(&root, &texts);
-    let writer = Writer::start(&config, &root, address).await;
     let upserts = [
         json!({"id": "a", "text": texts[0], "vector": vector(0, 1024), "readers": ["usr:x"],
                "price": 3.0, "stock": 2, "tag": "red", "ok": true, "seen": "2026-01-02T03:04:05Z"}),
@@ -1368,11 +1350,8 @@ async fn identity_write_api_returns_the_attributes_vectors_and_scores_a_query_as
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
 async fn identity_write_api_pages_a_listing_and_scans_by_the_document_key_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["alpha"]);
-    let writer = Writer::start(&config, &root, address).await;
     let window = fyrr_core::limits::mcp::MAX_LISTING_WINDOW as usize;
     let readable: Vec<String> = (0..2 * window + 1).map(|n| format!("d{n:05}")).collect();
     let upserts: Vec<Value> = readable
@@ -2048,11 +2027,8 @@ fn listing(config: &Path, filter: Value) -> Vec<String> {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_keeps_the_columns_of_added_attributes_in_table_order_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["alpha", "bravo", "charlie"]);
-    let writer = Writer::start(&config, &root, address).await;
     let post = async |body: Value| writer.post(WRITE_KEY, "dense-fixture", &body).await;
     let row = |id: &str, text: &str, more: Value| {
         let mut row = json!({"id": id, "text": text, "readers": ["grp:allow"]});
@@ -2134,11 +2110,8 @@ async fn identity_write_api_keeps_the_columns_of_added_attributes_in_table_order
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_infers_undeclared_attributes_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["alpha", "bravo", "charlie", "delta", "echo"]);
-    let writer = Writer::start(&config, &root, address).await;
     let post = async |body: Value| writer.post(WRITE_KEY, "dense-fixture", &body).await;
     let row = |id: &str, text: &str, more: Value| {
         let mut row = json!({"id": id, "text": text, "readers": ["grp:allow"]});
@@ -2345,11 +2318,8 @@ async fn identity_write_api_bounds_the_inferred_attributes_on_storage() {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_restores_a_version_from_before_an_attribute_was_added_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["alpha"]);
-    let writer = Writer::start(&config, &root, address).await;
     let post = async |body: Value| writer.post(WRITE_KEY, "dense-fixture", &body).await;
     assert_eq!(
         post(json!({"settings": {"attributes": {"price": "float"}},
