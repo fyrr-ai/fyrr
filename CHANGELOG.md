@@ -9,6 +9,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A text query whose score ties need more than one search reads the keys of its
+  candidates once and not with every search, and asks for four times as many rows in
+  the next search instead of twice as many. Hits and their order do not change;
+  `telemetry.lexical_candidates_fetched` of such a query can.
 - A compaction step of `writer maintain` joins the runs of neighboring fragments that
   fit it, at most 128 fragments, not two, and rewrites up to 64 fragments with deletions
   that fit together. After one that ran out of time, the run goes on with steps of the

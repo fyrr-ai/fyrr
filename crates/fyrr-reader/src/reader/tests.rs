@@ -243,6 +243,156 @@ async fn an_unindexed_tail_is_scored_flat_and_never_returns_a_row_the_caller_may
     }
 }
 
+/// The tie rule may search several times; the key columns are read once, for the
+/// rows at or above the cutoff, and the answer is that of one search of the
+/// whole bound whose rows all carry their keys.
+#[tokio::test]
+async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
+    use arrow_array::RecordBatchIterator;
+    use arrow_schema::{DataType, Field, Schema};
+    use lance::index::DatasetIndexExt;
+    use lance_index::scalar::InvertedIndexParams;
+    const LIMIT: usize = 5;
+    // 5 * 1024 / 50, rounded up: what the last search of a lane may fetch.
+    const BOUND: usize = 103;
+    let columns = ["source_id", "root_id", "record_id"];
+    let schema = Arc::new(Schema::new(
+        columns
+            .into_iter()
+            .chain(["searchable_text"])
+            .map(|name| Field::new(name, DataType::Utf8, false))
+            .collect::<Vec<_>>(),
+    ));
+    let text = |row: usize| match row {
+        // `beacon`: three rows above 40 that tie at the cutoff, and weaker ones.
+        0..3 => "beacon beacon",
+        3..43 => "beacon pad",
+        43..150 => "beacon pad pad pad",
+        // `flood`: more ties than the bound.
+        150..350 => "flood pad",
+        // `gamma`: no tie at the cutoff.
+        350..354 => "gamma gamma",
+        354 => "gamma pad",
+        355..360 => "gamma pad pad",
+        _ => "pad",
+    };
+    let rows = 400;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["source"; rows])),
+            // The keys run against the row ids, so ties need them.
+            Arc::new(StringArray::from(
+                (0..rows)
+                    .map(|row| format!("žluťoučký-{:03}", rows - row))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(vec!["record"; rows])),
+            Arc::new(StringArray::from((0..rows).map(text).collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap();
+    let root = crate::repo().join("target/lance-pin").join(format!(
+        "lexical-keys-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        root.to_str().unwrap(),
+        // Several files, as a published namespace has.
+        Some(lance::dataset::WriteParams {
+            max_rows_per_file: 50,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["searchable_text"],
+            IndexType::Inverted,
+            Some(Layout::FTS_INDEX.into()),
+            &InvertedIndexParams::default().with_position(false),
+            false,
+        )
+        .await
+        .unwrap();
+    let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+        (0..rows as u64).map(|row| ((row / 50) << 32) | (row % 50)),
+    ));
+    let store = dataset.object_store(None).await.unwrap();
+    for (query, ties, fetched, bound_hits) in [
+        // 6, 24 and 96 rows: the first fetch that goes past the 43 best.
+        ("beacon", 43, 6 + 24 + 96, 0),
+        ("flood", BOUND, 6 + 24 + 96 + BOUND as u64, 1),
+        ("gamma", 5, 6, 0),
+        ("absent", 0, 0, 0),
+    ] {
+        let text = TextMatch::default();
+        let lexical = async || {
+            PreparedReader::lexical(&dataset, &eligible, None, query, &text, LIMIT)
+                .await
+                .unwrap()
+        };
+        // The first call reads the index; the second has it in memory.
+        lexical().await;
+        store.io_stats_incremental();
+        let (found, searched, bound) = lexical().await;
+        let read = store.io_stats_incremental();
+
+        // One search of the bound with the keys, as a lane without the loop.
+        let mut scan = dataset.scan();
+        scan.project(&columns).unwrap().with_row_id();
+        scan.prefilter(true)
+            .with_row_id_prefilter(eligible.clone())
+            .full_text_search(
+                lance_index::scalar::FullTextSearchQuery::new(query.into())
+                    .with_column("searchable_text".into())
+                    .unwrap()
+                    .limit(Some(BOUND as i64)),
+            )
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let mut whole = PreparedReader::lane_rows(&batch, "_score", false, &eligible).unwrap();
+        whole.truncate(LIMIT);
+        let observed = |rows: &[Candidate]| {
+            rows.iter()
+                .map(|row| (row.row_id, row.root.clone(), row.score))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(observed(&found), observed(&whole), "{query}");
+
+        // What a read of the keys of the tied rows alone takes.
+        let mut best: Vec<_> = batch["_score"]
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap()
+            .values()
+            .iter()
+            .copied()
+            .zip(ids(&batch).unwrap().values().iter().copied())
+            .collect();
+        best.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut kept: Vec<_> = best.iter().take(ties).map(|row| row.1).collect();
+        kept.sort_unstable();
+        store.io_stats_incremental();
+        if !kept.is_empty() {
+            let projection = dataset.schema().project(&columns).unwrap();
+            dataset.take_rows(&kept, projection).await.unwrap();
+        }
+        let once = store.io_stats_incremental();
+        assert_eq!(
+            (read.read_iops, read.read_bytes),
+            (once.read_iops, once.read_bytes),
+            "{query}: the keys of {ties} rows, once"
+        );
+        assert_eq!(read.read_iops == 0, query == "absent");
+        assert_eq!((searched, bound), (fetched, bound_hits), "{query}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// An array indexed per element returns a row once for each element that
 /// matches, and the fetch is bounded (41 elements for 2 candidates): a row
 /// whose matching elements fit the bound leaves the other rows in the answer, a
