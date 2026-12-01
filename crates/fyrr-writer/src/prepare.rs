@@ -217,13 +217,17 @@ pub async fn put_immutable<T: Contract>(
 }
 
 /// One document-level decision shared by quota admission and fragment preparation.
-pub fn quarantine_reason(config: &Config, change: &DocumentChange) -> Option<&'static str> {
+pub fn quarantine_reason(
+    config: &Config,
+    source: &fyrr_core::config::SourceConfig,
+    change: &DocumentChange,
+) -> Option<&'static str> {
     let text_bytes = change
         .sections
         .iter()
         .map(|s| s.text.len() as u64)
         .sum::<u64>();
-    let Ok((work, estimate, column)) = weigh_change(config, change) else {
+    let Ok((work, estimate, column)) = weigh_change(config, source, change) else {
         return Some(WriterError::DocumentInvalid.as_str());
     };
     if work > fyrr_reader::storage::group_max_rows()
@@ -288,10 +292,14 @@ impl std::fmt::Debug for ContentChange {
 /// The records one change writes and its estimated size, the unit of an envelope's bounds.
 /// The rows of `change`, its bytes in an envelope, and those of the widest column of
 /// strings of its rows, as [`weigh_change`] bounds it.
-fn weigh(config: &Config, change: &ContentChange) -> Result<(u64, u64, u64)> {
+fn weigh(
+    config: &Config,
+    source: &fyrr_core::config::SourceConfig,
+    change: &ContentChange,
+) -> Result<(u64, u64, u64)> {
     match change {
         ContentChange::Write(change, condition) => {
-            let (work, estimate, column) = weigh_change(config, change)?;
+            let (work, estimate, column) = weigh_change(config, source, change)?;
             let condition = match condition {
                 Some(condition) => serde_json::to_vec(condition)
                     .map_err(|_| WriterError::DocumentInvalid)?
@@ -320,7 +328,11 @@ fn weigh(config: &Config, change: &ContentChange) -> Result<(u64, u64, u64)> {
     }
 }
 
-fn weigh_change(config: &Config, change: &DocumentChange) -> Result<(u64, u64, u64)> {
+fn weigh_change(
+    config: &Config,
+    source: &fyrr_core::config::SourceConfig,
+    change: &DocumentChange,
+) -> Result<(u64, u64, u64)> {
     let encoded = serde_json::to_vec(change).map_err(|_| WriterError::DocumentInvalid)?;
     // Every record of the document holds its connector map.
     let map = match change
@@ -351,18 +363,23 @@ fn weigh_change(config: &Config, change: &DocumentChange) -> Result<(u64, u64, u
                 .sum::<u64>()
             + TOKEN_BYTES * tokens
             + json(&change.containers).map_err(|_| WriterError::DocumentInvalid)?;
-        // The rows of a fixed source hold the readers of its configuration.
-        let fixed = config.sources.iter().map(|s| s.readers.len()).max();
+        let fixed = source.permissions == PermissionsMode::Fixed;
         let attributes = json(&change.attributes).map_err(|_| WriterError::DocumentInvalid)?;
         for section in &change.sections {
             let records = crate::chunk::chunks(&section.text).len() as u64;
-            // A section's own readers are in the metadata, too.
-            let (own, readers) = match &section.readers {
-                Some(own) => (own.len() as u64, own.len() as u64),
-                None => (0, (change.readers.len() + change.containers.len()) as u64),
+            // The readers of a row: the source's where they are fixed, and the
+            // containers of the document, unless the section states its own, which
+            // are in the metadata, too.
+            let (own, mut readers, containers) = match &section.readers {
+                Some(own) => (own.len() as u64, own.len(), 0),
+                None => (0, change.readers.len(), change.containers.len()),
             };
+            if fixed {
+                readers = source.readers.len();
+            }
+            let readers = (readers + containers) as u64;
             let widest = (metadata.saturating_sub(map) + TOKEN_BYTES * own)
-                .max(TOKEN_BYTES * readers.max(fixed.unwrap_or(0) as u64))
+                .max(TOKEN_BYTES * readers)
                 .max(attributes);
             work += records;
             column = column.saturating_add(records.saturating_mul(widest));
@@ -461,13 +478,14 @@ fn value_bytes(kind: fyrr_core::attributes::AttributeType) -> u64 {
 /// Whether `changes` fit the bounds of a single page, which one envelope must.
 pub fn check_atomic(
     config: &Config,
+    source: &fyrr_core::config::SourceConfig,
     changes: &[ContentChange],
     attributes: &[(String, ArrayRef)],
 ) -> Result<()> {
     let mut bytes = BASE_BYTES.saturating_add(listed_bytes(config, attributes));
     let mut column = 0u64;
     for change in changes {
-        let (_, estimate, widest) = weigh(config, change)?;
+        let (_, estimate, widest) = weigh(config, source, change)?;
         bytes = bytes.saturating_add(estimate);
         column = column.saturating_add(widest);
     }
@@ -570,14 +588,18 @@ pub(crate) async fn atomic(
 /// advancing the opaque provider cursor until the final durable sub-envelope.
 /// `changes` in pages that each fit the bounds of a commit group, a change
 /// that alone exceeds them in a page of its own.
-fn pages(config: &Config, changes: Vec<ContentChange>) -> Result<Vec<Vec<ContentChange>>> {
+fn pages(
+    config: &Config,
+    source: &fyrr_core::config::SourceConfig,
+    changes: Vec<ContentChange>,
+) -> Result<Vec<Vec<ContentChange>>> {
     let mut pages = Vec::new();
     let mut page = Vec::new();
     let mut rows = 0u64;
     let mut bytes = 16384u64;
     let mut column = 0u64;
     for change in changes {
-        let (work, estimate, widest) = weigh(config, &change)?;
+        let (work, estimate, widest) = weigh(config, source, &change)?;
         if !page.is_empty()
             && (rows.saturating_add(work) > fyrr_reader::storage::group_max_rows()
                 || column.saturating_add(widest) > crate::apply::COLUMN_BYTES
@@ -611,7 +633,7 @@ pub async fn content(
     cache: &mut WriterEmbedding,
     permission_stream: bool,
 ) -> Result<u64> {
-    let pages = pages(config, changes)?;
+    let pages = pages(config, source, changes)?;
     let count = pages.len();
     let mut quarantined = 0;
     for (index, page) in pages.into_iter().enumerate() {
@@ -1533,6 +1555,28 @@ mod tests {
         assert_eq!(listed_bytes(&multi, &[]), 0);
         assert_eq!(listed_bytes(&plain, &attributes), 0);
     }
+    /// A source of each of `modes`; a fixed one has the most readers.
+    fn with_sources(modes: &[&str]) -> Config {
+        let mut text = String::from(
+            "[namespace]\nname='rights'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n",
+        );
+        for mode in modes {
+            let rights = match *mode {
+                "fixed" => "readers=['grp:a']\n",
+                _ => "[sources.intervals]\npermissions='5m'\n",
+            };
+            text +=
+                &format!("[[sources]]\nid='{mode}'\ntype='test'\npermissions='{mode}'\n{rights}");
+        }
+        let mut config = fyrr_core::config::parse(&text).unwrap().config;
+        for source in &mut config.sources {
+            if !source.readers.is_empty() {
+                source.readers = vec!["grp:a".into(); fyrr_core::limits::MAX_READERS];
+            }
+        }
+        config
+    }
     #[test]
     fn a_page_holds_the_connector_map_of_every_record_within_its_bounds() {
         let config = fyrr_core::config::parse(
@@ -1554,6 +1598,7 @@ mod tests {
         };
         let pages = pages(
             &config,
+            &with_sources(&["sync"]).sources[0],
             (0..64)
                 .map(|n| ContentChange::Write(Box::new(change(n)), None))
                 .collect(),
@@ -1582,6 +1627,7 @@ mod tests {
         )
         .unwrap()
         .config;
+        let own = with_sources(&["sync"]).sources.remove(0);
         // 16,384 containers of 512 bytes in each of `records` records.
         let change = |id: &str, records: usize| -> DocumentChange {
             let containers: Vec<_> = (0..fyrr_core::limits::MAX_READERS)
@@ -1598,14 +1644,42 @@ mod tests {
             .unwrap();
             change
         };
-        assert_eq!(quarantine_reason(&config, &change("a", 100)), None);
-        let over = quarantine_reason(&config, &change("a", 200));
+        assert_eq!(quarantine_reason(&config, &own, &change("a", 100)), None);
+        let over = quarantine_reason(&config, &own, &change("a", 200));
         assert_eq!(over, Some("document_oversized"));
         let write = |id| ContentChange::Write(Box::new(change(id, 100)), None);
-        assert!(check_atomic(&config, &[write("a")], &[]).is_ok());
-        assert!(check_atomic(&config, &[write("a"), write("b")], &[]).is_err());
-        let pages = pages(&config, vec![write("a"), write("b")]).unwrap();
+        assert!(check_atomic(&config, &own, &[write("a")], &[]).is_ok());
+        assert!(check_atomic(&config, &own, &[write("a"), write("b")], &[]).is_err());
+        let pages = pages(&config, &own, vec![write("a"), write("b")]).unwrap();
         assert_eq!(pages.len(), 2);
+
+        // The readers of a fixed source are in its own rows alone.
+        let config = with_sources(&["sync", "fixed"]);
+        let plain = |records: usize, containers: usize| -> DocumentChange {
+            let mut change = change("a", records);
+            change.containers.clear();
+            change
+                .containers
+                .extend((0..containers).map(|n| n.to_string()));
+            change
+        };
+        let (other, fixed) = (&config.sources[0], &config.sources[1]);
+        assert_eq!(quarantine_reason(&config, other, &plain(1385, 0)), None);
+        assert_eq!(
+            quarantine_reason(&config, fixed, &plain(1385, 0)),
+            Some("document_oversized")
+        );
+        let write = || ContentChange::Write(Box::new(plain(1000, 0)), None);
+        let of = |source| {
+            super::pages(&config, source, vec![write(), write()])
+                .unwrap()
+                .len()
+        };
+        assert_eq!((of(other), of(fixed)), (1, 2));
+        // They are beside its containers: 2,228,224,000 bytes of one column.
+        let max = fyrr_core::limits::MAX_READERS;
+        let (_, _, column) = weigh_change(&config, fixed, &plain(1000, max)).unwrap();
+        assert!(column >= 2_228_224_000, "{column}");
     }
     #[tokio::test]
     async fn only_a_table_of_this_major_with_connector_maps_is_committed() {

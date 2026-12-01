@@ -170,7 +170,8 @@ impl Preparation<'_> {
             if change.expected_prior_revision.is_none() {
                 change.expected_prior_revision = known.get(&change.root_id).map(|(r, _)| r.clone());
             }
-            if budget.limited && crate::prepare::quarantine_reason(config, change).is_none() {
+            if budget.limited && crate::prepare::quarantine_reason(config, source, change).is_none()
+            {
                 let rows = change
                     .sections
                     .iter()

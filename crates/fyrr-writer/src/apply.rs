@@ -513,7 +513,9 @@ const _: () = assert!(STEP_ROWS * MAX_ROW_METADATA < i32::MAX as usize);
 /// Reads `scan` a step at a time, in one place for every scan of the commit that reads
 /// the metadata of rows. With a bound on bytes Lance joins the batches of no two
 /// fragments that an index found.
-fn in_steps(scan: &mut lance::dataset::scanner::Scanner) -> &lance::dataset::scanner::Scanner {
+pub(crate) fn in_steps(
+    scan: &mut lance::dataset::scanner::Scanner,
+) -> &lance::dataset::scanner::Scanner {
     scan.batch_size(STEP_ROWS)
         .batch_size_bytes(STEP_BYTES)
         .batch_readahead(1)
