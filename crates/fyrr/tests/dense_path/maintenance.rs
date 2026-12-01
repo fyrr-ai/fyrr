@@ -1969,6 +1969,12 @@ async fn maintenance_killed_while_it_joins_neighbors_converges_on_storage() {
             let one = dataset.count_rows(Some(format!("root_id = 's{n}'"))).await;
             assert_eq!(one.unwrap(), 1, "{boundary} {nth}: s{n}");
         }
+        for kept in ["t0-1", "t1-1"].iter().filter(|_| deletions) {
+            let one = dataset
+                .count_rows(Some(format!("root_id = '{kept}'")))
+                .await;
+            assert_eq!(one.unwrap(), 1, "{boundary} {nth}: {kept}");
+        }
         assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
     }
     std::fs::remove_dir_all(root).unwrap();
@@ -2044,6 +2050,110 @@ async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage
             .is_some()
     );
     assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A join that no step can finish does not keep a run from its end. Of three fragments only
+/// the second and the third, of one publication, can be joined, and the file they are joined in
+/// is not written within a step: the run joins nothing, merges the indexes and completes. The
+/// next run, of another process, gets no further with a wide step of all three, which the same
+/// segments answer for by then, and joins the first two.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage() {
+    use super::write_api::{self, WRITE_KEY, vector};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    write_api::configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text + "[writer.serve]\nmaintenance=false\n[writer.maintenance]\nstep_max_duration='5s'\n",
+    )
+    .unwrap();
+    let batch = |rows: std::ops::Range<usize>| {
+        let row = |n| json!({"id": format!("s{n}"), "text": "row", "vector": vector(n, 1024)});
+        json!({"upserts": rows.map(row).collect::<Vec<_>>()})
+    };
+    let writer = write_api::Writer::start(&config, &root, address).await;
+    let (a, b, c) = (batch(0..6), batch(6..10), batch(10..14));
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &a).await.0, 200);
+    // Both wait for the lease, so that one publication takes them.
+    let lease = write_api::held_lease(&config).await;
+    let before = write_api::objects(&config, "dataset.lance/data").len();
+    let (b, c, ()) = tokio::join!(
+        writer.post(WRITE_KEY, "dense-fixture", &b),
+        writer.post(WRITE_KEY, "dense-fixture", &c),
+        async {
+            write_api::enqueued(&writer, &config, before, 2).await;
+            lease.release().await.unwrap();
+        }
+    );
+    assert_eq!((b.0, c.0), (200, 200));
+    drop(writer);
+    assert_eq!(
+        fragments(&config).await,
+        [(6, false), (4, false), (4, false)]
+    );
+    assert_eq!(joinable(&config).await, [2]);
+    let mut completed = publication(&config).await.1.maintenance_completed_at;
+    assert_eq!(completed, None);
+    // The steps of a run that do not finish: a wide one and a pair, then a wide one only.
+    for (tries, shape) in [
+        (2, vec![(6, false), (4, false), (4, false)]),
+        (1, vec![(4, false), (10, false)]),
+    ] {
+        // The data file of each of these steps is held until the run writes one that is not, an
+        // index file after them, or has ended.
+        let files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resume = Arc::new(AtomicBool::new(false));
+        let (count, release) = (files.clone(), resume.clone());
+        let hook: corrections::BoundaryHook = Arc::new(move |request, _, response| {
+            if response || !request.starts_with("PUT ") {
+                return false;
+            }
+            let held = request.contains("/data/") && count.fetch_add(1, Ordering::SeqCst) < tries;
+            if !held && request.contains("/_indices/") {
+                release.store(true, Ordering::SeqCst);
+            }
+            while held && !release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            held
+        });
+        let (endpoint, mut guard) = corrections::proxy_at_boundary(
+            std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            hook,
+        );
+        guard.resume = resume.clone();
+        let output = run(&proxied(&config, &endpoint), &["writer", "maintain"]);
+        resume.store(true, Ordering::SeqCst);
+        drop(guard);
+        assert!(output.status.success(), "{}", report(&output));
+        assert!(files.load(Ordering::SeqCst) >= tries);
+        assert_eq!(fragments(&config).await, shape);
+        let manifest = publication(&config).await.1;
+        let names: std::collections::BTreeSet<_> =
+            manifest.indexes.iter().map(|index| &index.name).collect();
+        assert_eq!(names.len(), manifest.indexes.len(), "one segment of each");
+        assert!(manifest.maintenance_completed_at > completed);
+        completed = manifest.maintenance_completed_at;
+        let dataset = served(&config).await;
+        for n in 0..14 {
+            let one = dataset.count_rows(Some(format!("root_id = 's{n}'"))).await;
+            assert_eq!(one.unwrap(), 1, "s{n}");
+        }
+        assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+        if tries == 2 {
+            // The cleanup of the first run has files to remove.
+            let done: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(done["deleted_files"].as_u64().unwrap() > 0, "{done}");
+        }
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

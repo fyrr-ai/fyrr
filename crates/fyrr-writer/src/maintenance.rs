@@ -532,6 +532,8 @@ async fn maintain_held(
         if within_step(config, purge_denied(config, lease, &head)).await? {
             continue;
         }
+        let fragments = &dataset.manifest().fragments;
+        let deletions = fragments.iter().any(|f| f.deletion_file.is_some());
         let step = Box::pin(compact_step(config, lease, dataset, head, most));
         match within_step(config, step).await {
             Ok(true) => compacted += 1,
@@ -541,6 +543,12 @@ async fn maintain_held(
             Err(WriterError::MaintenanceStepDeadline) if most > 1 => {
                 command_recover(config, lease, drained).await?;
                 most = 1;
+            }
+            // A join is optional: the merges and the cleanup do not wait for it. Deleted rows must
+            // leave storage, so a run that cannot rewrite their fragment does not complete.
+            Err(WriterError::MaintenanceStepDeadline) if !deletions => {
+                command_recover(config, lease, drained).await?;
+                break;
             }
             Err(error) => return Err(error),
         }

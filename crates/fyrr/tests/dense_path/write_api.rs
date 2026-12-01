@@ -200,7 +200,7 @@ fn storage(config: &Path) -> PathBuf {
 }
 
 /// The objects of the configured namespace under `prefix`, on local storage.
-fn objects(config: &Path, prefix: &str) -> std::collections::BTreeSet<String> {
+pub(super) fn objects(config: &Path, prefix: &str) -> std::collections::BTreeSet<String> {
     std::fs::read_dir(storage(config).join(prefix))
         .into_iter()
         .flatten()
@@ -223,7 +223,7 @@ async fn staged(config: &Path, before: usize, count: usize) {
 /// Waits until `count` requests wait for their publication. A request is handed to
 /// the committer before the next body is read, so the answer to an empty one comes
 /// after that: their rows alone are in storage earlier, while they are still checked.
-async fn enqueued(writer: &Writer, config: &Path, before: usize, count: usize) {
+pub(super) async fn enqueued(writer: &Writer, config: &Path, before: usize, count: usize) {
     staged(config, before, count).await;
     let empty = writer.post(WRITE_KEY, "dense-fixture", &json!({})).await;
     assert_eq!(empty, (400, json!({"error": "empty_request"})));
@@ -251,7 +251,7 @@ async fn another(config: &Path, root: &Path, address: std::net::SocketAddr, name
 }
 
 /// The lease of the namespace, which keeps the committer from publishing.
-async fn held_lease(config: &Path) -> std::sync::Arc<fyrr_writer::lease::LeaseGuard> {
+pub(super) async fn held_lease(config: &Path) -> std::sync::Arc<fyrr_writer::lease::LeaseGuard> {
     let loaded = fyrr_core::config::load(config).unwrap();
     loop {
         match fyrr_writer::lease::LeaseGuard::acquire(&loaded.config).await {
