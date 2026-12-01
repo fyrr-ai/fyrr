@@ -94,9 +94,13 @@ impl ParkedEmbedding {
         async fn embed(
             axum::extract::State(gate): axum::extract::State<Arc<TestGate>>,
             axum::Json(request): axum::Json<Value>,
-        ) -> axum::Json<Value> {
+        ) -> std::result::Result<axum::Json<Value>, axum::http::StatusCode> {
             gate.entered.notify_one();
-            gate.release.acquire().await.unwrap().forget();
+            // A closed gate is a provider that fails, with no repeat.
+            let Ok(released) = gate.release.acquire().await else {
+                return Err(axum::http::StatusCode::BAD_REQUEST);
+            };
+            released.forget();
             let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
             let data: Vec<_> = request["input"]
                 .as_array()
@@ -105,7 +109,7 @@ impl ParkedEmbedding {
                 .enumerate()
                 .map(|(index, _)| json!({"index":index,"embedding":vector}))
                 .collect();
-            axum::Json(json!({"model":"BAAI/bge-m3","data":data}))
+            Ok(axum::Json(json!({"model":"BAAI/bge-m3","data":data})))
         }
 
         let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("embedding fixture config");
@@ -228,6 +232,114 @@ impl ParkedEmbedding {
         self.wire.close().await;
         self.server.abort();
     }
+}
+
+/// A request whose provider fails after another request took its native slot
+/// answers with its prepared lexical hits, in the order and under the caps it
+/// asked for, and reads nothing more: the read of its boosts and caps would
+/// wait at a gate that is never opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication, native scheduler and a provider that fails on request"]
+async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
+    let fixture = ParkedEmbedding::open("10s").await;
+    let mut args: SearchInput = serde_json::from_value(json!({
+        "query": "exactneedle", "limit": 4, "output": "metadata"
+    }))
+    .unwrap();
+    args.members = serde_json::from_value(json!({
+        "boosts": [{"function": "recency", "attribute": "updated_at", "weight": 1000,
+            "midpoint": "1d", "origin": "2026-09-27T12:00:00Z"}],
+        "caps": [{"attribute": "author", "max": 1}]
+    }))
+    .unwrap();
+    let reply = enqueue(&fixture.service, ToolCall::Search(Box::new(args)), false).await;
+    tokio::time::timeout(Duration::from_secs(8), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    // The request gives its slot up when it parks, and cannot end before the
+    // provider fails: the slot is gone and the gate is shut by then.
+    let taken = tokio::time::timeout(
+        Duration::from_secs(8),
+        fixture.service.native_slots.acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fixture
+        .hooks
+        .hydration
+        .enabled
+        .store(true, Ordering::SeqCst);
+    fixture.provider.release.close();
+    let reply = reply.await.unwrap();
+    let answer = reply.structured_content.unwrap();
+    assert_ne!(reply.is_error, Some(true), "{answer}");
+    assert_eq!(answer["metadata"]["degraded"], json!(["dense"]), "{answer}");
+    let roots: Vec<_> = answer["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["root_id"].as_str().unwrap())
+        .collect();
+    // The newest document of each of the two authors.
+    assert_eq!(roots, ["r7", "r6"], "{answer}");
+    assert!(fixture.hooks.hydration.enabled.load(Ordering::SeqCst));
+    drop(taken);
+    fixture.close().await;
+}
+
+/// The vectors of a batch are decoded at the dimensions of the attribute that
+/// is searched, so the claim grows with them above the built-in vector's.
+#[tokio::test]
+#[ignore = "real publication and the serving memory budget"]
+async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    for (name, dimensions) in [("small", 8), ("large", 8192)] {
+        reader.config.namespace.settings.vectors.insert(
+            name.into(),
+            serde_json::from_value(json!({"dimensions": dimensions})).unwrap(),
+        );
+    }
+    let mut claims = Vec::new();
+    for attributes in [
+        &[None, None][..],
+        &[Some("small"), Some("small")],
+        &[Some("large"), None],
+        &[None, Some("large")],
+    ] {
+        let subs: Vec<_> = attributes
+            .iter()
+            .map(|attribute| {
+                let dimensions = match attribute {
+                    None => 1024,
+                    Some("small") => 8,
+                    Some(_) => 8192,
+                };
+                json!({"vector": vec![1.0; dimensions], "vector_attribute": attribute, "limit": 1})
+            })
+            .collect();
+        let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+        args.members = serde_json::from_value(json!({"sub_queries": subs})).unwrap();
+        // No row holds `small` or `large`: the claim comes before the search.
+        let _ = reader.search(&args).await;
+        let pages = reader.response_claim.take().unwrap().num_permits();
+        claims.push(pages as u64 * crate::generation::PAGE_BYTES);
+    }
+    // Two sub-queries of 1,200 candidate vectors, 8 bytes for each number.
+    let vectors = |dimensions: u64| 2 * 1200 * dimensions * 8;
+    let grown = vectors(8192) - vectors(1024);
+    assert!(
+        claims[2].abs_diff(claims[0] + grown) <= crate::generation::PAGE_BYTES,
+        "{claims:?}"
+    );
+    assert_eq!(claims[2], claims[3]);
+    // Never less than the built-in vector's.
+    assert_eq!(claims[1], claims[0], "{claims:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

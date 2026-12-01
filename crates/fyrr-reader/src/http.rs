@@ -139,23 +139,23 @@ impl Drop for Slot {
 type Open<T> = VecDeque<(String, Arc<tokio::sync::OnceCell<Arc<T>>>)>;
 
 /// Closes the least recently used namespace that nothing but `open` holds: not
-/// one that is opening or serving a request, and not `except`. Its name, if
-/// there was one.
+/// one that is opening, failed to open or serves a request, and not `except`.
+/// Its name, if there was one.
 fn close_idle<T>(open: &mut Open<T>, except: Option<&str>) -> Option<String> {
     let idle = open.iter().position(|(name, cell)| {
         Some(name.as_str()) != except
             && Arc::strong_count(cell) == 1
             && cell
                 .get()
-                .is_none_or(|served| Arc::strong_count(served) == 1)
+                .is_some_and(|served| Arc::strong_count(served) == 1)
     })?;
     open.remove(idle).map(|(name, _)| name)
 }
 
 /// The place of `name` in `open`, made most recent. A name without one gets it
-/// only with `create`, by closing the least recently used namespace that
-/// nothing but `open` holds: not one that is opening or serving a request.
-/// `Busy` when there is none.
+/// only with `create`, by dropping the places of failed opens or else closing
+/// the least recently used namespace that nothing but `open` holds: not one
+/// that is opening or serving a request. `Busy` when there is none.
 fn place<T>(
     open: &mut Open<T>,
     name: &str,
@@ -169,6 +169,9 @@ fn place<T>(
     let entry = match held {
         Some(entry) => entry,
         None if create => {
+            if open.len() >= capacity {
+                open.retain(|(_, cell)| Arc::strong_count(cell) > 1 || cell.get().is_some());
+            }
             if open.len() >= capacity && close_idle(open, None).is_none() {
                 return Err(Busy);
             }

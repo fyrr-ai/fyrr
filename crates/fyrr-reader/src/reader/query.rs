@@ -169,7 +169,11 @@ impl PreparedReader {
         // Default requests retain their existing claims and executable path.
         self.response_claim =
             if args.queries.is_some() && self.selected_rows().max_len().unwrap_or(0) != 0 {
-                Some(self.batch_claim(queries.len(), queries.len() * k)?)
+                Some(self.batch_claim(
+                    queries.len(),
+                    queries.len() * k,
+                    self.vector_dimensions(args.vector_attribute.as_deref())?,
+                )?)
             } else {
                 None
             };
@@ -277,20 +281,23 @@ impl PreparedReader {
         }
     }
 
-    /// The claim for a batch of `queries` retrievals that answer with at most
-    /// `documents` documents.
+    /// The claim for a batch of `queries` retrievals, of vectors of at most
+    /// `dimensions` numbers, that answer with at most `documents` documents. It
+    /// counts no fewer numbers than the built-in vector has.
     fn batch_claim(
         &self,
         queries: usize,
         documents: usize,
+        dimensions: u32,
     ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        let dimensions = dimensions.max(self.config.embedding.dimensions);
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
         let candidate_bytes =
             (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES) as u64;
         // Expanded tie sets, decoded vectors and distance-kernel scratch.
         let bytes = queries as u64
                 * ((DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64
-                    * (candidate_bytes + u64::from(self.config.embedding.dimensions) * 8)
+                    * (candidate_bytes + u64::from(dimensions) * 8)
                     + LEXICAL_CANDIDATES as u64 * 1024u64.div_ceil(50) * candidate_bytes)
                 // Includes hydrated metadata/text, typed/JSON copies and escaped
                 // structured + textual MCP output through transport buffering.
@@ -332,17 +339,16 @@ impl PreparedReader {
         if args.members.fusion.is_none() && documents > max_documents {
             return Err(InvalidArgument);
         }
+        let mut dimensions = 0;
         for sub in subs {
-            self.check_vector_attribute(
-                sub.vector_attribute.as_deref(),
-                sub.vector.as_deref(),
-                sub.vectors.as_deref(),
-            )?;
+            let attribute = sub.vector_attribute.as_deref();
+            self.check_vector_attribute(attribute, sub.vector.as_deref(), sub.vectors.as_deref())?;
+            dimensions = dimensions.max(self.vector_dimensions(attribute)?);
         }
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
             return Ok(self.nothing_admitted());
         }
-        self.response_claim = Some(self.batch_claim(subs.len(), documents)?);
+        self.response_claim = Some(self.batch_claim(subs.len(), documents, dimensions)?);
         // The vectors of the sub-queries that bring none, embedded together.
         // shortcut: a missing embedding is awaited with the execution slot
         // held, where a single query releases it; release it too if parked
@@ -720,6 +726,10 @@ impl PreparedReader {
             let (lexical, fetched, bound_hits) = lexical?;
             telemetry.lexical_candidates_fetched += fetched;
             telemetry.lexical_tie_bound_hits += bound_hits;
+            // No boost or cap may be read on a parked slot: the fallback answers.
+            if self.parked() {
+                continue;
+            }
             #[cfg(test)]
             self.trace_stages(|stages| {
                 let keys = |rows: &[Candidate]| {
@@ -785,6 +795,14 @@ impl PreparedReader {
         Ok(ranked_queries)
     }
 
+    /// Whether the request waits, or waited, for the provider and has not got
+    /// its native slot back.
+    fn parked(&self) -> bool {
+        self.execution_slot
+            .as_ref()
+            .is_some_and(|slot| !slot.held())
+    }
+
     async fn finish_search_batch(
         &mut self,
         args: &SearchInput,
@@ -806,11 +824,7 @@ impl PreparedReader {
         } else {
             vec![]
         };
-        if self
-            .execution_slot
-            .as_ref()
-            .is_some_and(|slot| !slot.held())
-        {
+        if self.parked() {
             let mut result = fallback.take().ok_or(StorageUnavailable)??;
             for (stage, micros) in result.metadata.telemetry.stage_us {
                 if matches!(stage.as_str(), "metadata" | "excerpts") {
