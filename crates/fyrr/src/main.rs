@@ -80,7 +80,10 @@ fn main() -> ExitCode {
         Err(error) => return usage_error(&error),
     };
     match &cli.command {
-        Command::Reader(command) => fyrr_reader::cli::run(command, &cli.config),
+        Command::Reader(command) => {
+            apply_reader_environment();
+            fyrr_reader::cli::run(command, &cli.config)
+        }
         #[cfg(feature = "writer")]
         Command::Writer(command) => fyrr_writer::cli::run(command, &cli.config),
         #[cfg(not(feature = "writer"))]
@@ -94,6 +97,22 @@ fn main() -> ExitCode {
         Command::Config(ConfigCommand::Check { no_env }) => config_check(&cli.config, *no_env),
         Command::Config(ConfigCommand::Show) => config_show(&cli.config),
         Command::Config(ConfigCommand::Schema) => config_schema(),
+    }
+}
+
+/// Sets what the reader's Lance reads from the environment.
+///
+/// Call it before the first Tokio runtime, Lance call or other thread of the
+/// process.
+#[allow(unsafe_code)]
+fn apply_reader_environment() {
+    if let Some((name, value)) =
+        fyrr_reader::lance_env::setting(|name| std::env::var_os(name).is_some())
+    {
+        // SAFETY: the process is still single-threaded here (`main` calls this
+        // before any runtime or worker thread starts), so no other thread
+        // can read the environment concurrently.
+        unsafe { std::env::set_var(name, value) };
     }
 }
 
