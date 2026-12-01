@@ -229,6 +229,16 @@ async fn deletion_fence(
     Ok(Some((fence, version, written)))
 }
 
+/// Whether the namespace exists or is being deleted: what is under its prefix is not
+/// left for good.
+pub(crate) async fn in_use(config: &Config) -> Result<bool> {
+    let (store, root) = namespace_store(config)?;
+    Ok(deletion_fence(config, store.as_ref(), &root)
+        .await?
+        .is_some()
+        || fyrr_reader::storage::optional_head(config).await?.is_some())
+}
+
 /// The policy of `head`, as this build writes the next generation of it.
 pub(crate) async fn rewritable_policy(
     store: &dyn ObjectStore,
@@ -590,7 +600,8 @@ async fn fence_held(
 /// before the fence can finish a request admitted earlier. Writers of the
 /// namespace must be stopped first: after the last pass it waits once more and
 /// lists again, and what has appeared is removed, or with an export (`verified`)
-/// is an error. With an export only the verified keys are removed; any other
+/// is an error. A pass that lists only what the one before was to remove is an
+/// error too. With an export only the verified keys are removed; any other
 /// key stops the deletion with nothing more removed. It also stops at once,
 /// before every batch, when the fence is no longer the one it read.
 async fn purge(
@@ -608,6 +619,7 @@ async fn purge(
     }
     let fence = root.clone().join(DELETE_FENCE);
     let mut settled = false;
+    let mut last = Vec::new();
     loop {
         if !fence_held(config, store, root, &held).await? {
             return Ok(());
@@ -629,12 +641,17 @@ async fn purge(
             tokio::time::sleep(ttl).await;
             continue;
         }
+        // A delete does not remove the folder marker `x/` of S3, which is listed as `x`.
+        if rest == last {
+            return Err(WriterError::NamespaceDeleting);
+        }
         for batch in rest.chunks(crate::io::CONCURRENCY) {
             if !fence_held(config, store, root, &held).await? {
                 return Ok(());
             }
             crate::io::bounded(batch, |path| async move { remove(store, path).await }).await?;
         }
+        last = rest;
     }
     match fyrr_reader::storage::delete_if_match(config, DELETE_FENCE, &held).await {
         Ok(())

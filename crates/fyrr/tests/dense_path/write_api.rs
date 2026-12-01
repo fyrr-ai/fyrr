@@ -2821,21 +2821,29 @@ async fn identity_write_api_two_processes_take_turns_on_storage() {
         }
     }));
     let waiting = async {
+        let mut bound = 1;
         for n in 0..2 {
             tokio::time::sleep(Duration::from_millis(300)).await;
+            let asked = Instant::now();
             let body = row(&format!("second-{n}"));
             assert_eq!(second.post(WRITE_KEY, "dense-fixture", &body).await, one);
             turns.fetch_add(1, Ordering::Relaxed);
+            // Each 500 ms, and each 50 ms once another got the lease before: after a
+            // turn and two gaps. A busy host may stretch the other's turn beyond them.
+            let passed_over = asked
+                .elapsed()
+                .saturating_sub(Duration::from_millis(11_100));
+            bound += asked.elapsed().as_millis() / 250 + passed_over.as_millis() / 50;
         }
-        begun.elapsed()
+        (begun.elapsed(), bound)
     };
-    let ((), waited) = tokio::join!(async { drop(clients.await) }, waiting);
+    let ((), (waited, bound)) = tokio::join!(async { drop(clients.await) }, waiting);
     assert!(waited < LIMIT, "the other process waited {waited:?}");
     drop((writer, second));
     let log = std::fs::read_to_string(root.join("second/service.stderr")).unwrap();
     let tries = log.matches("writer_busy holder=").count() as u128;
     assert!(tries > 2, "{tries} tries");
-    assert!(tries <= waited.as_millis() / 250 + 1, "{tries} tries");
+    assert!(tries <= bound, "{tries} tries in {waited:?}");
     let rows = async |filter| stored(&config, filter).await.num_rows();
     assert_eq!(
         rows("root_id LIKE 'c%'").await,
@@ -3389,6 +3397,85 @@ async fn identity_write_api_rows_that_are_not_read_for_a_moment_are_read_again_o
 #[ignore = "real HTTP, CLI and S3; scripts/ci"]
 async fn rows_that_are_not_read_for_a_moment_are_read_again_on_real_s3() {
     unread_for_a_moment(Backend::S3).await;
+}
+
+/// What a deleted namespace left refuses its creation at once; while the deletion
+/// runs, the write is to be repeated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP and local storage; scripts/ci"]
+async fn identity_write_api_creates_no_namespace_over_what_a_deleted_one_left_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let serve = "[writer.serve]\nmaintenance=false\n# fyrr-test-lease-ttl = 3s\n";
+    std::fs::write(&config, text + serve).unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    let body = json!({"upserts": [{"id": "a", "text": "a", "vector": vector(0, 1024)}]});
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let write = || writer.post(WRITE_KEY, "dense-fixture", &body);
+    assert_eq!(write().await, one);
+    let deleted = (200, json!({"deleted": true}));
+    let while_deleting = async {
+        while storage(&config).join("head.json").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(storage(&config).join(".namespace-delete.json").exists());
+        write().await
+    };
+    let (answer, refused) = tokio::join!(writer.delete(ADMIN_KEY, "dense-fixture"), while_deleting);
+    assert_eq!(answer, deleted);
+    assert_eq!(refused, (503, json!({"error": "unavailable"})));
+
+    let data = storage(&config).join("dataset.lance/data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("late.lance"), "late").unwrap();
+    let left = (409, json!({"error": "namespace_not_empty"}));
+    assert_eq!(write().await, left);
+    assert_eq!(writer.delete(ADMIN_KEY, "dense-fixture").await, deleted);
+    assert_eq!(write().await, one);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Where the store does not honor `If-Match` on DELETE, a deletion over HTTP can
+/// never succeed, and its answer says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP and owned RustFS; scripts/ci"]
+async fn http_delete_needs_a_store_with_conditional_delete_on_real_s3() {
+    use super::corrections::{ResponseTransform, proxied, proxy_transform};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (config, root) = setup_sized(Backend::S3, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let ignoring: ResponseTransform = Arc::new(|request, response| {
+        if request.starts_with("DELETE ") && request.contains("/.conditional-delete-probe-") {
+            *response = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec();
+        }
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) =
+        proxy_transform(endpoint, Arc::new(AtomicBool::new(false)), ignoring, None);
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    let body = json!({"upserts": [{"id": "a", "text": "a", "vector": vector(0, 1024)}]});
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let answer = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+    assert_eq!(answer, one);
+    let busy = (503, json!({"error": "busy"}));
+    let refused = loop {
+        let answer = writer.deleted(ADMIN_KEY, "dense-fixture").await;
+        if answer != busy {
+            break answer;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let unsupported = json!({"error": "conditional_delete_unsupported"});
+    assert_eq!(refused, (409, unsupported));
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let head = fyrr_reader::storage::optional_head(&loaded.config).await;
+    assert!(head.unwrap().is_some(), "nothing is deleted");
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 async fn unread_for_a_moment(backend: Backend) {

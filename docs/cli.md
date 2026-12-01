@@ -84,7 +84,7 @@ See [provider installation and discovery](deployment.md#providers-in-the-image).
 | --- | --- |
 | `conditional_delete_unsupported` | The S3 server did not prove that it honors conditional deletion. The serving head is retained; use a backend supporting `If-Match` on DELETE. |
 | `delete_confirmation_invalid` | `--delete-data` does not repeat the namespace name; nothing was deleted. |
-| `namespace_deleting` | Objects remain under the namespace's prefix, as after a deletion that removed the serving head and did not finish. Run `writer namespace delete` again before creating the namespace. |
+| `namespace_deleting` | Objects remain under the namespace's prefix, as after a deletion that removed the serving head and did not finish. Run `writer namespace delete` again before creating the namespace. From `writer namespace delete` itself: a listed object is not removed by a delete, such as the folder marker `x/` that an S3 console writes; remove it with the tool that made it and run the command again. |
 
 ### Restore failures
 

@@ -984,7 +984,8 @@ pub async fn permission_parts(
 /// ends the read, which holds no root and moves the cursor. A read that
 /// replaces a rejection, or that put parts, ends with that envelope; a
 /// replacement keeps the connector cursor when the read produced no batch. Any
-/// other read that holds no changes moves only the cursor.
+/// other read that holds no changes moves only the cursor in `state`, which the
+/// caller writes as the read ends.
 pub async fn permission_end(
     config: &Config,
     source: &str,
@@ -997,7 +998,6 @@ pub async fn permission_end(
     if held.len() == 0 && !replaces_rejection && !held.parted {
         if let Some(end) = held.end.take() {
             state.cursor = Some(end);
-            return lease.write(state.clone()).await;
         }
         return Ok(());
     }
