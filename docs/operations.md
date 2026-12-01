@@ -166,8 +166,9 @@ its lease until that ends.
 Steps of the vector indexes and of compaction are sized to
 `step_max_duration`, but a fragment is rewritten or encoded whole. A merge of
 any other index, the full-text ones included, is one step over all its
-segments, and the purge of a document root is one step; both end without a
-result after `step_max_duration`. Not bounded by it: building attribute
+segments, and the purge of a document root is one step; both are ended after
+`step_max_duration`, without a result unless the head was already accepted and
+only its answer is late. Not bounded by it: building attribute
 indexes, for the first time or for another analyzer, which is one step over
 the whole table for all of them together; training a vector model once it
 runs; permission changes that are published at a boundary and the recovery at
