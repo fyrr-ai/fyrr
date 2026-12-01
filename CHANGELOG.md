@@ -925,6 +925,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   What replaces a rejected listing is read with no cursor, from its part 0; a worker
   refuses a listing that starts with no cursor at another part, and a part that does not
   follow the one before it in the same read.
+- A write of the write API whose data file cannot be read is no longer `409 rejected`,
+  which a data file now gets only when it is gone or is not the one written. When the
+  first read of its publication fails, the write alone is `503 unavailable` and the
+  writes beside it are published; when a later one fails, the publication of all of them
+  is tried again, as after any other storage error.
 - `writer namespace create` refuses what the HTTP API refuses (`settings_invalid`): a
   namespace of the write API whose `text_attribute` is `id`, the key of a row, or that
   declares an attribute `id`. Every upsert to the first was `400 text_missing`, and no

@@ -3376,6 +3376,187 @@ async fn identity_write_api_a_write_that_fails_anywhere_is_answered_once_on_stor
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The rows of a write cannot be read in a try at each read of its publication after the
+/// first one, on a first publication and on a later one: it is tried again, not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_rows_that_are_not_read_for_a_moment_are_read_again_on_storage() {
+    unread_for_a_moment(Backend::Local).await;
+}
+
+/// On S3 the scan of the rows fails as well: Lance reads a local file past the proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and S3; scripts/ci"]
+async fn rows_that_are_not_read_for_a_moment_are_read_again_on_real_s3() {
+    unread_for_a_moment(Backend::S3).await;
+}
+
+async fn unread_for_a_moment(backend: Backend) {
+    use super::corrections::{BoundaryHook, proxied, proxy_at_boundary};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    let (config, root) = setup_sized(backend, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    // The reads to pass before they fail until the try ends, which gives its lease
+    // back: Lance repeats a read. How many tries failed: each passes one read more.
+    let fault = Arc::new(Mutex::new((0usize, 0usize, false)));
+    let armed = fault.clone();
+    let hook: BoundaryHook = Arc::new(move |request: &str, _: &[u8], after: bool| {
+        let (pass, tries, failing) = &mut *armed.lock().unwrap();
+        if !after && *failing && request.starts_with("PUT ") && request.contains("/head.json") {
+            *failing = false;
+            *pass = 1 + *tries;
+        }
+        if after || !request.starts_with("GET ") || !request.contains("/dataset.lance/data/") {
+            return false;
+        }
+        if !*failing && *pass > 0 {
+            *pass -= 1;
+            return false;
+        }
+        *tries += usize::from(!*failing);
+        *failing = true;
+        true
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    for id in ["first", "later"] {
+        // The request reads its rows before it is queued, and each try before it begins.
+        *fault.lock().unwrap() = (2, 0, false);
+        let body = json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+        let answer = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+        assert_eq!(answer, (200, json!({"upserted": 1, "deleted": 0})), "{id}");
+        let tries = fault.lock().unwrap().1;
+        assert!(tries > 2, "{id}: {tries} tries failed");
+        let rows = stored(&config, &format!("root_id = '{id}'")).await;
+        assert_eq!(rows.num_rows(), 1, "{id}");
+    }
+    drop(writer);
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Two writes of the same documents wait, and the rows of the first cannot be read once:
+/// it ends unpublished and leaves nothing, and the second is published. Also when the
+/// head's answer is lost, and another process publishes before it is found. Where the
+/// head was not written, both are judged again, in their order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_storage() {
+    use super::corrections::{BoundaryHook, RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    // The head whose answer is lost, written or not, and whether another process
+    // publishes before the next try.
+    for (lost, takeover) in [
+        (None, false),
+        (Some(true), false),
+        (Some(true), true),
+        (Some(false), true),
+    ] {
+        let case = format!("lost: {lost:?}, takeover: {takeover}");
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "open = true");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+        let (gate, head) = RequestGate::rejecting(move |request, body, after| {
+            lost == Some(after)
+                && request.starts_with("PUT ")
+                && request.contains("/head.json")
+                && serde_json::from_slice::<Value>(body)
+                    .is_ok_and(|head| head["content"]["sequence"] == 2)
+        });
+        let unread = Arc::new(Mutex::new(None::<String>));
+        let armed = unread.clone();
+        let hook: BoundaryHook = Arc::new(move |request: &str, body: &[u8], after: bool| {
+            let read = !after && request.starts_with("GET ");
+            let file = armed
+                .lock()
+                .unwrap()
+                .take_if(|file| read && request.contains(file.as_str()));
+            file.is_some() || head(request, body, after)
+        });
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+        let gate = gate; // Released before the proxy is joined.
+        let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+        let row = |id: &str, text: &str| json!({"id": id, "text": text, "vector": vector(0, 1024)});
+        let first = json!({"upserts": [row("x", "old"), row("y", "old")]});
+        let answer = writer.post(WRITE_KEY, "dense-fixture", &first).await;
+        assert_eq!(answer.0, 200, "{case}");
+        let before = objects(&config, "dataset.lance/data");
+        let lease = held_lease(&config).await;
+        let (a, b) = (
+            json!({"upserts": [row("x", "a"), row("y", "a"), row("z", "a")]}),
+            json!({"upserts": [row("y", "b")], "deletes": ["x"]}),
+        );
+        let second = async {
+            enqueued(&writer, &config, before.len(), 1).await;
+            let mut rows = objects(&config, "dataset.lance/data");
+            rows.retain(|file| !before.contains(file));
+            *unread.lock().unwrap() = rows.first().cloned();
+            let release = async {
+                enqueued(&writer, &config, before.len(), 2).await;
+                lease.release().await.unwrap();
+                if lost.is_some() {
+                    tokio::task::block_in_place(|| gate.entered());
+                }
+                if takeover {
+                    fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
+                    let other = another(&config, &root, address, "other").await;
+                    let body = json!({"upserts": [row("other", "other")]});
+                    let answer = other.post(WRITE_KEY, "dense-fixture", &body).await;
+                    assert_eq!(answer.0, 200, "{case}");
+                }
+                gate.release();
+            };
+            let b = writer.post(WRITE_KEY, "dense-fixture", &b);
+            (tokio::join!(b, release).0, rows)
+        };
+        let (a, (b, rows)) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &a), second);
+        let expected = match lost {
+            Some(false) => (200, json!({"upserted": 3, "deleted": 0})),
+            _ => (503, json!({"error": "unavailable"})),
+        };
+        assert_eq!(a, expected, "{case}");
+        assert_eq!(b, (200, json!({"upserted": 1, "deleted": 1})), "{case}");
+        assert_eq!(*unread.lock().unwrap(), None, "{case}");
+        // Nor is it published by a later try.
+        let later = json!({"upserts": [row("later", "later")]});
+        let answer = writer.post(WRITE_KEY, "dense-fixture", &later).await;
+        assert_eq!(answer.0, 200, "{case}");
+        for (filter, count) in [
+            ("root_id = 'x'", 0),
+            ("root_id = 'y'", 1),
+            ("root_id = 'y' AND searchable_text = 'b'", 1),
+            // Of the first alone: there only where it is published before the second.
+            ("root_id = 'z'", usize::from(lost == Some(false))),
+        ] {
+            let found = stored(&config, filter).await.num_rows();
+            assert_eq!(found, count, "{case}: {filter}");
+        }
+        let sequence = super::coordination::publication(&config).await.1.sequence;
+        assert_eq!(sequence, 3 + u64::from(takeover), "{case}");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while lost != Some(false) && !objects(&config, "dataset.lance/data").is_disjoint(&rows) {
+            assert!(
+                Instant::now() < deadline,
+                "{case}: the rows are not removed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(writer);
+        let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+        let failed = log.contains("event=commit_failed");
+        assert_eq!(failed, lost.is_some(), "{case}: {log}");
+        assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// A write that is refused before it is applied, as its rows are gone, is answered
 /// 409 and leaves nothing, before the first content and after: no publication, no
 /// marker and no ID in the head.

@@ -1271,7 +1271,7 @@ pub(crate) async fn bind_files(
     store: &dyn ObjectStore,
     root: &Path,
     paths: &[String],
-) -> Result<(Vec<FileRef>, String)> {
+) -> object_store::Result<(Vec<FileRef>, String)> {
     let mut files = Vec::new();
     let mut bound = Vec::new();
     for path in paths {

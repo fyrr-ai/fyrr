@@ -101,7 +101,20 @@ pub async fn reject(
     rejected.push(envelope.envelope_id.clone());
     Ok(())
 }
-pub async fn verify_files(config: &Config, payload: &ContentPayload) -> Result<()> {
+/// What it means that the rows of `envelope` cannot be read now. That refuses no write
+/// of the API. A connector's envelope is refused and prepared again: it waits for days,
+/// and would hold the other sources that long.
+fn unread(envelope: &PreparedEnvelope) -> WriterError {
+    match envelope.source_id == fyrr_core::connector::API_SOURCE_ID {
+        true => WriterError::StorageUnavailable,
+        false => WriterError::ChangedRowsInvalid,
+    }
+}
+pub async fn verify_files(
+    config: &Config,
+    envelope: &PreparedEnvelope,
+    payload: &ContentPayload,
+) -> Result<()> {
     let (store, root) = namespace_store(config)?;
     for fragment in &payload.fragments {
         if fragment
@@ -118,7 +131,12 @@ pub async fn verify_files(config: &Config, payload: &ContentPayload) -> Result<(
             .collect();
         let (files, binding) = crate::prepare::bind_files(store.as_ref(), &root, &paths)
             .await
-            .map_err(|_| WriterError::ChangedRowsInvalid)?;
+            .map_err(|error| match error {
+                // It was read when it was written, and storage shows a written file
+                // from then on: it was deleted.
+                object_store::Error::NotFound { .. } => WriterError::ChangedRowsInvalid,
+                _ => unread(envelope),
+            })?;
         if files != fragment.files || fragment.digest != binding {
             return Err(WriterError::ChangedRowsInvalid);
         }
@@ -140,9 +158,10 @@ pub fn check_table(payload: &ContentPayload, dataset: Option<&Dataset>) -> Resul
 async fn fragment_rows(
     config: &Config,
     dataset: &Dataset,
+    envelope: &PreparedEnvelope,
     payload: &ContentPayload,
 ) -> Result<RecordBatch> {
-    verify_files(config, payload).await?;
+    verify_files(config, envelope, payload).await?;
     let fragments = payload
         .fragments
         .iter()
@@ -162,7 +181,7 @@ async fn fragment_rows(
         .with_fragments(fragments)
         .try_into_batch()
         .await
-        .map_err(|_| WriterError::ChangedRowsInvalid)
+        .map_err(|_| unread(envelope))
 }
 /// Writes `rows` in [`Steps`]: the caller stages them as one change of the
 /// dataset, so what it rewrites is never refused for its size.
@@ -320,7 +339,7 @@ pub async fn verified_staged(
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
-    let staged = fragment_rows(config, dataset, payload).await?;
+    let staged = fragment_rows(config, dataset, envelope, payload).await?;
     let documents: BTreeMap<_, _> = payload
         .documents
         .iter()

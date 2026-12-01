@@ -291,6 +291,8 @@ fn answer(begun: &mut Vec<Write>, outcome: &Outcome) {
         let id = &write.envelope.envelope_id;
         let answer = if outcome.rejected.contains(id) {
             Err(ApiError(409, "rejected"))
+        } else if outcome.unread.contains(id) {
+            Err(ApiError(503, "unavailable"))
         } else {
             Ok(outcome.applied.get(id).copied().unwrap_or_default())
         };
