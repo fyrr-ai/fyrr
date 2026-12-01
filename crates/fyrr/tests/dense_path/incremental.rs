@@ -481,21 +481,27 @@ pub(super) fn publish_initial(worker: &Path, commit: &Path, root: &Path) {
 }
 
 /// A content read is refused while 1,000 content envelopes, or 16 GiB of content, of
-/// any source wait, and taken again once a publication leaves less. Permissions and
-/// a full read are never refused.
+/// its source wait, and taken again once a publication leaves less. The content of a
+/// source whose permissions read was rejected waits, and the other sources go on
+/// beside it. Permissions and a full read are never refused.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_content_is_refused_at_the_pending_bounds_on_storage() {
-    let (worker, commit, root) = fixture();
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, true, "bounds-fixture", setup);
+    add_source(&worker, "second");
     publish_initial(&worker, &commit, &root);
-    let read = |epoch: u64, arguments: &[&str]| {
+    let sync = |source: &str, epoch: usize, batches: usize, arguments: &[&str]| {
+        let content: Vec<_> = (0..batches)
+            .map(|n| json!([doc("c", &format!("r{epoch}-{n}"), "fixture document 2")]))
+            .collect();
         input(
             &root,
-            json!({"epoch":epoch,"content":[[doc("c",&format!("r{epoch}"),"fixture document 2")]],
+            json!({"epoch":epoch,"content":content,
                 "permissions":[[{"id":"a","revision":format!("p{epoch}"),"readers":["grp:group"]}]]}),
         );
         let output = worker_command(&worker)
-            .args(["writer", "sync", "incremental", "--kind"])
+            .args(["writer", "sync", source, "--kind"])
             .args(arguments)
             .output()
             .unwrap();
@@ -506,44 +512,61 @@ async fn incremental_content_is_refused_at_the_pending_bounds_on_storage() {
         );
         output.status.success()
     };
-    assert!(read(2, &["content"]));
-    // The same content of another source, which waits for its publication.
-    let mut other = newest_content(&worker).await;
-    other.source_id = "denied".into();
-    other.previous = None;
-    for sequence in 1001..1999 {
-        other.sequence = sequence;
-        listings::put_unconfirmed(&worker, other.clone()).await;
-    }
-    assert!(read(3, &["content"]), "999 wait");
-    assert!(!read(4, &["content"]), "1,000 wait");
-    assert!(read(5, &["permissions"]));
+    // The read that would replace the rejected one is not run yet.
+    assert!(sync("incremental", 2, 0, &["permissions"]));
+    let rejected = permission_envelopes(&worker).await.pop().unwrap();
+    age(&worker, &rejected.envelope_id, 4).await;
     publish(&commit);
-    assert!(read(6, &["content"]), "998 wait");
+    assert_eq!(
+        resolved(&commit, &rejected.envelope_id).await,
+        (false, true)
+    );
+    assert!(sync("incremental", 3, 999, &["content"]));
+    publish(&commit);
+    assert!(sync("incremental", 4, 1, &["content"]), "999 wait");
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "incremental").await, ["a", "b"]);
+    assert!(!sync("incremental", 5, 1, &["content"]), "1,000 wait");
+    assert!(
+        sync("second", 6, 1, &["content"]),
+        "what waits is another source's"
+    );
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "second").await, ["c"]);
+    assert!(!sync("incremental", 7, 1, &["content"]), "1,000 still wait");
+    assert!(sync("incremental", 8, 1, &["content", "--full"]));
+    assert!(sync("incremental", 9, 0, &["permissions"]));
 
-    other.sequence = 2000;
-    let EnvelopePayload::Content(payload) = &mut other.payload else {
-        unreachable!()
-    };
-    payload.fragments.truncate(1);
-    payload.fragments[0].files.truncate(1);
-    for (bytes, taken) in [((16 << 30) - 1, true), (16 << 30, false)] {
-        for (path, envelope) in envelopes(&worker).await {
-            if envelope.source_id == "denied" && envelope.sequence > 1000 {
-                let loaded = fyrr_core::config::load(&worker).unwrap();
-                let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-                store.delete(&path).await.unwrap();
-            }
+    assert!(sync("second", 10, 1, &["content"]));
+    let (path, stored) = envelopes(&worker)
+        .await
+        .into_iter()
+        .filter(|(_, e)| e.source_id == "second")
+        .max_by_key(|(_, e)| e.sequence)
+        .unwrap();
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    for (bytes, taken) in [
+        (Some(16 << 30), false),
+        (Some((16 << 30) - 1), true),
+        (None, true),
+    ] {
+        let mut waiting = stored.clone();
+        if let (Some(bytes), EnvelopePayload::Content(payload)) = (bytes, &mut waiting.payload) {
+            payload.fragments.truncate(1);
+            payload.fragments[0].files.truncate(1);
+            payload.fragments[0].files[0].size_bytes = bytes;
         }
-        publish(&commit);
-        let EnvelopePayload::Content(payload) = &mut other.payload else {
-            unreachable!()
-        };
-        payload.fragments[0].files[0].size_bytes = bytes;
-        listings::put_unconfirmed(&worker, other.clone()).await;
-        assert_eq!(read(7 + u64::from(taken), &["content"]), taken, "{bytes}");
+        store
+            .put(&path, write_contract(&waiting).into())
+            .await
+            .unwrap();
+        assert_eq!(sync("second", 11, 0, &["content"]), taken, "{bytes:?}");
     }
-    assert!(read(9, &["content", "--full"]));
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "incremental").await, ["a", "b", "c"]);
+    assert!(sync("incremental", 12, 1, &["content"]), "none wait");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A frozen namespace takes no content sync, whatever the source, and still

@@ -31,8 +31,8 @@ pub const MAX_ENVELOPE_BYTES: u64 = 256 * 1024 * 1024;
 /// Rows a publication group collects. What is published whole may be more: a
 /// permission read, a members snapshot, and all that waits for the first publication.
 pub const MAX_GROUP_ROWS: u64 = 1_000_000;
-/// A content sync starts only while less content than this, of every source, waits
-/// for a publication; permissions, members and a full read are not held.
+/// A content sync starts only while less content of its source than this waits for a
+/// publication; permissions, members and a full read are not held.
 pub const MAX_PENDING_CONTENT_ENVELOPES: u64 = 1_000;
 pub const MAX_PENDING_CONTENT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// A namespace or cursor lease lives this long after its last renewal. Processes

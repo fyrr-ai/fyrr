@@ -75,9 +75,10 @@ Pin `concurrency = 2` to retain the previous request and queue limits.
 | `group_max_bytes` | `4GiB` | Bytes per publication group, which also collects at most 1,000,000 rows; a page of content holds no more than a group. Below 256 MiB it also bounds a connector batch, a part of a permission read and the body of a write request. A listing or members envelope is measured as the batch that it came from, and one a little under a small bound can be stored over it and is then refused. Must hold the envelope that ends a permission read with the largest cursors (about 193 KiB; the error names the exact bytes). |
 | `coalescing_timer` | `1m` | `writer serve` closes a group after this long. |
 
-While 1,000 content envelopes, or 16 GiB of content, wait for a publication, a content
-sync is refused (`content_backpressure`), except `--full`; permissions and members still
-publish. A sync that started below these bounds finishes.
+While 1,000 content envelopes of a source, or 16 GiB of its content, wait for a
+publication, a content sync of that source is refused (`content_backpressure`), except
+`--full`; its permissions and members, and the other sources, still publish. A sync that
+started below these bounds finishes.
 
 A pending [envelope](architecture.md#terms) older than 3 days is rejected, which forces a
 re-scan; a listing of which a part is applied is finished, unless one of its parts is
