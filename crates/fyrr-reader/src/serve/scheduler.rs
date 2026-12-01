@@ -1,5 +1,4 @@
 use super::*;
-use fyrr_core::limits::MAX_PREPARATION;
 
 fn blocking_thread_limit(worker_count: usize, concurrency: usize) -> usize {
     worker_count
@@ -68,8 +67,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     let first_check = overtaken.then_some(Duration::from_secs(1));
     let template = Some(template);
     let (reload, control) = mpsc::channel::<oneshot::Sender<Result<Value>>>(1);
-    let prewarm = Arc::<tokio::sync::Notify>::default();
-    let prewarm_asked = prewarm.clone();
+    let (prewarm, prewarm_asked) = mpsc::channel::<Instant>(1);
     std::thread::spawn(move || {
         // Dropped last: after the runtime and the readers it owned.
         let _guard = guard;
@@ -210,8 +208,8 @@ struct Scheduler {
     woke: Option<Instant>,
     /// The last request that arrived or finished; the only measure of idleness.
     last_request: Instant,
-    /// Woken by a request to prewarm (`McpService::prewarm`).
-    prewarm_asked: Arc<tokio::sync::Notify>,
+    /// The requests to prewarm (`McpService::prewarm`).
+    prewarm_asked: mpsc::Receiver<Instant>,
     /// Until when a prewarm in progress keeps the scheduler awake. It ends
     /// earlier with the warming it waits for, whatever the outcome.
     prewarm: Option<Instant>,
@@ -386,7 +384,7 @@ impl Scheduler {
                     self.next_warm = Instant::now();
                     self.room_made = true;
                 },
-                () = self.prewarm_asked.notified() => self.on_prewarm(),
+                Some(until) = self.prewarm_asked.recv() => self.on_prewarm(until),
                 _ = self.hup.recv() => self.on_hup(),
                 request = self.control.recv(), if self.reload_reply.is_none() => {
                     self.on_control(request);
@@ -518,7 +516,10 @@ impl Scheduler {
             self.running.push(tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let _pin = pin;
-                    reader.mirror.start_request();
+                    let admitted = job.subject.as_ref();
+                    reader
+                        .mirror
+                        .start_request(admitted.is_some_and(|subject| subject.read_storage));
                     // The report reads no rows: it needs no principal.
                     if let Some(subject) = &job.subject
                         && !matches!(job.request, ToolCall::Report)
@@ -569,12 +570,12 @@ impl Scheduler {
     }
     /// Warms now rather than later and, like any request, wakes the scheduler.
     /// One more while a prewarm is in progress changes nothing.
-    fn on_prewarm(&mut self) {
+    fn on_prewarm(&mut self, until: Instant) {
         if self.prewarm.is_some() {
             return;
         }
         self.wake();
-        self.prewarm = Some(self.last_request + MAX_PREPARATION);
+        self.prewarm = Some(until);
         // A warming that failed is repeated when its delay has passed.
         if self.warm_loss.is_none() {
             self.next_warm = self.last_request;

@@ -126,10 +126,12 @@ meanwhile, as they would be without it, and their `cache` in the
 read nothing from object storage.
 
 - **Again.** A request for a namespace that a prewarm is getting ready changes
-  nothing and makes no object-store request; the version checks of an open namespace go
-  on as ever. Until the namespace is open, the caller is
-  admitted by the identity that was read for the first of these requests, and by the
-  published keys as they are now; no row is served by it. One for a namespace
+  nothing and is authorized as any other: from the head and the identity the reader
+  holds, which makes no object-store request until the head is two
+  [`version_check_interval`](reader-writer.md#reader)s old (one minute by default), and
+  from a read of the head after that. An identity published meanwhile is read once. A
+  published revocation so binds these requests as it binds a query. While the
+  namespace is open its version checks keep the head young. One for a namespace
   that is warm does nothing, or reads the head if the namespace was idle.
 - **Room.** It uses what a first query uses, no more: one of the 8 places, the memory budget
   and the mirror budget of the [routes](#routes), and it closes only a namespace that serves
@@ -140,11 +142,12 @@ read nothing from object storage.
   hold. A prewarmed namespace holds its place no
   longer than any other that is idle, and can be closed before its first query.
 - **Idle.** A namespace with a prewarm in progress keeps checking its version and goes on
-  until it is warm, its warming fails or 15 minutes have passed. Then it makes no
-  request until the next one, as any idle namespace.
+  until it is warm, its warming fails or 15 minutes have passed since the request. Then
+  it makes no request until the next one, as any idle namespace. An open that has not
+  ended by then, whoever asked for it, gives its place up.
 - **Changes.** A version published meanwhile is warmed instead of the one before. A
-  namespace that is deleted, and one created again in its place, ends the open: the
-  next request reads the identity of the new one.
+  prewarm ends without a word when its namespace is deleted or another is
+  created in its place: the caller was not admitted to that one.
 
 ## Namespace report
 

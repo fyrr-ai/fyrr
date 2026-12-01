@@ -124,6 +124,10 @@ fn openapi() -> Value {
         None,
         Schema::default(),
     );
+    prewarm["requestBody"] = json_body(
+        json!({"type": "object", "additionalProperties": false}),
+        "No arguments: an empty object, or no body.",
+    );
     prewarm["responses"]["202"] = json!({"description": "Started, or already in progress."});
     prewarm["responses"]
         .as_object_mut()

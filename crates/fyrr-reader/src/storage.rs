@@ -94,15 +94,29 @@ impl HeadCache {
         let live = state.held.as_ref().and_then(|h| h.head.content.as_ref());
         live.is_some_and(|live| live.sequence > sequence)
     }
-    /// A cache that answers every check from `head`, however old it gets.
-    pub(crate) fn holding(head: fyrr_core::publication::ServingHead) -> Self {
-        let cache = Self::with_file(std::time::Duration::MAX, "head.json");
-        crate::sync::lock(&cache.state).held = Some(HeldHead {
-            started: tokio::time::Instant::now(),
-            started_at: fyrr_core::clock::now(),
-            head,
-        });
-        cache
+    /// The cache of the namespace `config` names and its head, from one read;
+    /// `None` when there is no head or no content.
+    pub(crate) async fn first(
+        config: &Config,
+    ) -> Result<Option<(Self, fyrr_core::publication::ServingHead)>, StorageError> {
+        let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
+        let Some(head) = optional_head(config)
+            .await?
+            .filter(|head| head.content.is_some())
+        else {
+            return Ok(None);
+        };
+        let cache = Self::new(config);
+        {
+            let mut state = crate::sync::lock(&cache.state);
+            state.latest = Some(started);
+            state.held = Some(HeldHead {
+                started,
+                started_at,
+                head: head.clone(),
+            });
+        }
+        Ok(Some((cache, head)))
     }
     /// A zero age reads the head for every check; only test suites ask for it.
     #[cfg(test)]
@@ -133,6 +147,12 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
     fn young(&self, held: &HeldHead<T>) -> bool {
         let wall = fyrr_core::clock::now().signed_duration_since(held.started_at);
         held.started.elapsed() < self.max_age && wall.to_std().is_ok_and(|age| age < self.max_age)
+    }
+    /// The held copy, while a check may use it.
+    pub(crate) fn copy(&self) -> Option<T> {
+        let state = crate::sync::lock(&self.state);
+        let held = state.held.as_ref().filter(|held| self.young(held));
+        held.map(|held| held.head.clone())
     }
     /// The head for an authorization check: the held one while it is younger
     /// than two intervals, otherwise one read shared with concurrent checks.

@@ -410,6 +410,15 @@ type SharedReaderResources = (
     ServingHead,
 );
 
+/// What the first open of a namespace by its name takes: the directory of its
+/// files, and the incarnation and the caches of the admission that found it.
+pub(crate) struct FirstOpen {
+    pub(crate) mirror: std::path::PathBuf,
+    pub(crate) incarnation: String,
+    pub(crate) heads: crate::storage::HeadCache,
+    pub(crate) identities: crate::storage::ArtifactCache<IdentityArtifact>,
+}
+
 /// The SQL predicate and mask belong to one completed request-filter scan.
 #[derive(Debug)]
 pub(crate) struct FilterSelection {

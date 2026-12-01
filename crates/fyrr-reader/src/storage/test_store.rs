@@ -70,6 +70,18 @@ pub(crate) fn lease_ttl() -> Option<std::time::Duration> {
     })
 }
 
+/// How long the open of a namespace by its name and a prewarm may take
+/// (`# fyrr-test-preparation-limit = `), for suites that wait it out.
+pub(crate) fn preparation_limit() -> Option<std::time::Duration> {
+    static LIMIT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        setting("preparation-limit").map(|limit| {
+            let limit: fyrr_core::units::ConfigDuration = limit.parse().expect("a duration");
+            limit.as_duration()
+        })
+    })
+}
+
 /// When the reader checks for a new version, for suites that need the switch
 /// at a known point (`# fyrr-test-version-check = `).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

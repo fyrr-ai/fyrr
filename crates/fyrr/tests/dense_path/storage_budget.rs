@@ -624,9 +624,10 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A deployment of two namespaces and a key bound in both, behind `hold`: the
-/// second one's configuration and the fixture. `outside`, the key of 8, is
-/// declared for the first alone.
+/// A reader of one namespace, and a second one that a key may prewarm. Only
+/// the storage operations of the second are seen and held: none of them is a
+/// version check of the configured namespace, and before the second is open
+/// none is a version check at all.
 struct Prewarmed {
     root: FixtureRoot,
     second: PathBuf,
@@ -639,36 +640,31 @@ struct Prewarmed {
 impl Prewarmed {
     const NAME: &str = "dense-fixture-two";
 
-    async fn new() -> Self {
+    /// The reader checks versions every `interval`, so it reads the head for a
+    /// request once the one it holds is two of them old.
+    async fn new(interval: &str) -> Self {
         let (config, root) = setup_on(Backend::Local);
         let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
         assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-        let key = "\n[[identity.api_keys]]\nname='budget'\nkey={env='FYRR_BUDGET_KEY'}\nreaders=['usr:budget']\n";
-        let text = format!("{}{key}", checked_every(&config, "1s"));
-        let outside = "[[identity.api_keys]]\nname='outside'\nkey={env='FYRR_BUDGET_OUTSIDE'}\nreaders=['usr:out']\n";
-        let first = format!("{text}{outside}");
+        let text = checked_every(&config, interval);
+        let first = format!("{text}{}", Self::keys(&[6, 8]));
         std::fs::write(&config, &first).unwrap();
         publish_kept(&config, &root);
-        let keys = super::coordination::host_command(&config)
-            .args(["writer", "keys"])
-            .env("FYRR_BUDGET_KEY", format!("fyrr_key_{:064}", 6))
-            .env("FYRR_BUDGET_OUTSIDE", format!("fyrr_key_{:064}", 8))
-            .output()
-            .unwrap();
+        let keys = Self::writer(&config).args(["keys"]).output().unwrap();
         assert!(keys.status.success(), "{}", report(&keys));
         let second = root.join("second.toml");
         let named = format!("name = \"{}\"", Self::NAME);
         std::fs::write(&second, text.replace("name = \"dense-fixture\"", &named)).unwrap();
         success(&second, &["writer", "namespace", "create"]);
-        sync_texts(&second, &root, &[("kept.txt", KEPT)]);
-        with_budget_key(
-            &second,
-            &["writer", "commit"],
-            &format!("fyrr_key_{:064}", 6),
-        );
         let (seen, hold) = (Seen::default(), super::corrections::Hold::default());
+        let observe = seen.hook();
+        let hook: BoundaryHook = Arc::new(move |request, body, after| {
+            request.contains(&format!("/namespaces/{}/", Self::NAME))
+                && observe(request, body, after)
+        });
         let (observed, stop, _observer) =
-            behind(root.join("observed.toml"), &first, hold.hook(seen.hook()));
+            behind(root.join("observed.toml"), &first, hold.hook(hook));
+        sync_texts(&second, &root, &[("kept.txt", KEPT)]);
         let reader =
             super::http_mcp::Reader::start_appended(&observed, &root, super::api_keys::key_http)
                 .await;
@@ -681,8 +677,38 @@ impl Prewarmed {
             _observer,
             reader,
         };
+        test.bind(&[6]);
         test.warmed("dense-fixture", 120).await;
         test
+    }
+    /// The tables of the keys named by their numbers.
+    fn keys(keys: &[usize]) -> String {
+        keys.iter()
+            .map(|n| {
+                format!(
+                    "\n[[identity.api_keys]]\nname='budget-{n}'\nkey={{env='FYRR_BUDGET_KEY_{n}'}}\nreaders=['usr:budget']\n"
+                )
+            })
+            .collect()
+    }
+    fn writer(config: &Path) -> std::process::Command {
+        let mut command = super::coordination::host_command(config);
+        command.arg("writer");
+        for n in [6, 8] {
+            command.env(format!("FYRR_BUDGET_KEY_{n}"), format!("fyrr_key_{n:064}"));
+        }
+        command
+    }
+    /// Publishes the second namespace with exactly `keys` bound in it.
+    fn bind(&self, keys: &[usize]) {
+        let text = std::fs::read_to_string(&self.second).unwrap();
+        let text = text.split("\n[[identity.api_keys]]").next().unwrap();
+        std::fs::write(&self.second, format!("{text}{}", Self::keys(keys))).unwrap();
+        let committed = Self::writer(&self.second)
+            .args(["commit"])
+            .output()
+            .unwrap();
+        assert!(committed.status.success(), "{}", report(&committed));
     }
     /// The files of the second namespace's vector index, which its open does
     /// not read and its warming reads first.
@@ -712,28 +738,14 @@ impl Prewarmed {
         })
         .await
     }
-    /// The reads since `from`, but for those of the published keys.
-    fn since(&self, from: usize) -> (usize, Vec<String>) {
-        let (heads, mut others) = self.seen.since(from);
-        others.retain(|read| !read.ends_with("/api-keys.json"));
-        (heads, others)
-    }
-    /// Asks to prewarm for longer than a head is held, and asserts that only
-    /// the version checks of the open namespaces read, each the head.
-    async fn repeat(&self, phase: &str) {
-        let (mark, started) = (self.seen.len(), std::time::Instant::now());
-        let mut asked = 0;
-        while started.elapsed() < 4 * INTERVAL {
+    /// Asks to prewarm while every storage operation of the namespace is held:
+    /// an answer says that the request read nothing of it.
+    async fn repeat(&self) {
+        self.hold.set(&format!("/namespaces/{}/", Self::NAME));
+        for _ in 0..20 {
             let (status, body) = self.post(6, "prewarm").await;
             assert_eq!((status, body.as_str()), (202, ""));
-            asked += 1;
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let intervals =
-            usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap();
-        let allowed = 2 * intervals + 4;
-        assert!(asked > 2 * allowed, "{asked} requests say nothing");
-        within(phase, self.since(mark), 0, allowed);
     }
     async fn warmed(&self, name: &str, seconds: u64) {
         self.logged(
@@ -763,20 +775,20 @@ impl Prewarmed {
 
 /// A prewarm costs what the first request of a namespace costs, a repeated one
 /// nothing while the namespace opens and while it is warmed, and a caller it
-/// refuses the head and the identity. Warming goes on although the namespace
-/// serves no request for an interval, and the namespace sleeps after it.
+/// refuses the head and the identity.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_prewarm_stays_within_the_budget_of_a_first_request() {
-    let test = Prewarmed::new().await;
+    let test = Prewarmed::new("30s").await;
     let vector = test.vector_files().await;
 
-    let mark = test.seen.len();
     assert_eq!(test.post(8, "prewarm").await.0, 401);
-    let (_, others) = test.since(mark);
+    let refused = test.seen.all(0);
     assert!(
-        others.len() == 1 && others[0].starts_with("GET identity/"),
-        "{others:?}"
+        refused.len() == 2
+            && refused[0] == "GET head.json"
+            && refused[1].starts_with("GET identity/"),
+        "{refused:?}"
     );
 
     let (mark, started) = (test.seen.len(), std::time::Instant::now());
@@ -785,37 +797,112 @@ async fn a_prewarm_stays_within_the_budget_of_a_first_request() {
     let (status, body) = test.post(6, "prewarm").await;
     assert_eq!((status, body.as_str()), (202, ""));
     test.hold.entered().await;
-    test.repeat("a repeated prewarm while the namespace opens")
-        .await;
+    // The open waits for the read it is held at, and nothing else runs.
+    let opening = test.seen.len();
+    test.repeat().await;
+    assert_eq!(test.seen.all(opening), [] as [String; 0]);
     test.hold.set(&vector);
     test.hold.entered().await;
-    test.repeat("a repeated prewarm while the namespace is warmed")
-        .await;
+    test.repeat().await;
     test.hold.release();
     test.warmed(Prewarmed::NAME, 20).await;
-    let intervals = usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap();
-    let first = test.since(mark);
-    assert!(!first.1.is_empty(), "the observer saw nothing");
-    within("a prewarm", first, OPEN_BUDGET, 2 * intervals + 10);
+    // The caller's head read, the two of the open and the one that ends the
+    // warming, besides the version checks.
+    let checks = usize::try_from(started.elapsed().as_secs() / 30).unwrap();
+    within("a prewarm", test.seen.since(mark), OPEN_BUDGET, 4 + checks);
 
-    // Asleep, as after any request; then ready for one.
-    tokio::time::sleep(3 * INTERVAL).await;
-    let (mark, started) = (test.seen.len(), std::time::Instant::now());
-    tokio::time::sleep(5 * INTERVAL).await;
-    let intervals = usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap();
-    within(
-        "an idle namespace that was prewarmed",
-        test.since(mark),
-        0,
-        intervals + 2,
-    );
     let mark = test.seen.len();
-    assert_eq!(test.post(6, "prewarm").await.0, 202);
-    tokio::time::sleep(2 * INTERVAL).await;
     let (status, body) = test.post(6, "query").await;
     assert_eq!(status, 200, "{body}");
-    let (_, others) = test.since(mark);
+    let (_, others) = test.seen.since(mark);
     assert!(others.is_empty(), "{others:?}");
+    test.end().await;
+}
+
+/// A prewarm in progress is authorized as any request is. While the head it
+/// holds is young a repeated one reads nothing, later it reads the head once,
+/// and an identity that was published meanwhile once; a binding that was revoked
+/// is refused after two intervals, however long the open takes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_prewarm_in_progress_is_authorized_as_any_request() {
+    let test = Prewarmed::new("2s").await;
+    let bound = Duration::from_secs(4);
+    test.hold
+        .set(&format!("/{}/dataset.lance/", Prewarmed::NAME));
+    assert_eq!(test.post(6, "prewarm").await.0, 202);
+    test.hold.entered().await;
+
+    tokio::time::sleep(bound).await;
+    let mark = test.seen.len();
+    assert_eq!(test.post(6, "prewarm").await.0, 202);
+    assert_eq!(test.seen.all(mark), ["GET head.json"]);
+
+    // An identity alone is published: read once, and it admits its new key.
+    test.bind(&[6, 8]);
+    tokio::time::sleep(bound).await;
+    let mark = test.seen.len();
+    assert_eq!(test.post(8, "prewarm").await.0, 202);
+    let reads = test.seen.all(mark);
+    assert!(
+        reads.len() == 2 && reads[0] == "GET head.json" && reads[1].starts_with("GET identity/"),
+        "{reads:?}"
+    );
+
+    test.bind(&[8]);
+    tokio::time::sleep(bound).await;
+    assert_eq!(test.post(6, "prewarm").await.0, 401);
+    assert_eq!(test.post(8, "prewarm").await.0, 202);
+    test.hold.release();
+    test.warmed(Prewarmed::NAME, 60).await;
+    assert_eq!(test.post(6, "query").await.0, 401);
+    assert_eq!(test.post(8, "query").await.0, 200);
+    test.end().await;
+}
+
+/// Warming goes on although the namespace serves no request for an interval,
+/// and the namespace sleeps after it. A repeated prewarm reads no other thing
+/// than an identity published meanwhile, once: the version checks read the head.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_prewarmed_namespace_is_awake_until_it_is_warm() {
+    let test = Prewarmed::new("1s").await;
+    let vector = test.vector_files().await;
+    test.hold.set(&vector);
+    assert_eq!(test.post(6, "prewarm").await.0, 202);
+    test.hold.entered().await;
+    test.bind(&[6, 8]);
+    let mark = test.seen.len();
+    // Four intervals without a request, then every request for two more.
+    tokio::time::sleep(4 * INTERVAL).await;
+    let started = std::time::Instant::now();
+    while started.elapsed() < 2 * INTERVAL {
+        assert_eq!(test.post(6, "prewarm").await.0, 202);
+        assert_eq!(test.post(8, "prewarm").await.0, 202);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (heads, others) = test.seen.since(mark);
+    assert!(heads > 0, "no version check ran");
+    let identities: Vec<_> = others
+        .iter()
+        .filter(|read| !read.contains("/_indices/"))
+        .collect();
+    assert!(
+        identities.len() == 1 && identities[0].starts_with("GET identity/"),
+        "{others:?}"
+    );
+    test.hold.release();
+    test.warmed(Prewarmed::NAME, 20).await;
+
+    tokio::time::sleep(4 * INTERVAL).await;
+    let mark = test.seen.len();
+    tokio::time::sleep(5 * INTERVAL).await;
+    assert_eq!(test.seen.all(mark), [] as [String; 0], "not asleep");
+    // One for a warm namespace that sleeps reads the head, and no more.
+    assert_eq!(test.post(6, "prewarm").await.0, 202);
+    tokio::time::sleep(2 * INTERVAL).await;
+    let (heads, others) = test.seen.since(mark);
+    assert!(heads > 0 && others.is_empty(), "{heads} {others:?}");
     test.end().await;
 }
 
@@ -824,7 +911,7 @@ async fn a_prewarm_stays_within_the_budget_of_a_first_request() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_version_published_during_a_prewarm_is_warmed_in_its_place() {
-    let test = Prewarmed::new().await;
+    let test = Prewarmed::new("1s").await;
     test.hold.set(&test.vector_files().await);
     assert_eq!(test.post(6, "prewarm").await.0, 202);
     test.hold.entered().await;
@@ -833,11 +920,7 @@ async fn a_version_published_during_a_prewarm_is_warmed_in_its_place() {
         &test.root,
         &[("kept.txt", KEPT), ("extra.txt", EXTRA)],
     );
-    with_budget_key(
-        &test.second,
-        &["writer", "commit"],
-        &format!("fyrr_key_{:064}", 6),
-    );
+    test.bind(&[6]);
     let published = super::coordination::publication(&test.second).await.1;
     // Its check goes on although no request asks, and ends the warming. The
     // configured namespace is a publication behind: the line is the second's.
@@ -853,7 +936,7 @@ async fn a_version_published_during_a_prewarm_is_warmed_in_its_place() {
     assert_eq!(status, 200, "{body}");
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["metadata"]["publication_id"], published.publication_id);
-    let (_, others) = test.since(mark);
+    let (_, others) = test.seen.since(mark);
     assert!(others.is_empty(), "{others:?}");
     test.end().await;
 }

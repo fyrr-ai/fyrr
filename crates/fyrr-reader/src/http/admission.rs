@@ -55,18 +55,12 @@ impl Admission {
             .await
             .map_err(Into::into)
     }
-    /// A cache with the identity this admission holds, for the open of its
-    /// namespace: what either reads later does not replace the other's.
-    pub(super) async fn held_identity(&self) -> crate::storage::ArtifactCache<IdentityArtifact> {
-        Arc::new(tokio::sync::Mutex::new(
-            self.cached_identity.lock().await.clone(),
-        ))
-    }
+    /// The identity `pointer` names, and whether it was read from storage.
     pub(super) async fn identity(
         &self,
         config: &Config,
         pointer: &GenerationPointer,
-    ) -> Result<Arc<IdentityArtifact>, ReaderError> {
+    ) -> Result<(Arc<IdentityArtifact>, bool), ReaderError> {
         let mut cached = self.cached_identity.lock().await;
         if let Some((bound, identity)) = cached.as_ref()
             && bound == pointer
@@ -76,7 +70,7 @@ impl Admission {
             {
                 return Err(AuthorizationUnavailable);
             }
-            return Ok(identity.clone());
+            return Ok((identity.clone(), false));
         }
         let identity: IdentityArtifact =
             crate::storage::artifact(self.store.as_ref(), &self.root, pointer).await?;
@@ -86,7 +80,7 @@ impl Admission {
         }
         let identity = Arc::new(identity);
         *cached = Some((pointer.clone(), identity.clone()));
-        Ok(identity)
+        Ok((identity, true))
     }
     /// Whether `subject` may use a route that needs one of `roles` in the
     /// namespace `name`, from the published keys alone, before anything of the
@@ -145,7 +139,8 @@ impl Admission {
         )
     }
     /// Admits `subject` to a route that needs one of `roles` in the namespace
-    /// this admission serves (see [`Self::grant`]).
+    /// this admission serves (see [`Self::grant`]). The last value says whether
+    /// that read storage.
     pub(super) async fn authorize(
         &self,
         config: &Config,
@@ -156,10 +151,16 @@ impl Admission {
             String,
             Vec<String>,
             fyrr_core::publication::GenerationPointer,
+            bool,
         ),
         ReaderError,
     > {
-        let head = self.head().await?;
+        let held = self.heads.copy();
+        let read_head = held.is_none();
+        let head = match held {
+            Some(head) => head,
+            None => self.head().await?,
+        };
         let now = fyrr_core::clock::now();
         self.grant(subject, roles, &config.namespace.name).await?;
         let live = head.namespace == config.namespace.name
@@ -170,7 +171,7 @@ impl Admission {
         if !live && subject.api_key.is_none() {
             return Err(AuthorizationUnavailable);
         }
-        let identity = self.identity(config, &head.identity).await?;
+        let (identity, read_identity) = self.identity(config, &head.identity).await?;
         let live = live && crate::storage::directory_published(config, &identity);
         let principal =
             identity
@@ -199,7 +200,12 @@ impl Admission {
                     .ok_or(AuthorizationUnavailable)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok((principal.key.clone(), groups, head.identity))
+        Ok((
+            principal.key.clone(),
+            groups,
+            head.identity,
+            read_head || read_identity,
+        ))
     }
 }
 
@@ -268,6 +274,7 @@ mod tests {
                 admission,
                 directory,
                 subject: crate::auth::AuthenticatedSubject {
+                    read_storage: false,
                     key,
                     identity: None,
                     api_key: None,
@@ -305,12 +312,14 @@ mod tests {
         async fn authorize_role(
             &self,
             role: ApiKeyRole,
-        ) -> Result<(String, Vec<String>, GenerationPointer), ReaderError> {
+        ) -> Result<(String, Vec<String>, GenerationPointer, bool), ReaderError> {
             self.admission
                 .authorize(&self.config, &self.subject, &[role])
                 .await
         }
-        async fn authorize(&self) -> Result<(String, Vec<String>, GenerationPointer), ReaderError> {
+        async fn authorize(
+            &self,
+        ) -> Result<(String, Vec<String>, GenerationPointer, bool), ReaderError> {
             self.admission
                 .authorize(&self.config, &self.subject, &[ApiKeyRole::Read])
                 .await
@@ -354,7 +363,7 @@ mod tests {
             .identity(&test.config, &test.head.identity)
             .await
             .unwrap();
-        assert!(Arc::ptr_eq(&identity, &cached));
+        assert!(Arc::ptr_eq(&identity.0, &cached.0));
         assert_eq!(
             test.mirror.totals().requests,
             before,

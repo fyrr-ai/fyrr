@@ -320,7 +320,7 @@ impl PreparedReader {
             .is_some_and(|p| p.sequence != self.manifest.sequence);
         metadata.telemetry.s3_requests = after.requests - before.requests;
         metadata.telemetry.s3_bytes = after.bytes - before.bytes;
-        // Counted from the start of the request, with the reads of its admission.
+        // Counted from the arrival of the request, with what admitting it read.
         metadata.telemetry.cache = if after.requests > 0 {
             CacheState::Cold
         } else if after.hits > before.hits {

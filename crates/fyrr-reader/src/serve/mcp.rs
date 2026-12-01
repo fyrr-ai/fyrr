@@ -279,13 +279,13 @@ impl McpService {
         readiness.into_wire()
     }
     /// Asks the scheduler to warm the version it serves, if it has not, and to
-    /// stay awake until then.
-    pub(crate) fn prewarm(&self) -> Result<()> {
-        if self.sender.is_closed() {
-            return Err(Busy);
+    /// stay awake for it, no longer than `until`.
+    pub(crate) fn prewarm(&self, until: Instant) -> Result<()> {
+        match self.prewarm.try_send(until) {
+            // A full queue holds the same request.
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Busy),
         }
-        self.prewarm.notify_one();
-        Ok(())
     }
     pub(crate) async fn refresh(&self) -> Result<Value> {
         let (tx, rx) = oneshot::channel();

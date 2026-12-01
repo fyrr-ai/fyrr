@@ -21,8 +21,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   that waited. The first read of a kind of a source, and one whose cursor is lost, reads
   the envelopes of that kind one at a time, and a permissions read that is refused with
   `permission_cursor_lost` after a publication reads none.
-- `telemetry.cache` is `cold` when the request had to read from object storage; it was
-  `hot` or `warm` then, and never `cold` in an answer with hits. A search without hits reports
+- `telemetry.cache` is `cold` when the request read object storage, also if only the head
+  or the identity that admit the caller; it was `hot` or `warm` then, and never `cold` in
+  an answer with hits. A search without hits reports
   `hot`, with no work, where it reported `cold`.
 - A filtered dense search on one-bit codes rescores 1,200 stored vectors, not 300, when
   the filter leaves rows whose compressed distances are flat: those of a query whose own

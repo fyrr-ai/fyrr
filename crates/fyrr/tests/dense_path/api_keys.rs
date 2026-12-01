@@ -1311,9 +1311,9 @@ async fn a_namespace_replaced_during_its_first_open_is_not_served_under_the_old_
     drop(proxy);
 }
 
-/// A namespace replaced while a prewarm opens it is not served: the prewarm has
-/// been answered, a repeated one is too, and the next query opens the namespace
-/// that took its place, under the identity of that one.
+/// A namespace replaced while a prewarm opens it is not served: the open ends,
+/// and the next query opens the namespace that took its place, under the
+/// identity of that one.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "real writer, HTTP reader executable and local storage; scripts/ci"]
 async fn a_namespace_replaced_during_a_prewarm_is_not_served_under_the_old_identity() {
@@ -1358,14 +1358,11 @@ async fn a_namespace_replaced_during_a_prewarm_is_not_served_under_the_old_ident
     let second = super::coordination::publication(&sibling).await.1;
     assert_eq!(second.lance_version, first.lance_version);
     assert_ne!(second.incarnation, first.incarnation);
-    // Still that prewarm: it starts nothing and reads nothing.
-    assert_eq!(prewarm(&reader, &other.secret, &name, "").await, started);
     gate.release();
 
-    let failed =
-        format!("telemetry namespace=prewarm_failed reason=preparation_superseded name={name}\n");
+    // The open's last read of the head ends it, and is what admits from then on.
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while !reader.stderr_text().contains(&failed) {
+    while prewarm(&reader, &other.secret, &name, "").await == started {
         assert!(
             std::time::Instant::now() < deadline,
             "{}",
@@ -1373,6 +1370,11 @@ async fn a_namespace_replaced_during_a_prewarm_is_not_served_under_the_old_ident
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(
+        !reader.stderr_text().contains("prewarm_failed"),
+        "{}",
+        reader.stderr_text()
+    );
     let unauthorized = (401, json!({"error":"unauthorized"}));
     let refused = prewarm(&reader, &other.secret, &name, "").await;
     assert_eq!(
@@ -1391,6 +1393,128 @@ async fn a_namespace_replaced_during_a_prewarm_is_not_served_under_the_old_ident
     reader.stop().await;
     drop(gate);
     drop(proxy);
+}
+
+/// A namespace replaced after a prewarm was admitted and before its open reads
+/// the head is not opened for it: the caller was admitted to the one before.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real writer, HTTP reader executable and local storage; scripts/ci"]
+async fn a_namespace_replaced_before_a_prewarm_opens_it_is_not_opened_for_it() {
+    let mut deployment = Deployment::new().await;
+    deployment.without_directory();
+    let key = |readers| Key::new("nm-next-p4z", "FYRR_TEST_API_KEY_NEXT", 73, readers);
+    let (old, new) = (key("usr:u1"), key("usr:u2"));
+    let other = Key::new("nm-past-p4z", "FYRR_TEST_API_KEY_PAST", 74, "usr:u1");
+    let published = deployment.publish(&[&old, &other], &[&old, &other], "");
+    assert!(published.status.success(), "{}", report(&published));
+    let name = deployment.sibling("next", &[&old, &other]);
+    let sibling = deployment.root.join("next.toml");
+
+    // The second read of the head: the first one admits the caller.
+    let heads = std::sync::atomic::AtomicUsize::new(0);
+    let head = format!("/namespaces/{name}/head.json ");
+    let dataset = format!("/namespaces/{name}/dataset.lance/");
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = opened.clone();
+    let (gate, hook) = super::corrections::RequestGate::new(move |request, _, after| {
+        if !after && request.contains(&dataset) {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        !after
+            && request.contains(&head)
+            && heads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+    });
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (endpoint, proxy) =
+        super::corrections::proxy_at_boundary("local-storage".into(), stop, hook);
+    let observed = deployment.root.join("observed.toml");
+    std::fs::write(
+        &observed,
+        std::fs::read_to_string(deployment.shipped())
+            .unwrap()
+            .replace("local-storage", &endpoint),
+    )
+    .unwrap();
+    let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
+    let started = (202, String::new());
+    assert_eq!(prewarm(&reader, &old.secret, &name, "").await, started);
+    gate.entered();
+    let deleted = writer(
+        &super::namespace_delete::quick_lease(&sibling),
+        &[&old, &other],
+    )
+    .args(["writer", "namespace", "delete", "--delete-data", &name])
+    .output()
+    .unwrap();
+    assert!(deleted.status.success(), "{}", report(&deleted));
+    assert_eq!(deployment.sibling("next", &[&new]), name);
+    gate.release();
+
+    // That read ends the prewarm, quietly, and admits from then on.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while prewarm(&reader, &other.secret, &name, "").await == started {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}",
+            reader.stderr_text()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(
+        !reader.stderr_text().contains("prewarm_failed"),
+        "{}",
+        reader.stderr_text()
+    );
+    assert_eq!(prewarm(&reader, &new.secret, &name, "").await, started);
+    assert!(
+        warmed(&reader, &name, 120).await,
+        "{}",
+        reader.stderr_text()
+    );
+    let (status, body) = path_query(&reader, &new.secret, &name).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits_of(&body), [deployment.doc(2)]);
+    reader.stop().await;
+    drop(gate);
+    drop(proxy);
+}
+
+/// A query of a warm namespace whose held head is too old reads the head to
+/// admit the caller, and nothing else: that is a read of object storage.
+#[tokio::test]
+#[ignore = "real writer, HTTP reader executable and local storage; scripts/ci"]
+async fn a_query_that_read_only_the_head_is_cold() {
+    let mut deployment = Deployment::new().await;
+    deployment.without_directory();
+    let key = Key::new("nm-head-p4z", "FYRR_TEST_API_KEY_HEAD", 75, "usr:u1");
+    let published = deployment.publish(&[&key], &[&key], "");
+    assert!(published.status.success(), "{}", report(&published));
+    let name = deployment.sibling("head", &[&key]);
+    let config = deployment.root.join("head-reader.toml");
+    let text = std::fs::read_to_string(deployment.shipped()).unwrap();
+    std::fs::write(
+        &config,
+        text.replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+    )
+    .unwrap();
+    let mut reader = Reader::start_appended(&config, &deployment.root, key_http).await;
+    assert_eq!(prewarm(&reader, &key.secret, &name, "").await.0, 202);
+    assert!(
+        warmed(&reader, &name, 120).await,
+        "{}",
+        reader.stderr_text()
+    );
+    // Asleep, and its head is older than two intervals.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (status, body) = path_query(&reader, &key.secret, &name).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits_of(&body), [deployment.doc(1)]);
+    let telemetry = &body["metadata"]["telemetry"];
+    assert_eq!(telemetry["cache"], "cold", "{body}");
+    assert_eq!(telemetry["s3_requests"], 0, "{body}");
+    reader.stop().await;
 }
 
 /// A namespace replaced while a prewarm copies it to the mirror: the rows of the
@@ -1551,7 +1675,67 @@ async fn a_prewarm_without_a_place_is_busy() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(hits_of(&body), [deployment.doc(1)]);
     reader.stop().await;
+
+    // An open that waits for the mirror's lock ends, and gives its place up,
+    // when the time of a preparation is up.
+    let slow = deployment.root.join("slow-reader.toml");
+    let text = std::fs::read_to_string(deployment.shipped()).unwrap();
+    std::fs::write(
+        &slow,
+        format!("# fyrr-test-preparation-limit = 10s\n{text}"),
+    )
+    .unwrap();
+    let mut reader = Reader::start_appended(&slow, &deployment.root, key_http).await;
+    assert!(
+        warmed(&reader, &deployment.namespace, 120).await,
+        "{}",
+        reader.stderr_text()
+    );
+    let configured = fyrr_core::config::load(&deployment.worker).unwrap().config;
+    let locks = mirror_locks(Path::new(configured.reader.mirror_path.as_ref().unwrap()));
+    for name in &names[..8] {
+        assert_eq!(
+            prewarm(&reader, &key.secret, name, "").await,
+            started,
+            "{name}"
+        );
+    }
+    assert_eq!(prewarm(&reader, &key.secret, &names[8], "").await.0, 503);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while prewarm(&reader, &key.secret, &names[8], "").await != started {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}",
+            reader.stderr_text()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let expired = "telemetry namespace=prewarm_failed reason=preparation_deadline";
+    assert!(
+        reader.stderr_text().contains(expired),
+        "{}",
+        reader.stderr_text()
+    );
+    drop(locks);
+    let (status, body) = path_query(&reader, &key.secret, &names[8]).await;
+    assert_eq!(status, 200, "{body}");
+    reader.stop().await;
     drop(proxy);
+}
+
+/// Holds the lock of every mirror under `directory`.
+fn mirror_locks(directory: &Path) -> Vec<std::fs::File> {
+    let locks: Vec<_> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("mirror.lock"))
+        .filter(|path| path.exists())
+        .map(|path| std::fs::File::open(path).unwrap())
+        .collect();
+    assert!(!locks.is_empty());
+    for lock in &locks {
+        lock.lock().unwrap();
+    }
+    locks
 }
 
 /// A reload that a newer publication overtakes serves the one it prepared, and

@@ -12,6 +12,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
     let reader = crate::search::PreparedReader::open(&config).await.unwrap();
     let hooks = reader.test_hooks.clone();
     let subject = crate::auth::AuthenticatedSubject {
+        read_storage: false,
         key: std::env::var("FYRR_TEST_SCHEDULER_SUBJECT").unwrap(),
         identity: Some(reader.head.identity.clone()),
         api_key: None,
@@ -36,6 +37,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
                 config: config.clone(),
                 admission: admission.clone(),
                 service: service.clone(),
+                incarnation: String::new(),
             }),
             tokio::sync::mpsc::unbounded_channel().0,
         )),
@@ -146,6 +148,7 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
     let reader = crate::search::PreparedReader::open(&config).await.unwrap();
     let hooks = reader.test_hooks.clone();
     let subject = crate::auth::AuthenticatedSubject {
+        read_storage: false,
         key: std::env::var("FYRR_TEST_SCHEDULER_SUBJECT").unwrap(),
         identity: Some(reader.head.identity.clone()),
         api_key: None,

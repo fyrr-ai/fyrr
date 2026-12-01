@@ -21,16 +21,17 @@ impl PreparedReader {
     }
     /// Opens a namespace inside the memory envelope of a reader that is already
     /// running, with `authorization_bytes` for its subject cache. With
-    /// `named`, its files go to the directory there, to share its budget with the
-    /// other mirrors in it, and the identity held there is not read again;
-    /// without it, the files go to a directory of the namespace.
+    /// `first`, its files go to the directory there, to share its budget with the
+    /// other mirrors in it, its caches are the ones there, and a namespace of
+    /// another incarnation is refused; without it, the files go to a directory
+    /// of the namespace.
     pub(crate) async fn open_in(
         config: &Config,
         budget: MemoryPool,
         authorization_bytes: usize,
-        named: Option<(std::path::PathBuf, ArtifactCache<IdentityArtifact>)>,
+        first: Option<FirstOpen>,
     ) -> Result<Self> {
-        let mut reader = Self::open_shared(config, None, budget, named).await?;
+        let mut reader = Self::open_shared(config, None, budget, first).await?;
         // Nothing has used the cache yet: an HTTP reader builds no admission at open.
         reader.admission_cache = Arc::new(std::sync::Mutex::new(
             AuthorizationCache::with_max_bytes(authorization_bytes),
@@ -56,13 +57,14 @@ impl PreparedReader {
         config: &Config,
         shared: Option<SharedReaderResources>,
         preparation_budget: MemoryPool,
-        named: Option<(std::path::PathBuf, ArtifactCache<IdentityArtifact>)>,
+        first: Option<FirstOpen>,
     ) -> Result<Self> {
         let (store, root) = namespace_store(config)?;
         let options = config
             .storage
             .object_store_options(&ProcessEnvironment)
             .map_err(|_| StorageConfigurationInvalid)?;
+        let incarnation = first.as_ref().map(|first| first.incarnation.clone());
         let (
             shared_session,
             mirror,
@@ -86,7 +88,10 @@ impl PreparedReader {
                 Some(head),
             )
         } else {
-            let (directory, identities) = named.unzip();
+            let (directory, heads, identities) = match first {
+                Some(first) => (Some(first.mirror), first.heads, first.identities),
+                None => (None, crate::storage::HeadCache::new(config), Arc::default()),
+            };
             (
                 None,
                 Arc::new(MirrorStore::new(
@@ -107,8 +112,8 @@ impl PreparedReader {
                 Arc::new(std::sync::Mutex::new(AuthorizationCache::default())),
                 None,
                 Arc::default(),
-                identities.unwrap_or_default(),
-                crate::storage::HeadCache::new(config),
+                identities,
+                heads,
                 None,
             )
         };
@@ -124,6 +129,10 @@ impl PreparedReader {
         };
         if head.namespace != config.namespace.name {
             return Err(AuthorizationUnavailable);
+        }
+        // A caller was admitted to the incarnation that its head named.
+        if incarnation.is_some_and(|incarnation| head.incarnation != incarnation) {
+            return Err(PreparationSuperseded);
         }
         let pointer = head.content.as_ref().ok_or(PublicationUnavailable)?;
         let (manifest, policy, identity) = Self::read_publication(

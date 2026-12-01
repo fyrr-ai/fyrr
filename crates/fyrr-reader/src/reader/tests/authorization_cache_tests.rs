@@ -158,6 +158,7 @@ fn cache_subjects(
 ) -> Vec<crate::auth::AuthenticatedSubject> {
     (0..3)
         .map(|i| crate::auth::AuthenticatedSubject {
+            read_storage: false,
             key: hash_principal(config, "key", &format!("cache-subject-{i}")).unwrap(),
             identity: Some(identity.clone()),
             api_key: None,
@@ -484,6 +485,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     let hooks = old.test_hooks.clone();
     let secret = std::env::var("FYRR_TEST_MASK_KEY").unwrap();
     let subject = crate::auth::AuthenticatedSubject {
+        read_storage: false,
         key: crate::storage::api_key_subject(&config, &secret).unwrap(),
         identity: Some(old.head.identity.clone()),
         api_key: None,
