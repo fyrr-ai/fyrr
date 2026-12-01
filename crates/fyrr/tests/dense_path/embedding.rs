@@ -454,7 +454,7 @@ async fn tools_policy_change_before_a_cancellation_on_storage() {
 }
 
 #[test]
-#[ignore = "real publication, native scheduler and a provider that never answers"]
+#[ignore = "real publication, native scheduler and a provider that fails on request"]
 fn tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
     parked_reader_test(
         "serve::tests::embedding::a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage",

@@ -94,9 +94,13 @@ impl ParkedEmbedding {
         async fn embed(
             axum::extract::State(gate): axum::extract::State<Arc<TestGate>>,
             axum::Json(request): axum::Json<Value>,
-        ) -> axum::Json<Value> {
+        ) -> std::result::Result<axum::Json<Value>, axum::http::StatusCode> {
             gate.entered.notify_one();
-            gate.release.acquire().await.unwrap().forget();
+            // A closed gate is a provider that fails, with no repeat.
+            let Ok(released) = gate.release.acquire().await else {
+                return Err(axum::http::StatusCode::BAD_REQUEST);
+            };
+            released.forget();
             let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
             let data: Vec<_> = request["input"]
                 .as_array()
@@ -105,7 +109,7 @@ impl ParkedEmbedding {
                 .enumerate()
                 .map(|(index, _)| json!({"index":index,"embedding":vector}))
                 .collect();
-            axum::Json(json!({"model":"BAAI/bge-m3","data":data}))
+            Ok(axum::Json(json!({"model":"BAAI/bge-m3","data":data})))
         }
 
         let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("embedding fixture config");
@@ -230,14 +234,14 @@ impl ParkedEmbedding {
     }
 }
 
-/// A request whose provider failed and whose native slot another request took
+/// A request whose provider fails after another request took its native slot
 /// answers with its prepared lexical hits, in the order and under the caps it
 /// asked for, and reads nothing more: the read of its boosts and caps would
 /// wait at a gate that is never opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "real publication, native scheduler and a provider that never answers"]
+#[ignore = "real publication, native scheduler and a provider that fails on request"]
 async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
-    let fixture = ParkedEmbedding::open("2s").await;
+    let fixture = ParkedEmbedding::open("10s").await;
     let mut args: SearchInput = serde_json::from_value(json!({
         "query": "exactneedle", "limit": 4, "output": "metadata"
     }))
@@ -252,13 +256,21 @@ async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
     tokio::time::timeout(Duration::from_secs(8), fixture.provider.entered.notified())
         .await
         .unwrap();
-    fixture.wait_free_native().await;
-    let taken = fixture.service.native_slots.try_acquire().unwrap();
+    // The request gives its slot up when it parks, and cannot end before the
+    // provider fails: the slot is gone and the gate is shut by then.
+    let taken = tokio::time::timeout(
+        Duration::from_secs(8),
+        fixture.service.native_slots.acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     fixture
         .hooks
         .hydration
         .enabled
         .store(true, Ordering::SeqCst);
+    fixture.provider.release.close();
     let reply = reply.await.unwrap();
     let answer = reply.structured_content.unwrap();
     assert_ne!(reply.is_error, Some(true), "{answer}");
@@ -277,7 +289,7 @@ async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
 }
 
 /// The vectors of a batch are decoded at the dimensions of the attribute that
-/// is searched, so the claim grows with them, not with the built-in vector's.
+/// is searched, so the claim grows with them above the built-in vector's.
 #[tokio::test]
 #[ignore = "real publication and the serving memory budget"]
 async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
@@ -326,7 +338,8 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         "{claims:?}"
     );
     assert_eq!(claims[2], claims[3]);
-    assert!(claims[1] < claims[0], "{claims:?}");
+    // Never less than the built-in vector's.
+    assert_eq!(claims[1], claims[0], "{claims:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

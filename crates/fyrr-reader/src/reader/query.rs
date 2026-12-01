@@ -282,13 +282,15 @@ impl PreparedReader {
     }
 
     /// The claim for a batch of `queries` retrievals, of vectors of at most
-    /// `dimensions` numbers, that answer with at most `documents` documents.
+    /// `dimensions` numbers, that answer with at most `documents` documents. It
+    /// counts no fewer numbers than the built-in vector has.
     fn batch_claim(
         &self,
         queries: usize,
         documents: usize,
         dimensions: u32,
     ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        let dimensions = dimensions.max(self.config.embedding.dimensions);
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
         let candidate_bytes =
             (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES) as u64;

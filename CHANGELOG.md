@@ -930,7 +930,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   no attribute of `boosts` and `caps` any more: the result was thrown away, and a failed
   read discarded the prepared degraded answer.
 - `queries` and `sub_queries` claim memory for the largest `dimensions` of the vector
-  attributes they name, not for those of the built-in vector.
+  attributes they name, when those are above the built-in vector's.
 - A namespace that failed to open is not closed in place of an idle one when memory or
   mirror room is wanted. It freed neither, and the request waited up to 5 s.
 - `fyrr writer maintain` keeps the parts of a listing over 3 days old until its last one
