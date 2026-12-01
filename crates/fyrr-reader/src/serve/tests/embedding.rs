@@ -230,6 +230,105 @@ impl ParkedEmbedding {
     }
 }
 
+/// A request whose provider failed and whose native slot another request took
+/// answers with its prepared lexical hits, in the order and under the caps it
+/// asked for, and reads nothing more: the read of its boosts and caps would
+/// wait at a gate that is never opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication, native scheduler and a provider that never answers"]
+async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
+    let fixture = ParkedEmbedding::open("2s").await;
+    let mut args: SearchInput = serde_json::from_value(json!({
+        "query": "exactneedle", "limit": 4, "output": "metadata"
+    }))
+    .unwrap();
+    args.members = serde_json::from_value(json!({
+        "boosts": [{"function": "recency", "attribute": "updated_at", "weight": 1000,
+            "midpoint": "1d", "origin": "2026-09-27T12:00:00Z"}],
+        "caps": [{"attribute": "author", "max": 1}]
+    }))
+    .unwrap();
+    let reply = enqueue(&fixture.service, ToolCall::Search(Box::new(args)), false).await;
+    tokio::time::timeout(Duration::from_secs(8), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    fixture.wait_free_native().await;
+    let taken = fixture.service.native_slots.try_acquire().unwrap();
+    fixture
+        .hooks
+        .hydration
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let reply = reply.await.unwrap();
+    let answer = reply.structured_content.unwrap();
+    assert_ne!(reply.is_error, Some(true), "{answer}");
+    assert_eq!(answer["metadata"]["degraded"], json!(["dense"]), "{answer}");
+    let roots: Vec<_> = answer["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["root_id"].as_str().unwrap())
+        .collect();
+    // The newest document of each of the two authors.
+    assert_eq!(roots, ["r7", "r6"], "{answer}");
+    assert!(fixture.hooks.hydration.enabled.load(Ordering::SeqCst));
+    drop(taken);
+    fixture.close().await;
+}
+
+/// The vectors of a batch are decoded at the dimensions of the attribute that
+/// is searched, so the claim grows with them, not with the built-in vector's.
+#[tokio::test]
+#[ignore = "real publication and the serving memory budget"]
+async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    for (name, dimensions) in [("small", 8), ("large", 8192)] {
+        reader.config.namespace.settings.vectors.insert(
+            name.into(),
+            serde_json::from_value(json!({"dimensions": dimensions})).unwrap(),
+        );
+    }
+    let mut claims = Vec::new();
+    for attributes in [
+        &[None, None][..],
+        &[Some("small"), Some("small")],
+        &[Some("large"), None],
+        &[None, Some("large")],
+    ] {
+        let subs: Vec<_> = attributes
+            .iter()
+            .map(|attribute| {
+                let dimensions = match attribute {
+                    None => 1024,
+                    Some("small") => 8,
+                    Some(_) => 8192,
+                };
+                json!({"vector": vec![1.0; dimensions], "vector_attribute": attribute, "limit": 1})
+            })
+            .collect();
+        let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+        args.members = serde_json::from_value(json!({"sub_queries": subs})).unwrap();
+        // No row holds `small` or `large`: the claim comes before the search.
+        let _ = reader.search(&args).await;
+        let pages = reader.response_claim.take().unwrap().num_permits();
+        claims.push(pages as u64 * crate::generation::PAGE_BYTES);
+    }
+    // Two sub-queries of 1,200 candidate vectors, 8 bytes for each number.
+    let vectors = |dimensions: u64| 2 * 1200 * dimensions * 8;
+    let grown = vectors(8192) - vectors(1024);
+    assert!(
+        claims[2].abs_diff(claims[0] + grown) <= crate::generation::PAGE_BYTES,
+        "{claims:?}"
+    );
+    assert_eq!(claims[2], claims[3]);
+    assert!(claims[1] < claims[0], "{claims:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real S3 publication, native scheduler, SDK transport and fake provider"]
 async fn embedding_wait_revocation_refuses_old_authorization_on_storage() {

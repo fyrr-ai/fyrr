@@ -453,6 +453,22 @@ async fn tools_policy_change_before_a_cancellation_on_storage() {
     );
 }
 
+#[test]
+#[ignore = "real publication, native scheduler and a provider that never answers"]
+fn tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
+    parked_reader_test(
+        "serve::tests::embedding::a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage",
+    );
+}
+
+#[test]
+#[ignore = "real publication and the serving memory budget"]
+fn tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
+    parked_reader_test(
+        "serve::tests::embedding::a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage",
+    );
+}
+
 fn parked_reader_test(selection: &str) {
     let (config, root, _) = tools::fixture();
     let binary =

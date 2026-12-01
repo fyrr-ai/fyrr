@@ -196,6 +196,8 @@
       "full:fyrr:test:integration/dense_path::tools::": {"tier": "full", "seconds": 11.986}
     },
     "cases": {
+      "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage": {"tier": "quick", "seconds": 5},
+      "full:fyrr:test:integration/dense_path::embedding::tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage": {"tier": "quick", "seconds": 5},
       "full:fyrr:test:integration/dense_path::embedding::tools_embedding_wait_revocation_on_storage": {"tier": "quick", "seconds": 7.738},
       "full:fyrr:test:integration/dense_path::embedding::tools_policy_change_before_a_cancellation_on_storage": {"tier": "quick", "seconds": 2.858},
       "full:fyrr:test:integration/dense_path::rerank::tools_rerank_revoke_before_body_emission_sends_no_text_on_storage": {"tier": "quick", "seconds": 13.604},
@@ -204,6 +206,18 @@
       "full:fyrr:test:integration/dense_path::write_api_query::identity_write_api_text_follows_the_namespace_analyzer_on_storage": {"tier": "full", "seconds": 40}
     },
     "children": {
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage"
+        ]
+      },
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::embedding::tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage"
+        ]
+      },
       "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::embedding_wait_revocation_refuses_old_authorization_on_storage": {
         "tier": "quick",
         "parents": [

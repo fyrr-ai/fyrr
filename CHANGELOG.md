@@ -926,6 +926,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   of floats for one value, as `contains` does.
 - The schemas say that the `dimensions` of a vector attribute are a multiple of 8 from 8,
   as the server does.
+- A search whose embedding provider failed while another request took its place reads
+  no attribute of `boosts` and `caps` any more: the result was thrown away, and a failed
+  read discarded the prepared degraded answer.
+- `queries` and `sub_queries` claim memory for the largest `dimensions` of the vector
+  attributes they name, not for those of the built-in vector.
+- A namespace that failed to open is not closed in place of an idle one when memory or
+  mirror room is wanted. It freed neither, and the request waited up to 5 s.
 - `fyrr writer maintain` keeps the parts of a listing over 3 days old until its last one
   is applied, and a listing of which a part is gone is rejected
   (`listing_rewind_required`) and read again. It was taken without its deletes, so a
