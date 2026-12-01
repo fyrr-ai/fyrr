@@ -9,6 +9,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A filtered dense search on one-bit codes rescores 1,200 stored vectors, not 300, when
+  the filter leaves rows whose compressed distances are flat: those of a query whose own
+  neighborhood it excludes. More of their nearest rows are found, and such a query reads up to
+  four times the stored vectors
+  ([dense search under a request filter](docs/tuning.md#dense-search-under-a-request-filter)).
 - A text query whose score ties need more than one search reads the keys of its
   candidates once and not with every search, and asks for four times as many rows in
   the next search instead of twice as many. Hits and their order do not change;

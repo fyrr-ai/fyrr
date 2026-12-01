@@ -1087,6 +1087,28 @@ fn filtered_index_search_reads_fewer_bytes_than_the_exact_scan() {
 }
 
 #[test]
+fn a_rescore_pool_is_flat_from_halfway_to_its_last_row() {
+    let flat = |count: usize, distance: fn(f32) -> f32| {
+        let ranked: Vec<_> = (0..count as u64).map(|n| (n, distance(n as f32))).collect();
+        super::dense::flat(&ranked, 75)
+    };
+    // Distances that rise evenly have the 75th a quarter of the way.
+    assert!(!flat(1200, |n| n));
+    // 250 near rows, then the rest far away; 60 of them are too few.
+    assert!(!flat(1200, |n| if n < 250.0 { 0.3 } else { 1.4 } + n * 0.001));
+    assert!(flat(1200, |n| if n < 60.0 { 0.3 } else { 1.4 } + n * 0.001));
+    // Halfway is flat, also where distances are negative, and one distance is.
+    assert!(flat(1200, |n| n.min(148.0) - 300.0));
+    assert!(!flat(1200, |n| n.min(149.0) - 300.0));
+    assert!(flat(1200, |_| 1.0));
+    // The first pool holds every row there is.
+    assert!(flat(301, |_| 1.0));
+    assert!(!flat(300, |_| 1.0));
+    // A distance that is no number is not flat.
+    assert!(!flat(1200, |n| if n < 74.0 { 1.0 } else { f32::NAN }));
+}
+
+#[test]
 fn an_exact_scan_stops_one_row_past_its_bound() {
     use super::dense::exact_scan_bound;
     use fyrr_core::limits::mcp::MAX_EXACT_ROWS;

@@ -6,20 +6,27 @@ use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, embed, secret, ve
 use super::*;
 use std::time::Duration;
 
-/// A reader that probes every partition. It answers once it has mirrored the
-/// namespace, so that its dense lane takes the partition-map path.
-async fn warm_reader(config: &Path, root: &Path) -> super::http_mcp::Reader {
+/// A reader of vectors of `dimensions` numbers that probes every partition. It
+/// answers once it has mirrored the namespace, so that its dense lane takes the
+/// partition-map path.
+async fn warm_reader(config: &Path, root: &Path, dimensions: usize) -> super::http_mcp::Reader {
     let text = std::fs::read_to_string(config).unwrap();
     assert!(text.contains("nprobes = 1\n") && text.contains("[embedding]\n"));
     let variant = root.join("warm.toml");
     std::fs::write(
         &variant,
-        text.replace("[embedding]\n", "[embedding]\ndimensions = 16\n")
-            .replace("nprobes = 1\n", "nprobes = 65536\n"),
+        text.replace(
+            "[embedding]\n",
+            &format!("[embedding]\ndimensions = {dimensions}\n"),
+        )
+        .replace("nprobes = 1\n", "nprobes = 65536\n"),
     )
     .unwrap();
     let reader = super::http_mcp::Reader::start_appended(&variant, root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+        format!(
+            "\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n\
+             user_requests_per_minute=1000\ngroup_requests_per_minute=1000\n"
+        )
     })
     .await;
     for _ in 0..600 {
@@ -88,7 +95,7 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
         (200, json!({"upserted": 3000, "deleted": 0}))
     );
     let expected: Vec<String> = (0..75).map(|n| format!("r{:04}", n * 3)).collect();
-    let reader = warm_reader(&config, &root).await;
+    let reader = warm_reader(&config, &root, 16).await;
     let (found, telemetry) = indexed_answer(&reader, &[0.5; 16], 75).await;
     assert_eq!(found, expected, "{telemetry}");
     // The refinement ranked the first pool, 300 of the 1,000 rows the reader
@@ -107,6 +114,99 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     let deepest = fused(75).await;
     assert_eq!(deepest.len(), 75);
     assert_eq!(fused(50).await, deepest[..50]);
+}
+
+/// A filter that excludes the rows near a query leaves rows that are all about as
+/// far as each other, which one-bit codes cannot order: the index then rescores
+/// its deepest pool. A filter that keeps some of them leaves the first pool.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_rescores_more_rows_when_a_filter_excludes_the_near_ones_on_storage() {
+    const DIMENSIONS: usize = 128;
+    const CLUSTERS: usize = 12;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    // A maintenance step would publish while the reader warms.
+    configure(&config, &address, "[writer.serve]\nmaintenance = false");
+    let writer = Writer::start(&config, &root, address).await;
+    // Normal numbers around cluster centres: sums of 12 uniform ones.
+    let mut state = 1729_u64;
+    let mut normal = || {
+        (0..12)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 40) as f32 / (1_u64 << 24) as f32
+            })
+            .sum::<f32>()
+            - 6.0
+    };
+    let centres: Vec<Vec<f32>> = (0..CLUSTERS)
+        .map(|_| (0..DIMENSIONS).map(|_| normal()).collect())
+        .collect();
+    let mut near = |cluster: usize| -> Vec<f32> {
+        centres[cluster]
+            .iter()
+            .map(|centre| centre + 0.6 * normal())
+            .collect()
+    };
+    // A row of ten is another reader's, each of them an odd one.
+    let hidden = |n: usize| n % 10 == 3;
+    let rows: Vec<Value> = (0..CLUSTERS * 500)
+        .map(|n| {
+            json!({"id": format!("r{n}"), "text": "row", "vector": near(n / 500),
+                   "cluster": n / 500, "half": n % 2,
+                   "readers": [if hidden(n) { "usr:other" } else { "usr:x" }]})
+        })
+        .collect();
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                "dense-fixture",
+                &json!({"settings": {"embedding": {"dimensions": DIMENSIONS},
+                                     "attributes": {"cluster": "int", "half": "int"}},
+                        "upserts": rows}),
+            )
+            .await,
+        (200, json!({"upserted": CLUSTERS * 500, "deleted": 0}))
+    );
+    let reader = warm_reader(&config, &root, DIMENSIONS).await;
+    let answer = async |vector: &[f32], filter: &Value, exact: bool| {
+        let body = json!({"vector": vector, "limit": 10, "output": "metadata",
+                          "filter": filter, "exact": exact});
+        let answer = ask(&reader, body).await;
+        let pool = answer.1["metadata"]["telemetry"]["dense_candidates_fetched"].clone();
+        (roots(&answer), pool)
+    };
+    let queries: Vec<Vec<f32>> = (0..120)
+        .map(|n| near(CLUSTERS / 2 + n % (CLUSTERS / 2)))
+        .collect();
+    // Both filters keep about half of the rows, so both take the index. The first
+    // keeps whole clusters, none of them a query's own.
+    let far = json!({"field": "cluster", "op": "lt", "value": CLUSTERS / 2});
+    let spread = json!({"field": "half", "op": "eq", "value": 0});
+    let mut deep = 0;
+    let mut found = 0;
+    for vector in &queries {
+        let (nearest, pool) = answer(vector, &far, false).await;
+        let (truth, _) = answer(vector, &far, true).await;
+        assert_eq!((nearest.len(), truth.len()), (10, 10));
+        assert!(nearest.iter().all(|id| {
+            let n: usize = id[1..].parse().unwrap();
+            n / 500 < CLUSTERS / 2 && !hidden(n)
+        }));
+        deep += usize::from(pool == 1200);
+        found += nearest.iter().filter(|id| truth.contains(id)).count();
+    }
+    // The first pool of 300 finds 1,147 to 1,180 of these 1,200, as the random
+    // rotation of the index falls; the pool of 1,200, of 2,700 rows, at least 1,199.
+    assert!(
+        deep >= 115 && found >= 1195,
+        "{deep} deep pools, {found} found"
+    );
+    for vector in &queries[..20] {
+        assert_eq!(answer(vector, &spread, false).await.1, 300);
+    }
 }
 
 /// A JSON query with `fields.highlights` reports where the tokens that match

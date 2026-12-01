@@ -1,7 +1,7 @@
 use super::*;
 
-/// Dense candidates under a request filter on `sources`, as `search` runs
-/// them with `k` candidates and `nprobes`.
+/// Dense candidates under a request filter on `sources` ([`UNFILTERED`] is
+/// none), as `search` runs them with `k` candidates and `nprobes`.
 async fn filtered_dense(
     reader: &mut PreparedReader,
     sources: &[&str],
@@ -9,10 +9,11 @@ async fn filtered_dense(
     nprobes: usize,
 ) -> (Vec<Candidate>, Telemetry) {
     reader.config.reader.nprobes = nprobes;
-    let args: SearchInput = serde_json::from_value(serde_json::json!({
-        "query":"routing-only query", "sources":sources, "limit":10
-    }))
-    .unwrap();
+    let mut args = serde_json::json!({"query":"routing-only query", "limit":10});
+    if !sources.is_empty() {
+        args["sources"] = serde_json::json!(sources);
+    }
+    let args: SearchInput = serde_json::from_value(args).unwrap();
     let (_, _, mut telemetry, _pin) = reader.request_prologue(true).await.unwrap();
     reader
         .apply_filters(args.filter_tree().as_ref(), None)
@@ -20,6 +21,9 @@ async fn filtered_dense(
         .unwrap();
     // The fixture's query vector is its first document's vector.
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    if sources.is_empty() {
+        assert!(reader.filter_selection.is_none());
+    }
     let (rows, by_index) = reader
         .dense_traced(&vector, k, false, &mut telemetry)
         .await
@@ -34,7 +38,7 @@ async fn filtered_dense(
     for row in &rows {
         // Nothing outside the authorization and the filter is returned.
         assert!(reader.selected_rows().selected(row.row_id));
-        assert!(sources.contains(&row.source.as_str()));
+        assert!(sources.is_empty() || sources.contains(&row.source.as_str()));
     }
     (rows, telemetry)
 }
@@ -46,6 +50,7 @@ fn searched_index(telemetry: &Telemetry) -> bool {
 }
 
 const ALL: &[&str] = &["allowed", "denied"];
+const UNFILTERED: &[&str] = &[];
 
 #[tokio::test]
 #[ignore = "real publication supplied by the dense_path routing fixture"]
@@ -97,10 +102,11 @@ async fn filtered_ann_on_storage() {
             // The rescore pool grows with the square root of the rows the
             // probes inspect, from 4 to 16 rows per candidate: 8 to 32 at two.
             // The root of 4401 rows is 66, that of one probe's rows below 32.
-            let (rows, t) = filtered_dense(&mut reader, ALL, 2, 65536).await;
+            // Without a filter: flat distances (#313) deepen only a filtered pool.
+            let (rows, t) = filtered_dense(&mut reader, UNFILTERED, 2, 65536).await;
             assert_eq!(rows.len(), 2);
             assert_eq!(t.dense_candidates_fetched, 32, "{t:?}");
-            let (rows, t) = filtered_dense(&mut reader, ALL, 2, 1).await;
+            let (rows, t) = filtered_dense(&mut reader, UNFILTERED, 2, 1).await;
             assert_eq!(rows.len(), 2);
             assert!((8..32).contains(&t.dense_candidates_fetched), "{t:?}");
             // (b) 4000 selected rows likewise.

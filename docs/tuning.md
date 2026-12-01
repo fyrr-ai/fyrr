@@ -426,7 +426,8 @@ The dense lane first finds candidates through the vector index, then rescores
 them with their stored vectors. The pool it rescores starts at four times the
 75 candidates. The partition-map path for a one-bit built-in vector uses the
 square root of the rows the probes inspect (at most the selected rows),
-bounded between four and sixteen times the 75 candidates.
+bounded between four and sixteen times the 75 candidates. A request filter can
+deepen it to sixteen times ([dense search under a request filter](#dense-search-under-a-request-filter)).
 
 ### `[namespace]` vector index
 
@@ -472,6 +473,17 @@ lane takes whichever of two paths reads fewer bytes:
   partitions of average size hold. The estimate assumes the selected rows
   spread over partitions like the caller's readable rows.
 
+The index rescores the usual pool (see [refinement](#refinement)), or with one-bit
+codes 16 stored vectors per candidate when the compressed distances are flat: the
+75th of them lies at least halfway from the nearest to the 300th. A filter that
+excludes the rows near the query leaves rows that are all about as far as each
+other, which one-bit codes cannot order. The choice of the path counts the usual
+pool, so near the point where both cost the same the index can read the bytes of up to
+900 stored vectors more than the exact scan. A filtered query holds 1,200 vectors more
+often than without this rule (37.5 MiB at 8,192 dimensions of `f32`), and a single query
+holds them outside any memory reservation of its own, as it could before when its
+candidates tied.
+
 A small selection therefore stays exact; a larger one takes the index and
 returns approximate candidates, with about the recall of an unfiltered search
 at the same `nprobes`. More bits per dimension (`dense_rq_bits`) make the codes
@@ -490,31 +502,45 @@ every cluster; `clustered` values are whole clusters, so the kept rows sit in
 a few partitions. Recall@10 is the share of the answer of the same request
 with `exact: true` that the default request returns, averaged over 200 queries
 that do not depend on the filter. Measured on one laptop-class machine (20
-logical CPUs, 31 GiB), quiet, local storage, not object storage, at commit
-`456615a3` (Lance 14.0.3):
+logical CPUs, 31 GiB), local storage, not object storage, with Lance 15.0.0. "Before" is
+the reader that always rescores 300 rows here, at commit `a17c45e0`, on the same data,
+index and queries. The two readers ran in turns, twice on each of three index builds:
+two of seed 1729 and one of a held-out seed (4242). Within a build every recall
+repeated exactly. The table is the first build:
 
-| Filter keeps | Values | Recall@10 mean | Queries under 0.90 | Lowest | Rows read | Rows read by the exact request |
-| --- | --- | --- | --- | --- | --- | --- |
-| 100% | none | 0.990 | 1 of 200 | 0.80 | 593 | 100,094 |
-| 50% | spread | 1.000 | 0 | 1.00 | 702 | 100,089 |
-| 10% | spread | 1.000 | 0 | 1.00 | 16,931 | 16,931 |
-| 1% | spread | 1.000 | 0 | 1.00 | 2,210 | 2,210 |
-| 0.1% | spread | 1.000 | 0 | 1.00 | 2,819 | 2,819 |
-| 50% | clustered | 0.941 | 33 of 200 | 0.50 | 609 | 50,107 |
-| 10% | clustered | 1.000 | 0 | 1.00 | 10,217 | 10,217 |
-| 1% | clustered | 1.000 | 0 | 1.00 | 1,079 | 1,079 |
-| 0.1% | clustered | 1.000 | 0 | 1.00 | 159 | 159 |
+| Filter keeps | Values | Recall@10 mean | Queries under 0.90 | Lowest | Rescored, mean | Rows read | Rows read by the exact request |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 100% | none | 0.989 | 3 of 200 | 0.70 | 316 | 592 | 100,093 |
+| 50% | spread | 1.000 | 0 | 1.00 | 300 | 707 | 100,090 |
+| 10% | spread | 1.000 | 0 | 1.00 | 76 | 16,933 | 16,933 |
+| 1% | spread | 1.000 | 0 | 1.00 | 76 | 2,216 | 2,216 |
+| 0.1% | spread | 1.000 | 0 | 1.00 | 76 | 2,834 | 2,834 |
+| 50% | clustered, before | 0.944 | 37 of 200 | 0.50 | 300 | 609 | 50,108 |
+| 50% | clustered | 0.990 | 2 of 200 | 0.80 | 1,187 | 3,755 | 50,108 |
+| 10% | clustered | 1.000 | 0 | 1.00 | 76 | 10,216 | 10,216 |
+| 1% | clustered | 1.000 | 0 | 1.00 | 76 | 1,077 | 1,077 |
+| 0.1% | clustered | 1.000 | 0 | 1.00 | 76 | 160 | 160 |
 
-A second run of the same seed gave 34 queries under 0.90 for the clustered 50%
-(mean 0.944), a held-out seed 38 (mean 0.935).
+Every other case gave the same recall and rescored rows in both readers, in all three
+builds. The clustered 50%, before and now:
 
-Every case holds a mean of 0.90 or more, so the planner is unchanged. At 10%
-and below the request reads exactly what the exact request reads: the planner
-took the exact scan, which is exact by construction. Only the 50% filters use
-the vector index, and a filter that keeps whole clusters loses some recall
-there (0.941 against 0.990 unfiltered) with a tail of queries well below the
-mean: a filter that keeps a large share of the rows but whose values cluster
-in a few partitions can send the probes to partitions the filter excludes.
+| Build | Queries under 0.90 | Lowest | Recall@10 mean | Rows read | p95, now over before (two rounds) |
+| --- | --- | --- | --- | --- | --- |
+| Seed 1729, first | 37, 2 | 0.50, 0.80 | 0.944, 0.990 | 609, 3,755 | 1.56, 1.53 |
+| Seed 1729, second | 40, 2 | 0.50, 0.70 | 0.933, 0.990 | 606, 3,753 | 1.69, 1.05 |
+| Held-out 4242 | 40, 4 | 0.30, 0.80 | 0.929, 0.992 | 802, 4,043 | 0.74, 1.39 |
+
+The p95 ratios are of a noisy host with other builds running: over the cases that run the
+same code they moved between 0.3 and 2.3, so they show no more than a direction.
+
+Every case holds a mean of 0.90 or more. At 10% and below the request reads
+exactly what the exact request reads: the planner took the exact scan, which is
+exact by construction. Only the 50% filters use the vector index. There the tail
+under 0.90 came from the rescore pool, not from the probes: a query whose own cluster the
+filter excludes has its nearest rows far away and at nearly equal distance, and the compressed
+codes put them anywhere in the first thousand candidates. Those queries now rescore 1,200. The
+data has sharp clusters; on data without them flat distances may be
+common, and such queries pay for the deeper pool.
 
 "Rows read" is a diagnosis, not a counter of the reader: the median of the
 bytes the reader process read from files per request (`rchar` of
