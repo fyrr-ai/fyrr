@@ -63,7 +63,7 @@ spend limits are per process: every namespace charges the same counters.
 `/mcp`, `/readyz` and `/admin/refresh` keep serving the configured namespace
 alone. `list_filters` has no JSON route.
 
-`query`, `fetch` and `aggregate`, like `/mcp`, need the `read` role of an
+`query`, `fetch`, `aggregate` and [`prewarm`](#prewarm), like `/mcp`, need the `read` role of an
 [API key](identity.md#identityapi_keys); [`recall`](#recall) needs `admin` and `read`.
 Users signed in through OIDC hold `read` only. Other namespaces than the configured one are for API keys: an OIDC
 user reads the configured namespace through the path and answers `503
@@ -104,6 +104,47 @@ read of `head.json`; nothing is kept for the name. A key whose prefix allows a
 namespace can tell by the time the answer takes whether it exists. A name that is not a namespace name (lowercase letters,
 digits and `-`, at most 63 characters, not starting with `-`) answers `404
 invalid_argument`.
+
+## Prewarm
+
+`POST /v1/namespaces/{namespace}/prewarm` gets a namespace ready before its first
+query. It takes no arguments (no body, or `{}`) and answers `202` with an empty
+body at once; the reader then opens the namespace and copies its published files
+to the mirror in the background. It needs the `read` role and refuses as
+[`query`](#errors) does: a namespace that does not exist and one whose identity does not
+bind the caller are both `401 unauthorized`, nothing is opened for a caller that is
+refused, and each request counts against the caller's rate.
+
+```sh
+curl -X POST https://fyrr.example.com/v1/namespaces/main/prewarm \
+  -H "Authorization: Bearer $FYRR_KEY"
+```
+
+`202` says that the work has started, not that it will succeed. Queries are answered
+meanwhile, as they would be without it, and their `cache` in the
+[response metadata](mcp-tools.md#response-metadata) is no longer `cold` once they
+read nothing from object storage.
+
+- **Again.** A request for a namespace that a prewarm is getting ready changes
+  nothing and makes no object-store request; the version checks of an open namespace go
+  on as ever. Until the namespace is open, the caller is
+  admitted by the identity that was read for the first of these requests, and by the
+  published keys as they are now; no row is served by it. One for a namespace
+  that is warm does nothing, or reads the head if the namespace was idle.
+- **Room.** It uses what a first query uses, no more: one of the 8 places, the memory budget
+  and the mirror budget of the [routes](#routes), and it closes only a namespace that serves
+  no request. When every place is taken it answers `503 busy`. When the memory or the mirror has
+  no room, or the open fails, that shows only in the log
+  (`telemetry namespace=prewarm_failed`, or `generation_preparation=degraded`):
+  the next query opens the namespace again, or reads from storage what the mirror does not
+  hold. A prewarmed namespace holds its place no
+  longer than any other that is idle, and can be closed before its first query.
+- **Idle.** A namespace with a prewarm in progress keeps checking its version and goes on
+  until it is warm, its warming fails or 15 minutes have passed. Then it makes no
+  request until the next one, as any idle namespace.
+- **Changes.** A version published meanwhile is warmed instead of the one before. A
+  namespace that is deleted, and one created again in its place, ends the open: the
+  next request reads the identity of the new one.
 
 ## Namespace report
 

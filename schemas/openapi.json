@@ -3,7 +3,7 @@
   "info": {
     "title": "fyrr HTTP API",
     "version": "4.0",
-    "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, report, list) and of the writer (documents, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the query and fetch bodies follow."
+    "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the query and fetch bodies follow."
   },
   "tags": [
     {
@@ -341,6 +341,28 @@
             }
           },
           "required": true
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/prewarm": {
+      "post": {
+        "tags": [
+          "reader"
+        ],
+        "summary": "Open and warm the namespace in the background, ahead of its first query",
+        "description": "Needs an API key with the `read` role, or an OIDC user.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/namespace"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Started, or already in progress."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },

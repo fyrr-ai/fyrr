@@ -305,7 +305,7 @@ reader. To keep a namespace on few readers, route on the namespace.
   the namespace and a small replica index, the same N readers.
 - **Split by route, not only by method.** Send `GET` and `HEAD` on
   `/v1/namespaces/...` and `POST` on `/v1/namespaces/{namespace}/query`,
-  `/fetch`, `/aggregate` and `/recall` to the readers. Send every other
+  `/fetch`, `/aggregate`, `/recall` and `/prewarm` to the readers. Send every other
   request on `/v1/namespaces/...` (`POST .../documents`, `PATCH` and `DELETE`
   on `/v1/namespaces/{namespace}`) to the writer listener. A rule that sends
   every non-`GET` request to the writer would send the search routes there;

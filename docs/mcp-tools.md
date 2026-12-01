@@ -376,7 +376,15 @@ Every successful tool response carries `metadata`:
 | `degraded` | Lanes that did not contribute: `dense` (no query embedding), `rerank`; `lexical` is reserved. |
 | `stale_version` | The answer comes from an older version than the serving head the reader last read: a newer one is published and the reader has not switched to it yet. |
 | `omitted_bytes` | Bytes clipped from the response. |
-| `telemetry` | `cache` (`hot`, `warm`; `cold` is reserved), `queue_wait_ms`, per-stage microseconds in `stage_us`, S3 requests and bytes per stage, candidate counts, `unindexed_rows_scanned`, `filter_rows_scanned`, `rerank_us`. |
+| `telemetry` | `cache` (below), `queue_wait_ms`, per-stage microseconds in `stage_us`, S3 requests and bytes per stage, candidate counts, `unindexed_rows_scanned`, `filter_rows_scanned`, `rerank_us`. |
+
+`cache` is `cold` when the request had to read from object storage, `warm` when
+it read a file of the local mirror and nothing from object storage, and `hot`
+when it read neither. A read of the permissions that admit the caller counts, as
+does a read of the serving head by the request itself; a version check does not.
+It can be `cold` with `s3_requests` at 0, because that counter starts once the
+caller is admitted. A search without hits reports no work: `hot`, and every
+counter 0.
 
 Search responses omit `stage_us` and `rerank_us` and keep `queue_wait_ms`
 at zero to avoid exposing shared query-embedding cache activity.

@@ -624,6 +624,240 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A deployment of two namespaces and a key bound in both, behind `hold`: the
+/// second one's configuration and the fixture. `outside`, the key of 8, is
+/// declared for the first alone.
+struct Prewarmed {
+    root: FixtureRoot,
+    second: PathBuf,
+    seen: Seen,
+    hold: super::corrections::Hold,
+    stop: Arc<AtomicBool>,
+    _observer: super::corrections::ProxyGuard,
+    reader: super::http_mcp::Reader,
+}
+impl Prewarmed {
+    const NAME: &str = "dense-fixture-two";
+
+    async fn new() -> Self {
+        let (config, root) = setup_on(Backend::Local);
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+        let key = "\n[[identity.api_keys]]\nname='budget'\nkey={env='FYRR_BUDGET_KEY'}\nreaders=['usr:budget']\n";
+        let text = format!("{}{key}", checked_every(&config, "1s"));
+        let outside = "[[identity.api_keys]]\nname='outside'\nkey={env='FYRR_BUDGET_OUTSIDE'}\nreaders=['usr:out']\n";
+        let first = format!("{text}{outside}");
+        std::fs::write(&config, &first).unwrap();
+        publish_kept(&config, &root);
+        let keys = super::coordination::host_command(&config)
+            .args(["writer", "keys"])
+            .env("FYRR_BUDGET_KEY", format!("fyrr_key_{:064}", 6))
+            .env("FYRR_BUDGET_OUTSIDE", format!("fyrr_key_{:064}", 8))
+            .output()
+            .unwrap();
+        assert!(keys.status.success(), "{}", report(&keys));
+        let second = root.join("second.toml");
+        let named = format!("name = \"{}\"", Self::NAME);
+        std::fs::write(&second, text.replace("name = \"dense-fixture\"", &named)).unwrap();
+        success(&second, &["writer", "namespace", "create"]);
+        sync_texts(&second, &root, &[("kept.txt", KEPT)]);
+        with_budget_key(
+            &second,
+            &["writer", "commit"],
+            &format!("fyrr_key_{:064}", 6),
+        );
+        let (seen, hold) = (Seen::default(), super::corrections::Hold::default());
+        let (observed, stop, _observer) =
+            behind(root.join("observed.toml"), &first, hold.hook(seen.hook()));
+        let reader =
+            super::http_mcp::Reader::start_appended(&observed, &root, super::api_keys::key_http)
+                .await;
+        let test = Self {
+            root,
+            second,
+            seen,
+            hold,
+            stop,
+            _observer,
+            reader,
+        };
+        test.warmed("dense-fixture", 120).await;
+        test
+    }
+    /// The files of the second namespace's vector index, which its open does
+    /// not read and its warming reads first.
+    async fn vector_files(&self) -> String {
+        let (_, manifest) = super::coordination::publication(&self.second).await;
+        let vector = manifest
+            .indexes
+            .iter()
+            .find(|index| index.name == "vector_idx")
+            .unwrap();
+        format!("/{}/dataset.lance/_indices/{}/", Self::NAME, vector.uuid)
+    }
+    async fn post(&self, key: usize, route: &str) -> (u16, String) {
+        answered(|| {
+            self.reader
+                .client
+                .post(format!(
+                    "{}/v1/namespaces/{}/{route}",
+                    self.reader.base,
+                    Self::NAME
+                ))
+                .bearer_auth(format!("fyrr_key_{key:064}"))
+                .json(&match route {
+                    "query" => json!({"query": "ledger"}),
+                    _ => json!({}),
+                })
+        })
+        .await
+    }
+    /// The reads since `from`, but for those of the published keys.
+    fn since(&self, from: usize) -> (usize, Vec<String>) {
+        let (heads, mut others) = self.seen.since(from);
+        others.retain(|read| !read.ends_with("/api-keys.json"));
+        (heads, others)
+    }
+    /// Asks to prewarm for longer than a head is held, and asserts that only
+    /// the version checks of the open namespaces read, each the head.
+    async fn repeat(&self, phase: &str) {
+        let (mark, started) = (self.seen.len(), std::time::Instant::now());
+        let mut asked = 0;
+        while started.elapsed() < 4 * INTERVAL {
+            let (status, body) = self.post(6, "prewarm").await;
+            assert_eq!((status, body.as_str()), (202, ""));
+            asked += 1;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let intervals =
+            usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap();
+        let allowed = 2 * intervals + 4;
+        assert!(asked > 2 * allowed, "{asked} requests say nothing");
+        within(phase, self.since(mark), 0, allowed);
+    }
+    async fn warmed(&self, name: &str, seconds: u64) {
+        self.logged(
+            &format!("telemetry namespace=warmed name={name}\n"),
+            seconds,
+        )
+        .await;
+    }
+    /// Waits until the reader's log has `event`.
+    async fn logged(&self, event: &str, seconds: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+        while !self.reader.stderr_text().contains(event) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {event}:\n{}",
+                self.reader.stderr_text()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    async fn end(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reader.stop().await;
+        std::fs::remove_dir_all(self.root).unwrap();
+    }
+}
+
+/// A prewarm costs what the first request of a namespace costs, a repeated one
+/// nothing while the namespace opens and while it is warmed, and a caller it
+/// refuses the head and the identity. Warming goes on although the namespace
+/// serves no request for an interval, and the namespace sleeps after it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_prewarm_stays_within_the_budget_of_a_first_request() {
+    let test = Prewarmed::new().await;
+    let vector = test.vector_files().await;
+
+    let mark = test.seen.len();
+    assert_eq!(test.post(8, "prewarm").await.0, 401);
+    let (_, others) = test.since(mark);
+    assert!(
+        others.len() == 1 && others[0].starts_with("GET identity/"),
+        "{others:?}"
+    );
+
+    let (mark, started) = (test.seen.len(), std::time::Instant::now());
+    test.hold
+        .set(&format!("/{}/dataset.lance/", Prewarmed::NAME));
+    let (status, body) = test.post(6, "prewarm").await;
+    assert_eq!((status, body.as_str()), (202, ""));
+    test.hold.entered().await;
+    test.repeat("a repeated prewarm while the namespace opens")
+        .await;
+    test.hold.set(&vector);
+    test.hold.entered().await;
+    test.repeat("a repeated prewarm while the namespace is warmed")
+        .await;
+    test.hold.release();
+    test.warmed(Prewarmed::NAME, 20).await;
+    let intervals = usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap();
+    let first = test.since(mark);
+    assert!(!first.1.is_empty(), "the observer saw nothing");
+    within("a prewarm", first, OPEN_BUDGET, 2 * intervals + 10);
+
+    // Asleep, as after any request; then ready for one.
+    tokio::time::sleep(3 * INTERVAL).await;
+    let (mark, started) = (test.seen.len(), std::time::Instant::now());
+    tokio::time::sleep(5 * INTERVAL).await;
+    let intervals = usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap();
+    within(
+        "an idle namespace that was prewarmed",
+        test.since(mark),
+        0,
+        intervals + 2,
+    );
+    let mark = test.seen.len();
+    assert_eq!(test.post(6, "prewarm").await.0, 202);
+    tokio::time::sleep(2 * INTERVAL).await;
+    let (status, body) = test.post(6, "query").await;
+    assert_eq!(status, 200, "{body}");
+    let (_, others) = test.since(mark);
+    assert!(others.is_empty(), "{others:?}");
+    test.end().await;
+}
+
+/// A version published while the one before it is warmed takes its place, and
+/// is warmed at once, not after the delay of a version that nobody asked for.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_version_published_during_a_prewarm_is_warmed_in_its_place() {
+    let test = Prewarmed::new().await;
+    test.hold.set(&test.vector_files().await);
+    assert_eq!(test.post(6, "prewarm").await.0, 202);
+    test.hold.entered().await;
+    sync_texts(
+        &test.second,
+        &test.root,
+        &[("kept.txt", KEPT), ("extra.txt", EXTRA)],
+    );
+    with_budget_key(
+        &test.second,
+        &["writer", "commit"],
+        &format!("fyrr_key_{:064}", 6),
+    );
+    let published = super::coordination::publication(&test.second).await.1;
+    // Its check goes on although no request asks, and ends the warming. The
+    // configured namespace is a publication behind: the line is the second's.
+    let ready = format!(
+        "reader_refresh status=ready content_sequence={}\n",
+        published.sequence
+    );
+    test.logged(&ready, 60).await;
+    test.hold.release();
+    test.warmed(Prewarmed::NAME, WARM_DELAY_SECS - 10).await;
+    let mark = test.seen.len();
+    let (status, body) = test.post(6, "query").await;
+    assert_eq!(status, 200, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["metadata"]["publication_id"], published.publication_id);
+    let (_, others) = test.since(mark);
+    assert!(others.is_empty(), "{others:?}");
+    test.end().await;
+}
+
 /// A namespace report is built from the head and one manifest at most.
 const REPORT_READS: usize = 2;
 

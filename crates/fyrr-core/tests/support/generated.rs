@@ -116,6 +116,19 @@ fn openapi() -> Value {
         "description": "Keeps the names that start with it.",
         "schema": {"type": "string", "maxLength": 63, "pattern": "^[a-z0-9-]*$"},
     }]);
+    let mut prewarm = operation(
+        "reader",
+        "Open and warm the namespace in the background, ahead of its first query",
+        "an API key with the `read` role, or an OIDC user",
+        "Error",
+        None,
+        Schema::default(),
+    );
+    prewarm["responses"]["202"] = json!({"description": "Started, or already in progress."});
+    prewarm["responses"]
+        .as_object_mut()
+        .expect("responses is an object")
+        .remove("200");
     let paths = json!({
         "/metrics": {"get": {
             "tags": ["reader", "writer"],
@@ -188,6 +201,7 @@ fn openapi() -> Value {
             Some(requests.subschema_for::<RecallRequest>()),
             answers.subschema_for::<RecallOutput>(),
         )},
+        "/v1/namespaces/{namespace}/prewarm": {"post": prewarm},
         "/v1/namespaces/{namespace}/documents": {"post": operation(
             "writer",
             "Upsert, patch and delete documents, all or none; or change the schema",
@@ -255,7 +269,7 @@ fn openapi() -> Value {
         "info": {
             "title": "fyrr HTTP API",
             "version": MCP_CONTRACT_VERSION.to_string(),
-            "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, report, list) and of \
+            "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of \
                 the writer (documents, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the \
                 query and fetch bodies follow.",
         },

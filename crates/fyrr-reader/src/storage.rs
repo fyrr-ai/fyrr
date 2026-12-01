@@ -94,6 +94,16 @@ impl HeadCache {
         let live = state.held.as_ref().and_then(|h| h.head.content.as_ref());
         live.is_some_and(|live| live.sequence > sequence)
     }
+    /// A cache that answers every check from `head`, however old it gets.
+    pub(crate) fn holding(head: fyrr_core::publication::ServingHead) -> Self {
+        let cache = Self::with_file(std::time::Duration::MAX, "head.json");
+        crate::sync::lock(&cache.state).held = Some(HeldHead {
+            started: tokio::time::Instant::now(),
+            started_at: fyrr_core::clock::now(),
+            head,
+        });
+        cache
+    }
     /// A zero age reads the head for every check; only test suites ask for it.
     #[cfg(test)]
     pub(crate) fn with_interval(max_age: std::time::Duration) -> Self {

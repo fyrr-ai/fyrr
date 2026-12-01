@@ -55,6 +55,13 @@ impl Admission {
             .await
             .map_err(Into::into)
     }
+    /// A cache with the identity this admission holds, for the open of its
+    /// namespace: what either reads later does not replace the other's.
+    pub(super) async fn held_identity(&self) -> crate::storage::ArtifactCache<IdentityArtifact> {
+        Arc::new(tokio::sync::Mutex::new(
+            self.cached_identity.lock().await.clone(),
+        ))
+    }
     pub(super) async fn identity(
         &self,
         config: &Config,

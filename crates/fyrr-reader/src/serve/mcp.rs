@@ -92,7 +92,6 @@ pub(super) async fn execute(
     } else if Instant::now() >= context.deadline {
         Err(DeadlineExceeded)
     } else {
-        reader.mirror.start_request();
         let granted = grant(&reader.head);
         let work = async {
             #[cfg(test)]
@@ -278,6 +277,15 @@ impl McpService {
             readiness.ready = false;
         }
         readiness.into_wire()
+    }
+    /// Asks the scheduler to warm the version it serves, if it has not, and to
+    /// stay awake until then.
+    pub(crate) fn prewarm(&self) -> Result<()> {
+        if self.sender.is_closed() {
+            return Err(Busy);
+        }
+        self.prewarm.notify_one();
+        Ok(())
     }
     pub(crate) async fn refresh(&self) -> Result<Value> {
         let (tx, rx) = oneshot::channel();

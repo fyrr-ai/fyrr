@@ -113,6 +113,23 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
         assert_eq!(missing["retry-after"], unavailable["retry-after"], "{path}");
     }
 
+    // Without API keys a reader prewarms the configured namespace and no other.
+    let prewarm = format!("/v1/namespaces/{namespace}/prewarm");
+    let started = post(&reader, &tokens[0], &prewarm, &json!({})).await;
+    assert_eq!(started.status(), 202);
+    assert_eq!(started.text().await.unwrap(), "");
+    for (token, path) in [
+        (&tokens[0], "/v1/namespaces/other/prewarm"),
+        (&unmapped, prewarm.as_str()),
+    ] {
+        refusal(
+            post(&reader, token, path, &json!({})).await,
+            503,
+            "authorization_unavailable",
+        )
+        .await;
+    }
+
     // The same permission filter as MCP: each caller reads its own document
     // and the output is the tool's own structured result.
     for (i, token) in tokens.iter().enumerate() {
@@ -193,6 +210,8 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
     )
     .await;
     assert_eq!(limited["retry-after"], "60");
+    let limited = post(&reader, &tokens[3], &prewarm, &json!({})).await;
+    refusal(limited, 429, "rate_limited").await;
     assert_eq!(
         post(&reader, &tokens[2], &query, &search).await.status(),
         200

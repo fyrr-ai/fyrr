@@ -146,6 +146,47 @@ impl RequestGate {
     }
 }
 
+/// Holds every request that names one text, until it is released.
+#[derive(Clone, Default)]
+pub(super) struct Hold(Arc<(Mutex<Option<String>>, AtomicUsize)>);
+impl Hold {
+    /// `next`, and then the hold.
+    pub(super) fn hook(&self, next: BoundaryHook) -> BoundaryHook {
+        let hold = self.clone();
+        Arc::new(move |request: &str, body: &[u8], after: bool| {
+            let verdict = next(request, body, after);
+            let named = || {
+                let text = hold.0.0.lock().unwrap();
+                text.as_ref().is_some_and(|text| request.contains(text))
+            };
+            if !after && named() {
+                hold.0.1.fetch_add(1, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_secs(120);
+                while named() {
+                    assert!(std::time::Instant::now() < deadline, "hold watchdog");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            verdict
+        })
+    }
+    pub(super) fn set(&self, text: &str) {
+        self.0.1.store(0, Ordering::SeqCst);
+        *self.0.0.lock().unwrap() = Some(text.to_owned());
+    }
+    /// Waits until a request is held.
+    pub(super) async fn entered(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while self.0.1.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "nothing was held");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    pub(super) fn release(&self) {
+        *self.0.0.lock().unwrap() = None;
+    }
+}
+
 impl Drop for RequestGate {
     fn drop(&mut self) {
         self.release();

@@ -1,4 +1,5 @@
 use super::*;
+use fyrr_core::limits::MAX_PREPARATION;
 
 fn blocking_thread_limit(worker_count: usize, concurrency: usize) -> usize {
     worker_count
@@ -67,6 +68,8 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     let first_check = overtaken.then_some(Duration::from_secs(1));
     let template = Some(template);
     let (reload, control) = mpsc::channel::<oneshot::Sender<Result<Value>>>(1);
+    let prewarm = Arc::<tokio::sync::Notify>::default();
+    let prewarm_asked = prewarm.clone();
     std::thread::spawn(move || {
         // Dropped last: after the runtime and the readers it owned.
         let _guard = guard;
@@ -114,6 +117,8 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 dormant: false,
                 woke: None,
                 last_request: started,
+                prewarm_asked,
+                prewarm: None,
                 warm_cancel,
                 next_warm,
                 warm_loss,
@@ -162,6 +167,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
         cancellations: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         slots: Arc::new(tokio::sync::Semaphore::new(cap * 2)),
         reload,
+        prewarm,
         publication,
     })
 }
@@ -204,6 +210,11 @@ struct Scheduler {
     woke: Option<Instant>,
     /// The last request that arrived or finished; the only measure of idleness.
     last_request: Instant,
+    /// Woken by a request to prewarm (`McpService::prewarm`).
+    prewarm_asked: Arc<tokio::sync::Notify>,
+    /// Until when a prewarm in progress keeps the scheduler awake. It ends
+    /// earlier with the warming it waits for, whatever the outcome.
+    prewarm: Option<Instant>,
     preparation: Option<VersionPreparation>,
     warming: Option<(Arc<()>, VersionPreparation)>,
     warm_cancel: CancellationToken,
@@ -248,6 +259,7 @@ impl Scheduler {
             let now = Instant::now();
             self.notice_stall(now);
             let sampling_idle = sampling.is_empty();
+            self.end_prewarm(now);
             if self.sleeps
                 && !self.dormant
                 && now >= self.last_request + self.interval
@@ -256,6 +268,7 @@ impl Scheduler {
                 && self.running.is_empty()
                 && sampling_idle
                 && self.preparation.is_none()
+                && self.prewarm.is_none()
                 && !self.handover
             {
                 self.dormant = true;
@@ -301,7 +314,7 @@ impl Scheduler {
             } else if !self.handover
                 && self.preparation.is_none()
                 && now >= self.next_check
-                && (!self.dormant || !self.pending.is_empty())
+                && (!self.dormant || !self.pending.is_empty() || self.prewarm.is_some())
             {
                 self.prepare(Trigger::Collect);
                 self.next_check = now + self.interval;
@@ -373,6 +386,7 @@ impl Scheduler {
                     self.next_warm = Instant::now();
                     self.room_made = true;
                 },
+                () = self.prewarm_asked.notified() => self.on_prewarm(),
                 _ = self.hup.recv() => self.on_hup(),
                 request = self.control.recv(), if self.reload_reply.is_none() => {
                     self.on_control(request);
@@ -504,6 +518,7 @@ impl Scheduler {
             self.running.push(tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let _pin = pin;
+                    reader.mirror.start_request();
                     // The report reads no rows: it needs no principal.
                     if let Some(subject) = &job.subject
                         && !matches!(job.request, ToolCall::Report)
@@ -537,6 +552,32 @@ impl Scheduler {
         if self.preparation.is_none() && !self.handover {
             self.prepare(Trigger::Reload);
             self.reload_force = false;
+        }
+    }
+    /// A prewarm ends once the version it asked for is warm, and no later than
+    /// its time is up.
+    fn end_prewarm(&mut self, now: Instant) {
+        let warm = !self.dormant
+            && self.preparation.is_none()
+            && self.warming.is_none()
+            && self.template.as_ref().is_some_and(|reader| {
+                reader.generation_state == crate::generation::GenerationState::WarmReady
+            });
+        if warm || self.prewarm.is_some_and(|until| now >= until) {
+            self.prewarm = None;
+        }
+    }
+    /// Warms now rather than later and, like any request, wakes the scheduler.
+    /// One more while a prewarm is in progress changes nothing.
+    fn on_prewarm(&mut self) {
+        if self.prewarm.is_some() {
+            return;
+        }
+        self.wake();
+        self.prewarm = Some(self.last_request + MAX_PREPARATION);
+        // A warming that failed is repeated when its delay has passed.
+        if self.warm_loss.is_none() {
+            self.next_warm = self.last_request;
         }
     }
     fn on_control(&mut self, request: Option<oneshot::Sender<Result<Value>>>) {
@@ -589,7 +630,10 @@ impl Scheduler {
                 self.handover = false;
                 *self.served.write().await = reader.readiness_state();
                 log_refresh("ready", reader.manifest.sequence);
-                self.next_warm = Instant::now() + Duration::from_secs(30);
+                self.next_warm = Instant::now();
+                if self.prewarm.is_none() {
+                    self.next_warm += Duration::from_secs(30);
+                }
                 self.warm_delay = Duration::from_secs(30);
                 self.room_made = false;
                 self.warm_loss =
@@ -626,6 +670,7 @@ impl Scheduler {
                     for job in self.pending.drain(..) {
                         let _ = job.reply.send(tool_error(StorageUnavailable));
                     }
+                    self.prewarm = None;
                 }
                 log_refresh(
                     "retry",
@@ -654,7 +699,10 @@ impl Scheduler {
         let Some((source_id, _)) = self.warming.take() else {
             unreachable!("a warming completion owns its source generation");
         };
-        if !self.handover && !self.warm_cancel.is_cancelled() {
+        let cut_off = self.handover || self.warm_cancel.is_cancelled();
+        let superseded = matches!(warmed, Ok(Err(PreparationSuperseded)));
+        let mut asked = false;
+        if !cut_off {
             match warmed {
                 Ok(Ok(Some((new, workers))))
                     if self.template.as_ref().is_some_and(|r| {
@@ -707,29 +755,49 @@ impl Scheduler {
                             .swap(false, std::sync::atomic::Ordering::Relaxed)
                     });
                     if capacity && !self.room_made && (first || denied) {
-                        self.ask_for_room();
+                        asked = self.ask_for_room();
                     }
                 }
                 _ => {}
             }
+            if superseded {
+                // Newer than the version the reader holds: look for it now.
+                if self.prewarm.is_some() {
+                    self.next_check = Instant::now();
+                }
+            } else if !asked {
+                self.prewarm = None;
+            }
+        }
+        // The version that took the place of this one is warmed for the prewarm.
+        if self.prewarm.is_some()
+            && self
+                .template
+                .as_ref()
+                .is_none_or(|reader| !Arc::ptr_eq(&reader.generation_id, &source_id))
+        {
+            return;
         }
         self.next_warm = Instant::now() + self.warm_delay;
         self.warm_delay = (self.warm_delay * 2).min(Duration::from_secs(300));
     }
     /// Asks the reader for the room of an idle namespace, if the files of this
     /// one would fit the mirror alone: otherwise no room made could help.
-    fn ask_for_room(&self) {
+    /// Whether it asked.
+    fn ask_for_room(&self) -> bool {
         let (Some(room), Some(reader)) = (&self.room, &self.template) else {
-            return;
+            return false;
         };
         // shortcut: the pins of the configured namespace, which cannot be
         // closed, are not counted, so a namespace that fits alone but not
         // beside them closes one other namespace and then reads from storage
         // until its next generation; count them when that is seen.
         let files: u64 = reader.manifest.files.iter().map(|f| f.size_bytes).sum();
-        if files <= reader.config.reader.mirror_max_bytes {
-            let _ = room.asks.send((room.name.clone(), room.reply.clone()));
-        }
+        files <= reader.config.reader.mirror_max_bytes
+            && room
+                .asks
+                .send((room.name.clone(), room.reply.clone()))
+                .is_ok()
     }
     fn on_finished(&mut self, result: ExecutionResult, sampling_idle: bool) -> Option<SampleWork> {
         let (mut reader, dense) = result;
@@ -829,17 +897,21 @@ impl Scheduler {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(&current.generation_id, &reader.generation_id))
     }
+    /// Notes that a request arrived, which ends the dormancy.
+    fn wake(&mut self) {
+        self.last_request = Instant::now();
+        if self.dormant {
+            self.next_check = self.last_request;
+            self.woke = Some(self.last_request);
+        }
+    }
     fn on_job(&mut self, job: Option<Job>) {
         self.sample_cancel.cancel();
         let Some(job) = job else {
             self.eof = true;
             return;
         };
-        self.last_request = Instant::now();
-        if self.dormant {
-            self.next_check = self.last_request;
-            self.woke = Some(self.last_request);
-        }
+        self.wake();
         #[cfg(feature = "test-store")]
         if crate::storage::test_store::version_check()
             == Some(crate::storage::test_store::VersionCheck::Every)

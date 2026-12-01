@@ -1558,10 +1558,13 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
                     arguments["offset"] = json!(offset);
                     let answer = listed(name, arguments).await;
                     let page = roots(&answer);
-                    // An empty page reports no work, whoever asks.
-                    let telemetry = &answer["metadata"]["telemetry"];
-                    assert_eq!(telemetry["cache"] == "cold", page.is_empty(), "{answer}");
                     if page.is_empty() {
+                        // An empty page reports no work, whoever asks.
+                        assert_eq!(
+                            answer["metadata"]["telemetry"],
+                            json!(fyrr_core::mcp::Telemetry::default()),
+                            "{answer}"
+                        );
                         break;
                     }
                     offset += page.len();

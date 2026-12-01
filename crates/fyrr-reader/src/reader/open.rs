@@ -21,15 +21,16 @@ impl PreparedReader {
     }
     /// Opens a namespace inside the memory envelope of a reader that is already
     /// running, with `authorization_bytes` for its subject cache. With
-    /// `mirror`, its files go to that directory, to share its budget with the
-    /// other mirrors there; without it, to a directory of the namespace.
+    /// `named`, its files go to the directory there, to share its budget with the
+    /// other mirrors in it, and the identity held there is not read again;
+    /// without it, the files go to a directory of the namespace.
     pub(crate) async fn open_in(
         config: &Config,
         budget: MemoryPool,
         authorization_bytes: usize,
-        mirror: Option<std::path::PathBuf>,
+        named: Option<(std::path::PathBuf, ArtifactCache<IdentityArtifact>)>,
     ) -> Result<Self> {
-        let mut reader = Self::open_shared(config, None, budget, mirror).await?;
+        let mut reader = Self::open_shared(config, None, budget, named).await?;
         // Nothing has used the cache yet: an HTTP reader builds no admission at open.
         reader.admission_cache = Arc::new(std::sync::Mutex::new(
             AuthorizationCache::with_max_bytes(authorization_bytes),
@@ -55,7 +56,7 @@ impl PreparedReader {
         config: &Config,
         shared: Option<SharedReaderResources>,
         preparation_budget: MemoryPool,
-        mirror_directory: Option<std::path::PathBuf>,
+        named: Option<(std::path::PathBuf, ArtifactCache<IdentityArtifact>)>,
     ) -> Result<Self> {
         let (store, root) = namespace_store(config)?;
         let options = config
@@ -85,10 +86,11 @@ impl PreparedReader {
                 Some(head),
             )
         } else {
+            let (directory, identities) = named.unzip();
             (
                 None,
                 Arc::new(MirrorStore::new(
-                    match mirror_directory {
+                    match directory {
                         Some(directory) => directory,
                         // A directory of the namespace, in a private root.
                         None => {
@@ -105,7 +107,7 @@ impl PreparedReader {
                 Arc::new(std::sync::Mutex::new(AuthorizationCache::default())),
                 None,
                 Arc::default(),
-                Arc::default(),
+                identities.unwrap_or_default(),
                 crate::storage::HeadCache::new(config),
                 None,
             )

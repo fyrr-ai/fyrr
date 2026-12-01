@@ -1066,12 +1066,13 @@ pub struct Telemetry {
 }
 
 /// Cache state of the request.
+// `Cold`: it read from object storage; `Warm`: from the local mirror only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheState {
+    #[default]
     Hot,
     Warm,
-    #[default]
     Cold,
 }
 
