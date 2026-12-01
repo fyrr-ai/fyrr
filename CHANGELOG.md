@@ -13,6 +13,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   candidates once and not with every search, and asks for four times as many rows in
   the next search instead of twice as many. Hits and their order do not change;
   `telemetry.lexical_candidates_fetched` of such a query can.
+- The reader sets `LANCE_FLAT_SEARCH_PERCENT_THRESHOLD=5` unless the operator set it, so
+  a text query of a subject or a filter that admits 5 to 10 % of the rows reads the
+  postings of its terms and not every admitted row. Answers do not change. A query over
+  contiguous rows is slower when most other rows hold its words and hardly an admitted
+  one does; the operator's value `10` is Lance's default, the former behavior.
 - A compaction step of `writer maintain` joins the runs of neighboring fragments that
   fit it, at most 128 fragments, not two, and rewrites up to 64 fragments with deletions
   that fit together. After one that ran out of time, the run goes on with steps of the

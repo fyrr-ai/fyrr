@@ -29,6 +29,7 @@ mod excerpt;
 mod file_digest;
 mod generation;
 mod http;
+pub mod lance_env;
 pub mod metrics;
 mod mirror;
 mod provider;
