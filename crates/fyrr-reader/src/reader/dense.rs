@@ -73,6 +73,16 @@ pub(super) fn exact_scan_bound(selected: u64) -> Result<()> {
     Ok(())
 }
 
+/// Whether the approximate distances of the ranked rows are flat: the `k`-th
+/// lies at least halfway from the best to the last of the first rescore pool.
+/// Distances that rise evenly give a quarter. The rows near a query whose own
+/// neighbourhood the filter excludes are all about as far as each other, and
+/// one-bit distances cannot order those (#313).
+pub(super) fn flat(ranked: &[(u64, f32)], k: usize) -> bool {
+    let pool = k * RESCORE_INITIAL;
+    ranked.len() > pool && (ranked[k - 1].1 - ranked[0].1) * 2.0 >= ranked[pool - 1].1 - ranked[0].1
+}
+
 enum DenseRefinement {
     Expand(usize),
     Rows(Vec<Candidate>),
@@ -278,8 +288,9 @@ impl PreparedReader {
             // scanned, whatever it holds.
             let mut index_found = false;
             let candidates = if self.preparation_reservation.warm() && indexed {
-                match self.candidates(vector, shortlist, &plan).await {
-                    Ok((candidates, found)) => {
+                match self.candidates(vector, k, shortlist, &plan).await {
+                    Ok((candidates, pool, found)) => {
+                        shortlist = pool;
                         index_found = found;
                         Some(candidates)
                     }
@@ -538,12 +549,23 @@ impl PreparedReader {
         }
     }
 
+    /// The rows to rescore, how many the index was asked for, and whether it
+    /// found any: the `shortlist` approximately nearest, or the deepest pool
+    /// when the rows that a filter leaves are [`flat`].
     pub(super) async fn candidates(
         &self,
         vector: &[f32],
+        k: usize,
         shortlist: usize,
         plan: &FilterPlan,
-    ) -> Result<(BTreeSet<u64>, bool)> {
+    ) -> Result<(BTreeSet<u64>, usize, bool)> {
+        let deepest = if self.filter_selection.is_some()
+            && self.config.namespace.settings.dense_rq_bits == 1
+        {
+            k * RESCORE_MAXIMUM
+        } else {
+            shortlist
+        };
         let indexes = &self.indexes;
         let prefilter = Arc::new(DatasetPreFilter::new(
             self.dataset.clone(),
@@ -581,7 +603,7 @@ impl PreparedReader {
             let query = Query {
                 column: "vector".into(),
                 key: key.clone(),
-                k: shortlist,
+                k: deepest,
                 lower_bound: None,
                 upper_bound: None,
                 minimum_nprobes: map.admitted.len(),
@@ -677,7 +699,8 @@ impl PreparedReader {
         }
         let mut ranked: Vec<_> = candidates.into_iter().collect();
         ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        ranked.truncate(shortlist);
+        let pool = if flat(&ranked, k) { deepest } else { shortlist };
+        ranked.truncate(pool);
         let found = !ranked.is_empty();
         let mut result: BTreeSet<_> = ranked.into_iter().map(|(id, _)| id).collect();
         result.extend(
@@ -688,6 +711,6 @@ impl PreparedReader {
                 .flatten()
                 .map(u64::from),
         );
-        Ok((result, found))
+        Ok((result, pool, found))
     }
 }

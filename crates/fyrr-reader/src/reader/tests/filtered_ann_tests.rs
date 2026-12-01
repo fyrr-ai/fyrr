@@ -46,6 +46,8 @@ fn searched_index(telemetry: &Telemetry) -> bool {
 }
 
 const ALL: &[&str] = &["allowed", "denied"];
+/// As a filter it selects every row, which is no filter.
+const EVERY: &[&str] = &["allowed", "denied", "correlated"];
 
 #[tokio::test]
 #[ignore = "real publication supplied by the dense_path routing fixture"]
@@ -97,10 +99,11 @@ async fn filtered_ann_on_storage() {
             // The rescore pool grows with the square root of the rows the
             // probes inspect, from 4 to 16 rows per candidate: 8 to 32 at two.
             // The root of 4401 rows is 66, that of one probe's rows below 32.
-            let (rows, t) = filtered_dense(&mut reader, ALL, 2, 65536).await;
+            // Without a filter: flat distances (#313) deepen only a filtered pool.
+            let (rows, t) = filtered_dense(&mut reader, EVERY, 2, 65536).await;
             assert_eq!(rows.len(), 2);
             assert_eq!(t.dense_candidates_fetched, 32, "{t:?}");
-            let (rows, t) = filtered_dense(&mut reader, ALL, 2, 1).await;
+            let (rows, t) = filtered_dense(&mut reader, EVERY, 2, 1).await;
             assert_eq!(rows.len(), 2);
             assert!((8..32).contains(&t.dense_candidates_fetched), "{t:?}");
             // (b) 4000 selected rows likewise.
