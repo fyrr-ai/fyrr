@@ -80,6 +80,8 @@ struct Turn {
     began: Option<Instant>,
     /// Since when it may go on, or from when on it may begin again.
     due: Instant,
+    /// Its turn is over: it leaves the lease to another process, not to its own maintenance.
+    gap: bool,
 }
 
 /// The lease of a namespace that another process holds, asked for beside what
@@ -222,11 +224,16 @@ impl Queue {
         due
     }
 
-    /// Whether there is a namespace to go to now.
+    /// Whether there is a namespace to go to, now or after its gap.
     pub(crate) fn waits(&mut self) -> bool {
         self.take_in();
         let now = Instant::now();
-        self.names().any(|name| self.is_due(name, now))
+        self.names().any(|name| self.waits_for(name, now))
+    }
+
+    fn waits_for(&self, namespace: &str, now: Instant) -> bool {
+        let gap = !self.asks(namespace) && self.turns.get(namespace).is_some_and(|turn| turn.gap);
+        gap || self.is_due(namespace, now)
     }
 
     /// A turn of maintenance ended: no other one goes before the writes that wait now.
@@ -241,7 +248,7 @@ impl Queue {
     pub(crate) fn passed(&self) -> bool {
         let now = Instant::now();
         let mut passed = self.waiting.iter().filter(|write| write.passed);
-        passed.any(|write| self.is_due(&write.namespace, now))
+        passed.any(|write| self.waits_for(&write.namespace, now))
     }
 
     /// Whether the lease of `namespace` is asked for.
@@ -280,6 +287,7 @@ impl Queue {
         let new = Turn {
             began: None,
             due: since,
+            gap: false,
         };
         let turn = self.turns.entry(namespace.to_owned()).or_insert(new);
         *turn.began.get_or_insert(since) + TURN
@@ -295,6 +303,7 @@ impl Queue {
                 (false, false) => Duration::ZERO,
             };
             turn.due = Instant::now() + wait;
+            turn.gap = over && !failed;
             if !wait.is_zero() {
                 turn.began = None;
             }
@@ -901,7 +910,8 @@ pub(crate) mod tests {
         tokio::time::advance(TURN).await;
         queue.end(name, false);
         let ended = Instant::now();
-        assert!(!due(&mut queue));
+        // The gap is another process's, not that of this one's maintenance.
+        assert!(!due(&mut queue) && queue.waits());
         queue.ready().await;
         assert!(ended.elapsed() >= GAP && due(&mut queue));
         assert_eq!(queue.begin(name, Instant::now()), Instant::now() + TURN);
@@ -912,7 +922,7 @@ pub(crate) mod tests {
         assert_eq!(queue.begin(name, Instant::now()), Instant::now() + TURN);
         queue.end(name, true);
         let failed = Instant::now();
-        assert!(!due(&mut queue));
+        assert!(!due(&mut queue) && !queue.waits());
         queue.ready().await;
         assert!(failed.elapsed() >= RETRY && due(&mut queue));
         // It counts from when the lease was taken.

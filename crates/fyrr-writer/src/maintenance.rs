@@ -317,6 +317,8 @@ pub(crate) struct Due {
     pub(crate) step: bool,
     /// A run is due since then, once no write waits.
     pub(crate) run: Option<chrono::DateTime<Utc>>,
+    /// Of the namespace that this is judged of.
+    pub(crate) incarnation: String,
 }
 impl Due {
     pub(crate) fn any(&self) -> bool {
@@ -365,6 +367,7 @@ pub(crate) fn due(config: &Config, manifest: &ContentManifest) -> Due {
     Due {
         step: crowded || lacks_index(config, manifest),
         run,
+        incarnation: manifest.incarnation.clone(),
     }
 }
 
@@ -457,7 +460,7 @@ async fn restore_held(
     // Damaged history and a target that cannot come back are refused before
     // recovery writes a native version or publishes.
     let head = lease.head().await?;
-    let retained = retained(config, &head).await?;
+    let retained = retained(config, &head, None).await?;
     let target = retained
         .iter()
         .find(|m| m.publication_id == publication)
@@ -533,8 +536,9 @@ pub(crate) struct Run {
     /// The indexes it has merged, and those that no step of it could merge.
     merged: BTreeSet<String>,
     skipped: BTreeSet<String>,
-    /// An earlier turn deleted versions.
-    cleaned: bool,
+    /// The parts of the cleanup that are done, and the oldest version that its files remain of.
+    cleanup: u8,
+    oldest: Option<u64>,
     vector_steps: usize,
     compaction_steps: u64,
     index_merge_steps: u64,
@@ -545,6 +549,12 @@ pub(crate) struct Run {
 }
 impl Run {
     pub(crate) fn note(&mut self, due: &Due) {
+        if self.incarnation != due.incarnation {
+            *self = Self {
+                incarnation: due.incarnation.clone(),
+                ..Self::default()
+            };
+        }
         self.step = due.step;
         self.since = match (self.since, due.run) {
             (Some(since), Some(run)) => Some(since.min(run)),
@@ -844,50 +854,71 @@ async fn turn_held(
         return Ok(Outcome::GoesOn);
     }
     // One retained set for both cleanups: a manifest goes only with the
-    // version files that this set protects.
-    let head = boundary(config, lease, drained).await?;
-    let kept = if head.content.is_some() {
-        within_step(config, retained(config, &head)).await?
-    } else {
-        Vec::new()
-    };
-    // Before the cleanup lists the log: what a members cursor confirmed under an
-    // epoch that it has left is then in it.
-    let inputs = within_step(
-        config,
-        superseded_inputs(config, lease, &[&began, &head], &kept),
-    )
-    .await?;
-    let (deleted, waiting) =
-        within_step(config, crate::envelopes::cleanup_held(config, lease)).await?;
-    run.deleted_envelopes += deleted;
-    let (removed, protected, unverified_protected, cleaned) = within_step(
-        config,
-        cleanup_versions(config, lease, drained, &head, &kept),
-    )
-    .await?;
-    run.deleted_files += removed;
-    (run.protected, run.unverified_protected) = (protected, unverified_protected);
-    let staging = local_staging::plan(config).await?;
-    run.deleted_files += local_staging::remove(config, lease, staging).await?;
-    // The next turn finds little left of this, and goes on to the rest.
-    if !std::mem::replace(&mut run.cleaned, true) && turn.step() {
-        return Ok(Outcome::GoesOn);
+    // version files that this set protects. Each part is done once in a run.
+    let mut head = boundary(config, lease, drained).await?;
+    let mut kept = within_step(config, retained(config, &head, run.oldest)).await?;
+    if run.cleanup == 0 {
+        // Before the cleanup lists the log: what a members cursor confirmed under an
+        // epoch that it has left is then in it.
+        let inputs = within_step(
+            config,
+            superseded_inputs(config, lease, &[&began, &head], &kept),
+        )
+        .await?;
+        let (deleted, waiting) =
+            within_step(config, crate::envelopes::cleanup_held(config, lease)).await?;
+        run.deleted_envelopes += deleted;
+        if let Some(waiting) = waiting {
+            let inputs = inputs.into_iter().filter(|key| !waiting.contains(key));
+            run.deleted_files +=
+                delete_inputs(config, lease, drained, &head, inputs.collect()).await?;
+        }
+        run.cleanup = 1;
+        if turn.step() {
+            return Ok(Outcome::GoesOn);
+        }
+        let now = lease.head().await?;
+        if now.content != head.content {
+            kept = within_step(config, retained(config, &now, None)).await?;
+            head = now;
+        }
+    }
+    if run.cleanup == 1 {
+        let (removed, protected, unverified_protected, cleaned) = within_step(
+            config,
+            cleanup_versions(config, lease, drained, &head, &kept),
+        )
+        .await?;
+        run.deleted_files += removed;
+        (run.protected, run.unverified_protected) = (protected, unverified_protected);
+        let staging = local_staging::plan(config).await?;
+        run.deleted_files += local_staging::remove(config, lease, staging).await?;
+        if !cleaned {
+            let moved = lease.head().await?.content != head.content;
+            return Ok(match removed > 0 || moved {
+                true => Outcome::GoesOn,
+                false => Outcome::Ended,
+            });
+        }
+        run.oldest = kept.iter().map(|manifest| manifest.lance_version).min();
+        run.cleanup = 2;
+        if turn.step() {
+            return Ok(Outcome::GoesOn);
+        }
+        let now = lease.head().await?;
+        if now.content != head.content {
+            kept = within_step(config, retained(config, &now, run.oldest)).await?;
+            head = now;
+        }
     }
     // A manifest is the proof that its version's files were removed: it goes
-    // only once the version cleanup of this turn has left none behind.
-    if cleaned && protected == 0 {
+    // only once the version cleanup of this run has left none behind.
+    if run.cleanup == 2 && run.protected == 0 {
         run.deleted_files += superseded_history(config, lease, drained, &head, &kept).await?;
-    }
-    if let Some(waiting) = waiting {
-        let inputs = inputs.into_iter().filter(|key| !waiting.contains(key));
-        run.deleted_files += delete_inputs(config, lease, drained, &head, inputs.collect()).await?;
-    }
-    if !cleaned {
-        return Ok(match removed {
-            0 => Outcome::Ended,
-            _ => Outcome::GoesOn,
-        });
+        run.cleanup = 3;
+        if turn.step() {
+            return Ok(Outcome::GoesOn);
+        }
     }
     let head = boundary(config, lease, drained).await?;
     if head.content.is_some() {
@@ -1500,8 +1531,13 @@ async fn purged(
     steps.finish(config).await
 }
 
-/// Keep the publication window and, independently, the grace after retirement.
-pub(crate) async fn retained(config: &Config, head: &ServingHead) -> Result<Vec<ContentManifest>> {
+/// Keep the publication window and, independently, the grace after retirement; with `oldest`
+/// also what is past them back to that version.
+pub(crate) async fn retained(
+    config: &Config,
+    head: &ServingHead,
+    oldest: Option<u64>,
+) -> Result<Vec<ContentManifest>> {
     let (store, root) = namespace_store(config)?;
     let mut chain = fyrr_reader::storage::manifest_chain(
         store,
@@ -1511,11 +1547,14 @@ pub(crate) async fn retained(config: &Config, head: &ServingHead) -> Result<Vec<
     let mut retired: Option<chrono::DateTime<Utc>> = None;
     let mut keep = Vec::new();
     while let Some(manifest) = chain.try_next().await? {
-        if retired.is_some_and(|at| {
-            age(at).is_some_and(|age| age >= VERSION_GRACE)
-                && age(manifest.committed_at)
-                    .is_some_and(|age| age >= config.writer.purge_window.as_duration())
-        }) {
+        let past = oldest.is_none_or(|oldest| manifest.lance_version < oldest);
+        if past
+            && retired.is_some_and(|at| {
+                age(at).is_some_and(|age| age >= VERSION_GRACE)
+                    && age(manifest.committed_at)
+                        .is_some_and(|age| age >= config.writer.purge_window.as_duration())
+            })
+        {
             break;
         }
         retired = Some(manifest.committed_at);
@@ -1539,7 +1578,15 @@ async fn verify_history(
     let mut chain = fyrr_reader::storage::manifest_chain(store, root, first);
     let mut read = 0;
     let walk = async {
-        while let Some(manifest) = chain.try_next().await? {
+        loop {
+            let manifest = match chain.try_next().await {
+                Ok(Some(manifest)) => manifest,
+                Ok(None) => return Ok(true),
+                // Another process cut the history before the manifest that this walk came to:
+                // it begins again, and finds what is really lost.
+                Err(_) if read == 0 && run.history.take().is_some() => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
             crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
             run.history = Some(format!("publications/{}.json", manifest.publication_id));
             read += 1;
@@ -1548,7 +1595,6 @@ async fn verify_history(
                 return Ok(false);
             }
         }
-        Ok(true)
     };
     match within_step(config, walk).await {
         Err(WriterError::MaintenanceStepDeadline) if read > 1 => Ok(false),

@@ -126,8 +126,8 @@ head of the last hour names.
 the served version has a vector index with more than 64 segments and two neighbors that fit one merge step (see `writer.maintenance.step_max_duration`), or, at most once
 an hour, has fragments with deletions or has gone
 `writer.purge_window` minus one hour (or three days, if shorter) without it; `writer.serve.maintenance =
-false` turns that off. A write that comes meanwhile waits for
-[one step](#maintenance-and-waiting-writes). That cadence does not bound how long deleted content
+false` turns that off; see also
+[waiting writes](#maintenance-and-waiting-writes). That cadence does not bound how long deleted content
 stays in retained old versions: run `writer maintain` often enough that it
 physically leaves namespace storage within the purge window. Both give the
 vector index of a grown namespace a model of more partitions, in steps (see
@@ -143,68 +143,32 @@ content.
 
 ### Maintenance and waiting writes
 
-Maintenance runs in turns under the namespace lease. A turn of `fyrr writer
-serve` ends at the first boundary between two steps where a write to any
-namespace of its process waits, a request waits for a lease to change a schema,
-or the process is asked to stop; every turn, also of `fyrr writer maintain`, ends
-after the step in which it has held the lease for 10 seconds, since a process
-cannot see what waits in another. The lease is released, the writes that waited
-are published, and then the run goes on: once no write came for 0.55 seconds, or at the next
-`writer.commit.coalescing_timer` that finds none waiting. `fyrr writer maintain` leaves the lease for
-0.55 seconds between its turns and waits for it when another process has it by
-then. The steps of a run:
+Maintenance runs in turns: between two steps it gives the namespace lease up,
+also from time to time when no write waits, for another process that may wait
+for it, and goes on later. In order, a run reads the history of publications,
+builds the attribute indexes that are missing or have another analyzer, merges
+crowded indexes, compacts, merges the other indexes and cleans up, and its
+last publication records the completion (`maintenance_completed_at` of the
+manifest). A run whose version cleanup left something records none and goes
+on. While writes follow each other without a pause, only a step of the first
+merges, or a join they made possible, comes after a round of them; the rest
+waits for a pause, for `writer.commit.coalescing_timer`, or until the run is
+late.
 
-1. the history of publications is read once, across as many turns as it takes;
-2. attribute indexes that are missing or have another analyzer;
-3. one merge of the index with the most segments, while one has more than 64;
-4. compaction: fragments with deletions, then joins of neighbors;
-5. the merges of the other indexes;
-6. version, envelope and history cleanup, and the publication that records the
-   completion (`maintenance_completed_at` of the manifest). A cleanup that left
-   versions behind, for its row or time limit, records none, and the next turns go on with it.
+A write that `writer serve` can publish waits behind at most one maintenance
+step of its namespace: the one in progress, or one that starts after a round
+of writes. No further step starts before the write is published. The
+exceptions: a run that is late (due for an hour) works `step_max_duration`
+first, and a namespace maintained by another process or an admin command keeps
+its lease until that ends.
 
-While writes follow each other without a pause, a turn comes after a round of publications
-only for one step: of 2 or 3, or, once the crowded indexes are merged, for a join of the
-fragments there are then. A round that finds an index
-crowded publishes for up to 10 seconds before its first step; the rounds after it publish one group each,
-until the joins are done. An index so keeps about 64 segments and the
-publications of one such round, and the fragments stay near those of twice 64
-publications; a publication of several requests holds a fragment for each. With several busy namespaces, one of them gets a
-step after each round, so each of them adds up to a round of all of them for each of its
-steps: 13 for the 12 indexes of a namespace without attributes.
+Index and compaction steps are sized to `step_max_duration`; other parts (the
+last publication, history, cleanup passes, staging, retention) are not bounded
+by it.
 
-**What a write waits for.** A write that the process could publish waits behind
-one step of maintenance at most, of its own namespace or of another one, and no
-other step begins before it. `writer.maintenance.step_max_duration` (5 minutes by default) limits a step. Behind the maintenance
-of another process it waits for the rest of a turn, 10 seconds and one step, and about a second more.
-
-The rest of a run, which deletes what is purgeable, waits for a pause of the writes or for
-the timer. A run that has been due for an hour is late: it begins before the next writes are published, and
-each of its turns works for `step_max_duration` before it looks at waiting writes, so a
-write waits for that and the step in progress. A write that waited is published before the next such turn.
-
-**Not promised.** The weakest part: deleted content leaves storage an hour later
-than without waiting writes only if the process runs on and the steps of the run succeed.
-
-- The hour counts in the memory of the process from when it finds fragments with deletions
-  due, and again after a restart, a run that failed, and a moment without deletions.
-  It counts from stored times for a namespace due since the purge window, or never
-  maintained (since its first publication): such a one, for example one that nobody wrote to for a day, is late at its next write.
-- A late run needs as many turns as its steps take, with a round of writes between
-  them. What is deleted in a fragment newer than the run waits for the next run.
-- A namespace other than the configured one is looked at when it is written, so its run
-  begins with a write. A run that failed, or whose cleanup got no further, is begun again at the next write or timer.
-- The version cleanup is one step with up to five time limits of
-  `step_max_duration`, one after the other; the cleanup of the history and of the
-  identity inputs, with the last publication, is one with two.
-- Without a time limit: the publication of permission changes at each boundary and the
-  recovery at the start of a turn, the build of the attribute indexes, the training of a
-  vector model once it runs, the removal of one local staging file, and the acquisition and release of the lease.
-- A write that fails again and again is tried every half second: the process then has no pause,
-  and maintenance goes on only after rounds of writes, at the timer and when it is late.
-- A write that adds an attribute takes the lease in its request, for which it waits
-  5 seconds (`503 busy`). A lease whose release was lost is free after 60 seconds. The
-  content of connector sources waits for the timer.
+Segments and fragments are bounded while two neighboring fragments fit one
+step. No bound is given on when deleted content leaves storage. A late run goes
+first; a process that stops, or whose steps fail, defers it.
 
 ### Working space
 

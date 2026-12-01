@@ -317,7 +317,7 @@ pub(crate) async fn discard(
         return Ok(());
     }
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let kept = crate::maintenance::retained(config, &lease.head().await?).await?;
+    let kept = crate::maintenance::retained(config, &lease.head().await?, None).await?;
     let named: BTreeSet<_> = (kept.iter().flat_map(|manifest| &manifest.files))
         .map(|file| &file.path)
         .collect();

@@ -430,8 +430,11 @@ mod tests {
         let stop = AtomicBool::new(false);
         let run = || {
             let mut runs = Runs::new();
-            let run = None;
-            note(&mut runs, name, &Due { step: true, run });
+            let due = Due {
+                step: true,
+                ..Default::default()
+            };
+            note(&mut runs, name, &due);
             runs
         };
         let begins = async |queue: &mut Queue, written| {

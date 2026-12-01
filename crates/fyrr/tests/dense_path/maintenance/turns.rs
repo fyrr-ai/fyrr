@@ -174,7 +174,7 @@ struct Watch {
     resume: AtomicBool,
     /// Fails the answer of the first publication after `after`.
     lose: AtomicBool,
-    /// Called before each write.
+    /// Called before each request.
     also: Box<Before>,
 }
 impl Watch {
@@ -205,6 +205,9 @@ impl Watch {
     fn proxied(self: &Arc<Self>, config: &Path) -> (PathBuf, ProxyGuard) {
         let watch = self.clone();
         let hook: BoundaryHook = Arc::new(move |request, body, after| {
+            if !after {
+                (watch.also)(&watch, request);
+            }
             if !request.starts_with("PUT ") {
                 return false;
             }
@@ -237,7 +240,6 @@ impl Watch {
             if after {
                 return false;
             }
-            (watch.also)(&watch, request);
             let step = request.contains(&format!("/{NAMESPACE}/"))
                 && (request.contains("/data/") || request.contains("/_indices/"));
             if step
@@ -266,13 +268,12 @@ impl Watch {
     }
 }
 
-/// A write to the namespace in maintenance is the publication after the step that it found, also
-/// when the timer fired meanwhile, and the run goes on to its end after it.
+/// A write to the namespace in maintenance is the publication after the step that it found, and
+/// the run goes on to its end after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_a_write_to_its_namespace_pass_after_one_step_on_storage() {
     let fixture = Fixture::new().await;
-    fixture.configure("coalescing_timer='10m'", "coalescing_timer='2s'");
     let first = fixture.pending;
     let watch = Watch::new(first);
     let (_guard, writer) = fixture.serve(&watch).await;
@@ -282,7 +283,6 @@ async fn maintenance_lets_a_write_to_its_namespace_pass_after_one_step_on_storag
     let body = row("w1");
     let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, NAMESPACE, &body), async {
         enqueued(&writer, &fixture.config, data, 1).await;
-        tokio::time::sleep(Duration::from_millis(2100)).await;
         watch.go();
     });
     assert_eq!(answer.0, 200, "{}", answer.1);
@@ -367,6 +367,9 @@ async fn maintenance_lets_a_write_that_adds_an_attribute_pass_after_one_step_on_
     let first = fixture.pending;
     let changed = AtomicBool::new(false);
     let watch = Watch::also(first, move |watch, request| {
+        if !request.starts_with("PUT ") {
+            return;
+        }
         if request.contains("/policy/") {
             changed.store(true, Ordering::SeqCst);
         }
@@ -599,16 +602,15 @@ async fn maintenance_of_another_namespace_goes_on_until_its_cleanup_is_complete_
 /// `resume`, the writer waits for the answer of the release, and so does the request of the write.
 async fn between_turns(
     fixture: &Fixture,
+    watch: &Arc<Watch>,
 ) -> (
     ProxyGuard,
     Arc<Writer>,
-    Arc<Watch>,
     tokio::task::JoinHandle<(u16, Value)>,
 ) {
     let first = fixture.pending;
-    let watch = Watch::new(first);
     watch.stop.store(first + 2, Ordering::SeqCst);
-    let (guard, writer) = fixture.serve(&watch).await;
+    let (guard, writer) = fixture.serve(watch).await;
     let writer = Arc::new(writer);
     post(&writer, &row("w0")).await;
     watch.held().await;
@@ -622,7 +624,7 @@ async fn between_turns(
     assert_eq!(manifest.sequence, first + 2);
     assert_eq!(manifest.maintenance_completed_at, None);
     assert!(head.lease.unwrap().expires_at < fyrr_core::clock::now());
-    (guard, writer, watch, answer)
+    (guard, writer, answer)
 }
 
 /// A process killed between two turns leaves a namespace that the next one maintains to the end.
@@ -630,7 +632,8 @@ async fn between_turns(
 #[ignore = "real writer executables on local storage; scripts/ci"]
 async fn maintenance_killed_between_two_turns_converges_on_storage() {
     let fixture = Fixture::new().await;
-    let (guard, writer, watch, answer) = between_turns(&fixture).await;
+    let watch = Watch::new(fixture.pending);
+    let (guard, writer, answer) = between_turns(&fixture, &watch).await;
     let pid = writer.child.id().to_string();
     let killed = Command::new("kill").args(["-KILL", &pid]).status().unwrap();
     assert!(killed.success());
@@ -651,7 +654,8 @@ async fn maintenance_killed_between_two_turns_converges_on_storage() {
 #[ignore = "real writer executables on local storage; scripts/ci"]
 async fn maintenance_goes_on_after_another_process_had_the_lease_on_storage() {
     let fixture = Fixture::new().await;
-    let (_guard, writer, watch, answer) = between_turns(&fixture).await;
+    let watch = Watch::new(fixture.pending);
+    let (_guard, writer, answer) = between_turns(&fixture, &watch).await;
     let lease = held_lease(&fixture.config).await;
     watch.resume.store(true, Ordering::SeqCst);
     assert_eq!(answer.await.unwrap().0, 200);
@@ -708,7 +712,8 @@ async fn maintenance_of_a_namespace_created_again_between_two_turns_starts_over_
     // A deletion waits for the lease to run out, twice.
     let short = "# fyrr-test-lease-ttl = 5s\ncoalescing_timer";
     std::fs::write(&fixture.config, text.replace("coalescing_timer", short)).unwrap();
-    let (_guard, writer, watch, answer) = between_turns(&fixture).await;
+    let watch = Watch::new(fixture.pending);
+    let (_guard, writer, answer) = between_turns(&fixture, &watch).await;
     let signal = |name: &str| {
         let pid = writer.child.id().to_string();
         let sent = Command::new("kill").args([name, &pid]).status().unwrap();
@@ -913,4 +918,215 @@ async fn maintenance_bounds_two_busy_namespaces_on_storage() {
             "{most_fragments} fragments, {round}"
         );
     }
+}
+
+/// A write that comes while the timer's round looks at the namespace is published before the next
+/// step, although the round was chosen first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_at_the_timer_lets_a_write_pass_on_storage() {
+    let fixture = Fixture::new().await;
+    let timer = Duration::from_secs(15);
+    fixture.configure("coalescing_timer='10m'", "coalescing_timer='15s'");
+    let flag = || Arc::new(AtomicBool::new(false));
+    let (arm, held, go) = (flag(), flag(), flag());
+    let watch = {
+        let (arm, held, go) = (arm.clone(), held.clone(), go.clone());
+        // The round of the timer reads the policy, and so does no other one that comes.
+        Watch::also(fixture.pending, move |_, request| {
+            if request.starts_with("GET ")
+                && request.contains("/policy/")
+                && arm.load(Ordering::SeqCst)
+                && !held.swap(true, Ordering::SeqCst)
+            {
+                until(&go);
+            }
+        })
+    };
+    let (_guard, writer, answer) = between_turns(&fixture, &watch).await;
+    // The timer fires while the writer gives its lease back.
+    tokio::time::sleep(timer + Duration::from_secs(1)).await;
+    arm.store(true, Ordering::SeqCst);
+    watch.resume.store(true, Ordering::SeqCst);
+    reached(&held).await;
+    assert_eq!(answer.await.unwrap().0, 200);
+    let data = objects(&fixture.config, "dataset.lance/data").len();
+    let body = row("w2");
+    tokio::join!(post(&writer, &body), async {
+        enqueued(&writer, &fixture.config, data, 1).await;
+        go.store(true, Ordering::SeqCst);
+    });
+    let first = fixture.pending;
+    let rows = async |sequence| fixture.publication(sequence).await.stats.rows;
+    assert_eq!(rows(first + 3).await, rows(first + 2).await + 1);
+    fixture.completed().await;
+    drop(writer);
+    fixture.intact(&["w0", "w1", "w2"]).await;
+}
+
+/// Every part of the cleanup ends at a boundary: a write that waits behind one is published before
+/// the next, in whichever turn, and no part is done twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_lets_a_write_pass_after_each_part_of_the_cleanup_on_storage() {
+    let fixture = Fixture::new().await;
+    // Maintained, so that it is due and not late with a deletion two hours later.
+    success(&fixture.config, &["writer", "maintain"]);
+    let completed = publication(&fixture.config)
+        .await
+        .1
+        .maintenance_completed_at;
+    fyrr_core::clock::advance(Duration::from_secs(2 * 3600)).unwrap();
+    // What the parts list: the identity inputs, the cursors of uploads, the history.
+    const PARTS: [&str; 3] = ["/grants/ HTTP", "/cursors/ HTTP", "/publications/ HTTP"];
+    let lists: Arc<[AtomicUsize; 3]> = Arc::default();
+    let reply = Arc::new(AtomicUsize::new(0));
+    let watch = {
+        let (lists, reply) = (lists.clone(), reply.clone());
+        Watch::also(u64::MAX, move |_, request| {
+            let listed = request.contains("list-type=2");
+            let Some(part) = PARTS
+                .iter()
+                .position(|part| listed && request.contains(part))
+            else {
+                return;
+            };
+            let first = lists[part].fetch_add(1, Ordering::SeqCst) == 0;
+            let began = Instant::now();
+            while first && reply.load(Ordering::SeqCst) <= part && began.elapsed() < LIMIT {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    let (_guard, writer) = fixture.serve(&watch).await;
+    post(&writer, &json!({"deletes": ["t0-0"]})).await;
+    for part in 0..PARTS.len() {
+        let began = Instant::now();
+        while lists[part].load(Ordering::SeqCst) == 0 {
+            assert!(began.elapsed() < LIMIT, "{part}: {}", fixture.log());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let found = publication(&fixture.config).await.1;
+        assert_eq!(found.maintenance_completed_at, completed);
+        let data = objects(&fixture.config, "dataset.lance/data").len();
+        let body = row(&format!("part-{part}"));
+        tokio::join!(post(&writer, &body), async {
+            enqueued(&writer, &fixture.config, data, 1).await;
+            reply.store(part + 1, Ordering::SeqCst);
+        });
+        let next = fixture.publication(found.sequence + 1).await;
+        assert_eq!(next.stats.rows, found.stats.rows + 1, "{part}");
+        assert_eq!(next.maintenance_completed_at, completed);
+    }
+    fixture.logged("writer_service event=maintained", 1).await;
+    let whole = publication(&fixture.config).await.1;
+    assert!(whole.maintenance_completed_at > completed);
+    assert_eq!(lists[0].load(Ordering::SeqCst), 1);
+    assert_eq!(lists[2].load(Ordering::SeqCst), 1);
+    drop(writer);
+    assert_eq!(
+        command(&fixture.config, &["writer", "verify"])["verified"],
+        true
+    );
+}
+
+/// A process that cleans up cuts the history before the manifest that the walk of another one came
+/// to: the walk begins again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executables on local storage; scripts/ci"]
+async fn maintenance_reads_the_history_again_after_it_was_cut_on_storage() {
+    let fixture = Fixture::new().await;
+    let manifests = history(&fixture.config).await;
+    let cursor = manifests[manifests.len() - 3].publication_id.clone();
+    fyrr_core::clock::advance(Duration::from_secs(3 * 24 * 3600)).unwrap();
+    let flag = || Arc::new(AtomicBool::new(false));
+    let (paused, resume, seen) = (flag(), flag(), flag());
+    let hook: BoundaryHook = {
+        let (paused, resume, cursor) = (paused.clone(), resume.clone(), cursor.clone());
+        Arc::new(move |request, body, after| {
+            if !after
+                && request.starts_with("GET ")
+                && request.contains(&cursor)
+                && !seen.swap(true, Ordering::SeqCst)
+            {
+                // The turn has held the lease for its time.
+                std::thread::sleep(TURN + Duration::from_secs(1));
+            }
+            let free = || {
+                let head: Value = serde_json::from_slice(body).unwrap_or_default();
+                let at = head["lease"]["expires_at"].as_str();
+                at.is_some_and(|at| at.starts_with("1970"))
+            };
+            if after
+                && seen.load(Ordering::SeqCst)
+                && request.starts_with("PUT ")
+                && request.contains("/head.json")
+                && free()
+                && !paused.swap(true, Ordering::SeqCst)
+            {
+                until(&resume);
+            }
+            false
+        })
+    };
+    let (endpoint, mut guard) = proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    guard.resume = resume.clone();
+    let proxied = proxied(&fixture.config, &endpoint);
+    let process = CommitProcess::spawn_command(&proxied, &["writer", "maintain"], resume.clone());
+    reached(&paused).await;
+    success(&fixture.config, &["writer", "maintain"]);
+    let cut = !objects(&fixture.config, "publications").contains(&format!("{cursor}.json"));
+    resume.store(true, Ordering::SeqCst);
+    assert!(cut, "the manifest that the walk came to is kept");
+    let output = process.finish_bounded();
+    assert!(output.status.success(), "{}", report(&output));
+    fixture.intact(&[]).await;
+}
+
+/// A namespace that another one of its name replaced before the first turn is not as late as that
+/// one was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executables on local storage; scripts/ci"]
+async fn maintenance_of_a_replaced_namespace_has_its_own_age_on_storage() {
+    let fixture = Fixture::new().await;
+    // A deletion waits for the lease to run out, twice.
+    fixture.configure(
+        "coalescing_timer",
+        "# fyrr-test-lease-ttl = 5s\ncoalescing_timer",
+    );
+    fyrr_core::clock::advance(Duration::from_secs(49 * 3600)).unwrap();
+    let fresh = Fixture::new().await;
+    let first = fixture.pending;
+    let watch = Watch::new(u64::MAX);
+    watch.stop.store(first, Ordering::SeqCst);
+    let (_guard, writer) = fixture.serve(&watch).await;
+    let writer = Arc::new(writer);
+    let client = writer.clone();
+    let old =
+        tokio::spawn(async move { client.post(WRITE_KEY, NAMESPACE, &row("old-write")).await });
+    reached(&watch.stopped).await;
+    let delete = ["writer", "namespace", "delete", "--delete-data", NAMESPACE];
+    success(&fixture.config, &delete);
+    let to = fixture.config.to_str().unwrap();
+    let copy = ["writer", "namespace", "copy", "--to-config", to];
+    success(&fresh.config, &copy);
+    let initial = publication(&fixture.config).await.1;
+    watch.after.store(0, Ordering::SeqCst);
+    watch.resume.store(true, Ordering::SeqCst);
+    assert_eq!(old.await.unwrap().0, 200);
+    watch.held().await;
+    let data = objects(&fixture.config, "dataset.lance/data").len();
+    let body = row("fresh-write");
+    tokio::join!(post(&writer, &body), async {
+        enqueued(&writer, &fixture.config, data, 1).await;
+        watch.go();
+    });
+    let rows = async |sequence| fixture.publication(sequence).await.stats.rows;
+    let found = initial.sequence;
+    assert_eq!(rows(found + 1).await, initial.stats.rows);
+    assert_eq!(rows(found + 2).await, initial.stats.rows + 1);
 }
