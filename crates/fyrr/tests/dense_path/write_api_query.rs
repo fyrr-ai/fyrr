@@ -2,7 +2,7 @@
 //! hybrid ranking, sub-queries, boosts, caps, reranking, excerpts and named
 //! and multi-vector attributes.
 use super::tools::{Mcp, body, error};
-use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, embed, secret, vector};
+use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, embed, secret, started, vector};
 use super::*;
 use std::time::Duration;
 
@@ -67,10 +67,7 @@ async fn indexed_answer(
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, root, writer) = started("").await;
     // 3,000 rows written in reverse key order; the reader may read every third
     // of them, more than the first rescore pool. The first 600 share the query's
     // vector, so 200 readable rows tie at the cutoff of the 75 that the dense
@@ -124,11 +121,8 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
 async fn identity_write_api_rescores_more_rows_when_a_filter_excludes_the_near_ones_on_storage() {
     const DIMENSIONS: usize = 128;
     const CLUSTERS: usize = 12;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
     // A maintenance step would publish while the reader warms.
-    configure(&config, &address, "[writer.serve]\nmaintenance = false");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, root, writer) = started("[writer.serve]\nmaintenance = false").await;
     // Normal numbers around cluster centres: sums of 12 uniform ones.
     let mut state = 1729_u64;
     let mut normal = || {
@@ -382,10 +376,7 @@ async fn identity_write_api_text_follows_the_namespace_analyzer_on_storage() {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, root, writer) = started("").await;
     let texts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
     let mut upserts: Vec<Value> = texts
         .iter()
@@ -855,11 +846,8 @@ async fn identity_write_api_answers_sub_queries_with_their_own_filters_limits_an
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribute_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["alpha", "bravo", "alpha beta"]);
-    let writer = Writer::start(&config, &root, address).await;
     // `d` meets every condition below but the caller may not read it.
     let rows = [
         ("a", "alpha", "red shoes", "red running shoes", "usr:x"),
@@ -1031,11 +1019,8 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["zeta", "alpha", "alpha beta"]);
-    let writer = Writer::start(&config, &root, address).await;
     // `d` matches every ranking best but the caller may not read it. No text
     // holds the query: only the attributes do.
     let rows = [
@@ -1256,11 +1241,8 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_boosts_a_ranking_by_an_attribute_and_by_recency_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["alpha"]);
-    let writer = Writer::start(&config, &root, address).await;
     // The vector `embed` gives the text "alpha": the documents hold it, or its
     // opposite.
     let alpha: Vec<f32> = (0..1024)
@@ -1413,11 +1395,8 @@ async fn identity_write_api_boosts_a_ranking_by_an_attribute_and_by_recency_on_s
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_caps_the_hits_per_attribute_value_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["alpha"]);
-    let writer = Writer::start(&config, &root, address).await;
     let alpha: Vec<f32> = (0..1024)
         .map(|d: usize| ((2000 * (d + 7)) as f32).sin())
         .collect();
@@ -1760,10 +1739,7 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_searches_named_vector_attributes_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, root, writer) = started("").await;
     let ids = ["a", "b", "c", "d", "e", "f"];
     let mut upserts: Vec<Value> = Vec::new();
     for (n, id) in ids.iter().enumerate() {
@@ -1993,11 +1969,8 @@ async fn identity_write_api_searches_named_vector_attributes_on_storage() {
 /// under both element types and below the number of vectors an index is trained
 /// from, where the search scans, and above it, where the index answers.
 async fn multi_vector_case(element: &str, background: usize) {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
     // Not an open namespace: its readers are enforced.
-    configure(&config, &address, "");
-    let writer = Writer::start(&config, &root, address).await;
+    let (config, root, writer) = started("").await;
     let axis = |pairs: &[(usize, f32)]| {
         let mut vector = vec![0.0_f32; 16];
         for (at, value) in pairs {
@@ -2212,10 +2185,7 @@ async fn identity_write_api_searches_multi_vector_attributes_on_storage() {
     for (element, background) in [("f16", 0), ("f32", 0), ("f16", 100)] {
         multi_vector_case(element, background).await;
     }
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    let writer = Writer::start(&config, &root, address).await;
+    let (_config, _root, writer) = started("open = true").await;
     for metric in ["dot", "squared_l2"] {
         let settings = json!({"dense_metric": metric, "vectors": {"tokens": {"dimensions": 16, "multi": true}}});
         assert_eq!(
@@ -2340,11 +2310,8 @@ async fn identity_write_api_requires_a_phrase_of_the_text_on_storage() {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_refuses_a_phrase_on_a_namespace_without_positions_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, writer) = started("").await;
     embed(&root, &["alpha"]);
-    let writer = Writer::start(&config, &root, address).await;
     assert_eq!(
         writer
             .post(
