@@ -47,7 +47,8 @@ absent), so the open namespaces together stay inside `reader.mirror_max_bytes`.
 Only files that no open namespace serves from are evicted, oldest first. A
 namespace whose files would fit the mirror alone, but find no room, asks the
 reader to close the least recently used other one that serves no request, and
-warms again once that has ended. With no such namespace it is read from storage
+warms again once a namespace has ended or 5 seconds have passed: if the files of
+the one that was closed are then still in use, it may ask for one more. With no such namespace it is read from storage
 without keeping the files, which is slower and as correct. The 8 share the
 reader's `reader.memory_max_bytes` with
 the configured namespace: a namespace that the memory left cannot fund in full
@@ -190,9 +191,8 @@ takes `{"namespace":"NAME"}`, the name repeated, and answers `{"deleted":true}`.
 It needs an API key with the `admin` role whose `namespace_prefix` allows the
 namespace. While the committer holds the namespace lease, as right after a write,
 it answers `503 busy` at once, with nothing deleted: send it again. Otherwise it
-is answered when every object is gone, and it waits `writer.commit.lease_ttl`
-for leases to expire, twice: two minutes by default. A client needs a timeout
-above that; the deletion goes on when the client gives up. See
+is answered when every object is gone, and it waits one minute, the time a lease
+lives without a renewal, twice: two minutes. A client needs a timeout above that; the deletion goes on when the client gives up. See
 [`fyrr writer namespace delete`](cli.md#fyrr-writer) for what it removes.
 
 ## Listing namespaces
@@ -352,10 +352,11 @@ the documents of all sub-queries, at most `limit` hits and at most
 A hit's `score` is its fused score, and its `query_index` names the sub-query
 that gave it most.
 
-`rerank` acts on the reranker the namespace is configured with. It adds no
-candidates, calls, spend or time: the namespace's candidate count, deadline and
-spend limit apply as they do to any request, and a namespace without a reranker
-answers `400 invalid_argument` to a `rerank` that does not switch it off.
+`rerank` acts on the reranker the namespace is configured with. The namespace's
+candidate count, deadline and spend limit apply as they do to any request. Only
+`query` can add a call: without it a search by `vector` alone makes none. A
+namespace without a reranker answers `400 invalid_argument` to a `rerank` that does
+not switch it off, and so does a listing, which has no ranking to rerank.
 
 | Member | Effect |
 | --- | --- |
@@ -665,7 +666,8 @@ the way a query does, and exactly, over the rows the key may read and `filter`
 selects, and compares the two answers; `recall_at_10` and `recall_at_75` are
 the means over `samples`. `samples` is `count`, or fewer when the selection
 holds fewer rows, and `rows` is the size of that selection, the rows each exact
-scan reads. The whole run uses one selection: a change of the key's permissions
+scan reads. Every sample is the vector of a row of the selection and usually finds
+itself, which lifts the recall above that of query vectors that no row holds. The whole run uses one selection: a change of the key's permissions
 while it runs fails it with `503 authorization_unavailable`. Without a sample
 both recalls are `null`.
 

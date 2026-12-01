@@ -390,9 +390,9 @@ chains name. Retiring the source first is safe: while an envelope of it is
 unreadable or its chain is lost, the other sources go on. An unreadable envelope
 that no chain names lies behind a broken chain, if there is one, of a blocked
 source or of a retired one not yet purged, and stops no other source. With no
-broken chain, no cursor confirmed it and it publishes nothing either way, but for
-now `fyrr writer commit` and `fyrr writer status` fail with `publication_invalid`
-for every source until it is put back ([#399](https://github.com/fyrr-ai/fyrr/issues/399)).
+broken chain, no cursor confirmed it and it publishes nothing either way, but
+`fyrr writer commit` and `fyrr writer status` fail with `publication_invalid` for
+every source until it is put back.
 
 ## Compatibility
 
