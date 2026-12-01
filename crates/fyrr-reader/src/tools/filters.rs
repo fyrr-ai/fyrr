@@ -36,7 +36,7 @@ fn comparison_sql(comparison: &Comparison, attributes: &AttributeSchema) -> Resu
         "attributes" if *op == Op::In => {
             return Ok(format!(
                 "array_has_any(attributes,[{}])",
-                literals(AttributeType::String, value)?
+                literals(AttributeType::String, value)?.join(",")
             ));
         }
         name => field_type(name, attributes)?,
@@ -65,8 +65,18 @@ fn comparison_sql(comparison: &Comparison, attributes: &AttributeSchema) -> Resu
         Op::Contains | Op::NotContains | Op::ContainsAny | Op::ContainsAll | Op::ContainsNone => {
             return array_sql(&column, kind, *op, value);
         }
-        Op::In => return Ok(format!("{column} IN ({})", literals(kind, value)?)),
-        Op::NotIn => return Ok(format!("{column} NOT IN ({})", literals(kind, value)?)),
+        Op::In => {
+            return Ok(format!(
+                "{column} IN ({})",
+                literals(kind, value)?.join(",")
+            ));
+        }
+        Op::NotIn => {
+            return Ok(format!(
+                "{column} NOT IN ({})",
+                literals(kind, value)?.join(",")
+            ));
+        }
         Op::Eq => "=",
         Op::Ne => "<>",
         Op::Lt => "<",
@@ -185,27 +195,44 @@ fn array_sql(column: &str, kind: AttributeType, op: Op, value: &Value) -> Result
     Ok(match op {
         Op::Contains => format!("array_has({column},{})", literal(element, value)?),
         Op::NotContains => format!("NOT array_has({column},{})", literal(element, value)?),
-        Op::ContainsAny => format!("array_has_any({column},[{}])", literals(element, value)?),
-        Op::ContainsAll => format!("array_has_all({column},[{}])", literals(element, value)?),
-        Op::ContainsNone => format!(
-            "NOT array_has_any({column},[{}])",
-            literals(element, value)?
-        ),
+        Op::ContainsAny | Op::ContainsNone => {
+            let mut values = literals(element, value)?;
+            if values.iter().any(is_zero) {
+                values.extend(["0.0".into(), "-0.0".into()]);
+            }
+            let negation = if op == Op::ContainsNone { "NOT " } else { "" };
+            format!("{negation}array_has_any({column},[{}])", values.join(","))
+        }
+        Op::ContainsAll => {
+            let (zeros, values): (Vec<_>, Vec<_>) =
+                literals(element, value)?.into_iter().partition(is_zero);
+            let mut tests = Vec::new();
+            if !zeros.is_empty() {
+                tests.push(format!("array_has({column},0.0)"));
+            }
+            if !values.is_empty() {
+                tests.push(format!("array_has_all({column},[{}])", values.join(",")));
+            }
+            format!("({})", tests.join(" AND "))
+        }
         _ => return Err(InvalidArgument),
     })
 }
 
-/// The values of `in` and `not_in`: one or more literals of `kind`.
-fn literals(kind: AttributeType, values: &Value) -> Result<String> {
+/// Whether a literal is a zero of a `float`, whose sign decides nothing:
+/// `array_has` takes the two for one value, `array_has_any` and `array_has_all`
+/// do not (see `lance_pin`).
+fn is_zero(literal: &String) -> bool {
+    literal == "0.0" || literal == "-0.0"
+}
+
+/// The values of a test of several: one or more literals of `kind`.
+fn literals(kind: AttributeType, values: &Value) -> Result<Vec<String>> {
     let values = values.as_array().ok_or(InvalidArgument)?;
     if values.is_empty() {
         return Err(InvalidArgument);
     }
-    Ok(values
-        .iter()
-        .map(|value| literal(kind, value))
-        .collect::<Result<Vec<_>>>()?
-        .join(","))
+    values.iter().map(|value| literal(kind, value)).collect()
 }
 
 fn literal(kind: AttributeType, value: &Value) -> Result<String> {
