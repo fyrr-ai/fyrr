@@ -1095,10 +1095,7 @@ async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
             .await,
         (200, json!({"upserted": 5, "deleted": 0}))
     );
-    let reader = Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = Reader::start_http(&config, &root).await;
     (root, writer, reader)
 }
 
@@ -1121,19 +1118,10 @@ async fn phrase_search(reader: &Reader, mut arguments: Value) -> Result<Vec<Stri
             .unwrap()
             .to_owned()),
     };
-    let response = reader
-        .client
-        .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
-        .bearer_auth(key)
-        .json(&arguments)
-        .send()
-        .await
-        .unwrap();
-    let ok = response.status() == 200;
-    let answer: Value = response.json().await.unwrap();
-    let query = match ok {
-        true => Ok(roots(&answer)),
-        false => Err(answer["error"].as_str().unwrap().to_owned()),
+    let (status, answer) = reader.post(key, "dense-fixture/query", &arguments).await;
+    let query = match status {
+        200 => Ok(roots(&answer)),
+        _ => Err(answer["error"].as_str().unwrap().to_owned()),
     };
     assert_eq!(mcp, query, "{arguments}");
     mcp.map(|mut roots| {
@@ -1248,27 +1236,15 @@ async fn tools_aggregate_counts_as_the_json_route_does_on_storage() {
             .unwrap();
         assert!(output.status.success(), "{}", report(&output));
     }
-    let reader = Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = Reader::start_http(&config, &root).await;
     // The groups `/mcp` answers `key`, after asserting that the JSON route answers the same.
     let groups = async |key: usize, arguments: Value| -> Value {
         let token = secret(key);
         let mcp = body(reader.call(&token, 1, "aggregate", arguments.clone()).await);
-        let response = reader
-            .client
-            .post(format!(
-                "{}/v1/namespaces/dense-fixture/aggregate",
-                reader.base
-            ))
-            .bearer_auth(&token)
-            .json(&arguments)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200, "{arguments}");
-        let json: Value = response.json().await.unwrap();
+        let (status, json) = reader
+            .post(&token, "dense-fixture/aggregate", &arguments)
+            .await;
+        assert_eq!(status, 200, "{arguments}");
         assert_eq!(mcp["groups"], json["groups"], "{arguments}");
         mcp["groups"].clone()
     };

@@ -388,26 +388,11 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
             .await,
         (200, json!({"upserted": 5, "deleted": 0}))
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let ask = async |reader: &super::http_mcp::Reader, body: Value| -> (u16, Value) {
-        let response = reader
-            .client
-            .post(format!(
-                "{}/v1/namespaces/dense-fixture/aggregate",
-                reader.base
-            ))
-            .bearer_auth(secret(READ_KEY))
-            .json(&body)
-            .send()
+        reader
+            .post(secret(READ_KEY), "dense-fixture/aggregate", &body)
             .await
-            .unwrap();
-        (
-            response.status().as_u16(),
-            response.json::<Value>().await.unwrap(),
-        )
     };
     let groups = |answer: (u16, Value)| -> Value {
         assert_eq!(answer.0, 200, "{}", answer.1);
@@ -541,10 +526,7 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
         text.replace("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1"),
     )
     .unwrap();
-    let narrow = super::http_mcp::Reader::start_appended(&bounded, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let narrow = super::http_mcp::Reader::start_http(&bounded, &root).await;
     let refused = narrow
         .client
         .post(format!(
@@ -595,26 +577,11 @@ async fn identity_write_api_reports_recall_to_an_admin_key_on_storage() {
             .await,
         (200, json!({"upserted": 5, "deleted": 0}))
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let ask = async |key: usize, body: Value| -> (u16, Value) {
-        let response = reader
-            .client
-            .post(format!(
-                "{}/v1/namespaces/dense-fixture/recall",
-                reader.base
-            ))
-            .bearer_auth(secret(key))
-            .json(&body)
-            .send()
+        reader
+            .post(secret(key), "dense-fixture/recall", &body)
             .await
-            .unwrap();
-        (
-            response.status().as_u16(),
-            response.json::<Value>().await.unwrap(),
-        )
     };
 
     // Only a key with both the `admin` and the `read` role may ask: one that
@@ -846,10 +813,7 @@ async fn identity_write_api_takes_the_two_zeros_of_an_array_for_one_on_storage()
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
     let zeros = ["both", "minus", "minus_one", "plus", "plus_one"];
     let ones = ["minus_one", "plus_one"];
     let held: Vec<&str> = zeros.iter().copied().chain(["one"]).collect();
@@ -876,17 +840,10 @@ async fn identity_write_api_takes_the_two_zeros_of_an_array_for_one_on_storage()
                         .filter(|id| expected.contains(&id.as_str()) != negated)
                         .collect();
                     expected.sort();
-                    let response = reader
-                        .client
-                        .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
-                        .bearer_auth(secret(READ_KEY))
-                        .json(&json!({"order": "updated_at", "output": "metadata",
-                                      "filter": filter.clone()}))
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(response.status().as_u16(), 200);
-                    let answer: Value = response.json().await.unwrap();
+                    let body = json!({"order": "updated_at", "output": "metadata",
+                                      "filter": filter.clone()});
+                    let (status, answer) = super::write_api_query::ask(&reader, body).await;
+                    assert_eq!(status, 200);
                     let mut found: Vec<String> = answer["hits"]
                         .as_array()
                         .unwrap()
@@ -1196,23 +1153,13 @@ async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_
 
     // The HTTP query returns every type as its JSON form: `uint` a number,
     // a UUID its digits, `bytes` base64 and an array an array.
-    let mut reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
-    let response = reader
-        .client
-        .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
-        .bearer_auth(secret(READ_KEY))
-        .json(&json!({
-            "query": "alpha", "output": "metadata", "limit": 20,
-            "fields": {"exclude": []},
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 200);
-    let answer: Value = response.json().await.unwrap();
+    let mut reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let body = json!({
+        "query": "alpha", "output": "metadata", "limit": 20,
+        "fields": {"exclude": []},
+    });
+    let (status, answer) = super::write_api_query::ask(&reader, body).await;
+    assert_eq!(status, 200);
     let attributes = |id: &str| {
         answer["hits"]
             .as_array()
@@ -1288,24 +1235,8 @@ async fn identity_write_api_returns_the_attributes_vectors_and_scores_a_query_as
             .await,
         (200, json!({"upserted": 4, "deleted": 0}))
     );
-    let mut reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
-    let ask = async |body: Value| -> (u16, Value) {
-        let response = reader
-            .client
-            .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
-            .bearer_auth(secret(READ_KEY))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        (
-            response.status().as_u16(),
-            response.json::<Value>().await.unwrap(),
-        )
-    };
+    let mut reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let ask = async |body: Value| super::write_api_query::ask(&reader, body).await;
     let search = |fields: Value| json!({"query": "alpha", "vector": vector(0, 1024), "output": "metadata", "fields": fields});
     let hits = |answer: (u16, Value)| -> Vec<Value> {
         assert_eq!(answer.0, 200, "{}", answer.1);
@@ -2023,10 +1954,7 @@ async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
     let before = super::coordination::publication(&config).await.1;
     // A reader of its own for each request serves the head of then.
     let contains = async |attribute: &str, all: &str| {
-        let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
-            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-        })
-        .await;
+        let reader = super::http_mcp::Reader::start_http(&config, &root).await;
         let body = json!({"query": "alpha", "output": "metadata",
             "contains": [{"attribute": attribute, "all": all}]});
         let mut answer = super::write_api_query::ask(&reader, body).await;

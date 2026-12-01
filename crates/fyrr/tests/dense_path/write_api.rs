@@ -4128,10 +4128,7 @@ async fn identity_write_api_records_the_index_files_that_storage_lists_on_storag
         assert_eq!(success(config, &["writer", "verify"])["verified"], true);
         let found = hits(config, "bare");
         assert!(found.contains(&"r8".to_owned()), "{found:?}");
-        let reader = super::http_mcp::Reader::start_appended(config, &root, |address, base| {
-            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-        })
-        .await;
+        let reader = super::http_mcp::Reader::start_http(config, &root).await;
         let url = format!("{}/v1/namespaces/dense-fixture", reader.base);
         let answer = reader.client.get(url).bearer_auth(secret(ADMIN_KEY)).send();
         let answer: Value = answer.await.unwrap().json().await.unwrap();

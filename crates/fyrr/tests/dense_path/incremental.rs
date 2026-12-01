@@ -230,10 +230,7 @@ async fn incremental_connector_title_has_a_full_text_index_on_storage() {
         .output()
         .unwrap();
     assert!(keys.status.success(), "{keys:?}");
-    let mut reader = super::http_mcp::Reader::start_appended(&worker, &root, |address, base| {
-        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-    })
-    .await;
+    let mut reader = super::http_mcp::Reader::start_http(&worker, &root).await;
     let response = reader
         .client
         .post(format!("{}/v1/namespaces/title-fixture/query", reader.base))

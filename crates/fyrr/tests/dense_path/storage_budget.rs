@@ -459,11 +459,7 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     let observed_config = root.join("observed.toml");
     std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
     let started = std::time::Instant::now();
-    let mut reader =
-        super::http_mcp::Reader::start_appended(&observed_config, &root, |address, base| {
-            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-        })
-        .await;
+    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
     // Requests that carry a key nobody published read no keys.
     let secret = format!("fyrr_key_{:064}", 7);
     for _ in 0..20 {
@@ -638,11 +634,7 @@ async fn a_namespace_report_reads_at_most_the_head_and_one_manifest() {
     let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
     let observed_config = root.join("observed.toml");
     std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
-    let mut reader =
-        super::http_mcp::Reader::start_appended(&observed_config, &root, |address, base| {
-            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-        })
-        .await;
+    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
     let ask = || {
         reader
             .client
@@ -723,11 +715,7 @@ async fn warming_fills_the_vector_index_files_before_the_others() {
     let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let observed_config = root.join("observed.toml");
     std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
-    let mut reader =
-        super::http_mcp::Reader::start_appended(&observed_config, &root, |address, base| {
-            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-        })
-        .await;
+    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
     seen.settle();
     let files = files.lock().unwrap().clone();
     let last = files
@@ -789,11 +777,7 @@ async fn listing_namespaces_is_one_delimited_listing() {
     let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
     let observed_config = root.join("observed.toml");
     std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
-    let mut reader =
-        super::http_mcp::Reader::start_appended(&observed_config, &root, |address, base| {
-            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-        })
-        .await;
+    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
     let ask = || {
         reader
             .client
@@ -893,11 +877,7 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
     let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let observed_config = root.join("observed.toml");
     std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
-    let mut reader =
-        super::http_mcp::Reader::start_appended(&observed_config, &root, |address, base| {
-            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-        })
-        .await;
+    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
     let ask = |consistency: Option<&str>| {
         let mut body = json!({"query":"ledger"});
         if let Some(level) = consistency {
@@ -1970,11 +1950,7 @@ async fn a_count_and_a_listing_read_no_vector_index() {
     let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
     let observed_config = root.join("observed.toml");
     std::fs::write(&observed_config, text.replace(&endpoint, &observed)).unwrap();
-    let mut reader =
-        super::http_mcp::Reader::start_appended(&observed_config, &root, |address, base| {
-            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-        })
-        .await;
+    let mut reader = super::http_mcp::Reader::start_http(&observed_config, &root).await;
     seen.settle();
     let count = json!([{"op": "count"}]);
     let filter = json!({"field": "n", "op": "lt", "value": 10});
