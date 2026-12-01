@@ -37,11 +37,32 @@ fn a_place_is_made_by_closing_an_idle_namespace_only() {
 #[test]
 fn an_idle_namespace_is_closed_but_for_the_one_that_asks() {
     let mut open = Open::<u8>::new();
-    place(&mut open, "a", true, 3).unwrap();
-    place(&mut open, "b", true, 3).unwrap();
+    for name in ["a", "b"] {
+        let cell = place(&mut open, name, true, 3).unwrap().unwrap();
+        assert!(cell.set(Arc::new(1)).is_ok());
+    }
     assert_eq!(close_idle(&mut open, Some("a")).as_deref(), Some("b"));
     assert_eq!(close_idle(&mut open, Some("a")), None);
     assert_eq!(close_idle(&mut open, None).as_deref(), Some("a"));
+}
+
+/// A failed open holds no memory and no mirror, so closing it frees neither:
+/// the idle namespace after it is closed. It only takes a place, and gives
+/// that up before a namespace that is open does.
+#[test]
+fn a_failed_open_is_not_an_idle_namespace() {
+    let mut open = Open::<u8>::new();
+    place(&mut open, "failed", true, 2).unwrap();
+    assert_eq!(close_idle(&mut open, None), None);
+    let served = place(&mut open, "served", true, 2).unwrap().unwrap();
+    assert!(served.set(Arc::new(1)).is_ok());
+    drop(served);
+    place(&mut open, "failed", false, 2).unwrap();
+    assert_eq!(names(&open), ["served", "failed"]);
+    place(&mut open, "next", true, 2).unwrap();
+    assert_eq!(names(&open), ["served", "next"]);
+    place(&mut open, "served", false, 2).unwrap();
+    assert_eq!(close_idle(&mut open, None).as_deref(), Some("served"));
 }
 
 #[test]
