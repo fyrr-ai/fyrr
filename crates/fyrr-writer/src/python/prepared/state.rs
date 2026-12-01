@@ -258,19 +258,13 @@ impl Preparation<'_> {
             if envelope.namespace != self.config.namespace.name {
                 return Err(WriterError::EnvelopeNamespaceInvalid);
             }
-            let bytes = match &envelope.payload {
-                EnvelopePayload::Content(payload) => content_bytes_of(payload),
-                _ => 0,
-            };
-            if envelope.source_id == self.source.id && envelope.kind == SyncKind::Content {
-                own_content.push((path, envelope.envelope_id, envelope.previous, bytes));
+            if envelope.source_id != self.source.id {
                 continue;
             }
-            if envelope.kind == SyncKind::Content {
-                content_count += 1;
-                content_bytes += bytes;
-            }
-            if envelope.source_id == self.source.id && envelope.kind != SyncKind::Members {
+            if let EnvelopePayload::Content(payload) = &envelope.payload {
+                let bytes = content_bytes_of(payload);
+                own_content.push((path, envelope.envelope_id, envelope.previous, bytes));
+            } else if envelope.kind != SyncKind::Members {
                 source_pending = true;
             }
         }

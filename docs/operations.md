@@ -315,7 +315,8 @@ document; a broken permissions chain
 holds its permissions, content and listings, so no revocation is skipped; a
 broken members chain, while a members envelope of it waits or one does not parse,
 holds everything of its source, so nothing is published past a removal. The
-other sources go on.
+other sources go on: the content that waits counts toward the bound of its own source
+only (`content_backpressure`, [writer.commit](reader-writer.md#writercommit)).
 `fyrr writer status` lists it in `blocked_sources`, and the committer logs
 `telemetry chain=blocked source=SOURCE_ID kind=KIND`. `fyrr writer status`
 also lists a source that the configuration does not list when a chain of it
@@ -524,7 +525,11 @@ Without an export, `--delete-data NAME` with the namespace name does the same.
 Deletion cannot be undone. Run at most one `namespace create` or `delete` for a
 namespace at a time; concurrent administration commands are not supported.
 Stop every writer of the namespace first: the
-command waits one minute for leases to expire, twice. It removes
+command waits one minute for leases to expire, twice. A `DELETE` request of
+`fyrr writer maintain` that outlives both waits, and that storage carries out only after
+the namespace was created again, can delete a new object with the same key, as
+generations and epochs start at 1 again; the writer then fails with
+`storage_unavailable`. The command removes
 current objects only, so a versioned S3 bucket needs a lifecycle rule for
 noncurrent versions. If it stops part way, run the same command again
 ([CLI](cli.md)).

@@ -920,6 +920,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A content sync counts only the content of its own source toward the 1,000 envelopes or
+  16 GiB that may wait (`content_backpressure`). A source whose content waits, as while
+  its rejected permissions read is not replaced, stopped the content syncs of all.
 - A listing with `rerank` is `400 invalid_argument`, as one with `boosts` or `caps` is,
   unless it sets `enabled` to `false`. The reranker was ignored.
 - `contains_any`, `contains_all` and `contains_none` take `-0.0` and `0.0` of an array
