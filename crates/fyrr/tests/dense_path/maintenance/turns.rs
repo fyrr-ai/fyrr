@@ -67,6 +67,12 @@ impl Fixture {
         (guard, writer)
     }
 
+    fn configure(&self, from: &str, to: &str) {
+        let text = std::fs::read_to_string(&self.config).unwrap();
+        assert!(text.contains(from));
+        std::fs::write(&self.config, text.replace(from, to)).unwrap();
+    }
+
     /// The publication of `sequence`, however many came after it.
     async fn publication(&self, sequence: u64) -> ContentManifest {
         let mut history = history(&self.config).await;
@@ -260,12 +266,13 @@ impl Watch {
     }
 }
 
-/// A write to the namespace in maintenance is the publication after the step that it found, and
-/// the run goes on to its end after it.
+/// A write to the namespace in maintenance is the publication after the step that it found, also
+/// when the timer fired meanwhile, and the run goes on to its end after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_a_write_to_its_namespace_pass_after_one_step_on_storage() {
     let fixture = Fixture::new().await;
+    fixture.configure("coalescing_timer='10m'", "coalescing_timer='2s'");
     let first = fixture.pending;
     let watch = Watch::new(first);
     let (_guard, writer) = fixture.serve(&watch).await;
@@ -275,6 +282,7 @@ async fn maintenance_lets_a_write_to_its_namespace_pass_after_one_step_on_storag
     let body = row("w1");
     let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, NAMESPACE, &body), async {
         enqueued(&writer, &fixture.config, data, 1).await;
+        tokio::time::sleep(Duration::from_millis(2100)).await;
         watch.go();
     });
     assert_eq!(answer.0, 200, "{}", answer.1);
@@ -351,7 +359,7 @@ fn data_files(namespace: &Path) -> usize {
 }
 
 /// A write that adds an attribute takes the lease in its request, for which it waits 5 seconds:
-/// it gets it after the step that it found. The steps after that one would take 6 seconds each.
+/// it gets it after the step that it found. The steps after that one would take 20 seconds each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_a_write_that_adds_an_attribute_pass_after_one_step_on_storage() {
@@ -366,7 +374,7 @@ async fn maintenance_lets_a_write_that_adds_an_attribute_pass_after_one_step_on_
         while request.contains("/_indices/")
             && watch.served(NAMESPACE) > first
             && !changed.load(Ordering::SeqCst)
-            && began.elapsed() < Duration::from_secs(6)
+            && began.elapsed() < Duration::from_secs(20)
         {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -539,30 +547,52 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
 }
 
 /// A run whose version cleanup left something behind, here for the limit of what it deletes at
-/// once, is not complete: its completion would put the rest off by a day.
+/// once, is not complete: its next turns go on until nothing is left.
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_that_left_versions_behind_is_not_complete_on_storage() {
+    let fixture = Fixture::new().await;
+    success(&fixture.config, &["writer", "maintain"]);
+    let completed = publication(&fixture.config).await.1;
+    fyrr_core::clock::advance(Duration::from_secs(2 * 24 * 3600)).unwrap();
+    let text = std::fs::read_to_string(&fixture.config).unwrap();
+    let limited = format!("# fyrr-test-group-rows = 3\n{text}");
+    std::fs::write(&fixture.config, limited).unwrap();
+    let done = success(&fixture.config, &["writer", "maintain"]);
+    assert!(done["deleted_files"].as_u64().unwrap() > 3, "{done}");
+    let whole = publication(&fixture.config).await.1;
+    assert!(whole.maintenance_completed_at > completed.maintenance_completed_at);
+    std::fs::write(&fixture.config, text).unwrap();
+    let again = success(&fixture.config, &["writer", "maintain"]);
+    assert_eq!(again["deleted_files"], 0, "nothing is left: {again}");
+    fixture.intact(&[]).await;
+}
+
+/// The same of a namespace that is not the configured one, and that is not written again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_of_another_namespace_goes_on_until_its_cleanup_is_complete_on_storage() {
     let fixture = Fixture::new().await;
     success(&fixture.config, &["writer", "maintain"]);
     let completed = publication(&fixture.config)
         .await
         .1
         .maintenance_completed_at;
-    assert!(completed.is_some());
     fyrr_core::clock::advance(Duration::from_secs(2 * 24 * 3600)).unwrap();
     let text = std::fs::read_to_string(&fixture.config).unwrap();
-    let limited = format!("# fyrr-test-group-rows = 3\n{text}");
-    std::fs::write(&fixture.config, limited).unwrap();
-    let done = success(&fixture.config, &["writer", "maintain"]);
-    assert_eq!(done["deleted_files"], 3, "{done}");
-    let incomplete = publication(&fixture.config).await.1;
-    assert_eq!(incomplete.maintenance_completed_at, completed);
-    std::fs::write(&fixture.config, text).unwrap();
-    success(&fixture.config, &["writer", "maintain"]);
-    let whole = publication(&fixture.config).await.1;
-    assert!(whole.maintenance_completed_at > completed);
-    fixture.intact(&[]).await;
+    let primary = text
+        .replace(NAMESPACE, "shop-primary")
+        .replace("coalescing_timer='10m'", "coalescing_timer='1s'");
+    let other = fixture.config.with_file_name("primary.toml");
+    std::fs::write(&other, format!("# fyrr-test-group-rows = 3\n{primary}")).unwrap();
+    success(&other, &["writer", "namespace", "create"]);
+    let writer = Writer::start(&other, &fixture.root, fixture.address).await;
+    post(&writer, &row("last-write")).await;
+    fixture.logged("writer_service event=maintained", 1).await;
+    let maintained = publication(&fixture.config).await.1;
+    assert!(maintained.maintenance_completed_at > completed);
+    drop(writer);
+    fixture.intact(&["last-write"]).await;
 }
 
 /// A namespace whose run has given the lease up to the write `w1`, and waits to go on: until
@@ -710,4 +740,177 @@ async fn maintenance_of_a_namespace_created_again_between_two_turns_starts_over_
         command(&fixture.config, &["writer", "verify"])["verified"],
         true
     );
+}
+
+/// Of two writes that wait behind a merge of a crowded index, and that do not fit one group, the
+/// second does not wait behind another merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_lets_every_write_that_waited_pass_before_the_next_step_on_storage() {
+    let fixture = Fixture::new().await;
+    let text = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        format!("{text}\n[writer.serve]\nmaintenance=false\n"),
+    )
+    .unwrap();
+    let writer = Writer::start(&fixture.config, &fixture.root, fixture.address).await;
+    for n in 0..65 {
+        post(&writer, &row(&format!("seed-{n}"))).await;
+    }
+    drop(writer);
+    std::fs::write(
+        &fixture.config,
+        format!("# fyrr-test-group-rows = 1\n{text}"),
+    )
+    .unwrap();
+    let first = publication(&fixture.config).await.1.sequence + 1;
+    let watch = Watch::new(first);
+    let (_guard, writer) = fixture.serve(&watch).await;
+    post(&writer, &row("w0")).await;
+    watch.held().await;
+    let data = objects(&fixture.config, "dataset.lance/data").len();
+    let (one, two) = (row("w1"), row("w2"));
+    tokio::join!(post(&writer, &one), post(&writer, &two), async {
+        enqueued(&writer, &fixture.config, data, 2).await;
+        watch.go();
+    });
+    let rows = async |sequence| fixture.publication(sequence).await.stats.rows;
+    let written = rows(first).await;
+    assert_eq!(rows(first + 1).await, written, "the step");
+    assert_eq!(rows(first + 2).await, written + 1);
+    assert_eq!(rows(first + 3).await, written + 2);
+}
+
+/// A namespace that was never maintained is due since its first publication, whichever process
+/// finds it: one of two days is late at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_never_done_is_late_by_the_first_publication_on_storage() {
+    let fixture = Fixture::new().await;
+    fyrr_core::clock::advance(Duration::from_secs(49 * 3600)).unwrap();
+    fixture.configure("coalescing_timer='10m'", "coalescing_timer='2h'");
+    let first = fixture.pending;
+    let watch = Watch::new(first);
+    let (_guard, writer) = fixture.serve(&watch).await;
+    post(&writer, &row("w0")).await;
+    watch.held().await;
+    let data = objects(&fixture.config, "dataset.lance/data").len();
+    let body = row("w1");
+    tokio::join!(post(&writer, &body), async {
+        enqueued(&writer, &fixture.config, data, 1).await;
+        watch.go();
+    });
+    let rows = async |sequence| fixture.publication(sequence).await.stats.rows;
+    // Two steps at least before the write.
+    assert_eq!(rows(first + 1).await, rows(first).await);
+    assert_eq!(rows(first + 2).await, rows(first).await);
+}
+
+/// A read of the history that does not come back ends with the time of a step, and the write that
+/// waits is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_lets_a_write_pass_while_it_reads_the_history_on_storage() {
+    let fixture = Fixture::new().await;
+    let old = history(&fixture.config).await[1].publication_id.clone();
+    fixture.configure(
+        "[writer.serve.admin]",
+        "[writer.maintenance]\nstep_max_duration='1s'\n[writer.serve.admin]",
+    );
+    let (held, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let hook: BoundaryHook = {
+        let (held, go) = (held.clone(), go.clone());
+        Arc::new(move |request, _, after| {
+            if !after
+                && request.starts_with("GET ")
+                && request.contains(&old)
+                && !held.swap(true, Ordering::SeqCst)
+            {
+                until(&go);
+            }
+            false
+        })
+    };
+    let (endpoint, mut guard) = proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    guard.resume = go.clone();
+    let proxied = proxied(&fixture.config, &endpoint);
+    let writer = Writer::start(&proxied, &fixture.root, fixture.address).await;
+    post(&writer, &row("w0")).await;
+    reached(&held).await;
+    let body = row("w1");
+    let write = tokio::time::timeout(LIMIT / 2, post(&writer, &body)).await;
+    go.store(true, Ordering::SeqCst);
+    write.expect("the write waits for the read");
+}
+
+/// Clients of two namespaces that never pause: each namespace is bounded by its own round, and by
+/// a round of both for each step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_bounds_two_busy_namespaces_on_storage() {
+    let fixture = Fixture::new().await;
+    let writer = Writer::start(&fixture.config, &fixture.root, fixture.address).await;
+    let other = fixture.config.with_file_name("shop-b.toml");
+    let text = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(&other, text.replace(NAMESPACE, "shop-b")).unwrap();
+    post(&writer, &row("seed")).await;
+    let seeded = writer.post(WRITE_KEY, "shop-b", &row("seed")).await;
+    assert_eq!(seeded.0, 200);
+    fixture.completed().await;
+    fixture.logged("writer_service event=maintained", 2).await;
+    let configs = [&fixture.config, &other];
+    let mut starts = Vec::new();
+    for config in configs {
+        starts.push(publication(config).await.1.sequence);
+    }
+    let lanes = (0..6).map(|lane| {
+        let writer = &writer;
+        async move {
+            let name = if lane % 2 == 0 { NAMESPACE } else { "shop-b" };
+            for n in 0..150 {
+                let body = row(&format!("lane{lane}-{n}"));
+                let (status, answer) = writer.post(WRITE_KEY, name, &body).await;
+                assert_eq!(status, 200, "{answer}");
+            }
+        }
+    });
+    futures::future::join_all(lanes).await;
+    drop(writer);
+    for (config, first) in configs.into_iter().zip(starts) {
+        let (mut most_segments, mut most_fragments, mut indexes) = (0, 0, 0);
+        // The publications under one lease, of a round or a turn.
+        let mut rounds = std::collections::BTreeMap::<u64, usize>::new();
+        let history = history(config).await;
+        for manifest in history.iter().filter(|m| m.sequence > first) {
+            let mut segments = std::collections::BTreeMap::<_, usize>::new();
+            for index in &manifest.indexes {
+                *segments.entry(&index.name).or_default() += 1;
+            }
+            let files = manifest.files.iter();
+            let data = files.filter(|file| file.path.starts_with("data/")).count();
+            *rounds.entry(manifest.lineage.epoch).or_default() += 1;
+            indexes = indexes.max(segments.len());
+            most_segments = most_segments.max(segments.into_values().max().unwrap());
+            most_fragments = most_fragments.max(data);
+        }
+        let round = rounds.into_values().max().unwrap();
+        let steps = configs.len() * (indexes + 1);
+        assert!(
+            most_segments <= 64 + round + steps,
+            "{most_segments} segments, {round}"
+        );
+        // A publication holds a fragment of each client at most.
+        assert!(
+            most_fragments <= 3 * (64 + round + steps),
+            "{most_fragments} fragments, {round}"
+        );
+    }
 }

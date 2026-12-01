@@ -314,9 +314,9 @@ pub(crate) fn crowded_pair_rows(mut segments: Vec<(u32, u64)>) -> Option<u64> {
 #[derive(Debug, Default)]
 pub(crate) struct Due {
     /// A step is due at once: a crowded index, or an attribute index to build.
-    step: bool,
+    pub(crate) step: bool,
     /// A run is due since then, once no write waits.
-    run: Option<chrono::DateTime<Utc>>,
+    pub(crate) run: Option<chrono::DateTime<Utc>>,
 }
 impl Due {
     pub(crate) fn any(&self) -> bool {
@@ -360,7 +360,7 @@ pub(crate) fn due(config: &Config, manifest: &ContentManifest) -> Due {
             Some(age) if age >= VERSION_GRACE && deletions => Some(now),
             _ => None,
         },
-        None => Some(now),
+        None => Some(manifest.stats.first_published_at),
     };
     Due {
         step: crowded || lacks_index(config, manifest),
@@ -515,13 +515,17 @@ pub(crate) struct Run {
     incarnation: String,
     /// A step is due at once.
     step: bool,
-    /// A crowded index was merged: the next step joins neighbors, which its merge made possible.
+    /// A crowded index was merged: the next steps join neighbors, which its merge made possible,
+    /// of the fragments there are then.
     join: bool,
+    joins: Option<u64>,
     /// Since when the run is due.
     since: Option<chrono::DateTime<Utc>>,
+    /// It read the history to its end, or as far as this manifest.
     verified: bool,
-    /// The newest fragment that it rewrites for its deletions. What is deleted of a later one waits
-    /// for the next run, so that this one ends however much is written.
+    history: Option<String>,
+    /// The newest fragment that it compacts. A later one waits for the next run, so that this one
+    /// ends however much is written.
     newest: Option<u64>,
     /// A wide compaction step ran out of time.
     narrow: bool,
@@ -576,12 +580,24 @@ impl Boundaries<'_> {
         self.ends()
     }
 
-    /// What waits in another process cannot be seen: `TURN` stands in for it.
     fn ends(&mut self) -> bool {
-        let held = self.began.elapsed();
-        self.steps > 0
-            && (self.one_step || held >= self.first && (held >= commit::TURN || (self.waits)()))
+        self.steps > 0 && (self.one_step || self.waited_for())
     }
+
+    /// What waits in another process cannot be seen: `TURN` stands in for it.
+    fn waited_for(&mut self) -> bool {
+        let held = self.began.elapsed();
+        held >= self.first && (held >= commit::TURN || (self.waits)())
+    }
+}
+
+/// How a turn left its run.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Outcome {
+    GoesOn,
+    /// At its end, with a version cleanup that left something and got no further.
+    Ended,
+    Completed,
 }
 
 /// `fyrr writer maintain`: the turns of one run, with a gap between them for a process that
@@ -590,8 +606,8 @@ pub async fn maintain(config: &Config) -> Result<serde_json::Value> {
     let mut run = Run::default();
     loop {
         match turn(config, &mut run, false, &mut || false).await {
-            Ok(true) => break,
-            Ok(false) => {}
+            Ok(Outcome::GoesOn) => {}
+            Ok(Outcome::Ended | Outcome::Completed) => break,
             Err(WriterError::CommitterBusy) if !run.incarnation.is_empty() => {}
             Err(error) => return Err(error),
         }
@@ -604,18 +620,25 @@ pub async fn maintain(config: &Config) -> Result<serde_json::Value> {
 
 /// The next turn of `run`, under one lease: steps until the run is over, or until a write waits,
 /// also one of another process. With `one_step`, for a turn between two publications, only the
-/// next one of those that keep the namespace bounded. Returns whether the run is over.
+/// next one of those that keep the namespace bounded.
 pub(crate) async fn turn(
     config: &Config,
     run: &mut Run,
     one_step: bool,
     waits: &mut dyn FnMut() -> bool,
-) -> Result<bool> {
+) -> Result<Outcome> {
     crate::lease::LeaseGuard::with(config, |lease| {
         let run = &mut *run;
         async move {
+            let began = tokio::time::Instant::now();
+            let head = lease.head().await?;
+            // A namespace that was deleted and created again meanwhile starts over.
+            if !run.incarnation.is_empty() && run.incarnation != head.incarnation {
+                *run = Run::default();
+            }
+            run.incarnation.clone_from(&head.incarnation);
             let mut turn = Boundaries {
-                began: tokio::time::Instant::now(),
+                began,
                 first: match run.overdue() {
                     true => config.writer.maintenance.step_max_duration.as_duration(),
                     false => std::time::Duration::ZERO,
@@ -624,12 +647,6 @@ pub(crate) async fn turn(
                 steps: 0,
                 waits,
             };
-            let head = lease.head().await?;
-            // A namespace that was deleted and created again meanwhile starts over.
-            if !run.incarnation.is_empty() && run.incarnation != head.incarnation {
-                *run = Run::default();
-            }
-            run.incarnation.clone_from(&head.incarnation);
             run.step = false;
             // The settings may have changed since the turn before.
             let (store, root) = namespace_store(config)?;
@@ -673,12 +690,14 @@ async fn turn_held(
     run: &mut Run,
     turn: &mut Boundaries<'_>,
     drained: &mut commit::Drained,
-) -> Result<bool> {
+) -> Result<Outcome> {
     let began = lease.head().await?;
     if !turn.one_step && !run.verified {
         // Before anything is recovered or deleted.
-        verify_history(config, &began).await?;
-        run.verified = true;
+        run.verified = verify_history(config, &began, run, turn).await?;
+        if !run.verified {
+            return Ok(Outcome::GoesOn);
+        }
     }
     // Recover the previous command's private suffix and reconcile configuration
     // once. Quiet native boundaries need only fresh authorization discovery.
@@ -688,7 +707,7 @@ async fn turn_held(
     if let Some(manifest) = manifest.as_ref().filter(|m| lacks_index(config, m)) {
         build_indexes(config, lease, head, manifest).await?;
         if turn.step() {
-            return Ok(false);
+            return Ok(Outcome::GoesOn);
         }
     }
     while let Some(name) = manifest.as_ref().and_then(|m| crowded(config, run, m)) {
@@ -698,28 +717,44 @@ async fn turn_held(
             None => drop(run.skipped.insert(name)),
         }
         if turn.step() {
-            return Ok(false);
+            return Ok(Outcome::GoesOn);
         }
         let head = lease.head().await?;
         manifest = commit::previous_manifest(store.as_ref(), &root, &head).await?;
     }
     if turn.one_step {
-        if std::mem::take(&mut run.join) {
+        if run.join {
             let head = boundary(config, lease, drained).await?;
             let dataset = pinned(config, &head).await?;
-            let step = compact_step(config, lease, dataset, head, None, INDEX_SEGMENT_LIMIT);
-            match within_step(config, Box::pin(step)).await {
-                Ok(joined) => run.compaction_steps += u64::from(joined),
+            let newest = *run.joins.get_or_insert(newest_fragment(&dataset));
+            let old = |id| id <= newest;
+            let step = compact_step(
+                config,
+                lease,
+                dataset,
+                head,
+                &old,
+                false,
+                INDEX_SEGMENT_LIMIT,
+            );
+            run.join = match within_step(config, Box::pin(step)).await {
+                Ok(joined) => joined,
                 Err(WriterError::MaintenanceStepDeadline) => {
                     command_recover(config, lease, drained).await?;
+                    false
                 }
                 Err(error) => return Err(error),
+            };
+            if !run.join {
+                run.joins = None;
+                // An index that ran out of time is tried again when one is crowded the next time.
+                run.skipped.clear();
             }
-            // An index that ran out of time is tried again when one is crowded the next time.
-            run.skipped.clear();
         }
-        return Ok(false);
+        return Ok(Outcome::GoesOn);
     }
+    // What this turn writes is compacted, too: nothing else is written meanwhile.
+    let mut written = None;
     while !run.compacted {
         let head = boundary(config, lease, drained).await?;
         if head.content.is_none() {
@@ -728,29 +763,23 @@ async fn turn_held(
         let dataset = pinned(config, &head).await?;
         if within_step(config, purge_denied(config, lease, &head)).await? {
             if turn.step() {
-                return Ok(false);
+                return Ok(Outcome::GoesOn);
             }
             continue;
         }
-        let newest = *run
-            .newest
-            .get_or_insert(dataset.manifest().max_fragment_id().unwrap_or(0));
-        let deletions = deletions(&dataset, newest).next().is_some();
+        let newest = newest_fragment(&dataset);
+        let written = *written.get_or_insert(newest);
+        let newest = *run.newest.get_or_insert(newest);
+        let old = |id| id <= newest || id > written;
+        let deletions = deletions(&dataset, &old).next().is_some();
         // A run starts at little more than this many publications, so that one step joins them.
         let most = if run.narrow { 1 } else { INDEX_SEGMENT_LIMIT };
-        let step = Box::pin(compact_step(
-            config,
-            lease,
-            dataset,
-            head,
-            Some(newest),
-            most,
-        ));
+        let step = Box::pin(compact_step(config, lease, dataset, head, &old, true, most));
         match within_step(config, step).await {
             Ok(true) => run.compaction_steps += 1,
             Ok(false) => {
                 run.compacted = true;
-                run.join = false;
+                (run.join, run.joins) = (false, None);
                 break;
             }
             // A wide step that ran out of time: the run goes on with the smallest ones, so that it
@@ -764,12 +793,12 @@ async fn turn_held(
             Err(WriterError::MaintenanceStepDeadline) if !deletions => {
                 command_recover(config, lease, drained).await?;
                 run.compacted = true;
-                run.join = false;
+                (run.join, run.joins) = (false, None);
             }
             Err(error) => return Err(error),
         }
         if turn.step() {
-            return Ok(false);
+            return Ok(Outcome::GoesOn);
         }
     }
     // One index name per interruptible step: `vector_step` for a vector index, a merge of all
@@ -800,7 +829,7 @@ async fn turn_held(
                     if matches!(kind, "merge" | "copy") {
                         run.merged.insert(name);
                     }
-                    return Ok(false);
+                    return Ok(Outcome::GoesOn);
                 }
                 if kind == "skip"
                     || test_vector_steps().is_some_and(|most| run.vector_steps >= most)
@@ -812,7 +841,7 @@ async fn turn_held(
         }
     }
     if turn.ends() {
-        return Ok(false);
+        return Ok(Outcome::GoesOn);
     }
     // One retained set for both cleanups: a manifest goes only with the
     // version files that this set protects.
@@ -829,7 +858,8 @@ async fn turn_held(
         superseded_inputs(config, lease, &[&began, &head], &kept),
     )
     .await?;
-    let (deleted, waiting) = crate::envelopes::cleanup_held(config, lease).await?;
+    let (deleted, waiting) =
+        within_step(config, crate::envelopes::cleanup_held(config, lease)).await?;
     run.deleted_envelopes += deleted;
     let (removed, protected, unverified_protected, cleaned) = within_step(
         config,
@@ -842,7 +872,7 @@ async fn turn_held(
     run.deleted_files += local_staging::remove(config, lease, staging).await?;
     // The next turn finds little left of this, and goes on to the rest.
     if !std::mem::replace(&mut run.cleaned, true) && turn.step() {
-        return Ok(false);
+        return Ok(Outcome::GoesOn);
     }
     // A manifest is the proof that its version's files were removed: it goes
     // only once the version cleanup of this turn has left none behind.
@@ -853,13 +883,19 @@ async fn turn_held(
         let inputs = inputs.into_iter().filter(|key| !waiting.contains(key));
         run.deleted_files += delete_inputs(config, lease, drained, &head, inputs.collect()).await?;
     }
+    if !cleaned {
+        return Ok(match removed {
+            0 => Outcome::Ended,
+            _ => Outcome::GoesOn,
+        });
+    }
     let head = boundary(config, lease, drained).await?;
-    if cleaned && head.content.is_some() {
+    if head.content.is_some() {
         let dataset = pinned(config, &head).await?;
         let work = lineage(lease, &head);
         commit::publish(config, lease, &dataset, head, work, &[], false, true, None).await?;
     }
-    Ok(true)
+    Ok(Outcome::Completed)
 }
 
 /// The attribute indexes that were switched on appear with this publication,
@@ -970,13 +1006,17 @@ async fn merge_once(
     }
 }
 
-/// The fragments up to `newest` with deletions.
-fn deletions(
-    dataset: &Dataset,
-    newest: u64,
-) -> impl Iterator<Item = &lance::table::format::Fragment> {
+fn newest_fragment(dataset: &Dataset) -> u64 {
+    dataset.manifest().max_fragment_id().unwrap_or(0)
+}
+
+/// The `old` fragments with deletions.
+fn deletions<'a>(
+    dataset: &'a Dataset,
+    old: &'a (dyn Fn(u64) -> bool + Sync),
+) -> impl Iterator<Item = &'a lance::table::format::Fragment> {
     let fragments = dataset.manifest().fragments.iter();
-    fragments.filter(move |f| f.id <= newest && f.deletion_file.is_some())
+    fragments.filter(move |f| f.deletion_file.is_some() && old(f.id))
 }
 
 /// Merge the first group of the plan that packs the segments of an index into runs of at most
@@ -1486,17 +1526,34 @@ pub(crate) async fn retained(config: &Config, head: &ServingHead) -> Result<Vec<
 
 /// Walk the whole chain, so a manifest missing before the cut, or one of a newer
 /// minor, is found before anything is deleted: cleanup reads the served manifest only.
-pub(crate) async fn verify_history(config: &Config, head: &ServingHead) -> Result<()> {
+/// Whether it came to the end: the walk of a long chain goes on in the next turn.
+async fn verify_history(
+    config: &Config,
+    head: &ServingHead,
+    run: &mut Run,
+    turn: &mut Boundaries<'_>,
+) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
-    let mut chain = fyrr_reader::storage::manifest_chain(
-        store,
-        root,
-        head.content.as_ref().map(|p| p.manifest.clone()),
-    );
-    while let Some(manifest) = chain.try_next().await? {
-        crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
+    let first = head.content.as_ref().map(|p| p.manifest.clone());
+    let first = run.history.clone().or(first);
+    let mut chain = fyrr_reader::storage::manifest_chain(store, root, first);
+    let mut read = 0;
+    let walk = async {
+        while let Some(manifest) = chain.try_next().await? {
+            crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
+            run.history = Some(format!("publications/{}.json", manifest.publication_id));
+            read += 1;
+            // The first one is the last one of the turn before.
+            if read > 1 && turn.waited_for() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    match within_step(config, walk).await {
+        Err(WriterError::MaintenanceStepDeadline) if read > 1 => Ok(false),
+        walked => walked,
     }
-    Ok(())
 }
 
 /// Delete the publication manifests that are not retained, and the policy and
@@ -2462,9 +2519,10 @@ fn runs(
     runs
 }
 
-/// What the next compaction step rewrites, none if there is nothing left. Fragments with deletions
-/// come first: those up to `newest` that fit one step, at most `most`. Without any, runs of small
-/// neighbors that fit one step, at most `most` pairs; each becomes one fragment.
+/// What the next compaction step rewrites of the `old` fragments, none if there is nothing left.
+/// With `rewrites`, those with deletions come first: as many as fit one step, at most
+/// `most`. Without them, runs of small neighbors that fit one step, at most `most` pairs;
+/// each becomes one fragment.
 ///
 /// Lance joins neighbors only if the same segments of every index answer for them. Each
 /// publication and each step adds its own segment to every index, so publications of one
@@ -2472,7 +2530,8 @@ fn runs(
 async fn compaction_tasks(
     config: &Config,
     dataset: &Dataset,
-    newest: Option<u64>,
+    old: &(dyn Fn(u64) -> bool + Sync),
+    rewrites: bool,
     most: usize,
 ) -> Result<Vec<CompactionTask>> {
     use lance::table::format::Fragment;
@@ -2493,7 +2552,7 @@ async fn compaction_tasks(
     // `compaction_fits`.
     let mut selected = BTreeSet::new();
     let mut all = Extent::default();
-    for fragment in newest.into_iter().flat_map(|id| deletions(dataset, id)) {
+    for fragment in deletions(dataset, old).filter(|_| rewrites) {
         let more = all.and(size(fragment));
         if selected.is_empty() || more.fragments <= most && compaction_fits(config, more) {
             selected.insert(fragment.id);
@@ -2502,7 +2561,8 @@ async fn compaction_tasks(
     }
     let joins = selected.is_empty();
     if joins {
-        let small = |f: &&Fragment| size(f).rows < fyrr_reader::storage::group_max_rows();
+        let small =
+            |f: &&Fragment| old(f.id) && size(f).rows < fyrr_reader::storage::group_max_rows();
         selected.extend(fragments.iter().filter(small).map(|f| f.id));
     }
     let options = CompactionOptions {
@@ -2542,10 +2602,11 @@ async fn compact_step(
     lease: &LeaseGuard,
     mut dataset: Dataset,
     head: ServingHead,
-    newest: Option<u64>,
+    old: &(dyn Fn(u64) -> bool + Sync),
+    rewrites: bool,
     most: usize,
 ) -> Result<bool> {
-    let tasks = compaction_tasks(config, &dataset, newest, most).await?;
+    let tasks = compaction_tasks(config, &dataset, old, rewrites, most).await?;
     if tasks.is_empty() {
         return Ok(false);
     }

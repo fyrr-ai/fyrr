@@ -13,10 +13,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   a step when a write to any of its namespaces or a schema change waits, and `fyrr writer
   maintain`, too, after 10 seconds, so a write waits behind at most one step
   (`writer.maintenance.step_max_duration`), not behind a run. An index with more than 64
-  segments is merged first. Under writes without a pause, one step follows a publication: the
-  merge of one such index, or one join of fragments; the rest of a run waits for a pause of
+  segments is merged first. Under writes without a pause, one step follows a round of them: the
+  merge of one such index, or a join of fragments; the rest of a run waits for a pause of
   0.55 seconds, or for the timer. A run that has been due for an hour goes first. A run
-  whose version cleanup was incomplete no longer records its completion. A missing
+  whose version cleanup was incomplete no longer records its completion, and goes on. A missing
   attribute index is built first, in a publication of its own. See
   [maintenance and waiting writes](docs/operations.md#maintenance-and-waiting-writes).
 - A filtered dense search on one-bit codes rescores 1,200 stored vectors, not 300, when

@@ -413,6 +413,7 @@ async fn publish(
         incarnation,
         envelope,
         taken: taken.clone(),
+        passed: false,
         reply,
     };
     queue

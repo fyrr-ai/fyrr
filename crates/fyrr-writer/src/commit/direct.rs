@@ -31,6 +31,8 @@ pub(crate) struct Write {
     /// Set by the committer as it begins to publish the write, and by the request
     /// as it gives up waiting: a request that finds it set does not know.
     pub(crate) taken: Arc<AtomicBool>,
+    /// It waited while a turn of maintenance ran.
+    pub(crate) passed: bool,
     /// Closed once the request gave up. What is served of it, or why it was refused.
     pub(crate) reply: oneshot::Sender<std::result::Result<Applied, ApiError>>,
 }
@@ -225,6 +227,26 @@ impl Queue {
         self.take_in();
         let now = Instant::now();
         self.names().any(|name| self.is_due(name, now))
+    }
+
+    /// A turn of maintenance ended: no other one goes before the writes that wait now.
+    pub(crate) fn pass(&mut self) {
+        self.take_in();
+        for write in &mut self.waiting {
+            write.passed = true;
+        }
+    }
+
+    /// Whether a write is to be published now that a turn went before.
+    pub(crate) fn passed(&self) -> bool {
+        let now = Instant::now();
+        let mut passed = self.waiting.iter().filter(|write| write.passed);
+        passed.any(|write| self.is_due(&write.namespace, now))
+    }
+
+    /// Whether the lease of `namespace` is asked for.
+    pub(crate) fn asks(&self, namespace: &str) -> bool {
+        self.asked.contains_key(namespace)
     }
 
     /// A name for each write, and for each lease asked for.
@@ -606,15 +628,16 @@ pub(crate) mod tests {
         }
     }
 
-    type Answer = oneshot::Receiver<std::result::Result<Applied, ApiError>>;
+    pub(crate) type Answer = oneshot::Receiver<std::result::Result<Applied, ApiError>>;
 
-    fn write(config: &Config, incarnation: &str) -> (Write, Answer) {
+    pub(crate) fn write(config: &Config, incarnation: &str) -> (Write, Answer) {
         let (reply, answer) = oneshot::channel();
         let write = Write {
             namespace: config.namespace.name.clone(),
             incarnation: incarnation.into(),
             envelope: envelope(config),
             taken: Arc::default(),
+            passed: false,
             reply,
         };
         (write, answer)

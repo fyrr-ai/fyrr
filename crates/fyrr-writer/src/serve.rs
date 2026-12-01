@@ -1,5 +1,5 @@
 //! Optional scheduling; all durable state remains in S3 and the published head.
-use crate::maintenance::{Due, Run};
+use crate::maintenance::{Due, Outcome, Run};
 use crate::worker::{Job, Running};
 use crate::{Result, WriterError};
 use fyrr_core::config::{Config, DirectoryProvider, LoadedConfig};
@@ -267,7 +267,11 @@ pub async fn run(
                     if stop.load(Ordering::Acquire) {
                         break 'serving;
                     }
-                    ended.push((config.namespace.name.clone(), failed));
+                    if failed && matches!(round, Round::Writes) {
+                        queue.end(name, true);
+                    } else {
+                        ended.push(name.clone());
+                    }
                 }
                 let written = matches!(round, Round::Writes);
                 maintain(&loaded.config, &mut runs, &mut queue, written, &stop).await;
@@ -275,8 +279,8 @@ pub async fn run(
                     break 'serving;
                 }
                 if written {
-                    for (name, failed) in ended {
-                        queue.end(&name, failed);
+                    for name in ended {
+                        queue.end(&name, false);
                     }
                 }
             }
@@ -335,7 +339,8 @@ fn note(runs: &mut Runs, namespace: &str, due: &Due) {
     }
 }
 
-/// A turn of each run, until a write waits. After a round of writes (`written`) only
+/// A turn of each run, until a write waits: none goes before a write that waited behind one.
+/// After a round of writes (`written`) only
 /// what keeps a namespace bounded is done, one step of it, and what is overdue.
 #[allow(clippy::print_stderr)]
 async fn maintain(
@@ -345,28 +350,40 @@ async fn maintain(
     written: bool,
     stop: &AtomicBool,
 ) {
-    let mut waits =
-        || stop.load(Ordering::Acquire) || crate::write_api::schema_change_waits() || queue.waits();
+    let waits = |queue: &mut crate::commit::Queue| {
+        stop.load(Ordering::Acquire) || crate::write_api::schema_change_waits() || queue.waits()
+    };
+    if !written && waits(queue) {
+        return;
+    }
     for _ in 0..runs.len() {
+        if queue.passed() {
+            break;
+        }
         let Some((name, mut run)) = runs.pop_front() else {
             break;
         };
         let one_step = written && !run.overdue();
-        if one_step && !run.next_step() {
+        // Another process has the lease, which a write of this one is to get next.
+        if one_step && !run.next_step() || queue.asks(&name) {
             runs.push_back((name, run));
             continue;
         }
         let namespace = crate::write_api::named(config, &name);
-        match crate::maintenance::turn(&namespace, &mut run, one_step, &mut waits).await {
-            Ok(true) => eprintln!("writer_service event=maintained"),
-            Ok(false) => runs.push_back((name, run)),
+        let turn =
+            crate::maintenance::turn(&namespace, &mut run, one_step, &mut || waits(queue)).await;
+        queue.pass();
+        match turn {
+            Ok(Outcome::Completed) => eprintln!("writer_service event=maintained"),
+            Ok(Outcome::Ended) => {}
+            Ok(Outcome::GoesOn) => runs.push_back((name, run)),
             Err(WriterError::CommitterBusy) => {
                 eprintln!("writer_service event=committer_busy");
                 runs.push_back((name, run));
             }
             Err(_) => eprintln!("writer_service event=maintenance_failed"),
         }
-        if waits() {
+        if waits(queue) {
             break;
         }
     }
@@ -395,8 +412,54 @@ fn next_due(outcome: &crate::worker::Outcome) -> Option<chrono::DateTime<chrono:
 
 #[cfg(test)]
 mod tests {
-    use super::retry_delay;
+    use super::{Due, Runs, maintain, note, retry_delay};
+    use crate::WriterError;
+    use crate::commit::{Queue, direct};
+    use crate::lease::Held;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
+
+    /// No turn begins before a write that is to be published, unless it comes after a round and
+    /// the write waited behind none, nor in a namespace whose lease a write of it asks for. A turn
+    /// that begins here fails, as the namespace has no policy, and its run is forgotten.
+    #[tokio::test]
+    async fn a_turn_does_not_go_before_a_write_that_waits() {
+        let (config, root) = crate::lease::tests::local_config("turns");
+        crate::lease::tests::put_head(&config).await;
+        let name = config.namespace.name.as_str();
+        let stop = AtomicBool::new(false);
+        let run = || {
+            let mut runs = Runs::new();
+            let run = None;
+            note(&mut runs, name, &Due { step: true, run });
+            runs
+        };
+        let begins = async |queue: &mut Queue, written| {
+            let mut runs = run();
+            maintain(&config, &mut runs, queue, written, &stop).await;
+            runs.is_empty()
+        };
+        let (writes, mut queue) = Queue::new();
+        assert!(begins(&mut queue, false).await);
+        let (waits, _answer) = crate::commit::direct::tests::write(&config, "");
+        assert!(writes.send(waits).is_ok());
+        assert!(!begins(&mut queue, false).await, "the timer fired");
+        assert!(begins(&mut queue, true).await, "it came meanwhile");
+        assert!(
+            !begins(&mut queue, true).await,
+            "it waited behind that turn"
+        );
+
+        // Another process has the lease: the namespace is asked for it.
+        let other = Held::acquire(&config).await.unwrap();
+        let busy = direct(&config, &mut queue, false, &stop).await.err();
+        assert_eq!(busy, Some(WriterError::CommitterBusy));
+        queue.end(name, true);
+        other.release().await.unwrap();
+        assert!(!begins(&mut queue, false).await);
+        queue.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_retry_delay_doubles_from_the_base_up_to_the_interval() {
