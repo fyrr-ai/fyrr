@@ -46,7 +46,7 @@ async fn preparation_reuses_bodies_but_discovers_new_envelopes_on_local_storage(
     let gets = Arc::new(AtomicUsize::new(0));
     let lists = Arc::new(AtomicUsize::new(0));
     let mut late = template.clone();
-    late.source_id = "late-source".into();
+    late.sequence = 100;
     late.envelope_id = fyrr_core::envelope::leased_envelope_id(
         &late.namespace,
         &late.source_id,
@@ -129,10 +129,8 @@ async fn preparation_reuses_bodies_but_discovers_new_envelopes_on_local_storage(
     let gets = gets.load(Ordering::SeqCst);
     let lists = lists.load(Ordering::SeqCst);
     println!("preparation-evidence: envelope_gets={gets}, envelope_lists={lists}");
-    assert!(
-        (128..150).contains(&gets),
-        "envelope bodies were reread: {gets}"
-    );
+    // The late envelope of this source and the content of this command, each once.
+    assert_eq!(gets - lists, 2, "envelope bodies were read");
     assert_eq!(
         lists, 2,
         "content and permissions discover fresh envelopes, members read no log"

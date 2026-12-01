@@ -217,8 +217,11 @@ impl Preparation<'_> {
         let mut own_content = Vec::new();
         for object in objects {
             let path = object.location;
-            // What is taken is none of what waits.
-            if crate::commit::envelope_id_of(&path).is_some_and(|id| published.contains(id)) {
+            // What is taken is none of what waits, and an ID states its source.
+            if crate::commit::envelope_id_of(&path).is_some_and(|id| {
+                published.contains(id)
+                    || chain_position(id).is_some_and(|at| at.source_id != self.source.id)
+            }) {
                 continue;
             }
             let stamp = serde_json::to_string(&(

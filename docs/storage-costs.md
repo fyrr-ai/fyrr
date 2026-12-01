@@ -106,13 +106,14 @@ envelope listing.
 | Each kind not due | 4 `GET` outside the history: head and policy (retirement check), head and cursor (scheduler) |
 | Each kind due, nothing changed | at least 3 `PUT` (lease take, cursor write, lease release), 1 `LIST`, about 9 `GET`; a members read and a listing (`reconcile`) make no `LIST`, read no retained envelope, and read the content cursor and the content that waits |
 | History, once per worker | 1 `GET` per publication of the namespace, plus the rejection records they carry |
-| First due pass of a worker | also 1 `GET` per retained envelope, applied ones included |
+| Envelopes of the source that wait | also 1 `GET` each, once by the content and permissions kinds of a pass; none of another source |
 | Each kind with changes | the above, plus the envelopes it writes |
 
 A permissions or members kind that replaces a rejected read takes the lease
-until a complete read has ended the replacement. The envelope reads
-depend on retention: `writer maintenance` removes applied envelopes, and
-kept ones add a `GET` each to every worker.
+until a complete read has ended the replacement. The first read of a kind of
+a source, and one whose cursor is lost, also makes 1 `LIST` and 1 `GET` per
+retained envelope of that source and kind, twice to replace a cursor, but for
+a listing, or a refused permissions read, that the head alone decides.
 
 A due kind costs about $0.0000236 per pass. A due pass writes cursor
 objects, so the "no writes" rule holds while no kind is due:
