@@ -457,3 +457,64 @@ What this says:
   object store (round trips) or with the page cache dropped; only requests and
   bytes of the first query on local storage.
 - A repeat on a quiet host. Everything else in "Not measured" above holds.
+
+## Quiet host, one segment (2026-12-01)
+
+3,000,000 rows of the same corpus, merged by `writer maintain` to one segment of
+every index, on a quiet host (no build running, load 0.5-2.8 at the start of
+each step), local storage, 8192 MiB reader, 201 queries per arm (200 after the
+first), five interleaved repeats, page cache dropped and an empty mirror before
+each; the rules were written before the data. Commit `456615a3` (Lance 14.0.3)
+against `850524be` (the pin moved to 15.0.0, [#553](https://github.com/fyrr-ai/fyrr/pull/553)),
+on the namespace Lance 14 wrote. p50 / p95 in milliseconds, median of the repeats:
+
+| Subject | Lane | Lance 14 | Lance 15 | Recall@10 of both |
+| --- | --- | --- | --- | --- |
+| 100% | dense | 12.5 / 15.5 | 10.9 / 17.1 | 0.992 |
+| 100% | dense, named attribute | 10.4 / 12.5 | 8.3 / 10.0 | 0.983 |
+| 100% | full-text | 28.9 / 64.8 | 22.3 / 53.1 | |
+| 100% | hybrid | 34.5 / 78.0 | 25.5 / 61.2 | |
+| 10% | dense | 34.7 / 38.9 | 25.9 / 32.0 | 1.000 |
+| 10% | full-text | 164.7 / 323.1 | 157.3 / 306.5 | |
+| 10% | hybrid | 166.9 / 324.6 | 155.3 / 301.3 | |
+| 1% | dense | 65.3 / 70.3 | 52.0 / 57.8 | 1.000 |
+| 1% | full-text | 34.0 / 84.7 | 29.1 / 70.4 | |
+| 1% | hybrid | 75.1 / 93.5 | 59.1 / 76.9 | |
+
+`writer maintain` of the 60 unmerged segments took 1,268 s with Lance 14 and
+1,261 s with Lance 15 (one run each, peak RSS 1,445 and 1,559 MiB). Recall of
+the index each of them retrained is 0.993 and 0.991, of the named attribute
+0.981 and 0.975.
+
+### Why a restricted subject is slower
+
+The search probes partitions until they hold as many rows *of the subject* as
+the `nprobes` partitions hold of all rows. An even sample of 10% needs ten times
+the partitions, and one of 1% needs all of them. At Lance 14, p50 in
+milliseconds and recall@10:
+
+| `nprobes` | 100% | 10% | 1% |
+| --- | --- | --- | --- |
+| 16 | 9.9, 0.975 | 11.6, 1.000 | 31.7, 1.000 |
+| 64 | 10.9, 0.975 | 15.6, 1.000 | 65.2, 1.000 |
+| 256 (default) | 12.4, 0.992 | 33.8, 1.000 | 65.1, 1.000 |
+| 1024 | 21.5, 0.998 | 49.0, 1.000 | 65.5, 1.000 |
+
+- The index search is 99% of the difference to the 100% subject: 3.8 ms for
+  100%, 25.3 ms for 10% and 56.7 ms for 1%. CPU per query rises with it (0.034,
+  0.056 and 0.085 s) and no thread waits for the disk. It is no effect of the
+  subject served before: alone in a process the subjects take the same time.
+- It is one thread: 1 to 12 cores change the 10% and the 1% subject by at most a
+  fifth.
+- An exact scan is not the remedy: the 1% subject (30,000 rows) takes 98.6 ms
+  with `exact: true`, 0.74 s of CPU.
+- So this is a limit of the probe rule ("Callers who read few rows" in
+  `docs/tuning.md`), not a fault. `reader.nprobes` is one value for all callers.
+  The rule stays: these restricted rows are an even sample of every cluster, and
+  rights that select whole clusters need the rows the rule asks for
+  ([#313](https://github.com/fyrr-ai/fyrr/issues/313)).
+- The full-text lane of the 10% subject is 6 times the 100% one for another
+  reason: 0.28 s of CPU per query; not looked into.
+
+Not measured: an object store, more than one client, restricted subjects whose
+rows are not an even sample.

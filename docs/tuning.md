@@ -491,26 +491,29 @@ every cluster; `clustered` values are whole clusters, so the kept rows sit in
 a few partitions. Recall@10 is the share of the answer of the same request
 with `exact: true` that the default request returns, averaged over 200 queries
 that do not depend on the filter. Measured on one laptop-class machine (20
-logical CPUs, 31 GiB), local storage, not object storage, at commit `d86a4236`
-plus the script's final config change:
+logical CPUs, 31 GiB), quiet, local storage, not object storage, at commit
+`456615a3` (Lance 14.0.3):
 
 | Filter keeps | Values | Recall@10 mean | Queries under 0.90 | Lowest | Rows read | Rows read by the exact request |
 | --- | --- | --- | --- | --- | --- | --- |
-| 100% | none | 0.988 | 5 of 200 | 0.70 | 592 | 100,093 |
-| 50% | spread | 1.000 | 0 | 1.00 | 1,347 | 100,090 |
+| 100% | none | 0.990 | 1 of 200 | 0.80 | 593 | 100,094 |
+| 50% | spread | 1.000 | 0 | 1.00 | 702 | 100,089 |
 | 10% | spread | 1.000 | 0 | 1.00 | 16,931 | 16,931 |
-| 1% | spread | 1.000 | 0 | 1.00 | 2,213 | 2,213 |
-| 0.1% | spread | 1.000 | 0 | 1.00 | 2,832 | 2,832 |
-| 50% | clustered | 0.951 | 28 of 200 | 0.40 | 611 | 50,108 |
-| 10% | clustered | 1.000 | 0 | 1.00 | 10,214 | 10,215 |
+| 1% | spread | 1.000 | 0 | 1.00 | 2,210 | 2,210 |
+| 0.1% | spread | 1.000 | 0 | 1.00 | 2,819 | 2,819 |
+| 50% | clustered | 0.941 | 33 of 200 | 0.50 | 609 | 50,107 |
+| 10% | clustered | 1.000 | 0 | 1.00 | 10,217 | 10,217 |
 | 1% | clustered | 1.000 | 0 | 1.00 | 1,079 | 1,079 |
 | 0.1% | clustered | 1.000 | 0 | 1.00 | 159 | 159 |
+
+A second run of the same seed gave 34 queries under 0.90 for the clustered 50%
+(mean 0.944), a held-out seed 38 (mean 0.935).
 
 Every case holds a mean of 0.90 or more, so the planner is unchanged. At 10%
 and below the request reads exactly what the exact request reads: the planner
 took the exact scan, which is exact by construction. Only the 50% filters use
 the vector index, and a filter that keeps whole clusters loses some recall
-there (0.951 against 0.988 unfiltered) with a tail of queries well below the
+there (0.941 against 0.990 unfiltered) with a tail of queries well below the
 mean: a filter that keeps a large share of the rows but whose values cluster
 in a few partitions can send the probes to partitions the filter excludes.
 
