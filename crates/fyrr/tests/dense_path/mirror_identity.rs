@@ -589,6 +589,94 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
     assert_eq!(live, vec![fresh.clone(), fresh]);
 }
 
+/// Holds the first request for the dataset of `namespace`: a reader that opens
+/// it has read its head, manifest, policy and identity by then, and no row.
+pub(super) fn held_open(
+    namespace: &str,
+) -> (
+    super::corrections::RequestGate,
+    super::corrections::BoundaryHook,
+) {
+    let dataset = format!("/namespaces/{namespace}/dataset.lance/");
+    super::corrections::RequestGate::new(move |request, _, after| {
+        !after && request.contains(&dataset)
+    })
+}
+
+/// A namespace replaced while a reader opens it for the first time, between
+/// the read of its policy and the open of its dataset at the Lance version
+/// both namespaces reach: the new rows are not served under the old policy.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_first_open_refuses_a_namespace_replaced_meanwhile_on_local_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    // The first namespace lets the reader's subject read the source `denied`,
+    // the one that replaces it does not.
+    let both = root.join("both.toml");
+    std::fs::write(
+        &both,
+        text.replace(
+            "stdio_readers = [\"grp:allow\"]",
+            "stdio_readers = [\"grp:allow\",\"grp:deny\"]",
+        ),
+    )
+    .unwrap();
+    success(&both, &["writer", "namespace", "create"]);
+    sync_texts(&both, &root, &[("kept.txt", FIRST)]);
+    success(&both, &["writer", "commit"]);
+    let first = super::coordination::publication(&config).await.1;
+
+    let (gate, hook) = held_open("dense-fixture");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (endpoint, proxy) =
+        super::corrections::proxy_at_boundary("local-storage".into(), stop, hook);
+    let observed = root.join("observed.toml");
+    std::fs::write(
+        &observed,
+        text.replace("local-storage", &endpoint)
+            .replace("# fyrr-test-head-check = every", ""),
+    )
+    .unwrap();
+    let reader = super::coordination::host_command(&observed)
+        .args(["reader", "search", "ledger"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    gate.entered();
+    success(
+        &super::namespace_delete::quick_lease(&config),
+        &[
+            "writer",
+            "namespace",
+            "delete",
+            "--delete-data",
+            "dense-fixture",
+        ],
+    );
+    success(&config, &["writer", "namespace", "create"]);
+    sync_texts(&config, &root, &[("kept.txt", SECOND)]);
+    success(&config, &["writer", "commit"]);
+    let second = super::coordination::publication(&config).await.1;
+    assert_eq!(second.lance_version, first.lance_version);
+    assert_ne!(second.incarnation, first.incarnation);
+    gate.release();
+
+    let output = reader.wait_with_output().unwrap();
+    assert!(!output.status.success(), "{}", report(&output));
+    let refusal = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        refusal.contains("error: preparation_superseded"),
+        "{refusal}"
+    );
+    drop(gate);
+    drop(proxy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The shipped behaviour: requests check the serving head the reader's last
 /// version check read. A running reader may answer from the publication it
 /// holds until its next check, then follows the head: to a new publication,

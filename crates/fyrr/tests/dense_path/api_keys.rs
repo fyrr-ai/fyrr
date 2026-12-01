@@ -1135,6 +1135,66 @@ async fn an_idle_namespace_answers_from_a_head_read_after_its_request() {
     reader.stop().await;
 }
 
+/// A namespace replaced while its first request opens it is refused, and the
+/// next request opens the one that replaced it: no row of it is served under
+/// the policy of the first.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real writer, HTTP reader executable and local storage; scripts/ci"]
+async fn a_namespace_replaced_during_its_first_open_is_not_served_under_the_old_policy() {
+    let mut deployment = Deployment::new().await;
+    deployment.without_directory();
+    let key = |readers| Key::new("nm-open-p4z", "FYRR_TEST_API_KEY_OPEN", 66, readers);
+    let (old, new) = (key("usr:u1"), key("usr:u2"));
+    let published = deployment.publish(&[&old], &[&old], "");
+    assert!(published.status.success(), "{}", report(&published));
+    let name = deployment.sibling("open", &[&old]);
+    let sibling = deployment.root.join("open.toml");
+    let first = super::coordination::publication(&sibling).await.1;
+
+    let (gate, hook) = super::mirror_identity::held_open(&name);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (endpoint, proxy) =
+        super::corrections::proxy_at_boundary("local-storage".into(), stop, hook);
+    let observed = deployment.root.join("observed.toml");
+    std::fs::write(
+        &observed,
+        std::fs::read_to_string(deployment.shipped())
+            .unwrap()
+            .replace("local-storage", &endpoint),
+    )
+    .unwrap();
+    let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
+    // The open outlives the request that asked for it.
+    let opening = tokio::spawn(
+        reader
+            .client
+            .post(format!("{}/v1/namespaces/{name}/query", reader.base))
+            .bearer_auth(&old.secret)
+            .json(&search())
+            .send(),
+    );
+    gate.entered();
+    let deleted = writer(&super::namespace_delete::quick_lease(&sibling), &[&old])
+        .args(["writer", "namespace", "delete", "--delete-data", &name])
+        .output()
+        .unwrap();
+    assert!(deleted.status.success(), "{}", report(&deleted));
+    assert_eq!(deployment.sibling("open", &[&new]), name);
+    let second = super::coordination::publication(&sibling).await.1;
+    assert_eq!(second.lance_version, first.lance_version);
+    assert_ne!(second.incarnation, first.incarnation);
+    gate.release();
+
+    let (status, body) = path_query(&reader, &new.secret, &name).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits_of(&body), [deployment.doc(2)]);
+    assert_eq!(body["metadata"]["publication_id"], second.publication_id);
+    let _ = opening.await;
+    reader.stop().await;
+    drop(gate);
+    drop(proxy);
+}
+
 /// A field of the last line the reader reported about its memory envelope.
 fn accounting(log: &str, field: &str) -> u64 {
     log.lines()

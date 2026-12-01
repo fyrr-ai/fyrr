@@ -1088,6 +1088,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Security
 
+- A reader that opens a namespace for the first time (`reader serve`, `reader search`, an
+  HTTP request that names the namespace) refuses it when the namespace was deleted and
+  created again meanwhile (`preparation_superseded`), as a running reader does. It could
+  answer with the rows of the new one under the policy of the old one, for up to two
+  `reader.version_check_interval`s. An open reads the serving head once more. A running
+  reader switches to the version it prepared also when a newer one was published
+  meanwhile, which it takes at its next check; it discarded it and started over.
 - A row mask that a reader builds for a namespace is used for no other namespace created
   at the same place: a build still running when the namespace was deleted and created
   again could give its subject rows of the new one that it may not read, on a reader

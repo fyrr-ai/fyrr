@@ -255,7 +255,7 @@ impl BoundaryState {
         if let Some((heads, failures)) = &self.retrieval_fault
             && (request.starts_with("GET ") || request.starts_with("HEAD "))
             && request.contains("/dataset.lance/")
-            && heads.started() >= 2
+            && heads.started() >= 3
         {
             let mut failures = failures.lock().unwrap();
             if *failures == 0 {
@@ -1290,8 +1290,8 @@ fn retrieval_error_during_identity_change(query: Option<&str>) {
     );
     assert_eq!(
         heads.started(),
-        3,
-        "open, admission and final current-head reads are required"
+        4,
+        "open, its confirmation, admission and final current-head reads are required"
     );
     assert!(response.contains("authorization_unavailable"), "{response}");
     assert!(
