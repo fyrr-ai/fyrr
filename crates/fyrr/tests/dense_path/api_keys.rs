@@ -1164,13 +1164,13 @@ async fn a_namespace_replaced_during_its_first_open_is_not_served_under_the_old_
     )
     .unwrap();
     let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
-    // The open outlives the request that asked for it.
     let opening = tokio::spawn(
         reader
             .client
             .post(format!("{}/v1/namespaces/{name}/query", reader.base))
             .bearer_auth(&old.secret)
-            .json(&search())
+            .json(&json!({"query":"fixture query","deadline_ms":120_000}))
+            .timeout(Duration::from_secs(120))
             .send(),
     );
     gate.entered();
@@ -1185,11 +1185,86 @@ async fn a_namespace_replaced_during_its_first_open_is_not_served_under_the_old_
     assert_ne!(second.incarnation, first.incarnation);
     gate.release();
 
+    let refused = opening.await.unwrap().unwrap();
+    assert_eq!(refused.status().as_u16(), 503);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    assert_eq!(
+        refused.json::<Value>().await.unwrap(),
+        json!({"error":"authorization_unavailable"})
+    );
     let (status, body) = path_query(&reader, &new.secret, &name).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(hits_of(&body), [deployment.doc(2)]);
     assert_eq!(body["metadata"]["publication_id"], second.publication_id);
-    let _ = opening.await;
+    reader.stop().await;
+    drop(gate);
+    drop(proxy);
+}
+
+/// A reload that a newer publication overtakes serves the one it prepared, and
+/// the requests after it check their grants against the head the reload read
+/// last: a row that the newer one revokes is not served until the next check.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real writer, HTTP reader executable and local storage; scripts/ci"]
+async fn a_revocation_that_overtakes_a_reload_binds_the_request_after_it() {
+    let mut deployment = Deployment::new().await;
+    deployment.without_directory();
+    let key = Key::new("nm-over-p4z", "FYRR_TEST_API_KEY_OVER", 67, "usr:u1");
+    let published = deployment.publish(&[&key], &[&key], "");
+    assert!(published.status.success(), "{}", report(&published));
+    let first = super::coordination::publication(&deployment.worker).await.1;
+    let deliver = |kind: &str, delivered: Value| {
+        super::incremental::input(&deployment.root, delivered);
+        super::coordination::worker_sync(&deployment.worker, &["incremental", "--kind", kind]);
+        let committed = writer(&deployment.commit, &[&key])
+            .args(["writer", "commit"])
+            .output()
+            .unwrap();
+        assert!(committed.status.success(), "{}", report(&committed));
+    };
+
+    let (gate, hook) = super::mirror_identity::held_head(first.sequence + 1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (endpoint, proxy) =
+        super::corrections::proxy_at_boundary("local-storage".into(), stop, hook);
+    let observed = deployment.root.join("observed.toml");
+    std::fs::write(
+        &observed,
+        std::fs::read_to_string(deployment.shipped())
+            .unwrap()
+            .replace("local-storage", &endpoint),
+    )
+    .unwrap();
+    let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
+    let (status, body) = path_query(&reader, &key.secret, &deployment.namespace).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits_of(&body), [deployment.doc(1)]);
+
+    let mut changed = super::incremental::doc(&deployment.doc(3), "r2", "fixture document 3");
+    changed["readers"] = json!(["usr:u3"]);
+    deliver("content", json!({"epoch":2,"content":[[changed]]}));
+    let reload = tokio::spawn(
+        reader
+            .client
+            .post(format!("{}/admin/refresh", reader.base))
+            .bearer_auth("owned-http-operator-canary")
+            .timeout(Duration::from_secs(120))
+            .send(),
+    );
+    gate.entered();
+    deliver(
+        "permissions",
+        json!({"epoch":3,"permissions":[[{"id":deployment.doc(1),"revision":"p2","readers":["usr:u3"]}]]}),
+    );
+    gate.release();
+    let reloaded = reload.await.unwrap().unwrap();
+    assert_eq!(reloaded.status().as_u16(), 200);
+    let (status, body) = path_query(&reader, &key.secret, &deployment.namespace).await;
+    // Refused, or answered from the newer publication once the next check took it.
+    assert!(
+        matches!(status, 200 | 503) && hits_of(&body).is_empty(),
+        "answered {status} {body}"
+    );
     reader.stop().await;
     drop(gate);
     drop(proxy);

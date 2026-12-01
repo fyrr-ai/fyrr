@@ -484,7 +484,7 @@ async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn running_reader_opens_the_head_its_version_check_read_on_local_storage() {
-    use super::corrections::{RequestGate, proxy_at_boundary};
+    use super::corrections::proxy_at_boundary;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let (config, root) = setup_sized(Backend::Local, 0);
@@ -494,17 +494,7 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("common.txt", FIRST)]);
     success(&config, &["writer", "commit"]);
     let first = super::coordination::publication(&config).await.1;
-    // Holds the reader's first read of the head at sequence 2, after storage answered.
-    let (gate, hook) = RequestGate::new(|request, body, after| {
-        if !after || !request.starts_with("GET ") || !request.contains("/head.json ") {
-            return false;
-        }
-        let Some(split) = body.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return false;
-        };
-        serde_json::from_slice::<Value>(&body[split + 4..])
-            .is_ok_and(|head| head["content"]["sequence"] == 2)
-    });
+    let (gate, hook) = held_head(2);
     let stop = Arc::new(AtomicBool::new(false));
     let (endpoint, proxy) = proxy_at_boundary("local-storage".into(), stop.clone(), hook);
     let observed = root.join("observed.toml");
@@ -587,6 +577,25 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
     drop(proxy);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(live, vec![fresh.clone(), fresh]);
+}
+
+/// Holds the first read of the head at `sequence`, after storage answered.
+pub(super) fn held_head(
+    sequence: u64,
+) -> (
+    super::corrections::RequestGate,
+    super::corrections::BoundaryHook,
+) {
+    super::corrections::RequestGate::new(move |request, body, after| {
+        if !after || !request.starts_with("GET ") || !request.contains("/head.json ") {
+            return false;
+        }
+        let Some(split) = body.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        serde_json::from_slice::<Value>(&body[split + 4..])
+            .is_ok_and(|head| head["content"]["sequence"] == sequence)
+    })
 }
 
 /// Holds the first request for the dataset of `namespace`: a reader that opens

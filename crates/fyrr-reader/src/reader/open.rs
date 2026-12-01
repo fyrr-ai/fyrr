@@ -222,13 +222,13 @@ impl PreparedReader {
         }
         // The dataset is opened by URI and version, which a namespace created
         // again in its place reuses: its rows are never served under the policy
-        // of the namespace it replaced. Not held for the checks of requests: a
-        // publication made meanwhile is for the next version check.
-        let latest: ServingHead = read_contract(
-            reader.control_store.as_ref(),
-            &reader.control_root.clone().join("head.json"),
-        )
-        .await?;
+        // of the namespace it replaced. A newer publication of the same namespace
+        // is for the next version check; the requests check their grants against
+        // the head read here.
+        let latest = reader
+            .head_cache
+            .read_fresh(reader.control_store.as_ref(), &reader.control_root)
+            .await?;
         if !Self::same_lineage(
             &latest,
             &reader.manifest.publication_id,
