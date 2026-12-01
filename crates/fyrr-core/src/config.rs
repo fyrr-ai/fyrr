@@ -577,9 +577,6 @@ pub struct HttpConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReaderConfig {
-    /// Float16 refinement read backend; both paths read only admitted rows.
-    #[serde(default)]
-    pub sparse_read: SparseRead,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpConfig>,
     /// Independent requests executing at once; the waiting queue has the same bound.
@@ -635,14 +632,6 @@ impl ReaderConfig {
             Some(text) => Some(text),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SparseRead {
-    #[default]
-    MaskedScan,
-    TakeRows,
 }
 
 /// The distance of the dense index. Lance's IVF_RQ index supports all three on

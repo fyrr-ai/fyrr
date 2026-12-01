@@ -40,7 +40,6 @@
     "reader": {
       "$ref": "#/$defs/ReaderConfig",
       "default": {
-        "sparse_read": "masked_scan",
         "concurrency": 8,
         "filter_count_max_rows": 1000000,
         "nprobes": 256,
@@ -1055,11 +1054,6 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "sparse_read": {
-          "$ref": "#/$defs/SparseRead",
-          "description": "Float16 refinement read backend; both paths read only admitted rows.",
-          "default": "masked_scan"
-        },
         "http": {
           "anyOf": [
             {
@@ -1138,13 +1132,6 @@
         }
       },
       "description": "Reader settings."
-    },
-    "SparseRead": {
-      "type": "string",
-      "enum": [
-        "masked_scan",
-        "take_rows"
-      ]
     },
     "HttpConfig": {
       "type": "object",

@@ -1213,6 +1213,7 @@ fn a_removed_key_is_refused() {
             "rescore_depth={mode='fixed',candidates=100}",
         ),
         ("[reader]", "fts_search_chunk=16"),
+        ("[reader]", "sparse_read='masked_scan'"),
         ("[writer]", "fts_partition_memory_mb=2048"),
     ] {
         assert!(
@@ -1630,17 +1631,6 @@ fn namespace_attributes_are_declared_by_name_and_type() {
         );
     }
     assert!(parse(&format!("{MINIMAL}\n[namespace.attributes]\na='decimal'")).is_err());
-}
-#[test]
-fn sparse_read_backend_is_explicit_and_does_not_change_policy() {
-    use fyrr_core::config::SparseRead;
-    let baseline = parse(MINIMAL).unwrap().config;
-    assert_eq!(baseline.reader.sparse_read, SparseRead::MaskedScan);
-    let take = parse(&format!("{MINIMAL}\n[reader]\nsparse_read='take_rows'"))
-        .unwrap()
-        .config;
-    assert_eq!(take.reader.sparse_read, SparseRead::TakeRows);
-    assert_eq!(identity(&baseline.namespace), identity(&take.namespace));
 }
 
 #[test]

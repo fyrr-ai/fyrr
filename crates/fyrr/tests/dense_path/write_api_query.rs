@@ -6,22 +6,16 @@ use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, embed, secret, ve
 use super::*;
 use std::time::Duration;
 
-/// A reader with `settings` added to its `[reader]` table. It answers once it
-/// has mirrored the namespace, so that its dense lane takes the partition-map
-/// path.
-async fn warm_reader(
-    config: &Path,
-    root: &Path,
-    n: usize,
-    settings: &str,
-) -> super::http_mcp::Reader {
+/// A reader that probes every partition. It answers once it has mirrored the
+/// namespace, so that its dense lane takes the partition-map path.
+async fn warm_reader(config: &Path, root: &Path) -> super::http_mcp::Reader {
     let text = std::fs::read_to_string(config).unwrap();
     assert!(text.contains("nprobes = 1\n") && text.contains("[embedding]\n"));
-    let variant = root.join(format!("warm-{n}.toml"));
+    let variant = root.join("warm.toml");
     std::fs::write(
         &variant,
         text.replace("[embedding]\n", "[embedding]\ndimensions = 16\n")
-            .replace("nprobes = 1\n", &format!("{settings}\n")),
+            .replace("nprobes = 1\n", "nprobes = 65536\n"),
     )
     .unwrap();
     let reader = super::http_mcp::Reader::start_appended(&variant, root, |address, base| {
@@ -62,8 +56,7 @@ async fn indexed_answer(
 }
 
 /// Rows at one distance rank by document key, whichever rows the subject may
-/// read and however the reader takes the vectors of the candidates: the
-/// deferred key read keeps every row of a tie at the cutoff.
+/// read: the deferred key read keeps every row of a tie at the cutoff.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage() {
@@ -95,32 +88,25 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
         (200, json!({"upserted": 3000, "deleted": 0}))
     );
     let expected: Vec<String> = (0..75).map(|n| format!("r{:04}", n * 3)).collect();
-    for (n, sparse_read) in ["masked_scan", "take_rows"].into_iter().enumerate() {
-        let reader = warm_reader(
-            &config,
-            &root,
-            n,
-            &format!("nprobes = 65536\nsparse_read = '{sparse_read}'"),
-        )
-        .await;
-        let (found, telemetry) = indexed_answer(&reader, &[0.5; 16], 75).await;
-        assert_eq!(found, expected, "{sparse_read}: {telemetry}");
-        // The refinement ranked the first pool, 300 of the 1,000 rows the reader
-        // may read, and the tie of 200 fit in it.
-        assert_eq!(telemetry["dense_candidates_fetched"], 300, "{telemetry}");
-        assert!(
-            telemetry.get("dense_tie_bound_hits").is_none(),
-            "{telemetry}"
-        );
-        // A fused answer holds as many hits as the limit asks for, too.
-        let fused = async |limit: usize| {
-            let body = json!({"query": "row", "vector": vec![0.5; 16], "limit": limit, "output": "metadata"});
-            roots(&ask(&reader, body).await)
-        };
-        let deepest = fused(75).await;
-        assert_eq!(deepest.len(), 75);
-        assert_eq!(fused(50).await, deepest[..50]);
-    }
+    let reader = warm_reader(&config, &root).await;
+    let (found, telemetry) = indexed_answer(&reader, &[0.5; 16], 75).await;
+    assert_eq!(found, expected, "{telemetry}");
+    // The refinement ranked the first pool, 300 of the 1,000 rows the reader
+    // may read, and the tie of 200 fit in it.
+    assert_eq!(telemetry["dense_candidates_fetched"], 300, "{telemetry}");
+    assert!(
+        telemetry.get("dense_tie_bound_hits").is_none(),
+        "{telemetry}"
+    );
+    // A fused answer holds as many hits as the limit asks for, too.
+    let fused = async |limit: usize| {
+        let body =
+            json!({"query": "row", "vector": vec![0.5; 16], "limit": limit, "output": "metadata"});
+        roots(&ask(&reader, body).await)
+    };
+    let deepest = fused(75).await;
+    assert_eq!(deepest.len(), 75);
+    assert_eq!(fused(50).await, deepest[..50]);
 }
 
 /// A JSON query with `fields.highlights` reports where the tokens that match

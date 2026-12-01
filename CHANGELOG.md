@@ -156,6 +156,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   - `reader.memory_headroom_bytes` is always 128 MiB, its default. A file that set less
     raises its budget by the difference: `memory_max_bytes = "768MiB"` with a headroom of
     64 MiB is `memory_max_bytes = "832MiB"`. `memory_max_bytes` must exceed 128 MiB.
+  - `reader.sparse_read` is always `masked_scan`, its default: the reader reads the
+    stored vectors it rescores with a scan restricted to the candidate rows.
   - `sources[].document_max_bytes`: `writer.document_max_bytes` holds for every source.
   - `sources[].row_warning`, with `row_warning` of the sync report and of the connector
     SDK's `Limits`. `row_error` stays and stops the sync.
