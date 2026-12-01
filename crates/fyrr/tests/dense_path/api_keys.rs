@@ -1260,11 +1260,27 @@ async fn a_revocation_that_overtakes_a_reload_binds_the_request_after_it() {
     let reloaded = reload.await.unwrap().unwrap();
     assert_eq!(reloaded.status().as_u16(), 200);
     let (status, body) = path_query(&reader, &key.secret, &deployment.namespace).await;
-    // Refused, or answered from the newer publication once the next check took it.
+    // Refused, or answered from the newer publication once a check took it.
     assert!(
         matches!(status, 200 | 503) && hits_of(&body).is_empty(),
         "answered {status} {body}"
     );
+    // That check does not wait for the periodic one, which is up to 30 s away.
+    let newest = super::coordination::publication(&deployment.worker).await.1;
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let (status, body) = path_query(&reader, &key.secret, &deployment.namespace).await;
+        assert!(hits_of(&body).is_empty(), "answered {status} {body}");
+        if status == 200 {
+            assert_eq!(body["metadata"]["publication_id"], newest.publication_id);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still {status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     reader.stop().await;
     drop(gate);
     drop(proxy);
