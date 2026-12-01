@@ -135,20 +135,6 @@ async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
             assert!(result.status.success(), "{}", report(&result));
             let value: Value = serde_json::from_slice(&result.stdout).unwrap();
             let hits = &value["hits"];
-            let take_config = root.join(format!("{cohort}-take.toml"));
-            std::fs::write(
-                &take_config,
-                cohort_text.replace("[reader]", "[reader]\nsparse_read='take_rows'"),
-            )
-            .unwrap();
-            let take = success(
-                &take_config,
-                &["reader", "search", "routing-only query", "--limit", "10"],
-            );
-            assert_eq!(
-                &take["hits"], hits,
-                "masked scan/take parity across grants and incremental tail"
-            );
             assert!(!hits.as_array().unwrap().is_empty());
             assert!(
                 hits.as_array()

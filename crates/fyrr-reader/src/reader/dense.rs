@@ -371,30 +371,23 @@ impl PreparedReader {
         let sparse_start = Instant::now();
         let sparse_counters = self.mirror.counters();
         // Admit the unindexed tail as well as indexed candidates before
-        // either sparse path reads vectors or metadata. This finite mask
+        // the sparse read of vectors or metadata. This finite mask
         // is authoritative; an equivalent SQL refine would reread ACLs.
         let admitted: Vec<_> = candidates
             .into_iter()
             .filter(|id| self.selected_rows().selected(*id))
             .collect();
         self.authorization()?;
-        let batch = match self.config.reader.sparse_read {
-            fyrr_core::config::SparseRead::MaskedScan => {
-                let mut scan = self.dataset.scan();
-                scan.project(&["vector"]).map_err(|_| PublicationInvalid)?;
-                scan.with_row_id()
-                    .with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
-                        admitted,
-                    )));
-                scan.try_into_batch()
-                    .await
-                    .map_err(|_| StorageUnavailable)?
-            }
-            fyrr_core::config::SparseRead::TakeRows => {
-                self.rows_by_id(&admitted, &["vector"], PublicationInvalid)
-                    .await?
-            }
-        };
+        let mut scan = self.dataset.scan();
+        scan.project(&["vector"]).map_err(|_| PublicationInvalid)?;
+        scan.with_row_id()
+            .with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+                admitted,
+            )));
+        let batch = scan
+            .try_into_batch()
+            .await
+            .map_err(|_| StorageUnavailable)?;
         self.stage(
             telemetry,
             "dense_sparse_read",
