@@ -804,6 +804,103 @@ async fn identity_write_api_filters_strings_by_prefix_substring_and_expression_o
     }
 }
 
+/// An array of floats that holds one of the two zeros holds the other too, in
+/// every test of its elements, with the attribute's index and without it.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_takes_the_two_zeros_of_an_array_for_one_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "");
+    let rows = [
+        ("minus", json!([-0.0])),
+        ("plus", json!([0.0])),
+        ("both", json!([-0.0, 0.0])),
+        ("minus_one", json!([-0.0, 1.0])),
+        ("plus_one", json!([1.0, 0.0])),
+        ("one", json!([1.0])),
+        ("empty", json!([])),
+        ("missing", Value::Null),
+    ];
+    embed(&root, &["alpha"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let upserts: Vec<Value> = rows
+        .iter()
+        .map(|(id, values)| {
+            json!({"id": id, "text": "alpha", "readers": ["grp:allow", "usr:x"],
+                   "indexed": values, "scanned": values})
+        })
+        .collect();
+    let settings = json!({
+        "attributes": {"indexed": {"array": "float"}, "scanned": {"array": "float"}},
+        "attribute_indexes": {"scanned": {"index": false}},
+    });
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                "dense-fixture",
+                &json!({"settings": settings, "upserts": upserts})
+            )
+            .await
+            .0,
+        200
+    );
+    let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
+        format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+    })
+    .await;
+    let zeros = ["both", "minus", "minus_one", "plus", "plus_one"];
+    let ones = ["minus_one", "plus_one"];
+    let held: Vec<&str> = zeros.iter().copied().chain(["one"]).collect();
+    for field in ["indexed", "scanned"] {
+        for zero in [json!(0.0), json!(-0.0)] {
+            for (op, value, expected) in [
+                ("contains", zero.clone(), &zeros[..]),
+                ("not_contains", zero.clone(), &["empty", "one"]),
+                ("contains_any", json!([zero]), &zeros),
+                ("contains_any", json!([zero, 1.0]), &held),
+                ("contains_all", json!([zero]), &zeros),
+                ("contains_all", json!([zero, 1.0]), &ones),
+                ("contains_all", json!([0.0, 1.0, -0.0]), &ones),
+                ("contains_all", json!([zero, 1.0, 2.0]), &[]),
+                ("contains_none", json!([zero]), &["empty", "one"]),
+                ("contains_none", json!([zero, 1.0]), &["empty"]),
+            ] {
+                let filter = json!({"field": field, "op": op, "value": value});
+                for (negated, filter) in [(false, filter.clone()), (true, json!({"not": filter}))] {
+                    // A missing array is in no test and in no negation of one.
+                    let mut expected: Vec<String> = rows[..7]
+                        .iter()
+                        .map(|(id, _)| (*id).to_owned())
+                        .filter(|id| expected.contains(&id.as_str()) != negated)
+                        .collect();
+                    expected.sort();
+                    let response = reader
+                        .client
+                        .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
+                        .bearer_auth(secret(READ_KEY))
+                        .json(&json!({"order": "updated_at", "output": "metadata",
+                                      "filter": filter.clone()}))
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status().as_u16(), 200);
+                    let answer: Value = response.json().await.unwrap();
+                    let mut found: Vec<String> = answer["hits"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
+                        .collect();
+                    found.sort();
+                    assert_eq!(found, expected, "{filter}");
+                }
+            }
+        }
+    }
+}
+
 /// Unsigned, UUID, bytes and array attributes are written over HTTP and stored
 /// in their own columns. A listing filters and orders by the ones that can be,
 /// and refuses `bytes` and the arrays where they cannot be.

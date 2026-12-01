@@ -584,9 +584,10 @@
         "dimensions": {
           "type": "integer",
           "format": "uint32",
-          "minimum": 1,
+          "minimum": 8,
           "description": "Numbers in each vector of the column, a multiple of 8 from 8 to 8192.",
-          "maximum": 8192
+          "maximum": 8192,
+          "multipleOf": 8
         },
         "from": {
           "type": [

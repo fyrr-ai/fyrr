@@ -80,7 +80,7 @@ class QueryRequest(TypedDict):
     fusion: NotRequired[Fusion | None]
     """With `queries`: one ranking of all sub-queries instead of their round-robin merge."""
     rerank: NotRequired[RerankChoice | None]
-    """Switches the configured reranker off, or names what it scores."""
+    """Switches the configured reranker off, or names what it scores; with a listing only `"enabled": false`."""
     sub_queries: NotRequired[list[SubQuery] | None]
     """1-16 searches of their own, each with its filter, ranking and limit, instead of `query`, `queries` and `vector`."""
     query_match: NotRequired[TermMatch | None]

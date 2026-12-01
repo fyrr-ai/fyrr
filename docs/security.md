@@ -123,6 +123,11 @@ only the documents that the subject may read and that meet its `filter` do, also
 those that a `contains` or `phrase` condition then leaves out. The indexed counts
 still apply to their scores.
 
+The time of a request depends on unreadable records too. The permissions and a `filter`
+are each answered by their own index, over every record, and then intersected, so a test
+of text (a prefix, a substring or a regular expression) can take longer the more
+unreadable records its index matches. The answer holds none of them.
+
 ## Revocation
 
 The authorization gates themselves are described in

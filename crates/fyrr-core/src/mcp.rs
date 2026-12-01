@@ -168,7 +168,7 @@ pub struct QueryMembers {
     pub fields: Option<ReturnFields>,
     /// With `queries`: one ranking of all sub-queries instead of their round-robin merge.
     pub fusion: Option<Fusion>,
-    /// Switches the configured reranker off, or names what it scores.
+    /// Switches the configured reranker off, or names what it scores; with a listing only `"enabled": false`.
     pub rerank: Option<RerankChoice>,
     /// 1-16 searches of their own, each with its filter, ranking and limit, instead of `query`, `queries` and `vector`.
     pub sub_queries: Option<Vec<SubQuery>>,
@@ -1513,7 +1513,12 @@ impl SearchInput {
                         })
                 })
             })
-            && self.members.rerank.as_ref().is_none_or(|r| r.validate().is_ok())
+            // A listing has no ranking to rerank.
+            && self
+                .members
+                .rerank
+                .as_ref()
+                .is_none_or(|r| r.validate().is_ok() && (!listing || !r.on()))
             // A sub-query has its own filter and ranking, which these do not reach.
             && self.members.query_match.is_none_or(|_| self.has_text() && self.members.sub_queries.is_none())
             && self.members.query_attributes.as_ref().is_none_or(|attributes| {
