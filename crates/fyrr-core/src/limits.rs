@@ -28,8 +28,10 @@ pub const MAX_REVISION_BYTES: usize = 256;
 pub const MAX_READER_REF_BYTES: usize = 600;
 /// A connector batch, a part of a permission read, and the body of one write request.
 pub const MAX_ENVELOPE_BYTES: u64 = 256 * 1024 * 1024;
-/// Rows a publication group collects. What is published whole may be more: a
-/// permission read, a members snapshot, and all that waits for the first publication.
+/// Rows a publication group collects, of at most [`MAX_PENDING_CONTENT_ENVELOPES`]
+/// envelopes. What is published whole may be more: a permission read, a members
+/// snapshot, the waiting parts of a listing, and all that waits for the first
+/// publication.
 pub const MAX_GROUP_ROWS: u64 = 1_000_000;
 /// A content sync starts only while less content of its source than this waits for a
 /// publication; permissions, members and a full read are not held.

@@ -480,6 +480,192 @@ pub(super) fn publish_initial(worker: &Path, commit: &Path, root: &Path) {
     publish(commit);
 }
 
+/// Requests for objects of the dataset by a commit of 60 or of 300 one-row envelopes
+/// with distinct roots: 827 and 10,034 measured for new documents, 957 and 12,048 for
+/// changed ones. From about 250 fragments on, the metadata that a session holds is read
+/// again for each index. A scan of what the commit wrote for each envelope made 5,368 of
+/// the first.
+const MANY_ENVELOPES_REQUESTS: [(usize, usize); 2] = [(60, 1_000), (300, 14_000)];
+
+/// A commit of many envelopes with distinct roots, also of more than 256, reads what
+/// they change once, not once for each of them, and applies each of them to the revision
+/// that the commit before it served.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_commit_of_many_envelopes_stays_within_its_requests_on_storage() {
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
+    let mut documents = 0;
+    for (envelopes, budget) in MANY_ENVELOPES_REQUESTS {
+        documents += envelopes;
+        for (round, text) in [(1, 2), (2, 3), (3, 4)] {
+            let content: Vec<_> = (0..envelopes)
+                .map(|n| {
+                    let (id, revision) = (format!("r{envelopes}-{n}"), format!("r{round}"));
+                    let mut document = doc(&id, &revision, &format!("fixture document {text}"));
+                    if round > 1 {
+                        document["expected_prior_revision"] = format!("r{}", round - 1).into();
+                    }
+                    json!([document])
+                })
+                .collect();
+            let epoch = format!("{envelopes}-{round}");
+            input(&root, json!({"epoch":epoch,"content":content}));
+            worker_sync(&worker, &["incremental", "--kind", "content"]);
+            let requests = listings::counted(&commit, |config| {
+                host_command(config)
+                    .args(["writer", "commit"])
+                    .output()
+                    .unwrap()
+            });
+            let dataset: usize = requests
+                .iter()
+                .filter(|(kind, _)| kind.ends_with(" dataset.lance"))
+                .map(|(_, count)| count)
+                .sum();
+            assert!(
+                dataset <= budget,
+                "{epoch}: {dataset} requests: {requests:?}"
+            );
+            let batch = rows(&worker).await;
+            let revisions = fyrr_writer::apply::strings(&batch, "source_revision").unwrap();
+            let served = roots(&batch).into_iter().enumerate();
+            let current = served
+                .filter(|(_, root)| root.starts_with(&format!("r{envelopes}-")))
+                .filter(|(row, _)| revisions.value(*row) == format!("r{round}"));
+            assert_eq!(current.count(), envelopes, "{epoch}");
+            assert_eq!(batch.num_rows(), documents, "{epoch}");
+        }
+    }
+    let (_, manifest) = publication(&worker).await;
+    assert!(manifest.open_rejections.is_empty(), "none is refused");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// One commit of many envelopes of two sources: upserts, deletes, a document that a
+/// later envelope names again, a refused and a quarantined one, with a permissions
+/// read beside them, is served as each envelope says, in its order.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_one_commit_of_mixed_envelopes_is_served_as_each_says_on_storage() {
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, true, "mixed-fixture", setup);
+    for config in [&worker, &commit] {
+        add_source(config, "second");
+        let text = std::fs::read_to_string(config).unwrap();
+        let bound = "[writer]\ndocument_max_bytes='1KiB'\n[reader]";
+        std::fs::write(config, text.replace("[reader]", bound)).unwrap();
+    }
+    let (one, two) = ("fixture document 2", "fixture document 3");
+    let reads = |readers: &[&str]| -> Vec<Value> {
+        ["kept", "gone", "twice", "refused", "long", "narrowed"]
+            .iter()
+            .map(|id| json!({"id":id,"revision":format!("p{}", readers.len()),"readers":readers}))
+            .collect()
+    };
+    input(
+        &root,
+        json!({"epoch":1,"permissions":[reads(&["grp:group"])],"content":[
+            [doc("kept", "r1", one), doc("gone", "r1", one), doc("twice", "r1", one)],
+            [doc("refused", "r1", one), doc("long", "r1", one), doc("narrowed", "r1", one)],
+        ]}),
+    );
+    let sync = |source: &str, kinds: &[&str]| {
+        let mut arguments = vec![source];
+        arguments.extend(kinds.iter().flat_map(|kind| ["--kind", kind]));
+        worker_sync(&worker, &arguments);
+    };
+    for source in ["incremental", "second"] {
+        sync(source, &["content", "permissions"]);
+    }
+    publish(&commit);
+
+    let ordered = |id, revision, text, order: u32| {
+        let mut document = doc(id, revision, text);
+        document["revision_order"] = json!(order);
+        document
+    };
+    let mut content = vec![
+        json!([doc("kept", "r2", two)]),
+        json!([{"id":"gone","delete":true,"revision":"r2"}]),
+        json!([ordered("twice", "r2", one, 1)]),
+        json!([ordered("twice", "r3", two, 2)]),
+        json!([{"id":"new","delete":true,"revision":"r1"}, doc("new-b", "r1", one)]),
+        json!([doc("new", "r2", two)]),
+        json!([doc("long", "r2", &"x".repeat(2000))]),
+        json!([{"id":"narrowed","revision":"r2","texts":[two],"readers":["grp:other"]}]),
+    ];
+    content.extend((0..20).map(|n| json!([doc(&format!("many-{n}"), "r1", one)])));
+    let mut refused = doc("refused", "r2", two);
+    refused["expected_prior_revision"] = json!("never");
+    content.push(json!([refused]));
+    input(
+        &root,
+        json!({"epoch":2,"content":content,"permissions":[reads(&["grp:group", "usr:u"])]}),
+    );
+    sync("incremental", &["content", "permissions"]);
+    sync("second", &["content"]);
+    publish(&commit);
+
+    // The permissions read of the first source alone was published, before its
+    // content, which states readers of its own and so narrows what the read stated.
+    // Publication 5 is the one commit; what it does not change is of publication 3.
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (_, manifest) = publication(&worker).await;
+    let (group, nobody) = (&["grp:group"][..], &[][..]);
+    for (source, read) in [
+        ("incremental", &["grp:group", "usr:u"][..]),
+        ("second", group),
+    ] {
+        let mut expected: Vec<_> = [
+            ("kept", "r2", two, group, 5),
+            ("long", "r1", one, read, 3),
+            ("narrowed", "r2", two, nobody, 5),
+            ("new", "r2", two, nobody, 5),
+            ("new-b", "r1", one, group, 5),
+            ("refused", "r1", one, read, 3),
+            ("twice", "r3", two, group, 5),
+        ]
+        .map(|(id, revision, text, readers, at)| (id.to_owned(), revision, text, readers, at))
+        .to_vec();
+        expected.extend((0..20).map(|n| (format!("many-{n}"), "r1", one, group, 5)));
+        expected.sort();
+        let batch = source_rows(&worker, source).await;
+        let column = |name| fyrr_writer::apply::strings(&batch, name).unwrap();
+        let mut served: Vec<_> = (0..batch.num_rows()).collect();
+        served.sort_by_key(|row| column("root_id").value(*row));
+        assert_eq!(served.len(), expected.len(), "{source}");
+        for (row, (id, revision, text, readers, at)) in served.into_iter().zip(expected) {
+            let readers: Vec<_> = readers.iter().map(|r| (*r).to_owned()).collect();
+            let rights =
+                fyrr_writer::apply::permission_readers(&loaded.config, source, &readers, &[]);
+            assert_eq!(column("root_id").value(row), id, "{source}");
+            assert_eq!(column("source_revision").value(row), revision, "{id}");
+            assert_eq!(column("searchable_text").value(row), text, "{id}");
+            let mut tokens = fyrr_writer::apply::tokens(&batch, row).unwrap();
+            tokens.sort();
+            assert_eq!(tokens, rights.unwrap(), "{id}");
+            let state = fyrr_writer::apply::state(&batch, row).unwrap();
+            assert_eq!(state.publication_sequence, at, "{id}");
+        }
+        let deleted = source_rows(&worker, &fyrr_writer::apply::state_source(source)).await;
+        assert_eq!(roots(&deleted), ["gone"], "{source}");
+        let state = fyrr_writer::apply::state(&deleted, 0).unwrap();
+        assert_eq!(
+            (state.delete_sequence, state.publication_sequence),
+            (Some(4), 5)
+        );
+        assert_eq!(manifest.chains[source][&SyncKind::Content].sequence, 31);
+    }
+    // Each source's refused envelope, its last, alone was rejected.
+    let rejected: Vec<_> = (manifest.open_rejections.iter())
+        .map(|id| fyrr_core::envelope::chain_position(id).unwrap())
+        .map(|at| (at.source_id, at.sequence))
+        .collect();
+    assert_eq!(rejected, [("incremental", 31), ("second", 31)]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A content read is refused while 1,000 content envelopes, or 16 GiB of content, of
 /// its source wait, and taken again once a publication leaves less. The content of a
 /// source whose permissions read was rejected waits, and the other sources go on

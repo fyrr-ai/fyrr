@@ -951,6 +951,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `409 namespace_not_empty`) when a listed object is not removed by a delete, as the
   folder marker `x/` on S3. It listed and deleted it without end.
 - A permissions read that changes nothing writes its cursor once less.
+- A commit of many small connector envelopes with distinct documents takes time in
+  proportion to them, not to their square: what they change is read back in one scan for
+  1,000 documents of a source, not one for each envelope, and those of a group are one
+  change of the table. A publication group collects at most 1,000 envelopes, but for a
+  unit that is published whole, so that permissions wait for no larger one.
 - A listing with `rerank` is `400 invalid_argument`, as one with `boosts` or `caps` is,
   unless it sets `enabled` to `false`. The reranker was ignored.
 - `contains_any`, `contains_all` and `contains_none` take `-0.0` and `0.0` of an array

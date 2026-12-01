@@ -8,7 +8,7 @@ use fyrr_core::config::{Config, ProcessEnvironment};
 use fyrr_core::connector::{LastEnvelope, SyncKind};
 use fyrr_core::envelope::*;
 use fyrr_core::identity::*;
-use fyrr_core::limits::MAX_ENVELOPE_AGE;
+use fyrr_core::limits::{MAX_ENVELOPE_AGE, MAX_PENDING_CONTENT_ENVELOPES};
 use fyrr_core::publication::*;
 use fyrr_core::write_contract;
 use fyrr_reader::embedding::{digest, identity};
@@ -1137,6 +1137,7 @@ pub(crate) async fn commit_group(
     let mut group: Vec<PreparedEnvelope> = Vec::new();
     let mut rows = 0u64;
     let mut bytes = 0u64;
+    let mut envelopes = 0;
     let mut sources = BTreeSet::new();
     // Select at most one envelope per source per round. A document stays whole.
     // A round takes only from the leading run of one kind: never an envelope
@@ -1168,7 +1169,7 @@ pub(crate) async fn commit_group(
                 unit.push(envelope.envelope_id.clone());
             }
         }
-        let (mut next_rows, mut next_bytes, mut over) = (0u64, 0u64, false);
+        let (mut next_rows, mut next_bytes, mut next_envelopes, mut over) = (0u64, 0u64, 0, false);
         for envelope in pending
             .iter()
             .filter(|e| unit.contains(&e.envelope_id) && weighs(e))
@@ -1178,6 +1179,7 @@ pub(crate) async fn commit_group(
                 || size > config.writer.commit.group_max_bytes.as_u64();
             next_rows = next_rows.saturating_add(work);
             next_bytes = next_bytes.saturating_add(size);
+            next_envelopes += 1;
         }
         if over {
             // An envelope prepared under larger configured bounds is committed alone and
@@ -1194,7 +1196,8 @@ pub(crate) async fn commit_group(
             .is_some_and(|n| n <= fyrr_reader::storage::group_max_rows())
             && bytes
                 .checked_add(next_bytes)
-                .is_some_and(|n| n <= config.writer.commit.group_max_bytes.as_u64());
+                .is_some_and(|n| n <= config.writer.commit.group_max_bytes.as_u64())
+            && envelopes + next_envelopes <= MAX_PENDING_CONTENT_ENVELOPES;
         // A read over the bounds of a group, each of its envelopes within them,
         // is the group alone: each envelope is applied as its own step.
         if !fits && group.iter().any(weighs) {
@@ -1202,6 +1205,7 @@ pub(crate) async fn commit_group(
         }
         rows = rows.saturating_add(next_rows);
         bytes = bytes.saturating_add(next_bytes);
+        envelopes += next_envelopes;
         sources.insert(pending[position].source_id.clone());
         group.extend(take(&mut pending, &unit));
         // A final listing can derive a full bounded group of deletes.
@@ -1615,6 +1619,61 @@ mod classify_tests {
             };
             assert_eq!(classify(&envelope, &facts), state, "{kind:?}, {beside:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    /// A group takes the envelopes of the pending bound, of all sources together, and
+    /// what is left is the next one. One that publishes nothing yet is not counted.
+    #[tokio::test]
+    async fn a_group_takes_no_more_envelopes_than_the_pending_bound() {
+        let read = |path: &str| std::fs::read(crate::repo().join("fixtures").join(path)).unwrap();
+        let mut head: ServingHead =
+            serde_json::from_slice(&read("contracts/serving-head/head.json")).unwrap();
+        head.content = None;
+        head.rejected_envelope_ids.clear();
+        let mut policy: PolicyArtifact =
+            serde_json::from_slice(&read("contracts/policy-artifact/valid.json")).unwrap();
+        policy.retired_sources.clear();
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='group'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
+        )
+        .unwrap()
+        .config;
+        let base: PreparedEnvelope =
+            fyrr_core::parse_contract(&read("contracts/prepared-envelope/content.json")).unwrap();
+        let envelope = |source: &str, sequence: u64, publishes: bool| {
+            let mut envelope = base.clone();
+            envelope.source_id = source.into();
+            envelope.sequence = sequence;
+            envelope.envelope_id = format!("{source}-{sequence}");
+            if let EnvelopePayload::Content(payload) = &mut envelope.payload {
+                payload.fragments.clear();
+                payload.documents.truncate(usize::from(publishes));
+                for document in &mut payload.documents {
+                    document.intent = DocumentIntent::Delete;
+                }
+            }
+            envelope
+        };
+        let bound = MAX_PENDING_CONTENT_ENVELOPES;
+        let mut pending = vec![envelope("a", 0, false)];
+        pending.extend((1..=bound - 2).map(|sequence| envelope("a", sequence, true)));
+        pending.extend((1..=3).map(|sequence| envelope("b", sequence, true)));
+        let group = commit_group(&config, pending.clone(), &head, &policy)
+            .await
+            .unwrap();
+        assert_eq!(group.len() as u64, bound + 1);
+        pending.retain(|e| group.iter().all(|taken| taken.envelope_id != e.envelope_id));
+        assert_eq!(pending.len(), 1);
+        let group = commit_group(&config, pending, &head, &policy)
+            .await
+            .unwrap();
+        assert_eq!(group.len(), 1);
     }
 }
 
