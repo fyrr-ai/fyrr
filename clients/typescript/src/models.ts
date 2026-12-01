@@ -75,7 +75,7 @@ export interface QueryRequest {
   fields?: ReturnFields | null;
   /** With `queries`: one ranking of all sub-queries instead of their round-robin merge. */
   fusion?: Fusion | null;
-  /** Switches the configured reranker off, or names what it scores. */
+  /** Switches the configured reranker off, or names what it scores; with a listing only `"enabled": false`. */
   rerank?: RerankChoice | null;
   /** 1-16 searches of their own, each with its filter, ranking and limit, instead of `query`, `queries` and `vector`. */
   sub_queries?: SubQuery[] | null;

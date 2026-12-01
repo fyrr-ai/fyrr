@@ -195,6 +195,19 @@ fn vector_attributes_are_read_at_the_one_version() {
         manifest["settings"]["vectors"] = bad.clone();
         assert!(parse::<ContentManifest>(&manifest).is_err(), "{bad}");
     }
+    // The schema allows the dimensions that are read, and no others.
+    let schema =
+        jsonschema::validator_for(&common::read_json("schemas/content-manifest.schema.json"))
+            .unwrap();
+    for dimensions in [0, 1, 4, 8, 12, 16, 8192, 8200] {
+        let mut manifest = manifest.clone();
+        manifest["settings"]["vectors"] = json!({"v": {"dimensions": dimensions}});
+        assert_eq!(
+            schema.is_valid(&manifest),
+            parse::<ContentManifest>(&manifest).is_ok(),
+            "{dimensions}"
+        );
+    }
     // A multi-vector attribute is kept, and only the cosine metric offers it.
     let mut multi = manifest.clone();
     multi["settings"]["vectors"] = json!({"tokens": {"dimensions": 16, "multi": true}});

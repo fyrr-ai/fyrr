@@ -920,6 +920,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A listing with `rerank` is `400 invalid_argument`, as one with `boosts` or `caps` is,
+  unless it sets `enabled` to `false`. The reranker was ignored.
+- `contains_any`, `contains_all` and `contains_none` take `-0.0` and `0.0` of an array
+  of floats for one value, as `contains` does.
+- The schemas say that the `dimensions` of a vector attribute are a multiple of 8 from 8,
+  as the server does.
 - `fyrr writer maintain` keeps the parts of a listing over 3 days old until its last one
   is applied, and a listing of which a part is gone is rejected
   (`listing_rewind_required`) and read again. It was taken without its deletes, so a

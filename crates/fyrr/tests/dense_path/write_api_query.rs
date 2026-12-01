@@ -1651,6 +1651,17 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
             "{rerank}"
         );
     }
+    // A listing has no ranking to rerank, so only switching it off is no refusal.
+    for (rerank, status) in [
+        (json!({}), 400),
+        (json!({"query": "alpha"}), 400),
+        (json!({"attribute": "text"}), 400),
+        (json!({"enabled": false}), 200),
+    ] {
+        let listing =
+            json!({"order": "updated_at", "output": "metadata", "rerank": rerank.clone()});
+        assert_eq!(ask(&reader, listing).await.0, status, "{rerank}");
+    }
     assert_eq!(provider.calls(), 4);
 
     // A search by vector alone has no text to score against, unless the

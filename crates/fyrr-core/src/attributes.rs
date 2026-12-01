@@ -411,7 +411,10 @@ pub fn check_indexes(
 #[serde(deny_unknown_fields)]
 pub struct VectorAttribute {
     /// Numbers in each vector of the column, a multiple of 8 from 8 to 8192.
-    #[schemars(range(min = 1, max = DIMENSIONS_MAX))]
+    #[schemars(
+        range(min = DIMENSIONS_MULTIPLE, max = DIMENSIONS_MAX),
+        extend("multipleOf" = DIMENSIONS_MULTIPLE)
+    )]
     pub dimensions: u32,
     /// A declared `string` attribute whose value the writer embeds, with the
     /// namespace's embedding model, into a row that brings no vector of its
