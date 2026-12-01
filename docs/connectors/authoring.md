@@ -192,6 +192,15 @@ cursor or a namespace copy, and goes back to an earlier cursor after a refused
 envelope. A connector that reads a log either compacts it or sets
 `revision_order`.
 
+When it is committed, a listing spares the documents delivered after it was read that
+a publication took or that wait for one, but no delivery that is unconfirmed or behind
+a broken content chain. What the connector skips as unchanged is not delivered: a
+document that left and came back may be deleted until it is sent again. A listing that
+is committed more than an hour after the next publication, when `writer maintain` has
+deleted the one it was read against (over `writer.purge_window` old), may delete a
+document that was delivered since in the served revision, or quarantined: a delivery read
+after that brings it back, with a higher `revision_order` or none.
+
 A delete, by a `Delete` or by a complete listing, ends the rights of its
 document. An upsert of a deleted `root_id` is a new document to its readers:
 

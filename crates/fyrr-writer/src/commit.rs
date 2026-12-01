@@ -12,7 +12,7 @@ use fyrr_core::limits::MAX_ENVELOPE_AGE;
 use fyrr_core::publication::*;
 use fyrr_core::write_contract;
 use fyrr_reader::embedding::{digest, identity};
-use fyrr_reader::storage::{dataset_uri, hash_principal, namespace_store};
+use fyrr_reader::storage::{dataset_uri, hash_principal, namespace_store, read_older_manifest};
 use lance::Dataset;
 use lance::dataset::transaction::Operation;
 use lance::index::DatasetIndexExt;
@@ -525,6 +525,55 @@ async fn walk<L: Link>(
     found.links.reverse();
     let visited = found.ids.clone();
     Ok((Some(found), visited))
+}
+
+/// The documents that the content of its source delivered to the publications since
+/// the read of `listing`, the quarantined ones by the digest of their ID: nothing when
+/// its base manifest or a link of the chain is gone.
+pub(crate) async fn delivered_since_read(
+    config: &Config,
+    head: &ServingHead,
+    listing: &PreparedEnvelope,
+) -> Result<BTreeSet<String>> {
+    use fyrr_reader::storage::StorageError::PublicationInvalid;
+    let mut delivered = BTreeSet::new();
+    let (Some(now), Some(base)) = (&head.content, &listing.base_head) else {
+        return Ok(delivered);
+    };
+    let base = &base.content_publication_id;
+    if now.publication_id == *base {
+        return Ok(delivered);
+    }
+    let (store, root) = namespace_store(config)?;
+    let path = format!("publications/{base}.json");
+    let base = match read_older_manifest(store.as_ref(), &root, &path, None).await {
+        Ok(Some(manifest)) => Taken::of(&manifest),
+        Ok(None) | Err(PublicationInvalid) => return Ok(delivered),
+        Err(error) => return Err(error.into()),
+    };
+    let source = &listing.source_id;
+    let last = taken(config, head).await?;
+    let last = last.watermark(source, SyncKind::Content);
+    let (walked, _) = walk::<PreparedEnvelope>(
+        config,
+        store.as_ref(),
+        &root,
+        (source, SyncKind::Content),
+        last.map(|end| end.id.clone()),
+        base.watermark(source, SyncKind::Content),
+        &BTreeMap::new(),
+    )
+    .await?;
+    for link in walked.into_iter().flat_map(|walk| walk.links) {
+        if let EnvelopePayload::Content(p) = link.payload {
+            // A delete is no delivery, also one that apply skipped.
+            let content = p.documents.into_iter();
+            let content = content.filter(|d| d.intent != DocumentIntent::Delete);
+            delivered.extend(content.map(|d| d.root_id));
+            delivered.extend(p.quarantined.into_iter().map(|q| q.root_digest));
+        }
+    }
+    Ok(delivered)
 }
 
 /// What the log holds of the chain of `source` and `kind`, for a cursor that

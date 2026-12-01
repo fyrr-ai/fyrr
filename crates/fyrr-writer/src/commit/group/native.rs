@@ -269,7 +269,7 @@ impl<'a> ContentWork<'a> {
                             continue;
                         }
                         let Some((keys, fragments, finished)) =
-                            crate::apply::reconcile(config, ds, envelope, sequence, waiting)
+                            crate::apply::reconcile(config, head, ds, envelope, sequence, waiting)
                                 .await?
                         else {
                             // It is rejected whole: so are its parts of this pass.
