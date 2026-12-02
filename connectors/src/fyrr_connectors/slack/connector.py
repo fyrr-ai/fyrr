@@ -8,7 +8,15 @@ from bisect import bisect_left, bisect_right
 from dataclasses import replace
 
 from .._http import MAX_ENTRIES
-from ..arrow import Delete, Metadata, Section, Upsert, document_changes
+from ..arrow import (
+    Delete,
+    Metadata,
+    Section,
+    Upsert,
+    batch_bytes,
+    batch_weight,
+    document_changes,
+)
 from ..connector import (
     Connector,
     ContainerGrant,
@@ -267,11 +275,14 @@ class Slack(Connector[Settings, Scope]):
         self._open(cursor)
         durable = cursor or Cursor(self.state.scope).encode()
         pending: dict[str, Upsert | Delete] = {}
+        # The Arrow bytes of each pending change alone; their sum bounds the batch's.
+        weights: dict[str, int] = {}
         acknowledged = set(self.known)
 
         def flush(end):
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=end)
             pending.clear()
+            weights.clear()
             return batch
 
         for identity, channel in list(self.channels.items()):
@@ -317,12 +328,20 @@ class Slack(Connector[Settings, Scope]):
                     section.text == "\0" for section in change.sections
                 ):
                     bad.add(change.root_id)
-                if (
-                    document_changes([change]).get_total_buffer_size()
-                    > self.context.limits.max_bytes
-                ):
+                encoded = document_changes([change])
+                if encoded.get_total_buffer_size() > self.context.limits.max_bytes:
                     raise ValueError("slack_batch_limit")
+                weight = batch_weight(encoded)
                 candidate = {**pending, change.root_id: change}
+                bound = sum(weights.values()) - weights.get(change.root_id, 0) + weight
+
+                def over(candidate=candidate, bound=bound) -> bool:
+                    limit = self.context.limits.max_bytes
+                    return (
+                        len(candidate) > self.context.limits.max_rows
+                        or batch_bytes(candidate.values(), bound, limit) > limit
+                    )
+
                 targets = (
                     self.migrations.get(change.root_id, set())
                     if isinstance(change, Delete)
@@ -340,18 +359,13 @@ class Slack(Connector[Settings, Scope]):
                         or any(section.text == "\0" for section in prepared.sections)
                         for key in targets
                     )
-                    or document_changes(candidate.values()).num_rows > self.context.limits.max_rows
-                    or document_changes(candidate.values()).get_total_buffer_size()
-                    > self.context.limits.max_bytes
+                    or over()
                 ):
                     continue
-                if pending and (
-                    document_changes(candidate.values()).num_rows > self.context.limits.max_rows
-                    or document_changes(candidate.values()).get_total_buffer_size()
-                    > self.context.limits.max_bytes
-                ):
+                if pending and over():
                     yield flush(durable)
                 pending[change.root_id] = change
+                weights[change.root_id] = weight
                 if isinstance(change, Upsert):
                     self.known[change.root_id] = change.source_revision
                 else:

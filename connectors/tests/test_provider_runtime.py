@@ -548,3 +548,94 @@ def test_a_listing_longer_than_the_contract_allows_in_one_part_is_split(tmp_path
     )
     parts = [document["body"]["root_ids"] for document in result.documents]
     assert list(map(len, parts)) == [MAX_READERS, 1]
+
+
+def test_batch_bytes_decides_as_encoding_every_candidate_would() -> None:
+    import random
+
+    from fyrr_connectors.arrow import (
+        Delete,
+        Location,
+        Metadata,
+        Section,
+        Upsert,
+        batch_bytes,
+        batch_weight,
+    )
+
+    rng = random.Random(605)
+    alphabet = ["a", "\u00e9", "\u4e2d", "\U0001f600", " "]
+    meta = Metadata(source_uri="https://example.invalid/d", source_type="t")
+
+    def section() -> Section:
+        located = rng.random() < 0.5
+        return Section(
+            text="".join(rng.choice(alphabet) for _ in range(rng.randint(1, 120))),
+            location=Location(
+                kind="heading", label=rng.choice([None, "H"]), index=rng.choice([None, 3])
+            )
+            if located
+            else None,
+            readers=rng.choice([None, ("grp:a",), ("grp:a", "usr:b")]),
+            vector=rng.choice([None, [0.5, 0.25, 1.0, 2.0]]),
+        )
+
+    def change(i: int):
+        roll = rng.random()
+        if roll < 0.15:
+            return Delete(root_id=f"r{i}")
+        if roll < 0.3:
+            # A quarantine marker: one section, no location.
+            return Upsert(
+                root_id=f"r{i}", source_revision="v", metadata=meta, sections=[Section(text="\0")]
+            )
+        return Upsert(
+            root_id=f"r{i}",
+            source_revision="v1",
+            metadata=meta,
+            sections=[section() for _ in range(rng.randint(1, 6))],
+            readers=tuple(f"grp:g{j}" for j in range(rng.randint(0, 3))),
+            revision_order=rng.choice([None, 5]),
+        )
+
+    def batches(changes, limit):
+        exact, bounded = [[]], [[]]
+        bound = 0
+        for item in changes:
+            weight = batch_weight(document_changes([item]))
+            fits = document_changes([*exact[-1], item]).get_total_buffer_size() <= limit
+            if exact[-1] and not fits:
+                exact.append([])
+            exact[-1].append(item)
+            if bounded[-1] and batch_bytes([*bounded[-1], item], bound + weight, limit) > limit:
+                bounded.append([])
+                bound = 0
+            bounded[-1].append(item)
+            bound += weight
+        return bounded, exact
+
+    for _ in range(300):
+        changes = [change(i) for i in range(rng.randint(1, 25))]
+        bounded, exact = batches(changes, rng.randint(800, 20_000))
+        assert bounded == exact
+    # Located sections beside a marker: alone neither holds a location bitmap,
+    # together each location column does, so the batch outweighs its parts.
+    for headings in (4_000, 8_192):
+        located = Upsert(
+            root_id="a",
+            source_revision="v",
+            metadata=meta,
+            sections=[
+                Section(text=f"h{n}", location=Location(kind="heading", label=f"H{n}", index=n))
+                for n in range(headings)
+            ],
+        )
+        marker = Upsert(
+            root_id="b", source_revision="v", metadata=meta, sections=[Section(text="\0")]
+        )
+        parts = sum(document_changes([c]).get_total_buffer_size() for c in (located, marker))
+        whole = document_changes([located, marker]).get_total_buffer_size()
+        assert parts < whole
+        for limit in (parts, whole - 1):
+            bounded, exact = batches([located, marker], limit)
+            assert bounded == exact == [[located], [marker]]

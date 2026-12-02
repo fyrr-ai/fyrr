@@ -341,3 +341,50 @@ PINNED_REVISIONS = {
 
 def test_documents_the_contract_accepted_keep_their_revision():
     assert valid_document_revisions(render) == PINNED_REVISIONS
+
+
+def test_github_converts_each_change_a_bounded_number_of_times(github, index, monkeypatch):
+    """32 documents in one batch: each change is encoded alone a few times, never
+    again as part of every growing candidate batch (#605)."""
+    from dataclasses import replace
+
+    from fyrr_connectors import arrow
+
+    # Every change converted to an Arrow row, by the provider or a helper.
+    rows = []
+    convert = arrow._row
+
+    def counted(change):
+        rows.append(1)
+        return convert(change)
+
+    monkeypatch.setattr(arrow, "_row", counted)
+    index.limits = replace(index.limits, max_rows=32)
+    for n in range(1, 33):
+        github.topic(number=n, body=f"Úkol {n}: žluťoučký kůň")
+    assert len(index.sync()) == 32
+    assert sum(rows) <= 4 * 32
+
+
+def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(github):
+    """Alone, neither a file of located sections nor a quarantine marker holds a
+    location bitmap; together each location column does, so their batch is
+    larger than their sizes add up to. At one byte under it, they are two
+    batches (#605)."""
+    from github_kit import Index
+
+    headings = "\n\n".join(f"# Heading {n}\n\nText {n}." for n in range(400))
+    github.branch(1, {"a.md": headings, "b.md": "\0"})
+    roomy = replace(Index(github).limits, document_max_bytes=1 << 20, max_bytes=1 << 24)
+    (whole,) = [
+        batch.changes for batch in Index(github, limits=roomy).run() if batch.changes.num_rows
+    ]
+    assert whole.num_rows == 2
+    located = [s for s in rows_to_json(whole)[0]["sections"] if s.get("location")]
+    assert located, "the file's sections carry locations"
+    limit = whole.get_total_buffer_size() - 1
+    tight = Index(github, limits=replace(roomy, max_bytes=limit))
+    sizes = [
+        batch.changes.get_total_buffer_size() for batch in tight.run() if batch.changes.num_rows
+    ]
+    assert len(sizes) == 2 and max(sizes) <= limit

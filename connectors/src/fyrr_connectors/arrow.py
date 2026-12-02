@@ -197,6 +197,39 @@ def document_changes(changes: Iterable[Upsert | Delete]) -> pa.RecordBatch:
     return batch
 
 
+def _absent_bitmaps(array: pa.Array) -> int:
+    """The bytes of the validity bitmaps `array` would hold, at every nesting
+    level, if it held a null: pyarrow leaves the bitmap out of an array without
+    one, but a batch that joins it with a null needs it."""
+    extra = 0 if array.buffers()[0] is not None else (len(array) + 7) // 8
+    if pa.types.is_list(array.type):
+        extra += _absent_bitmaps(array.values)
+    elif pa.types.is_struct(array.type):
+        extra += sum(_absent_bitmaps(array.field(i)) for i in range(array.type.num_fields))
+    return extra
+
+
+def batch_weight(batch: pa.RecordBatch) -> int:
+    """The Arrow bytes of `batch`, with a validity bitmap for every array that
+    holds none. The weights of separately encoded changes add up to no less than
+    the bytes of one batch of them all: its fixed-width values and texts add
+    up, it holds one offset per value plus one for each column where each
+    change brings its own extra one, and its bitmaps take no more bytes than
+    theirs. The document-change schema has no dictionary or 64-bit offsets."""
+    return batch.get_total_buffer_size() + sum(_absent_bitmaps(c) for c in batch.columns)
+
+
+def batch_bytes(changes: Iterable[Upsert | Delete], bound: int, limit: int) -> int:
+    """The Arrow bytes of `changes`, as far as `limit` needs them: `bound`, the
+    sum of their `batch_weight`s (or more), stands in while it is within
+    `limit`; past it the changes are encoded to measure them. Comparing the
+    result with `limit` decides as encoding every candidate batch would,
+    without encoding a growing prefix for each change."""
+    if bound <= limit:
+        return bound
+    return document_changes(changes).get_total_buffer_size()
+
+
 def check_document_changes(batch: pa.RecordBatch) -> None:
     """Check a batch against this SDK's contract: exact schema, no nulls in
     non-nullable fields at any depth, and every row's semantic rules."""
