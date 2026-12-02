@@ -512,6 +512,7 @@ async fn restore_held(
         false,
         // The indexes stand as the restored publication built them.
         Some(&target.settings.namespace.attribute_indexes),
+        None,
     )
     .await?;
     Ok(serde_json::json!({
@@ -994,7 +995,19 @@ async fn turn_held(
     if head.content.is_some() {
         let dataset = pinned(config, &head).await?;
         let work = lineage(lease, &head);
-        commit::publish(config, lease, &dataset, head, work, &[], false, true, None).await?;
+        commit::publish(
+            config,
+            lease,
+            &dataset,
+            head,
+            work,
+            &[],
+            false,
+            true,
+            None,
+            None,
+        )
+        .await?;
     }
     Ok(Outcome::Completed)
 }
@@ -1031,6 +1044,7 @@ async fn build_indexes(
         false,
         false,
         Some(&built),
+        None,
     )
     .await?;
     Ok(())
@@ -1674,7 +1688,19 @@ async fn merge_step(
     if dataset.version().version == before {
         return Ok(None);
     }
-    commit::publish(config, lease, &dataset, head, work, &[], false, false, None).await?;
+    commit::publish(
+        config,
+        lease,
+        &dataset,
+        head,
+        work,
+        &[],
+        false,
+        false,
+        None,
+        None,
+    )
+    .await?;
     Ok(Some(rows))
 }
 
@@ -1730,6 +1756,7 @@ async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -
             &[],
             true,
             false,
+            None,
             None,
         )
         .await?;
@@ -3012,7 +3039,19 @@ async fn compact_step(
     )
     .await?;
     commit::record_transaction(&dataset, &mut work, before).await?;
-    commit::publish(config, lease, &dataset, head, work, &[], false, false, None).await?;
+    commit::publish(
+        config,
+        lease,
+        &dataset,
+        head,
+        work,
+        &[],
+        false,
+        false,
+        None,
+        None,
+    )
+    .await?;
     crate::telemetry::compaction_done(rewritten, start.elapsed());
     Ok(true)
 }

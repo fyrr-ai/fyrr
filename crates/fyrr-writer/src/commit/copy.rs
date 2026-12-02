@@ -192,6 +192,7 @@ pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
         false,
         false,
         Some(&manifest.settings.namespace.attribute_indexes),
+        None,
     )
     .await?;
 

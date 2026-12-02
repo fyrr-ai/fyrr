@@ -102,6 +102,7 @@ pub(crate) async fn change_schema(
             false,
             false,
             None,
+            None,
         )
         .await?;
         Ok(())
