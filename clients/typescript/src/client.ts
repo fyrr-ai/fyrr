@@ -21,6 +21,9 @@ import type {
 // `408 deadline_exceeded` before the client gives up. A request with a longer `deadline_ms`
 // needs a longer `timeoutMs`.
 export const DEFAULT_TIMEOUT_MS = 30_000;
+// The longest timeout a Node.js timer keeps: `AbortSignal.timeout` refuses a fraction and a value
+// above 2^32 - 1, and fires after 1 ms for one above 2^31 - 1 (Node.js 22 and 24).
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 // The server asks for 60 s after a `429`; a larger `Retry-After` is raised, not waited for.
 const MAX_RETRY_AFTER_MS = 120_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -70,7 +73,7 @@ export interface ClientOptions {
   writerUrl?: string;
   /** An API key or an OIDC access token. */
   apiKey: string;
-  /** Per attempt, in milliseconds. Default 30,000. */
+  /** Per attempt, in whole milliseconds from 1 to 2,147,483,647 (about 24.8 days). Default 30,000. */
   timeoutMs?: number;
   /** Retries after the first attempt. Default 3. */
   maxRetries?: number;
@@ -146,7 +149,7 @@ export class Client {
     };
     this.#authorization = `Bearer ${checkedKey(options.apiKey)}`;
     this.#transport = options.transport ?? nodeTransport;
-    this.#timeoutMs = checkedNumber("timeoutMs", options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 1);
+    this.#timeoutMs = checkedNumber("timeoutMs", options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 1, true, MAX_TIMEOUT_MS);
     this.#maxRetries = checkedNumber("maxRetries", options.maxRetries ?? 3, 0, true);
     this.#backoffMs = checkedNumber("backoffMs", options.backoffMs ?? 500, 0);
   }
@@ -316,9 +319,10 @@ function checkedKey(apiKey: string): string {
   return key;
 }
 
-function checkedNumber(name: string, value: number, min: number, integer = false): number {
-  if (!Number.isFinite(value) || value < min || (integer && !Number.isInteger(value))) {
-    throw new RangeError(`${name} must be a ${integer ? "whole " : ""}number of at least ${min}`);
+function checkedNumber(name: string, value: number, min: number, integer = false, max = Infinity): number {
+  if (!Number.isFinite(value) || value < min || value > max || (integer && !Number.isInteger(value))) {
+    const range = max === Infinity ? `of at least ${min}` : `from ${min} to ${max}`;
+    throw new RangeError(`${name} must be a ${integer ? "whole " : ""}number ${range}`);
   }
   return value;
 }

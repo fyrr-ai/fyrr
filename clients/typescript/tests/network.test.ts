@@ -231,3 +231,37 @@ test("NODE_DEBUG=http does not print the key", async () => {
     server.close();
   }
 });
+
+test("a timeout a Node.js timer cannot keep is refused before any attempt", async () => {
+  let received = 0;
+  const { url, server } = await serve((request, response) => {
+    request.resume();
+    received++;
+    answer(response, { hits: [] });
+  });
+  const warnings: Error[] = [];
+  const warn = (warning: Error) => warnings.push(warning);
+  process.on("warning", warn);
+  try {
+    for (const timeoutMs of [1.5, 2 ** 31, 2 ** 32 - 1, 2 ** 32]) {
+      const counter = counting();
+      assert.throws(() => new Client({ readerUrl: url, apiKey: "k", transport: counter.transport, timeoutMs }), RangeError);
+      assert.equal(counter.calls(), 0);
+    }
+    assert.equal(received, 0);
+    for (const timeoutMs of [2 ** 31 - 1, 30_000, undefined]) {
+      const counter = counting();
+      const client = new Client({ readerUrl: url, apiKey: "k", transport: counter.transport, timeoutMs });
+      assert.deepEqual((await client.query("ns", {})).hits, []);
+      assert.equal(counter.calls(), 1);
+    }
+    assert.equal(received, 3);
+    // `TimeoutOverflowWarning` is how Node.js says it replaced a delay with 1 ms.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(warnings, []);
+  } finally {
+    process.off("warning", warn);
+    server.closeAllConnections();
+    server.close();
+  }
+});

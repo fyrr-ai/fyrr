@@ -324,6 +324,13 @@ test("a URL or a number that is wrong is refused at construction", () => {
   for (const bad of [{ timeoutMs: 0 }, { maxRetries: -1 }, { maxRetries: 1.5 }, { backoffMs: Number.NaN }]) {
     assert.throws(() => new Client({ ...options, ...bad }), RangeError);
   }
+  // A Node.js timer refuses a fraction and fires at once beyond 2^31 - 1 ms.
+  for (const timeoutMs of [1.5, 2 ** 31, 2 ** 32 - 1, 2 ** 32, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => new Client({ ...options, timeoutMs }), {
+      name: "RangeError",
+      message: "timeoutMs must be a whole number from 1 to 2147483647",
+    });
+  }
 });
 
 /** A server that lists names by prefix and refuses more than `limit` (10,000 in fyrr). */
