@@ -935,6 +935,27 @@ test('a partial import keeps earlier runs and cells under the same benchmark fin
   assert.deepEqual(kept.systems.map(runKey), measuredData.systems.map(runKey));
   assert.deepEqual(kept.details, measuredData.details);
 });
+test('repeated previous detail keys keep every previous cell under the incoming row', () => {
+  const [one, two, three] = measuredData.details!.slice(0, 3).map(row => structuredClone(Object.values(row.results)[0]!));
+  assert.notDeepEqual(one, two);
+  assert.notDeepEqual(one, three);
+  const current = structuredClone(measuredData);
+  type Detail = NonNullable<Results['details']>[number];
+  const row: Detail = { id: 'repeated', label: 'first', kind: 'question', metric: 'recall_at_10', results: {} };
+  // Three previous rows with one key, the second with an explicit default variant.
+  const rows: Detail[] = [{ ...row, results: { fyrr: one } }, { ...row, label: 'second', variant: 'default', results: { onyx: one } }, { ...row, label: 'third', results: { fyrr: two } }];
+  current.details = [rows[0], ...current.details!, rows[1], rows[2]];
+  const kept = importInto(current, oneRun({}));
+  assert.equal(kept.child.status, 0, kept.child.stderr);
+  assert.deepEqual(parseResults(JSON.parse(kept.after)).details, [{ ...rows[2], results: { fyrr: two, onyx: one } }, ...measuredData.details!]);
+  // An incoming row with the key replaces only its own cells.
+  const incoming: Detail = { ...row, label: 'incoming', results: { fyrr: three } };
+  const overlaid = importInto(current, { ...oneRun({}), details: [incoming] });
+  assert.equal(overlaid.child.status, 0, overlaid.child.stderr);
+  assert.deepEqual(parseResults(JSON.parse(overlaid.after)).details, [{ ...incoming, results: { fyrr: three, onyx: one } }, ...measuredData.details!]);
+  // Under new fingerprints the previous onyx cell would be carried, so the import is refused.
+  assertRejected(importInto(current, reimport({ freeze_sha256: fingerprint }, { details: [...measuredData.details!, incoming] })), /benchmark\.freeze_sha256 differs .*question\/recall_at_10\/repeated\/onyx/);
+});
 test('a partial import refuses an ID, freeze or protocol mismatch before writing', () => {
   for (const field of ['id', 'freeze_sha256', 'protocol_sha256']) {
     const value = field === 'id' ? 'enterpriserag-small-v2' : fingerprint;

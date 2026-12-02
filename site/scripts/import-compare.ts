@@ -20,7 +20,12 @@ if (!incoming.systems.every((system: unknown) => plain(system) && typeof system.
 const incomingSystems: Run[] = incoming.systems;
 const detailKey = (row: Detail) => JSON.stringify([row.kind, row.metric, row.id, row.variant ?? 'default']);
 const incomingDetails = new Map<string, Detail>((incoming.details ?? []).map((row: Detail) => [detailKey(row), row]));
+// The data validator accepts repeated detail keys. A merged row is the last
+// incoming or previous row with its key, over the cells of every previous row
+// with that key in order, so no previous cell is lost.
 const currentDetails = new Map((current.details ?? []).map(row => [detailKey(row), row]));
+const previousCells = new Map<string, Detail['results']>();
+for (const row of current.details ?? []) previousCells.set(detailKey(row), { ...previousCells.get(detailKey(row)), ...row.results });
 // A run without a date, a version or any recorded observation is an empty site placeholder.
 const observed = (value: unknown): boolean => Number.isFinite(value) || value !== null && typeof value === 'object' && Object.values(value).some(observed);
 const unmeasured = (system: Run) => !system.date && Object.keys(system.version).length === 0 && Object.values(system.metrics).every(metric => metric.status === 'n/e') && !observed([system.ingest_diagnostics, system.default_ingest_baseline]);
@@ -33,9 +38,8 @@ const retained = current.systems.filter(system => {
 const systems = [...new Map([...retained, ...incomingSystems].map(system => [runKey(system), system])).values()];
 const pairs = new Set(systems.map(runKey));
 const details = [...new Set([...currentDetails.keys(), ...incomingDetails.keys()])].map(key => {
-  const previous = currentDetails.get(key), next = incomingDetails.get(key);
-  const row = (next ?? previous)!;
-  return { ...row, results: Object.fromEntries(Object.entries({ ...previous?.results, ...next?.results }).filter(([id]) => pairs.has(runKey({ id, variant: row.variant })))) };
+  const row = (incomingDetails.get(key) ?? currentDetails.get(key))!;
+  return { ...row, results: Object.fromEntries(Object.entries({ ...previousCells.get(key), ...row.results }).filter(([id]) => pairs.has(runKey({ id, variant: row.variant })))) };
 }).filter(row => Object.keys(row.results).length > 0);
 // A partial import inherits the global benchmark fingerprints of the incoming
 // file, so the merge may only keep measurements taken against the same benchmark.
