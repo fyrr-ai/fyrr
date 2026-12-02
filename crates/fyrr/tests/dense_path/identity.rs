@@ -685,3 +685,87 @@ async fn a_repeated_credential_is_read_once_on_storage() {
         "operations {methods:?}"
     );
 }
+
+/// A writer that read a credential, then lost its lease before it wrote the
+/// new value, writes nothing over the value the next holder stored: its write
+/// is refused with `lease_lost`, and the later value stays.
+async fn a_stale_credential_write_keeps_the_later_value(backend: Backend) {
+    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use std::time::Duration;
+    let (config, _root) = setup_sized(backend, 0);
+    success(&config, &["writer", "namespace", "create"]);
+    let credential = |config: &Path, value: &str| {
+        let mut command = host_command(config);
+        command
+            .args(["writer", "credential", "--name", "audit", "--from-env"])
+            .arg("FYRR_TEST_CREDENTIAL")
+            .env("FYRR_TEST_CREDENTIAL", value);
+        command
+    };
+    let stored = async || {
+        let loaded = fyrr_core::config::load(&config).unwrap().config;
+        let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+        let name = fyrr_core::limits::digest(b"audit");
+        let path = format!("{namespace}/credentials/{}.json", &name[7..]);
+        let object = store.get(&path.as_str().into()).await.unwrap();
+        object.bytes().await.unwrap()
+    };
+    let first = credential(&config, "first").output().unwrap();
+    assert!(first.status.success(), "{}", report(&first));
+    // Writer A is held at its write of the credential, after its lease check.
+    let (gate, hook) = RequestGate::new(|request, _, after| {
+        !after && request.starts_with("PUT ") && request.contains("/credentials/")
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let gate = gate; // Released before the proxy is joined.
+    let stale = credential(&proxied(&config, &proxy), "stale")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    gate.entered();
+    let signal = |name: &str| {
+        let pid = stale.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args([name, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    // No renewal while its lease runs out and writer B stores another value.
+    signal("-STOP");
+    fyrr_core::clock::advance(fyrr_core::limits::LEASE_TTL + Duration::from_secs(1)).unwrap();
+    let later = credential(&config, "later").output().unwrap();
+    assert!(later.status.success(), "{}", report(&later));
+    let held = stored().await;
+    signal("-CONT");
+    gate.release();
+    let stale = stale.wait_with_output().unwrap();
+    assert!(!stale.status.success(), "{}", report(&stale));
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("lease_lost"),
+        "{}",
+        report(&stale)
+    );
+    assert_eq!(
+        stored().await,
+        held,
+        "the stale write replaced the later value"
+    );
+    drop(gate);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer executables on local storage; scripts/ci"]
+async fn a_stale_credential_write_keeps_the_later_value_on_local_storage() {
+    a_stale_credential_write_keeps_the_later_value(Backend::Local).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer executables on the S3 fixture; scripts/ci"]
+async fn a_stale_credential_write_keeps_the_later_value_on_real_s3() {
+    a_stale_credential_write_keeps_the_later_value(Backend::S3).await;
+}

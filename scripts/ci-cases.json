@@ -414,6 +414,7 @@
     },
     "cases": {
       "full:fyrr:test:integration/dense_path::corrections::mirror_endpoint_isolation_on_real_s3": {"tier": "full", "seconds": 8.045},
+      "full:fyrr:test:integration/dense_path::identity::a_stale_credential_write_keeps_the_later_value_on_real_s3": {"tier": "full", "seconds": 10},
       "full:fyrr:test:integration/privacy::identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_closed": {"tier": "full", "seconds": 14.686},
       "full:fyrr:test:integration/privacy::identity_storage_writer_embedding_cache_and_failures_keep_values_private": {"tier": "full", "seconds": 8.45}
     }

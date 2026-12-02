@@ -161,20 +161,30 @@ pub async fn credential_put(config: &Config, name: &str, from: &str) -> Result<s
             let (store, root) = fyrr_reader::storage::namespace_store(config)?;
             let path = credential_path(&root, name);
             // Refuse old envelopes after rotation, even if a fresh source secret is supplied.
-            match store.get(&path).await {
+            let mode = match store.get(&path).await {
                 Ok(object) => {
+                    let version = crate::lease::version_of(&object.meta);
                     let held = parse_sealed(object).await?;
                     crate::lease::rewritten::<EncryptedSecret>(held.schema_version)?;
                     if open(config, &path, &held)? == secret.expose().as_bytes() {
                         return Ok(serde_json::json!({"stored":true,"changed":false}));
                     }
+                    PutMode::Update(version)
                 }
-                Err(object_store::Error::NotFound { .. }) => {}
+                Err(object_store::Error::NotFound { .. }) => PutMode::Create,
                 Err(_) => return Err(WriterError::StorageUnavailable),
-            }
+            };
             let envelope = seal(config, &path, secret.expose().as_bytes())?;
             let _ = lease.head().await?;
-            store.put(&path, write_contract(&envelope).into()).await?;
+            // Only over what was read: a writer whose lease ran out meanwhile
+            // never replaces what the next holder stored.
+            crate::lease::cas_put(store.as_ref(), &path, &envelope, mode)
+                .await
+                .map_err(|error| match error {
+                    object_store::Error::Precondition { .. }
+                    | object_store::Error::AlreadyExists { .. } => WriterError::LeaseLost,
+                    _ => WriterError::StorageUnavailable,
+                })?;
             Ok(serde_json::json!({"stored":true,"changed":true}))
         }
         .await
