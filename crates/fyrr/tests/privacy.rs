@@ -977,8 +977,10 @@ mod providers {
                     "writer",
                     "sync",
                     "--dry-run",
+                    // Long enough for the Python host to start on a busy machine,
+                    // which took more than 2 s; `child-timeout` waits it out.
                     "--timeout",
-                    "2s",
+                    "5s",
                 ])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
