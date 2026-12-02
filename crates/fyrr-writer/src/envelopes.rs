@@ -24,7 +24,6 @@ async fn source_reads(
     config: &Config,
     policy: &fyrr_core::publication::PolicyArtifact,
 ) -> Result<Vec<serde_json::Value>> {
-    let (store, root) = namespace_store(config)?;
     let now = fyrr_core::clock::now();
     let mut reads = Vec::new();
     for source in config
@@ -40,21 +39,15 @@ async fn source_reads(
             if interval.is_none() {
                 continue;
             }
-            let path =
-                root.clone()
-                    .join("cursors")
-                    .join(format!("{}-{}.json", source.id, kind.as_str()));
             // A missing, damaged or never-completed cursor is a null read: a
             // connector broken from the start must show up too.
-            let state = match store.get(&path).await {
-                Ok(object) => fyrr_core::parse_contract::<fyrr_core::connector::CursorState>(
-                    &object.bytes().await?,
-                )
-                .ok(),
-                Err(object_store::Error::NotFound { .. }) => None,
-                Err(_) => return Err(WriterError::StorageUnavailable),
-            }
-            .filter(|state| state.updated_at > chrono::DateTime::UNIX_EPOCH);
+            let state =
+                match crate::sync_lease::CursorLease::peek(config, &source.id, kind).await {
+                    Ok(state) => state,
+                    Err(WriterError::CursorInvalid) => None,
+                    Err(error) => return Err(error),
+                }
+                .filter(|state| state.updated_at > chrono::DateTime::UNIX_EPOCH);
             reads.push(serde_json::json!({
                 "source_id": source.id,
                 "kind": kind,
@@ -159,7 +152,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
                     // Attributed by the chain that names it, as the committer does.
                     Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
                         envelopes += 1;
-                        let id = path.filename().and_then(|n| n.strip_suffix(".json"));
+                        let id = crate::commit::envelope_id_of(&path);
                         if let Some(id) = id.filter(|id| !taken.contains(id)) {
                             unreadable.insert(id.to_owned());
                         }
@@ -340,10 +333,7 @@ pub(crate) async fn discard(
             crate::io::bounded(files, |file| async move {
                 lease.head().await?;
                 let fragment = Path::from(format!("{root}/dataset.lance/{}", file.path));
-                match deletion_store.delete(&fragment).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-                    Err(_) => Err(WriterError::StorageUnavailable),
-                }
+                crate::commit::remove(deletion_store, &fragment).await
             })
             .await?;
             // The envelope is the retry index for these retired fragments.
@@ -355,10 +345,7 @@ pub(crate) async fn discard(
     let deletion_store = store.as_ref();
     crate::io::bounded(retired, |path| async move {
         lease.head().await?;
-        match deletion_store.delete(&path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(_) => Err(WriterError::StorageUnavailable),
-        }
+        crate::commit::remove(deletion_store, &path).await
     })
     .await?;
     durability.finish().await?;

@@ -25,7 +25,7 @@ pub struct CursorLease {
     ttl: Duration,
     observed: fyrr_reader::storage::ObservedDurability,
 }
-fn cursor_path(root: &Path, source: &str, kind: SyncKind) -> Path {
+pub(crate) fn cursor_path(root: &Path, source: &str, kind: SyncKind) -> Path {
     root.clone()
         .join("cursors")
         .join(format!("{source}-{}.json", kind.as_str()))

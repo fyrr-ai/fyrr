@@ -423,6 +423,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   connector providers the configuration's sources name, so they no longer start
   a Python host for every installed provider and finish sooner. `fyrr writer
   providers` and `fyrr config schema` still load every installed provider.
+- `fyrr writer status` reports a null `source_reads` entry for a cursor whose namespace,
+  source or kind is not its own, which the writer refuses, where it reported that cursor's
+  read time.
 
 ### Added
 

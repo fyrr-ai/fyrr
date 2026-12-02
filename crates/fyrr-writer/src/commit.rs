@@ -42,7 +42,7 @@ pub use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;
 pub(crate) use namespace::{configured_identity, takes_row_key};
 pub use namespace::{create, delete, set_read_only, set_read_only_held};
-pub(crate) use namespace::{create_with, in_use};
+pub(crate) use namespace::{create_with, in_use, remove};
 pub(crate) use namespace::{ensure_writable, publish_policy, rewritable_policy};
 pub(crate) use publication::{previous_manifest, publish, rewritable_manifest};
 
@@ -1492,7 +1492,7 @@ pub(crate) async fn read_envelopes(
             Ok(envelope) => envelopes.push((path.clone(), envelope)),
             Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
                 crate::telemetry::envelope_unreadable(path);
-                if let Some(id) = path.filename().and_then(|n| n.strip_suffix(".json")) {
+                if let Some(id) = envelope_id_of(path) {
                     unreadable.insert(id.to_owned());
                 }
             }

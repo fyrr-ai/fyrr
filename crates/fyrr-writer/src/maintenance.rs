@@ -2385,12 +2385,7 @@ pub async fn verify(config: &Config) -> Result<serde_json::Value> {
             if !keys.insert((source.to_owned(), root.to_owned(), record.to_owned())) {
                 return Err(WriterError::DuplicateChangedRows);
             }
-            let vector = batch
-                .column_by_name("vector")
-                .and_then(|a| a.as_any().downcast_ref::<arrow_array::FixedSizeListArray>())
-                .ok_or(WriterError::ChangedRowsInvalid)?
-                .value(row);
-            if !apply::valid_vector(vector.as_ref(), config.embedding.dimensions) {
+            if !apply::valid_vector(&batch, row, config.embedding.dimensions)? {
                 return Err(WriterError::ChangedRowsInvalid);
             }
             let state = apply::state(&batch, row)?;
