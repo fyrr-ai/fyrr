@@ -508,10 +508,17 @@
     "backend": "local",
     "cases": {
       "full:fyrr:test:integration/dense_path::embedding::tools_cancelled_admission_rebuild_refuses_stale_mask_on_storage": {"tier": "quick", "seconds": 7.837},
+      "full:fyrr:test:integration/dense_path::embedding::tools_parked_sub_queries_leave_the_native_slot_on_storage": {"tier": "quick", "seconds": 15},
       "full:fyrr:test:integration/dense_path::embedding::tools_slow_cleanup_after_a_deadline_answers_deadline_exceeded_on_storage": {"tier": "quick", "seconds": 4.783},
       "full:fyrr:test:integration/dense_path::embedding::tools_timed_out_admission_rebuild_refuses_stale_mask_on_storage": {"tier": "quick", "seconds": 9.929}
     },
     "children": {
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::embedding::tools_parked_sub_queries_leave_the_native_slot_on_storage"
+        ]
+      },
       "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::cancelled_admission_rebuild_cannot_reuse_stale_stdio_mask_on_storage": {
         "tier": "quick",
         "parents": [

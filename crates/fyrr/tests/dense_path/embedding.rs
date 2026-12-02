@@ -462,6 +462,14 @@ fn tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
 }
 
 #[test]
+#[ignore = "real publication, native scheduler and a gated provider"]
+fn tools_parked_sub_queries_leave_the_native_slot_on_storage() {
+    parked_reader_test(
+        "serve::tests::embedding::parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage",
+    );
+}
+
+#[test]
 #[ignore = "real publication and the serving memory budget"]
 fn tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
     parked_reader_test(

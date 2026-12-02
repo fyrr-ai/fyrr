@@ -288,6 +288,142 @@ async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
     fixture.close().await;
 }
 
+/// A request of sub-queries that waits for the provider gives its native slot
+/// up meanwhile, as a single query does, and takes one back before it reads:
+/// a fetch is answered while the provider stays blocked, and with the slot
+/// taken it reads nothing until its deadline. Cancelled, past the provider's
+/// timeout, answered by a failed provider or refused by a policy published
+/// while it waited, it ends as a single query would, and gives every slot, pin
+/// and claim back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication, native scheduler and a gated provider"]
+async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage() {
+    // Two sub-queries of texts no cache holds.
+    fn sub_queries(id: u32) -> ToolCall {
+        let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+        args.members = serde_json::from_value(json!({"sub_queries": [
+            {"query": format!("exactneedle sub{id}a"), "limit": 2},
+            {"query": format!("exactneedle sub{id}b"), "limit": 2},
+        ]}))
+        .unwrap();
+        ToolCall::Search(Box::new(args))
+    }
+    async fn parked(
+        fixture: &ParkedEmbedding,
+        id: u32,
+        deadline: Duration,
+    ) -> (oneshot::Receiver<CallToolResult>, CancellationToken) {
+        let token = CancellationToken::new();
+        let sent = submit(&fixture.service, sub_queries(id), deadline, &token).await;
+        tokio::time::timeout(Duration::from_secs(8), fixture.provider.entered.notified())
+            .await
+            .unwrap();
+        fixture.wait_free_native().await;
+        (sent, token)
+    }
+    async fn answer(reply: oneshot::Receiver<CallToolResult>) -> (bool, Value) {
+        let reply = tokio::time::timeout(Duration::from_secs(8), reply)
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            reply.is_error == Some(true),
+            reply.structured_content.unwrap(),
+        )
+    }
+    // A fetch is answered while the provider holds the sub-queries.
+    let mut fixture = ParkedEmbedding::open("10s").await;
+    let (mut held, _token) = parked(&fixture, 1, Duration::from_secs(10)).await;
+    let fetch = ToolCall::parse("fetch", json!({"uri": "test://shared"})).unwrap();
+    let fetched = enqueue(&fixture.service, fetch, false).await;
+    let (failed, fetched) = answer(fetched).await;
+    assert!(!failed, "{fetched}");
+    assert!(
+        held.try_recv().is_err(),
+        "the sub-queries ended before the provider"
+    );
+    fixture.provider.release.add_permits(1);
+    let (failed, answered) = answer(held).await;
+    assert!(!failed, "{answered}");
+    assert_eq!(answered["metadata"]["degraded"], json!([]), "{answered}");
+    assert!(
+        !answered["hits"].as_array().unwrap().is_empty(),
+        "{answered}"
+    );
+    // The cache keeps the vectors of both texts.
+    fixture.embedded += 2;
+    fixture.settled(0, 1, 2).await;
+    fixture.close().await;
+
+    // Cancelled while it waits.
+    let fixture = ParkedEmbedding::open("10s").await;
+    let (held, token) = parked(&fixture, 3, Duration::from_secs(10)).await;
+    token.cancel();
+    let (failed, cancelled) = answer(held).await;
+    assert!(failed, "{cancelled}");
+    assert_eq!(cancelled["code"], "cancelled", "{cancelled}");
+    fixture.settled(0, 1, 2).await;
+    fixture.close().await;
+
+    // The vectors are in, but another request holds the only slot: the
+    // request waits for it, and reads nothing, until its deadline.
+    let mut fixture = ParkedEmbedding::open("10s").await;
+    let (held, _token) = parked(&fixture, 6, Duration::from_secs(2)).await;
+    let taken = tokio::time::timeout(
+        Duration::from_secs(8),
+        fixture.service.native_slots.clone().acquire_owned(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fixture.provider.release.add_permits(1);
+    let (failed, late) = answer(held).await;
+    assert!(failed, "{late}");
+    assert_eq!(late["code"], "deadline_exceeded", "{late}");
+    drop(taken);
+    fixture.embedded += 2;
+    fixture.settled(0, 1, 2).await;
+    fixture.close().await;
+
+    // The provider's timeout ends the wait, and the lexical lanes answer with
+    // the slot back.
+    let fixture = ParkedEmbedding::open("1s").await;
+    let (held, _token) = parked(&fixture, 4, Duration::from_secs(10)).await;
+    let (failed, late) = answer(held).await;
+    assert!(!failed, "{late}");
+    assert_eq!(late["metadata"]["degraded"], json!(["dense"]), "{late}");
+    assert!(!late["hits"].as_array().unwrap().is_empty(), "{late}");
+    fixture.settled(0, 1, 2).await;
+    fixture.close().await;
+
+    // A provider that fails: the lexical lanes answer, with the slot back.
+    let fixture = ParkedEmbedding::open("10s").await;
+    let (held, _token) = parked(&fixture, 5, Duration::from_secs(10)).await;
+    fixture.provider.release.close();
+    let (failed, degraded) = answer(held).await;
+    assert!(!failed, "{degraded}");
+    assert_eq!(
+        degraded["metadata"]["degraded"],
+        json!(["dense"]),
+        "{degraded}"
+    );
+    fixture.settled(0, 1, 2).await;
+    fixture.close().await;
+
+    // A policy published while it waits refuses it. Last: the policy stays.
+    let mut fixture = ParkedEmbedding::open("10s").await;
+    let config = fixture.config.clone();
+    let (held, _token) = parked(&fixture, 2, Duration::from_secs(10)).await;
+    retire_allowed_source(&config, &mut fixture.head).await;
+    fixture.provider.release.add_permits(1);
+    let (failed, refused) = answer(held).await;
+    assert!(failed, "{refused}");
+    assert_eq!(refused["code"], "authorization_unavailable", "{refused}");
+    fixture.embedded += 2;
+    fixture.settled(0, 1, 2).await;
+    fixture.close().await;
+}
+
 /// The vectors of a batch are decoded at the dimensions of the attribute that
 /// is searched, so the claim grows with them above the built-in vector's.
 #[tokio::test]

@@ -58,6 +58,13 @@ impl ExecutionSlot {
             state.held.take();
         }
     }
+    /// Gives the slot up for a provider wait during which the request runs
+    /// nothing native; `resume` takes one back before it does.
+    pub(crate) fn park(&self) {
+        let mut state = crate::sync::lock(&self.state);
+        state.provider_waiting = true;
+        state.held.take();
+    }
     pub(crate) fn held(&self) -> bool {
         crate::sync::lock(&self.state).held.is_some()
     }

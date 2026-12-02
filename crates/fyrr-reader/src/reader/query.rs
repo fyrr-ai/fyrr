@@ -365,9 +365,6 @@ impl PreparedReader {
         }
         self.response_claim = Some(self.batch_claim(subs.len(), documents, rescored)?);
         // The vectors of the sub-queries that bring none, embedded together.
-        // shortcut: a missing embedding is awaited with the execution slot
-        // held, where a single query releases it; release it too if parked
-        // requests show up under load.
         let start = Instant::now();
         let runtime = self.query_embeddings.clone();
         let keys: Vec<_> = subs.iter().map(SubQuery::dense_key).collect();
@@ -377,6 +374,19 @@ impl PreparedReader {
             .filter_map(|sub| sub.query.as_deref())
             .collect();
         let mut work = runtime.prepare(&texts)?;
+        // Nothing native runs before the vectors are in: a request that waits
+        // for the provider gives its slot to another one meanwhile, and keeps
+        // its publication pin and its claim.
+        let slot = self
+            .execution_slot
+            .clone()
+            .filter(|_| self.config.embedding.reader_live)
+            .filter(|_| work.vectors.iter().any(Result::is_err));
+        if let Some(slot) = &slot {
+            slot.park();
+            #[cfg(test)]
+            self.test_hooks.embedding_parked.notify_one();
+        }
         runtime
             .complete(
                 &mut work,
@@ -386,6 +396,9 @@ impl PreparedReader {
                 self.config.namespace.settings.dense_element,
             )
             .await;
+        if let Some(slot) = &slot {
+            slot.resume().await?;
+        }
         telemetry
             .stage_us
             .insert("embedding".into(), micros(start.elapsed()));
