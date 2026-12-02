@@ -1845,3 +1845,35 @@ fn chat_sources_default_corporate_domains_to_verified_domains() {
             .contains_key("corporate_domains")
     );
 }
+
+/// The readers of a fixed connection are in every row, a quarantine marker's
+/// too: with a small group they must leave room for the rest of the largest
+/// row (96 KiB), or every sync of the source would send a batch over the
+/// limit (#399, N79).
+#[test]
+fn fixed_readers_must_fit_a_row_of_a_connector_batch() {
+    let source = |readers: &[String]| {
+        let list: Vec<String> = readers.iter().map(|r| format!("\"{r}\"")).collect();
+        format!(
+            "[writer]\ndocument_max_bytes = \"512KiB\"\n[writer.commit]\ngroup_max_bytes = \"1MiB\"\n\
+             [[sources]]\nid = \"files\"\ntype = \"local-files\"\npermissions = \"fixed\"\n\
+             readers = [{}]\n[sources.scope]\npaths = [\"/srv/docs\"]",
+            list.join(", ")
+        )
+    };
+    let reader = |n: usize, len: usize| format!("grp:{n:04}{}", "x".repeat(len - 8));
+    // 2,000 readers of 600 bytes: their marker row would be 1,208,481 bytes.
+    let many: Vec<String> = (0..2_000).map(|n| reader(n, 600)).collect();
+    assert_error(&source(&many), "sources[0].readers");
+    // 1 MiB less the reserve leaves 950,272 bytes: each reader takes its
+    // length and a 4-byte offset.
+    let mut fits: Vec<String> = (0..1_573).map(|n| reader(n, 600)).collect();
+    fits.push(reader(9_999, 176));
+    assert!(
+        errors_with(&source(&fits)).is_empty(),
+        "{:#?}",
+        errors_with(&source(&fits))
+    );
+    *fits.last_mut().unwrap() = reader(9_999, 177);
+    assert_error(&source(&fits), "sources[0].readers");
+}
