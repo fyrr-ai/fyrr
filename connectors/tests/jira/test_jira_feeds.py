@@ -154,6 +154,55 @@ def test_jira_quarantine_preserves_good_and_continues(jira, jira_index):
     assert json.loads(jira_index.cursor)["updated"] > 0
 
 
+def _paragraph(*nodes):
+    return {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": list(nodes)}]}
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        {"type": "text", "text": "Marked.", "marks": "link"},
+        {"type": "text", "text": "Marked.", "marks": ["link"]},
+        {"type": "text", "text": "Marked.", "marks": [{"type": 7}]},
+        {"type": "text", "text": "Marked.", "marks": [{"type": "link", "attrs": "href"}]},
+        {"type": "inlineCard", "attrs": ["https://example.invalid"]},
+        {"type": "mention", "attrs": {"text": {"type": "doc", "version": 1}}},
+        {"type": "text", "text": _paragraph({"type": "text", "text": "Nested."})},
+        {"type": "text", "text": "Marked.", "marks": None},
+        {"type": "text", "text": "Marked.", "marks": [{"type": "link", "attrs": None}]},
+        {"type": "inlineCard", "attrs": None},
+        {"type": "mention", "attrs": None},
+    ],
+    ids=[
+        "marks",
+        "mark",
+        "mark-type",
+        "mark-attrs",
+        "card-attrs",
+        "mention-text",
+        "text-doc",
+        "marks-null",
+        "mark-attrs-null",
+        "card-attrs-null",
+        "mention-attrs-null",
+    ],
+)
+def test_jira_malformed_rich_text_quarantines_only_its_issue(jira, jira_index, node):
+    jira.issue(101)
+    jira_index.sync()
+    before = json.loads(jira_index.cursor)["updated"]
+    jira.edit(101, description=_paragraph(node))
+    jira.issue(102, summary="Healthy.")
+    changes = jira_index.sync()
+    key = next(root for root in changes if root.endswith(":101"))
+    assert [section["text"] for section in changes[key]["sections"]] == ["\0"]
+    assert "Healthy." in text(jira_index)
+    assert json.loads(jira_index.cursor)["updated"] > before
+    jira.edit(101, description=_paragraph({"type": "text", "text": "Corrected."}))
+    jira_index.sync()
+    assert "Corrected." in text(jira_index)
+
+
 def test_jira_transient_canonical_ancestor_failure_fails_listing(jira, jira_index):
     jira.issue(101)
     jira_index.sync()

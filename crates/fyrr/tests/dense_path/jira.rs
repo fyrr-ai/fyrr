@@ -1,8 +1,9 @@
 //! Jira through the actual worker/reader and owned RustFS, using the one HTTP fake.
 //! Synced proofs cover published content, section audiences and revocation.
-use super::incremental::{publish, source_roots};
+use super::incremental::{publish, roots, source_roots, source_rows};
 use super::synthetic::{FIXED, SYNC, Server as Fake, connector_fixture};
 use super::*;
+use arrow_array::{Array, StringArray};
 
 fn fixture(fake: &Fake, permissions: &str) -> (PathBuf, PathBuf, FixtureRoot) {
     let (worker, commit, root) = connector_fixture(
@@ -20,7 +21,7 @@ fn fixture(fake: &Fake, permissions: &str) -> (PathBuf, PathBuf, FixtureRoot) {
     // embedder knows only registered texts.
     for row in 0..5 {
         let text = format!("fixture document {row}");
-        for id in 101..=104 {
+        for id in 101..=105 {
             root.embedding
                 .insert_both(&format!("P1-{id} {text}"), root.embedding.vector(&text));
         }
@@ -42,6 +43,24 @@ fn sync(worker: &Path, args: &[&str]) -> Output {
 #[track_caller]
 fn synced(worker: &Path, args: &[&str]) -> Value {
     super::synthetic::synced(&sync(worker, args))
+}
+
+/// The published texts of the issue `id`.
+async fn texts(worker: &Path, id: u32) -> Vec<String> {
+    let batch = source_rows(worker, "jira").await;
+    let texts = batch
+        .column_by_name("searchable_text")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let root = format!("jira:11111111-1111-4111-8111-111111111111:issue:{id}");
+    roots(&batch)
+        .iter()
+        .enumerate()
+        .filter(|(_, found)| **found == root)
+        .map(|(row, _)| texts.value(row).to_owned())
+        .collect()
 }
 
 #[tokio::test]
@@ -81,17 +100,43 @@ async fn jira_fixed_issues_comments_quarantine_and_reconcile_on_storage() {
     assert_eq!(report["stats"]["quarantined"], 1);
     publish(&commit);
     assert_eq!(source_roots(&worker, "jira").await.len(), 4);
+    // A malformed rich-text mark quarantines only its issue: the healthy issue
+    // of the same sync publishes and the cursor moves on.
+    let marked = json!({"type":"text","text":"fixture document 2","marks":"link"});
+    fake.call(
+        "edit",
+        json!({"identity":103,"description":{"type":"doc","version":1,
+            "content":[{"type":"paragraph","content":[marked]}]}}),
+    );
+    fake.call("issue",json!({"identity":105,"summary":"fixture document 0","description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
+    // (The quarantine count also holds issue 101, oversized above, when its
+    // rotation reads it again.)
+    let report = synced(&worker, &["--kind", "content"]);
+    assert!(report["stats"]["quarantined"].as_u64() >= Some(1));
+    assert_eq!(report["stats"]["cursor_advanced"], true);
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "jira").await.len(), 5);
+    assert_eq!(texts(&worker, 105).await, ["P1-105 fixture document 0"]);
+    assert_eq!(texts(&worker, 103).await, ["P1-103 fixture document 2"]);
+    // A valid edit brings the issue's text back.
+    fake.call(
+        "edit",
+        json!({"identity":103,"description":null,"summary":"fixture document 3"}),
+    );
+    synced(&worker, &["--kind", "content"]);
+    publish(&commit);
+    assert_eq!(texts(&worker, 103).await, ["P1-103 fixture document 3"]);
     synced(&worker, &["--kind", "content", "--full"]);
     publish(&commit);
-    assert_eq!(source_roots(&worker, "jira").await.len(), 4);
+    assert_eq!(source_roots(&worker, "jira").await.len(), 5);
     fake.call("delete", json!({"identity":102}));
     fake.call("fail", json!({"path":"/search/jql","times":6}));
     assert!(!sync(&worker, &["--kind", "reconcile"]).status.success());
     publish(&commit);
-    assert_eq!(source_roots(&worker, "jira").await.len(), 4);
+    assert_eq!(source_roots(&worker, "jira").await.len(), 5);
     synced(&worker, &["--kind", "reconcile"]);
     publish(&commit);
-    assert_eq!(source_roots(&worker, "jira").await.len(), 3);
+    assert_eq!(source_roots(&worker, "jira").await.len(), 4);
     fake.call("project", json!({"identity":1,"archived":true}));
     synced(&worker, &["--kind", "reconcile"]);
     publish(&commit);
