@@ -277,3 +277,45 @@ def test_a_page_under_a_synced_original_or_a_column_is_found(
     _hidden_child(notion, under)
     assert sorted(index.sync()) == ["kid", "plan"]
     assert index.listing() == ["kid", "plan", "root"]
+
+
+def test_a_synced_copy_and_its_original_read_each_block_list_once(
+    notion: FakeNotion, index: Index, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The original replays the lists its copies read: no list is asked for
+    twice, and no block is counted against the walk's budget twice."""
+    from fyrr_connectors.notion import tree
+
+    charged = [0]
+    take = tree.Tree._take
+
+    def counted(self: tree.Tree) -> None:
+        charged[0] += 1
+        take(self)
+
+    monkeypatch.setattr(tree.Tree, "_take", counted)
+    toggles = [
+        block("toggle", f"T{n}", block("paragraph", f"In {n}."), name=f"t{n}") for n in range(5)
+    ]
+    copies = [block("synced_block", synced_from="plan/original", name=f"c{n}") for n in range(3)]
+    notion.page("plan", "root", blocks=[*copies, _original(*toggles)])
+    _hidden_child(notion, "t4")
+
+    def read(run: object) -> tuple[list[str], int]:
+        notion.requests.clear()
+        charged[0] = 0
+        run()  # type: ignore[operator]
+        lists = [
+            json.dumps([path, arguments], sort_keys=True)
+            for _, path, arguments in notion.requests
+            if path.endswith("/children")
+        ]
+        return lists, charged[0]
+
+    content, content_charged = read(index.sync)
+    listing, listing_charged = read(index.listing)
+    assert "kid" in index.published()
+    assert len(content) == len(set(content)), "a block list read twice"
+    # The content walk reads what the listing reads, and the copies add nothing.
+    assert len(content) == len(listing)
+    assert content_charged == listing_charged

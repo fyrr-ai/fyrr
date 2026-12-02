@@ -45,6 +45,16 @@ def trashed(resource: Mapping[str, Any]) -> bool:
     return resource.get("in_trash") is True or resource.get("archived") is True
 
 
+def _origin(synced_from: object) -> str | None:
+    """The original block a synced copy shows, when its reference is readable."""
+    if not isinstance(synced_from, Mapping):
+        return None
+    try:
+        return ident(synced_from.get("block_id"))
+    except ValueError:
+        return None
+
+
 def _parent(resource: Mapping[str, Any]) -> tuple[str, str] | None:
     """Where `resource` hangs: the endpoint and ID of its parent; None at the
     top of the workspace and in the trash."""
@@ -136,9 +146,25 @@ class Tree:
         # of a block is given once; a block reached through a copy is visited
         # again as this page's own, so the pages beneath it are still found.
         rendered, owned = {page_id}, {page_id}
-        levels = [(self._blocks(page_id), 0, True)]
+        # The block lists read, by the block that holds them (a copy's under its
+        # original): a second visit replays one, with no request and no charge.
+        lists: dict[str, list[Mapping[str, Any]]] = {}
+
+        def blocks_of(holder: str, block_id: str) -> tuple[Iterator[Mapping[str, Any]], bool]:
+            if holder in lists:
+                return iter(lists[holder]), False
+            kept = lists[holder] = []
+
+            def read() -> Iterator[Mapping[str, Any]]:
+                for item in self._blocks(block_id):
+                    kept.append(item)
+                    yield item
+
+            return read(), True
+
+        levels = [(*blocks_of(page_id, page_id), 0, True)]
         while levels:
-            blocks, indent, own = levels[-1]
+            blocks, fresh, indent, own = levels[-1]
             try:
                 block = next(blocks, None)
             except ApiError as error:
@@ -148,7 +174,8 @@ class Tree:
             if block is None:
                 levels.pop()
                 continue
-            self._take()
+            if fresh:
+                self._take()
             if block.get("object") != "block" or not isinstance(block.get("type"), str):
                 raise ValueError("notion_response_invalid")
             kind = block.get("type")
@@ -173,12 +200,14 @@ class Tree:
                 data = block.get(kind) if isinstance(kind, str) else None
                 # A synced copy shows the original's blocks; what lies beneath
                 # them belongs to the original's page. A table holds only cells.
-                copy = isinstance(data, Mapping) and data.get("synced_from") is not None
+                origin = data.get("synced_from") if isinstance(data, Mapping) else None
+                copy = origin is not None
                 owns = own and kind != "table" and not copy
                 # Without text to render, blocks that own no page add nothing:
                 # a listing does not read them.
                 if owns or (text is not None and render):
-                    levels.append((self._blocks(block_id), indent + (kind in NESTING), owns))
+                    holder = _origin(origin) or block_id
+                    levels.append((*blocks_of(holder, block_id), indent + (kind in NESTING), owns))
         return children
 
     def rows(self, database_id: str) -> Iterator[list[Ref]]:
