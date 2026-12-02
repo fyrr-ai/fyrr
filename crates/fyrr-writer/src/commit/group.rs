@@ -795,13 +795,13 @@ async fn waits(
     Ok(true)
 }
 
-/// Vectors per partition that k-means trains on. Lance records it with the index, and the
-/// maintenance step that trains a larger model reuses it. At 4,096 partitions, Lance's 256 trained
+/// Vectors per partition that k-means trains on, in the first build and in the maintenance step
+/// that trains a larger model (`vector_index_params`). At 4,096 partitions, Lance's 256 trained
 /// for 229-277 s and 128 for 132-287 s of a 300 s step on a loaded host (#319); 64 trains on
 /// 262,144 vectors.
 pub(crate) const VECTOR_SAMPLE_RATE: usize = 64;
 
-fn vector_index_params(
+pub(crate) fn vector_index_params(
     rows: usize,
     rq_bits: u8,
     partition_rows: u32,

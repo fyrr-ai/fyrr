@@ -1371,6 +1371,127 @@ async fn maintenance_trains_again_a_model_whose_segment_lost_its_rows_on_storage
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A first write of 100 rows of 32-row partitions has a model of 4, and 1,500
+/// more rows written before the next run ask for 50: more than the 20 that
+/// `FYRR_TEST_MODEL_PARTITIONS` (debug builds) lets a step train, as a model of
+/// 1,024 dimensions stops at the most whose training fits a step. `writer
+/// maintain` grows the model to those 20 partitions instead of keeping the 4 of
+/// the first write, and a query still finds its row.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_storage() {
+    let (config, root) = setup_on(Backend::Local);
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .split("[[sources]]")
+        .next()
+        .unwrap()
+        .replace("[namespace]\n", "[namespace]\ndense_partition_rows = 32\n");
+    let sources = root.join("sources");
+    std::fs::remove_dir_all(&sources).unwrap();
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[writer]\nthreads = 2\n\n[writer.maintenance]\nstep_max_duration = \"10m\"\n\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
+            sources.display()
+        ),
+    )
+    .unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    for rows in [0..100, 100..1600] {
+        for row in rows {
+            let text = format!("outgrown doc {row}");
+            std::fs::write(sources.join(format!("{row}.txt")), &text).unwrap();
+            root.embedding.insert_both(&text, clustered(row % 64, row));
+        }
+        success(&config, &["writer", "sync"]);
+        success(&config, &["writer", "commit"]);
+    }
+    assert_eq!(vector_partitions(&config).await, [Some(4); 2]);
+    let output = run_with(
+        &config,
+        &["writer", "maintain"],
+        &[("FYRR_TEST_MODEL_PARTITIONS", "20")],
+    );
+    assert!(output.status.success(), "{}", report(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("index_model=trained index=vector_idx partitions=20 "),
+        "{stderr}"
+    );
+    let partitions = vector_partitions(&config).await;
+    assert_eq!(partitions, vec![Some(20); partitions.len()]);
+    let query = "zzprobe 1234";
+    root.embedding
+        .insert_both(query, clustered(1234 % 64, 1234));
+    let mut client = tools::Mcp::open(&config);
+    let hits = tools::body(client.call("search", json!({"query": query, "limit": 3})));
+    assert!(hits.to_string().contains("outgrown doc 1234\""), "{hits}");
+    drop(client);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A vector attribute that few rows hold: 64 rows of 32-row partitions with an
+/// `image` give its index a model of 2, and four writes of 400 more rows, of
+/// which a quarter have one, ask for 14 by its 464 vectors but for 52 by the
+/// 1,664 rows. `writer maintain` grows the model by the vectors, to 14, and a
+/// query of the attribute finds its row.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
+    use super::write_api::{WRITE_KEY, Writer, configure, run_when_free, vector};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    // Maintenance runs when the test asks for it.
+    let text = std::fs::read_to_string(&config).unwrap().replacen(
+        "[namespace]\n",
+        "[namespace]\ndense_partition_rows = 32\n",
+        1,
+    );
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    let row = |n: usize| {
+        let mut row =
+            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024)});
+        if n < 64 || n.is_multiple_of(4) {
+            row["image"] = json!(vector(n + 5000, 16));
+        }
+        row
+    };
+    let settings = json!({"vectors": {"image": {"dimensions": 16}}});
+    let writes = (0..4).map(|write| (json!({}), 64 + 400 * write..464 + 400 * write));
+    for (settings, rows) in std::iter::once((settings, 0..64)).chain(writes) {
+        let body = json!({"settings": settings, "upserts": rows.map(row).collect::<Vec<_>>()});
+        let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    let image = || async {
+        publication(&config)
+            .await
+            .1
+            .indexes
+            .into_iter()
+            .filter(|index| index.name == "vec_image_idx")
+            .map(|index| index.partitions)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(image().await, [Some(2); 5]);
+    run_when_free(&config, &["writer", "maintain"]).await;
+    drop(writer);
+    let partitions = image().await;
+    assert_eq!(partitions, vec![Some(14); partitions.len()]);
+    let mut client = tools::Mcp::open(&config);
+    let found = tools::body(client.call(
+        "search",
+        json!({"vector": vector(200 + 5000, 16), "vector_attribute": "image", "limit": 3, "output": "metadata"}),
+    ));
+    assert_eq!(found["hits"][0]["root_id"], "r200", "{found}");
+    drop(client);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// 66 writes of 10 rows leave 66 vector segments, more than `writer serve`
 /// lets an index keep before it maintains it. With `FYRR_TEST_STEP_ROWS = 15`
 /// (debug builds) no step can copy two of them into one: `writer maintain`
