@@ -2192,14 +2192,62 @@ async fn maintenance_copies_no_more_vectors_than_the_budget_of_a_step_on_storage
         &[("FYRR_TEST_STEP_ROWS", "3000")],
     );
     assert!(output.status.success(), "{}", report(&output));
-    let dataset = served(&config).await;
-    let stats: Value = serde_json::from_str(
-        &lance::index::DatasetIndexExt::index_statistics(&dataset, INDEX)
-            .await
-            .unwrap(),
+    let vectors = segment_vectors(&config, INDEX).await;
+    assert_eq!(vectors.iter().sum::<u64>(), 12 * 256, "{vectors:?}");
+    assert!(vectors.len() < 12, "no step copied: {vectors:?}");
+    assert!(vectors.iter().all(|&v| v <= 3000), "{vectors:?}");
+    assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A copy step packs neighbors by their vectors, not by rows at the mean of the index: a row of
+/// 3,000 vectors of `parts` does not keep its two neighbors of 64 apart. With
+/// `FYRR_TEST_STEP_ROWS = 1500` (debug builds) the two are copied into one segment, and the
+/// long one stays alone.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_copies_short_lists_beside_a_long_one_on_storage() {
+    use super::write_api::vector;
+    const INDEX: &str = "vec_parts_idx";
+    let (config, root) = setup_sized(Backend::Local, 0);
+    // Vectors of zeros and ones keep a row's body under the 1 MiB of a row.
+    let axis = |at: usize| -> Vec<u8> { (0..16).map(|d| u8::from(d == at % 16)).collect() };
+    let single = |(n, length): (usize, usize)| {
+        let parts: Vec<_> = (0..length).map(|j| axis(n + j)).collect();
+        let row = json!({"id": format!("s{n}"), "text": "row", "vector": vector(n, 1024), "parts": parts});
+        let settings = json!({"vectors": {"parts": {"dimensions": 16, "multi": true}}});
+        if n == 0 {
+            json!({"settings": settings, "upserts": [row]})
+        } else {
+            json!({"upserts": [row]})
+        }
+    };
+    written(
+        &config,
+        &root,
+        [3000, 64, 64].into_iter().enumerate().map(single),
     )
-    .unwrap();
-    let vectors: Vec<u64> = stats["indices"]
+    .await;
+    assert_eq!(segment_vectors(&config, INDEX).await, [3000, 64, 64]);
+    let output = run_with(
+        &config,
+        &["writer", "maintain"],
+        &[("FYRR_TEST_STEP_ROWS", "1500")],
+    );
+    assert!(output.status.success(), "{}", report(&output));
+    let mut vectors = segment_vectors(&config, INDEX).await;
+    vectors.sort_unstable();
+    assert_eq!(vectors, [128, 3000]);
+    assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The vectors each segment of the vector index `index` holds, in the order of the manifest.
+async fn segment_vectors(config: &Path, index: &str) -> Vec<u64> {
+    let dataset = served(config).await;
+    let stats = lance::index::DatasetIndexExt::index_statistics(&dataset, index).await;
+    let stats: Value = serde_json::from_str(&stats.unwrap()).unwrap();
+    stats["indices"]
         .as_array()
         .unwrap()
         .iter()
@@ -2207,12 +2255,7 @@ async fn maintenance_copies_no_more_vectors_than_the_budget_of_a_step_on_storage
             let partitions = segment["partitions"].as_array().unwrap();
             partitions.iter().map(|p| p["size"].as_u64().unwrap()).sum()
         })
-        .collect();
-    assert_eq!(vectors.iter().sum::<u64>(), 12 * 256, "{vectors:?}");
-    assert!(vectors.len() < 12, "no step copied: {vectors:?}");
-    assert!(vectors.iter().all(|&v| v <= 3000), "{vectors:?}");
-    assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
+        .collect()
 }
 
 /// `writer maintain` with steps of `rows` rows (debug builds), and what it logged. It binds the

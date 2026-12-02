@@ -219,9 +219,10 @@ a returned score is exact, but a row whose codes score it too low can be
 missing, and `exact: true` scans instead of probing. A query therefore reads
 every vector of each rescored row (2 bytes per dimension, or 4 with
 `dense_element = "f32"`), so its cost grows with the vectors per row. A request of several
-queries (`queries` or `sub_queries`) reserves memory for every vector of the rows it may
-rescore, a row counted at the mean vectors the data files have room for, and answers `busy`
-when they do not fit. A namespace with fewer vectors than Lance trains an
+queries (`queries` or `sub_queries`) reserves memory for the 1,200 rows it may rescore, each
+of the longest list a row of the attribute has held (the publication records it), or for all
+the vectors the data files have room for if those are fewer, and answers `busy` when they do
+not fit. A namespace with fewer vectors than Lance trains an
 index from (a few hundred) is scanned. The partitions of the index are sized by
 the rows that hold vectors, not by the vectors in them.
 

@@ -293,6 +293,11 @@ pub struct ContentManifest {
     /// may rewrite, to know whether a merge has anything to do.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub merge_pair_rows: BTreeMap<String, u64>,
+    /// Of each multi-vector attribute, the most vectors one row has held since
+    /// the namespace was created: a delete does not lower it. The reader sizes
+    /// the memory a search of the attribute claims by it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub longest_lists: BTreeMap<String, u64>,
     /// Immutable files of this version, relative to the dataset root.
     pub files: Vec<FileRef>,
     /// Envelopes this publication committed.

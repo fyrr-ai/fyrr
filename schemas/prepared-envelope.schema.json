@@ -715,6 +715,15 @@
             }
           ],
           "description": "Deletes and patches of every document that matches a filter, which the\ncommitter evaluates once against the state the envelope is applied to;\nwritten by the write API only."
+        },
+        "longest_lists": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "description": "Of each multi-vector attribute the rows carry lists of, the most vectors\none row carries; written by the write API only."
         }
       },
       "required": [

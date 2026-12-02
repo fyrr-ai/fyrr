@@ -253,6 +253,19 @@ pub(crate) async fn write_manifest(
     let rejected = &head.rejected_envelope_ids;
     advance(&mut chains, receipts.iter().chain(rejected));
     let open_rejections = open_rejections(open.iter().chain(rejected), applied);
+    // The longest lists ever written: what this one took raises them.
+    let mut longest_lists = previous_manifest
+        .as_ref()
+        .map(|m| m.longest_lists.clone())
+        .unwrap_or_default();
+    for envelope in applied {
+        if let fyrr_core::envelope::EnvelopePayload::Content(payload) = &envelope.payload {
+            for (name, &vectors) in &payload.longest_lists {
+                let longest = longest_lists.entry(name.clone()).or_default();
+                *longest = (*longest).max(vectors);
+            }
+        }
+    }
     let manifest = ContentManifest {
         schema_version: MANIFEST_CONTRACT_VERSION,
         namespace: config.namespace.name.clone(),
@@ -275,6 +288,7 @@ pub(crate) async fn write_manifest(
                 crate::maintenance::crowded_pair_rows(segments).map(|rows| (name, rows))
             })
             .collect(),
+        longest_lists,
         files,
         envelope_ids: receipts,
         lineage: lineage.clone(),

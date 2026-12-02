@@ -148,6 +148,7 @@ pub(super) async fn stage(
         fragments,
         quarantined: rows.quarantined,
         filter_writes: rows.filter_writes,
+        longest_lists: crate::prepare::longest_lists(config, attributes),
     })
 }
 

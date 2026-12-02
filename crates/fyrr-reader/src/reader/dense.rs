@@ -114,11 +114,9 @@ impl PreparedReader {
     }
 
     /// The numbers a rescored row of a vector attribute decodes: its dimensions,
-    /// times the vectors a row holds of a multi-vector attribute.
-    // shortcut: a row of a list is priced at the mean room of the data files
-    // (`vectors_held`), so a row of a longer list than the mean decodes more;
-    // record the longest list in the manifest if the lists of a column differ
-    // that much.
+    /// times, of a multi-vector attribute, the longest list a row has held. The
+    /// rows a search rescores hold no more vectors than the table, so no more
+    /// than the data files have room for are counted for them together.
     pub(super) fn row_numbers(&self, attribute: Option<&str>) -> Result<u64> {
         let dimensions = u64::from(self.vector_dimensions(attribute)?);
         let Some(name) = attribute.filter(|_| self.is_multi(attribute)) else {
@@ -134,7 +132,13 @@ impl PreparedReader {
             .map(crate::storage::data_bytes)
             .fold(0, u64::saturating_add);
         let held = (self.config.namespace.settings).vectors_held(name, rows, bytes);
-        Ok(dimensions.saturating_mul(held.div_ceil(rows.max(1))))
+        // A namespace copied from another starts without the longest lists.
+        let longest = self.manifest.longest_lists.get(name).copied();
+        let vectors = held
+            .div_ceil((DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64)
+            .min(longest.unwrap_or(u64::MAX))
+            .max(1);
+        Ok(dimensions.saturating_mul(vectors))
     }
 
     /// Checks the numbers of a query of a vector attribute: one vector of its

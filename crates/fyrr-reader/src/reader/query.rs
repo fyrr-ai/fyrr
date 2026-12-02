@@ -291,7 +291,7 @@ impl PreparedReader {
     /// The claim for a batch of `queries` retrievals, of rows that decode at
     /// most `numbers` numbers ([`Self::row_numbers`]), that answer with at most
     /// `documents` documents. It counts no fewer numbers than the built-in
-    /// vector has, and no more rescored rows than the request selects.
+    /// vector has.
     fn batch_claim(
         &self,
         queries: usize,
@@ -302,8 +302,8 @@ impl PreparedReader {
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
         let candidate_bytes =
             (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES) as u64;
-        let candidates = ((DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64)
-            .min(self.selected_rows().max_len().unwrap_or(0));
+        // A selection masks rows after Lance decodes them: it does not bound them.
+        let candidates = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64;
         // Expanded tie sets, decoded vectors and distance-kernel scratch.
         let bytes = (queries as u64)
             .saturating_mul(

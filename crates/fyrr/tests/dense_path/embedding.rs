@@ -474,20 +474,46 @@ fn tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
 #[tokio::test]
 #[ignore = "real writer, publication of a multi-vector attribute and the serving memory budget"]
 async fn tools_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
-    use super::write_api::{WRITE_KEY, started, vector};
-    let (config, root, writer) = started("").await;
-    // Vectors of zeros and ones keep a row's body under the 1 MiB of a row.
-    let tokens: Vec<Vec<u8>> = (0..1024)
-        .map(|n| {
-            (0..128)
-                .map(|d| u8::from(d == n % 128 || d == n / 8))
-                .collect()
-        })
+    multi_vector_claim(&[(1024, true); 24]).await;
+}
+
+/// 64 rows of 1,024 vectors that the caller may read among 1,920 of one that it
+/// may not: the rows a search rescores are the longest, not those of the mean.
+#[tokio::test]
+#[ignore = "real writer, publication of a multi-vector attribute and the serving memory budget"]
+async fn tools_batch_claims_the_longest_lists_a_caller_may_read_on_storage() {
+    let rows: Vec<_> = (0..1984)
+        .map(|n| if n < 64 { (1024, true) } else { (1, false) })
         .collect();
-    let upserts: Vec<Value> = (0..24)
-        .map(|n| {
-            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024),
-                "readers": ["grp:allow"], "tokens": tokens})
+    multi_vector_claim(&rows).await;
+}
+
+/// Publishes rows whose `tokens` (128 dimensions) hold lists of the given lengths,
+/// readable by the reader's caller or not, and runs the reader's test of the claim
+/// of a batch of them.
+async fn multi_vector_claim(rows: &[(usize, bool)]) {
+    use super::write_api::{WRITE_KEY, started};
+    let (config, root, writer) = started("").await;
+    // The reader mirrors the long lists whole.
+    let text = std::fs::read_to_string(&config).unwrap();
+    let mirror = text.replace(
+        "mirror_max_bytes = 16777216",
+        "mirror_max_bytes = 134217728",
+    );
+    assert_ne!(mirror, text);
+    std::fs::write(&config, mirror).unwrap();
+    // Vectors of zeros and ones keep a row's body under the 1 MiB of a row.
+    let axis = |at: usize, dimensions: usize| -> Vec<u8> {
+        (0..dimensions)
+            .map(|d| u8::from(d == at % dimensions))
+            .collect()
+    };
+    let upserts: Vec<Value> = (rows.iter().enumerate())
+        .map(|(n, &(length, readable))| {
+            let tokens: Vec<_> = (0..length).map(|j| axis(n + j, 128)).collect();
+            let readers = [if readable { "grp:allow" } else { "grp:deny" }];
+            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": axis(n, 1024),
+                "readers": readers, "tokens": tokens})
         })
         .collect();
     let settings = json!({"dense_element": "f32",
@@ -496,6 +522,9 @@ async fn tools_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage()
     let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
     assert_eq!(status, 200, "{answer}");
     drop(writer);
+    let manifest = super::coordination::publication(&config).await.1;
+    let longest = rows.iter().map(|&(length, _)| length as u64).max();
+    assert_eq!(manifest.longest_lists.get("tokens").copied(), longest);
     reader_test_on(
         &config,
         "serve::tests::embedding::a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage",

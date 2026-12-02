@@ -1409,7 +1409,7 @@ async fn vector_step(
     config: &Config,
     dataset: &mut Dataset,
     name: &str,
-    mut options: OptimizeOptions,
+    options: OptimizeOptions,
 ) -> lance::Result<(&'static str, u64)> {
     let fragments = fragment_rows(dataset);
     let segments = index_segments(&dataset.load_indices().await?, name, &fragments);
@@ -1525,10 +1525,11 @@ async fn vector_step(
     stale.retain(|(_, covered)| !covered.is_empty());
     let rows_of = |covered: &[u32]| covered.iter().map(|id| vectors[id]).sum::<u64>();
     if stale.is_empty() {
-        let sizes: Vec<u64> = segments
-            .iter()
-            .map(|(_, covered)| rows_of(covered))
-            .collect();
+        // Neighbors in fragment order, packed by their vectors as Lance packs segments by their
+        // rows, and merged directly, as they share the model: the first run of two or more.
+        let mut order: Vec<_> = segments.iter().filter(|(_, c)| !c.is_empty()).collect();
+        order.sort_by_key(|(_, covered)| covered[0]);
+        let sizes: Vec<u64> = order.iter().map(|(_, covered)| rows_of(covered)).collect();
         let largest = sizes.iter().copied().max().unwrap_or(0);
         let others = sizes.iter().sum::<u64>() - largest;
         let run = if 2 * others >= largest || largest + others <= budget {
@@ -1536,23 +1537,33 @@ async fn vector_step(
         } else {
             2 * others
         };
-        // Lance packs segments by their rows: the vectors a segment may hold, as rows at the
-        // mean vectors of a row of the index.
-        // shortcut: rows of longer lists than the mean make a step copy more than its budget;
-        // pack by the vectors of each segment if the lists of a column differ that much.
-        let rows: u64 = segments
-            .iter()
-            .flat_map(|(_, covered)| covered)
-            .map(|id| fragments[id])
-            .sum();
-        let limit = u128::from(copy_rows(config, dimensions).min(run)) * u128::from(rows)
-            / u128::from(largest + others).max(1);
-        options.max_rows_per_segment = Some(u64::try_from(limit).unwrap_or(u64::MAX).max(1));
-        // Planning opens every segment of the index, so its cost grows with their number.
-        let plan = plan_optimize_indices(dataset, &options).await?;
-        let Some((result, rows)) = merge_tier(dataset, &plan).await? else {
+        let limit = copy_rows(config, dimensions).min(run).max(1);
+        let mut runs: Vec<(Vec<usize>, u64)> = Vec::new();
+        for (at, &size) in sizes.iter().enumerate() {
+            match runs.last_mut() {
+                Some((members, sum)) if *sum + size <= limit => {
+                    members.push(at);
+                    *sum += size;
+                }
+                _ => runs.push((vec![at], size)),
+            }
+        }
+        let Some((members, _)) = runs.into_iter().find(|(members, _)| members.len() > 1) else {
             return Ok(("copy", 0));
         };
+        let merge = OptimizeIndexMerge {
+            plan_id: newest.uuid,
+            read_version: dataset.version().version,
+            group: 0,
+            old_segments: members.iter().map(|&at| order[at].0.clone()).collect(),
+            replaces: Vec::new(),
+        };
+        let Some(result) = merge.execute(dataset, &[]).await? else {
+            return Ok(("copy", 0));
+        };
+        let rows = (members.iter().flat_map(|&at| &order[at].1))
+            .map(|id| fragments[id])
+            .sum();
         commit_optimize_indices(dataset, vec![result], &options).await?;
         return Ok(("copy", rows));
     }

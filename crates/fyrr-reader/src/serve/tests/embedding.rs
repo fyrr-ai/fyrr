@@ -330,10 +330,10 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         let pages = reader.response_claim.take().unwrap().num_permits();
         claims.push(pages as u64 * crate::generation::PAGE_BYTES);
     }
-    // Two sub-queries of 1,200 candidate vectors, or of the rows the fixture
-    // selects if fewer, 8 bytes for each number.
-    let rows = reader.selected_rows().max_len().unwrap().min(1200);
-    let vectors = |dimensions: u64| 2 * rows * dimensions * 8;
+    // Two sub-queries of 1,200 candidate vectors, 8 bytes for each number,
+    // though the fixture selects fewer rows: Lance decodes a batch before the
+    // selection masks it.
+    let vectors = |dimensions: u64| 2 * 1200 * dimensions * 8;
     let grown = vectors(8192) - vectors(1024);
     assert!(
         claims[2].abs_diff(claims[0] + grown) <= crate::generation::PAGE_BYTES,
@@ -345,8 +345,8 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
 }
 
 /// A row of a multi-vector attribute decodes its whole list, so a batch claims
-/// every vector of the rows it may rescore. The publication's 24 rows hold
-/// 1,024 vectors of 128 dimensions each in `tokens`.
+/// every vector of the 1,200 rows it may rescore: of the rows the caller may
+/// read in the publication's `tokens` (128 dimensions), the longest.
 #[tokio::test]
 #[ignore = "real publication of a multi-vector attribute and the serving memory budget"]
 async fn a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
@@ -364,10 +364,26 @@ async fn a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
         panic!("no claim: {:?}", answer.err());
     };
     let claim = claim.num_permits() as u64 * crate::generation::PAGE_BYTES;
-    let rows = reader.selected_rows().max_len().unwrap();
-    assert_eq!(rows, 24);
+    let mut scan = reader.dataset.scan();
+    scan.project(&["tokens"]).unwrap();
+    scan.with_row_id()
+        .with_row_id_prefilter(reader.selected_rows().clone());
+    let batch = scan.try_into_batch().await.unwrap();
+    let lists = batch["tokens"]
+        .as_any()
+        .downcast_ref::<arrow_array::ListArray>()
+        .unwrap();
+    let mut lengths: Vec<u64> = (lists.value_offsets().windows(2))
+        .map(|row| u64::try_from(row[1] - row[0]).unwrap())
+        .collect();
+    lengths.sort_unstable_by(|a, b| b.cmp(a));
+    let vectors: u64 = lengths.iter().take(1200).sum();
+    assert!(vectors >= 1024, "{lengths:?}");
     // Two sub-queries, 8 bytes for each number.
-    assert!(claim >= 2 * rows * 1024 * 128 * 8, "{claim}");
+    assert!(
+        claim >= 2 * vectors * 128 * 8,
+        "{claim} < {vectors} vectors"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

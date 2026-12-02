@@ -62,6 +62,15 @@
       },
       "description": "Of each vector index with more live segments than `writer serve` leaves\nalone (64), the smallest sum of the rows of two neighboring segments, in\nfragment order. `writer serve` compares it with the rows one merge step\nmay rewrite, to know whether a merge has anything to do."
     },
+    "longest_lists": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0
+      },
+      "description": "Of each multi-vector attribute, the most vectors one row has held since\nthe namespace was created: a delete does not lower it. The reader sizes\nthe memory a search of the attribute claims by it."
+    },
     "files": {
       "type": "array",
       "items": {
