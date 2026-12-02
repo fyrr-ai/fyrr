@@ -313,6 +313,10 @@ impl PreparationReservation {
     pub(crate) fn warm(&self) -> bool {
         self.warm.load(std::sync::atomic::Ordering::Acquire)
     }
+    /// Whether the claim for opening the vector index is still held.
+    pub(crate) fn unsettled(&self) -> bool {
+        self.warm() && !self.settled.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub(crate) fn warm_bytes(&self) -> u64 {
         self.warm_bytes
             .div_ceil(PAGE_BYTES)

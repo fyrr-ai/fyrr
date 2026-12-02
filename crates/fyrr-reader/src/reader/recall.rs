@@ -138,7 +138,11 @@ impl PreparedReader {
         let predicate = self.request_predicate()?;
         let (mut samples, mut approximate) = (0_u32, true);
         let (mut at_10, mut at_75) = (0.0, 0.0);
-        for vector in self.recall_vectors(args, &predicate).await? {
+        let vectors = self.recall_vectors(args, &predicate).await?;
+        if !vectors.is_empty() {
+            self.route(&mut telemetry).await?;
+        }
+        for vector in vectors {
             let (nearest, by_index) = self
                 .dense_traced(&vector, MAX_RECALL_RANK, false, &mut telemetry)
                 .await?;

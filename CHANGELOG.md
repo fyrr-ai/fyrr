@@ -15,6 +15,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   was then skipped. Such an index keeps several segments; documents and scores are those of
   one, except while a segment larger than a step holds documents of rows that are gone. See
   [full-text partitions](docs/tuning.md#full-text-partitions).
+- Over HTTP, the first `fetch`, full-text, named-vector or `exact` search of a subject
+  no longer walks every partition of the vector index: the subject's partition maps are
+  built by its first search that probes that index. The index is still opened by the
+  first request of a publication that reads rows. Answers do not change.
 - Maintenance runs in turns: `fyrr writer serve` gives the namespace lease up at the end of
   a step when a write to any of its namespaces or a schema change waits, and a write so waits
   behind at most one step of its namespace, not behind a run; a run that is late goes first.

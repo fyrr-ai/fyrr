@@ -32,7 +32,7 @@ pub(super) fn prepare_warm(
             }
             prepared.generation_state = crate::generation::GenerationState::Serving;
             if config.reader.http.is_none() {
-                prepared.rebuild_admission().await?;
+                prepared.prepare_admission().await?;
             }
             prepared.prewarm_files().await?;
             if prepared.generation_state != crate::generation::GenerationState::WarmReady {

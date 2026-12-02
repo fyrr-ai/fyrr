@@ -371,6 +371,30 @@ impl AuthorizationCache {
             self.entries.shrink_to_fit();
         }
     }
+    /// Retains a complete admission and returns the one of its key to bind: an
+    /// entry with partition maps, which another worker made meanwhile, is not
+    /// replaced by one without. The caller holds the cache's lock throughout.
+    fn keep(&mut self, key: AuthorizationCacheKey, admission: Arc<Admission>) -> Arc<Admission> {
+        if admission.maps.is_none()
+            && let Some(routed) = self.get(&key)
+            && routed.admission.maps.is_some()
+        {
+            return routed.admission.clone();
+        }
+        // The cache pays for the one shared admission. Workers that bind it
+        // hold the same allocation, so no per-worker copy exists to charge.
+        let incoming = key.memory_bound() + admission.memory_bound();
+        if let Some(claim) = self.reserve(&key, incoming) {
+            self.insert(
+                key,
+                CachedAdmission {
+                    _cache_claim: claim,
+                    admission: admission.clone(),
+                },
+            );
+        }
+        admission
+    }
     fn insert(&mut self, key: AuthorizationCacheKey, value: CachedAdmission) {
         self.entries.push_back((key, Arc::new(value)));
         let estimated = self

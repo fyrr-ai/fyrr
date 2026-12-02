@@ -2093,6 +2093,11 @@ const MERGED_PARTITION_ROWS: usize = 32;
 /// of the data files, which vary with the order of concurrent reads, are not
 /// counted.
 const MERGED_COLD_DENSE_BUDGET: usize = 4;
+/// The same of an HTTP reader process from its start, with its warming.
+const MERGED_COLD_DENSE_HTTP_BUDGET: usize = 2;
+/// The same at the start of an HTTP reader without a mirror, which its warming
+/// finds out (4), and after a fetch, which opens the roots of the index.
+const NO_MIRROR_START_BUDGET: usize = 20;
 /// The same requests where the mirror is too small to keep the index files
 /// whole: as many as main makes (1,577 to 1,641 over four runs, 1,553 to
 /// 1,665 with the whole copy refused for want of room), which reads them past
@@ -2115,7 +2120,7 @@ fn merged_vector(row: usize) -> Vec<f32> {
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
 async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_request_budget() {
-    use super::write_api::{WRITE_KEY, Writer, configure};
+    use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, secret};
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
     configure(&config, &address, "");
@@ -2135,7 +2140,7 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
             .map(|n| {
                 let row = request * MERGED_REQUEST_ROWS + n;
                 json!({"id": format!("r{row}"), "text": format!("alpha{row}"),
-                       "readers": ["grp:allow"], "vector": merged_vector(row)})
+                       "readers": ["grp:allow", "usr:x"], "vector": merged_vector(row)})
             })
             .collect();
         let mut body = json!({"upserts": rows});
@@ -2161,7 +2166,14 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
             .count()
     };
     assert_eq!(segments().await, MERGED_REQUESTS, "one segment per request");
-    success(&config, &["writer", "maintain"]);
+    // With the key that the HTTP reader below is asked with: the identity it
+    // publishes binds the keys it has.
+    let maintained = super::coordination::worker_command(&config)
+        .args(["writer", "maintain"])
+        .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
+        .output()
+        .unwrap();
+    assert!(maintained.status.success(), "{}", report(&maintained));
     assert_eq!(segments().await, 1, "maintenance merged the segments");
 
     // A reader process that opens and answers one search runs no background
@@ -2170,15 +2182,15 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     let (_, manifest) = super::coordination::publication(&config).await;
     let loaded = fyrr_core::config::load(&config).unwrap();
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let uuids: Vec<_> = manifest
+        .indexes
+        .iter()
+        .filter(|index| index.name == "vector_idx")
+        .map(|index| format!("/_indices/{}/", index.uuid))
+        .collect();
     // The keys the object-store diagnostics log gives the files of the vector index.
     let index_keys: Vec<String> = {
         use futures::TryStreamExt;
-        let uuids: Vec<_> = manifest
-            .indexes
-            .iter()
-            .filter(|index| index.name == "vector_idx")
-            .map(|index| format!("/_indices/{}/", index.uuid))
-            .collect();
         store
             .list(Some(&namespace))
             .try_collect::<Vec<_>>()
@@ -2265,6 +2277,67 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
         requests.iter().sum::<usize>() <= NO_ROOM_INDEX_REQUESTS,
         "{requests:?} requests to the vector index files, at most {NO_ROOM_INDEX_REQUESTS} as on main"
     );
+
+    // An HTTP reader, whose warming reads the files whole too, by the time of
+    // its first dense query: over a mirror it asks for each once, whether the
+    // query comes at once or after the warming, and a fetch adds nothing.
+    let text = std::fs::read_to_string(&config).unwrap();
+    for (mirror, phase, start_budget) in [
+        ("268435456", "at once", MERGED_COLD_DENSE_HTTP_BUDGET),
+        ("268435456", "warm", MERGED_COLD_DENSE_HTTP_BUDGET),
+        ("0", "no mirror", NO_MIRROR_START_BUDGET),
+    ] {
+        let seen = Seen::default();
+        let text = text
+            .replace("# fyrr-test-head-check = every", "")
+            .replace(
+                "mirror_max_bytes = 268435456",
+                &format!("mirror_max_bytes = {mirror}"),
+            )
+            .replace(
+                &root.join("mirror").display().to_string(),
+                &root
+                    .join(format!("mirror-http-{}", phase.replace(' ', "-")))
+                    .display()
+                    .to_string(),
+            );
+        let (observed, stop, _observer) = behind(root.join("http.toml"), &text, seen.hook());
+        let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+        let of_vector = || {
+            seen.since(0)
+                .1
+                .iter()
+                .filter(|read| uuids.iter().any(|uuid| read.contains(uuid)))
+                .count()
+        };
+        let ask = async |name: &str, arguments: Value| {
+            super::tools::body(reader.call(&secret(READ_KEY), 1, name, arguments).await)
+        };
+        if phase != "at once" {
+            let fetch = json!({"source_id": "_api", "root_id": "r5"});
+            assert_eq!(ask("fetch", fetch).await["documents"][0]["root_id"], "r5");
+            seen.settle();
+            let requests = of_vector();
+            eprintln!("budget cold HTTP start, {phase}: {requests} requests to the vector index");
+            assert!(requests <= start_budget, "{phase}: {requests} at the start");
+        }
+        let dense = json!({"vector": merged_vector(5), "limit": 10});
+        assert_eq!(ask("search", dense).await["hits"][0]["root_id"], "r5");
+        seen.settle();
+        let requests = of_vector();
+        eprintln!("budget cold HTTP dense query, {phase}: {requests} requests to the vector index");
+        assert!(
+            requests
+                <= if mirror == "0" {
+                    NO_ROOM_INDEX_REQUESTS
+                } else {
+                    start_budget
+                },
+            "{phase}: {requests} through the first dense query"
+        );
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        reader.stop().await;
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2286,13 +2359,20 @@ const COUNT_BUDGETS: [(&str, usize); 9] = [
 ];
 const COUNTED_ROWS: usize = 2000;
 
-/// A count and a listing read under the permission predicate: they build no row
-/// mask, which would scan the row ids of the subject and walk every partition of
-/// the vector index.
-#[tokio::test]
-#[ignore = "real writer and reader executables on local storage; scripts/ci"]
-async fn a_count_and_a_listing_read_no_vector_index() {
-    use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, secret};
+/// `COUNTED_ROWS` rows, half of them readable, and the configuration of an
+/// observed HTTP reader of them, without a mirror and without live embeddings.
+struct Counted {
+    config: PathBuf,
+    root: FixtureRoot,
+    /// The directories of the built-in vector index.
+    vector: Vec<String>,
+    seen: Seen,
+    stop: Arc<AtomicBool>,
+    _observer: super::corrections::ProxyGuard,
+}
+
+async fn counted() -> Counted {
+    use super::write_api::{WRITE_KEY, Writer, configure};
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
     configure(&config, &address, "");
@@ -2300,6 +2380,8 @@ async fn a_count_and_a_listing_read_no_vector_index() {
         .unwrap()
         .replace("# fyrr-test-head-check = every", "")
         .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0")
+        // Text alone has no dense lane.
+        .replace("reader_live = true", "reader_live = false")
         // The longest interval of a reader: no check of its own during the test.
         .replace("[reader]", "[reader]\nversion_check_interval = '30s'");
     std::fs::write(&config, &text).unwrap();
@@ -2308,10 +2390,11 @@ async fn a_count_and_a_listing_read_no_vector_index() {
         .map(|n| {
             json!({"id": format!("r{n}"), "text": format!("alpha{n}"), "n": n,
                    "note": format!("note{n}"), "readers": [if n % 2 == 0 {"usr:x"} else {"usr:nobody"}],
-                   "vector": merged_vector(n)})
+                   "vector": merged_vector(n), "image": merged_vector(n)[..8]})
         })
         .collect();
     let settings = json!({"dense_partition_rows": MERGED_PARTITION_ROWS,
+                          "vectors": {"image": {"dimensions": 8}},
                           "attributes": {"n": "int", "note": "string"}});
     assert_eq!(
         writer
@@ -2334,9 +2417,42 @@ async fn a_count_and_a_listing_read_no_vector_index() {
     assert!(!vector.is_empty());
 
     let seen = Seen::default();
-    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
-    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
-    seen.settle();
+    let (config, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    Counted {
+        config,
+        root,
+        vector,
+        seen,
+        stop,
+        _observer,
+    }
+}
+
+impl Counted {
+    /// A reader process that has answered nothing yet.
+    async fn reader(&self) -> super::http_mcp::Reader {
+        let reader = super::http_mcp::Reader::start_http(&self.config, &self.root).await;
+        self.seen.settle();
+        reader
+    }
+    /// How many of `requests` are to the built-in vector index.
+    fn of_vector(&self, requests: &[String]) -> usize {
+        requests
+            .iter()
+            .filter(|read| self.vector.iter().any(|index| read.contains(index)))
+            .count()
+    }
+}
+
+/// A count and a listing read under the permission predicate: they build no row
+/// mask, which would scan the row ids of the subject and walk every partition of
+/// the vector index.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn a_count_and_a_listing_read_no_vector_index() {
+    use super::write_api::{READ_KEY, secret};
+    let counted = counted().await;
+    let mut reader = counted.reader().await;
     let count = json!([{"op": "count"}]);
     let filter = json!({"field": "n", "op": "lt", "value": 10});
     let page = |offset: usize, after: &str| {
@@ -2376,7 +2492,7 @@ async fn a_count_and_a_listing_read_no_vector_index() {
         ("search", page(100, "r99"), 0),
     ];
     for ((phase, budget), (name, arguments, expected)) in COUNT_BUDGETS.into_iter().zip(counts) {
-        let mark = seen.len();
+        let mark = counted.seen.len();
         let answer = super::tools::body(reader.call(&secret(READ_KEY), 1, name, arguments).await);
         if name == "aggregate" {
             assert_eq!(answer["groups"][0]["values"], json!([expected]), "{phase}");
@@ -2387,21 +2503,69 @@ async fn a_count_and_a_listing_read_no_vector_index() {
                 "{phase}"
             );
         }
-        let (heads, others) = seen.since(mark);
+        let (heads, others) = counted.seen.since(mark);
         let others: Vec<_> = others
             .into_iter()
             .filter(|read| !read.ends_with("/api-keys.json"))
             .collect();
-        let of_vector = others
-            .iter()
-            .filter(|read| vector.iter().any(|index| read.contains(index)))
-            .count();
+        let of_vector = counted.of_vector(&others);
         within(phase, (heads, others), budget, 1);
         assert_eq!(of_vector, 0, "{phase} read the vector index");
     }
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    counted
+        .stop
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     reader.stop().await;
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(counted.root).unwrap();
+}
+
+/// The requests that open the roots of the vector index without a mirror, which
+/// the first request of a generation that reads rows makes, as main does.
+const ROOT_REQUESTS: usize = 6;
+
+/// A fetch and a search that does not probe the index of the built-in vector
+/// build the row mask of their subject and no partition maps, which would walk
+/// every partition of that index; they open its roots only. Each is the first
+/// request of a reader without a mirror, so nothing an earlier one left in
+/// memory hides a read.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+#[allow(clippy::print_stderr)]
+async fn only_a_dense_search_walks_the_vector_index() {
+    use super::write_api::{READ_KEY, secret};
+    let counted = counted().await;
+    let near = merged_vector(4);
+    let named = json!({"vector": near[..8], "vector_attribute": "image"});
+    let first = [
+        ("fetch", json!({"source_id": "_api", "root_id": "r4"})),
+        ("full-text search", json!({"query": "alpha4"})),
+        ("named-vector search", named),
+        ("exact search", json!({"vector": near, "exact": true})),
+        ("dense search", json!({"vector": near})),
+    ];
+    for (phase, arguments) in first {
+        let mut reader = counted.reader().await;
+        let mark = counted.seen.len();
+        let (name, rows) = match phase {
+            "fetch" => ("fetch", "documents"),
+            _ => ("search", "hits"),
+        };
+        let answer = super::tools::body(reader.call(&secret(READ_KEY), 1, name, arguments).await);
+        assert_eq!(answer[rows][0]["root_id"], "r4", "{phase}: {answer}");
+        let (_, others) = counted.seen.since(mark);
+        let of_vector = counted.of_vector(&others);
+        eprintln!("budget a subject's first {phase}: {of_vector} requests to the vector index");
+        assert_eq!(
+            of_vector > ROOT_REQUESTS,
+            phase == "dense search",
+            "{phase}: {others:#?}"
+        );
+        reader.stop().await;
+    }
+    counted
+        .stop
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(counted.root).unwrap();
 }
 
 /// The storage requests of a writer service in each round of `rounds`: a write
