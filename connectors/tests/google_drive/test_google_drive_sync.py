@@ -439,3 +439,34 @@ def test_a_marker_too_large_for_a_batch_is_refused(drive: FakeDrive, index: Inde
     index.limits = {**LIMITS, "max_bytes": 64}
     with pytest.raises(ValueError, match="google_drive_batch_limit"):
         index.sync()
+
+
+def test_a_quarantine_marker_does_not_replace_a_pending_delete(
+    drive: FakeDrive, index: Index
+) -> None:
+    """A file trashed, then restored in the same sync with an export Drive
+    refuses (403): its delete is sent before the quarantine marker. Replacing
+    the delete with the marker would leave its old content published, which
+    the marker keeps."""
+    drive.put("doc-a", b"Old text.", owner=ALICE)
+    index.limits = {**LIMITS, "document_max_bytes": 400_000}
+    index.sync()
+    drive.touch("doc-a", trashed=True)
+    drive.put("doc-b", b"b" * 300_000, owner=ALICE)
+    drive.put("doc-c", b"c" * 300_000, owner=ALICE)
+
+    def restore() -> None:
+        drive.touch("doc-a", trashed=False)
+        drive.put("doc-a", b"Restored.", owner=ALICE)
+        drive.fail(_exported("doc-a"), 403, times=10)
+
+    drive.after(_exported("doc-b"), restore)
+    before = len(index.batches)
+    index.sync()
+    sent = [
+        (root, change["op"])
+        for batch in index.batches[before:]
+        for root, change in batch.items()
+        if root == "doc-a"
+    ]
+    assert sent[0] == ("doc-a", "delete"), sent

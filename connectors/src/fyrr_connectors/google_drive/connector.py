@@ -326,6 +326,14 @@ class GoogleDrive(Connector[Settings, Scope]):
                         # The sum of the pending changes' `batch_weight`s bounds
                         # the batch's bytes, readers and metadata included.
                         weight = batch_weight(encoded)
+                        if (
+                            isinstance(pending.get(change.root_id), Delete)
+                            and isinstance(change, Upsert)
+                            and change.sections == QUARANTINE
+                        ):
+                            # A marker keeps what is published: the delete it
+                            # would replace goes first.
+                            yield flush()
                         candidate = {**pending, change.root_id: change}
                         if pending and (
                             len(pending) >= limits.max_rows
