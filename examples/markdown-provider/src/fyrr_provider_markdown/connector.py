@@ -1,10 +1,12 @@
 """Markdown files in a local directory, as a fixed connection.
 
-Content: one document per file, ordered by (modification time, path); the
+Content: one document per file, ordered by (modification time, path), in
+batches of at most `batch_size` and the writer's row and byte limits; the
 cursor after a batch is the last file's `mtime_ns:path`, so a later sync
 resumes after it. A file without text (empty or headings only) is sent as a
 delete. Removed files are not seen by content syncs; the full-ID listing
-(reconcile) lists every file in scope and is complete, so fyrr derives them.
+(reconcile) lists every file in scope, in parts within the writer's limits,
+and is complete, so fyrr derives them.
 A file whose path is not a valid root ID (surrounding whitespace, control
 characters, over 512 bytes) is skipped by both, as it was never stored.
 Unavailable roots, directory symlinks and enumeration failures refuse the read.
@@ -192,27 +194,29 @@ class MarkdownConnector(Connector[Settings, Scope]):
         if cursor:
             cursor_mtime, _, relative = cursor.partition(":")
             after = (int(cursor_mtime), relative)
+        # A batch holds at most `batch_size` changes and the writer's `max_rows`, and its rows
+        # at most `max_bytes`, bounded by the sum of each change's own buffer size.
+        width = min(self.context.settings.batch_size, self.context.limits.max_rows)
         pending: list[Upsert | Delete] = []
-        last = emitted = cursor
+        size = 0
+        last = ""
         for mtime, relative, path in self._files():
             if after is not None and (mtime, relative) <= after:
                 continue
-            pending.append(self._document(relative, path))
-            last = f"{mtime}:{relative}"
-            if len(pending) >= self.context.settings.batch_size:
+            change = self._document(relative, path)
+            weight = document_changes([change]).get_total_buffer_size()
+            if pending and size + weight > self.context.limits.max_bytes:
                 yield ContentBatch(changes=document_changes(pending), cursor=last)
-                pending, emitted = [], last
-        if last is not None and last != emitted:
+                pending, size = [], 0
+            pending.append(change)
+            size += weight
+            last = f"{mtime}:{relative}"
+            if len(pending) >= width:
+                yield ContentBatch(changes=document_changes(pending), cursor=last)
+                pending, size = [], 0
+        if pending:
             yield ContentBatch(changes=document_changes(pending), cursor=last)
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
-        root_ids = [relative for _, relative, _ in self._files()]
-        listing_id = "listing-" + hashlib.sha256("\n".join(root_ids).encode()).hexdigest()[:16]
-        yield ListingBatch(
-            listing_id=listing_id,
-            part=0,
-            last=True,
-            complete=True,
-            root_ids=root_ids,
-            cursor=listing_id,
-        )
+        roots = (relative for _, relative, _ in self._files())
+        yield from self.listing_batches(cursor, roots, lambda: True)
