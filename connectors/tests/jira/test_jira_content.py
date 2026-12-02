@@ -153,3 +153,26 @@ def test_jira_custom_fields_without_text_render_nothing(jira):
     assert [
         (s["location"]["label"], s["text"]) for s in sections if "custom" in s["location"]["label"]
     ] == [("customfield_10006", "3")]
+
+
+def test_jira_converts_each_change_a_bounded_number_of_times(jira, jira_index, monkeypatch):
+    """32 documents in one batch: each change is encoded alone a few times, never
+    again as part of every growing candidate batch (#605)."""
+    from dataclasses import replace
+
+    from fyrr_connectors import arrow
+    from fyrr_connectors.jira import connector
+
+    rows = []
+
+    def counted(changes):
+        changes = list(changes)
+        rows.append(len(changes))
+        return arrow.document_changes(changes)
+
+    monkeypatch.setattr(connector, "document_changes", counted)
+    jira_index.limits = replace(jira_index.limits, max_rows=32)
+    for n in range(101, 133):
+        jira.issue(n, summary=f"Úkol {n}: žluťoučký kůň")
+    assert len(jira_index.sync()) == 32
+    assert sum(rows) <= 4 * 32

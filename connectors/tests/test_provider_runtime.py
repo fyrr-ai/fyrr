@@ -548,3 +548,42 @@ def test_a_listing_longer_than_the_contract_allows_in_one_part_is_split(tmp_path
     )
     parts = [document["body"]["root_ids"] for document in result.documents]
     assert list(map(len, parts)) == [MAX_READERS, 1]
+
+
+def test_batch_bytes_decides_as_encoding_every_candidate_would() -> None:
+    import random
+
+    from fyrr_connectors.arrow import Delete, Metadata, Section, Upsert, batch_bytes
+
+    rng = random.Random(605)
+    alphabet = ["a", "é", "中", "\U0001f600", " "]
+
+    def change(i: int):
+        if rng.random() < 0.2:
+            return Delete(root_id=f"r{i}")
+        texts = ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 200)))]
+        return Upsert(
+            root_id=f"r{i}",
+            source_revision="v1",
+            metadata=Metadata(source_uri=f"https://example.invalid/{i}", source_type="t"),
+            sections=[Section(text=text) for text in texts],
+            readers=tuple(f"grp:g{j}" for j in range(rng.randint(0, 3))),
+        )
+
+    for _ in range(200):
+        changes = [change(i) for i in range(rng.randint(1, 30))]
+        limit = rng.randint(800, 12_000)
+        exact, bounded = [[]], [[]]
+        bound = 0
+        for item in changes:
+            weight = document_changes([item]).get_total_buffer_size()
+            fits = document_changes([*exact[-1], item]).get_total_buffer_size() <= limit
+            if exact[-1] and not fits:
+                exact.append([])
+            exact[-1].append(item)
+            if bounded[-1] and batch_bytes([*bounded[-1], item], bound + weight, limit) > limit:
+                bounded.append([])
+                bound = 0
+            bounded[-1].append(item)
+            bound += weight
+        assert bounded == exact

@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from .._http import MAX_ENTRIES
-from ..arrow import Delete, Metadata, Section, Upsert, document_changes
+from ..arrow import Delete, Metadata, Section, Upsert, batch_bytes, document_changes
 from ..connector import (
     Connector,
     ContainerGrant,
@@ -291,6 +291,8 @@ class Jira(Connector[Settings, Scope]):
                 else:
                     raise ValueError("jira_discovery_did_not_converge")
                 pending: list[Upsert | Delete] = []
+                # The sum of the pending changes' own Arrow bytes bounds the batch's.
+                bound = 0
                 for identity, (issue, comments) in readings.items():
                     change = (
                         self._change(issue, comments)
@@ -303,14 +305,13 @@ class Jira(Connector[Settings, Scope]):
                     ):
                         continue
                     candidate = [*pending, change]
-                    if (
-                        pending
-                        and document_changes(candidate).get_total_buffer_size()
-                        > self.context.limits.max_bytes
-                    ):
+                    weight = document_changes([change]).get_total_buffer_size()
+                    limit = self.context.limits.max_bytes
+                    if pending and batch_bytes(candidate, bound + weight, limit) > limit:
                         yield ContentBatch(changes=document_changes(pending), cursor=durable)
-                        pending = []
+                        pending, bound = [], 0
                     pending.append(change)
+                    bound += weight
                 if pending:
                     yield ContentBatch(changes=document_changes(pending), cursor=durable)
             catchup = self._candidates(lower, self.client.now)

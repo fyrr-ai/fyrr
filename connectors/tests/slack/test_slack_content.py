@@ -155,3 +155,27 @@ def test_slack_thread_batch_counts_arrow_rows_not_documents(slack, slack_index, 
     changes = [item for batch in batches for item in rows_to_json(batch.changes)]
     # The SDK's Arrow row is a document; its sections remain nested together.
     assert len(changes) == 1 and len(changes[0]["sections"]) == 2
+
+
+def test_slack_converts_each_change_a_bounded_number_of_times(slack, slack_index, monkeypatch):
+    """32 documents in one batch: each change is encoded alone a few times, never
+    again as part of every growing candidate batch (#605)."""
+    from dataclasses import replace
+
+    from fyrr_connectors import arrow
+    from fyrr_connectors.slack import connector
+
+    rows = []
+
+    def counted(changes):
+        changes = list(changes)
+        rows.append(len(changes))
+        return arrow.document_changes(changes)
+
+    monkeypatch.setattr(connector, "document_changes", counted)
+    slack_index.limits = replace(slack_index.limits, max_rows=32)
+    slack.page_size = 1000
+    for n in range(32):
+        slack.post(text=f"Zpráva {n}: žluťoučký kůň", seconds=400)
+    assert len(slack_index.sync()) == 32
+    assert sum(rows) <= 4 * 32

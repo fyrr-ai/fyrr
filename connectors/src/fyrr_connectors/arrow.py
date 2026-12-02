@@ -197,6 +197,18 @@ def document_changes(changes: Iterable[Upsert | Delete]) -> pa.RecordBatch:
     return batch
 
 
+def batch_bytes(changes: Iterable[Upsert | Delete], bound: int, limit: int) -> int:
+    """The Arrow bytes of `changes`, as far as `limit` needs them. A batch is
+    never larger than the sum of its changes' own encodings, so `bound`, that
+    sum (or more), stands in while it is within `limit`; past it the changes
+    are encoded to measure them. Comparing the result with `limit` decides as
+    encoding every candidate batch would, without encoding a growing prefix
+    for each change."""
+    if bound <= limit:
+        return bound
+    return document_changes(changes).get_total_buffer_size()
+
+
 def check_document_changes(batch: pa.RecordBatch) -> None:
     """Check a batch against this SDK's contract: exact schema, no nulls in
     non-nullable fields at any depth, and every row's semantic rules."""

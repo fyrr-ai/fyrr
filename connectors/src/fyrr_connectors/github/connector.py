@@ -11,7 +11,7 @@ from dataclasses import replace
 from typing import Any, TypeVar
 
 from .._http import MAX_ENTRIES
-from ..arrow import Delete, Metadata, Section, Upsert, document_changes
+from ..arrow import Delete, Metadata, Section, Upsert, batch_bytes, document_changes
 from ..connector import (
     Connector,
     ContainerGrant,
@@ -254,9 +254,13 @@ class GitHub(Connector[Settings, Scope]):
         pending: dict[str, Upsert | Delete] = {}
         limits = self.context.limits
 
+        # The Arrow bytes of each pending change alone; their sum bounds the batch's.
+        weights: dict[str, int] = {}
+
         def flush(frontier: str) -> ContentBatch:
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=frontier)
             pending.clear()
+            weights.clear()
             return batch
 
         def hand(change: Upsert | Delete | None):
@@ -280,15 +284,18 @@ class GitHub(Connector[Settings, Scope]):
                             source_uri="https://github.com", source_type="github-document"
                         ),
                     )
-            if document_changes([change]).get_total_buffer_size() > limits.max_bytes:
+            weight = document_changes([change]).get_total_buffer_size()
+            if weight > limits.max_bytes:
                 raise ValueError("github_batch_limit")
             candidate = {**pending, change.root_id: change}
+            bound = sum(weights.values()) - weights.get(change.root_id, 0) + weight
             if pending and (
                 len(candidate) > limits.max_rows
-                or document_changes(candidate.values()).get_total_buffer_size() > limits.max_bytes
+                or batch_bytes(candidate.values(), bound, limits.max_bytes) > limits.max_bytes
             ):
                 yield flush(durable)
             pending[change.root_id] = change
+            weights[change.root_id] = weight
             if isinstance(change, Upsert):
                 self.known[change.root_id] = change.source_revision
             else:

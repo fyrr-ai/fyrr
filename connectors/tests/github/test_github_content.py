@@ -341,3 +341,26 @@ PINNED_REVISIONS = {
 
 def test_documents_the_contract_accepted_keep_their_revision():
     assert valid_document_revisions(render) == PINNED_REVISIONS
+
+
+def test_github_converts_each_change_a_bounded_number_of_times(github, index, monkeypatch):
+    """32 documents in one batch: each change is encoded alone a few times, never
+    again as part of every growing candidate batch (#605)."""
+    from dataclasses import replace
+
+    from fyrr_connectors import arrow
+    from fyrr_connectors.github import connector
+
+    rows = []
+
+    def counted(changes):
+        changes = list(changes)
+        rows.append(len(changes))
+        return arrow.document_changes(changes)
+
+    monkeypatch.setattr(connector, "document_changes", counted)
+    index.limits = replace(index.limits, max_rows=32)
+    for n in range(1, 33):
+        github.topic(number=n, body=f"Úkol {n}: žluťoučký kůň")
+    assert len(index.sync()) == 32
+    assert sum(rows) <= 4 * 32
