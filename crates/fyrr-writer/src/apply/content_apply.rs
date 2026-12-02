@@ -582,18 +582,6 @@ impl Patched<'_> {
             .await
             .map_err(|_| WriterError::ChangedRowScanFailed)?
         {
-            let (count, bytes) = row_size(std::slice::from_ref(&batch))?;
-            read = (
-                read.0.saturating_add(count),
-                read.1
-                    .saturating_add(bytes.saturating_sub(crate::apply::ROW_OVERHEAD_BYTES)),
-            );
-            if read.0 > room.0 || read.1 > room.1 {
-                return Ok(roots
-                    .iter()
-                    .map(|root| (root.clone(), Held::Alone))
-                    .collect());
-            }
             let mut of_root: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
             let ids = strings(&batch, "root_id")?;
             for row in 0..batch.num_rows() {
@@ -608,6 +596,20 @@ impl Patched<'_> {
                     &arrow_array::UInt32Array::from(rows),
                 )
                 .map_err(|_| WriterError::ChangedRowsInvalid)?;
+                // What the page holds is charged: the rows split by root,
+                // whose offsets and validity the scan's batch did not have.
+                let (count, bytes) = row_size(std::slice::from_ref(&rows))?;
+                read = (
+                    read.0.saturating_add(count),
+                    read.1
+                        .saturating_add(bytes.saturating_sub(crate::apply::ROW_OVERHEAD_BYTES)),
+                );
+                if read.0 > room.0 || read.1 > room.1 {
+                    return Ok(roots
+                        .iter()
+                        .map(|root| (root.clone(), Held::Alone))
+                        .collect());
+                }
                 page.get_mut(root)
                     .ok_or(WriterError::ChangedRowsInvalid)?
                     .push(rows);
@@ -778,6 +780,86 @@ mod tests {
             assert!(taken.iter().all(|id| id == Some(root.as_str())), "{root}");
         }
         assert_eq!(patched.page.len(), PATCH_PAGE - 1);
+        std::fs::remove_dir_all(storage).unwrap();
+    }
+
+    /// A page is charged what it holds: the rows split by root, whose offsets
+    /// and validity the scan's batch did not have. With 128 columns and two
+    /// fragments of 16 rows, the split rows of a page take more than the scan
+    /// read; at a bound one byte under them each root is read alone (#399, N84).
+    #[tokio::test]
+    async fn a_page_of_patched_roots_is_charged_the_rows_it_holds() {
+        let (mut config, storage) = crate::lease::tests::local_config("patch-page-bytes");
+        let mut fields = vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, false),
+        ];
+        fields.extend((0..128).map(|c| Field::new(format!("a{c:03}"), DataType::Utf8, true)));
+        let schema = Arc::new(Schema::new(fields));
+        let roots: Vec<String> = (0..PATCH_PAGE).map(|r| format!("r{r:03}")).collect();
+        // Two fragments of 16 rows; each row its own root, every other value null.
+        let fragment = |part: usize| {
+            let ids: Vec<&str> = roots[part * 16..part * 16 + 16]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut columns: Vec<arrow_array::ArrayRef> = vec![
+                Arc::new(StringArray::from(vec!["s"; 16])),
+                Arc::new(StringArray::from(ids)),
+            ];
+            columns.extend((0..128).map(|c| {
+                Arc::new(StringArray::from(
+                    (0..16)
+                        .map(|r| ((r + c) % 2 == 0).then(|| format!("value {c} {r}")))
+                        .collect::<Vec<_>>(),
+                )) as arrow_array::ArrayRef
+            }));
+            RecordBatch::try_new(schema.clone(), columns).unwrap()
+        };
+        std::fs::create_dir_all(&storage).unwrap();
+        let uri = storage.join("rows.lance");
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(fragment(0))], schema.clone()),
+            uri.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(fragment(1))], schema.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        let held_bytes = |page: &BTreeMap<String, Held>| {
+            let batches: Vec<RecordBatch> = page
+                .values()
+                .flat_map(|held| match held {
+                    Held::Read(batches) => batches.clone(),
+                    Held::Alone => Vec::new(),
+                })
+                .collect();
+            crate::apply::row_size(&batches).unwrap().1
+        };
+        let mut patched = Patched {
+            dataset: &dataset,
+            source: "s",
+            roots: roots.clone(),
+            next: 0,
+            page: BTreeMap::new(),
+            schema: None,
+        };
+        let page = patched.read(&config, (0, 0), &roots).await.unwrap();
+        assert!(page.values().all(|held| matches!(held, Held::Read(_))));
+        let held = held_bytes(&page);
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(held - 1);
+        let page = patched.read(&config, (0, 0), &roots).await.unwrap();
+        let alone = page.values().all(|held| matches!(held, Held::Alone));
+        assert!(
+            alone || held_bytes(&page) < held,
+            "a page held {held} bytes over its bound"
+        );
         std::fs::remove_dir_all(storage).unwrap();
     }
 }
