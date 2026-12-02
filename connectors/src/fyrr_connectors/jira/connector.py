@@ -299,7 +299,7 @@ class Jira(Connector[Settings, Scope]):
                 else:
                     raise ValueError("jira_discovery_did_not_converge")
                 pending: list[Upsert | Delete] = []
-                # The sum of the pending changes' own Arrow bytes bounds the batch's.
+                # The sum of the pending changes' `batch_weight`s bounds the batch's bytes.
                 bound = 0
                 for identity, (issue, comments) in readings.items():
                     change = (

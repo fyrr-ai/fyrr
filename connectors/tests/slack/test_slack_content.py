@@ -179,3 +179,29 @@ def test_slack_converts_each_change_a_bounded_number_of_times(slack, slack_index
         slack.post(text=f"Zpráva {n}: žluťoučký kůň", seconds=400)
     assert len(slack_index.sync()) == 32
     assert sum(rows) <= 4 * 32
+
+
+def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(slack):
+    """Alone, neither a window of located messages nor a quarantine marker holds
+    a location bitmap; together each location column does, so their batch is
+    larger than their sizes add up to. At one byte under it, they are two
+    batches (#605)."""
+    from dataclasses import replace
+
+    from slack_kit import Index
+
+    slack.page_size = 1000
+    for _ in range(2_000):
+        slack.post(text="m")
+    slack.post(text="\0", seconds=400)
+
+    def batches(max_bytes):
+        index = Index(slack)
+        index.limits = replace(index.limits, max_bytes=max_bytes, max_rows=256)
+        return [batch.changes for batch in index.run() if batch.changes.num_rows]
+
+    (whole,) = batches(1 << 24)
+    assert whole.num_rows == 2
+    limit = whole.get_total_buffer_size() - 1
+    sizes = [changes.get_total_buffer_size() for changes in batches(limit)]
+    assert len(sizes) == 2 and max(sizes) <= limit

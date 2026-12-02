@@ -176,3 +176,29 @@ def test_jira_converts_each_change_a_bounded_number_of_times(jira, jira_index, m
         jira.issue(n, summary=f"Úkol {n}: žluťoučký kůň")
     assert len(jira_index.sync()) == 32
     assert sum(rows) <= 4 * 32
+
+
+def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(jira):
+    """Alone, neither an issue of located comments nor a quarantine marker holds
+    a location bitmap; together each location column does, so their batch is
+    larger than their sizes add up to. At one byte under it, they are two
+    batches (#605)."""
+    from dataclasses import replace
+
+    from jira_kit import Index
+
+    jira.issue(101, summary="Located")
+    for n in range(1_200):
+        jira.comment(101, 1_000 + n, "c")
+    jira.issue(102, summary="Bad", description="\0")
+
+    def batches(max_bytes):
+        index = Index(jira)
+        index.limits = replace(index.limits, max_bytes=max_bytes, max_rows=256)
+        return [batch.changes for batch in index.run() if batch.changes.num_rows]
+
+    (whole,) = batches(1 << 24)
+    assert whole.num_rows == 2
+    limit = whole.get_total_buffer_size() - 1
+    sizes = [changes.get_total_buffer_size() for changes in batches(limit)]
+    assert len(sizes) == 2 and max(sizes) <= limit
