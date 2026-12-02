@@ -380,3 +380,43 @@ async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
     }
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// A term whose words one edit away take every place of the expansion gets the
+/// same near words at two edits, from one search of the index: the second
+/// could add none. A term with fewer words one edit away still searches at two.
+#[tokio::test]
+async fn a_full_first_pass_of_near_words_ends_the_search() {
+    use super::lexical::{FUZZY_LOOKUPS, near_words};
+    let path = scratch("fuzzy-full");
+    let mut dataset = write(&path, 0..BASE_ROWS, WriteMode::Create).await;
+    index(&mut dataset, false).await;
+    let near = |edits: u32, term: &'static str| {
+        let dataset = &dataset;
+        async move {
+            FUZZY_LOOKUPS.with(|count| count.set(0));
+            let words = near_words(
+                dataset,
+                "searchable_text",
+                Fuzziness::Edits(edits),
+                &Analyzer::default(),
+                term,
+            )
+            .await
+            .unwrap();
+            (words, FUZZY_LOOKUPS.with(std::cell::Cell::get))
+        }
+    };
+    // `u1x1` is one edit from `u1x0`..`u1x9`, `u0x1`..`u9x1`, `u10x1`..`u19x1`, ...
+    let (one, lookups) = near(1, "u1x1").await;
+    assert_eq!((one.len(), lookups), (50, 1));
+    let (two, lookups) = near(2, "u1x1").await;
+    assert_eq!(two, one, "the nearest words, in the same order");
+    assert_eq!(
+        lookups, 1,
+        "no search at two edits once every place is taken"
+    );
+    // `needle` has no word one edit away: the search at two edits is made.
+    let (_, lookups) = near(2, "needle").await;
+    assert_eq!(lookups, 2);
+    std::fs::remove_dir_all(path).unwrap();
+}

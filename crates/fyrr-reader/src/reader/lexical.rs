@@ -135,18 +135,26 @@ fn tokenizer(analyzer: &Analyzer) -> Result<Box<dyn LanceTokenizer>> {
 /// of) an `i` and a combining dot, the word with the `İ` back. None for a stem that its
 /// stemmer would reduce again.
 fn spelling(tokenizer: &mut dyn LanceTokenizer, word: &str) -> Result<Option<String>> {
-    for spelling in [word.to_owned(), word.replace("i\u{307}", "\u{130}")] {
+    let mut reduces = |spelling: &str| -> Result<bool> {
         let mut reduced = Vec::new();
-        let mut stream = tokenizer.token_stream_for_search(&spelling);
+        let mut stream = tokenizer.token_stream_for_search(spelling);
         while let Some(token) = stream.try_next().map_err(|_| ConfigurationInvalid)? {
             reduced.push(token.text.clone());
         }
-        drop(stream);
-        if reduced == [word] {
-            return Ok(Some(spelling));
-        }
+        Ok(reduced == [word])
+    };
+    if reduces(word)? {
+        return Ok(Some(word.to_owned()));
     }
-    Ok(None)
+    // Built only for a word that does not reduce to itself.
+    let dotted = word.replace("i\u{307}", "\u{130}");
+    Ok((dotted != word && reduces(&dotted)?).then_some(dotted))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The native searches of near words this thread made.
+    pub(super) static FUZZY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// For each time a term of `text` that takes edits occurs in it, the words of the index
@@ -161,7 +169,7 @@ fn spelling(tokenizer: &mut dyn LanceTokenizer, word: &str) -> Result<Option<Str
 /// reduce again (2 % of the stems of a vocabulary), or, with ASCII folding or the
 /// `icu` tokenizer, a word of a few rare characters; pass the words as they are when
 /// Lance takes a query of terms.
-async fn near_words(
+pub(super) async fn near_words(
     dataset: &Dataset,
     attribute: &str,
     fuzziness: Fuzziness,
@@ -196,6 +204,12 @@ async fn near_words(
         // The words in index order, each with the text that reduces to it.
         let mut words: Vec<(String, String)> = Vec::new();
         for edits in 1..=most {
+            // Nearer words that take every place leave none to farther ones, so a
+            // search that could add none is not made, nor can its failure refuse
+            // the request.
+            if words.len() == FUZZY_EXPANSIONS {
+                break;
+            }
             // The term and the nearer words come back too; a window of words that are
             // all taken or dropped is followed by a larger one.
             let mut window = FUZZY_EXPANSIONS + 1;
@@ -205,6 +219,8 @@ async fn near_words(
                     .with_max_expansions(window)
                     .with_prefix_length(FUZZY_PREFIX);
                 let tokens = Tokens::new(vec![term.clone()], DocType::Text);
+                #[cfg(test)]
+                FUZZY_LOOKUPS.with(|count| count.set(count.get() + 1));
                 let found = prepare_bm25_query(&segments, tokens, &params, None, None)
                     .await
                     .map_err(|_| StorageUnavailable)?;
