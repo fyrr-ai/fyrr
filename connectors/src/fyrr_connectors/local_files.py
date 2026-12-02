@@ -1,5 +1,6 @@
 """Local text acquisition; durable revisions are supplied by the Rust worker."""
 
+import errno
 import hashlib
 import os
 from collections.abc import Iterator
@@ -15,6 +16,45 @@ class LocalFilesScope(ConfigModel):
     include: list[str] = setting(description="Relative patterns", default_factory=lambda: ["**/*"])
 
 
+def _walk(base: Path) -> Iterator[Path]:
+    """The regular files beneath `base`, in name order, a directory's own files
+    before its subdirectories. Links are not followed, not even a directory
+    replaced by one before the walk descends into it. A directory or entry
+    that vanishes, or stops being a directory, is skipped. Any other entry
+    that cannot be listed or classified fails the walk with
+    `source_unavailable`: a file the walk misses would be deleted."""
+    stack = [base]
+    while stack:
+        directory = stack.pop()
+        try:
+            flags = os.O_RDONLY | os.O_DIRECTORY
+            handle = os.open(directory, flags if directory is base else flags | os.O_NOFOLLOW)
+        except OSError as error:
+            gone = isinstance(error, FileNotFoundError | NotADirectoryError)
+            if directory is not base and (gone or error.errno == errno.ELOOP):
+                continue
+            raise ValueError("source_unavailable") from error
+        files, children = [], []
+        try:
+            with os.scandir(handle) as entries:
+                for entry in sorted(entries, key=lambda entry: entry.name):
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            children.append(directory / entry.name)
+                        elif entry.is_file(follow_symlinks=False):
+                            files.append(directory / entry.name)
+                    except FileNotFoundError:
+                        continue
+        except OSError as error:
+            raise ValueError("source_unavailable") from error
+        finally:
+            os.close(handle)
+        yield from files
+        stack.extend(reversed(children))
+
+
 class LocalFiles(Connector[NoConfig, LocalFilesScope]):
     Settings = NoConfig
     Scope = LocalFilesScope
@@ -27,25 +67,15 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
             if not base.is_dir():
                 raise ValueError("source_unavailable")
 
-            def unavailable(error: OSError) -> None:
-                raise ValueError("source_unavailable") from error
-
-            for parent, directories, names in os.walk(base, followlinks=False, onerror=unavailable):
-                directories[:] = sorted(
-                    d for d in directories if not (Path(parent) / d).is_symlink()
-                )
-                for name in sorted(names):
-                    path = Path(parent) / name
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    relative = path.relative_to(base)
-                    if not any(
-                        relative.match(p) or relative.match(p.removeprefix("**/"))
-                        for p in scope.include
-                    ):
-                        continue
-                    root = str(relative) if len(scope.paths) == 1 else f"{index}/{relative}"
-                    yield root, path
+            for path in _walk(base):
+                relative = path.relative_to(base)
+                if not any(
+                    relative.match(p) or relative.match(p.removeprefix("**/"))
+                    for p in scope.include
+                ):
+                    continue
+                root = str(relative) if len(scope.paths) == 1 else f"{index}/{relative}"
+                yield root, path
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         changes: list[Upsert | Delete] = []
@@ -96,7 +126,6 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                 else {}
             )
             for root, path in page:
-                found.add(root)
                 source_uri = path.absolute().as_uri()
                 fingerprint = hashlib.sha256()
                 # The URI is part of the revision: a root that moves to
@@ -107,13 +136,19 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                     fingerprint.update(encoded)
                 data = bytearray()
                 oversized = False
-                with path.open("rb") as stream:
+                try:
+                    stream = path.open("rb")
+                except FileNotFoundError:
+                    # Gone since the walk listed it: deleted below like any other.
+                    continue
+                with stream:
                     while piece := stream.read(65536):
                         fingerprint.update(piece)
                         if len(data) + len(piece) <= self.context.limits.document_max_bytes:
                             data.extend(piece)
                         else:
                             oversized = True
+                found.add(root)
                 revision = fingerprint.hexdigest()
                 if known.get(root) == revision:
                     continue
@@ -141,14 +176,18 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                 )
         if self.context.next_revisions:
             while revisions := self.context.next_revisions():
-                for root, _ in revisions:
-                    if root in found:
-                        continue
-                    if self.context.lookup_revisions is None:
-                        raise ValueError("local_files_revision_view_unavailable")
-                    if self.context.lookup_revisions([root]).get(root) is None:
-                        continue
-                    yield from hand(Delete(root_id=root))
+                missing = [root for root, _ in revisions if root not in found]
+                if not missing:
+                    continue
+                if self.context.lookup_revisions is None:
+                    raise ValueError("local_files_revision_view_unavailable")
+                for start in range(0, len(missing), width):
+                    # A delete still pending in the view has no revision.
+                    roots = missing[start : start + width]
+                    live = self.context.lookup_revisions(roots)
+                    for root in roots:
+                        if live.get(root) is not None:
+                            yield from hand(Delete(root_id=root))
         if changes:
             yield batch()
 

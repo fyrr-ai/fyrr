@@ -9,6 +9,17 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A local-files source follows a change of its `paths`: adding, removing or reordering a path
+  republishes its files under their new IDs and source URIs and deletes the old IDs, where a
+  content sync used to fail until the paths were restored
+  ([#600](https://github.com/fyrr-ai/fyrr/issues/600)). A file's revision now also hashes its
+  source URI, so the first content sync after the upgrade republishes every local file once.
+  Their text is unchanged, but each chunk the source's embedding cache no longer holds is
+  embedded once more: the cache keeps 256 MiB per namespace and source, about 21,845 chunks of
+  1,024 dimensions, and a new container starts without it. With `row_error` set, a change of
+  `paths` needs room for the old and new rows together; until there is, the content sync
+  reports `source_row_limit` (see [local files](docs/connectors/local-files.md#limits)).
+
 - Maintenance trains a larger model of a vector index with the partition count it chose, on
   a sample of the whole table. A model of 1,024 dimensions whose rows grew past what one step
   can train between two runs, by default about 1,720 partitions, kept the partitions of its

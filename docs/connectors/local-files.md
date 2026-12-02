@@ -41,10 +41,12 @@ prefix. Do not assume arbitrary recursive `**` glob semantics.
   files still follow the quarantine path. Content digests and embedding inputs
   use the extracted text; source revisions continue to use the original bytes.
 - Revisions hash the file bytes, its source URI and the configured readers;
-  an unchanged file is not republished. A content sync deletes previously indexed files
-  that no longer exist, and the complete listing at `intervals.reconcile`
-  catches any it missed.
-- An unreadable directory fails the sync pass with `source_unavailable`.
+  an unchanged file is not republished. A content sync deletes every
+  previously indexed file it no longer finds: one that was removed, stopped
+  matching `include` or became a symlink. The complete listing at
+  `intervals.reconcile` catches any it missed.
+- An unreadable directory, or an entry whose type cannot be read, fails the
+  sync pass with `source_unavailable` and deletes nothing.
 
 ## Limits
 
@@ -52,3 +54,7 @@ prefix. Do not assume arbitrary recursive `**` glob semantics.
 - No per-file permissions: every reader token holder reads every file.
 - The writer process must be able to read the directories; in the `fyrr`
   image mount them read-only.
+- With `row_error` set, changing `paths` needs room for the old and the new
+  rows together: the new IDs are written before the old ones are deleted. Until
+  there is room, the content sync reports `source_row_limit` and publishes
+  nothing; raise `row_error` or restore `paths`.

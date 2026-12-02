@@ -614,17 +614,28 @@ async fn incremental_maintain_keeps_the_parts_of_an_unreadable_envelope_on_stora
     settled(&fixture.commit, &[]);
 }
 
-/// The `[[sources]]` entry of the local-files source `roots` over `paths`.
-fn roots_source(paths: &[&Path]) -> String {
+/// The `[[sources]]` entry of the local-files source `roots` over `paths`,
+/// with the source keys `extra`.
+fn roots_source(paths: &[&Path], extra: &str) -> String {
     let paths: Vec<String> = paths
         .iter()
         .map(|p| format!("\"{}\"", p.display()))
         .collect();
     format!(
         "[[sources]]\nid = \"roots\"\ntype = \"local-files\"\npermissions = \"fixed\"\n\
-         readers = [\"grp:allow\"]\n[sources.scope]\npaths = [{}]\n",
+         readers = [\"grp:allow\"]\n{extra}[sources.scope]\npaths = [{}]\n",
         paths.join(", ")
     )
+}
+
+/// The IDs of the stored envelopes of the source `roots`.
+async fn roots_envelopes(config: &Path) -> BTreeSet<String> {
+    envelopes(config)
+        .await
+        .into_iter()
+        .filter(|(_, envelope)| envelope.source_id == "roots")
+        .map(|(_, envelope)| envelope.envelope_id)
+        .collect()
 }
 
 /// The published `(root ID, source URI)` of the source `roots`.
@@ -665,12 +676,12 @@ async fn incremental_local_files_follow_their_configured_roots_on_storage() {
     std::fs::write(a.join("1/deep.txt"), "fixture document 2").unwrap();
     std::fs::write(b.join("only-b.txt"), "fixture document 3").unwrap();
     let original = std::fs::read_to_string(&worker).unwrap();
-    std::fs::write(&worker, format!("{original}\n{}", roots_source(&[&a]))).unwrap();
+    std::fs::write(&worker, format!("{original}\n{}", roots_source(&[&a], ""))).unwrap();
     command(&worker, &["writer", "namespace", "create"]);
     let commit = committer_host(&worker, &root);
-    let mut current = roots_source(&[&a]);
+    let mut current = roots_source(&[&a], "");
     let configure = |current: &mut String, paths: &[&Path]| {
-        let next = roots_source(paths);
+        let next = roots_source(paths, "");
         for config in [&worker, &commit] {
             let text = std::fs::read_to_string(config).unwrap();
             std::fs::write(config, text.replace(current.as_str(), &next)).unwrap();
@@ -722,7 +733,11 @@ async fn incremental_local_files_follow_their_configured_roots_on_storage() {
 
     configure(&mut current, &[&b, &a]);
     worker_sync(&worker, &["roots", "--kind", "content"]);
+    let pending = roots_envelopes(&worker).await;
+    assert!(!pending.is_empty(), "the reorder republishes");
+    // A retry before the commit adds no envelope.
     worker_sync(&worker, &["roots", "--kind", "content"]);
+    assert_eq!(roots_envelopes(&worker).await, pending);
     publish(&commit);
     assert_eq!(
         root_uris(&worker).await,
@@ -742,4 +757,47 @@ async fn incremental_local_files_follow_their_configured_roots_on_storage() {
     worker_sync(&worker, &["roots", "--kind", "content"]);
     publish(&commit);
     assert_eq!(root_uris(&worker).await, flat);
+}
+
+/// A source at its row limit whose `paths` change (#600): the new IDs need
+/// room beside the old ones, so the content sync reports `source_row_limit`
+/// and publishes nothing; restoring `paths` syncs again.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_local_files_need_room_to_change_their_paths_at_the_row_limit_on_storage() {
+    let (worker, root) = setup_sized(Backend::selected(), 0);
+    let (a, empty) = (root.join("roots-a"), root.join("roots-empty"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(a.join("same.txt"), "fixture document 1").unwrap();
+    let limited = "row_error = 1\n";
+    let original = std::fs::read_to_string(&worker).unwrap();
+    let before = roots_source(&[&a], limited);
+    std::fs::write(&worker, format!("{original}\n{before}")).unwrap();
+    command(&worker, &["writer", "namespace", "create"]);
+    let commit = committer_host(&worker, &root);
+    worker_sync(&worker, &["roots", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "roots").await, ["same.txt"]);
+    let after = roots_source(&[&a, &empty], limited);
+    let swap = |from: &str, to: &str| {
+        for config in [&worker, &commit] {
+            let text = std::fs::read_to_string(config).unwrap();
+            std::fs::write(config, text.replace(from, to)).unwrap();
+        }
+    };
+    swap(&before, &after);
+    let refused = worker_command(&worker)
+        .args(["writer", "sync", "roots", "--kind", "content"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let report: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(report["kinds"][0]["error"], "source_row_limit", "{report}");
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "roots").await, ["same.txt"]);
+    swap(&after, &before);
+    worker_sync(&worker, &["roots", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "roots").await, ["same.txt"]);
 }
