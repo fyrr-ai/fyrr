@@ -4076,3 +4076,41 @@ async fn identity_write_api_records_the_index_files_that_storage_lists_on_storag
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A patch by filter of many documents reads their stored rows a page of
+/// documents at a time, not with a scan of its own for each: fewer storage reads
+/// than documents, and each document patched once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_patches_many_documents_in_pages_on_storage() {
+    let n = 300;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "");
+    let log = root.join("objects.jsonl");
+    let diagnostics = [("FYRR_OBJECT_STORE_DIAGNOSTICS", log.to_str().unwrap())];
+    let writer = Writer::start_with(&config, &root, address, &diagnostics).await;
+    let rows: Vec<Value> = (0..n)
+        .map(|i| {
+            json!({"id": format!("d{i}"), "text": format!("document {i}"), "team": "t1",
+            "price": 1.0, "vector": vector(i, 1024), "readers": ["grp:allow"]})
+        })
+        .collect();
+    let body =
+        json!({"settings": {"attributes": {"team": "string", "price": "float"}}, "upserts": rows});
+    assert_eq!(writer.post(ADMIN_KEY, "dense-fixture", &body).await.0, 200);
+    let reads = || {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        text.lines()
+            .filter(|line| line.contains("\"method\":\"GET\""))
+            .count()
+    };
+    let before = reads();
+    let patch = json!({"patch_where": {"filter": {"field": "team", "op": "eq", "value": "t1"}, "set": {"price": 9.5}}});
+    let (status, answer) = writer.post(ADMIN_KEY, "dense-fixture", &patch).await;
+    assert_eq!(status, 200, "{answer}");
+    let gets = reads() - before;
+    assert!(gets < n, "the patch of {n} documents made {gets} GETs");
+    assert_eq!(stored(&config, "price = 9.5").await.num_rows(), n);
+    assert_eq!(stored(&config, "price = 1.0").await.num_rows(), 0);
+}

@@ -8643,3 +8643,61 @@ async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on
     }
     assert!(!served.iter().any(|id| id.starts_with('q')), "{served:?}");
 }
+
+/// A permissions envelope for many roots reads their rows a page of roots at a
+/// time, not with a scan of its own for each: its commit makes fewer storage
+/// reads than roots, and every root is published with its new readers.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_storage() {
+    use arrow_array::cast::AsArray;
+    let n = 300;
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let ids: Vec<usize> = (0..n).collect();
+    let batches = |document: &dyn Fn(usize) -> Value| -> Vec<Vec<Value>> {
+        ids.chunks(200)
+            .map(|chunk| chunk.iter().map(|i| document(*i)).collect())
+            .collect()
+    };
+    let content = batches(&|i| {
+        let vector: Vec<f32> = (0..1024).map(|d| ((i * 1024 + d) as f32).sin()).collect();
+        json!({"id": format!("p{i}"), "revision": "r1", "texts": [format!("document {i}")],
+               "vectors": [vector]})
+    });
+    input(&root, json!({"epoch":2,"content":content}));
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    let permissions = batches(
+        &|i| json!({"id": format!("p{i}"), "revision": "p3", "readers": ["grp:group", "usr:extra"]}),
+    );
+    input(&root, json!({"epoch":3,"permissions":permissions}));
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    let log = root.join("objects.jsonl");
+    let output = super::coordination::host_command(&commit)
+        .args(["writer", "commit"])
+        .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let gets = text
+        .lines()
+        .filter(|line| line.contains("\"method\":\"GET\""))
+        .count();
+    assert!(
+        gets < n,
+        "the commit of {n} roots' permissions made {gets} GETs"
+    );
+    let rows = rows(&commit).await;
+    let roots = rows.column_by_name("root_id").unwrap().as_string::<i32>();
+    let readers = rows.column_by_name("readers").unwrap().as_list::<i32>();
+    let mut extended = std::collections::BTreeSet::new();
+    for row in 0..rows.num_rows() {
+        let root = roots.value(row);
+        if root.starts_with('p') && readers.value(row).len() == 2 {
+            extended.insert(root.to_owned());
+        }
+    }
+    assert_eq!(extended.len(), n, "every root has both readers");
+}
