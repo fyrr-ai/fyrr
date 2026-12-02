@@ -348,7 +348,7 @@ fn the_row_and_error_policies_map_each_failure_to_its_own_diagnostic() {
             &mut checker,
             policy,
             errors,
-            |_, _, _| {
+            |_, _| {
                 delivered += 1;
                 Ok(())
             },
@@ -386,7 +386,7 @@ fn a_dry_run_maps_failures_to_worker_diagnostics_and_runs_empty_providers() {
             &mut checker,
             RowPolicy::Optional,
             ErrMap::DRY_RUN,
-            |_, _, _| Ok(()),
+            |_, _| Ok(()),
         );
         assert_eq!(outcome, expected, "{mode}");
     }

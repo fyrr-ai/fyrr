@@ -8590,3 +8590,56 @@ async fn incremental_a_late_part_of_a_begun_listing_is_finished_on_storage() {
         assert_eq!(source_roots(&worker, "incremental").await, ["a"]);
     }
 }
+
+/// A prepared content batch through the provider boundary: documents of many
+/// sections with their own vectors and documents too large to keep. The rows
+/// are prepared once checked, the large ones quarantined, the cursor moves on
+/// and the rest is published with the vectors the source gave.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on_storage() {
+    let (worker, commit, root) = fixture();
+    let text = std::fs::read_to_string(&worker).unwrap();
+    let text = text.replace("[reader]", "[writer]\ndocument_max_bytes='64KiB'\n[reader]");
+    std::fs::write(&worker, text).unwrap();
+    let (kept, sections) = (24, 8);
+    let mut docs: Vec<Value> = (0..kept)
+        .map(|d| {
+            let texts: Vec<String> = (0..sections)
+                .map(|s| format!("document {d} section {s}"))
+                .collect();
+            let vectors: Vec<Vec<f32>> = (0..sections)
+                .map(|s| {
+                    (0..1024)
+                        .map(|i| (((d * sections + s) * 1024 + i) as f32).sin())
+                        .collect()
+                })
+                .collect();
+            let readers: Vec<[&str; 1]> = (0..sections).map(|_| ["grp:group"]).collect();
+            json!({"id": format!("m{d}"), "revision": "r1", "texts": texts,
+                   "vectors": vectors, "section_readers": readers})
+        })
+        .collect();
+    docs.extend((0..2).map(|d| doc(&format!("q{d}"), "r1", &"x".repeat(70 * 1024))));
+    input(&root, json!({"epoch":5,"content":[docs]}));
+    let output = super::coordination::worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let stats = &result["kinds"][0]["stats"];
+    assert_eq!(stats["upserts"], kept + 2, "{result}");
+    assert_eq!(stats["sections"], kept * sections + 2, "{result}");
+    assert_eq!(stats["quarantined"], 2, "{result}");
+    assert_eq!(stats["cursor_advanced"], true, "{result}");
+    // The vectors are the sections' own: none of them is embedded.
+    assert_eq!(result["kinds"][0]["cache_misses"], 0, "{result}");
+    assert_eq!(result["kinds"][0]["paid_calls"], 0, "{result}");
+    publish(&commit);
+    let served = source_roots(&commit, "incremental").await;
+    for d in 0..kept {
+        assert!(served.contains(&format!("m{d}")), "m{d}: {served:?}");
+    }
+    assert!(!served.iter().any(|id| id.starts_with('q')), "{served:?}");
+}

@@ -115,6 +115,7 @@ class Incremental(Connector):
                                         if "section_readers" in doc
                                         else None
                                     ),
+                                    vector=doc["vectors"][section] if "vectors" in doc else None,
                                 )
                                 for section, text in enumerate(doc["texts"])
                             ],

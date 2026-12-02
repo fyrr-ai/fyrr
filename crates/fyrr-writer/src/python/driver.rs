@@ -3,8 +3,7 @@ use super::host::{Bounds, Failure, Host, Revisions, Rows};
 use crate::batch::{BatchChecker, KindStats};
 use crate::worker::Diagnostic;
 use crate::{Result, WriterError};
-use arrow_array::RecordBatch;
-use fyrr_core::connector::SyncKind;
+use fyrr_core::connector::{ConnectorBatch, SyncKind};
 
 #[derive(Clone, Copy)]
 pub(super) enum RowPolicy {
@@ -67,7 +66,7 @@ pub(super) fn drive_provider<E: Copy>(
     checker: &mut BatchChecker,
     policy: RowPolicy,
     errors: ErrMap<E>,
-    mut on_batch: impl FnMut(&str, Option<&RecordBatch>, &mut KindStats) -> Result<(), E>,
+    mut on_batch: impl FnMut(ConnectorBatch, &mut KindStats) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut run = host
         .run(
@@ -99,14 +98,15 @@ pub(super) fn drive_provider<E: Copy>(
         if matches!(policy, RowPolicy::Required) && rows.is_none() {
             return Err(errors.batch);
         }
-        match policy {
+        // The checked batch, with the changes of content rows, is what is prepared.
+        let batch = match policy {
             RowPolicy::Required => checker.check_prepared(&item.header, rows.as_ref()),
             RowPolicy::Optional | RowPolicy::Forbidden => {
                 checker.check(&item.header, rows.as_ref())
             }
         }
         .map_err(errors.validation)?;
-        on_batch(&item.header, rows.as_ref(), &mut checker.stats)?;
+        on_batch(batch, &mut checker.stats)?;
     }
     Ok(())
 }

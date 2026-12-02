@@ -7,7 +7,7 @@ use crate::embedding::WriterEmbedding;
 use arrow_array::RecordBatch;
 use callbacks::RevisionCallbacks;
 use futures::StreamExt;
-use fyrr_core::connector::{ConnectorBatch, CursorState};
+use fyrr_core::connector::{BatchBody, ConnectorBatch, CursorState, DocumentChange};
 use fyrr_core::envelope::{
     BaseHead, DocumentIntent, EnvelopeDocument, EnvelopePayload, PreparedEnvelope,
 };
@@ -274,14 +274,17 @@ impl Preparation<'_> {
                 &mut checker,
                 policy,
                 errors,
-                |header, rows, stats| {
-                    let batch: ConnectorBatch = fyrr_core::parse_contract(header.as_bytes())
-                        .map_err(|_| WriterError::BatchInvalid)?;
+                |mut batch, stats| {
                     if let Some((cache, budget)) = &mut content {
-                        let rows = rows.ok_or(WriterError::BatchInvalid)?;
+                        // The checker made the changes of the rows; the batch goes on
+                        // without them, as its header was.
+                        let BatchBody::DocumentChanges { changes } = &mut batch.body else {
+                            return Err(WriterError::BatchInvalid);
+                        };
+                        let changes = std::mem::take(changes);
                         self.prepare_batch(
                             &batch,
-                            rows,
+                            changes,
                             stats,
                             state,
                             base,

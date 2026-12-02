@@ -96,8 +96,13 @@ impl BatchChecker {
     }
 
     /// Checks one batch: `header` is the contract JSON (content rows
-    /// excluded), `rows` the Arrow rows of a content batch.
-    pub fn check(&mut self, header: &str, rows: Option<&RecordBatch>) -> Result<(), String> {
+    /// excluded), `rows` the Arrow rows of a content batch. Returns the
+    /// batch, a content one with the changes of its rows.
+    pub fn check(
+        &mut self,
+        header: &str,
+        rows: Option<&RecordBatch>,
+    ) -> Result<ConnectorBatch, String> {
         self.check_inner(header, rows, false)
     }
 
@@ -105,7 +110,7 @@ impl BatchChecker {
         &mut self,
         header: &str,
         rows: Option<&RecordBatch>,
-    ) -> Result<(), String> {
+    ) -> Result<ConnectorBatch, String> {
         self.check_inner(header, rows, true)
     }
 
@@ -114,7 +119,7 @@ impl BatchChecker {
         header: &str,
         rows: Option<&RecordBatch>,
         quarantine: bool,
-    ) -> Result<(), String> {
+    ) -> Result<ConnectorBatch, String> {
         if header.len() as u64 > self.limits.max_bytes {
             return Err(WriterError::BatchHeaderExceedsLimit.into());
         }
@@ -205,8 +210,8 @@ impl BatchChecker {
         }
         self.stats.batches += 1;
         self.stats.cursor_advanced = batch.cursor.start.as_deref() != Some(&batch.cursor.end);
-        self.cursor = Some(batch.cursor.end);
-        Ok(())
+        self.cursor = Some(batch.cursor.end.clone());
+        Ok(batch)
     }
 
     fn count_content(&mut self, changes: &[DocumentChange]) -> Result<(), String> {
@@ -830,6 +835,17 @@ mod tests {
             )
             .expect_err("duplicate");
         assert!(error.contains("appears twice"), "{error}");
+    }
+
+    /// A prepared read keeps a row it cannot store out of its envelope, but a
+    /// batch that names one root twice is refused whole.
+    #[test]
+    fn a_prepared_batch_that_names_a_root_twice_is_refused() {
+        let rows = build(&[Row::default(), Row::default()]);
+        let error = checker()
+            .check_prepared(&header(None, "c1"), Some(&rows))
+            .expect_err("duplicate");
+        assert_eq!(error, "duplicate_document_change");
     }
 
     #[test]
