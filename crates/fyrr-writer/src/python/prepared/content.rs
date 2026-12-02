@@ -78,7 +78,7 @@ impl Preparation<'_> {
     pub(super) fn prepare_batch(
         &self,
         batch: &ConnectorBatch,
-        rows: &RecordBatch,
+        mut changes: Vec<DocumentChange>,
         stats: &mut KindStats,
         state: &mut CursorState,
         base: &Option<BaseHead>,
@@ -92,8 +92,6 @@ impl Preparation<'_> {
         let source = self.source;
         let rt = self.rt;
         let lease = self.lease;
-        let mut changes =
-            crate::batch::document_changes(rows).map_err(WriterError::from_provider)?;
         let roots = changes
             .iter()
             .map(|c| c.root_id.clone())
