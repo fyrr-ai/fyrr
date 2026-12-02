@@ -421,9 +421,9 @@ curl https://fyrr.example.com/v1/namespaces/main/query \
 
 ## Matching tokens
 
-The `query` route takes four more members that decide which documents a text
+The `query` route takes five more members that decide which documents a text
 or a vector ranking may return, and by which text it scores them. `phrase` is
-also an argument of the MCP `search` tool. The other three are not: `fetch` and
+also an argument of the MCP `search` tool. The other four are not: `fetch` and
 `/mcp` refuse them, and their output does not change. A request without them is
 answered as before. None is taken together
 with `sub_queries`, which have filters and rankings of their own: that is
@@ -435,6 +435,44 @@ that hold every term. It narrows the text lane only: when the request also has
 a vector, a document the vector finds can come back without every term, as it
 can without any term. It is `invalid_argument` without a text query. The
 excerpt of a hit follows the terms of the text query.
+
+`query_fuzziness` lets a term of `query` or `queries` match words that differ
+from it by a few edits: `0`, the default, none; `1` or `2`; or `"auto"`, which is no
+edit for a term of up to 2 characters, 1 for one of up to 5 and 2 above. An edit
+inserts, deletes or substitutes one character, so two swapped characters are two
+edits: `retreival` finds `retrieval` at 2 and under `"auto"`, not at 1.
+
+- The terms are those the analyzer of the index cuts and reduces (lower case, and
+  its folding and stemming), and their length counts for `"auto"`.
+- The first character of a term is never edited, and a term of more than 24
+  characters matches exactly.
+- A term always finds its own spelling, and at most 50 nearby words of the index: those
+  one edit away first, then those two edits away, in alphabetical order.
+- A term scores the sum of the BM25 scores of its spelling and its nearby words, each
+  scored as a word of its own, so a rare misspelling in a document can outrank a
+  common word that the query spells right. A word near two terms counts for each,
+  and a repeated term counts again, as in Lance's own fuzzy match.
+- A word the analyzer would change again is not a nearby word and takes none of
+  the 50 places: with a `language`, a stem that stemmer would shorten again (about
+  2 % of the words); with `ascii_folding` or the `icu` tokenizer, a word of a few
+  rare characters, such as `ℂ` or `⑴`.
+- A query may hold at most 32 terms that take edits, a repeated one each time,
+  counted over all `query_attributes`.
+
+It applies to the text ranking only: `contains`, `phrase` and `filter` stay exact,
+and so do the excerpt and its highlights, which follow the words of the query. The
+excerpt of a hit found by a nearby word alone is the start of the text, and
+no range is marked. A reranker gets the query as it is sent. It is
+`invalid_argument` without a text query, with `query_match: "all"`, for another value,
+for more terms, and for an attribute whose index has the `ngram` tokenizer; `0` is
+refused where another value is, as `query_match: "any"` is.
+
+```sh
+curl https://fyrr.example.com/v1/namespaces/main/query \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"retreival polcy","query_fuzziness":"auto"}'
+```
 
 `query_attributes` names the full-text attributes a text query scores, 1–8 of
 them, each with a `weight` from 0.000001 to 100 (default 1). Without

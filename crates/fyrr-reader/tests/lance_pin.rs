@@ -28,23 +28,26 @@ use lance::{
         WriteMode, WriteParams,
         scanner::{RowAddrMask, RowAddrTreeMap},
     },
-    index::DatasetIndexExt,
+    index::{DatasetIndexExt, DatasetIndexInternalExt},
 };
 use lance_index::{
     IndexType,
+    metrics::NoOpMetricsCollector,
     optimize::OptimizeOptions,
     scalar::{
         FullTextSearchQuery, InvertedIndexParams,
         inverted::{
-            DocumentGranularity,
+            DocumentGranularity, InvertedIndex, prepare_bm25_query,
             query::{
-                BooleanQuery, FtsQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
+                BooleanQuery, FtsQuery, FtsSearchParams, MatchQuery, MultiMatchQuery, Occur,
+                Operator, PhraseQuery, Tokens,
             },
+            tokenizer::document_tokenizer::DocType,
         },
     },
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -2107,5 +2110,451 @@ async fn ngram_index_of_a_string_array_matches_within_one_element() {
             expected,
             "prefix_only {prefix_only}"
         );
+    }
+}
+
+/// The Levenshtein distance of two texts, in characters.
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let replaced = diagonal + usize::from(x != y);
+            diagonal = row[j + 1];
+            row[j + 1] = replaced.min(row[j] + 1).min(row[j + 1] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// The words of the full-text indexes of `content` that a term expands to, as the
+/// reader asks for them: of every segment, at most `most`.
+async fn expansions(
+    dataset: &Dataset,
+    term: &str,
+    edits: u32,
+    most: usize,
+) -> lance_core::Result<Vec<String>> {
+    let mut segments = Vec::new();
+    for index in dataset.load_indices().await?.iter() {
+        let opened = dataset
+            .open_generic_index("content", &index.uuid, &NoOpMetricsCollector)
+            .await?;
+        let opened = opened.as_any().downcast_ref::<InvertedIndex>().unwrap();
+        segments.push(Arc::new(opened.clone()));
+    }
+    let params = FtsSearchParams::new()
+        .with_fuzziness(Some(edits))
+        .with_max_expansions(most)
+        .with_prefix_length(1);
+    let tokens = Tokens::new(vec![term.into()], DocType::Text);
+    let found = prepare_bm25_query(&segments, tokens, &params, None, None).await?;
+    Ok(found.tokens().as_ref().into_iter().cloned().collect())
+}
+
+/// What the reader builds a fuzzy text ranking on. Lance expands a term to the words of
+/// the index within a number of edits of a character; a transposition is two edits, and
+/// the prefix length keeps the first characters. The words come in alphabetical order
+/// over every segment and not by their distance, so a small number of them loses the
+/// near ones: the reader asks for one edit first.
+#[tokio::test]
+async fn a_term_expands_to_the_words_within_its_edits_in_alphabetical_order() {
+    const WORDS: [&str; 13] = [
+        "retrieval",
+        "retrievals",
+        "retrival",
+        "retriaval",
+        "retreival",
+        "zetrieval",
+        "retrievalist",
+        "cat",
+        "cut",
+        "at",
+        "it",
+        "žluťoučký",
+        "žlutoučký",
+    ];
+    let rows: Vec<(i64, String)> = WORDS
+        .iter()
+        .zip(0..)
+        .map(|(word, id)| (id, (*word).to_owned()))
+        .collect();
+    let path = directory("fuzzy").join("words.lance");
+    let params = InvertedIndexParams::default()
+        .stem(false)
+        .remove_stop_words(false)
+        .ascii_folding(false)
+        .with_position(false);
+    let mut dataset = write(&path, &rows[..6], WriteMode::Create).await;
+    index(&mut dataset, params, false).await;
+    let mut dataset = write(&path, &rows[6..], WriteMode::Append).await;
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    assert_eq!(dataset.load_indices().await.unwrap().len(), 2);
+    for term in [
+        "retrieval",
+        "retreival",
+        "cat",
+        "at",
+        "žluťoučký",
+        "žluťoucky",
+        "nothing",
+    ] {
+        for distance in [1, 2] {
+            let mut expected: Vec<&str> = WORDS
+                .into_iter()
+                .filter(|word| {
+                    edits(word, term) <= distance as usize
+                        && word.chars().next() == term.chars().next()
+                })
+                .collect();
+            expected.sort_unstable();
+            let found = expansions(&dataset, term, distance, 50).await.unwrap();
+            assert_eq!(found, expected, "{term} {distance}");
+        }
+    }
+    // One insert, delete and substitute are one edit each, a transposition is two.
+    let near = async |edits: u32| expansions(&dataset, "retrieval", edits, 50).await.unwrap();
+    let one = ["retriaval", "retrieval", "retrievals", "retrival"];
+    assert_eq!(near(1).await, one);
+    assert_eq!(near(2).await[0], "retreival");
+    assert_eq!(near(2).await.len(), one.len() + 1);
+    // The first ones in alphabetical order are not the nearest: the word itself is out.
+    let two = expansions(&dataset, "retrieval", 2, 2).await.unwrap();
+    assert_eq!(two, ["retreival", "retriaval"]);
+    // The rule of the library by the length of a term, which its scanner does not follow:
+    // it makes an automatic match an exact one. The reader asks for the rule.
+    for (term, edits) in [("it", 0), ("cat", 1), ("žluto", 1), ("report", 2)] {
+        assert_eq!(MatchQuery::auto_fuzziness(term), edits, "{term}");
+    }
+    let automatic = MatchQuery::new("cat".into())
+        .with_column(Some("content".into()))
+        .with_fuzziness(None);
+    let found = found(&dataset, FtsQuery::Match(automatic), None, None).await;
+    assert_eq!(found.into_keys().collect::<Vec<_>>(), [7]);
+}
+
+/// The automaton of a term of up to 24 characters, the longest the reader expands,
+/// always builds. Of a longer one it may not, which is an error.
+#[tokio::test]
+async fn every_term_of_up_to_24_characters_expands() {
+    let path = directory("fuzzy-length").join("words.lance");
+    let mut dataset = write(&path, &[(0, "alpha".into())], WriteMode::Create).await;
+    let params = InvertedIndexParams::default().with_position(false);
+    index(&mut dataset, params, false).await;
+    // As different characters as a term can hold: letters of one, two, three and
+    // four bytes, and one letter only.
+    let letters = |from: char, count: usize| -> String {
+        (from..)
+            .filter(|c| c.is_alphanumeric())
+            .take(count)
+            .collect()
+    };
+    for edits in [1, 2] {
+        for from in ['a', 'À', 'Ѐ', '一', '𠀀'] {
+            let term = letters(from, 24);
+            assert!(
+                expansions(&dataset, &term, edits, 50).await.is_ok(),
+                "{from}"
+            );
+        }
+        let term = "a".repeat(24);
+        assert!(expansions(&dataset, &term, edits, 50).await.is_ok());
+    }
+    let term = letters('a', 24).repeat(4);
+    assert!(expansions(&dataset, &term, 2, 50).await.is_err());
+}
+
+/// The words of the table of [`fuzzy_table`].
+const FAMILY: [&str; 12] = [
+    "park", "parks", "pork", "perk", "par", "spark", "drive", "drives", "drove", "dive", "strive",
+    "pad",
+];
+type Texts = Vec<Vec<&'static str>>;
+
+/// A table of `id` and the text columns `title` and `body`, written in three parts
+/// that each index covers as one segment, the last one only if `indexed`, and the
+/// words of the two columns.
+async fn fuzzy_table(name: &str, indexed: bool) -> (Dataset, [Texts; 2]) {
+    const ROWS: usize = 1200;
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    // Dense, rare and repeated words, so that blocks of postings differ.
+    let mut text = |row: usize| -> Vec<&'static str> {
+        let mut words: Vec<&str> = (0..3 + next(9))
+            .map(|_| FAMILY[usize::try_from(next(12) * next(12) / 12).unwrap()])
+            .collect();
+        if row % 311 == 5 {
+            words.extend(["strive"; 7]);
+            words.extend(["parks"; 9]);
+        }
+        words
+    };
+    let columns: [Texts; 2] = [
+        (0..ROWS).map(&mut text).collect(),
+        (0..ROWS).map(&mut text).collect(),
+    ];
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("title", DataType::Utf8, false),
+        Field::new("body", DataType::Utf8, false),
+    ]));
+    let path = directory(name).join("attributes.lance");
+    let mut dataset = None;
+    for part in 0..3 {
+        let range = part * ROWS / 3..(part + 1) * ROWS / 3;
+        let joined = |texts: &Texts| {
+            StringArray::from_iter_values(texts[range.clone()].iter().map(|text| text.join(" ")))
+        };
+        let ids = range.clone().map(|n| i64::try_from(n).unwrap());
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids)),
+                Arc::new(joined(&columns[0])),
+                Arc::new(joined(&columns[1])),
+            ],
+        )
+        .unwrap();
+        let mode = match part {
+            0 => WriteMode::Create,
+            _ => WriteMode::Append,
+        };
+        let mut written = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+            path.to_str().unwrap(),
+            Some(WriteParams {
+                mode,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        if part == 0 {
+            let params = InvertedIndexParams::default()
+                .stem(false)
+                .remove_stop_words(false)
+                .with_position(false);
+            for column in ["title", "body"] {
+                let name = Some(format!("{column}_fts"));
+                written
+                    .create_index(&[column], IndexType::Inverted, name, &params, false)
+                    .await
+                    .unwrap();
+            }
+        } else if part == 1 || indexed {
+            written
+                .optimize_indices(&OptimizeOptions::append())
+                .await
+                .unwrap();
+        }
+        dataset = Some(written);
+    }
+    let dataset = dataset.unwrap();
+    let segments = dataset.load_indices().await.unwrap().len();
+    assert_eq!(segments, if indexed { 6 } else { 4 });
+    (dataset, columns)
+}
+
+/// The score of every row for the terms a query's matches expand to, each a word, by
+/// the BM25 formula over the texts of one column: `bm25` of any length and frequency.
+fn brute_bm25(texts: &[Vec<&'static str>], terms: &[&str]) -> BTreeMap<i64, f32> {
+    let n = texts.len() as f32;
+    let average = texts.iter().map(Vec::len).sum::<usize>() as f32 / n;
+    let mut scores = BTreeMap::new();
+    for term in terms {
+        let count = |text: &Vec<&str>| text.iter().filter(|word| *word == term).count() as f32;
+        let df = texts.iter().filter(|text| count(text) > 0.0).count() as f32;
+        let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+        for (id, text) in (0..).zip(texts) {
+            let tf = count(text);
+            if tf > 0.0 {
+                let length = 1.2 * (0.25 + 0.75 * text.len() as f32 / average);
+                *scores.entry(id).or_insert(0.0) += idf * tf * 2.2 / (tf + length);
+            }
+        }
+    }
+    scores
+}
+
+/// The words of the family within the edits of a term that share its first character,
+/// and the term.
+fn near_words(term: &'static str, distance: u32) -> BTreeSet<&'static str> {
+    FAMILY
+        .into_iter()
+        .filter(|word| edits(word, term) <= distance as usize && word[..1] == term[..1])
+        .chain([term])
+        .collect()
+}
+
+/// A fuzzy text query as the reader builds it: one match of the near words of every
+/// term, each term with its own, so that a word near two terms is in it twice, for every
+/// attribute with its weight.
+fn fuzzy_query(attributes: &[(&str, f32)], terms: &[&'static str], distance: u32) -> FtsQuery {
+    let words: Vec<&str> = terms
+        .iter()
+        .flat_map(|term| near_words(term, distance))
+        .collect();
+    let text = words.join(" ");
+    let mut queries: Vec<FtsQuery> = attributes
+        .iter()
+        .map(|(column, weight)| {
+            FtsQuery::Match(
+                MatchQuery::new(text.clone())
+                    .with_column(Some((*column).into()))
+                    .with_boost(*weight),
+            )
+        })
+        .collect();
+    match queries.len() {
+        1 => queries.remove(0),
+        _ => FtsQuery::Boolean(BooleanQuery::new(
+            queries.into_iter().map(|query| (Occur::Should, query)),
+        )),
+    }
+}
+
+/// The score of every row that [`fuzzy_query`] finds, computed from the texts: of each
+/// term the sum of its words, each by BM25 over every row.
+fn fuzzy_truth(
+    columns: &[Texts; 2],
+    attributes: &[(&str, f32)],
+    terms: &[&'static str],
+    distance: u32,
+) -> BTreeMap<i64, f32> {
+    let mut scores: BTreeMap<i64, f32> = BTreeMap::new();
+    for (texts, (_, weight)) in columns.iter().zip(attributes) {
+        for term in terms {
+            let words: Vec<&str> = near_words(term, distance).into_iter().collect();
+            for (id, score) in brute_bm25(texts, &words) {
+                *scores.entry(id).or_insert(0.0) += weight * score;
+            }
+        }
+    }
+    scores
+}
+
+/// Lance's own fuzzy match scores a row by the sum, over the terms of the query, of the
+/// scores of the words each term expands to: a word near two terms counts for each, a
+/// repeated term counts again. It scores as the match of each term's words one after the
+/// other, which a repeated word counts again, too. The reader uses that match: the fuzzy
+/// one collects every posting of every such word before it ranks, and the match reads
+/// only what it needs for the best rows. (Lance's one budget of words for all terms
+/// does not bind here.)
+#[tokio::test]
+async fn a_fuzzy_match_scores_as_a_match_of_the_words_it_expands_to() {
+    let (dataset, columns) = fuzzy_table("fuzzy-native", true).await;
+    let queries: [(&[&str], u32); 6] = [
+        (&["park"], 1),
+        (&["drive"], 2),
+        (&["park", "pork"], 1),
+        (&["park", "park"], 1),
+        (&["park", "perk", "spark", "pork"], 1),
+        (&["drive", "dive", "drove"], 2),
+    ];
+    for (terms, distance) in queries {
+        let native = MatchQuery::new(terms.join(" "))
+            .with_column(Some("title".into()))
+            .with_fuzziness(Some(distance))
+            .with_max_expansions(1000)
+            .with_prefix_length(1);
+        let native = found(&dataset, FtsQuery::Match(native), None, None).await;
+        let query = fuzzy_query(&[("title", 1.0)], terms, distance);
+        let words = found(&dataset, query, None, None).await;
+        let truth = fuzzy_truth(&columns, &[("title", 1.0)], terms, distance);
+        assert_eq!(
+            native.keys().collect::<Vec<_>>(),
+            words.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(truth.len(), words.len());
+        for (id, score) in &native {
+            assert!((score - words[id]).abs() < 1e-3, "{terms:?}: row {id}");
+            assert!((score - truth[id]).abs() < 1e-3, "{terms:?}: row {id}");
+        }
+    }
+}
+
+const FUZZY_QUERIES: [(&[&str], u32); 7] = [
+    (&["park"], 1),
+    (&["drvie"], 2),
+    (&["park", "drive"], 1),
+    (&["prak", "drove", "stirve"], 2),
+    (&["park", "nothing"], 1),
+    (&["park", "pork", "park"], 1),
+    (&["drive", "drove"], 2),
+];
+const FUZZY_ATTRIBUTES: [&[(&str, f32)]; 2] = [&[("title", 1.0)], &[("title", 3.0), ("body", 1.0)]];
+
+/// Whether a row of [`fuzzy_table`] is readable under a mask.
+type Readable = fn(i64) -> bool;
+
+/// The fuzzy queries of the reader find the true best rows with their true scores, on
+/// three segments and under a row mask; every row counts in the statistics.
+#[tokio::test]
+async fn fuzzy_queries_return_the_true_top_10_on_three_segments_and_under_a_mask() {
+    let (dataset, columns) = fuzzy_table("fuzzy-top", true).await;
+    let mask = even_rows(&dataset).await;
+    // Few rows, which Lance scores one by one instead of reading the postings.
+    let few: RowAddrTreeMap = (0..400).filter(|row| row % 7 == 0).collect();
+    let kept: [(Option<&RowAddrTreeMap>, Readable); 3] = [
+        (None, |_| true),
+        (Some(&mask), |id| id % 2 == 0),
+        (Some(&few), |id| id < 400 && id % 7 == 0),
+    ];
+    for (terms, distance) in FUZZY_QUERIES {
+        for attributes in FUZZY_ATTRIBUTES {
+            let query = fuzzy_query(attributes, terms, distance);
+            let truth = fuzzy_truth(&columns, attributes, terms, distance);
+            for (allowed, readable) in kept {
+                let mut ranked = truth.clone();
+                ranked.retain(|id, _| readable(*id));
+                let mut ranked: Vec<f32> = ranked.into_values().collect();
+                ranked.sort_by(|a, b| b.total_cmp(a));
+                for limit in [3, 10] {
+                    let name = format!("{terms:?} {distance} {attributes:?} {limit}");
+                    let top = found(&dataset, query.clone(), Some(limit), allowed).await;
+                    for (id, score) in &top {
+                        assert!(readable(*id), "{name}: row {id}");
+                        assert!((score - truth[id]).abs() < 1e-3, "{name}: row {id}");
+                    }
+                    let mut best: Vec<f32> = top.into_values().collect();
+                    best.sort_by(|a, b| b.total_cmp(a));
+                    assert_eq!(
+                        best.len(),
+                        ranked.len().min(usize::try_from(limit).unwrap())
+                    );
+                    for (got, want) in best.iter().zip(&ranked) {
+                        assert!((got - want).abs() < 1e-3, "{name}: {got} is not {want}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// With a part that no index covers, which the reader does not serve, the same queries
+/// find the same rows.
+#[tokio::test]
+async fn fuzzy_queries_find_the_rows_after_the_index() {
+    let (dataset, columns) = fuzzy_table("fuzzy-tail", false).await;
+    for (terms, distance) in FUZZY_QUERIES {
+        for attributes in FUZZY_ATTRIBUTES {
+            let query = fuzzy_query(attributes, terms, distance);
+            let truth = fuzzy_truth(&columns, attributes, terms, distance);
+            let every = found(&dataset, query, None, None).await;
+            assert_eq!(
+                every.keys().collect::<Vec<_>>(),
+                truth.keys().collect::<Vec<_>>(),
+                "{terms:?} {distance} {attributes:?}"
+            );
+        }
     }
 }

@@ -528,6 +528,7 @@ async fn identity_write_api_fuses_the_sub_queries_of_a_query_as_it_asks_on_stora
         "rerank",
         "sub_queries",
         "query_match",
+        "query_fuzziness",
         "query_attributes",
         "phrase",
         "contains",
@@ -1236,6 +1237,227 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
             (400, json!({"error": "invalid_argument"}))
         );
     }
+}
+
+/// A text ranking finds words within the edits a request allows, and no others: one
+/// insert, delete or substitute at 1, a transposition at 2, the first character as it
+/// is. The analyzer of the index cuts the query, a row the caller may not read is no
+/// candidate, and neither excerpt nor highlight claims a word that is not the query's.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage() {
+    let (config, root, writer) = started("").await;
+    // 676 words at most two edits from "zebra", 104 of them before "zebru" in
+    // alphabetical order.
+    let many = ('a'..='z')
+        .flat_map(|a| ('a'..='z').map(move |b| format!("z{a}{b}ra")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Words whose English stems ("tbawe" of "tbaweed") the stemmer would reduce
+    // again, 148 of them within two edits of "trawe" and before "tyawl" in
+    // alphabetical order.
+    let stems = "bcdfghjklmnpqrstvwxz"
+        .chars()
+        .flat_map(|c| {
+            "aeiou"
+                .chars()
+                .flat_map(move |v| "wxy".chars().map(move |k| (c, v, k)))
+        })
+        .filter(|(c, v, k)| {
+            usize::from(*c != 'r') + usize::from(*v != 'a') + usize::from(*k != 'w') <= 2
+        })
+        .map(|(c, v, k)| format!("t{c}{v}{k}eed"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rows = [
+        ("word", "retrieval", "usr:x"),
+        ("insert", "retrievals", "usr:x"),
+        ("delete", "retrival", "usr:x"),
+        ("substitute", "retriaval", "usr:x"),
+        ("transpose", "retreival", "usr:x"),
+        ("first", "zetrieval", "usr:x"),
+        ("far", "retroactive", "usr:x"),
+        ("both", "a retrival of Čáslav žluťoučký", "usr:x"),
+        ("hidden", "retrieval", "usr:other"),
+        ("hidden-near", "retrieva", "usr:other"),
+        ("nearest", "zebru", "usr:x"),
+        ("stem", "agreed", "usr:x"),
+        ("stem-again", "agr", "usr:x"),
+        ("many", &many, "usr:other"),
+        ("turkish", "İzmir", "usr:x"),
+        ("stems", &stems, "usr:other"),
+        ("valid", "tyawl", "usr:x"),
+    ];
+    let mut texts: Vec<&str> = rows.iter().map(|(_, text, _)| *text).collect();
+    texts.push("retrievel");
+    embed(&root, &texts);
+    let upserts: Vec<Value> = rows
+        .iter()
+        .map(|(id, text, reader)| {
+            json!({"id": id, "text": text, "title": text, "code": text, "tags": [text],
+                   "cut": format!("x-{text}"), "readers": [reader]})
+        })
+        .collect();
+    let settings = json!({
+        "attributes": {"title": "string", "code": "string", "cut": "string",
+                       "tags": {"array": "string"}},
+        "attribute_indexes": {
+            "title": {"full_text": true, "analyzer": {"language": "english",
+                                                      "ascii_folding": true}},
+            "cut": {"full_text": true, "analyzer": {"tokenizer": "whitespace"}},
+            "code": {"full_text": true, "analyzer": {"tokenizer": "ngram"}},
+            "tags": {"full_text": true},
+        },
+    });
+    let body = json!({"settings": settings, "upserts": upserts});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let refused = async |body: Value| {
+        assert_eq!(
+            ask(&reader, body.clone()).await,
+            (400, json!({"error": "invalid_argument"})),
+            "{body}"
+        );
+    };
+    // The answer, and the documents the text lane scored, best first.
+    let search = async |query: &str, fuzziness: Value, more: Value| {
+        let mut body = json!({"query": query, "query_fuzziness": fuzziness,
+                              "fields": {"scores": true, "highlights": true},
+                              "consistency": "strong"});
+        for (name, value) in more.as_object().unwrap() {
+            body[name] = value.clone();
+        }
+        let answer = ask(&reader, body).await;
+        assert_eq!(answer.0, 200, "{}", answer.1);
+        let hits = answer.1["hits"].as_array().unwrap().clone();
+        let mut scored: Vec<(f64, String)> = hits
+            .iter()
+            .filter_map(|hit| {
+                let score = hit.get("lexical_score")?.as_f64()?;
+                Some((score, hit["root_id"].as_str()?.to_owned()))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let roots: Vec<String> = scored.into_iter().map(|(_, root)| root).collect();
+        (hits, roots)
+    };
+    let found = async |query: &str, fuzziness: Value, more: Value| {
+        let mut roots = search(query, fuzziness, more).await.1;
+        roots.sort();
+        roots
+    };
+    let none = json!({});
+    for exact in [Value::Null, json!(0)] {
+        assert_eq!(found("retrieval", exact, none.clone()).await, ["word"]);
+    }
+    let one = ["both", "delete", "insert", "substitute", "word"];
+    assert_eq!(found("retrieval", json!(1), none.clone()).await, one);
+    // Two edits, and `auto` for nine letters.
+    let two = [
+        "both",
+        "delete",
+        "insert",
+        "substitute",
+        "transpose",
+        "word",
+    ];
+    for fuzziness in [json!(2), json!("auto")] {
+        assert_eq!(found("Retrieval", fuzziness, none.clone()).await, two);
+    }
+    // `auto` is no edit for two characters and one for five.
+    assert!(found("oa", json!("auto"), none.clone()).await.is_empty());
+    assert_eq!(found("ož", json!(1), none.clone()).await, ["both"]);
+    let (hits, _) = search("retrieval", json!(1), none.clone()).await;
+    // A document with two near words, one to a term, ranks first.
+    let (_, ranked) = search("retrivl žlutoučký", json!(1), none.clone()).await;
+    assert_eq!(ranked, ["both", "delete"]);
+    // More words are near than a term expands to: the nearest come first.
+    assert_eq!(found("zebra", json!(2), none.clone()).await, ["nearest"]);
+    // An excerpt shows the text, and marks only the words of the query.
+    for hit in &hits {
+        let excerpt = &hit["excerpt"];
+        let marked = excerpt["highlights"].as_array().unwrap().len();
+        assert_eq!(marked, usize::from(hit["root_id"] == "word"), "{hit}");
+        assert!(!excerpt["text"].as_str().unwrap().is_empty());
+    }
+    // The analyzer of an attribute reduces the query as it did the value: folded and
+    // stemmed, so "retrievals" is the exact word.
+    let by = |attribute: &str| json!({"query_attributes": [{"attribute": attribute}]});
+    assert_eq!(found("CASLEV", json!(1), by("title")).await, ["both"]);
+    assert_eq!(
+        found("Retrievals", json!(0), by("title")).await,
+        ["insert", "word"]
+    );
+    // "agreed" is the term "agre" of the index, which the stemmer would reduce to "agr":
+    // it is no near word, and no other word is found for it.
+    assert!(found("agrex", json!(1), by("title")).await.is_empty());
+    assert_eq!(found("agreed", json!(0), by("title")).await, ["stem"]);
+    // The stems the stemmer would reduce again are no near words, and take no place
+    // among the 50 of a term.
+    assert_eq!(found("traweed", json!(2), by("title")).await, ["valid"]);
+    // Lowercasing makes the `İ` of "İzmir" an `i` and a combining dot, which the
+    // tokenizer would cut: the near word is asked for as "İzmir".
+    assert_eq!(found("İzmir", json!(0), none.clone()).await, ["turkish"]);
+    assert_eq!(found("izmir", json!(1), none.clone()).await, ["turkish"]);
+    // A term holds what the tokenizer of the index leaves in a token, and the index
+    // of an array has the words of its elements.
+    assert_eq!(found("x-retrivl", json!(1), by("cut")).await, ["delete"]);
+    assert_eq!(
+        found("retrivl", json!(1), by("tags")).await,
+        ["both", "delete"]
+    );
+    // Several attributes, with conditions that stay exact.
+    let several = json!({"query_attributes": [{"attribute": "title", "weight": 2},
+                                              {"attribute": "searchable_text"}],
+                         "contains": [{"attribute": "title", "all": "retrival"}]});
+    assert_eq!(
+        found("retrieval", json!(1), several).await,
+        ["both", "delete"]
+    );
+    // A later write is indexed as a segment of its own, and shares the vocabulary.
+    let later = json!({"upserts": [
+        {"id": "later", "text": "retrievel", "readers": ["usr:x"]},
+        {"id": "later-hidden", "text": "retrievel", "readers": ["usr:other"]},
+    ]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &later).await.0, 200);
+    let mut more = one.to_vec();
+    more.insert(3, "later");
+    assert_eq!(found("retrieval", json!(1), none).await, more);
+
+    // Refused: other values, no text ranking, a sub-query, an n-gram index, every term
+    // required, and more terms than the limit, whatever the number of attributes.
+    for fuzziness in [json!(3), json!(-1), json!(1.5), json!("2"), json!("fuzzy")] {
+        refused(json!({"query": "retrieval", "query_fuzziness": fuzziness})).await;
+    }
+    for body in [
+        json!({"vector": vector(7, 1024), "query_fuzziness": 1}),
+        json!({"order_by": [{"field": "root_id", "direction": "asc"}], "query_fuzziness": 1}),
+        json!({"sub_queries": [{"query": "retrieval", "limit": 3}], "query_fuzziness": 1}),
+        json!({"query": "retrieval", "query_fuzziness": 1,
+               "query_attributes": [{"attribute": "code"}]}),
+        json!({"query": "retrieval", "query_fuzziness": 1, "query_match": "all"}),
+        json!({"query": "retrieval", "query_fuzziness": 0, "query_match": "all"}),
+        json!({"query": "retrieval", "query_fuzziness": 0,
+               "query_attributes": [{"attribute": "code"}]}),
+        json!({"query": "retrieval", "phrase": {"text": "retrieval", "query_fuzziness": 1}}),
+        json!({"query": "retrieval",
+               "contains": [{"attribute": "title", "all": "retrieval", "query_fuzziness": 1}]}),
+    ] {
+        refused(body).await;
+    }
+    let words = |count: usize| {
+        let word = |n: usize| format!("word{}", char::from(b'a' + u8::try_from(n).unwrap() % 26));
+        (0..count)
+            .map(|n| word(n) + &"z".repeat(n / 26))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert!(found(&words(32), json!(1), json!({})).await.is_empty());
+    refused(json!({"query": words(33), "query_fuzziness": 1})).await;
+    refused(json!({"query": words(17), "query_fuzziness": 1,
+                   "query_attributes": [{"attribute": "title"}, {"attribute": "searchable_text"}]}))
+    .await;
+    refused(json!({"queries": ["retrieval", words(33)], "query_fuzziness": "auto"})).await;
 }
 
 #[tokio::test]

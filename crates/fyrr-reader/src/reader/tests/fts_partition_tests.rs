@@ -7,9 +7,17 @@
 use super::*;
 use arrow_array::RecordBatchIterator;
 use arrow_schema::{DataType, Field, Schema};
+use fyrr_core::attributes::analyzer::Analyzer;
+use fyrr_core::mcp::Fuzziness;
 use lance::dataset::{WriteMode, WriteParams};
 use lance_index::optimize::OptimizeOptions;
-use lance_index::scalar::{InvertedIndexParams, inverted::InvertedIndex};
+use lance_index::scalar::{
+    InvertedIndexParams,
+    inverted::{
+        InvertedIndex,
+        query::{FtsQuery, MatchQuery},
+    },
+};
 use std::fmt::Write as _;
 
 const ROWS: usize = 360;
@@ -167,31 +175,40 @@ async fn report(dataset: &Dataset, delta: bool) -> String {
         ("narrow", Some((0..ROWS).filter(|i| i % 20 == 3).collect())),
         ("unmasked", None),
     ];
+    let exact = TextMatch::default();
+    // The index stems "needle" to "needl". "u42x7" has more words within two edits
+    // than one term expands to.
+    let fuzzy = TextMatch {
+        fuzzy: Some((Fuzziness::Edits(2), vec![Analyzer::default()])),
+        ..TextMatch::default()
+    };
     let mut out = String::new();
-    for query in queries() {
+    let searches = queries().into_iter().map(|query| (query, exact.clone()));
+    let near = ["nedel", "alhpa btea", "u42x7 needel"]
+        .into_iter()
+        .map(|query| (query.to_owned(), fuzzy.clone()));
+    for (query, text) in searches.chain(near) {
         for (name, rows) in &masks {
             let candidates = match rows {
                 Some(rows) => {
                     let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
                         rows.iter().map(|&row| address(row, delta)),
                     ));
-                    PreparedReader::lexical(
-                        dataset,
-                        &eligible,
-                        None,
-                        &query,
-                        &TextMatch::default(),
-                        LIMIT,
-                    )
-                    .await
-                    .unwrap()
-                    .0
-                    .into_iter()
-                    .map(|c| (c.root, c.score.to_bits()))
-                    .collect::<Vec<_>>()
+                    PreparedReader::lexical(dataset, &eligible, None, &query, &text, LIMIT)
+                        .await
+                        .unwrap()
+                        .0
+                        .into_iter()
+                        .map(|c| (c.root, c.score.to_bits()))
+                        .collect::<Vec<_>>()
                 }
-                None => unmasked(dataset, &query).await,
+                None if text == exact => unmasked(dataset, &query).await,
+                None => continue,
             };
+            assert!(
+                text == exact || *name == "narrow" || !candidates.is_empty(),
+                "{query}"
+            );
             writeln!(out, "{query:?} {name} {candidates:?}").unwrap();
         }
     }
@@ -294,4 +311,72 @@ async fn target_makes_several_partitions_and_scores_do_not_depend_on_them() {
             |line| line.starts_with("\"tiemark\" all") && line.matches("root-02").count() >= 10
         ),
     );
+}
+
+/// A fuzzy text lane scores each row as Lance's own fuzzy match does: the words near
+/// each term of the query count for that term, a word near two terms for each, and a
+/// repeated term again. On several partitions with a delta segment.
+#[tokio::test]
+async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
+    let path = scratch("fuzzy-native");
+    let mut dataset = write(&path, 0..BASE_ROWS, WriteMode::Create).await;
+    index(&mut dataset, true).await;
+    let mut dataset = write(&path, BASE_ROWS..ROWS, WriteMode::Append).await;
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let text = TextMatch {
+        fuzzy: Some((Fuzziness::Edits(1), vec![Analyzer::default()])),
+        ..TextMatch::default()
+    };
+    let everyone = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+        (0..ROWS).map(|row| address(row, true)),
+    ));
+    for query in [
+        "alpha",
+        "alpha alphb",
+        "beta beta",
+        "zetb zetb",
+        "delta delte gamma",
+        "zeta zetb zetc",
+    ] {
+        let mut scan = dataset.scan();
+        scan.project(&["root_id"]).unwrap();
+        let native = MatchQuery::new(query.into())
+            .with_column(Some("searchable_text".into()))
+            .with_fuzziness(Some(1))
+            .with_max_expansions(10_000)
+            .with_prefix_length(1);
+        scan.full_text_search(lance_index::scalar::FullTextSearchQuery::new_query(
+            FtsQuery::Match(native),
+        ))
+        .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let scores =
+            column::<arrow_array::Float32Array>(&batch, "_score", SearchResultInvalid).unwrap();
+        let native: BTreeMap<String, f32> = (0..batch.num_rows())
+            .map(|row| {
+                let root = strings(&batch, "root_id").unwrap().value(row).to_owned();
+                (root, scores.value(row))
+            })
+            .collect();
+        let mut best: Vec<f32> = native.values().copied().collect();
+        best.sort_by(|a, b| b.total_cmp(a));
+        let (rows, _, _) = PreparedReader::lexical(&dataset, &everyone, None, query, &text, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), LIMIT.min(native.len()), "{query}");
+        for (row, want) in rows.iter().zip(&best) {
+            let native = f64::from(native[&row.root]);
+            assert!((row.score - native).abs() < 1e-4, "{query}: {}", row.root);
+            let want = f64::from(*want);
+            assert!(
+                (row.score - want).abs() < 1e-4,
+                "{query}: {} not {want}",
+                row.score
+            );
+        }
+    }
+    std::fs::remove_dir_all(path).unwrap();
 }

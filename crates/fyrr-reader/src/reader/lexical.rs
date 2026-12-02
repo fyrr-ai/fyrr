@@ -1,67 +1,234 @@
 use super::*;
+use fyrr_core::attributes::analyzer::{Analyzer, Tokenizer};
 use fyrr_core::attributes::{AttributeType, attribute_index_name};
+use fyrr_core::limits::mcp::{MAX_FUZZY_TERM_CHARS, MAX_FUZZY_TERMS};
+use fyrr_core::mcp::Fuzziness;
 use lance_index::scalar::{
     FullTextSearchQuery,
-    inverted::query::{BooleanQuery, FtsQuery, MatchQuery, Occur, Operator},
+    inverted::{
+        InvertedIndex, prepare_bm25_query,
+        query::{BooleanQuery, FtsQuery, FtsSearchParams, MatchQuery, Occur, Operator, Tokens},
+        tokenizer::document_tokenizer::{DocType, LanceTokenizer},
+    },
 };
+use std::collections::HashMap;
+
+/// The first characters of a term that no edit may change: few misspellings change the
+/// first letter, and fewer words of the index are near.
+const FUZZY_PREFIX: u32 = 1;
+/// The most words of the index one term expands to, the nearest first: Lance's default
+/// for a fuzzy match. Each is one more term that Lance ranks by; over three million rows
+/// 128 of them cost five times the CPU of 50.
+const FUZZY_EXPANSIONS: usize = 50;
 
 /// What the text lane of a query matches and scores: whether a document needs
-/// every term, and the full-text attributes it scores with their weights. None
-/// named: `searchable_text`.
+/// every term, the full-text attributes it scores with their weights, and the
+/// edits it allows. No attribute named: `searchable_text`.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct TextMatch {
     pub(crate) all_terms: bool,
     pub(crate) attributes: Vec<(String, f32)>,
+    /// The edits, and the analyzer of the index of each attribute, in their order.
+    pub(crate) fuzzy: Option<(Fuzziness, Vec<Analyzer>)>,
 }
 
 impl TextMatch {
     const TEXT: &'static str = "searchable_text";
 
-    /// The match query of the text lane. One attribute is a match query with
+    /// The attributes the query scores, each with its weight.
+    fn scored(&self) -> Vec<(&str, f32)> {
+        if self.attributes.is_empty() {
+            return vec![(Self::TEXT, 1.0)];
+        }
+        self.attributes
+            .iter()
+            .map(|(attribute, weight)| (attribute.as_str(), *weight))
+            .collect()
+    }
+
+    /// The query of the text lane. One attribute is a match query with
     /// its weight as the boost; several are a boolean query of one optional
     /// match per attribute, which scores a document by the sum of the weighted
     /// scores (the pin test records that its best ten are the true best ten).
-    fn query(&self, text: &str) -> FtsQuery {
-        let operator = if self.all_terms {
-            Operator::And
-        } else {
-            Operator::Or
-        };
-        let one = |attribute: &str, weight: f32| {
-            FtsQuery::Match(
-                MatchQuery::new(text.into())
+    ///
+    /// With edits the match takes the near words of the index beside the text. Lance's
+    /// own fuzzy match is not used: it first collects every posting of every word it
+    /// expands to, seconds of CPU for one short term over three million rows, where a
+    /// match of the same words reads what it needs for the best rows and scores alike
+    /// (the pin test records that both score alike).
+    async fn query(&self, dataset: &Dataset, text: &str) -> Result<FtsQuery> {
+        let mut attributes = Vec::new();
+        for (n, (attribute, weight)) in self.scored().into_iter().enumerate() {
+            let mut text = text.to_owned();
+            if let Some((fuzziness, analyzers)) = &self.fuzzy {
+                for word in near_words(dataset, attribute, *fuzziness, &analyzers[n], &text).await?
+                {
+                    text.push(' ');
+                    text.push_str(&word);
+                }
+            }
+            attributes.push(FtsQuery::Match(
+                MatchQuery::new(text)
                     .with_column(Some(attribute.into()))
-                    .with_operator(operator)
+                    .with_operator(if self.all_terms {
+                        Operator::And
+                    } else {
+                        Operator::Or
+                    })
                     .with_boost(weight),
-            )
-        };
-        match self.attributes.as_slice() {
-            [] => one(Self::TEXT, 1.0),
-            [(attribute, weight)] => one(attribute, *weight),
-            several => FtsQuery::Boolean(BooleanQuery::new(
-                several
-                    .iter()
-                    .map(|(attribute, weight)| (Occur::Should, one(attribute, *weight))),
+            ));
+        }
+        Ok(match attributes.len() {
+            1 => attributes.remove(0),
+            _ => FtsQuery::Boolean(BooleanQuery::new(
+                attributes.into_iter().map(|query| (Occur::Should, query)),
             )),
+        })
+    }
+
+    /// The name of the full-text index of an attribute.
+    fn index(attribute: &str) -> String {
+        if attribute == Self::TEXT {
+            Layout::FTS_INDEX.into()
+        } else {
+            attribute_index_name(attribute, IndexOption::FullText)
         }
     }
 
     /// The names of the full-text indexes the query reads.
     fn indexes(&self) -> Vec<String> {
-        if self.attributes.is_empty() {
-            return vec![Layout::FTS_INDEX.into()];
-        }
-        self.attributes
-            .iter()
-            .map(|(attribute, _)| {
-                if attribute == Self::TEXT {
-                    Layout::FTS_INDEX.into()
-                } else {
-                    attribute_index_name(attribute, IndexOption::FullText)
-                }
-            })
+        let scored = self.scored().into_iter();
+        scored
+            .map(|(attribute, _)| Self::index(attribute))
             .collect()
     }
+}
+
+/// The terms of a query as the analyzer of an index reduces them, one for each time
+/// the query holds one, each with the edits it takes.
+fn fuzzy_terms(
+    fuzziness: Fuzziness,
+    tokenizer: &mut dyn LanceTokenizer,
+    text: &str,
+) -> Result<Vec<(String, u32)>> {
+    let edits = |term: &str| match fuzziness {
+        _ if term.chars().count() > MAX_FUZZY_TERM_CHARS => 0,
+        Fuzziness::Edits(edits) => edits,
+        Fuzziness::Auto(_) => MatchQuery::auto_fuzziness(term),
+    };
+    let mut terms = Vec::new();
+    let mut stream = tokenizer.token_stream_for_search(text);
+    while let Some(token) = stream.try_next().map_err(|_| ConfigurationInvalid)? {
+        terms.push((token.text.clone(), edits(&token.text)));
+    }
+    Ok(terms)
+}
+
+fn tokenizer(analyzer: &Analyzer) -> Result<Box<dyn LanceTokenizer>> {
+    crate::analyzer_params(analyzer)
+        .and_then(|params| params.build())
+        .map_err(|_| ConfigurationInvalid)
+}
+
+/// A text that the analyzer of the index reduces to `word`, a term of the index: the
+/// word itself, or, where lowercasing made `İ` (the one letter it makes two characters
+/// of) an `i` and a combining dot, the word with the `İ` back. None for a stem that its
+/// stemmer would reduce again.
+fn spelling(tokenizer: &mut dyn LanceTokenizer, word: &str) -> Result<Option<String>> {
+    for spelling in [word.to_owned(), word.replace("i\u{307}", "\u{130}")] {
+        let mut reduced = Vec::new();
+        let mut stream = tokenizer.token_stream_for_search(&spelling);
+        while let Some(token) = stream.try_next().map_err(|_| ConfigurationInvalid)? {
+            reduced.push(token.text.clone());
+        }
+        drop(stream);
+        if reduced == [word] {
+            return Ok(Some(spelling));
+        }
+    }
+    Ok(None)
+}
+
+/// For each time a term of `text` that takes edits occurs in it, the words of the index
+/// of an attribute near it, the term itself excepted, as texts the analyzer reduces to
+/// them: at most [`FUZZY_EXPANSIONS`], the nearest first and then in alphabetical order,
+/// over every segment. A word near two terms is near each, as in Lance's fuzzy match,
+/// which scores each term by the sum of the scores of its words. The session of the
+/// dataset holds the index open, and the search of the words reads the same of it.
+///
+/// shortcut: a match query reduces its text by the analyzer, so a word the analyzer
+/// would change again is no near word: a stem that the stemmer of a language would
+/// reduce again (2 % of the stems of a vocabulary), or, with ASCII folding or the
+/// `icu` tokenizer, a word of a few rare characters; pass the words as they are when
+/// Lance takes a query of terms.
+async fn near_words(
+    dataset: &Dataset,
+    attribute: &str,
+    fuzziness: Fuzziness,
+    analyzer: &Analyzer,
+    text: &str,
+) -> Result<Vec<String>> {
+    let name = TextMatch::index(attribute);
+    let mut segments = Vec::new();
+    let indexes = dataset
+        .load_indices()
+        .await
+        .map_err(|_| StorageUnavailable)?;
+    for index in indexes.iter().filter(|index| index.name == name) {
+        let opened = dataset
+            .open_generic_index(attribute, &index.uuid, &NoOpMetricsCollector)
+            .await
+            .map_err(|_| StorageUnavailable)?;
+        let opened = opened
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or(IncompatibleIndex)?;
+        segments.push(Arc::new(opened.clone()));
+    }
+    let mut tokenizer = tokenizer(analyzer)?;
+    let mut of_term: HashMap<String, Vec<String>> = HashMap::new();
+    let mut near = Vec::new();
+    for (term, most) in fuzzy_terms(fuzziness, tokenizer.as_mut(), text)? {
+        if let Some(spellings) = of_term.get(&term) {
+            near.extend_from_slice(spellings);
+            continue;
+        }
+        // The words in index order, each with the text that reduces to it.
+        let mut words: Vec<(String, String)> = Vec::new();
+        for edits in 1..=most {
+            // The term and the nearer words come back too; a window of words that are
+            // all taken or dropped is followed by a larger one.
+            let mut window = FUZZY_EXPANSIONS + 1;
+            loop {
+                let params = FtsSearchParams::new()
+                    .with_fuzziness(Some(edits))
+                    .with_max_expansions(window)
+                    .with_prefix_length(FUZZY_PREFIX);
+                let tokens = Tokens::new(vec![term.clone()], DocType::Text);
+                let found = prepare_bm25_query(&segments, tokens, &params, None, None)
+                    .await
+                    .map_err(|_| StorageUnavailable)?;
+                let found = found.tokens();
+                for word in found.as_ref() {
+                    if words.len() < FUZZY_EXPANSIONS
+                        && *word != term
+                        && words.iter().all(|(taken, _)| taken != word)
+                        && let Some(spelling) = spelling(tokenizer.as_mut(), word)?
+                    {
+                        words.push((word.clone(), spelling));
+                    }
+                }
+                if words.len() == FUZZY_EXPANSIONS || found.len() < window {
+                    break;
+                }
+                window *= 2;
+            }
+        }
+        let spellings: Vec<String> = words.into_iter().map(|(_, spelling)| spelling).collect();
+        near.extend_from_slice(&spellings);
+        of_term.insert(term, spellings);
+    }
+    Ok(near)
 }
 
 impl PreparedReader {
@@ -70,7 +237,8 @@ impl PreparedReader {
     /// shortcut: a string array stands alone, because Lance takes no query over
     /// an index of one document per element and one of one per row together
     /// (the pin test records it); lift it when a newer Lance does.
-    pub(super) fn text_match(&self, args: &SearchInput) -> Result<TextMatch> {
+    /// The terms of `queries` that take edits are bounded, over all attributes.
+    pub(super) fn text_match(&self, args: &SearchInput, queries: &[&str]) -> Result<TextMatch> {
         let mut attributes = Vec::new();
         for named in args.members.query_attributes.iter().flatten() {
             if named.attribute != TextMatch::TEXT {
@@ -90,10 +258,48 @@ impl PreparedReader {
         {
             return Err(InvalidArgument);
         }
-        Ok(TextMatch {
+        let mut text = TextMatch {
             all_terms: args.members.query_match == Some(TermMatch::All),
             attributes,
-        })
+            fuzzy: None,
+        };
+        // `0` is refused where another value is, as `query_match: "any"` is.
+        if let Some(fuzziness) = args.members.query_fuzziness {
+            let analyzers = self.fuzzy_analyzers(&text)?;
+            text.fuzzy = (fuzziness != Fuzziness::Edits(0)).then_some((fuzziness, analyzers));
+        }
+        if let Some((fuzziness, analyzers)) = &text.fuzzy {
+            for query in queries {
+                let mut edited = 0;
+                for analyzer in analyzers {
+                    let mut tokenizer = tokenizer(analyzer)?;
+                    let terms = fuzzy_terms(*fuzziness, tokenizer.as_mut(), query)?;
+                    edited += terms.iter().filter(|(_, edits)| *edits > 0).count();
+                }
+                if edited > MAX_FUZZY_TERMS {
+                    return Err(InvalidArgument);
+                }
+            }
+        }
+        Ok(text)
+    }
+
+    /// The analyzer of the index of each attribute a fuzzy query scores: its own, or
+    /// the namespace's. An n-gram has no near one: one edit of a word changes most of
+    /// its n-grams.
+    fn fuzzy_analyzers(&self, text: &TextMatch) -> Result<Vec<Analyzer>> {
+        let namespace = &self.manifest.settings.namespace;
+        text.scored()
+            .into_iter()
+            .map(|(attribute, _)| {
+                let index = namespace.attribute_indexes.get(attribute);
+                let analyzer = index.and_then(|index| index.analyzer.as_ref());
+                let analyzer = analyzer.unwrap_or(&namespace.analyzer);
+                (analyzer.tokenizer != Tokenizer::Ngram)
+                    .then(|| analyzer.clone())
+                    .ok_or(InvalidArgument)
+            })
+            .collect()
     }
 
     pub(super) fn fts_requires_sql_prefilter(
@@ -133,6 +339,7 @@ impl PreparedReader {
         if eligible.max_len().unwrap_or(0) == 0 {
             return Ok((Vec::new(), 0, 0));
         }
+        let text_query = text.query(dataset, query).await?;
         let limit = candidates;
         let fetch_bound = candidates
             .saturating_mul(1024)
@@ -155,7 +362,7 @@ impl PreparedReader {
                 .with_row_id_prefilter(eligible.clone())
                 .with_row_id();
             scan.full_text_search(
-                FullTextSearchQuery::new_query(text.query(query)).limit(Some(requested as i64)),
+                FullTextSearchQuery::new_query(text_query.clone()).limit(Some(requested as i64)),
             )
             .map_err(|_| IncompatibleIndex)?;
             let batch = scan

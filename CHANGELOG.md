@@ -411,6 +411,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `POST /v1/namespaces/{namespace}/prewarm` opens a namespace and copies it to the mirror
   in the background, ahead of its first query. It needs the `read` role and answers
   `202` at once ([prewarm](docs/http-api.md#prewarm)).
+- The JSON `query` route takes `query_fuzziness` (`0`, `1`, `2` or `"auto"`): a term of a
+  text query also matches words of the index within that many edits of a character, the
+  first character excepted. It applies to the text ranking only, takes at most 32
+  different terms that take edits, and is refused with `query_match: "all"` and for an
+  n-gram index. The MCP `search` tool does not take it. See
+  [matching tokens](docs/http-api.md#matching-tokens).
 - The `writer_service event=worker_failed` line of `fyrr writer serve` carries
   `at=` (when the service saw the worker fail) and `retry_at=` (when it runs
   the source again), both RFC 3339 in UTC.

@@ -145,7 +145,7 @@ impl PreparedReader {
             .await?;
         self.apply_contains(args.members.contains.as_deref(), args.phrase.as_ref())
             .await?;
-        let text = self.text_match(args)?;
+        let text = self.text_match(args, queries)?;
         let predicate = self.request_predicate()?;
         let lexical_predicate =
             Self::fts_requires_sql_prefilter(&self.dataset, &self.indexes, &text)

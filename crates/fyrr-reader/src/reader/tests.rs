@@ -76,6 +76,7 @@ async fn the_sql_prefilter_stays_unless_every_index_the_query_reads_covers_every
     let indexes = dataset.load_indices().await.unwrap();
     let reads = |attributes: &[&str]| TextMatch {
         all_terms: false,
+        fuzzy: None,
         attributes: attributes
             .iter()
             .map(|name| ((*name).into(), 1.0))
@@ -201,6 +202,7 @@ async fn an_unindexed_tail_is_scored_flat_and_never_returns_a_row_the_caller_may
     let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1, tail | 1]));
     let reads = |attributes: &[(&str, f32)]| TextMatch {
         all_terms: false,
+        fuzzy: None,
         attributes: attributes
             .iter()
             .map(|(name, weight)| ((*name).into(), *weight))
@@ -414,6 +416,7 @@ async fn a_row_with_more_matching_elements_than_the_fetch_bound_is_reported() {
     ]));
     let text_attributes = TextMatch {
         all_terms: false,
+        fuzzy: None,
         attributes: vec![("tags".into(), 1.0)],
     };
     // `many` holds `elements` elements that outscore the one of `other`.

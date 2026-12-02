@@ -81,6 +81,8 @@ export interface QueryRequest {
   sub_queries?: SubQuery[] | null;
   /** With `query`: `all` ranks only the documents that hold every term; default `any`. */
   query_match?: TermMatch | null;
+  /** With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all`, also not `0`. */
+  query_fuzziness?: Fuzziness | null;
   /** With `query` or `queries`: 1-8 attributes with a full-text index that the text ranking scores, each with a weight; default `searchable_text`. A string array attribute stands alone. */
   query_attributes?: QueryAttribute[] | null;
   /** Conditions on full-text attributes, each also required of a hit, like `filter`. Not with a listing. */
@@ -258,6 +260,14 @@ export interface SubQuery {
  * needs every term of the text query or any one of them. Default `any`.
  */
 export type TermMatch = "all" | "any";
+
+/**
+ * The `query_fuzziness` member of a JSON `query` request: how many edits of a
+ * character a term of the text query may differ by from a word of a document.
+ */
+export type Fuzziness = number | AutoFuzziness;
+
+export type AutoFuzziness = "auto";
 
 /**
  * One member of the `query_attributes` member of a JSON `query` request: an

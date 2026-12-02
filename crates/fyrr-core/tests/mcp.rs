@@ -71,6 +71,9 @@ fn query_members_split_off_the_arguments_of_the_search_tool() {
     // A member that does not decode is refused; a member of the tool is not one.
     assert!(QueryMembers::split(json!({"query": "t", "query_match": "some"})).is_none());
     assert!(QueryMembers::split(json!({"group_documents": "no"})).is_none());
+    for fuzziness in [json!("exact"), json!(1.5), json!(-1), json!("1")] {
+        assert!(QueryMembers::split(json!({"query_fuzziness": fuzziness})).is_none());
+    }
     let (members, rest) = QueryMembers::split(json!({"nope": 1})).expect("splits");
     assert_eq!(members, QueryMembers::default());
     // What is left is refused by the tool's own arguments, and so is a member of the
