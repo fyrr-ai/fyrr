@@ -843,3 +843,89 @@ async fn maintenance_of_an_idle_namespace_keeps_its_place_behind_long_turns_on_s
     deployment.completed("shop-c", before_c).await;
     drop(writer);
 }
+
+/// Once an idle run is passed over, the turns of other runs still do not count: here a schema
+/// change passes it over, and then a late run that a write began takes a turn longer than `TURN`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executables on local storage; scripts/ci"]
+async fn maintenance_of_an_idle_namespace_passed_over_keeps_its_place_behind_long_turns_on_storage()
+{
+    let deployment = Deployment::new();
+    let writer = deployment.serve().await;
+    for name in ["shop-b", "shop-c"] {
+        deployment.forget(&writer, name).await;
+    }
+    drop(writer);
+    // Never maintained, so late an hour after: its run takes a turn after each round of writes.
+    let other = deployment
+        .another(
+            "other",
+            "[writer.commit]",
+            "[writer.serve]\nmaintenance=false\n[writer.commit]",
+        )
+        .await;
+    let body = json!({"upserts": [{"id": "e", "text": "e", "vector": vector(5, 1024)}]});
+    post(&other, "shop-e", &body).await;
+    drop(other);
+    let completed = async |name: &str| {
+        let config = deployment.of(name);
+        publication(&config).await.1.maintenance_completed_at
+    };
+    let (before_b, before_c) = (completed("shop-b").await, completed("shop-c").await);
+    advance(HOUR);
+    // `armed` once the write to shop-e gave its lease back: the next request of shop-e but its
+    // head is of the turn, and takes longer than a turn.
+    let [go, armed, slow, done]: [Arc<AtomicBool>; 4] = Default::default();
+    let hook = {
+        let (go, armed, slow, done) = (go.clone(), armed.clone(), slow.clone(), done.clone());
+        move |request: &str, body: &[u8], after: bool| {
+            if !after && reads_head(request, "shop-b") {
+                until(&go);
+            }
+            let put = request.starts_with("PUT ") && request.contains("/shop-e/");
+            let head = request.contains("/head.json");
+            if after && put && head {
+                let head: Value = serde_json::from_slice(body).unwrap_or_default();
+                let free = head["lease"]["expires_at"].as_str();
+                let published = head["content"]["sequence"].as_u64() > Some(1);
+                if published && free.is_some_and(|at| at.starts_with("1970")) {
+                    armed.store(true, Ordering::SeqCst);
+                }
+            } else if !after
+                && put
+                && !head
+                && armed.load(Ordering::SeqCst)
+                && !slow.swap(true, Ordering::SeqCst)
+            {
+                std::thread::sleep(TURN);
+                done.store(true, Ordering::SeqCst);
+            }
+        }
+    };
+    let long = deployment.long_lease("coalescing_timer='1s'", "coalescing_timer='1s'");
+    let lease = held_lease(&long).await;
+    let (_guard, writer) = deployment.serve_behind(hook).await;
+    // A schema change waits 5 s for the lease the test holds: shop-b, found meanwhile, is passed
+    // over; the write to shop-e then begins the late run, whose turn comes first.
+    let change = async {
+        let body = json!({"settings": {"attributes": {"n0": "int"}}});
+        writer.post(WRITE_KEY, "dense-fixture", &body).await.0
+    };
+    let rest = async {
+        let began = Instant::now();
+        while !deployment.log().contains("writer_busy holder=") {
+            assert!(began.elapsed() < LIMIT, "{}", deployment.log());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        go.store(true, Ordering::SeqCst);
+        let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(6, 1024)}]});
+        post(&writer, "shop-e", &body).await;
+    };
+    let (status, ()) = tokio::join!(change, rest);
+    assert_eq!(status, 503);
+    lease.release().await.unwrap();
+    reached(&done).await;
+    deployment.completed("shop-b", before_b).await;
+    deployment.completed("shop-c", before_c).await;
+    drop(writer);
+}

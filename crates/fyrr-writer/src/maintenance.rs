@@ -612,9 +612,11 @@ impl Run {
     }
 
     /// It had no turn where one could come: a write, a schema change or a pause went first.
-    pub(crate) fn passed_over(&mut self) {
+    /// `took` is what the turns of other runs took meanwhile, which does not count.
+    pub(crate) fn passed_over(&mut self, took: std::time::Duration) {
         if self.is_idle() {
-            self.waits.get_or_insert_with(tokio::time::Instant::now);
+            let now = tokio::time::Instant::now;
+            self.waits = Some(self.waits.map_or_else(now, |since| since + took));
         }
     }
 
@@ -687,6 +689,13 @@ pub async fn maintain(config: &Config) -> Result<serde_json::Value> {
             Ok(Outcome::GoesOn) => {}
             Ok(Outcome::Ended | Outcome::Completed) => break,
             Err(WriterError::CommitterBusy) if !run.incarnation.is_empty() => {}
+            // Deleted meanwhile, and maybe not created again yet.
+            Err(WriterError::StorageUnavailable)
+                if !run.incarnation.is_empty()
+                    && matches!(fyrr_reader::storage::optional_head(config).await, Ok(None)) =>
+            {
+                break;
+            }
             Err(error) => return Err(error),
         }
         tokio::time::sleep(commit::GAP).await;

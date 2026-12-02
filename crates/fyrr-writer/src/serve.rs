@@ -367,15 +367,15 @@ async fn maintain(
     written: bool,
     stop: &AtomicBool,
 ) {
-    let turned = take_turns(config, runs, queue, written, stop).await;
+    let (turned, took) = take_turns(config, runs, queue, written, stop).await;
     for (name, run) in runs.iter_mut() {
         if !turned.contains(name) {
-            run.passed_over();
+            run.passed_over(took);
         }
     }
 }
 
-/// [`maintain`]: the namespaces that had a turn.
+/// [`maintain`]: the namespaces that had a turn, and how long their turns took.
 #[allow(clippy::print_stderr)]
 async fn take_turns(
     config: &Config,
@@ -383,13 +383,13 @@ async fn take_turns(
     queue: &mut crate::commit::Queue,
     written: bool,
     stop: &AtomicBool,
-) -> Vec<String> {
-    let mut turned = Vec::new();
+) -> (Vec<String>, Duration) {
+    let (mut turned, mut took) = (Vec::new(), Duration::ZERO);
     let waits = |queue: &mut crate::commit::Queue| {
         stop.load(Ordering::Acquire) || crate::write_api::schema_change_waits() || queue.waits()
     };
     if !written && waits(queue) {
-        return turned;
+        return (turned, took);
     }
     for _ in 0..runs.len() {
         if queue.passed() {
@@ -405,8 +405,10 @@ async fn take_turns(
             continue;
         }
         let namespace = crate::write_api::named(config, &name);
+        let began = std::time::Instant::now();
         let turn =
             crate::maintenance::turn(&namespace, &mut run, one_step, &mut || waits(queue)).await;
+        took += began.elapsed();
         turned.push(name.clone());
         queue.pass();
         match turn {
@@ -432,7 +434,7 @@ async fn take_turns(
             break;
         }
     }
-    turned
+    (turned, took)
 }
 
 /// The served head, as far as it matters to a worker; `None` when unreadable.
