@@ -6,6 +6,8 @@ use futures::TryStreamExt;
 use fyrr_core::config::{Config, StorageBackend};
 use fyrr_core::connector::CursorState;
 use fyrr_reader::storage::{namespace_store, read_contract};
+use object_store::{ObjectMeta, path::Path};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,20 +15,35 @@ use std::time::{Duration, Instant, SystemTime};
 // live cursor leases additionally protect workers with longer timeouts.
 const MIN_AGE: Duration = Duration::from_secs(600);
 
-async fn uploading(config: &Config) -> Result<bool> {
+/// The cursors read so far, by path: what their listing showed, and when the
+/// lease each held ran out. One whose listing is the same is not read again.
+type Cursors = BTreeMap<Path, (ObjectMeta, Option<chrono::DateTime<chrono::Utc>>)>;
+
+/// Whether a cursor holds a live lease, as listed now: a cursor that changed
+/// since `known` read it, or that is new, is read again.
+async fn uploading(config: &Config, known: &mut Cursors) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let mut cursors = store.list(Some(&root.join("cursors")));
+    let now = fyrr_core::clock::now();
     while let Some(meta) = cursors.try_next().await? {
-        let cursor: CursorState = match read_contract(store.as_ref(), &meta.location).await {
-            Ok(cursor) => cursor,
-            // One that does not parse may hold a live lease: nothing is reaped.
-            Err(fyrr_reader::storage::StorageError::PublicationInvalid) => return Ok(true),
-            Err(error) => return Err(error.into()),
+        let expires = match known.get(&meta.location) {
+            Some((read, expires)) if *read == meta => *expires,
+            _ => {
+                let cursor: CursorState = match read_contract(store.as_ref(), &meta.location).await
+                {
+                    Ok(cursor) => cursor,
+                    // One that does not parse may hold a live lease: nothing is reaped.
+                    Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
+                        return Ok(true);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let expires = cursor.lease.map(|lease| lease.expires_at);
+                known.insert(meta.location.clone(), (meta, expires));
+                expires
+            }
         };
-        if cursor
-            .lease
-            .is_some_and(|lease| lease.expires_at > fyrr_core::clock::now())
-        {
+        if expires.is_some_and(|expires| expires > now) {
             return Ok(true);
         }
     }
@@ -37,7 +54,7 @@ pub(crate) async fn plan(config: &Config) -> Result<Vec<PathBuf>> {
     let Some(StorageBackend::Local { root }) = config.storage.backend() else {
         return Ok(Vec::new());
     };
-    if uploading(config).await? {
+    if uploading(config, &mut Cursors::new()).await? {
         return Ok(Vec::new());
     }
     let dataset = root
@@ -109,12 +126,13 @@ pub(crate) async fn remove(
 ) -> Result<usize> {
     let mut removed = 0;
     let start = Instant::now();
+    let mut known = Cursors::new();
     for path in files {
         if start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration() {
             break;
         }
         lease.head().await?;
-        if uploading(config).await? {
+        if uploading(config, &mut known).await? {
             break;
         }
         if old(&path, std::time::SystemTime::from(fyrr_core::clock::now()))? {
@@ -132,6 +150,77 @@ pub(crate) async fn remove(
 mod tests {
     use super::*;
     use object_store::ObjectStoreExt;
+
+    /// A cursor read once is not read again while its listing stays the same,
+    /// but one that takes a lease afterwards is: the answer `remove` keeps from
+    /// one file to the next never lets a staged file go. Files are removed
+    /// while no upload runs, and kept once one began.
+    #[tokio::test]
+    async fn a_cursor_that_takes_a_lease_after_it_was_read_keeps_the_files() {
+        let (config, storage) = crate::lease::tests::local_config("staging-new-upload");
+        let head = crate::lease::tests::put_head(&config).await;
+        let (store, namespace) = namespace_store(&config).unwrap();
+        let path = namespace.clone().join("cursors").join("cursor-0.json");
+        let mut cursor: CursorState = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/connector-cursor/cursor.json"
+        ))
+        .unwrap();
+        cursor.namespace.clone_from(&config.namespace.name);
+        cursor.lease = None;
+        let put = async |cursor: &CursorState| {
+            let bytes = fyrr_core::write_contract(cursor);
+            store.put(&path, bytes.into()).await.unwrap();
+        };
+        put(&cursor).await;
+        let mut known = Cursors::new();
+        assert!(!uploading(&config, &mut known).await.unwrap());
+        assert!(!uploading(&config, &mut known).await.unwrap(), "unchanged");
+        // A worker takes the cursor's lease: its upload begins.
+        cursor.lease = Some(fyrr_core::publication::Lease {
+            holder: "worker".into(),
+            epoch: 1,
+            expires_at: fyrr_core::clock::now() + chrono::Duration::minutes(1),
+        });
+        put(&cursor).await;
+        assert!(
+            uploading(&config, &mut known).await.unwrap(),
+            "a stale answer"
+        );
+        assert_eq!(known.len(), 1);
+
+        // A removal with no upload running, then one after an upload began.
+        cursor.lease = None;
+        put(&cursor).await;
+        let dataset = storage.join(namespace.as_ref()).join("dataset.lance");
+        std::fs::create_dir_all(&dataset).unwrap();
+        let old = SystemTime::from(fyrr_core::clock::now()) - Duration::from_secs(1200);
+        let files: Vec<_> = (0..2)
+            .map(|n| {
+                let path = dataset.join(format!("abandoned-{n}#1"));
+                std::fs::write(&path, b"abandoned upload").unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(old))
+                    .unwrap();
+                path
+            })
+            .collect();
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        assert_eq!(remove(&config, &lease, files[..1].to_vec()).await, Ok(1));
+        cursor.lease = Some(fyrr_core::publication::Lease {
+            holder: "worker".into(),
+            epoch: 2,
+            expires_at: fyrr_core::clock::now() + chrono::Duration::minutes(1),
+        });
+        put(&cursor).await;
+        assert_eq!(remove(&config, &lease, files.clone()).await, Ok(0));
+        assert!(!files[0].exists() && files[1].exists());
+        lease.release().await.unwrap();
+        drop((head, store));
+        std::fs::remove_dir_all(storage).unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "diagnostic: repeated cursor discovery during local upload removal"]
