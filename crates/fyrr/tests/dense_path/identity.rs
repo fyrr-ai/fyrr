@@ -632,3 +632,56 @@ async fn identity_directory_keeps_lease_alive_during_slow_storage_on_storage() {
     assert_eq!(after.policy, before.policy);
     assert_eq!(pulled(&commit, &directory)["changed"], false);
 }
+
+/// Storing a credential again with the value it holds reads its object once:
+/// one GET and no HEAD, and nothing is written. Another value replaces it.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+#[allow(clippy::print_stderr)]
+async fn a_repeated_credential_is_read_once_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    success(&config, &["writer", "namespace", "create"]);
+    let value = format!(
+        "credential-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now()
+    );
+    let store = |log: &Path, value: &str| -> Value {
+        let output = host_command(&config)
+            .args(["writer", "credential", "--name", "audit", "--from-env"])
+            .arg("FYRR_TEST_CREDENTIAL")
+            .env("FYRR_TEST_CREDENTIAL", value)
+            .env("FYRR_OBJECT_STORE_DIAGNOSTICS", log)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", report(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    assert_eq!(store(&root.join("first.jsonl"), &value)["changed"], true);
+    let log = root.join("second.jsonl");
+    assert_eq!(store(&log, &value)["changed"], false);
+    let other = format!("{value}-replaced");
+    assert_eq!(store(&root.join("third.jsonl"), &other)["changed"], true);
+    assert_eq!(store(&root.join("fourth.jsonl"), &other)["changed"], false);
+    let loaded = fyrr_core::config::load(&config).unwrap().config;
+    let (_, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let name = fyrr_core::limits::digest(b"audit");
+    let path = format!("{namespace}/credentials/{}.json", &name[7..]);
+    let key = fyrr_core::limits::digest(path.as_bytes());
+    let mut requests = std::collections::BTreeMap::<String, usize>::new();
+    let mut methods = std::collections::BTreeMap::<String, usize>::new();
+    for line in std::fs::read_to_string(&log).unwrap().lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        let method = record["method"].as_str().unwrap().to_owned();
+        if record["key_sha256"] == key[7..] {
+            *requests.entry(method.clone()).or_default() += 1;
+        }
+        *methods.entry(method).or_default() += 1;
+    }
+    eprintln!("repeated credential: {requests:?} of its object; operations {methods:?}");
+    assert_eq!(
+        requests,
+        [("GET".to_owned(), 1)].into(),
+        "operations {methods:?}"
+    );
+}
