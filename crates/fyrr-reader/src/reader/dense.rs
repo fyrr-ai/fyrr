@@ -113,6 +113,30 @@ impl PreparedReader {
             .is_some_and(|vector| vector.multi)
     }
 
+    /// The numbers a rescored row of a vector attribute decodes: its dimensions,
+    /// times the vectors a row holds of a multi-vector attribute.
+    // shortcut: a row of a list is priced at the mean room of the data files
+    // (`vectors_held`), so a row of a longer list than the mean decodes more;
+    // record the longest list in the manifest if the lists of a column differ
+    // that much.
+    pub(super) fn row_numbers(&self, attribute: Option<&str>) -> Result<u64> {
+        let dimensions = u64::from(self.vector_dimensions(attribute)?);
+        let Some(name) = attribute.filter(|_| self.is_multi(attribute)) else {
+            return Ok(dimensions);
+        };
+        let fragments = &self.dataset.manifest().fragments;
+        let rows: u64 = fragments
+            .iter()
+            .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
+            .sum();
+        let bytes = fragments
+            .iter()
+            .map(crate::storage::data_bytes)
+            .fold(0, u64::saturating_add);
+        let held = (self.config.namespace.settings).vectors_held(name, rows, bytes);
+        Ok(dimensions.saturating_mul(held.div_ceil(rows.max(1))))
+    }
+
     /// Checks the numbers of a query of a vector attribute: one vector of its
     /// dimensions, or, for a multi-vector attribute, one or more.
     pub(super) fn validate_query(&self, attribute: Option<&str>, key: &[f32]) -> Result<()> {

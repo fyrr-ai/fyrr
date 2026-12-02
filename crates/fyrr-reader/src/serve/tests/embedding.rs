@@ -330,8 +330,10 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         let pages = reader.response_claim.take().unwrap().num_permits();
         claims.push(pages as u64 * crate::generation::PAGE_BYTES);
     }
-    // Two sub-queries of 1,200 candidate vectors, 8 bytes for each number.
-    let vectors = |dimensions: u64| 2 * 1200 * dimensions * 8;
+    // Two sub-queries of 1,200 candidate vectors, or of the rows the fixture
+    // selects if fewer, 8 bytes for each number.
+    let rows = reader.selected_rows().max_len().unwrap().min(1200);
+    let vectors = |dimensions: u64| 2 * rows * dimensions * 8;
     let grown = vectors(8192) - vectors(1024);
     assert!(
         claims[2].abs_diff(claims[0] + grown) <= crate::generation::PAGE_BYTES,
@@ -340,6 +342,32 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
     assert_eq!(claims[2], claims[3]);
     // Never less than the built-in vector's.
     assert_eq!(claims[1], claims[0], "{claims:?}");
+}
+
+/// A row of a multi-vector attribute decodes its whole list, so a batch claims
+/// every vector of the rows it may rescore. The publication's 24 rows hold
+/// 1,024 vectors of 128 dimensions each in `tokens`.
+#[tokio::test]
+#[ignore = "real publication of a multi-vector attribute and the serving memory budget"]
+async fn a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    let sub = json!({"vectors": [vec![1.0; 128]], "vector_attribute": "tokens", "limit": 1});
+    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
+    let answer = reader.search(&args).await;
+    let Some(claim) = reader.response_claim.take() else {
+        panic!("no claim: {:?}", answer.err());
+    };
+    let claim = claim.num_permits() as u64 * crate::generation::PAGE_BYTES;
+    let rows = reader.selected_rows().max_len().unwrap();
+    assert_eq!(rows, 24);
+    // Two sub-queries, 8 bytes for each number.
+    assert!(claim >= 2 * rows * 1024 * 128 * 8, "{claim}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

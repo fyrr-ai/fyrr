@@ -199,6 +199,7 @@
     },
     "cases": {
       "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage": {"tier": "quick", "seconds": 5},
+      "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage": {"tier": "quick", "seconds": 10},
       "full:fyrr:test:integration/dense_path::embedding::tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage": {"tier": "quick", "seconds": 5},
       "full:fyrr:test:integration/dense_path::embedding::tools_embedding_wait_revocation_on_storage": {"tier": "quick", "seconds": 7.738},
       "full:fyrr:test:integration/dense_path::embedding::tools_policy_change_before_a_cancellation_on_storage": {"tier": "quick", "seconds": 2.858},
@@ -212,6 +213,12 @@
         "tier": "quick",
         "parents": [
           "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage"
+        ]
+      },
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage"
         ]
       },
       "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage": {

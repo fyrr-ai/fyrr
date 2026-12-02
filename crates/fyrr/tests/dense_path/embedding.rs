@@ -469,8 +469,48 @@ fn tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
     );
 }
 
+/// 24 rows of a multi-vector attribute of 1,024 vectors of 128 dimensions each: a
+/// Lance batch of 12.6 MB in `f32`, which the claim of a batch must cover (#399).
+#[tokio::test]
+#[ignore = "real writer, publication of a multi-vector attribute and the serving memory budget"]
+async fn tools_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
+    use super::write_api::{WRITE_KEY, started, vector};
+    let (config, root, writer) = started("").await;
+    // Vectors of zeros and ones keep a row's body under the 1 MiB of a row.
+    let tokens: Vec<Vec<u8>> = (0..1024)
+        .map(|n| {
+            (0..128)
+                .map(|d| u8::from(d == n % 128 || d == n / 8))
+                .collect()
+        })
+        .collect();
+    let upserts: Vec<Value> = (0..24)
+        .map(|n| {
+            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024),
+                "readers": ["grp:allow"], "tokens": tokens})
+        })
+        .collect();
+    let settings = json!({"dense_element": "f32",
+        "vectors": {"tokens": {"dimensions": 128, "multi": true}}});
+    let body = json!({"settings": settings, "upserts": upserts});
+    let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+    assert_eq!(status, 200, "{answer}");
+    drop(writer);
+    reader_test_on(
+        &config,
+        "serve::tests::embedding::a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage",
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn parked_reader_test(selection: &str) {
     let (config, root, _) = tools::fixture();
+    reader_test_on(&config, selection);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Runs the reader's libtest `selection` against the publication of `config`.
+fn reader_test_on(config: &std::path::Path, selection: &str) {
     let binary =
         std::env::var_os("FYRR_ROUTING_TEST_BINARY").expect("reader libtest built by scripts/ci");
     let output = Command::new(binary)
@@ -485,7 +525,6 @@ fn parked_reader_test(selection: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

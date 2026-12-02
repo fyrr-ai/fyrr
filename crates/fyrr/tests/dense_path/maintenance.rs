@@ -2163,6 +2163,58 @@ async fn maintenance_joins_no_more_than_the_budget_of_a_step_on_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A row of a multi-vector attribute holds a list, and a step copies each of its vectors: 12
+/// single-row publications of 256 vectors each leave 12 segments of `vec_parts_idx`, 3,072
+/// vectors in all. With `FYRR_TEST_STEP_ROWS = 3000` (debug builds) a step copies at most 3,000
+/// vectors, so no segment that `writer maintain` leaves holds more, though the 12 rows would
+/// fit.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_copies_no_more_vectors_than_the_budget_of_a_step_on_storage() {
+    use super::write_api::vector;
+    const INDEX: &str = "vec_parts_idx";
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let single = |n: usize| {
+        let parts: Vec<_> = (0..256).map(|j| vector(n * 256 + j, 16)).collect();
+        let row = json!({"id": format!("s{n}"), "text": "row", "vector": vector(n, 1024), "parts": parts});
+        let settings = json!({"vectors": {"parts": {"dimensions": 16, "multi": true}}});
+        if n == 0 {
+            json!({"settings": settings, "upserts": [row]})
+        } else {
+            json!({"upserts": [row]})
+        }
+    };
+    written(&config, &root, (0..12).map(single)).await;
+    assert_eq!(segments(&config).await[INDEX], 12);
+    let output = run_with(
+        &config,
+        &["writer", "maintain"],
+        &[("FYRR_TEST_STEP_ROWS", "3000")],
+    );
+    assert!(output.status.success(), "{}", report(&output));
+    let dataset = served(&config).await;
+    let stats: Value = serde_json::from_str(
+        &lance::index::DatasetIndexExt::index_statistics(&dataset, INDEX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let vectors: Vec<u64> = stats["indices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|segment| {
+            let partitions = segment["partitions"].as_array().unwrap();
+            partitions.iter().map(|p| p["size"].as_u64().unwrap()).sum()
+        })
+        .collect();
+    assert_eq!(vectors.iter().sum::<u64>(), 12 * 256, "{vectors:?}");
+    assert!(vectors.len() < 12, "no step copied: {vectors:?}");
+    assert!(vectors.iter().all(|&v| v <= 3000), "{vectors:?}");
+    assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// `writer maintain` with steps of `rows` rows (debug builds), and what it logged. It binds the
 /// key of the queries again, as the writer that serves does.
 async fn maintained(config: &Path, rows: &str) -> String {

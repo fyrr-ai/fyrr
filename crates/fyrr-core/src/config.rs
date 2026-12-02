@@ -228,6 +228,19 @@ impl PersistedSettings {
             _ => unreachable!("every setting has a default and serializes"),
         }
     }
+
+    /// The most vectors of the column `name` that `rows` rows hold in data files
+    /// of `bytes`: one a row, but a row of a multi-vector attribute holds a list.
+    /// How long the lists are is in no metadata, so as many as the files have
+    /// room for. The files hold the other columns too, so this counts high.
+    pub fn vectors_held(&self, name: &str, rows: u64, bytes: u64) -> u64 {
+        match self.vectors.get(name) {
+            Some(vector) if vector.multi => {
+                rows.max(bytes / (u64::from(vector.dimensions) * self.dense_element.bytes()))
+            }
+            _ => rows,
+        }
+    }
 }
 
 /// How a namespace written through the HTTP API stores and shows its rows. Fixed

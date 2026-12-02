@@ -288,6 +288,20 @@ pub fn group_max_rows() -> u64 {
     fyrr_core::limits::MAX_GROUP_ROWS
 }
 
+/// The bytes of the data files of a fragment. A file whose size Lance did not record
+/// counts as all the bytes there are.
+pub fn data_bytes(fragment: &lance::table::format::Fragment) -> u64 {
+    fragment
+        .files
+        .iter()
+        .map(|file| {
+            file.file_size_bytes
+                .get()
+                .map_or(u64::MAX, std::num::NonZero::get)
+        })
+        .fold(0, u64::saturating_add)
+}
+
 /// How long a lease lives: [`fyrr_core::limits::LEASE_TTL`]. A test build takes less
 /// from its configuration.
 pub fn lease_ttl() -> std::time::Duration {

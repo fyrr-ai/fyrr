@@ -1009,6 +1009,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A row of a multi-vector attribute counts as its vectors, not as one. A request of several
+  queries reserves memory for every vector of the rows it may rescore, where rows of long
+  lists passed its claim, and reserves for no more rows than it selects. The encode and
+  copy steps of maintenance count the vectors of the fragments they take, as compaction
+  does, where a step of long lists ran past `writer.maintenance.step_max_duration`.
 - Documents of many records with many readers or containers stop no commit. A listing is
   compared with them in batches that fit in memory one by one, and what a permissions
   read or a purge rewrites of them is read and written in steps whose columns hold at
