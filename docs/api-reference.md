@@ -116,6 +116,14 @@ Needs: Needs an API key with the `admin` and the `read` role.
 
 Body: `RecallRequest`. Answer: `RecallOutput`.
 
+## `POST /v1/namespaces/{namespace}/prewarm`
+
+Open and warm the namespace in the background, ahead of its first query
+
+Served by: reader.
+
+Needs: Needs an API key with the `read` role, or an OIDC user.
+
 ## `POST /v1/namespaces/{namespace}/documents`
 
 Upsert, patch and delete documents, all or none; or change the schema

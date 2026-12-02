@@ -21,6 +21,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   that waited. The first read of a kind of a source, and one whose cursor is lost, reads
   the envelopes of that kind one at a time, and a permissions read that is refused with
   `permission_cursor_lost` after a publication reads none.
+- `telemetry.cache` is `cold` when the request read object storage, also if only the head
+  or the identity that admit the caller; it was `hot` or `warm` then, and never `cold` in
+  an answer with hits. A search without hits reports
+  `hot`, with no work, where it reported `cold`.
 - A filtered dense search on one-bit codes rescores 1,200 stored vectors, not 300, when
   the filter leaves rows whose compressed distances are flat: those of a query whose own
   neighborhood it excludes. More of their nearest rows are found, and such a query reads up to
@@ -404,6 +408,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- `POST /v1/namespaces/{namespace}/prewarm` opens a namespace and copies it to the mirror
+  in the background, ahead of its first query. It needs the `read` role and answers
+  `202` at once ([prewarm](docs/http-api.md#prewarm)).
 - The `writer_service event=worker_failed` line of `fyrr writer serve` carries
   `at=` (when the service saw the worker fail) and `retry_at=` (when it runs
   the source again), both RFC 3339 in UTC.

@@ -24,6 +24,9 @@ pub(crate) struct AuthenticatedSubject {
     /// subject, so admission looks it up even for requests that skip
     /// admission for OIDC subjects.
     pub api_key: Option<String>,
+    /// Whether admitting this request read object storage: the head, the
+    /// identity, or the namespace it opened.
+    pub read_storage: bool,
 }
 /// RFC 7519 §4.1.3: `aud` is one string or an array of strings.
 #[derive(Deserialize)]
@@ -88,6 +91,7 @@ pub(crate) fn api_key(config: &Config, token: &str) -> Result<AuthenticatedSubje
         return Err(Unauthorized);
     }
     Ok(AuthenticatedSubject {
+        read_storage: false,
         key: crate::storage::api_key_subject(config, token)?,
         expires: i64::MAX,
         identity: None,
@@ -249,6 +253,7 @@ impl Authenticator {
             ),
         )?;
         Ok(AuthenticatedSubject {
+            read_storage: false,
             key,
             expires: claims.exp,
             identity: None,

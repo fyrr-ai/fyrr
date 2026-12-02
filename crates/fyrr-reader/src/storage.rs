@@ -88,6 +88,24 @@ impl HeadCache {
     pub(crate) fn new(config: &Config) -> Self {
         Self::for_file(config, "head.json")
     }
+    /// The cache of a namespace that is not open, with its head, from one read;
+    /// `None` when there is no head or no content.
+    pub(crate) async fn first(config: &Config) -> Result<Option<Self>, StorageError> {
+        let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
+        let Some(head) = optional_head(config)
+            .await?
+            .filter(|head| head.content.is_some())
+        else {
+            return Ok(None);
+        };
+        let cache = Self::new(config);
+        crate::sync::lock(&cache.state).held = Some(HeldHead {
+            started,
+            started_at,
+            head,
+        });
+        Ok(Some(cache))
+    }
     /// Whether the held head names a later publication than `sequence`.
     pub(crate) fn past(&self, sequence: u64) -> bool {
         let state = crate::sync::lock(&self.state);
@@ -131,7 +149,17 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         store: &Arc<dyn ObjectStore>,
         root: &Path,
     ) -> Result<T, StorageError> {
+        self.read_for(store, root, &mut false).await
+    }
+    /// `read`, which sets `read` when it started a read of storage.
+    pub(crate) async fn read_for(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        root: &Path,
+        read: &mut bool,
+    ) -> Result<T, StorageError> {
         if self.max_age.is_zero() {
+            *read = true;
             return read_contract(store.as_ref(), &root.clone().join(self.file)).await;
         }
         let reading = {
@@ -144,6 +172,7 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
             match &state.reading {
                 Some((_, reading)) => reading.clone(),
                 None => {
+                    *read = true;
                     let started = tokio::time::Instant::now();
                     let (cache, store, root) = (self.clone(), store.clone(), root.clone());
                     // Its own task: no waiting check has to poll it, and a

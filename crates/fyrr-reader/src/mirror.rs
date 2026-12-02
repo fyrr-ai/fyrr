@@ -782,8 +782,12 @@ impl MirrorStore {
         worker
     }
     /// Keep completions of earlier reads out of the next request's receipt.
-    pub fn start_request(&self) {
-        *self.counters.write().expect("counter scope lock") = Arc::default();
+    /// The receipt begins with a request if admitting it `read_storage`.
+    pub fn start_request(&self, read_storage: bool) {
+        *self.counters.write().expect("counter scope lock") = Arc::new(IoCounters {
+            requests: u64::from(read_storage).into(),
+            ..IoCounters::default()
+        });
     }
     pub(crate) fn counters(&self) -> IoSnapshot {
         self.counters.read().expect("counter scope lock").snapshot()

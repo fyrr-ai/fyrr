@@ -133,6 +133,7 @@ mod tests {
     fn binding_expectation_is_not_completed_admission() {
         let identity = identity();
         let subject = crate::auth::AuthenticatedSubject {
+            read_storage: false,
             key: "issuer:subject".into(),
             expires: i64::MAX,
             identity: Some(identity.clone()),
@@ -165,6 +166,7 @@ mod tests {
         assert_eq!(stdio.identity_for_refresh(), Some(&identity));
         let mut http = RequestScope::new(true);
         http.begin(&crate::auth::AuthenticatedSubject {
+            read_storage: false,
             key: "issuer:subject".into(),
             expires: i64::MAX,
             identity: None,

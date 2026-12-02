@@ -101,6 +101,21 @@ impl Served {
     }
 }
 
+/// What admits callers to a prewarm of a namespace that is not open yet.
+struct Opening {
+    config: Config,
+    admission: admission::Admission,
+    identities: crate::storage::ArtifactCache<fyrr_core::identity::IdentityArtifact>,
+}
+
+/// What a route that names a namespace acts on: the namespace, open, or what
+/// admits a caller to a prewarm that is yet to open it.
+#[derive(Clone)]
+enum Named {
+    Served(Arc<Served>),
+    Opening(Arc<Opening>),
+}
+
 /// The namespaces a request path can name: the configured one, always, and
 /// others opened on their first request. At most `MAX_OPEN_NAMESPACES` others
 /// are open, each with an eighth of the reader's subject-cache budget, inside
@@ -115,6 +130,8 @@ struct Namespaces {
     api_keys: crate::storage::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
     configured: Arc<Served>,
     open: std::sync::Mutex<Open<Served>>,
+    /// The namespaces that a prewarm waits for.
+    opening: std::sync::Mutex<BTreeMap<String, Arc<Opening>>>,
     /// One per live namespace, held by its scheduler until it ends.
     slots: Arc<Semaphore>,
     /// Woken when a namespace has ended and returned what it held.
@@ -133,6 +150,14 @@ impl Drop for Slot {
         // The scheduler's readers, and the memory they held, are gone by now.
         self.closed.notify_waiters();
     }
+}
+/// How long a prewarm may wait and keep a namespace awake.
+fn prewarm_limit() -> Duration {
+    #[cfg(feature = "test-store")]
+    if let Some(limit) = crate::storage::test_store::preparation_limit() {
+        return limit;
+    }
+    fyrr_core::limits::MAX_PREPARATION
 }
 /// Open namespaces, least recently used first. Each has one place that
 /// concurrent requests share, so a namespace is opened once.
@@ -198,6 +223,7 @@ impl Namespaces {
             configured,
             asks,
             open: std::sync::Mutex::default(),
+            opening: std::sync::Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_OPEN_NAMESPACES)),
             closed: Arc::default(),
         }
@@ -267,16 +293,20 @@ impl Namespaces {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    /// The namespace `name`, opened if it is not; `None` when it has no head
-    /// or no content. A namespace that cannot be served costs one read of its
-    /// head and nothing is kept for it. The open outlives a request that gives
-    /// up on it.
-    async fn get(self: &Arc<Self>, name: &str) -> Result<Option<Arc<Served>>> {
+    /// The namespace `name`, if it is open.
+    fn opened(&self, name: &str) -> Result<Option<Arc<Served>>> {
         if name == self.configured.config.namespace.name {
             return Ok(Some(self.configured.clone()));
         }
-        if let Some(served) = self.cell(name, false)?.and_then(|cell| cell.get().cloned()) {
-            return Ok(Some(served));
+        Ok(self.cell(name, false)?.and_then(|cell| cell.get().cloned()))
+    }
+    /// The namespace `name`, opened if it is not; `None` when it has no head
+    /// or no content. A namespace that cannot be served costs one read of its
+    /// head and nothing is kept for it. The open outlives a request that gives
+    /// up on it. Whether this request read storage for it comes with it.
+    async fn get(self: &Arc<Self>, name: &str) -> Result<Option<(Arc<Served>, bool)>> {
+        if let Some(served) = self.opened(name)? {
+            return Ok(Some((served, false)));
         }
         if crate::storage::optional_head(&self.config(name))
             .await?
@@ -348,7 +378,88 @@ impl Namespaces {
         })
         .await
         .map_err(|_| StorageUnavailable)?
-        .map(Some)
+        .map(|served| Some((served, true)))
+    }
+    /// The namespace `name` for a request to prewarm it, which does not wait for
+    /// its open: the open one, or what admits callers to one that is not, read
+    /// anew when a prewarm that waits for it holds none young enough; `None` as
+    /// for [`Self::get`].
+    async fn named(&self, name: &str) -> Result<Option<Named>> {
+        let known = crate::sync::lock(&self.opening).get(name).cloned();
+        if let Some(opening) = &known
+            && opening.admission.holds_head().await
+        {
+            return Ok(Some(Named::Opening(opening.clone())));
+        }
+        if let Some(served) = self.opened(name)? {
+            return Ok(Some(Named::Served(served)));
+        }
+        let config = self.config(name);
+        let Some(heads) = crate::storage::HeadCache::first(&config).await? else {
+            return Ok(None);
+        };
+        let identities = known.map_or_else(Arc::default, |known| known.identities.clone());
+        let (store, root) = crate::storage::namespace_store(&config)?;
+        let found = Arc::new(Opening {
+            admission: admission::Admission::new(
+                store,
+                root,
+                identities.clone(),
+                heads,
+                self.api_keys.clone(),
+            ),
+            config,
+            identities,
+        });
+        if let Some(known) = crate::sync::lock(&self.opening).get_mut(name) {
+            known.clone_from(&found);
+        }
+        Ok(Some(Named::Opening(found)))
+    }
+    /// Opens a namespace in the background, as a query does, and asks it to
+    /// warm, unless a prewarm waits for it already. `Busy` without a place. It
+    /// waits no longer than a preparation may take; the open goes on.
+    fn prewarm(self: &Arc<Self>, asked: &Arc<Opening>) -> Result<()> {
+        let until = tokio::time::Instant::now() + prewarm_limit();
+        let name = asked.config.namespace.name.clone();
+        let mut opening = crate::sync::lock(&self.opening);
+        if opening.contains_key(&name) {
+            return Ok(());
+        }
+        let place = self.cell(&name, true)?;
+        opening.insert(name.clone(), asked.clone());
+        drop(opening);
+        let held = Prewarming {
+            namespaces: self.clone(),
+            name,
+        };
+        tokio::spawn(async move {
+            let Prewarming { namespaces, name } = &held;
+            let opened = tokio::time::timeout_at(until, namespaces.get(name)).await;
+            drop(place);
+            let warming = match opened {
+                Ok(Ok(Some((served, _)))) => served.service.prewarm(until),
+                Ok(Ok(None)) => return,
+                Ok(Err(code)) => Err(code),
+                Err(_) => Err(PreparationDeadline),
+            };
+            if let Err(code) = warming {
+                crate::telemetry::emit(format_args!(
+                    "telemetry namespace=prewarm_failed reason={code} name={name}"
+                ));
+            }
+        });
+        Ok(())
+    }
+}
+/// A prewarm that waits for a namespace to open.
+struct Prewarming {
+    namespaces: Arc<Namespaces>,
+    name: String,
+}
+impl Drop for Prewarming {
+    fn drop(&mut self) {
+        crate::sync::lock(&self.namespaces.opening).remove(&self.name);
     }
 }
 
@@ -418,7 +529,7 @@ const LIST_ROLES: &[ApiKeyRole] = &[ApiKeyRole::Admin, ApiKeyRole::List];
 
 /// The tool a JSON route runs, the roles an API key needs one of for it and the
 /// namespace the path names: `POST /v1/namespaces/{namespace}/query`,
-/// `.../fetch` and `.../aggregate` need `read`, `.../recall` needs `admin` and `read`, `GET` and
+/// `.../fetch`, `.../aggregate` and `.../prewarm` need `read`, `.../recall` needs `admin` and `read`, `GET` and
 /// `HEAD /v1/namespaces/{namespace}` and `/v1/namespaces` need `admin` or `list`. `/mcp` needs `read` as well. A key
 /// without a role of a route gets 403 `forbidden`; `/readyz` and
 /// `/admin/refresh` take no API key.
@@ -447,6 +558,11 @@ fn json_tool(request: &Request) -> Option<(&'static str, &'static [ApiKeyRole], 
         }
         (namespace, "aggregate") => Some((
             "aggregate",
+            &[ApiKeyRole::Read][..],
+            Some(namespace.to_owned()),
+        )),
+        (namespace, "prewarm") => Some((
+            "prewarm",
             &[ApiKeyRole::Read][..],
             Some(namespace.to_owned()),
         )),
@@ -490,6 +606,8 @@ struct Needs<'a> {
     /// reader tokens filter the rows it reads. A key with no `read` role has
     /// none, and the route that takes it reads no rows.
     principal: bool,
+    /// Whether the route does not wait for the open of its namespace.
+    prewarm: bool,
     namespace: Option<&'a str>,
 }
 fn bearer(request: &Request) -> Result<&str, ()> {
@@ -570,6 +688,7 @@ async fn boundary_inner(state: HttpState, mut request: Request, next: Next) -> R
             &[]
         },
         principal: !matches!(tool, Some("report" | "list")),
+        prewarm: tool == Some("prewarm"),
         namespace: route
             .as_ref()
             .and_then(|(_, _, namespace)| namespace.as_deref()),
@@ -606,7 +725,7 @@ async fn boundary_inner(state: HttpState, mut request: Request, next: Next) -> R
                     return error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded);
                 }
             };
-        let (message, parsed) = if tool == Some("list") {
+        let (message, parsed) = if matches!(tool, Some("list" | "prewarm")) {
             (None, None)
         } else if tool == Some("report") {
             (None, Some(Ok(crate::serve::ToolCall::Report)))
@@ -680,15 +799,15 @@ async fn boundary_inner(state: HttpState, mut request: Request, next: Next) -> R
         let Ok(_mcp_permit) = permits.try_acquire_owned() else {
             return error(StatusCode::SERVICE_UNAVAILABLE, Busy);
         };
-        let (subject, served) =
+        let (subject, named) =
             match authenticate_mcp(&state, h, token, &message, deadline, &expected, &needs).await {
                 Ok(admitted) => admitted,
                 Err(response) => return response,
             };
         request = Request::from_parts(parts, axum::body::Body::from(bytes));
         request.extensions_mut().insert(subject);
-        if let Some(served) = served {
-            request.extensions_mut().insert(served);
+        if let Some(named) = named {
+            request.extensions_mut().insert(named);
         }
     }
     if foreign_host {
@@ -713,7 +832,7 @@ async fn authenticate_mcp(
     deadline: tokio::time::Instant,
     expected: &str,
     needs: &Needs<'_>,
-) -> Result<(crate::auth::AuthenticatedSubject, Option<Arc<Served>>), Response> {
+) -> Result<(crate::auth::AuthenticatedSubject, Option<Named>), Response> {
     let cancellation = match message {
         Some(rmcp::model::ClientJsonRpcMessage::Notification(notification)) => {
             match &notification.notification {
@@ -780,8 +899,8 @@ async fn authenticate_mcp(
     // another is consulted for them. Whatever then keeps a caller out of a
     // namespace, including that it does not exist or has no content, is
     // answered as a caller its identity does not bind.
-    let served = if let Some(name) = needs.namespace {
-        let found = timeout_at(deadline, async {
+    let (named, opened) = if let Some(name) = needs.namespace {
+        let (named, opened) = timeout_at(deadline, async {
             state.admission.grant(&subject, needs.roles, name).await?;
             if !needs.also.is_empty() {
                 state.admission.grant(&subject, needs.also, name).await?;
@@ -800,11 +919,14 @@ async fn authenticate_mcp(
             }
             // What opening it does is answered apart from admission: when
             // its storage is unavailable, so is the namespace.
-            Ok(state
-                .namespaces
-                .get(name)
-                .await
-                .and_then(|served| served.ok_or(unbound)))
+            let named = if needs.prewarm {
+                let named = state.namespaces.named(name).await;
+                named.map(|named| named.map(|named| (named, false)))
+            } else {
+                let served = state.namespaces.get(name).await;
+                served.map(|found| found.map(|(served, read)| (Named::Served(served), read)))
+            };
+            Ok(named.and_then(|named| named.ok_or(unbound)))
         })
         .await?
         .map_err(refuse)?
@@ -814,7 +936,7 @@ async fn authenticate_mcp(
             }
             _ => refuse(code),
         })?;
-        Some(found)
+        (Some(named), opened)
     } else {
         // The listing names no namespace and reads no rows: the published keys
         // alone admit it, and the handler filters its names by the key's prefix.
@@ -826,13 +948,13 @@ async fn authenticate_mcp(
             .await?
             .map_err(refuse)?;
         }
-        None
+        (None, false)
     };
-    let (config, admission) = served
-        .as_ref()
-        .map_or((&state.config, &state.admission), |served| {
-            (&served.config, &served.admission)
-        });
+    let (config, admission): (_, &admission::Admission) = match &named {
+        Some(Named::Served(served)) => (&served.config, &served.admission),
+        Some(Named::Opening(opening)) => (&opening.config, &opening.admission),
+        None => (&state.config, &state.admission),
+    };
     // The lookup of an API key precedes everything else, a cancellation included.
     let admit = || async {
         timeout_at(deadline, async {
@@ -864,10 +986,11 @@ async fn authenticate_mcp(
         return Err(StatusCode::ACCEPTED.into_response());
     }
     if !needs.principal {
-        return Ok((subject, served));
+        return Ok((subject, named));
     }
-    let (principal, groups, identity) = admit().await?;
+    let (principal, groups, identity, read) = admit().await?;
     subject.identity = Some(identity);
+    subject.read_storage = opened || read;
     let mut limits = timeout_at(deadline, state.limits.lock()).await?;
     limits.retain(|_, (t, _)| t.elapsed() < RATE_WINDOW);
     let mut keys = vec![(format!("user:{principal}"), h.user_requests_per_minute)];
@@ -896,7 +1019,7 @@ async fn authenticate_mcp(
         count.1 += 1;
     }
     drop(limits);
-    Ok((subject, served))
+    Ok((subject, named))
 }
 
 /// Counts a request of the caller `id`, a deployment-wide hash of an API key or
@@ -1012,7 +1135,7 @@ async fn readiness(State(state): State<HttpState>) -> Response {
     if head.namespace != state.config.namespace.name
         || !state
             .admission
-            .identity(&state.config, &head.identity)
+            .identity(&state.config, &head.identity, &mut false)
             .await
             .is_ok_and(|identity| crate::storage::directory_published(&state.config, &identity))
     {
@@ -1038,13 +1161,13 @@ async fn readiness(State(state): State<HttpState>) -> Response {
 /// serves MCP and answers its output as plain JSON.
 async fn tool_json(request: Request) -> Response {
     let extensions = request.extensions();
-    let (Some(arrived), Some(parsed), Some(claims), Some(served)) = (
+    let (Some(arrived), Some(parsed), Some(claims), Some(Named::Served(served))) = (
         extensions.get::<tokio::time::Instant>().copied(),
         extensions.get::<Result<crate::serve::ToolCall>>().cloned(),
         extensions
             .get::<Arc<crate::serve::ResponseClaims>>()
             .cloned(),
-        extensions.get::<Arc<Served>>().cloned(),
+        extensions.get::<Named>().cloned(),
     ) else {
         unreachable!("the HTTP boundary parses, admits and accounts a JSON call before routing it");
     };
@@ -1079,6 +1202,34 @@ async fn tool_json(request: Request) -> Response {
         | ErrorCode::Busy => StatusCode::SERVICE_UNAVAILABLE,
     };
     retry_after((status, axum::Json(json!({"error":code.as_str()}))).into_response())
+}
+/// `POST /v1/namespaces/{namespace}/prewarm`: opens and warms the namespace in
+/// the background, for the caller the boundary has admitted. It takes no
+/// arguments: no body, or an empty object.
+async fn prewarm(State(state): State<HttpState>, request: Request) -> Response {
+    let Some(named) = request.extensions().get::<Named>().cloned() else {
+        unreachable!("the HTTP boundary admits a prewarm before routing it");
+    };
+    let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
+        unreachable!("the HTTP boundary has read the body");
+    };
+    if !body.is_empty()
+        && !serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
+            .is_ok_and(|arguments| arguments.is_empty())
+    {
+        return error(StatusCode::BAD_REQUEST, InvalidArgument);
+    }
+    let started = match named {
+        Named::Served(served) => {
+            let until = tokio::time::Instant::now() + prewarm_limit();
+            served.service.prewarm(until)
+        }
+        Named::Opening(opening) => state.namespaces.prewarm(&opening),
+    };
+    match started {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(code) => error(StatusCode::SERVICE_UNAVAILABLE, code),
+    }
 }
 /// `GET /v1/namespaces[?prefix=P]`: the names of the namespaces that start with
 /// `P` and with the `namespace_prefix` of the caller's key, in name order. The
@@ -1276,6 +1427,7 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
         .route("/v1/namespaces/{namespace}/fetch", post(tool_json))
         .route("/v1/namespaces/{namespace}/aggregate", post(tool_json))
         .route("/v1/namespaces/{namespace}/recall", post(tool_json))
+        .route("/v1/namespaces/{namespace}/prewarm", post(prewarm))
         .route("/v1/namespaces/{namespace}", get(tool_json))
         .route("/v1/namespaces", get(list_namespaces));
     if h.operator_credential.is_some() {

@@ -164,6 +164,7 @@ pub(crate) struct McpService {
     cancellations: CancellationRegistry,
     slots: Arc<tokio::sync::Semaphore>,
     reload: mpsc::Sender<oneshot::Sender<Result<Value>>>,
+    prewarm: mpsc::Sender<Instant>,
     publication: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
 }
 

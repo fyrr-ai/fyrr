@@ -46,7 +46,7 @@ with a `ValueError` that does not show it.
 `writer_url` is optional: a client without it refuses the writer routes with a
 `ValueError`. The API key (or OIDC access token) needs the role of each route
 ([API reference](https://github.com/fyrr-ai/fyrr/blob/main/docs/api-reference.md)).
-The other routes (`fetch`, `aggregate`, `recall`, freezing a namespace) are not
+The other routes (`fetch`, `aggregate`, `recall`, `prewarm`, freezing a namespace) are not
 wrapped yet; their request and response types are in `fyrr_client.models`.
 
 ## Types

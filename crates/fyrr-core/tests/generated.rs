@@ -200,7 +200,13 @@ fn every_request_body_of_the_http_api_names_all_of_its_members() {
         for operation in operations.as_object().unwrap().values() {
             let body = &operation["requestBody"]["content"]["application/json"]["schema"];
             let Some(name) = body["$ref"].as_str() else {
-                assert!(body.is_null(), "{path}");
+                // Only one without any member is not a named type.
+                assert!(
+                    body.is_null()
+                        || *body
+                            == serde_json::json!({"type": "object", "additionalProperties": false}),
+                    "{path}"
+                );
                 continue;
             };
             let name = name.rsplit('/').next().unwrap();

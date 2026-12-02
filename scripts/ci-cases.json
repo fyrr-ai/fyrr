@@ -112,6 +112,8 @@
     },
     "cases": {
       "full:fyrr:test:integration/dense_path::api_keys::a_namespace_report_needs_the_admin_or_list_role": {"tier": "quick", "seconds": 30.0},
+      "full:fyrr:test:integration/dense_path::api_keys::a_prewarm_without_a_place_is_busy": {"tier": "full", "seconds": 60.0},
+      "full:fyrr:test:integration/dense_path::api_keys::a_query_that_read_only_the_head_is_cold": {"tier": "full", "seconds": 30.0},
       "full:fyrr:test:integration/dense_path::api_keys::an_idle_namespace_answers_from_a_head_read_after_its_request": {"tier": "full", "seconds": 40.0},
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_are_listed_within_the_prefix_of_the_key": {"tier": "quick", "seconds": 40.0},
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_opened_by_path_stay_inside_the_memory_budget": {"tier": "full", "seconds": 90.0},
