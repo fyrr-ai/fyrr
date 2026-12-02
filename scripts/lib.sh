@@ -19,6 +19,16 @@ TOOLS_DIR="$ROOT/target/tools"
 # Image builds and release archives share this checkout-owned tag.
 worktree_image_tag() { printf 'wt-%s\n' "$(printf '%s' "$ROOT" | sha256sum | cut -c1-12)"; }
 
+# Lists the libpython and python executables in the tar archive that the
+# command "$@" writes to stdout. Fails when the command, the archive listing or
+# the match fails, so success with no output means a complete listing with no
+# Python in it.
+archive_python_files() {
+  local listing
+  listing="$("$@" | tar -t)" || return 1
+  grep -E '(^|/)(libpython[^/]*|python3[^/]*)$' <<<"$listing" || (($? == 1))
+}
+
 log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
