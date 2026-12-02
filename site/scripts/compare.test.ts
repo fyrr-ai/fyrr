@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { type Results, readResults, parseResults, runKey, assertPublishable, headlineVerdict, comparisonScope, headlineSystems, renderMetric, renderSections, renderProducts, renderScoreboard, renderStories, renderSupportingDetails, renderDetailView, renderControls, renderLambdaProjection, lambdaProjectionCost, renderMethodology, renderProvenance, clientResults, verifyEvidenceArchive, relativeValue } from '../lib/compare';
 import { spawnSync } from 'node:child_process';
+import { docsMeta, navigation } from '../lib/navigation';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -862,6 +863,16 @@ test('import retains partial C8 measurements and refusals despite conservative r
     assert.deepEqual(actual, run);
     assert(renderMetric(parseResults(imported), 'first_ask_c8_p50_ms').includes('partial · unranked'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('connector folder metadata lists the Connectors group in order, wherever the group sits', () => {
+  const declared = navigation.find(([group]) => group === 'Connectors')![1].map(([file]) => file);
+  const { connectors, root } = docsMeta();
+  assert.equal(connectors.pages.length, 8);
+  assert.deepEqual(connectors.pages.map(page => `connectors/${page === 'index' ? 'README' : page}.md`), declared);
+  assert.equal(root.pages.filter(page => page === 'connectors').length, 1);
+  const reordered = docsMeta([...navigation].reverse());
+  assert.deepEqual(reordered.connectors, connectors);
+  assert.deepEqual(new Set(reordered.root.pages), new Set(root.pages));
 });
 const measuredData = await readResults();
 const fingerprint = 'e'.repeat(64);

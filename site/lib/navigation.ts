@@ -210,3 +210,17 @@ export const navigation = [
     ]
   ]
 ] as const;
+
+type Groups = readonly (readonly [string, readonly (readonly [string, string, string])[]])[];
+export const slug = (file: string) => file.replace(/README\.md$/, 'index.md').replace(/\.md$/, '');
+// Fumadocs folder metadata for the prepared content tree. The search index takes
+// its breadcrumbs from this tree; the sidebar reads `navigation` directly.
+export function docsMeta(groups: Groups = navigation) {
+  const connectors = groups.find(([group]) => group === 'Connectors');
+  if (!connectors) throw new Error('Missing navigation group: Connectors');
+  for (const [file] of connectors[1]) if (!file.startsWith('connectors/')) throw new Error(`Connector page outside connectors/: ${file}`);
+  return {
+    root: { pages: groups.flatMap(([group, items]) => group === 'Connectors' ? ['connectors'] : [`---${group}---`, ...items.map(([file]) => slug(file))]) },
+    connectors: { title: 'Connectors', pages: connectors[1].map(([file]) => slug(file).slice('connectors/'.length)) },
+  };
+}
