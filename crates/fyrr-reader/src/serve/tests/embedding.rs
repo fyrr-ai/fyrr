@@ -290,10 +290,11 @@ async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
 
 /// A request of sub-queries that waits for the provider gives its native slot
 /// up meanwhile, as a single query does, and takes one back before it reads:
-/// a fetch is answered while the provider stays blocked. Cancelled, out of
-/// time for the provider, answered by a failed provider or refused by a policy
-/// published while it waited, it ends as a single query would, and gives every
-/// slot, pin and claim back.
+/// a fetch is answered while the provider stays blocked, and with the slot
+/// taken it reads nothing until its deadline. Cancelled, past the provider's
+/// timeout, answered by a failed provider or refused by a policy published
+/// while it waited, it ends as a single query would, and gives every slot, pin
+/// and claim back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real publication, native scheduler and a gated provider"]
 async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage() {
@@ -312,12 +313,13 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
         id: u32,
         deadline: Duration,
     ) -> (oneshot::Receiver<CallToolResult>, CancellationToken) {
-        let sent = submit(&fixture.service, sub_queries(id), deadline).await;
+        let token = CancellationToken::new();
+        let sent = submit(&fixture.service, sub_queries(id), deadline, &token).await;
         tokio::time::timeout(Duration::from_secs(8), fixture.provider.entered.notified())
             .await
             .unwrap();
         fixture.wait_free_native().await;
-        sent
+        (sent, token)
     }
     async fn answer(reply: oneshot::Receiver<CallToolResult>) -> (bool, Value) {
         let reply = tokio::time::timeout(Duration::from_secs(8), reply)
@@ -363,10 +365,30 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
     fixture.settled(0, 1, 2).await;
     fixture.close().await;
 
-    // Near its deadline the embedding wait ends, and the lexical lanes answer
-    // with the slot back.
-    let fixture = ParkedEmbedding::open("10s").await;
-    let (held, _token) = parked(&fixture, 4, Duration::from_secs(2)).await;
+    // The vectors are in, but another request holds the only slot: the
+    // request waits for it, and reads nothing, until its deadline.
+    let mut fixture = ParkedEmbedding::open("10s").await;
+    let (held, _token) = parked(&fixture, 6, Duration::from_secs(2)).await;
+    let taken = tokio::time::timeout(
+        Duration::from_secs(8),
+        fixture.service.native_slots.clone().acquire_owned(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fixture.provider.release.add_permits(1);
+    let (failed, late) = answer(held).await;
+    assert!(failed, "{late}");
+    assert_eq!(late["code"], "deadline_exceeded", "{late}");
+    drop(taken);
+    fixture.embedded += 2;
+    fixture.settled(0, 1, 2).await;
+    fixture.close().await;
+
+    // The provider's timeout ends the wait, and the lexical lanes answer with
+    // the slot back.
+    let fixture = ParkedEmbedding::open("1s").await;
+    let (held, _token) = parked(&fixture, 4, Duration::from_secs(10)).await;
     let (failed, late) = answer(held).await;
     assert!(!failed, "{late}");
     assert_eq!(late["metadata"]["degraded"], json!(["dense"]), "{late}");
