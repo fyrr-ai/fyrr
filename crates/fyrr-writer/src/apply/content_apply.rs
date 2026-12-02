@@ -519,6 +519,8 @@ impl Patched<'_> {
                 .ok_or(WriterError::ChangedRowsInvalid)?;
             let end = (at + PATCH_PAGE).min(self.roots.len());
             let roots = self.roots[at..end].to_vec();
+            // What the page held of roots that were not taken is let go first.
+            self.page.clear();
             self.page = self.read(config, held, &roots).await?;
             self.next = end;
         }
@@ -546,6 +548,7 @@ impl Patched<'_> {
         held: (u64, u64),
         roots: &[String],
     ) -> Result<BTreeMap<String, Held>> {
+        debug_assert!(self.page.is_empty(), "a page is read while another is held");
         let mut scan = self.dataset.scan();
         scan.filter(&rows_filter(self.source, roots))
             .map_err(|_| WriterError::ChangedRowsInvalid)?;
@@ -567,7 +570,9 @@ impl Patched<'_> {
                 .as_u64()
                 .saturating_sub(held.1),
         );
-        let mut read = (0u64, 0u64);
+        // The rows and bytes read, as `hold_rows` counts them: the overhead of
+        // rows once.
+        let mut read = (0u64, crate::apply::ROW_OVERHEAD_BYTES);
         let mut page: BTreeMap<String, Vec<RecordBatch>> = roots
             .iter()
             .map(|root| (root.clone(), Vec::new()))
@@ -578,7 +583,11 @@ impl Patched<'_> {
             .map_err(|_| WriterError::ChangedRowScanFailed)?
         {
             let (count, bytes) = row_size(std::slice::from_ref(&batch))?;
-            read = (read.0.saturating_add(count), read.1.saturating_add(bytes));
+            read = (
+                read.0.saturating_add(count),
+                read.1
+                    .saturating_add(bytes.saturating_sub(crate::apply::ROW_OVERHEAD_BYTES)),
+            );
             if read.0 > room.0 || read.1 > room.1 {
                 return Ok(roots
                     .iter()
@@ -713,4 +722,62 @@ fn stage_row(
     }
     let batch = with_state(&row_batch, next, &tokens)?;
     Ok((batch, acl_changed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{RecordBatchIterator, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    /// What a page held of roots that were skipped is let go before the next page
+    /// is read: one page of stored rows at a time. Each root taken has its own rows.
+    #[tokio::test]
+    async fn a_page_of_patched_roots_is_let_go_before_the_next_is_read() {
+        let (config, storage) = crate::lease::tests::local_config("patch-pages");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let roots: Vec<String> = (0..2 * PATCH_PAGE).map(|r| format!("r{r:03}")).collect();
+        // Two rows a root.
+        let ids: Vec<&str> = roots.iter().flat_map(|r| [r.as_str(); 2]).collect();
+        let texts: Vec<String> = ids.iter().map(|id| format!("text of {id}")).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["s"; ids.len()])),
+                Arc::new(StringArray::from(ids)),
+                Arc::new(StringArray::from(texts)),
+            ],
+        )
+        .unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            storage.join("rows.lance").to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut patched = Patched {
+            dataset: &dataset,
+            source: "s",
+            roots: roots.clone(),
+            next: 0,
+            page: BTreeMap::new(),
+            schema: None,
+        };
+        // The first root of each page is taken; the others are skipped.
+        for root in [&roots[0], &roots[PATCH_PAGE]] {
+            let rows = patched.rows(&config, (0, 0), root).await.unwrap();
+            assert_eq!(rows.num_rows(), 2);
+            let taken = strings(&rows, "root_id").unwrap();
+            assert!(taken.iter().all(|id| id == Some(root.as_str())), "{root}");
+        }
+        assert_eq!(patched.page.len(), PATCH_PAGE - 1);
+        std::fs::remove_dir_all(storage).unwrap();
+    }
 }

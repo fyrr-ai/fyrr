@@ -8653,7 +8653,7 @@ async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_storage() {
     use arrow_array::cast::AsArray;
-    let (n, records) = (300, 129);
+    let (n, records_of_p0) = (300, 129);
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let ids: Vec<usize> = (0..n).collect();
@@ -8666,48 +8666,65 @@ async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_stora
         |i: usize| -> Vec<f32> { (0..1024).map(|d| ((i * 1024 + d) as f32).sin()).collect() };
     let content = batches(&|i| {
         // p0 holds `records` records, one a section; the rest one each.
-        let sections = if i == 0 { records } else { 1 };
+        let sections = if i == 0 { records_of_p0 } else { 1 };
         let texts: Vec<String> = (0..sections)
             .map(|s| format!("document {i} section {s}"))
             .collect();
-        let vectors: Vec<Vec<f32>> = (0..sections).map(|s| vector(i * records + s)).collect();
+        let vectors: Vec<Vec<f32>> = (0..sections)
+            .map(|s| vector(i * records_of_p0 + s))
+            .collect();
         json!({"id": format!("p{i}"), "revision": "r1", "texts": texts, "vectors": vectors,
                "section_readers": vec![Value::Null; sections]})
     });
     input(&root, json!({"epoch":2,"content":content}));
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     publish(&commit);
-    let grant = |epoch: u64, readers: &dyn Fn(usize) -> Value| {
+    // What each root is granted at `epoch`: p0 loses a reader at 4, p1 has
+    // another one throughout.
+    let granted = |epoch: u64, i: usize| -> Vec<&'static str> {
+        match (epoch, i) {
+            (4, 0) => vec!["grp:group"],
+            (_, 1) => vec!["grp:group", "usr:other"],
+            _ => vec!["grp:group", "usr:extra"],
+        }
+    };
+    let grant = |epoch: u64| {
         let permissions = batches(
-            &|i| json!({"id": format!("p{i}"), "revision": format!("p{epoch}"), "readers": readers(i)}),
+            &|i| json!({"id": format!("p{i}"), "revision": format!("p{epoch}"), "readers": granted(epoch, i)}),
         );
         input(&root, json!({"epoch":epoch,"permissions":permissions}));
         worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     };
-    // The readers of every record of each `p` root, by root.
-    let readers_of = async || {
+    let loaded = fyrr_core::config::load(&commit).unwrap().config;
+    // Every record of every `p` root holds the tokens of what its root was granted.
+    let check = async |epoch: u64| {
         let rows = rows(&commit).await;
         let roots = rows.column_by_name("root_id").unwrap().as_string::<i32>();
         let readers = rows.column_by_name("readers").unwrap().as_list::<i32>();
-        let mut of: std::collections::BTreeMap<String, Vec<std::collections::BTreeSet<String>>> =
-            Default::default();
+        let mut records = std::collections::BTreeMap::<usize, usize>::new();
         for row in 0..rows.num_rows() {
-            let root = roots.value(row);
-            if root.starts_with('p') {
-                let tokens = readers.value(row);
-                let tokens = tokens.as_string::<i32>();
-                let tokens = (0..tokens.len())
-                    .map(|t| tokens.value(t).to_owned())
-                    .collect();
-                of.entry(root.to_owned()).or_default().push(tokens);
-            }
+            let Some(at) = roots.value(row).strip_prefix('p') else {
+                continue;
+            };
+            let at: usize = at.parse().unwrap();
+            let tokens = readers.value(row);
+            let tokens = tokens.as_string::<i32>();
+            let tokens: std::collections::BTreeSet<String> = (0..tokens.len())
+                .map(|t| tokens.value(t).to_owned())
+                .collect();
+            let expected: std::collections::BTreeSet<String> = granted(epoch, at)
+                .into_iter()
+                .map(|reader| {
+                    fyrr_writer::apply::reader_token(&loaded, "incremental", reader).unwrap()
+                })
+                .collect();
+            assert_eq!(tokens, expected, "p{at} at {epoch}");
+            *records.entry(at).or_default() += 1;
         }
-        of
+        assert_eq!(records.len(), n, "{epoch}");
+        assert_eq!(records[&0], records_of_p0, "{epoch}");
     };
-    grant(3, &|i| match i {
-        1 => json!(["grp:group", "usr:other"]),
-        _ => json!(["grp:group", "usr:extra"]),
-    });
+    grant(3);
     let log = root.join("objects.jsonl");
     let output = super::coordination::host_command(&commit)
         .args(["writer", "commit"])
@@ -8720,40 +8737,12 @@ async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_stora
         .lines()
         .filter(|line| line.contains("\"method\":\"GET\""))
         .count();
-    assert!(gets > 0, "the diagnostics log holds no read");
     assert!(
-        gets < n,
+        0 < gets && gets < n,
         "the commit of {n} roots' permissions made {gets} GETs"
     );
-    let of = readers_of().await;
-    assert_eq!(of.len(), n);
-    let (extra, other) = (of["p2"][0].clone(), of["p1"][0].clone());
-    assert_eq!((extra.len(), other.len()), (2, 2));
-    assert_ne!(extra, other);
-    assert_eq!(of["p0"].len(), records);
-    for (root, records) in &of {
-        let expected = if root == "p1" { &other } else { &extra };
-        assert!(
-            records.iter().all(|tokens| tokens == expected),
-            "{root}: {records:?}"
-        );
-    }
-    // p0 loses a reader; the rest keep theirs.
-    grant(4, &|i| match i {
-        0 => json!(["grp:group"]),
-        1 => json!(["grp:group", "usr:other"]),
-        _ => json!(["grp:group", "usr:extra"]),
-    });
+    check(3).await;
+    grant(4);
     publish(&commit);
-    let of = readers_of().await;
-    let narrowed = &of["p0"];
-    assert_eq!(narrowed.len(), records);
-    assert!(
-        narrowed
-            .iter()
-            .all(|tokens| tokens.len() == 1 && tokens.is_subset(&extra) && *tokens == narrowed[0]),
-        "{narrowed:?}"
-    );
-    assert!(of["p1"].iter().all(|tokens| *tokens == other));
-    assert!(of["p2"].iter().all(|tokens| *tokens == extra));
+    check(4).await;
 }

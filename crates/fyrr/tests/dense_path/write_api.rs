@@ -4121,7 +4121,10 @@ async fn identity_write_api_patches_many_documents_in_pages_on_storage() {
         .await;
     assert_eq!(status, 200, "{answer}");
     let gets = reads() - before;
-    assert!(gets < n, "the patch of {n} documents made {gets} GETs");
+    assert!(
+        0 < gets && gets < n,
+        "the patch of {n} documents made {gets} GETs"
+    );
     let stored = stored(&config, "price >= 0").await;
     assert_eq!(stored.num_rows(), n);
     let ids = stored.column_by_name("root_id").unwrap().as_string::<i32>();
