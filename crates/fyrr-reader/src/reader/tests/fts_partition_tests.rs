@@ -509,9 +509,10 @@ async fn fuzzy_roots(
 /// Near words that only rows the caller's grant does not admit hold give their
 /// places to the next words: a caller who may read only the row of `zezra`
 /// finds it at one edit from `zebra`, though sixty other words one edit away
-/// sort before it. A caller whose grant admits every live row, a request
-/// filter or deleted rows aside, gets the fifty words before it, as before, and
-/// so does one that may read a row of one of them, or whose checks are spent.
+/// sort before it. A caller whose grant admits every live row, under a request
+/// filter or with deleted rows in the index, gets the fifty words before it, as
+/// before, and so does one that may read a row of one of them, or whose checks
+/// are spent.
 #[tokio::test]
 async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
     use super::lexical::near_words;
@@ -527,12 +528,13 @@ async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
         fuzzy_roots(&dataset, &only, Some((&only, FUZZY_CHECKS)), "zebra").await,
         ["zezra"]
     );
-    // A grant of every row, narrowed by a request filter: nothing is checked.
+    // A grant of every row, narrowed by a request filter: the window is
+    // checked against the grant, which holds its words, and kept.
     assert_eq!(
-        fuzzy_roots(&dataset, &only, None, "zebra").await,
+        fuzzy_roots(&dataset, &only, Some((&every, FUZZY_CHECKS)), "zebra").await,
         [] as [String; 0]
     );
-    let found = fuzzy_roots(&dataset, &every, None, "zebra").await;
+    let found = fuzzy_roots(&dataset, &every, Some((&every, FUZZY_CHECKS)), "zebra").await;
     assert_eq!(found.len(), LIMIT);
     assert!(!found.contains(&"zezra".to_owned()));
     // A grant of one word of the window keeps it.
@@ -558,12 +560,12 @@ async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
         [] as [String; 0]
     );
 
-    // The other sixty rows deleted, the index not rebuilt: the grant admits
-    // every live row, nothing is checked, and their words keep their places.
+    // The other sixty rows deleted, the index not rebuilt: no live row holds
+    // their words, which keep their places for a grant of every live row.
     dataset.delete("root_id != 'zezra'").await.unwrap();
     assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
     assert_eq!(
-        fuzzy_roots(&dataset, &only, None, "zebra").await,
+        fuzzy_roots(&dataset, &only, Some((&only, FUZZY_CHECKS)), "zebra").await,
         [] as [String; 0]
     );
     std::fs::remove_dir_all(path).unwrap();

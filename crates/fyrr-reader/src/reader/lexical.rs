@@ -30,8 +30,7 @@ pub(super) const FUZZY_CHECKS: usize = 8;
 
 /// The rights a caller's full windows of near words are checked against: the
 /// rows its grant admits, and the SQL form of the grant where the text lane
-/// needs it. None for a caller whose grant admits every live row: its windows
-/// are kept as they are, unchecked.
+/// needs it, with the checks one request may make.
 pub(crate) struct FuzzyRights<'a> {
     pub(crate) rows: &'a RowAddrMask,
     pub(crate) predicate: Option<&'a str>,
@@ -238,10 +237,11 @@ pub(super) async fn near_words(
         // The words in index order, each with the text that reduces to it.
         let mut words: Vec<(String, String)> = Vec::new();
         // Words that take every place, none of them in a row the caller's grant
-        // admits, leave their places to the next words: they would match nothing
-        // it may read. At most `FUZZY_UNREADABLE_WINDOWS` times for a term and
-        // `FUZZY_CHECKS` checks for a request, which bounds the reads; never for a
-        // caller whose grant admits every live row.
+        // admits but some in a live row it does not, leave their places to the
+        // next words: they would match nothing it may read. Words that no live
+        // row holds keep them, as for a caller granted every row. At most
+        // `FUZZY_UNREADABLE_WINDOWS` times for a term and `FUZZY_CHECKS` checks
+        // for a request, which bounds the reads.
         let mut aside: HashSet<String> = HashSet::new();
         let mut set_aside = 0;
         for edits in 1..=most {
@@ -281,7 +281,8 @@ pub(super) async fn near_words(
                         && set_aside < FUZZY_UNREADABLE_WINDOWS
                         && let Some(rights) = rights
                         && rights.take()
-                        && !readable(dataset, rights, attribute, &words).await?
+                        && !holds(dataset, Some(rights), attribute, &words).await?
+                        && holds(dataset, None, attribute, &words).await?
                     {
                         set_aside += 1;
                         aside.extend(words.drain(..).map(|(word, _)| word));
@@ -300,11 +301,11 @@ pub(super) async fn near_words(
     Ok(near)
 }
 
-/// Whether a row the caller's grant admits holds one of `words` in
-/// `attribute`: one search of its index, for one row.
-async fn readable(
+/// Whether a live row holds one of `words` in `attribute`, of the rows the
+/// grant of `rights` admits if given: one search of its index, for one row.
+async fn holds(
     dataset: &Dataset,
-    rights: &FuzzyRights<'_>,
+    rights: Option<&FuzzyRights<'_>>,
     attribute: &str,
     words: &[(String, String)],
 ) -> Result<bool> {
@@ -316,12 +317,14 @@ async fn readable(
     let query = MatchQuery::new(text).with_column(Some(attribute.into()));
     let mut scan = dataset.scan();
     scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
-    if let Some(predicate) = rights.predicate {
-        scan.filter(predicate).map_err(|_| IncompatibleIndex)?;
+    if let Some(rights) = rights {
+        if let Some(predicate) = rights.predicate {
+            scan.filter(predicate).map_err(|_| IncompatibleIndex)?;
+        }
+        scan.prefilter(true)
+            .with_row_id_prefilter(rights.rows.clone());
     }
-    scan.prefilter(true)
-        .with_row_id_prefilter(rights.rows.clone())
-        .with_row_id();
+    scan.with_row_id();
     scan.full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(query)).limit(Some(1)))
         .map_err(|_| IncompatibleIndex)?;
     let batch = scan

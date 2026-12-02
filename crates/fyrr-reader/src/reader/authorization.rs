@@ -109,13 +109,7 @@ impl PreparedReader {
                         .is_some_and(|b| b.contains(fragment))
                 })
         })?;
-        let live = self
-            .dataset
-            .count_rows(None)
-            .await
-            .map_err(|_| StorageUnavailable)?;
         let eligible = RowAddrMask::from_allowed(eligible);
-        let every_row = eligible.max_len() == Some(live as u64);
         self.keep(
             key,
             Admission {
@@ -123,7 +117,6 @@ impl PreparedReader {
                 unindexed,
                 maps: None,
                 fallback_probes: self.fallback_probes,
-                every_row,
             },
         )?;
         self.settle_once().await;
@@ -163,7 +156,6 @@ impl PreparedReader {
                 unindexed: admission.unindexed.clone(),
                 maps: Some(maps),
                 fallback_probes: self.fallback_probes,
-                every_row: admission.every_row,
             },
         )
     }
