@@ -37,6 +37,19 @@ async fn enqueue(
     request: ToolCall,
     cancelled: bool,
 ) -> oneshot::Receiver<CallToolResult> {
+    let (receiver, token) = submit(service, request, Duration::from_secs(10)).await;
+    if cancelled {
+        token.cancel();
+    }
+    receiver
+}
+/// Sends `request` to the scheduler with `deadline`, and the token that
+/// cancels it.
+async fn submit(
+    service: &McpService,
+    request: ToolCall,
+    deadline: Duration,
+) -> (oneshot::Receiver<CallToolResult>, CancellationToken) {
     if let ToolCall::Search(args) = &request {
         args.validate().unwrap();
     }
@@ -44,9 +57,6 @@ async fn enqueue(
     let (reply, receiver) = oneshot::channel();
     let now = Instant::now();
     let token = CancellationToken::new();
-    if cancelled {
-        token.cancel();
-    }
     service
         .sender
         .send(Job {
@@ -59,14 +69,14 @@ async fn enqueue(
             strong: false,
             timing: RequestTiming {
                 arrived: now,
-                deadline: now + Duration::from_secs(10),
-                cancelled: token,
+                deadline: now + deadline,
+                cancelled: token.clone(),
                 authorization_build_us: 0,
             },
         })
         .await
         .unwrap();
-    receiver
+    (receiver, token)
 }
 async fn search(service: &McpService, args: &SearchInput) {
     let reply = enqueue(service, ToolCall::Search(Box::new(args.clone())), false)
