@@ -118,7 +118,12 @@ fn stress(store: &LocalStore) {
                     log.push(format!("swapped {tag}"));
                     break;
                 }
+                // On a loaded host a holder can keep the lock past `LOCK_WAIT`
+                // (the stopped contender, or one starved of CPU): the update
+                // fails closed without writing, and is tried again like a lost
+                // compare-and-swap. The final count shows it wrote nothing.
                 Outcome::Precondition => {}
+                Outcome::Busy => log.push(format!("busy {round}")),
                 Outcome::Exists => panic!("an update cannot report an existing object"),
             }
         }
@@ -189,6 +194,9 @@ enum Outcome {
     Won,
     Precondition,
     Exists,
+    /// The write failed closed without writing: its lock did not come within
+    /// `LOCK_WAIT`, or the object kept changing under it.
+    Busy,
 }
 
 fn outcome(result: Result<PutResult>) -> Outcome {
@@ -196,7 +204,14 @@ fn outcome(result: Result<PutResult>) -> Outcome {
         Ok(_) => Outcome::Won,
         Err(Error::Precondition { .. }) => Outcome::Precondition,
         Err(Error::AlreadyExists { .. }) => Outcome::Exists,
-        Err(error) => panic!("unexpected storage error: {error}"),
+        Err(Error::Generic { source, .. })
+            if source
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == ErrorKind::WouldBlock) =>
+        {
+            Outcome::Busy
+        }
+        Err(error) => panic!("unexpected storage error: {error:?}"),
     }
 }
 
@@ -279,6 +294,7 @@ fn local_store_child_process() {
         Outcome::Won => "won",
         Outcome::Precondition => "precondition",
         Outcome::Exists => "exists",
+        Outcome::Busy => "busy",
     };
     std::fs::write(std::env::var_os("FYRR_TEST_LOCAL_RESULT").unwrap(), result).unwrap();
 }
@@ -1448,6 +1464,7 @@ fn local_store_waiter_across_delete_and_recreate_acts_on_the_new_object() {
 /// winner, every acknowledged object keeps its bytes, and nothing is left
 /// in the staging directory.
 #[test]
+#[allow(clippy::print_stderr)]
 fn local_store_processes_stress_the_same_and_different_objects() {
     use rustix::process::{Pid, Signal, kill_process};
     const PROCESSES: usize = 7;
@@ -1494,6 +1511,8 @@ fn local_store_processes_stress_the_same_and_different_objects() {
     }
     let mut swapped = BTreeSet::new();
     let mut winners = std::collections::BTreeMap::new();
+    // Updates that failed closed and were tried again.
+    let mut busy = 0;
     let mut finished = Vec::new();
     for (id, (process, result)) in children.iter_mut().enumerate() {
         let status = process.wait().unwrap();
@@ -1517,10 +1536,12 @@ fn local_store_processes_stress_the_same_and_different_objects() {
                         .is_none(),
                     "round {value} has two winners"
                 ),
+                "busy" => busy += 1,
                 other => panic!("{other}"),
             }
         }
     }
+    eprintln!("updates that failed closed and were tried again: {busy}");
     assert!(finished.len() >= PROCESSES - 1);
     let acknowledged = finished.len() * STRESS_ROUNDS;
     let (bytes, last) = read_at(&store, "namespaces/ns/counter");
