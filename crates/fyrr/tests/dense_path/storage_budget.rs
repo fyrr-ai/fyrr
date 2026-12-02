@@ -1342,9 +1342,10 @@ pub(super) fn writes_storage(request: &str) -> bool {
 const TICKS: usize = 20;
 /// Storage requests of one idle committer tick, other than reads of
 /// publication manifests: the head, the policy, the envelope listing, the
-/// identity and the dataset open (11 measured), and the head once more for the
-/// service's own watch for a change of the head (12). None of them writes.
-const IDLE_TICK_BUDGET: usize = 12;
+/// identity and the dataset open (11 measured). None of them writes. A service
+/// with sources also watches the head (one more read per tick, passed as
+/// `held`).
+const IDLE_TICK_BUDGET: usize = 11;
 /// Reads of publication manifests by one idle tick: the served manifest,
 /// once for the receipt. A walk of the history would read `PUBLICATIONS` or
 /// more.
@@ -1547,7 +1548,8 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
         0,
     );
 
-    assert_idle_window(requests, ticks, published, 0);
+    // The service has sources, so its head watch reads the head once a tick.
+    assert_idle_window(requests, ticks, published, 1);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1575,6 +1577,88 @@ fn idle_committer(commit: &Path, root: &Path) -> (Vec<String>, usize, usize) {
     let (_, _, requests, ticks, published) = watch_idle(&mut service.0, &seen, &log);
     drop(service);
     (requests, ticks, published)
+}
+
+/// A writer service without sources and with its committer off has no worker
+/// to wake on a new head: once started, it asks storage for nothing.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_writer_service_without_sources_or_committer_reads_nothing() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    success(&config, &["writer", "namespace", "create"]);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.split("[[sources]]").next().unwrap().to_owned()
+        + "[writer.serve]\ncommitter=false\n[writer.commit]\ncoalescing_timer='1s'\n";
+    let seen = Seen::default();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
+    let log = root.join("service.log");
+    let service = Service(
+        Command::new(crate::common::binary())
+            .arg("--config")
+            .arg(&service)
+            .args(["writer", "serve", "--jobs", "1"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        stop.clone(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("writer_service event=started")
+    {
+        assert!(std::time::Instant::now() < deadline, "not started");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mark = seen.len();
+    std::thread::sleep(Duration::from_secs(u64::try_from(TICKS).unwrap()));
+    let requests = seen.since(mark);
+    drop(service);
+    within("writer without sources or committer", requests, 0, 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A writer service of the write API without sources reads the head once an idle
+/// tick, for its committer: no watch of the head wakes workers it does not have.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn an_idle_writer_service_without_sources_reads_the_head_once_a_tick() {
+    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "")
+        .replace("coalescing_timer='10m'", "coalescing_timer='1s'")
+        + "[writer.serve]\nmaintenance=false\n";
+    std::fs::write(&config, &text).unwrap();
+    embed(&root, &["blue shirt"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let body = json!({"upserts": [{"id": "a", "text": "blue shirt"}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
+    drop(writer);
+    let seen = Seen::default();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
+    let mut writer = Writer::start(&service, &root, address).await;
+    let log = root.join("service.stderr");
+    let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
+    let heads = requests.iter().filter(|r| *r == "GET head.json").count();
+    within(
+        "idle writer without sources, head reads",
+        (heads, Vec::new()),
+        0,
+        ticks,
+    );
+    assert_idle_window(requests, ticks, published, 0);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// After a purge an idle tick reads no envelope of the sources that are left: the
