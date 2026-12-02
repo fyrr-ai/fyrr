@@ -40,11 +40,18 @@ pub(crate) fn lane_row_ids(lanes: [&[Candidate]; 2]) -> Vec<u64> {
         .into_iter()
         .collect()
 }
-fn ranked(mut rows: Vec<Candidate>) -> Result<Vec<Candidate>> {
+/// The rows best first, ties by key; a nonfinite score is refused.
+fn sorted(mut rows: Vec<Candidate>) -> Result<Vec<Candidate>> {
     if rows.iter().any(|r| !r.score.is_finite()) {
         return Err(StorageUnavailable);
     }
     rows.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.key().cmp(&b.key())));
+    Ok(rows)
+}
+/// A lane's rows `sorted`, with the best row of each record: a lane may hold a
+/// record more than once. Rows that are already one per record need `sorted` only.
+fn ranked(rows: Vec<Candidate>) -> Result<Vec<Candidate>> {
+    let mut rows = sorted(rows)?;
     let mut seen = BTreeSet::new();
     rows.retain(|r| seen.insert((r.source.clone(), r.root.clone(), r.record.clone())));
     Ok(rows)
@@ -156,7 +163,8 @@ pub(crate) fn dense_only(
         for row in &mut rows {
             row.score += bonus.get(&row.row_id).copied().unwrap_or(0.0);
         }
-        rows = ranked(rows)?;
+        // `ranked` above left one row per record.
+        rows = sorted(rows)?;
     }
     let mut tally = Tally::new(selection);
     let mut rows = selection.group(rows);
@@ -214,7 +222,8 @@ pub(crate) fn compose(
     let mut skipped = Vec::new();
     let mut tally = Tally::new(selection);
     let mut sources = BTreeMap::<String, usize>::new();
-    for row in selection.group(ranked(union.into_values().collect())?) {
+    // The union holds one row per record.
+    for row in selection.group(sorted(union.into_values().collect())?) {
         if selected.len() == limit {
             break;
         }
