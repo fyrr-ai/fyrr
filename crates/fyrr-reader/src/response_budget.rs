@@ -27,11 +27,26 @@ fn response_len(output: &SearchOutput) -> Result<usize> {
     serialized_len(&result)
 }
 
-/// A hit appears as JSON and inside a JSON string in the MCP text copy.
+/// Counts the bytes written to it and keeps none.
+struct Counted(usize);
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A hit appears as JSON and inside a JSON string in the MCP text copy. The
+/// escaped string is counted, not kept.
 fn hit_wire_len(hit: &SearchHit) -> Result<usize> {
     let json = serialized_json(hit)?;
     let text = std::str::from_utf8(&json).map_err(|_| StorageUnavailable)?;
-    Ok(json.len() + serialized_len(&text)? - 2)
+    let mut escaped = Counted(0);
+    serde_json::to_writer(&mut escaped, text).map_err(|_| StorageUnavailable)?;
+    Ok(json.len() + escaped.0 - 2)
 }
 
 fn sized_response_len(output: &SearchOutput, hit_bytes: usize) -> Result<usize> {
