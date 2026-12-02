@@ -123,6 +123,12 @@ only the documents that the subject may read and that meet its `filter` do, also
 those that a `contains` or `phrase` condition then leaves out. The indexed counts
 still apply to their scores.
 
+A query with [`query_fuzziness`](http-api.md#matching-tokens) scores each nearby word by
+the same statistics, and its nearby words are those of the whole index. Where more than
+50 words are near a term, a word that only unreadable records hold can take a place
+among the 50, and so decide whether another nearby word is found. The mask still
+applies to every nearby word: a record the subject cannot read is no candidate.
+
 The time of a request depends on unreadable records too. The permissions and a `filter`
 are each answered by their own index, over every record, and then intersected, so a test
 of text (a prefix, a substring or a regular expression) can take longer the more

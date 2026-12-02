@@ -7,6 +7,8 @@
 use super::*;
 use arrow_array::RecordBatchIterator;
 use arrow_schema::{DataType, Field, Schema};
+use fyrr_core::attributes::analyzer::Analyzer;
+use fyrr_core::mcp::Fuzziness;
 use lance::dataset::{WriteMode, WriteParams};
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{InvertedIndexParams, inverted::InvertedIndex};
@@ -167,31 +169,40 @@ async fn report(dataset: &Dataset, delta: bool) -> String {
         ("narrow", Some((0..ROWS).filter(|i| i % 20 == 3).collect())),
         ("unmasked", None),
     ];
+    let exact = TextMatch::default();
+    // The index stems "needle" to "needl". "u42x7" has more words within two edits
+    // than one term expands to.
+    let fuzzy = TextMatch {
+        fuzzy: Some((Fuzziness::Edits(2), vec![Analyzer::default()])),
+        ..TextMatch::default()
+    };
     let mut out = String::new();
-    for query in queries() {
+    let searches = queries().into_iter().map(|query| (query, exact.clone()));
+    let near = ["nedel", "alhpa btea", "u42x7 needel"]
+        .into_iter()
+        .map(|query| (query.to_owned(), fuzzy.clone()));
+    for (query, text) in searches.chain(near) {
         for (name, rows) in &masks {
             let candidates = match rows {
                 Some(rows) => {
                     let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
                         rows.iter().map(|&row| address(row, delta)),
                     ));
-                    PreparedReader::lexical(
-                        dataset,
-                        &eligible,
-                        None,
-                        &query,
-                        &TextMatch::default(),
-                        LIMIT,
-                    )
-                    .await
-                    .unwrap()
-                    .0
-                    .into_iter()
-                    .map(|c| (c.root, c.score.to_bits()))
-                    .collect::<Vec<_>>()
+                    PreparedReader::lexical(dataset, &eligible, None, &query, &text, LIMIT)
+                        .await
+                        .unwrap()
+                        .0
+                        .into_iter()
+                        .map(|c| (c.root, c.score.to_bits()))
+                        .collect::<Vec<_>>()
                 }
-                None => unmasked(dataset, &query).await,
+                None if text == exact => unmasked(dataset, &query).await,
+                None => continue,
             };
+            assert!(
+                text == exact || *name == "narrow" || !candidates.is_empty(),
+                "{query}"
+            );
             writeln!(out, "{query:?} {name} {candidates:?}").unwrap();
         }
     }

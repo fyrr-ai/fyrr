@@ -9,6 +9,7 @@
 >   an English analyzer makes `restore` match `restores` and `restoring`.
 > - `query_match: "all"` ranks only rows that hold every word, and `contains`
 >   requires words in a string attribute with a `full_text` index.
+> - `query_fuzziness` also finds misspelled words.
 
 A text query runs two lanes at once: the lexical lane and the dense lane, which
 searches by the embedding of the query. [Hybrid search](hybrid-search.md) is
@@ -114,7 +115,26 @@ exactly one of them. The text is cut the way the attribute's index cuts it, so
 and the stop words of an index are its
 [analyzer](../tuning.md#analyzer-of-a-full-text-index).
 
-## 4. Show what matched
+## 4. Find misspelled words
+
+`query_fuzziness` lets a word of the query differ from a word of a row by one or two
+edits of a character, or by `"auto"`, which follows the length of the word:
+
+```sh
+curl -fsS "$READER/v1/namespaces/articles/query" \
+  -H "Authorization: Bearer $READ_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"holidey","query_fuzziness":"auto","consistency":"strong",
+       "fields":{"scores":true}}' |
+  jq -c '.hits[] | select(.lexical_score != null) | .root_id'
+```
+
+```text
+"holidays"
+```
+
+[Matching tokens](../http-api.md#matching-tokens) lists the rules.
+
+## 5. Show what matched
 
 The excerpt of a hit is the passage with the most distinct terms of the query.
 The terms are the tokens the index cuts, so a passage that holds a stemmed or
@@ -140,7 +160,7 @@ curl -fsS "$READER/v1/namespaces/articles/query" \
 
 An excerpt marks at most 100 ranges.
 
-## 5. Stop
+## 6. Stop
 
 ```sh
 fyrr_stop

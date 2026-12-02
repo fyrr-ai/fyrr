@@ -71,6 +71,13 @@ pub mod mcp {
     pub const MAX_PHRASE_SLOP: u32 = 0;
     /// The most attributes the text ranking of one query names.
     pub const MAX_QUERY_ATTRIBUTES: usize = 8;
+    /// The most different terms `query_fuzziness` allows edits in, over all
+    /// attributes a query ranks by: Lance builds an automaton for each.
+    pub const MAX_FUZZY_TERMS: usize = 32;
+    /// The most characters of a term `query_fuzziness` allows edits in; a longer one
+    /// matches exactly. The automaton of a long term takes tens of milliseconds and
+    /// over 40 characters Lance refuses some.
+    pub const MAX_FUZZY_TERM_CHARS: usize = 24;
     /// The smallest weight of an attribute of the text ranking: it stays a
     /// positive, normal number as the `f32` boost of a match query.
     pub const MIN_QUERY_ATTRIBUTE_WEIGHT: f64 = 0.000001;
