@@ -2558,3 +2558,235 @@ async fn fuzzy_queries_find_the_rows_after_the_index() {
         }
     }
 }
+
+/// A model of an explicit partition count, trained on a sample of the whole
+/// table (`build_ivf_model`), takes the place of the model of the first write
+/// the way maintenance grows one (#385): a segment built over the fragments of
+/// one old segment with those centroids (`create_index_builder(..).fragments(..)
+/// .execute_uncommitted()`), the rest encoded against it, then copied into one
+/// segment. The index has the count asked for, not one Lance derives from the
+/// rows, and every state in between returns the true top 10.
+#[tokio::test]
+async fn an_explicitly_trained_model_replaces_the_first_and_serves_the_true_top_10() {
+    use arrow_array::{FixedSizeListArray, types::Float32Type};
+    use lance::index::{
+        optimize::{IndexSegmentResult, OptimizeIndexTask, commit_optimize_indices},
+        vector::{StageParams, VectorIndexParams, ivf::build_ivf_model},
+    };
+    use lance_index::{
+        progress::NoopIndexBuildProgress,
+        vector::{bq::RQBuildParams, ivf::builder::IvfBuildParams},
+    };
+    use lance_linalg::distance::DistanceType;
+    // One-bit codes estimate a distance with an error that shrinks as one over the square root
+    // of the dimension: at 64 dimensions they missed a row of the top 10 now and then.
+    const DIM: usize = 256;
+    const FRAGMENT_ROWS: usize = 250;
+    const FRAGMENTS: usize = 8;
+    const PARTITIONS: usize = 16;
+    // 32 clusters, each row a small offset from its cluster's center.
+    let vector = |n: usize| -> Vec<f32> {
+        (0..DIM)
+            .map(|d| {
+                (((n % 32 + 1) * (d + 3)) as f32 * 0.37).sin()
+                    + 0.15 * (((n + 1) * (d + 11)) as f32 * 0.73).sin()
+            })
+            .collect()
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                i32::try_from(DIM).unwrap(),
+            ),
+            true,
+        ),
+    ]));
+    let batch = |fragment: usize| {
+        let rows = fragment * FRAGMENT_ROWS..(fragment + 1) * FRAGMENT_ROWS;
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(
+                    rows.clone().map(|n| i64::try_from(n).unwrap()),
+                )),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        rows.map(|n| Some(vector(n).into_iter().map(Some))),
+                        i32::try_from(DIM).unwrap(),
+                    ),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+    let root = directory("explicit-ivf");
+    let uri = root.to_str().unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch(0))], schema.clone()),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let params = |partitions: usize, centroids: Option<FixedSizeListArray>| {
+        VectorIndexParams::with_ivf_rq_params(
+            DistanceType::Cosine,
+            IvfBuildParams {
+                num_partitions: Some(partitions),
+                target_partition_size: Some(FRAGMENT_ROWS / 2),
+                centroids: centroids.map(Arc::new),
+                sample_rate: 64,
+                ..Default::default()
+            },
+            RQBuildParams::new(1),
+        )
+    };
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &params(2, None),
+            false,
+        )
+        .await
+        .unwrap();
+    // Each write appends a segment of the first model.
+    for fragment in 1..FRAGMENTS {
+        dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch(fragment))], schema.clone()),
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    // The partitions of each segment, and whether the index returns the true top 10.
+    let check = |dataset: Dataset| async move {
+        let mut partitions = Vec::new();
+        for segment in dataset.load_indices_by_name("vector_idx").await.unwrap() {
+            let index = dataset
+                .open_vector_index("vector", &segment.uuid, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            partitions.push(index.total_partitions());
+        }
+        for q in 0..10 {
+            let query = Float32Array::from(vector(FRAGMENT_ROWS * FRAGMENTS + 7 * q));
+            let top = |indexed: bool| {
+                let (dataset, query) = (&dataset, &query);
+                async move {
+                    let mut scan = dataset.scan();
+                    scan.project(&["id"]).unwrap();
+                    scan.nearest("vector", query, 10)
+                        .unwrap()
+                        .use_index(indexed)
+                        .distance_metric(DistanceType::Cosine)
+                        .nprobes(PARTITIONS)
+                        .refine(10);
+                    let batch = scan.try_into_batch().await.unwrap();
+                    let ids = batch["id"].as_any().downcast_ref::<Int64Array>().unwrap();
+                    ids.values().iter().copied().collect::<BTreeSet<_>>()
+                }
+            };
+            assert_eq!(
+                top(true).await,
+                top(false).await,
+                "query {q}: {partitions:?}"
+            );
+        }
+        (dataset, partitions)
+    };
+    let (mut dataset, partitions) = check(dataset).await;
+    assert_eq!(partitions, [2; FRAGMENTS]);
+
+    // Train: a model of the count asked for on a sample of the whole table, and a segment of
+    // the newest write's fragment with it, which replaces that write's segment.
+    let model = build_ivf_model(
+        &dataset,
+        "vector",
+        DIM,
+        DistanceType::Cosine,
+        &IvfBuildParams {
+            num_partitions: Some(PARTITIONS),
+            sample_rate: 64,
+            ..Default::default()
+        },
+        None,
+        Arc::new(NoopIndexBuildProgress),
+    )
+    .await
+    .unwrap();
+    let explicit = params(PARTITIONS, model.centroids.clone());
+    assert!(matches!(&explicit.stages[0], StageParams::Ivf(ivf) if ivf.centroids.is_some()));
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let newest = segments.last().unwrap().clone();
+    let newest_fragments: Vec<u32> = newest.fragment_bitmap.as_ref().unwrap().iter().collect();
+    let segment = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &explicit)
+        .name("vector_idx".into())
+        .replace(true)
+        .fragments(newest_fragments)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let read_version = dataset.version().version;
+    commit_optimize_indices(
+        &mut dataset,
+        vec![IndexSegmentResult {
+            plan_id: segment.uuid,
+            read_version,
+            group: 0,
+            segment: segment.clone(),
+            replaces: vec![newest.uuid],
+        }],
+        &OptimizeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let (mut dataset, partitions) = check(dataset).await;
+    assert_eq!(partitions, [2, 2, 2, 2, 2, 2, 2, PARTITIONS]);
+
+    // Encode: the other segments again against the new one, as one segment.
+    let old: Vec<_> = segments[..FRAGMENTS - 1].to_vec();
+    let task = OptimizeIndexTask {
+        plan_id: segment.uuid,
+        read_version: dataset.version().version,
+        group: 0,
+        fragments: old
+            .iter()
+            .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
+            .collect(),
+        reference: segment,
+        old_segments: Vec::new(),
+        num_indices_to_merge: Some(0),
+        enable_partition_rebalancing: false,
+        retrain: false,
+    };
+    let mut result = task.execute(&dataset).await.unwrap().unwrap();
+    result.replaces = old.iter().map(|segment| segment.uuid).collect();
+    commit_optimize_indices(&mut dataset, vec![result], &OptimizeOptions::default())
+        .await
+        .unwrap();
+    let (mut dataset, partitions) = check(dataset).await;
+    assert_eq!(partitions, [PARTITIONS; 2]);
+
+    // Copy: segments of one model merge into one.
+    dataset
+        .optimize_indices(&OptimizeOptions::merge(usize::MAX))
+        .await
+        .unwrap();
+    let (_, partitions) = check(dataset).await;
+    assert_eq!(partitions, [PARTITIONS]);
+    std::fs::remove_dir_all(root).unwrap();
+}

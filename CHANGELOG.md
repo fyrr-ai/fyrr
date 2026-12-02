@@ -9,6 +9,20 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Maintenance trains a larger model of a vector index with the partition count it chose, on
+  a sample of the whole table. A model of 1,024 dimensions whose rows grew past what one step
+  can train between two runs, by default about 1,720 partitions, kept the partitions of its
+  first write; it now grows to the most that fit. A vector attribute that fewer than half the
+  rows hold kept its model; its partitions are now counted by its vectors
+  ([#385](https://github.com/fyrr-ai/fyrr/issues/385)). A compaction that rewrote every
+  fragment a vector index answered for let Lance train a new model sized by the rows: it
+  reset a grown model, and for a column that few rows hold it asked for more partitions than
+  vectors, so every later `fyrr writer maintain` failed with `index_build_failed`. A write
+  that removed every fragment such an index answered for, by deleting or replacing all its
+  rows, failed the same way, and the namespace published nothing more. Both now encode the
+  rows against the model the index has. See
+  [`dense_partition_rows`](docs/tuning.md).
+
 - `fyrr writer maintain` and the maintenance of `fyrr writer serve` merge a full-text index
   larger than one step (300 MB of files by default) in tiers of segments, one a step, where
   one merge of the whole index passed `writer.maintenance.step_max_duration` as it grew and

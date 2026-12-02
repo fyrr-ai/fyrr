@@ -28,8 +28,11 @@ use lance::index::optimize::{
     IndexSegmentResult, OptimizeIndexMerge, OptimizeIndexTask, OptimizeIndicesPlan,
     commit_optimize_indices, plan_optimize_indices,
 };
+use lance::index::vector::{StageParams, ivf::build_ivf_model};
+use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
+use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
@@ -158,7 +161,8 @@ pub(crate) fn age(at: chrono::DateTime<Utc>) -> Option<std::time::Duration> {
 /// depend on how fast its host is. `FYRR_TEST_STEP_ROWS` fixes the rows a step encodes; with it,
 /// `FYRR_TEST_TEXT_ROW_BYTES` bytes of full-text files cost as much as a row.
 /// `FYRR_TEST_VECTOR_STEPS` ends a run's vector index steps after that many, so that a test can
-/// leave an index between two models.
+/// leave an index between two models. `FYRR_TEST_MODEL_PARTITIONS` is the most partitions a model
+/// grows to, as if training more did not fit a step.
 fn test_env<T: std::str::FromStr>(name: &str) -> Option<T> {
     if cfg!(debug_assertions) {
         std::env::var(name)
@@ -201,6 +205,7 @@ fn largest_model(config: &Config, dimensions: usize) -> usize {
     let fits = rows_within(step_budget(config), one) as f64;
     usize::try_from(rows_within(fits.sqrt(), 1.0))
         .unwrap_or(ceiling)
+        .min(test_env("FYRR_TEST_MODEL_PARTITIONS").unwrap_or(ceiling))
         .min(ceiling)
 }
 
@@ -1372,10 +1377,11 @@ async fn newest_model(
 /// index that grew is searched in partitions far above `dense_partition_rows`, and recall falls.
 /// The steps:
 ///
-/// 1. `train`: the rows ask for `MODEL_GROWTH` times the partitions of the newest model, or for
-///    Lance's ceiling, and training them fits a step (`step_cost`). Lance trains a new model on a
-///    sample of the whole table, and the step encodes the smallest segment against it, at most
-///    half an encode step. The new segment is the newest, so the writes follow the new model.
+/// 1. `train`: the vectors the segments index ask for `MODEL_GROWTH` times the partitions of the
+///    newest model, or for the largest model whose training fits a step (`largest_model`). The
+///    step trains a model of that many partitions on a sample of the whole table and encodes the
+///    smallest segment with it, at most half an encode step. The new segment is the newest, so
+///    the writes follow the new model.
 /// 2. `encode`: a segment has another model than the newest. The step encodes the oldest such
 ///    segments again against the newest model, at most an encode step, as one new segment.
 /// 3. `copy`: every segment has the newest model. The step copies neighbors into one segment of
@@ -1410,31 +1416,27 @@ async fn vector_step(
             }),
         )
     };
-    // shortcut: Lance trains at most 4,096 partitions (`recommended_num_partitions`), and a model
-    // grows only while training fits half a step. The model so stays at 4,096 partitions above
-    // about 2,250,000 rows of 128 dimensions, and at about 1,720 of 1,024 dimensions by default;
-    // a partition then holds more than twice `dense_partition_rows` above 4,500,000 and
-    // 1,900,000 rows. Lance's retrain sizes a model by the rows, so if the rows ask for more
-    // than fits between two runs, the model keeps its partitions: #385 trains with an explicit
-    // count.
-    let ceiling = recommended_num_partitions(usize::MAX, 1);
-    let wanted = recommended_num_partitions(
-        crate::narrow_usize(fragments.values().sum()),
-        config.namespace.settings.dense_partition_rows as usize,
-    );
+    // shortcut: a model grows to at most `largest_model` partitions, 4,096 above about 2,250,000
+    // vectors of 128 dimensions and about 1,720 of 1,024 dimensions by default; a partition then
+    // holds more than twice `dense_partition_rows` above 4,500,000 and 1,900,000 vectors. Train
+    // a larger model over several steps when searches of such an index prove slow.
+    let largest = largest_model(config, dimensions);
     let current = model.total_partitions();
-    let mut grow = wanted > current
-        && wanted >= (MODEL_GROWTH * current).min(ceiling)
-        && step_cost(Work::Train {
-            partitions: wanted,
-            dimensions,
-        }) <= step_budget(config);
-    // shortcut: Lance sizes the model by all the rows of the table, also those that leave the
-    // column null, so a column of which fewer than half the rows hold a vector keeps its model:
-    // its vectors would fill fewer than half the partitions' target rows. The vectors are the
-    // rows its segments index (a segment may still hold some of rows since deleted). #385 sizes
-    // the model by the vectors.
-    if grow {
+    let partitions = |vectors: u64| {
+        let wanted = recommended_num_partitions(
+            crate::narrow_usize(vectors),
+            config.namespace.settings.dense_partition_rows as usize,
+        )
+        .min(largest);
+        // A model near the largest grows only by a quarter or more: a step encodes every row again.
+        (4 * wanted >= 5 * current && wanted >= (MODEL_GROWTH * current).min(largest))
+            .then_some(wanted)
+    };
+    // The rows of the table bound the vectors, so only the rows' count opens every segment. The
+    // vectors are the rows its segments index, not those that leave the column null (a segment
+    // may still hold some of rows since deleted).
+    let mut wanted = partitions(fragments.values().sum());
+    if wanted.is_some() {
         let mut vectors = 0;
         for (segment, covered) in &segments {
             if !covered.is_empty() {
@@ -1444,30 +1446,41 @@ async fn vector_step(
                     .num_rows();
             }
         }
-        grow = MODEL_GROWTH as u64 * vectors
-            >= (wanted * config.namespace.settings.dense_partition_rows as usize) as u64;
+        wanted = partitions(vectors);
     }
     // shortcut: training runs in the step's process and cannot stop at the deadline. It holds
     // the sample, 4,096 × 64 vectors (1.07 GB of 1,024 dimensions); `step_cost` keeps it within
     // half a step on the measured host.
-    let (kind, reference, mut stale, budget) = if grow {
+    let (kind, trained, mut stale, budget) = if let Some(wanted) = wanted {
         let start = std::time::Instant::now();
-        let mut retrain = options.clone();
-        retrain.retrain = true;
-        retrain.max_rows_per_task = Some(encode_rows(wanted, 1.0));
-        // The planner of a split rebuild trains the model and plans tasks against it. Only the
-        // model is taken: the task below follows the segments instead, so that the step commits
-        // alone.
-        let plan = plan_optimize_indices(dataset, &retrain).await?;
-        let Some(task) = plan.tasks.into_iter().next() else {
-            return Ok(("train", 0));
+        let settings = &config.namespace.settings;
+        let mut params = commit::vector_index_params(
+            0,
+            settings.dense_rq_bits,
+            settings.dense_partition_rows,
+            settings.dense_metric,
+        );
+        let StageParams::Ivf(ivf) = &mut params.stages[0] else {
+            unreachable!("an IVF_RQ index has an IVF stage first");
         };
+        ivf.num_partitions = Some(wanted);
+        let model = build_ivf_model(
+            dataset,
+            &column,
+            dimensions,
+            params.metric_type,
+            ivf,
+            None,
+            std::sync::Arc::new(NoopIndexBuildProgress),
+        )
+        .await?;
+        ivf.centroids = model.centroids.map(std::sync::Arc::new);
         crate::telemetry::index_model_trained(name, wanted, start.elapsed());
         // Training spent up to half the step's main work: the step encodes half as many rows.
         let budget = encode_rows(wanted, 0.5);
         (
             "train",
-            task.reference,
+            Some(params),
             segments.iter().collect::<Vec<_>>(),
             budget,
         )
@@ -1487,7 +1500,7 @@ async fn vector_step(
             }
         }
         let budget = encode_rows(current, 1.0);
-        ("encode", newest.clone(), stale, budget)
+        ("encode", None, stale, budget)
     };
     stale.retain(|(_, covered)| !covered.is_empty());
     let rows_of = |covered: &[u32]| covered.iter().map(|id| fragments[id]).sum::<u64>();
@@ -1566,19 +1579,38 @@ async fn vector_step(
             .map(|(segment, _)| segment.uuid),
     );
     encode.sort_unstable();
-    let task = OptimizeIndexTask {
-        plan_id: reference.uuid,
-        read_version: dataset.version().version,
-        group: 0,
-        fragments: encode,
-        reference,
-        old_segments: Vec::new(),
-        num_indices_to_merge: Some(0),
-        enable_partition_rebalancing: false,
-        retrain: false,
-    };
-    let Some(mut result) = task.execute(dataset).await? else {
-        return Ok((kind, 0));
+    let read_version = dataset.version().version;
+    let mut result = if let Some(params) = trained {
+        let segment = dataset
+            .create_index_builder(&[column.as_str()], IndexType::Vector, &params)
+            .name(name.to_owned())
+            .replace(true)
+            .fragments(encode)
+            .execute_uncommitted()
+            .await?;
+        IndexSegmentResult {
+            plan_id: segment.uuid,
+            read_version,
+            group: 0,
+            segment,
+            replaces: Vec::new(),
+        }
+    } else {
+        let task = OptimizeIndexTask {
+            plan_id: newest.uuid,
+            read_version,
+            group: 0,
+            fragments: encode,
+            reference: newest,
+            old_segments: Vec::new(),
+            num_indices_to_merge: Some(0),
+            enable_partition_rebalancing: false,
+            retrain: false,
+        };
+        let Some(result) = task.execute(dataset).await? else {
+            return Ok((kind, 0));
+        };
+        result
     };
     result.replaces = replaces;
     // The segment with the rest of its fragments comes first, so that the encoded one stays the
@@ -2862,6 +2894,61 @@ async fn compaction_tasks(
     Ok(tasks)
 }
 
+/// Encodes every fragment of a vector index whose segments answer for none against the model of
+/// the newest of them, one version each. A compaction that rewrites, or a write that removes,
+/// every fragment an index answers for leaves it so (Lance's Update keeps one such segment).
+/// Lance's append would train a new model instead, sized by the rows of the table: for a column
+/// that few rows hold, more partitions than it has vectors, which fails every later attempt.
+pub(crate) async fn encode_uncovered(
+    config: &Config,
+    lease: &LeaseGuard,
+    dataset: &mut Dataset,
+    work: &mut CommitLineage,
+) -> Result<()> {
+    let fragments = fragment_rows(dataset);
+    let indices = dataset
+        .load_indices()
+        .await
+        .map_err(|_| WriterError::IndexBuildFailed)?;
+    let names: BTreeSet<_> = indices
+        .iter()
+        .map(|segment| segment.name.as_str())
+        .filter(|name| vector_column(config, name).is_some())
+        .collect();
+    for name in names {
+        let segments = index_segments(&indices, name, &fragments);
+        let Some((reference, _)) = segments.last() else {
+            continue;
+        };
+        if fragments.is_empty() || segments.iter().any(|(_, covered)| !covered.is_empty()) {
+            continue;
+        }
+        let task = OptimizeIndexTask {
+            plan_id: reference.uuid,
+            read_version: dataset.version().version,
+            group: 0,
+            fragments: fragments.keys().copied().collect(),
+            reference: reference.clone(),
+            old_segments: Vec::new(),
+            num_indices_to_merge: Some(0),
+            enable_partition_rebalancing: false,
+            retrain: false,
+        };
+        let replaces = segments.iter().map(|(segment, _)| segment.uuid).collect();
+        let before = dataset.version().version;
+        let encode = async {
+            let Some(mut result) = task.execute(dataset).await? else {
+                return Ok(());
+            };
+            result.replaces = replaces;
+            commit_optimize_indices(dataset, vec![result], &OptimizeOptions::append()).await
+        };
+        commit::native_step(lease, encode, WriterError::IndexBuildFailed).await?;
+        commit::record_transaction(dataset, work, before).await?;
+    }
+    Ok(())
+}
+
 /// One compaction step, of at most `most` fragments with deletions or pairs.
 async fn compact_step(
     config: &Config,
@@ -2916,6 +3003,7 @@ async fn compact_step(
     )
     .await?;
     commit::record_transaction(&dataset, &mut work, before).await?;
+    encode_uncovered(config, lease, &mut dataset, &mut work).await?;
     let before = dataset.version().version;
     crate::commit::native_step(
         lease,
