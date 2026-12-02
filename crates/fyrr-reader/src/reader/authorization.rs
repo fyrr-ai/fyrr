@@ -508,7 +508,7 @@ impl PreparedReader {
             return Err(StorageUnavailable);
         }
         if self.config.reader.http.is_none() || self.scope.principal().is_some() {
-            Self::predicate(
+            Self::principal_tokens(
                 &self.config,
                 &self.identity,
                 &self.policy,
@@ -538,12 +538,15 @@ impl PreparedReader {
         ))
     }
 
-    pub(super) fn predicate(
+    /// The token indexes of the principal a predicate is built for, checked
+    /// as [`Self::predicate`] needs them; none in a namespace written open.
+    /// A check of a grant needs no more: it builds no predicate.
+    pub(super) fn principal_tokens<'a>(
         config: &Config,
-        identity: &IdentityArtifact,
+        identity: &'a IdentityArtifact,
         policy: &PolicyArtifact,
         principal_key: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<Option<&'a [u32]>> {
         let key = if let Some(key) = principal_key {
             key.to_owned()
         } else {
@@ -569,48 +572,55 @@ impl PreparedReader {
             .as_ref()
             .is_some_and(|api| api.open)
         {
+            return Ok(None);
+        }
+        if principal.tokens.len() > config.identity.max_tokens_per_user as usize
+            || principal.tokens.is_empty()
+            || principal
+                .tokens
+                .iter()
+                .any(|id| identity.tokens.get(*id as usize).is_none())
+        {
+            return Err(AuthorizationUnavailable);
+        }
+        Ok(Some(&principal.tokens))
+    }
+
+    pub(super) fn predicate(
+        config: &Config,
+        identity: &IdentityArtifact,
+        policy: &PolicyArtifact,
+        principal_key: Option<&str>,
+    ) -> Result<String> {
+        let Some(ids) = Self::principal_tokens(config, identity, policy, principal_key)? else {
             return Ok(format!(
                 "source_id = {}",
                 sql(fyrr_core::connector::API_SOURCE_ID)
             ));
-        }
-        if principal.tokens.len() > config.identity.max_tokens_per_user as usize {
-            return Err(AuthorizationUnavailable);
-        }
-        let tokens = principal
-            .tokens
+        };
+        let tokens = ids
             .iter()
-            .map(|id| {
-                identity
-                    .tokens
-                    .get(*id as usize)
-                    .ok_or(AuthorizationUnavailable)
-                    .map(|t| sql(t))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if tokens.is_empty() {
-            Err(AuthorizationUnavailable)
-        } else {
-            let row_acl = format!("array_has_any(readers, [{}])", tokens.join(","));
-            let fixed = &policy.fixed_grants;
-            if fixed.is_empty() {
-                return Ok(row_acl);
-            }
-            let sources = fixed.keys().map(|s| sql(s)).collect::<Vec<_>>().join(",");
-            let allowed = fixed
-                .iter()
-                .filter(|(_, readers)| readers.iter().any(|t| tokens.contains(&sql(t))))
-                .map(|(s, _)| sql(s))
-                .collect::<Vec<_>>();
-            let source_grants = if allowed.is_empty() {
-                "false".into()
-            } else {
-                format!("source_id IN ({})", allowed.join(","))
-            };
-            Ok(format!(
-                "((({row_acl}) AND source_id NOT IN ({sources})) OR ({source_grants}))"
-            ))
+            .map(|id| sql(&identity.tokens[*id as usize]))
+            .collect::<Vec<_>>();
+        let row_acl = format!("array_has_any(readers, [{}])", tokens.join(","));
+        let fixed = &policy.fixed_grants;
+        if fixed.is_empty() {
+            return Ok(row_acl);
         }
+        let sources = fixed.keys().map(|s| sql(s)).collect::<Vec<_>>().join(",");
+        let allowed = fixed
+            .iter()
+            .filter(|(_, readers)| readers.iter().any(|t| tokens.contains(&sql(t))))
+            .map(|(s, _)| sql(s))
+            .collect::<Vec<_>>();
+        let source_grants = if allowed.is_empty() {
+            "false".into()
+        } else {
+            format!("source_id IN ({})", allowed.join(","))
+        };
+        Ok(format!(
+            "((({row_acl}) AND source_id NOT IN ({sources})) OR ({source_grants}))"
+        ))
     }
 
     pub(crate) async fn interrupted(&mut self) -> Result<bool> {
