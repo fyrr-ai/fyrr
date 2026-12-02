@@ -122,3 +122,56 @@ def test_the_title_counts_toward_the_limit_in_bytes() -> None:
     assert len(export.presentation(pptx([[body]]), cells, title)) == 2
     with pytest.raises(Unexportable):
         export.presentation(pptx([[body]]), cells - 1, title)
+
+
+def _located(sections):
+    return [(section.location.index, section.text) for section in sections]
+
+
+def test_row_groups_repeat_the_header_and_stay_within_16_kib() -> None:
+    rows = [["h"]] + [[f"{n}" * 6000] for n in range(1, 6)]
+    assert _located(export.spreadsheet(xlsx({"S": rows}), LIMIT)) == [
+        (1, f"h\n{'1' * 6000}\n{'2' * 6000}"),
+        (4, f"h\n{'3' * 6000}\n{'4' * 6000}"),
+        (6, f"h\n{'5' * 6000}"),
+    ]
+
+
+@pytest.mark.parametrize("unit", ["a", "\u4e2d"], ids=["ascii", "multibyte"])
+def test_a_header_and_row_that_do_not_fit_together_are_sections_of_their_own(unit) -> None:
+    width = len(unit.encode())
+    header = unit * (8190 // width)
+    # At the cap: the header, a newline and the row are exactly 16,384 bytes.
+    row = unit * ((16_383 - len(header.encode())) // width)
+    row += "a" * (16_383 - len(header.encode()) - len(row.encode()))
+    at = _located(export.spreadsheet(xlsx({"S": [[header], [row], ["tail"]]}), LIMIT))
+    assert at == [(1, f"{header}\n{row}"), (3, f"{header}\ntail")]
+    assert len(at[0][1].encode()) == export.GROUP_BYTES
+    # One byte above: the header goes first alone, then the row without it.
+    above = _located(export.spreadsheet(xlsx({"S": [[header], [row + "a"], ["tail"]]}), LIMIT))
+    assert above == [(1, header), (2, row + "a"), (3, f"{header}\ntail")]
+
+
+@pytest.mark.parametrize("unit", ["a", "\u4e2d"], ids=["ascii", "multibyte"])
+def test_a_header_or_row_over_16_kib_is_cut_at_character_boundaries(unit) -> None:
+    long = unit * (16_385 // len(unit.encode()) + 1)
+    for rows, number in (([["h"], [long]], 2), ([[long]], 1)):
+        sections = _located(export.spreadsheet(xlsx({"S": rows}), LIMIT))
+        pieces = [text for index, text in sections if index == number]
+        assert "".join(pieces) == long and len(pieces) == 2
+        assert all(len(text.encode()) <= export.GROUP_BYTES for _, text in sections)
+    exact = unit * (export.GROUP_BYTES // len(unit.encode()))
+    exact += "a" * (export.GROUP_BYTES - len(exact.encode()))
+    assert _located(export.spreadsheet(xlsx({"S": [[exact]]}), LIMIT)) == [(1, exact)]
+
+
+def test_wide_rows_keep_the_title_section_and_count_toward_the_limit() -> None:
+    header, row = "h" * 9000, "r" * 9000
+    data = xlsx({"S": [[header], [row]]})
+    sections = export.spreadsheet(data, LIMIT, "Quokka plan")
+    assert [section.location.kind for section in sections] == ["title", "sheet", "sheet"]
+    assert [section.text for section in sections] == ["Quokka plan", header, row]
+    # Every byte counts toward `document_max_bytes`, the title too: 18,011.
+    assert export.spreadsheet(data, 18_011, "Quokka plan") == sections
+    with pytest.raises(Unexportable):
+        export.spreadsheet(data, 18_010, "Quokka plan")
