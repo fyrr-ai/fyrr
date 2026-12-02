@@ -77,6 +77,8 @@ class GitHub(Connector[Settings, Scope]):
         ):
             raise ValueError("github_sync_private_only")
         self.known: dict[str, str] = {}
+        # Roots the effective view had no revision for, until this run changes one.
+        self.missed: set[str] = set()
         if self.context.next_revisions:
             while entries := self.context.next_revisions():
                 self.known.update(entries)
@@ -84,8 +86,11 @@ class GitHub(Connector[Settings, Scope]):
                     raise ValueError("github_revision_view_limit")
 
     def _lookup(self, root: str) -> str | None:
-        if root not in self.known and self.context.lookup_revisions:
-            self.known.update(self.context.lookup_revisions([root]))
+        if root not in self.known and root not in self.missed and self.context.lookup_revisions:
+            found = self.context.lookup_revisions([root])
+            self.known.update(found)
+            if root not in found:
+                self.missed.add(root)
         return self.known.get(root)
 
     def _missing_roots(self, observed: set[int]):
@@ -309,6 +314,7 @@ class GitHub(Connector[Settings, Scope]):
                 self.known[change.root_id] = change.source_revision
             else:
                 self.known.pop(change.root_id, None)
+            self.missed.discard(change.root_id)
 
         for item in self.scope.repositories:
             if item.id not in self.repos:

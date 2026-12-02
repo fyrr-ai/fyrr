@@ -1,0 +1,60 @@
+"""Revision callbacks of the content entry point: a root the effective view
+does not hold is asked for once, until the run changes it."""
+
+from dataclasses import replace
+
+import pytest
+
+
+def counted(index, *, lookup_only=False):
+    """The roots of each `lookup_revisions` call the next runs make."""
+    calls: list[list[str]] = []
+    original = index.connector
+
+    def connector():
+        made = original()
+        lookup = made.context.lookup_revisions
+        made.context = replace(
+            made.context,
+            lookup_revisions=lambda roots: (calls.append(list(roots)), lookup(roots))[1],
+            next_revisions=None if lookup_only else made.context.next_revisions,
+        )
+        return made
+
+    index.connector = connector
+    return calls
+
+
+@pytest.mark.parametrize("lookup_only", [False, True])
+def test_a_new_file_is_looked_up_once(github, index, lookup_only):
+    calls = counted(index, lookup_only=lookup_only)
+    files = {f"docs/note{n:02}.md": f"# Note {n}\n\nBody {n}." for n in range(16)}
+    github.branch(1, files)
+    changes = index.sync()
+    roots = [root for call in calls for root in call]
+    assert len(changes) == 16
+    assert sorted(roots) == sorted(changes) and len(set(roots)) == len(roots)
+
+    # Unchanged: the published revisions answer, from the view or one lookup each.
+    calls.clear()
+    assert index.sync() == {}
+    assert len(calls) == (16 if lookup_only else 0)
+
+    # Ten files go and four come: each new one is asked for once. The six kept
+    # files are published again, their latest commit having changed.
+    calls.clear()
+    moved = {k: v for k, v in files.items() if not k.startswith("docs/note0")}
+    github.branch(1, moved | {f"docs/extra{n}.md": f"# Extra {n}" for n in range(4)})
+    changes = index.sync()
+    ops = sorted(change["op"] for change in changes.values())
+    # Only the view lists the files that went.
+    assert ops == ["delete"] * (0 if lookup_only else 10) + ["upsert"] * 10
+    new = sorted(
+        root
+        for root, change in changes.items()
+        if change["op"] == "upsert" and change["metadata"]["title"].startswith("docs/extra")
+    )
+    asked = [root for call in calls for root in call]
+    assert len(set(asked)) == len(asked) and set(new) <= set(asked)
+    # Without the view the six kept files are asked for too.
+    assert len(asked) == (10 if lookup_only else 4)
