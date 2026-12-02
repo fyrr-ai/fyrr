@@ -863,50 +863,70 @@ test('import retains partial C8 measurements and refusals despite conservative r
     assert(renderMetric(parseResults(imported), 'first_ask_c8_p50_ms').includes('partial · unranked'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-test('a partial import keeps earlier measurements only from the same benchmark, corpus and protocol', async () => {
+const measuredData = await readResults();
+const fingerprint = 'e'.repeat(64);
+// Runs the real importer over `current` in a fresh directory and returns the canonical file before and after.
+function importInto(current: unknown, incoming: unknown) {
   const dir = mkdtempSync(join(tmpdir(), 'fyrr-site-fingerprint-'));
-  const importer = join(process.cwd(), 'scripts/import-compare.ts');
-  const run = (incoming: unknown, current: unknown) => {
+  try {
+    mkdirSync(join(dir, 'data'));
     const canonical = join(dir, 'data/compare-results.json');
     const before = JSON.stringify(current);
     writeFileSync(canonical, before);
-    const file = join(dir, 'incoming.json');
-    writeFileSync(file, JSON.stringify(incoming));
-    const child = spawnSync(process.execPath, [importer, file], { cwd: dir, encoding: 'utf8' });
+    writeFileSync(join(dir, 'incoming.json'), JSON.stringify(incoming));
+    const child = spawnSync(process.execPath, [join(process.cwd(), 'scripts/import-compare.ts'), join(dir, 'incoming.json')], { cwd: dir, encoding: 'utf8' });
     return { child, before, after: readFileSync(canonical, 'utf8') };
-  };
-  try {
-    mkdirSync(join(dir, 'data'));
-    const measured = await readResults();
-    assert(measured.systems.length > 1 && measured.details?.length);
-    const oneRun = (change: Record<string, string>) => ({ ...structuredClone(measured), benchmark: { ...structuredClone(measured.benchmark), ...change }, systems: [{ ...structuredClone(measured.systems[0]), date: '2026-12-01T00:00:00Z' }], details: [] });
-    const control = run(oneRun({}), measured);
-    assert.equal(control.child.status, 0, control.child.stderr);
-    const kept = parseResults(JSON.parse(control.after));
-    assert.deepEqual(kept.systems.map(runKey), measured.systems.map(runKey));
-    assert.deepEqual(kept.details, measured.details);
-    for (const field of ['id', 'freeze_sha256', 'protocol_sha256']) {
-      const value = field === 'id' ? 'enterpriserag-small-v2' : 'e'.repeat(64);
-      const rejected = run(oneRun({ [field]: value }), measured);
-      assert.notEqual(rejected.child.status, 0, field);
-      assert.match(rejected.child.stderr, new RegExp(`benchmark\\.${field} differs .*${value}.*${runKey(measured.systems[1])}`));
-      assert.equal(rejected.after, rejected.before);
-    }
-    // A full re-import replaces every measured run, so nothing old is carried.
-    const full = run({ ...structuredClone(measured), benchmark: { ...structuredClone(measured.benchmark), protocol_sha256: 'e'.repeat(64) } }, measured);
-    assert.equal(full.child.status, 0, full.child.stderr);
-    // Old detail cells are measurements too, even when every run is replaced.
-    const cells = run({ ...structuredClone(measured), benchmark: { ...structuredClone(measured.benchmark), freeze_sha256: 'e'.repeat(64) }, details: [] }, measured);
-    assert.notEqual(cells.child.status, 0);
-    assert.match(cells.child.stderr, /benchmark\.freeze_sha256 differs .*category\//);
-    assert.equal(cells.after, cells.before);
-    // The first import over unmeasured placeholders keeps them and takes the new fingerprints.
-    const first = run(oneRun({ freeze_sha256: 'e'.repeat(64) }), fixture);
-    assert.equal(first.child.status, 0, first.child.stderr);
-    const imported = parseResults(JSON.parse(first.after));
-    assert.equal(imported.benchmark.freeze_sha256, 'e'.repeat(64));
-    assert.deepEqual(imported.systems.map(runKey).sort(), [...new Set([...fixture.systems.map(runKey), runKey(measured.systems[0])])].sort());
   } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+const reimport = (change: Record<string, string>, data: Partial<Results> = {}) => ({ ...structuredClone(measuredData), ...structuredClone(data), benchmark: { ...structuredClone(measuredData.benchmark), ...change } });
+const oneRun = (change: Record<string, string>) => reimport(change, { systems: [{ ...measuredData.systems[0], date: '2026-12-01T00:00:00Z' }], details: [] });
+function assertRejected(result: ReturnType<typeof importInto>, pattern: RegExp) {
+  assert.notEqual(result.child.status, 0, result.child.stderr);
+  assert.match(result.child.stderr, pattern);
+  assert.equal(result.after, result.before);
+}
+test('a partial import keeps earlier runs and cells under the same benchmark fingerprints', () => {
+  assert(measuredData.systems.length > 1 && measuredData.details?.length);
+  const control = importInto(measuredData, oneRun({}));
+  assert.equal(control.child.status, 0, control.child.stderr);
+  const kept = parseResults(JSON.parse(control.after));
+  assert.deepEqual(kept.systems.map(runKey), measuredData.systems.map(runKey));
+  assert.deepEqual(kept.details, measuredData.details);
+});
+test('a partial import refuses an ID, freeze or protocol mismatch before writing', () => {
+  for (const field of ['id', 'freeze_sha256', 'protocol_sha256']) {
+    const value = field === 'id' ? 'enterpriserag-small-v2' : fingerprint;
+    assertRejected(importInto(measuredData, oneRun({ [field]: value })), new RegExp(`benchmark\\.${field} differs .*${value}.*${runKey(measuredData.systems[1])}`));
+  }
+});
+test('an import under new fingerprints must replace every measured run and detail cell', () => {
+  const full = importInto(measuredData, reimport({ protocol_sha256: fingerprint }));
+  assert.equal(full.child.status, 0, full.child.stderr);
+  assertRejected(importInto(measuredData, reimport({ freeze_sha256: fingerprint }, { details: [] })), /benchmark\.freeze_sha256 differs .*category\//);
+});
+test('the fingerprint guard checks the detail rows and cells the merge keeps', () => {
+  // The last of repeated detail keys wins, with or without an explicit default variant.
+  const repeated: NonNullable<Results['details']>[number] = { ...structuredClone(measuredData.details![0]), variant: undefined, results: {} };
+  assertRejected(importInto(measuredData, reimport({ freeze_sha256: fingerprint }, { details: [...measuredData.details!, repeated] })), /benchmark\.freeze_sha256 differs .*category\//);
+  // A cell named like an Object.prototype member is absent unless the incoming row owns it.
+  const inherited = structuredClone(measuredData);
+  inherited.systems.push({ ...structuredClone(measuredData.systems[1]), id: 'constructor' });
+  inherited.details![0].results = Object.fromEntries([...Object.entries(inherited.details![0].results), ['constructor', structuredClone(Object.values(measuredData.details![0].results)[0])]]);
+  const incoming = structuredClone(inherited);
+  incoming.benchmark.freeze_sha256 = fingerprint;
+  incoming.details![0].results = Object.fromEntries(Object.entries(incoming.details![0].results).filter(([id]) => id !== 'constructor'));
+  assertRejected(importInto(inherited, incoming), /benchmark\.freeze_sha256 differs .*\/constructor/);
+});
+test('a first import replaces unmeasured placeholders but keeps a legacy ingest diagnostic out of new fingerprints', () => {
+  const first = importInto(fixture, oneRun({ freeze_sha256: fingerprint }));
+  assert.equal(first.child.status, 0, first.child.stderr);
+  const imported = parseResults(JSON.parse(first.after));
+  assert.equal(imported.benchmark.freeze_sha256, fingerprint);
+  assert.deepEqual(imported.systems.map(runKey).sort(), [...new Set([...fixture.systems.map(runKey), runKey(measuredData.systems[0])])].sort());
+  // An ingest diagnostic is a measurement even when the run has no date, version or measured metric.
+  const diagnosed = structuredClone(fixture);
+  diagnosed.systems.find(system => system.id === 'onyx')!.ingest_diagnostics = [{ configuration_id: 'legacy', comparable: false, docs_per_min: 37 }];
+  assertRejected(importInto(diagnosed, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
 });
 test('a sole incomplete product attempt stays visible without a fictional default run', () => {
   const dir = mkdtempSync(join(tmpdir(), 'fyrr-site-unavailable-'));
