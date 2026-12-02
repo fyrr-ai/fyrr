@@ -8,7 +8,9 @@
 use axum::{Router, http::header, routing::get};
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::io::ErrorKind;
 use std::sync::Mutex;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
@@ -163,9 +165,22 @@ fn render() -> String {
     text
 }
 
+/// The pause after an accept error that is not one peer's.
+const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Binds `address` and serves `GET /metrics` on it until the task is aborted.
 pub async fn listen(address: &str) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(address).await?;
+    Ok(tokio::spawn(serve(move |cx| {
+        listener.poll_accept(cx).map_ok(|(socket, _)| socket)
+    })))
+}
+
+/// Serves the sockets `accept` yields until the task is aborted, with the
+/// connection limit and header bounds of the main listener.
+async fn serve(
+    mut accept: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<tokio::net::TcpStream>>,
+) {
     let router = Router::new().route(
         "/metrics",
         get(|| async {
@@ -178,31 +193,47 @@ pub async fn listen(address: &str) -> std::io::Result<tokio::task::JoinHandle<()
             )
         }),
     );
-    // The connection limit and header bounds of the main listener.
-    Ok(tokio::spawn(async move {
-        let sockets =
-            std::sync::Arc::new(tokio::sync::Semaphore::new(crate::http::MAX_CONNECTIONS));
-        let drain = tokio_util::sync::CancellationToken::new();
-        let mut connections = tokio::task::JoinSet::new();
-        loop {
-            let accepted = tokio::select! {
-                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
-                accepted = listener.accept() => accepted,
-            };
-            let Ok((socket, _)) = accepted else {
-                break;
-            };
-            let Ok(permit) = sockets.clone().try_acquire_owned() else {
+    let sockets = std::sync::Arc::new(tokio::sync::Semaphore::new(crate::http::MAX_CONNECTIONS));
+    let drain = tokio_util::sync::CancellationToken::new();
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        let accepted = tokio::select! {
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = std::future::poll_fn(&mut accept) => accepted,
+        };
+        let socket = match accepted {
+            Ok(socket) => socket,
+            // A peer that left before its accept; the next one is unaffected.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionRefused
+                ) =>
+            {
                 continue;
-            };
-            connections.spawn(crate::http::serve_connection(
-                socket,
-                router.clone(),
-                drain.clone(),
-                permit,
-            ));
-        }
-    }))
+            }
+            // Out of descriptors or memory, or a network error the kernel
+            // reports at accept. The socket stays bound and its waiting peers
+            // queued; retry after a pause instead of spinning on an error that
+            // persists. A listening socket this task owns has no error that
+            // never clears, so the task ends only when aborted.
+            Err(_) => {
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        let Ok(permit) = sockets.clone().try_acquire_owned() else {
+            continue;
+        };
+        connections.spawn(crate::http::serve_connection(
+            socket,
+            router.clone(),
+            drain.clone(),
+            permit,
+        ));
+    }
 }
 
 pub(crate) static HTTP_REQUESTS: Metric = Metric::histogram(
@@ -261,5 +292,36 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line}\n{text}");
         }
+    }
+
+    /// One accept error between two scrapes leaves the listener serving, and
+    /// aborting the task closes the port.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scrape_after_an_accept_error_is_answered() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/metrics", listener.local_addr().unwrap());
+        let (fault, mut faults) = tokio::sync::mpsc::unbounded_channel::<std::io::Error>();
+        let task = tokio::spawn(serve(move |cx| match faults.poll_recv(cx) {
+            Poll::Ready(Some(error)) => Poll::Ready(Err(error)),
+            _ => listener.poll_accept(cx).map_ok(|(socket, _)| socket),
+        }));
+        // No idle connection, so every scrape needs a new accept.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let scrape = || async { client.get(&url).send().await?.error_for_status() };
+        scrape().await.unwrap();
+        // EMFILE: the process is out of file descriptors.
+        // Start the clock before the fault: another worker may begin the pause
+        // before this one runs again, and a sleep never ends early.
+        let began = std::time::Instant::now();
+        fault.send(std::io::Error::from_raw_os_error(24)).unwrap();
+        scrape().await.unwrap();
+        assert!(began.elapsed() >= ACCEPT_BACKOFF, "retried without a pause");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(scrape().await.unwrap_err().is_connect());
     }
 }
