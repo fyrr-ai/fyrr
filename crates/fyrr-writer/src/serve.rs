@@ -51,14 +51,17 @@ pub async fn run(
     });
     // A change of the served head, which carries rejections, makes
     // every source due: a task of its own counts them, so that a long commit
-    // does not delay them; the supervisor reads the count.
+    // does not delay them; the supervisor reads the count. Without sources
+    // nobody reads it, and the head is not watched.
     let heads = Arc::new(AtomicU64::new(0));
-    let watch = {
+    let watch = if loaded.config.sources.is_empty() {
+        None
+    } else {
         let config = loaded.config.clone();
         let heads = heads.clone();
         let period = config.writer.commit.coalescing_timer.as_duration();
         let mut head = served(&config).await;
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -69,7 +72,7 @@ pub async fn run(
                     head = now;
                 }
             }
-        })
+        }))
     };
     let metrics = match &loaded.config.writer.serve.metrics_listen {
         Some(address) => Some(
@@ -305,8 +308,10 @@ pub async fn run(
     if let Some(metrics) = metrics {
         metrics.abort();
     }
-    watch.abort();
-    let _ = watch.await;
+    if let Some(watch) = watch {
+        watch.abort();
+        let _ = watch.await;
+    }
     if let Some(sweep) = sweep {
         sweep.abort();
         let _ = sweep.await;
