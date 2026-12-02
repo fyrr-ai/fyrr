@@ -163,9 +163,11 @@ exceptions: a run that is late (due for an hour) works `step_max_duration`
 first, and a namespace maintained by another process or an admin command keeps
 its lease until that ends.
 
-Steps of the vector indexes and of compaction are sized to
-`step_max_duration`, but a fragment is rewritten or encoded whole. A merge of
-any other index, the full-text ones included, is one step over all its
+Steps of the vector and full-text indexes and of compaction are sized to
+`step_max_duration`, but a fragment is rewritten or encoded whole. The size of a
+full-text step is an estimate from the bytes of the index files
+([full-text partitions](tuning.md#full-text-partitions)). A merge of
+any other index is one step over all its
 segments, and the purge of a document root is one step; both are ended after
 `step_max_duration`, without a result unless the head was already accepted and
 only its answer is late. Not bounded by it: building attribute
@@ -176,7 +178,8 @@ the start of a turn; and, each as a whole, the last publication, history,
 cleanup passes, staging and retention.
 
 Segments and fragments are bounded while two neighboring fragments fit one
-step and the merges of the indexes end in one. No bound is given on when
+step and the merges of the indexes end in theirs; a full-text index keeps about
+one segment for each 300 MB of its files with the default `step_max_duration`. No bound is given on when
 deleted content leaves storage. A late run goes first; a process that stops,
 or whose steps fail, defers it.
 

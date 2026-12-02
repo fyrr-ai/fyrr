@@ -79,6 +79,15 @@ fn publish_keys(config: &Path) {
 impl Writer {
     /// Publishes the keys, then serves.
     pub(super) async fn start(config: &Path, root: &Path, address: std::net::SocketAddr) -> Self {
+        Self::start_with(config, root, address, &[]).await
+    }
+
+    pub(super) async fn start_with(
+        config: &Path,
+        root: &Path,
+        address: std::net::SocketAddr,
+        env: &[(&str, &str)],
+    ) -> Self {
         publish_keys(config);
         let child = worker_command(config)
             .args(["writer", "serve", "--jobs", "1"])
@@ -88,6 +97,7 @@ impl Writer {
             .env("FYRR_TEST_ADMIN_KEY", secret(ADMIN_KEY))
             .env("FYRR_TEST_RECALL_KEY", secret(RECALL_KEY))
             .env("FYRR_TEST_OPERATOR", OPERATOR)
+            .envs(env.iter().copied())
             .stdout(std::fs::File::create(root.join("service.stdout")).unwrap())
             .stderr(std::fs::File::create(root.join("service.stderr")).unwrap())
             .spawn()

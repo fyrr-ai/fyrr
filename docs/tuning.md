@@ -625,3 +625,33 @@ What to expect:
   four partitions (a smaller `LANCE_FTS_PARTITION_SIZE`) on another Lance
   version found about 11 % more index bytes; it has not been measured on this
   version. The reader's warm reservation scales with index bytes.
+
+Maintenance merges an index whose files fit one step into one segment: 300 MB
+with the default [`step_max_duration`](reader-writer.md), about 3,900,000 rows
+of 24 words. A larger index is merged in tiers, so that it keeps about one
+segment for each 300 MB, and at most about twice as many. Every segment has a
+partition of its own, and a query scores all of them. A longer
+`step_max_duration` merges them further in the next run. The bytes are the mean
+of a row of the index: a step that merges segments of small writes can read up
+to 2.4 times as many.
+
+The statistics of BM25 (documents, their lengths and the documents of a term)
+are those of all segments, so the number of segments changes no score. A
+document that was updated or deleted counts until its segment is rewritten. A
+run that merges one segment rewrites it; in tiers, a step rewrites each segment
+that holds documents of fragments that are gone, also one that is full, if
+reading it fits the whole time of a step (600 MB by default). A run of segments
+of which few rows are left waits for these rewrites, since a merge reads its
+files whole. The scores are so the ones of an index of one segment after a run;
+writes after it count until the next one, as for a small index. Not so for a
+segment larger than that: one built for a new attribute index or analyzer over
+a large table, or one filled with rows longer than the mean. Its documents that
+are gone count until it shares a run. Measured on 200,000 rows of 24
+words, 200 queries of three words, limit 10: rewriting no full segment, after
+20 % of the rows were updated as whole fragments to texts of other word
+frequencies, the ten documents differ in 5 queries, the first one in 2, and the
+scores by 0.7 % in the median and 3.9 % at most; with half of every full segment
+gone, the ten differ in 14 and the first in 10. With the rewrites, documents,
+order and scores are the same in all 200, in both cases. Without any
+maintenance after the same updates, which is what a namespace serves until its
+next run, the ten differ in 9 and 19 queries.

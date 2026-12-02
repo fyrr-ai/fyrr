@@ -1875,6 +1875,337 @@ async fn maintenance_joins_no_more_than_the_budget_of_a_step_on_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `writer maintain` with steps of `rows` rows (debug builds), and what it logged. It binds the
+/// key of the queries again, as the writer that serves does.
+async fn maintained(config: &Path, rows: &str) -> String {
+    let key = super::write_api::secret(super::write_api::READ_KEY);
+    let env = [
+        ("FYRR_TEST_STEP_ROWS", rows),
+        ("FYRR_TEST_READ_KEY", key.as_str()),
+    ];
+    let output = run_with(config, &["writer", "maintain"], &env);
+    assert!(output.status.success(), "{}", report(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!stderr.contains("index_merge=skipped"), "{stderr}");
+    assert_eq!(command(config, &["writer", "verify"])["verified"], true);
+    stderr
+}
+
+/// The segments of each index.
+async fn segments(config: &Path) -> std::collections::BTreeMap<String, usize> {
+    let mut segments = std::collections::BTreeMap::new();
+    for index in publication(config).await.1.indexes {
+        *segments.entry(index.name).or_default() += 1;
+    }
+    segments
+}
+
+/// The documents and BM25 scores that the reader answers each of `queries` with, best first.
+async fn scores(config: &Path, root: &Path, queries: &[Value]) -> Vec<Vec<(String, f64)>> {
+    let reader = super::http_mcp::Reader::start_http(config, root).await;
+    let mut all = Vec::new();
+    for query in queries {
+        let mut body = query.clone();
+        body["limit"] = json!(50);
+        body["fields"] = json!({"scores": true});
+        // The scores are the point, not the time: a loaded host may pass the default 10 s.
+        body["deadline_ms"] = json!(60_000);
+        let (status, answer) = super::write_api_query::ask(&reader, body).await;
+        assert_eq!(status, 200, "{answer}");
+        let hits = answer["hits"].as_array().unwrap().iter();
+        let hits = hits.map(|hit| {
+            let score = hit["lexical_score"].as_f64().unwrap();
+            (hit["root_id"].as_str().unwrap().to_owned(), score)
+        });
+        let hits: Vec<_> = hits.collect();
+        assert!(!hits.is_empty(), "{query}");
+        all.push(hits);
+    }
+    all
+}
+
+/// A row whose text holds words of one row, of every third and of all, and that is as long as
+/// `n` says.
+fn worded(n: usize) -> Value {
+    let third = ["red", "green", "blue"][n % 3];
+    json!({
+        "id": format!("s{n}"),
+        "text": format!("common needle{n} {third}{}", " filler".repeat(n % 5)),
+        "word": format!("common word{n}"),
+        "vector": super::write_api::vector(n, 1024),
+    })
+}
+
+fn worded_queries() -> [Value; 4] {
+    [
+        json!({"query": "common needle7"}),
+        json!({"query": "red filler"}),
+        json!({"query": "needle3 green needle9"}),
+        json!({"query": "word5 common", "query_attributes": [{"attribute": "word", "weight": 1.0}]}),
+    ]
+}
+
+/// Single-row publications, the first of which asks for a full-text index of an attribute.
+fn worded_singles() -> impl Iterator<Item = Value> {
+    (0..32).map(|n| {
+        let mut body = json!({"upserts": [worded(n)]});
+        if n == 0 {
+            body["settings"] = json!({
+                "attributes": {"word": "string"},
+                "attribute_indexes": {"word": {"full_text": true}},
+            });
+        }
+        body
+    })
+}
+
+/// A step merges no more of a full-text index than fits its budget: with
+/// `FYRR_TEST_STEP_ROWS = 20` (debug builds) the 32 segments of 32 single-row publications
+/// become one of 20 rows and one of 12, in two steps, also those of an attribute. Each other
+/// scalar index is merged in one step. A run whose steps 32 rows fit leaves one segment, after
+/// a compaction, too. Documents and scores stay the same.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn maintenance_merges_no_more_text_than_the_budget_of_a_step_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    written(&config, &root, worded_singles()).await;
+    let written = segments(&config).await;
+    assert!(written.values().all(|&n| n == 32), "{written:?}");
+    let before = scores(&config, &root, &worded_queries()).await;
+    let stderr = maintained(&config, "20").await;
+    let tiers = stderr
+        .matches("index_merge=done kind=tier rows=20 ")
+        .count();
+    assert_eq!(tiers, 2, "{stderr}");
+    let tiered = segments(&config).await;
+    for (name, &count) in &tiered {
+        let bounded = ["fts_idx", "attrfts_word_idx", "vector_idx"].contains(&name.as_str());
+        assert_eq!(count, if bounded { 2 } else { 1 }, "{tiered:?}");
+    }
+    assert!(tiered.contains_key("attr_word_idx"), "{tiered:?}");
+    assert_eq!(scores(&config, &root, &worded_queries()).await, before);
+    let stderr = maintained(&config, "64").await;
+    assert!(stderr.contains("compaction=done"), "{stderr}");
+    assert!(!stderr.contains("kind=tier"), "{stderr}");
+    let whole = segments(&config).await;
+    assert!(whole.values().all(|&n| n == 1), "{whole:?}");
+    assert_eq!(scores(&config, &root, &worded_queries()).await, before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A segment that no other fits next to is merged with none, so it would count the documents of
+/// rows that are gone in the statistics of BM25 for as long as it lives. A step of its own
+/// rewrites it: the scores are those of a merge of the whole index.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn maintenance_scores_as_one_merge_after_rows_of_a_full_segment_are_gone_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let pair = |n: usize| {
+        let mut body = json!({"upserts": [worded(2 * n), worded(2 * n + 1)]});
+        if n == 0 {
+            body["settings"] = json!({"attributes": {"word": "string"},
+                                      "attribute_indexes": {"word": {"full_text": true}}});
+        }
+        body
+    };
+    written(&config, &root, (0..6).map(pair)).await;
+    // Segments of four rows, two fragments each.
+    maintained(&config, "5").await;
+    assert_eq!(segments(&config).await["fts_idx"], 3);
+    // All of one fragment, and two rows that say so.
+    let deletes = std::iter::once(json!({"deletes": ["s0", "s1"]}));
+    written(&config, &root, deletes).await;
+    let queries = worded_queries();
+    let stale = scores(&config, &root, &queries).await;
+    let stderr = maintained(&config, "5").await;
+    // The two full-text indexes.
+    let rewritten = stderr
+        .matches("index_merge=done kind=merge rows=2 ")
+        .count();
+    assert_eq!(rewritten, 2, "{stderr}");
+    assert_eq!(segments(&config).await["fts_idx"], 4);
+    // Nothing is left to do.
+    let stderr = maintained(&config, "5").await;
+    assert!(!stderr.contains("index_merge=done"), "{stderr}");
+    // The same of the second segment, which then fits next to the first: it is merged with it,
+    // and not rewritten as well.
+    let deletes = std::iter::once(json!({"deletes": ["s4", "s5"]}));
+    written(&config, &root, deletes).await;
+    let stderr = maintained(&config, "5").await;
+    for kind in ["tier", "merge"] {
+        let steps = format!("index_merge=done kind={kind} rows=4 ");
+        assert_eq!(stderr.matches(&steps).count(), 2, "{stderr}");
+    }
+    assert_eq!(segments(&config).await["fts_idx"], 3);
+    let tiered = scores(&config, &root, &queries).await;
+    maintained(&config, "64").await;
+    assert_eq!(segments(&config).await["fts_idx"], 1);
+    assert_eq!(scores(&config, &root, &queries).await, tiered);
+    assert_ne!(stale, tiered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A run that Lance packs by the rows that are left can read far more than a step: here two
+/// segments of four rows, of which one row each is left, before another run of two single rows.
+/// With the files priced by their bytes (`FYRR_TEST_TEXT_ROW_BYTES`, debug builds) that run
+/// waits, and the steps rewrite its stale segments first. The scores end as those of one merge.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn maintenance_rewrites_stale_text_before_a_run_whose_files_pass_a_step_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let single = |n: usize| {
+        let mut row = worded(n);
+        row.as_object_mut().unwrap().remove("word");
+        json!({ "upserts": [row] })
+    };
+    written(&config, &root, (0..16).map(single)).await;
+    maintained(&config, "4").await;
+    assert_eq!(segments(&config).await["fts_idx"], 4);
+    let gone = ["s0", "s1", "s2", "s4", "s5", "s6"];
+    written(&config, &root, std::iter::once(json!({ "deletes": gone }))).await;
+    written(&config, &root, (16..18).map(single)).await;
+    let indexes = lance::index::DatasetIndexExt::load_indices(&served(&config).await)
+        .await
+        .unwrap();
+    let text = indexes.iter().filter(|segment| segment.name == "fts_idx");
+    let files = text.map(|segment| segment.files.iter().flatten().map(|f| f.size_bytes).sum());
+    let largest: u64 = files.max().unwrap();
+    // A segment of four rows costs two of the three rows of a step, and the run of the first
+    // two about four, while it holds two rows that are left.
+    let row = (largest / 2).to_string();
+    let key = super::write_api::secret(super::write_api::READ_KEY);
+    let env = [
+        ("FYRR_TEST_STEP_ROWS", "3"),
+        ("FYRR_TEST_TEXT_ROW_BYTES", row.as_str()),
+        ("FYRR_TEST_READ_KEY", key.as_str()),
+    ];
+    let output = run_with(&config, &["writer", "maintain"], &env);
+    assert!(output.status.success(), "{}", report(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("index_merge=skipped"), "{stderr}");
+    // The other indexes merge all rows in one step, and the vector one copies.
+    let all = format!(
+        "rows={} ",
+        served(&config).await.count_rows(None).await.unwrap()
+    );
+    let mut steps = stderr.lines().filter(|line| {
+        line.contains("index_merge=done") && !line.contains("kind=copy") && !line.contains(&all)
+    });
+    assert!(steps.next().unwrap().contains(" rows=1 "), "{stderr}");
+    assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+    let tiered = scores(&config, &root, &worded_queries()[..3]).await;
+    maintained(&config, "64").await;
+    assert_eq!(segments(&config).await["fts_idx"], 1);
+    assert_eq!(scores(&config, &root, &worded_queries()[..3]).await, tiered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A writer killed in the second of two tiers, before each write of it: the first one stands and
+/// is served, and the next process, which takes the lease over, merges the rest. Documents and
+/// scores stay the same throughout.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn maintenance_killed_between_two_tiers_of_text_converges_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let mut rows = 0;
+    for boundary in [
+        "_tokens.lance",
+        "/_versions/",
+        "/publications/",
+        "/head.json",
+    ] {
+        let full = rows / 3;
+        let single = |n: usize| {
+            let mut row = worded(n);
+            row.as_object_mut().unwrap().remove("word");
+            json!({ "upserts": [row] })
+        };
+        written(&config, &root, (rows..rows + 6).map(single)).await;
+        rows += 6;
+        let queries = &worded_queries()[1..2];
+        let before = scores(&config, &root, queries).await;
+        assert_eq!(segments(&config).await["fts_idx"], full + 6);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let resume = Arc::new(AtomicBool::new(false));
+        let (observed, release) = (fired.clone(), resume.clone());
+        let tiers = std::sync::atomic::AtomicUsize::new(0);
+        let published = std::sync::atomic::AtomicU64::new(0);
+        let hook: corrections::BoundaryHook = Arc::new(move |request, body, response| {
+            if response || !request.starts_with("PUT ") {
+                return false;
+            }
+            // A publication, and no renewal of the lease.
+            let head = request.contains("/head.json").then(|| {
+                let head: Value = serde_json::from_slice(body).unwrap_or_default();
+                head["content"]["sequence"].as_u64().unwrap_or_default()
+            });
+            let advances = head
+                .is_none_or(|sequence| published.fetch_max(sequence, Ordering::SeqCst) < sequence);
+            // Each tier writes the words of its one partition.
+            let text = request.contains("_tokens.lance");
+            let second =
+                tiers.fetch_add(usize::from(text), Ordering::SeqCst) + usize::from(text) >= 2;
+            let selected = second
+                && advances
+                && request.contains(boundary)
+                && !observed.swap(true, Ordering::SeqCst);
+            while selected && !release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            selected
+        });
+        let (endpoint, mut guard) = corrections::proxy_at_boundary(
+            std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            hook,
+        );
+        guard.resume = resume.clone();
+        let mut maintain = host_command(&proxied(&config, &endpoint));
+        maintain
+            .args(["writer", "maintain"])
+            .env("FYRR_TEST_STEP_ROWS", "3")
+            .env(
+                "FYRR_TEST_READ_KEY",
+                super::write_api::secret(super::write_api::READ_KEY),
+            );
+        let mut process = coordination::CommitProcess::from_command(maintain, resume.clone());
+        let began = Instant::now();
+        while !fired.load(Ordering::SeqCst) {
+            assert!(
+                began.elapsed() < Duration::from_secs(90)
+                    && process.child().try_wait().unwrap().is_none(),
+                "boundary {boundary} was not reached"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        process.child().kill().unwrap();
+        let output = process.finish();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches("kind=tier rows=3 ").count(), 1, "{stderr}");
+        resume.store(true, Ordering::SeqCst);
+        drop(guard);
+        assert_eq!(segments(&config).await["fts_idx"], full + 4, "{boundary}");
+        assert_eq!(scores(&config, &root, queries).await, before, "{boundary}");
+        let lease = publication(&config).await.0.lease.unwrap();
+        let remaining = (lease.expires_at - fyrr_core::clock::now())
+            .to_std()
+            .unwrap_or_default();
+        fyrr_core::clock::advance(remaining + Duration::from_millis(50)).unwrap();
+        let stderr = maintained(&config, "3").await;
+        assert!(!stderr.contains("kind=tier"), "{boundary}: {stderr}");
+        assert_eq!(segments(&config).await["fts_idx"], full + 2, "{boundary}");
+        assert_eq!(scores(&config, &root, queries).await, before, "{boundary}");
+    }
+    let dataset = served(&config).await;
+    for n in 0..rows {
+        let one = dataset.count_rows(Some(format!("root_id = 's{n}'"))).await;
+        assert_eq!(one.unwrap(), 1, "s{n}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A writer killed before each write of a step that joins many fragments, its rewrite, its
 /// index segments, its manifest and its head, and between the two groups of a step that
 /// rewrites two fragments with deletions: the served version stays, the next run recovers
