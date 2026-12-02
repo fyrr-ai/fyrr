@@ -11,8 +11,10 @@ use fyrr_reader::storage::{StorageError, namespace_store};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// The time of the last renewal is the runtime's, which a test can pause.
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 /// Stop between renewals, never by cancelling a conditional write whose
 /// response may be lost after the store has already committed it.

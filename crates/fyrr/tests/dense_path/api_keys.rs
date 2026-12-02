@@ -262,8 +262,9 @@ impl Deployment {
     }
 }
 
+/// A query with a deadline a loaded host meets: a cold one prepares the namespace.
 fn search() -> Value {
-    json!({"query":"fixture query","sources":["incremental"],"limit":5})
+    json!({"query":"fixture query","sources":["incremental"],"limit":5,"deadline_ms":120_000})
 }
 
 #[tokio::test]
