@@ -452,9 +452,10 @@ edits: `retreival` finds `retrieval` at 2 and under `"auto"`, not at 1.
   scored as a word of its own, so a rare misspelling in a document can outrank a
   common word that the query spells right. A word near two terms counts for each,
   and a repeated term counts again, as in Lance's own fuzzy match.
-- With an analyzer that has a `language`, a word whose stem that stemmer would
-  shorten again (about 2 % of the words) is not a nearby word and takes none of
-  the 50 places.
+- A word the analyzer would change again is not a nearby word and takes none of
+  the 50 places: with a `language`, a stem that stemmer would shorten again (about
+  2 % of the words); with `ascii_folding` or the `icu` tokenizer, a word of a few
+  rare characters, such as `ℂ` or `⑴`.
 - A query may hold at most 32 terms that take edits, a repeated one each time,
   counted over all `query_attributes`.
 

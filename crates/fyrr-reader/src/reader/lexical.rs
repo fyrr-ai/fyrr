@@ -156,9 +156,11 @@ fn spelling(tokenizer: &mut dyn LanceTokenizer, word: &str) -> Result<Option<Str
 /// which scores each term by the sum of the scores of its words. The session of the
 /// dataset holds the index open, and the search of the words reads the same of it.
 ///
-/// shortcut: a match query reduces its text by the analyzer, so a stem that the stemmer
-/// of a language would reduce again is no near word (2 % of the stems of a vocabulary);
-/// pass the words as they are when Lance takes a query of terms.
+/// shortcut: a match query reduces its text by the analyzer, so a word the analyzer
+/// would change again is no near word: a stem that the stemmer of a language would
+/// reduce again (2 % of the stems of a vocabulary), or, with ASCII folding or the
+/// `icu` tokenizer, a word of a few rare characters; pass the words as they are when
+/// Lance takes a query of terms.
 async fn near_words(
     dataset: &Dataset,
     attribute: &str,

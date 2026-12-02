@@ -127,7 +127,7 @@ A query with [`query_fuzziness`](http-api.md#matching-tokens) scores each nearby
 the same statistics, and its nearby words are those of the whole index. Where more than
 50 words that the query can ask for are near a term, a word that only unreadable
 records hold can take one of the 50 places, and so decide whether another nearby word
-is found; a word the stemmer would shorten again takes none. The mask still
+is found; a word the analyzer would change again takes none. The mask still
 applies to every nearby word: a record the subject cannot read is no candidate.
 
 The time of a request depends on unreadable records too. The permissions and a `filter`
