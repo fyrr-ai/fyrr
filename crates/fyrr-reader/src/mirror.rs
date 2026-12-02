@@ -48,9 +48,6 @@ pub struct MirrorStore {
     manifest_sizes: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     /// Digests the pinned manifests state, `sha256:<hex>`, by blob name.
     manifest_digests: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
-    /// Complete files whose download did not have the recorded digest. They are
-    /// read whole again, never in pages, until a download has it.
-    refused: Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
     /// The digests the bound publication records, by path relative to the dataset root.
     digests: Option<Arc<std::collections::HashMap<String, String>>>,
     /// Pages of `data/` and `_indices/` files verified in this process, by blob path.
@@ -514,7 +511,6 @@ impl MirrorStore {
             dataset_cache_key: Arc::default(),
             manifest_sizes: Arc::default(),
             manifest_digests: Arc::default(),
-            refused: Arc::default(),
             digests: None,
             verified_pages: Arc::default(),
             publication: None,
@@ -736,10 +732,6 @@ impl MirrorStore {
         }
         crate::sync::lock(&self.manifest_sizes).retain(|name, _| allowed.contains(name));
         crate::sync::lock(&self.manifest_digests).retain(|name, _| allowed.contains(name));
-        crate::sync::lock(&self.refused).retain(|blob| {
-            blob.file_name()
-                .is_some_and(|name| allowed.contains(name.to_string_lossy().as_ref()))
-        });
         crate::sync::lock(&self.verified_pages).retain(|blob, _| {
             blob.file_name()
                 .is_some_and(|name| allowed.contains(name.to_string_lossy().as_ref()))
@@ -753,6 +745,11 @@ impl MirrorStore {
                 && !allowed.contains(&format!("{}.blob", &name[..64]))
             {
                 expired_pages.insert(entry.path().with_extension("blob"));
+            }
+            if Self::cache_name(&name, ".refused")
+                && !allowed.contains(&format!("{}.blob", &name[..64]))
+            {
+                Self::remove_partial(&entry.path())?;
             }
             // A per-object lock protects active downloads outside the global lock.
             if Self::cache_name(&name, ".partial") {

@@ -502,8 +502,8 @@ async fn a_whole_fill_refuses_bytes_the_writer_did_not_record() {
 }
 
 /// A file whose download did not have the recorded digest is not read in
-/// pages afterwards: each read downloads it whole again and is refused until
-/// the recorded bytes are back.
+/// pages afterwards, by this reader or another one of the same mirror: each
+/// read downloads it whole again and is refused until the recorded bytes are back.
 #[tokio::test]
 async fn a_refused_file_is_not_read_in_pages() {
     let directory = temporary_directory("refused-pages");
@@ -516,24 +516,36 @@ async fn a_refused_file_is_not_read_in_pages() {
     source.put(&path, evil.into()).await.unwrap();
     let files = vec![file_ref("_indices/u/index.idx", &good)];
     let _lease = mirror.pin(&files).await.unwrap();
+    let store = mirror.wrap("s3$bucket", source.clone());
+    // Pages kept before the refusal are dropped with it.
+    store.get_range(&path, 0..4096).await.unwrap();
     assert_eq!(
         mirror.prewarm_if_room(source.clone(), &files).await,
         Err(StorageUnavailable)
     );
-    let store = mirror.wrap("s3$bucket", source.clone());
-    assert!(store.get_range(&path, 0..4096).await.is_err());
+    let other = bound_mirror(&directory, 10 * PAGED_SIZE as u64);
+    let _other_lease = other.pin(&files).await.unwrap();
+    let other_store = other.wrap("s3$bucket", source.clone());
+    for store in [&store, &other_store] {
+        assert!(store.get_range(&path, 0..4096).await.is_err());
+        assert!(store.get_range(&path, 49_000..51_000).await.is_err());
+    }
     source.put(&path, good.clone().into()).await.unwrap();
     assert_eq!(
-        store.get_range(&path, 0..4096).await.unwrap().to_vec(),
+        other_store
+            .get_range(&path, 0..4096)
+            .await
+            .unwrap()
+            .to_vec(),
         good[..4096]
     );
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// A pinned file that a full mirror cannot keep is served from memory only
-/// with the recorded bytes.
+/// A pinned file that a full mirror cannot keep is never served unchecked: a
+/// read fails, and warming reports the mirror full.
 #[tokio::test]
-async fn a_full_mirror_serves_a_pinned_file_only_with_its_recorded_bytes() {
+async fn a_full_mirror_serves_no_pinned_file_it_cannot_check() {
     let directory = temporary_directory("full-unverified");
     let mirror = bound_mirror(&directory, 150);
     let source = Arc::new(object_store::memory::InMemory::new());
@@ -542,21 +554,48 @@ async fn a_full_mirror_serves_a_pinned_file_only_with_its_recorded_bytes() {
         Path::from("dataset.lance/_deletions/b.arrow"),
     );
     source.put(&kept, vec![1; 100].into()).await.unwrap();
-    source.put(&other, vec![3; 100].into()).await.unwrap();
-    let _lease = mirror
-        .pin(&[
-            file_ref("_deletions/a.arrow", &[1; 100]),
-            file_ref("_deletions/b.arrow", &[2; 100]),
-        ])
-        .await
-        .unwrap();
+    source.put(&other, vec![2; 100].into()).await.unwrap();
+    let files = vec![
+        file_ref("_deletions/a.arrow", &[1; 100]),
+        file_ref("_deletions/b.arrow", &[2; 100]),
+    ];
+    let _lease = mirror.pin(&files).await.unwrap();
     let store = mirror.wrap("s3$bucket", source.clone());
     store.get(&kept).await.unwrap().bytes().await.unwrap();
-    assert!(store.get(&other).await.is_err(), "unverified bytes served");
-    source.put(&other, vec![2; 100].into()).await.unwrap();
+    assert!(store.get(&other).await.is_err(), "unchecked bytes served");
     assert_eq!(
-        store.get_range(&other, 10..20).await.unwrap().to_vec(),
-        [2; 10]
+        mirror.prewarm(source, &files[1..]).await,
+        Err(MirrorCapacityExhausted)
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// An object of another size than the pinned manifest records is refused,
+/// also one that has grown past the mirror, and never read past the mirror.
+#[tokio::test]
+async fn an_object_of_another_size_is_refused_however_large() {
+    let directory = temporary_directory("other-size");
+    let mirror = bound_mirror(&directory, 256);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/_deletions/a.arrow");
+    let files = vec![file_ref("_deletions/a.arrow", &[1; 100])];
+    let _lease = mirror.pin(&files).await.unwrap();
+    let store = mirror.wrap("s3$bucket", source.clone());
+    for bytes in [vec![2; 100], vec![1; 300], vec![2; 100]] {
+        source.put(&path, bytes.clone().into()).await.unwrap();
+        assert!(store.get(&path).await.is_err(), "{} bytes", bytes.len());
+    }
+    source.put(&path, vec![1; 100].into()).await.unwrap();
+    assert_eq!(
+        store
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec(),
+        vec![1; 100]
     );
     std::fs::remove_dir_all(directory).unwrap();
 }

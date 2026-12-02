@@ -148,7 +148,7 @@ impl MirrorStore {
         }
     }
     /// An offset or length within one response or page.
-    pub(super) fn local(value: u64) -> Result<usize> {
+    fn local(value: u64) -> Result<usize> {
         usize::try_from(value).map_err(|_| Self::failure())
     }
     fn page_len(size: u64, page: u64) -> u64 {

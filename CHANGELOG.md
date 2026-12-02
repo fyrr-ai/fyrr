@@ -25,11 +25,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The content manifest records the SHA-256 of each file as its writer wrote it
   (`files[].digest`), and a reader keeps no complete copy of a file whose bytes differ:
   warming and the read that downloads it fail with `storage_unavailable`, and the reader
-  does not report `warm_ready` for that publication, nor reads the file in pages
-  afterwards. Pages read before the whole file is first downloaded are checked against no
-  recorded digest. `writer namespace copy` refuses a source file whose bytes are not those
-  the source records (`copy_incomplete`), and `writer restore` takes the restored files
-  back with the digests recorded for them. The writer takes each digest from
+  does not report `warm_ready` for that publication; no reader of that mirror reads the
+  file in pages afterwards. Pages read before the whole file is first downloaded are
+  checked against no recorded digest. An object of another size than recorded is refused,
+  also one larger than the mirror, and a pinned file the mirror has no room for is not read
+  past it. `writer namespace copy` refuses a copied file whose bytes are not those the
+  source records (`copy_incomplete`), and `writer restore` refuses a file it takes back that
+  is gone or changed (`restore_horizon_expired`) and keeps the digests the restored
+  publication records. The writer takes each digest from
   the bytes on their way to storage (or from the worker that prepared a fragment), so a
   publication reads back nothing it wrote, and asks for no size of a new data, manifest
   or transaction file (3 `HEAD`s less a commit). A prepared envelope's fragment files carry

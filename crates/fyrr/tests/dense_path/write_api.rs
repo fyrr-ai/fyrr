@@ -2521,23 +2521,54 @@ async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A restore takes the files of the older publication back with the digests
-/// their writer recorded, not with what their bytes are now: a file damaged
-/// since then is refused by readers.
+/// A restore refuses a file of the restored publication that is gone or has
+/// other bytes than it records, before it writes anything: the head stays.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
-async fn identity_write_api_restore_keeps_the_recorded_digests_on_storage() {
+async fn identity_write_api_restore_refuses_a_file_that_cannot_come_back_on_storage() {
+    restore_refuses_a_file_that_cannot_come_back(Backend::Local).await;
+}
+
+/// On S3, where nothing else notices a missing object, the file is gone.
+#[tokio::test]
+#[ignore = "real writer and S3; scripts/ci"]
+async fn restore_refuses_a_file_that_cannot_come_back_on_real_s3() {
+    restore_refuses_a_file_that_cannot_come_back(Backend::S3).await;
+}
+
+/// Writes one row, then replaces it, so that the first data file is only in
+/// the first publication. Returns the configuration, the writer, the first
+/// publication and the path of that file under the namespace.
+async fn replaced_first_file(
+    backend: Backend,
+) -> (
+    PathBuf,
+    FixtureRoot,
+    Writer,
+    ContentManifest,
+    fyrr_core::envelope::FileRef,
+) {
     use super::coordination::publication;
-    let (config, root, writer) = started("open = true").await;
-    let namespace = "dense-fixture";
+    let (config, root) = setup_sized(backend, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let writer = Writer::start(&config, &root, address).await;
     let row = |n: usize| json!({"id": format!("d{n}"), "text": format!("text {n}"), "vector": vector(n, 16)});
-    let post = async |body: &Value| writer.post(ADMIN_KEY, namespace, body).await;
+    let post = async |body: &Value| writer.post(ADMIN_KEY, "dense-fixture", body).await;
     let settings = json!({"embedding": {"dimensions": 16}});
-    let first = json!({"settings": settings, "upserts": [row(0)]});
-    assert_eq!(post(&first).await.0, 200);
+    assert_eq!(
+        post(&json!({"settings": settings, "upserts": [row(0)]}))
+            .await
+            .0,
+        200
+    );
     let before = publication(&config).await.1;
-    let replace = json!({"upserts": [row(1)], "deletes": ["d0"]});
-    assert_eq!(post(&replace).await.0, 200);
+    assert_eq!(
+        post(&json!({"upserts": [row(1)], "deletes": ["d0"]}))
+            .await
+            .0,
+        200
+    );
     let current = publication(&config).await.1;
     let gone = before
         .files
@@ -2547,23 +2578,100 @@ async fn identity_write_api_restore_keeps_the_recorded_digests_on_storage() {
         })
         .expect("the first data file is not in the current version")
         .clone();
-    let file = storage(&config).join("dataset.lance").join(&gone.path);
-    let mut bytes = std::fs::read(&file).unwrap();
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 0xff;
-    std::fs::write(&file, &bytes).unwrap();
+    (config, root, writer, before, gone)
+}
+
+async fn restore_refuses_a_file_that_cannot_come_back(backend: Backend) {
+    use super::coordination::publication;
+    let (config, root, writer, before, gone) = replaced_first_file(backend).await;
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let path = object_store::path::Path::from(format!("{namespace}/dataset.lance/{}", gone.path));
+    if backend == Backend::S3 {
+        store.delete(&path).await.unwrap();
+    } else {
+        let mut bytes = store
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        store.put(&path, bytes.into()).await.unwrap();
+    }
+    let sequence = publication(&config).await.0.content.unwrap().sequence;
+    let refused = loop {
+        let output = run(&config, &["writer", "restore", &before.publication_id]);
+        if !String::from_utf8_lossy(&output.stderr).contains("committer_busy") {
+            break output;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert!(
+        !refused.status.success() && report(&refused).contains("restore_horizon_expired"),
+        "{}",
+        report(&refused)
+    );
+    let head = publication(&config).await.0;
+    assert_eq!(head.content.unwrap().sequence, sequence, "the head stays");
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A restore takes back every file of the restored publication with the
+/// digest that publication records, also where a later one records another
+/// at the same path.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_restore_takes_the_restored_digests_on_storage() {
+    use super::coordination::publication;
+    let (config, root, writer) = started("open = true").await;
+    let row = |n: usize| json!({"id": format!("d{n}"), "text": format!("text {n}"), "vector": vector(n, 16)});
+    let post = async |body: &Value| writer.post(ADMIN_KEY, "dense-fixture", body).await;
+    let settings = json!({"embedding": {"dimensions": 16}});
+    assert_eq!(
+        post(&json!({"settings": settings, "upserts": [row(0)]}))
+            .await
+            .0,
+        200
+    );
+    let before = publication(&config).await.1;
+    assert_eq!(post(&json!({"upserts": [row(1)]})).await.0, 200);
+    // The served publication records another digest for a file of the first.
+    let (head, _) = publication(&config).await;
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let served =
+        object_store::path::Path::from(format!("{namespace}/{}", head.content.unwrap().manifest));
+    let mut manifest: Value =
+        serde_json::from_slice(&store.get(&served).await.unwrap().bytes().await.unwrap()).unwrap();
+    let shared = before
+        .files
+        .iter()
+        .find(|f| f.path.starts_with("data/"))
+        .unwrap();
+    for file in manifest["files"].as_array_mut().unwrap() {
+        if file["path"] == shared.path.as_str() {
+            file["digest"] = format!("sha256:{}", "0".repeat(64)).into();
+        }
+    }
+    store
+        .put(&served, serde_json::to_vec(&manifest).unwrap().into())
+        .await
+        .unwrap();
 
     run_when_free(&config, &["writer", "restore", &before.publication_id]).await;
     let restored = publication(&config).await.1;
-    let entry = restored.files.iter().find(|f| f.path == gone.path).unwrap();
-    assert_eq!(entry.digest, gone.digest);
+    let entry = restored
+        .files
+        .iter()
+        .find(|f| f.path == shared.path)
+        .unwrap();
+    assert_eq!(entry.digest, shared.digest);
     drop(writer);
-    let prewarm = run(&config, &["reader", "prewarm"]);
-    assert!(
-        !prewarm.status.success() && report(&prewarm).contains("storage_unavailable"),
-        "{}",
-        report(&prewarm)
-    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

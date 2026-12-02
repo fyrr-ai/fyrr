@@ -450,16 +450,19 @@ async fn file_inventory(
     let mut unknown = Vec::new();
     for path in new_paths {
         let written = fyrr_reader::storage::written::take(&format!("{lance_root}/{path}"));
-        // A file another publication recorded keeps its digest: a copy of other
-        // bytes is refused, and one copied server-side or not copied at all (a
-        // restore) is not read again.
+        // A file another publication records (a copy's source, a restore's
+        // target) must have the bytes it records: as written here, or else read
+        // back below. Other bytes are refused.
         if let Some(file) = known.get(path.as_str()) {
-            if written
-                .is_some_and(|(size, digest)| (size, &digest) != (file.size_bytes, &file.digest))
-            {
-                return Err(WriterError::CopyIncomplete);
+            match written {
+                Some(written) if written != (file.size_bytes, file.digest.clone()) => {
+                    return Err(WriterError::CopyIncomplete);
+                }
+                Some(written) => {
+                    inventory.insert(path, written);
+                }
+                None => unknown.push(path),
             }
-            inventory.insert(path, (file.size_bytes, file.digest.clone()));
             continue;
         }
         match written.or_else(|| {
@@ -474,9 +477,8 @@ async fn file_inventory(
         }
     }
     // Only a file that neither knows is read back: one an earlier process
-    // wrote before it stopped (a recovered commit), or one Lance wrote through
-    // a store this process does not record (`namespace copy` into a fresh
-    // namespace records its own).
+    // wrote before it stopped (a recovered commit), one Lance copied on the
+    // server side, or one a restore takes back.
     let native_root = &dataset_root;
     for (path, read) in crate::io::bounded(unknown, |path| async move {
         let read = fyrr_reader::storage::written::read(
@@ -489,9 +491,22 @@ async fn file_inventory(
     })
     .await?
     {
+        if known
+            .get(path.as_str())
+            .is_some_and(|file| (file.size_bytes, &file.digest) != (read.0, &read.1))
+        {
+            return Err(WriterError::CopyIncomplete);
+        }
         inventory.insert(path, read);
     }
     inventory.retain(|path, _| published(path));
+    // Every file the other publication lists keeps the digest it records there,
+    // also one this publication had before under another.
+    for (path, entry) in inventory.iter_mut() {
+        if let Some(file) = known.get(path.as_str()) {
+            *entry = (file.size_bytes, file.digest.clone());
+        }
+    }
     let files = inventory
         .into_iter()
         .map(|(path, (size_bytes, digest))| FileRef {

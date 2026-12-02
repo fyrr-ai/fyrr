@@ -240,9 +240,11 @@
     "backend": "s3",
     "cases": {
       "full:fyrr:test:integration/dense_path::dense_path_and_namespace_contracts_on_real_s3": {"tier": "full", "seconds": 33.538},
+      "full:fyrr:test:integration/dense_path::namespace_copy::a_copy_refuses_a_source_file_the_writer_did_not_write_on_real_s3": {"tier": "full", "seconds": 10.0},
       "full:fyrr:test:integration/dense_path::namespace_copy::overlapping_destinations_are_refused_on_real_s3": {"tier": "full", "seconds": 10.0},
       "full:fyrr:test:integration/dense_path::namespace_delete::delete_rejects_publication_after_verification_on_real_s3": {"tier": "full", "seconds": 10.0},
       "full:fyrr:test:integration/dense_path::write_api::http_delete_needs_a_store_with_conditional_delete_on_real_s3": {"tier": "full", "seconds": 10.0},
+      "full:fyrr:test:integration/dense_path::write_api::restore_refuses_a_file_that_cannot_come_back_on_real_s3": {"tier": "full", "seconds": 10.0},
       "full:fyrr:test:integration/dense_path::write_api::rows_that_are_not_read_for_a_moment_are_read_again_on_real_s3": {"tier": "full", "seconds": 10.0}
     }
   },
