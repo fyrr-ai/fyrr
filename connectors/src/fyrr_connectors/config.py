@@ -6,13 +6,14 @@ value when needed; generated schemas mark these fields with x-fyrr-secret.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import inspect
 import os
 import re
 import types
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import (
     Any,
     ClassVar,
@@ -111,7 +112,11 @@ class _Field:
     name: str
     annotation: Any
     required: bool
-    default: Any
+    #: Makes an omitted field's value: the dataclass factory, called for each parse.
+    make_default: Callable[[], Any]
+    #: The default the schema advertises, as JSON made once at class definition, so a factory
+    #: with state cannot change the provider's metadata between calls.
+    advertised: Any
     constraints: Mapping[str, Any]
 
 
@@ -136,15 +141,19 @@ class ConfigModel:
                 field.default is not dataclasses.MISSING
                 or field.default_factory is not dataclasses.MISSING
             )
-            default = field.default
-            if field.default_factory is not dataclasses.MISSING:
-                default = field.default_factory()
+            make_default = field.default_factory
+            if make_default is dataclasses.MISSING:
+                make_default = lambda value=field.default: value  # noqa: E731
+            advertised = None
+            if has_default and not _is_secret(hints[field.name]):
+                advertised = _json_default(make_default())
             fields.append(
                 _Field(
                     field.name,
                     hints[field.name],
                     not has_default,
-                    default,
+                    make_default,
+                    advertised,
                     field.metadata.get("fyrr", {}),
                 )
             )
@@ -162,8 +171,8 @@ class ConfigModel:
             schema.update(field.constraints)
             if field.required:
                 required.append(field.name)
-            elif field.default is not None and not _is_secret(field.annotation):
-                schema["default"] = _json_default(field.default)
+            elif field.advertised is not None:
+                schema["default"] = copy.deepcopy(field.advertised)
             properties[field.name] = schema
         result: dict[str, Any] = {"type": "object"}
         if cls.__doc__ and cls.__doc__ is not ConfigModel.__doc__:
@@ -192,7 +201,7 @@ class ConfigModel:
             if field.name not in data:
                 if field.required:
                     raise ConfigError(at, "missing field")
-                values[field.name] = field.default
+                values[field.name] = field.make_default()
                 continue
             values[field.name] = _convert(field.annotation, data[field.name], at, field.constraints)
         return cls(**values)

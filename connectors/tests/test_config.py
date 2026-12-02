@@ -93,3 +93,57 @@ def test_unsupported_field_types_fail_at_class_definition() -> None:
 
         class Broken(ConfigModel):
             mapping: dict[str, str]
+
+
+def test_omitted_defaults_are_fresh_for_each_parse_and_schema() -> None:
+    from fyrr_connectors import ConfigModel, setting
+    from fyrr_connectors.local_files import LocalFilesScope
+
+    first = LocalFilesScope.parse({"paths": ["/srv/a"]})
+    schema = LocalFilesScope.json_schema()
+    first.include.append("*.secret")
+    second = LocalFilesScope.parse({"paths": ["/srv/b"]})
+    assert second.include == ["**/*"] and second.include is not first.include
+    assert LocalFilesScope.json_schema() == schema
+    assert schema["properties"]["include"]["default"] == ["**/*"]
+    # An explicit value is still converted to a tuple.
+    assert LocalFilesScope.parse({"paths": ["/srv"], "include": ["*.md"]}).include == ("*.md",)
+
+    class Inner(ConfigModel):
+        tags: list[str] = setting(description="Tags", default_factory=lambda: ["a"])
+
+    class Outer(ConfigModel):
+        inner: Inner = setting(description="Inner", default_factory=Inner)
+        rows: list[Inner] = setting(description="Rows", default_factory=lambda: [Inner()])
+
+    schema = Outer.json_schema()
+    one = Outer.parse({})
+    one.inner.tags.append("b")
+    one.rows.append(Inner())
+    one.rows[0].tags.append("c")
+    two = Outer.parse({})
+    assert two.inner.tags == ["a"] and two.rows == [Inner(tags=["a"])]
+    assert two.inner is not one.inner and two.rows[0] is not one.rows[0]
+    assert Outer.json_schema() == schema
+    assert schema["properties"]["inner"]["default"] == {"tags": ["a"]}
+    assert schema["properties"]["rows"]["default"] == [{"tags": ["a"]}]
+
+    # A caller that changes a returned schema changes neither the next schema nor a parse.
+    changed = LocalFilesScope.json_schema()
+    changed["properties"]["include"]["default"].append("*.secret")
+    assert LocalFilesScope.json_schema()["properties"]["include"]["default"] == ["**/*"]
+    assert LocalFilesScope.parse({"paths": ["/srv"]}).include == ["**/*"]
+
+
+def test_a_default_factory_with_state_advertises_one_default() -> None:
+    from fyrr_connectors import ConfigModel, setting
+
+    made = iter(range(1, 100))
+
+    class Counted(ConfigModel):
+        include: list[str] = setting(
+            description="Include", default_factory=lambda: [f"pattern-{next(made)}"]
+        )
+
+    assert Counted.json_schema() == Counted.json_schema()
+    assert Counted.json_schema()["properties"]["include"]["default"] == ["pattern-1"]
