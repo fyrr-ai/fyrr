@@ -100,19 +100,25 @@ fn main() -> ExitCode {
     }
 }
 
-/// Sets what the reader's Lance reads from the environment.
+/// Sets what the reader's Lance reads from the environment, once per process,
+/// unless the operator set it.
+///
+/// Up to this percentage of a full-text partition's documents Lance looks at
+/// every admitted one ("flat") and not at the postings of the query's terms.
+/// Its default of 10 is far above the point where the two cost the same for a
+/// mask whose rows lie scattered. At most 5 % keeps the default's plan: there
+/// the postings cost more when the terms are common outside the mask.
 ///
 /// Call it before the first Tokio runtime, Lance call or other thread of the
 /// process.
 #[allow(unsafe_code)]
 fn apply_reader_environment() {
-    if let Some((name, value)) =
-        fyrr_reader::lance_env::setting(|name| std::env::var_os(name).is_some())
-    {
+    const FLAT_SEARCH: &str = "LANCE_FLAT_SEARCH_PERCENT_THRESHOLD";
+    if std::env::var_os(FLAT_SEARCH).is_none() {
         // SAFETY: the process is still single-threaded here (`main` calls this
         // before any runtime or worker thread starts), so no other thread
         // can read the environment concurrently.
-        unsafe { std::env::set_var(name, value) };
+        unsafe { std::env::set_var(FLAT_SEARCH, "5") };
     }
 }
 

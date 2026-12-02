@@ -39,16 +39,6 @@ pub(crate) fn rows_filter(source: &str) -> String {
     )
 }
 
-fn cursor_path(
-    root: &object_store::path::Path,
-    source: &str,
-    kind: SyncKind,
-) -> object_store::path::Path {
-    root.clone()
-        .join("cursors")
-        .join(format!("{source}-{}.json", kind.as_str()))
-}
-
 /// What the namespace holds of a source.
 struct Holdings {
     rows: usize,
@@ -87,7 +77,7 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
     }
     let mut cursors = Vec::new();
     for kind in KINDS {
-        let path = cursor_path(&root, source, kind);
+        let path = crate::sync_lease::cursor_path(&root, source, kind);
         match store.head(&path).await {
             Ok(_) => cursors.push(path),
             Err(object_store::Error::NotFound { .. }) => {}
@@ -214,10 +204,7 @@ pub async fn purge(config: &Config, source: &str, confirm: bool) -> Result<serde
                 let lease = &lease;
                 async move {
                     lease.head().await?;
-                    match store.delete(path).await {
-                        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-                        Err(_) => Err(WriterError::StorageUnavailable),
-                    }
+                    commit::remove(store, path).await
                 }
             })
             .await

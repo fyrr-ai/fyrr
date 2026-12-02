@@ -79,9 +79,7 @@ pub(crate) fn head_write_failed(stage: HeadWriteStage, error: &Error) {
 pub(crate) fn envelope_unreadable(path: &object_store::path::Path) {
     eprintln!(
         "telemetry envelope=unreadable id={}",
-        path.filename()
-            .and_then(|name| name.strip_suffix(".json"))
-            .unwrap_or("")
+        crate::commit::envelope_id_of(path).unwrap_or("")
     );
 }
 

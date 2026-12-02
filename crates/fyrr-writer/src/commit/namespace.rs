@@ -665,7 +665,7 @@ async fn purge(
     }
 }
 
-pub(super) async fn remove(store: &dyn ObjectStore, path: &Path) -> Result<()> {
+pub(crate) async fn remove(store: &dyn ObjectStore, path: &Path) -> Result<()> {
     match store.delete(path).await {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
         Err(_) => Err(WriterError::StorageUnavailable),

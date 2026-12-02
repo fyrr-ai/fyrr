@@ -369,17 +369,12 @@ pub async fn verified_staged(
         let Some(document) = documents.get(root) else {
             return Err(WriterError::ChangedRowsInvalid);
         };
-        let values = staged
-            .column_by_name("vector")
-            .and_then(|a| a.as_any().downcast_ref::<FixedSizeListArray>())
-            .ok_or(WriterError::ChangedRowsInvalid)?
-            .value(row);
         if strings(&staged, "source_id")?.value(row) != envelope.source_id
             || Some(strings(&staged, "source_revision")?.value(row))
                 != document.source_revision.as_deref()
             || document.intent != DocumentIntent::Replace
             || !keys.insert((root, strings(&staged, "record_id")?.value(row)))
-            || !valid_vector(values.as_ref(), config.embedding.dimensions)
+            || !valid_vector(&staged, row, config.embedding.dimensions)?
             || strings(&staged, "searchable_text")?.value(row).is_empty()
         {
             return Err(WriterError::ChangedRowsInvalid);
@@ -865,12 +860,7 @@ pub async fn verify_publication(
                     if !records.insert(record.to_owned()) {
                         return Err(WriterError::DuplicateChangedRows);
                     }
-                    let vector = batch
-                        .column_by_name("vector")
-                        .and_then(|a| a.as_any().downcast_ref::<FixedSizeListArray>())
-                        .ok_or(WriterError::ChangedRowsInvalid)?
-                        .value(row);
-                    if !valid_vector(vector.as_ref(), config.embedding.dimensions) {
+                    if !valid_vector(&batch, row, config.embedding.dimensions)? {
                         return Err(WriterError::ChangedRowsInvalid);
                     }
                     if seen.digest != digest {
@@ -945,14 +935,21 @@ pub async fn verify_publication(
     Ok(applied)
 }
 
-/// Whether a stored vector has the namespace's dimension, only finite
+/// Whether the stored vector of `row` has the namespace's dimension, only finite
 /// numbers (of one of the two element types) and a nonzero one.
-pub(crate) fn valid_vector(values: &dyn Array, dimensions: u32) -> bool {
-    fyrr_reader::embedding::stored_values(values).is_some_and(|values| {
-        values.len() == dimensions as usize
-            && values.iter().all(|v| v.is_finite())
-            && values.iter().any(|v| *v != 0.0)
-    })
+pub(crate) fn valid_vector(batch: &RecordBatch, row: usize, dimensions: u32) -> Result<bool> {
+    let values = batch
+        .column_by_name("vector")
+        .and_then(|a| a.as_any().downcast_ref::<FixedSizeListArray>())
+        .ok_or(WriterError::ChangedRowsInvalid)?
+        .value(row);
+    Ok(
+        fyrr_reader::embedding::stored_values(values.as_ref()).is_some_and(|values| {
+            values.len() == dimensions as usize
+                && values.iter().all(|v| v.is_finite())
+                && values.iter().any(|v| *v != 0.0)
+        }),
+    )
 }
 
 #[cfg(test)]
