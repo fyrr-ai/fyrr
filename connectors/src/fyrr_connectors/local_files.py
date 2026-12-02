@@ -47,14 +47,6 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                     root = str(relative) if len(scope.paths) == 1 else f"{index}/{relative}"
                     yield root, path
 
-    def _path(self, root: str) -> Path:
-        scope = self.context.scope
-        assert isinstance(scope, LocalFilesScope)
-        if len(scope.paths) == 1:
-            return Path(scope.paths[0]) / root
-        index, relative = root.split("/", 1)
-        return Path(scope.paths[int(index)]) / relative
-
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         changes: list[Upsert | Delete] = []
         width = min(256, self.context.limits.max_rows)
@@ -84,6 +76,9 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
             if len(changes) >= width:
                 yield batch()
 
+        # The IDs this walk found. Every other ID the revision view holds is
+        # deleted, whatever form the roots gave it when it was written.
+        found: set[str] = set()
         page: list[tuple[str, Path]] = []
         files = iter(self._files())
         while True:
@@ -101,8 +96,12 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                 else {}
             )
             for root, path in page:
+                found.add(root)
+                source_uri = path.absolute().as_uri()
                 fingerprint = hashlib.sha256()
-                for token in sorted(self.context.readers):
+                # The URI is part of the revision: a root that moves to
+                # another path under the same ID is republished.
+                for token in [*sorted(self.context.readers), source_uri]:
                     encoded = token.encode("utf-8")
                     fingerprint.update(len(encoded).to_bytes(8, "big"))
                     fingerprint.update(encoded)
@@ -135,9 +134,7 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                     Upsert(
                         root_id=root,
                         source_revision=revision,
-                        metadata=Metadata(
-                            source_uri=path.absolute().as_uri(), source_type="local-files"
-                        ),
+                        metadata=Metadata(source_uri=source_uri, source_type="local-files"),
                         sections=[Section(text=text)],
                         readers=self.context.readers,
                     )
@@ -145,7 +142,7 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
         if self.context.next_revisions:
             while revisions := self.context.next_revisions():
                 for root, _ in revisions:
-                    if self._path(root).exists():
+                    if root in found:
                         continue
                     if self.context.lookup_revisions is None:
                         raise ValueError("local_files_revision_view_unavailable")

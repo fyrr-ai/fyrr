@@ -613,3 +613,133 @@ async fn incremental_maintain_keeps_the_parts_of_an_unreadable_envelope_on_stora
     assert!(!reads(&fixture.worker));
     settled(&fixture.commit, &[]);
 }
+
+/// The `[[sources]]` entry of the local-files source `roots` over `paths`.
+fn roots_source(paths: &[&Path]) -> String {
+    let paths: Vec<String> = paths
+        .iter()
+        .map(|p| format!("\"{}\"", p.display()))
+        .collect();
+    format!(
+        "[[sources]]\nid = \"roots\"\ntype = \"local-files\"\npermissions = \"fixed\"\n\
+         readers = [\"grp:allow\"]\n[sources.scope]\npaths = [{}]\n",
+        paths.join(", ")
+    )
+}
+
+/// The published `(root ID, source URI)` of the source `roots`.
+async fn root_uris(config: &Path) -> Vec<(String, String)> {
+    let batch = source_rows(config, "roots").await;
+    let uris = batch
+        .column_by_name("source_uri")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let mut found: Vec<_> = roots(&batch)
+        .into_iter()
+        .enumerate()
+        .map(|(row, root)| (root, uris.value(row).to_owned()))
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Local files follow their configured roots (#600): adding a root moves the
+/// flat IDs to indexed ones, a reorder of equal files moves their URIs, and
+/// dropping a root back moves them to flat IDs, also over a delete still
+/// pending; a sync repeated before the commit changes nothing.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_local_files_follow_their_configured_roots_on_storage() {
+    let (worker, root) = setup_sized(Backend::selected(), 0);
+    let (a, b) = (root.join("roots-a"), root.join("roots-b"));
+    std::fs::create_dir_all(a.join("1")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    // Equal relative names and bytes in both roots, and a numeric directory
+    // whose flat ID reads like an indexed one.
+    for dir in [&a, &b] {
+        std::fs::write(dir.join("same.txt"), "fixture document 1").unwrap();
+    }
+    std::fs::write(a.join("1/deep.txt"), "fixture document 2").unwrap();
+    std::fs::write(b.join("only-b.txt"), "fixture document 3").unwrap();
+    let original = std::fs::read_to_string(&worker).unwrap();
+    std::fs::write(&worker, format!("{original}\n{}", roots_source(&[&a]))).unwrap();
+    command(&worker, &["writer", "namespace", "create"]);
+    let commit = committer_host(&worker, &root);
+    let mut current = roots_source(&[&a]);
+    let configure = |current: &mut String, paths: &[&Path]| {
+        let next = roots_source(paths);
+        for config in [&worker, &commit] {
+            let text = std::fs::read_to_string(config).unwrap();
+            std::fs::write(config, text.replace(current.as_str(), &next)).unwrap();
+        }
+        *current = next;
+    };
+    // As Python's `Path.as_uri`: every byte but `A-Za-z0-9_.-~/` is escaped.
+    let uri = |path: PathBuf| {
+        let escaped: String = path
+            .to_str()
+            .unwrap()
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' | b'/' => {
+                    char::from(byte).to_string()
+                }
+                _ => format!("%{byte:02X}"),
+            })
+            .collect();
+        format!("file://{escaped}")
+    };
+    let expect = |pairs: &[(&str, PathBuf)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(id, path)| ((*id).to_owned(), uri(path.clone())))
+            .collect()
+    };
+    let flat = expect(&[
+        ("1/deep.txt", a.join("1/deep.txt")),
+        ("same.txt", a.join("same.txt")),
+    ]);
+
+    worker_sync(&worker, &["roots", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(root_uris(&worker).await, flat);
+
+    configure(&mut current, &[&a, &b]);
+    worker_sync(&worker, &["roots", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(
+        root_uris(&worker).await,
+        expect(&[
+            ("0/1/deep.txt", a.join("1/deep.txt")),
+            ("0/same.txt", a.join("same.txt")),
+            ("1/only-b.txt", b.join("only-b.txt")),
+            ("1/same.txt", b.join("same.txt")),
+        ])
+    );
+
+    configure(&mut current, &[&b, &a]);
+    worker_sync(&worker, &["roots", "--kind", "content"]);
+    worker_sync(&worker, &["roots", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(
+        root_uris(&worker).await,
+        expect(&[
+            ("0/only-b.txt", b.join("only-b.txt")),
+            ("0/same.txt", b.join("same.txt")),
+            ("1/1/deep.txt", a.join("1/deep.txt")),
+            ("1/same.txt", a.join("same.txt")),
+        ])
+    );
+
+    // A delete still pending when the roots contract.
+    std::fs::remove_file(b.join("only-b.txt")).unwrap();
+    worker_sync(&worker, &["roots", "--kind", "content"]);
+    configure(&mut current, &[&a]);
+    worker_sync(&worker, &["roots", "--kind", "content"]);
+    worker_sync(&worker, &["roots", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(root_uris(&worker).await, flat);
+}

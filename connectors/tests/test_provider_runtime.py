@@ -275,7 +275,8 @@ def test_local_files_normalizes_controls_without_changing_raw_revision_identity(
     [change] = result.documents[0]["body"]["changes"]
     assert change["sections"][0]["text"] == "alpha beta gamma\tline\nnext\rline end"
     fingerprint = hashlib.sha256()
-    for token in sorted(readers):
+    # The readers and the source URI, length-prefixed, then the raw bytes.
+    for token in [*sorted(readers), path.absolute().as_uri()]:
         encoded = token.encode("utf-8")
         fingerprint.update(len(encoded).to_bytes(8, "big"))
         fingerprint.update(encoded)
