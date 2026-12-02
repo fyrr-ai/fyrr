@@ -708,9 +708,10 @@ fn writer_credentials(config: &Config, error: &mut impl FnMut(&str, String)) {
     }
 }
 
-/// The Arrow bytes of the largest row without its readers: a quarantine marker
-/// with every other field at its contract maximum takes 95,085.
-const FIXED_ROW_RESERVE: u64 = 96 * 1024;
+/// The Arrow bytes of a local-files quarantine marker without its readers, at
+/// most: with a root ID of 512 bytes and a source URI of 4,096 it takes 4,938
+/// (`connectors/tests/test_local_files.py` encodes it).
+const LOCAL_FILES_MARKER_BYTES: u64 = 5_120;
 
 fn sources(config: &Config, error: &mut impl FnMut(&str, String)) {
     let writer = &config.writer;
@@ -730,21 +731,22 @@ fn sources(config: &Config, error: &mut impl FnMut(&str, String)) {
                     );
                 } else if let Err(message) = check_readers("readers", &source.readers) {
                     error(&at("readers"), message);
-                } else {
-                    // Every row of a fixed connection holds its readers, a
-                    // quarantine marker too: they must leave room for the rest
-                    // of the largest row within one connector batch.
+                } else if source.provider == "local-files" {
+                    // Every local-files row holds the readers, a quarantine
+                    // marker too: they must leave room for the rest of the
+                    // marker within one connector batch. Other providers' rows
+                    // are not bounded here.
                     let bytes: u64 = source.readers.iter().map(|r| r.len() as u64 + 4).sum();
                     let room = writer
                         .envelope_max_bytes()
                         .as_u64()
-                        .saturating_sub(FIXED_ROW_RESERVE);
+                        .saturating_sub(LOCAL_FILES_MARKER_BYTES);
                     if bytes > room {
                         error(
                             &at("readers"),
                             format!(
                                 "take {bytes}B of every row, more than the {room}B a connector batch \
-                                 (writer.commit.group_max_bytes) leaves beside the other fields of a row"
+                                 (writer.commit.group_max_bytes) leaves beside a quarantine marker"
                             ),
                         );
                     }

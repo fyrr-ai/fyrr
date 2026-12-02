@@ -1,5 +1,6 @@
 """Local files whose configured roots change between syncs."""
 
+from dataclasses import replace
 from pathlib import Path
 
 from fyrr_connectors.arrow import rows_to_json
@@ -304,3 +305,31 @@ def test_a_file_whose_row_is_over_a_batch_is_quarantined(tmp_path: Path) -> None
     assert batch.changes.get_total_buffer_size() <= limits.max_bytes
     (change,) = rows_to_json(batch.changes)
     assert [section["text"] for section in change["sections"]] == ["\0"]
+
+
+def test_the_largest_marker_fits_the_bound_config_validation_reserves() -> None:
+    """Config validation leaves room in a batch for a local-files quarantine
+    marker beside the readers (`LOCAL_FILES_MARKER_BYTES`): the largest such
+    marker, with a root ID and a source URI at their contract maxima, fits it."""
+    import re
+
+    from fyrr_connectors.arrow import Metadata, Section, Upsert, document_changes
+    from fyrr_connectors.validate import MAX_ID_BYTES, MAX_URI_BYTES
+
+    rust = Path(__file__).parents[2] / "crates/fyrr-core/src/config/validation.rs"
+    (bound,) = re.findall(r"const LOCAL_FILES_MARKER_BYTES: u64 = ([0-9_]+);", rust.read_text())
+    marker = Upsert(
+        root_id="r" * MAX_ID_BYTES,
+        source_revision="f" * 64,
+        metadata=Metadata(
+            source_uri="file:///" + "d" * (MAX_URI_BYTES - 8), source_type="local-files"
+        ),
+        sections=[Section(text="\0")],
+        readers=(),
+    )
+    size = document_changes([marker]).get_total_buffer_size()
+    assert size == 4_938 and size <= int(bound.replace("_", ""))
+    # The readers add their bytes and a 4-byte offset each, as validation counts.
+    readers = ("grp:" + "x" * 596,) * 200
+    with_readers = document_changes([replace(marker, readers=readers)]).get_total_buffer_size()
+    assert with_readers - size == 200 * (600 + 4)
