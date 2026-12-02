@@ -24,20 +24,20 @@ def string(value):
 
 
 def attrs(node):
-    """A node's or mark's attributes: an object, or none."""
-    value = node.get("attrs")
-    if value is None:
+    """A node's or mark's attributes: an object, or absent. An explicit null is malformed."""
+    if "attrs" not in node:
         return {}
+    value = node["attrs"]
     if not isinstance(value, dict):
         raise ADFError()
     return value
 
 
 def marks(node):
-    """A text node's marks: a list of objects, each with a string type."""
-    value = node.get("marks")
-    if value is None:
+    """A text node's marks: a list of objects, each with a string type, or absent."""
+    if "marks" not in node:
         return []
+    value = node["marks"]
     if not isinstance(value, list) or not all(
         isinstance(mark, dict) and isinstance(mark.get("type"), str) for mark in value
     ):

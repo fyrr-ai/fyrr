@@ -168,8 +168,24 @@ def _paragraph(*nodes):
         {"type": "inlineCard", "attrs": ["https://example.invalid"]},
         {"type": "mention", "attrs": {"text": {"type": "doc", "version": 1}}},
         {"type": "text", "text": _paragraph({"type": "text", "text": "Nested."})},
+        {"type": "text", "text": "Marked.", "marks": None},
+        {"type": "text", "text": "Marked.", "marks": [{"type": "link", "attrs": None}]},
+        {"type": "inlineCard", "attrs": None},
+        {"type": "mention", "attrs": None},
     ],
-    ids=["marks", "mark", "mark-type", "mark-attrs", "card-attrs", "mention-text", "text-doc"],
+    ids=[
+        "marks",
+        "mark",
+        "mark-type",
+        "mark-attrs",
+        "card-attrs",
+        "mention-text",
+        "text-doc",
+        "marks-null",
+        "mark-attrs-null",
+        "card-attrs-null",
+        "mention-attrs-null",
+    ],
 )
 def test_jira_malformed_rich_text_quarantines_only_its_issue(jira, jira_index, node):
     jira.issue(101)
