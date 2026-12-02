@@ -893,6 +893,17 @@ test('the link checker resolves exported links with public URL semantics', () =>
     const errors = child.stderr.match(/^(?:error: )?\S+: (?:missing|malformed) .*$/gm)!.map(line => line.replace(/^error: /, ''));
     assert.deepEqual(errors.sort(), ['docs/guide.html: missing file ../../notes.txt', 'index.html: missing anchor #missing', 'index.html: missing anchor docs/guide#nope', 'index.html: missing file ../notes.txt', 'index.html: missing file /notes.txt']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+  // A clean export: trailing-slash links reach a sibling page, and strings the URL
+  // parser sends to another host are external, not local links.
+  const clean = mkdtempSync(join(tmpdir(), 'fyrr-site-links-'));
+  try {
+    mkdirSync(join(clean, 'dist/docs'), { recursive: true });
+    writeFileSync(join(clean, 'dist/index.html'), ['/docs/guide/', 'docs/guide/?q=1#top', '/\\evil.example/docs/guide', ' //evil.example/docs/guide', '\\\\evil.example\\docs\\guide', 'https://evil.example/docs/guide'].map(href => `<a href="${href}">x</a>`).join(''));
+    writeFileSync(join(clean, 'dist/docs/guide.html'), '<h2 id="top">Top</h2>');
+    const child = spawnSync(process.execPath, [join(process.cwd(), 'scripts/check-links.ts')], { cwd: clean, encoding: 'utf8' });
+    assert.equal(child.status, 0, child.stderr);
+    assert.match(child.stdout, /Checked 2 HTML pages and 2 local links\/assets/);
+  } finally { rmSync(clean, { recursive: true, force: true }); }
 });
 const measuredData = await readResults();
 const fingerprint = 'e'.repeat(64);

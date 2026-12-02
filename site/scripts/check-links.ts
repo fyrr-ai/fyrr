@@ -16,7 +16,9 @@ const targets = new Map<string, string | undefined>();
 function resolve(pathname: string) {
   if (!targets.has(pathname)) {
     const file = decodeURIComponent(pathname).slice(1);
-    targets.set(pathname, (file === '' || file.endsWith('/') ? [`${file}index.html`] : [file, `${file}.html`, `${file}/index.html`]).find(candidate => exported.has(candidate)));
+    // With auto-trailing-slash, /name/ also redirects to a sibling name.html.
+    const candidates = file === '' ? ['index.html'] : file.endsWith('/') ? [`${file}index.html`, `${file.slice(0, -1)}.html`] : [file, `${file}.html`, `${file}/index.html`];
+    targets.set(pathname, candidates.find(candidate => exported.has(candidate)));
   }
   return targets.get(pathname);
 }
@@ -35,9 +37,11 @@ for (const [file, $] of pages) {
   for (const el of $('a[href], img[src], script[src], link[rel="stylesheet"][href]').toArray()) {
     const url = $(el).attr('href') ?? $(el).attr('src')!;
     if (!url || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(url)) continue;
-    checked++;
     try {
       const resolved = new URL(url, base);
+      // The URL parser turns some relative-looking strings into another host.
+      if (resolved.origin !== base.origin) continue;
+      checked++;
       const target = resolve(resolved.pathname);
       if (!target) errors.push(`${file}: missing file ${url}`);
       else if (resolved.hash.length > 1 && pages.has(target)) {
