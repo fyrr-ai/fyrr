@@ -21,6 +21,10 @@ import type {
 // `408 deadline_exceeded` before the client gives up. A request with a longer `deadline_ms`
 // needs a longer `timeoutMs`.
 export const DEFAULT_TIMEOUT_MS = 30_000;
+// The longest timeout a Node.js timer keeps: `AbortSignal.timeout`, which `nodeTransport` uses,
+// refuses a fraction and a value above 2^32 - 1, and fires after 1 ms for one above 2^31 - 1
+// (Node.js 22 and 24).
+const MAX_NODE_TIMEOUT_MS = 2 ** 31 - 1;
 // The server asks for 60 s after a `429`; a larger `Retry-After` is raised, not waited for.
 const MAX_RETRY_AFTER_MS = 120_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -70,7 +74,10 @@ export interface ClientOptions {
   writerUrl?: string;
   /** An API key or an OIDC access token. */
   apiKey: string;
-  /** Per attempt, in milliseconds. Default 30,000. */
+  /**
+   * Per attempt, in milliseconds; at least 1. With the default transport, a whole number up to
+   * 2,147,483,647 (about 24.8 days). Default 30,000.
+   */
   timeoutMs?: number;
   /** Retries after the first attempt. Default 3. */
   maxRetries?: number;
@@ -146,7 +153,9 @@ export class Client {
     };
     this.#authorization = `Bearer ${checkedKey(options.apiKey)}`;
     this.#transport = options.transport ?? nodeTransport;
-    this.#timeoutMs = checkedNumber("timeoutMs", options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 1);
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.#timeoutMs =
+      this.#transport === nodeTransport ? checkedNodeTimeout(timeoutMs) : checkedNumber("timeoutMs", timeoutMs, 1);
     this.#maxRetries = checkedNumber("maxRetries", options.maxRetries ?? 3, 0, true);
     this.#backoffMs = checkedNumber("backoffMs", options.backoffMs ?? 500, 0);
   }
@@ -316,9 +325,28 @@ function checkedKey(apiKey: string): string {
   return key;
 }
 
-function checkedNumber(name: string, value: number, min: number, integer = false): number {
-  if (!Number.isFinite(value) || value < min || (integer && !Number.isInteger(value))) {
-    throw new RangeError(`${name} must be a ${integer ? "whole " : ""}number of at least ${min}`);
+function checkedNumber(name: string, value: number, min: number, integer = false, max = Infinity): number {
+  if (!Number.isFinite(value) || value < min || value > max || (integer && !Number.isInteger(value))) {
+    const range = max === Infinity ? `of at least ${min}` : `from ${min} to ${max}`;
+    const message = `${name} must be a ${integer ? "whole " : ""}number ${range}`;
+    throw Object.assign(new RangeError(message), { code: "ERR_OUT_OF_RANGE" });
+  }
+  return value;
+}
+
+/**
+ * The refusal of a `timeoutMs` that `nodeTransport` cannot keep. A repeat is refused the same way,
+ * so it is final; other `ERR_OUT_OF_RANGE` errors, such as a caller's transport reading a short
+ * buffer, are retried as before.
+ */
+class NodeTimeoutError extends RangeError {
+  readonly code = "ERR_OUT_OF_RANGE";
+}
+
+/** A `timeoutMs` that `nodeTransport` can keep. */
+function checkedNodeTimeout(value: number): number {
+  if (!Number.isInteger(value) || value < 1 || value > MAX_NODE_TIMEOUT_MS) {
+    throw new NodeTimeoutError(`timeoutMs must be a whole number from 1 to ${MAX_NODE_TIMEOUT_MS}`);
   }
   return value;
 }
@@ -338,6 +366,7 @@ function isUnsent(failure: unknown): boolean {
 }
 
 function isPermanent(failure: unknown): boolean {
+  if (failure instanceof NodeTimeoutError) return true;
   const code = (failure as { code?: unknown } | null)?.code;
   return typeof code === "string" && (PERMANENT_CODES.has(code) || TLS_CODE.test(code));
 }
@@ -399,9 +428,9 @@ const agents = {
 /** One request over `node:http` or `node:https`, with no redirect and no retry of its own. */
 export const nodeTransport: Transport = (request) =>
   new Promise((resolve, reject) => {
+    const signal = AbortSignal.timeout(checkedNodeTimeout(request.timeoutMs));
     const url = new URL(request.url);
     const protocol = url.protocol === "https:" ? "https:" : "http:";
-    const signal = AbortSignal.timeout(request.timeoutMs);
     const headers: Record<string, string> = { ...request.headers, "Accept-Encoding": "identity" };
     if (request.body !== undefined) headers["Content-Length"] = String(Buffer.byteLength(request.body));
     // A timeout destroys the request with an `AbortError`; the caller gets the `TimeoutError`.

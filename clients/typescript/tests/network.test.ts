@@ -231,3 +231,47 @@ test("NODE_DEBUG=http does not print the key", async () => {
     server.close();
   }
 });
+
+test("a timeout the default transport cannot keep is refused before any request", async () => {
+  let received = 0;
+  const { url, server } = await serve((request, response) => {
+    request.resume();
+    received++;
+    answer(response, { hits: [] });
+  });
+  const warnings: Error[] = [];
+  const warn = (warning: Error) => warnings.push(warning);
+  process.on("warning", warn);
+  try {
+    const outOfRange = { name: "RangeError", code: "ERR_OUT_OF_RANGE" };
+    for (const timeoutMs of [1.5, 2 ** 31, 2 ** 32 - 1, 2 ** 32]) {
+      // The client with the default transport refuses it at construction.
+      assert.throws(() => new Client({ readerUrl: url, apiKey: "k", timeoutMs }), outOfRange);
+      // A transport that wraps `nodeTransport` is the caller's: the client takes the value, and
+      // `nodeTransport` refuses it once, without a request and without a retry.
+      const counter = counting();
+      const client = new Client({ readerUrl: url, apiKey: "k", transport: counter.transport, timeoutMs });
+      await assert.rejects(client.query("ns", {}), outOfRange);
+      assert.equal(counter.calls(), 1);
+      await assert.rejects(
+        nodeTransport({ url: `${url}/v1/namespaces`, method: "GET", headers: {}, body: undefined, timeoutMs }),
+        outOfRange,
+      );
+    }
+    assert.equal(received, 0);
+    for (const timeoutMs of [2 ** 31 - 1, 30_000, undefined]) {
+      const counter = counting();
+      const client = new Client({ readerUrl: url, apiKey: "k", transport: counter.transport, timeoutMs });
+      assert.deepEqual((await client.query("ns", {})).hits, []);
+      assert.equal(counter.calls(), 1);
+    }
+    assert.equal(received, 3);
+    // `TimeoutOverflowWarning` is how Node.js says it replaced a delay with 1 ms.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(warnings, []);
+  } finally {
+    process.off("warning", warn);
+    server.closeAllConnections();
+    server.close();
+  }
+});

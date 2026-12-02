@@ -62,7 +62,10 @@ const timedOut = () => {
   throw new DOMException("The operation timed out", "TimeoutError");
 };
 
-function client(fake: { transport: Transport }, options: { maxRetries?: number; backoffMs?: number } = {}) {
+function client(
+  fake: { transport: Transport },
+  options: { maxRetries?: number; backoffMs?: number; timeoutMs?: number } = {},
+) {
   return new Client({ readerUrl: READER, writerUrl: WRITER, apiKey: "k", transport: fake.transport, ...options });
 }
 
@@ -146,6 +149,19 @@ test("a request that is wrong is not retried, even a read", async (t) => {
   await assert.rejects(client(fake).query("ns", {}), TypeError);
   assert.equal(fake.seen.length, 1);
   assert.deepEqual(waits, []);
+});
+
+test("a read is retried after an ERR_OUT_OF_RANGE of the caller's transport", async (t) => {
+  // A transport reading a short proxy answer with Buffer.readUInt32BE fails this way; only the
+  // client's own timeout refusal is final.
+  const waits = noSleep(t);
+  const shortRead = () => {
+    throw Object.assign(new RangeError("The value of \"offset\" is out of range."), { code: "ERR_OUT_OF_RANGE" });
+  };
+  const fake = script(shortRead, found());
+  assert.deepEqual((await client(fake).query("ns", {})).hits, []);
+  assert.equal(fake.seen.length, 2);
+  assert.equal(waits.length, 1);
 });
 
 test("a read is not retried after a certificate error", async (t) => {
@@ -323,6 +339,28 @@ test("a URL or a number that is wrong is refused at construction", () => {
   assert.doesNotThrow(() => new Client({ ...options, readerUrl: "http://reader.test:8090/base/" }));
   for (const bad of [{ timeoutMs: 0 }, { maxRetries: -1 }, { maxRetries: 1.5 }, { backoffMs: Number.NaN }]) {
     assert.throws(() => new Client({ ...options, ...bad }), RangeError);
+  }
+  // A Node.js timer refuses a fraction and fires at once beyond 2^31 - 1 ms: the default
+  // transport cannot keep these.
+  for (const timeoutMs of [1.5, 2 ** 31, 2 ** 32 - 1, 2 ** 32, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => new Client({ ...options, timeoutMs }), {
+      name: "RangeError",
+      message: "timeoutMs must be a whole number from 1 to 2147483647",
+    });
+  }
+});
+
+test("a transport of the caller's gets any timeout of at least 1 ms", async () => {
+  for (const timeoutMs of [1.5, 2 ** 31]) {
+    const fake = script(found());
+    await client(fake, { timeoutMs }).query("ns", {});
+    assert.deepEqual(
+      fake.seen.map((request) => request.timeoutMs),
+      [timeoutMs],
+    );
+  }
+  for (const timeoutMs of [0, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => client(script(), { timeoutMs }), RangeError);
   }
 });
 
