@@ -111,11 +111,11 @@ impl Contract for DirectorySnapshot {
                 return Err("directory user invalid".into());
             }
         }
-        let mut groups = BTreeSet::new();
+        // One token set for users and groups: a repeated group token is refused
+        // as any token that repeats.
         for g in &self.groups {
             if !is_hashed(&g.token, TOKEN_PREFIX)
                 || !tokens.insert(&g.token)
-                || !groups.insert(&g.token)
                 || g.members.len() > 100_000
                 || g.members
                     .iter()
