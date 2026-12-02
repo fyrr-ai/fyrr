@@ -143,6 +143,39 @@ pub async fn put<T: Serialize>(
         Err(_) => Err(WriterError::StorageUnavailable),
     }
 }
+/// What the stored credential at `path` is, against `secret`.
+enum Held {
+    Same,
+    /// Another value, of this version.
+    Other(object_store::UpdateVersion),
+    Missing,
+}
+
+/// Reads the credential at `path` once. One of a newer schema, or sealed with
+/// a previous key, is refused.
+async fn held(
+    config: &Config,
+    store: &dyn ObjectStore,
+    path: &Path,
+    secret: &fyrr_core::config::Secret,
+) -> Result<Held> {
+    match store.get(path).await {
+        Ok(object) => {
+            let version = crate::lease::version_of(&object.meta);
+            let held = parse_sealed(object).await?;
+            crate::lease::rewritten::<EncryptedSecret>(held.schema_version)?;
+            Ok(
+                match open(config, path, &held)? == secret.expose().as_bytes() {
+                    true => Held::Same,
+                    false => Held::Other(version),
+                },
+            )
+        }
+        Err(object_store::Error::NotFound { .. }) => Ok(Held::Missing),
+        Err(_) => Err(WriterError::StorageUnavailable),
+    }
+}
+
 fn credential_path(root: &Path, name: &str) -> Path {
     Path::from(format!(
         "{root}/credentials/{}.json",
@@ -161,30 +194,35 @@ pub async fn credential_put(config: &Config, name: &str, from: &str) -> Result<s
             let (store, root) = fyrr_reader::storage::namespace_store(config)?;
             let path = credential_path(&root, name);
             // Refuse old envelopes after rotation, even if a fresh source secret is supplied.
-            let mode = match store.get(&path).await {
-                Ok(object) => {
-                    let version = crate::lease::version_of(&object.meta);
-                    let held = parse_sealed(object).await?;
-                    crate::lease::rewritten::<EncryptedSecret>(held.schema_version)?;
-                    if open(config, &path, &held)? == secret.expose().as_bytes() {
-                        return Ok(serde_json::json!({"stored":true,"changed":false}));
-                    }
-                    PutMode::Update(version)
-                }
-                Err(object_store::Error::NotFound { .. }) => PutMode::Create,
-                Err(_) => return Err(WriterError::StorageUnavailable),
+            let mut mode = match held(config, store.as_ref(), &path, &secret).await? {
+                Held::Same => return Ok(serde_json::json!({"stored":true,"changed":false})),
+                Held::Other(version) => PutMode::Update(version),
+                Held::Missing => PutMode::Create,
             };
             let envelope = seal(config, &path, secret.expose().as_bytes())?;
-            let _ = lease.head().await?;
-            // Only over what was read: a writer whose lease ran out meanwhile
-            // never replaces what the next holder stored.
-            crate::lease::cas_put(store.as_ref(), &path, &envelope, mode)
-                .await
-                .map_err(|error| match error {
-                    object_store::Error::Precondition { .. }
-                    | object_store::Error::AlreadyExists { .. } => WriterError::LeaseLost,
-                    _ => WriterError::StorageUnavailable,
-                })?;
+            // Each write is only over what was read. A refused one reads again: our
+            // value is there when only the reply was lost, and a writer that still
+            // holds the lease writes over what another, whose lease ran out, wrote
+            // meanwhile. One that no longer holds it leaves the next holder's value.
+            for retries in (0..=2).rev() {
+                let _ = lease.head().await?;
+                match crate::lease::cas_put(store.as_ref(), &path, &envelope, mode).await {
+                    Ok(_) => break,
+                    Err(
+                        object_store::Error::Precondition { .. }
+                        | object_store::Error::AlreadyExists { .. },
+                    ) => {}
+                    Err(_) => return Err(WriterError::StorageUnavailable),
+                }
+                mode = match held(config, store.as_ref(), &path, &secret).await? {
+                    Held::Same => break,
+                    Held::Other(_) | Held::Missing if retries == 0 => {
+                        return Err(WriterError::LeaseLost);
+                    }
+                    Held::Other(version) => PutMode::Update(version),
+                    Held::Missing => PutMode::Create,
+                };
+            }
             Ok(serde_json::json!({"stored":true,"changed":true}))
         }
         .await

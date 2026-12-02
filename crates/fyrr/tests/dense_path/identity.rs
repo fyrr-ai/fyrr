@@ -686,6 +686,25 @@ async fn a_repeated_credential_is_read_once_on_storage() {
     );
 }
 
+/// `writer credential --name audit` of `value`.
+fn credential(config: &Path, value: &str) -> Command {
+    let mut command = host_command(config);
+    command
+        .args(["writer", "credential", "--name", "audit", "--from-env"])
+        .arg("FYRR_TEST_CREDENTIAL")
+        .env("FYRR_TEST_CREDENTIAL", value);
+    command
+}
+
+/// `config` with its storage behind `proxy`, written beside it as `name`.
+fn behind(config: &Path, proxy: &str, name: &str) -> PathBuf {
+    let path = config.parent().unwrap().join(name);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let text = std::fs::read_to_string(config).unwrap();
+    std::fs::write(&path, text.replace(&endpoint, proxy)).unwrap();
+    path
+}
+
 /// A writer that read a credential, then lost its lease before it wrote the
 /// new value, writes nothing over the value the next holder stored: its write
 /// is refused with `lease_lost`, and the later value stays.
@@ -694,14 +713,6 @@ async fn a_stale_credential_write_keeps_the_later_value(backend: Backend) {
     use std::time::Duration;
     let (config, _root) = setup_sized(backend, 0);
     success(&config, &["writer", "namespace", "create"]);
-    let credential = |config: &Path, value: &str| {
-        let mut command = host_command(config);
-        command
-            .args(["writer", "credential", "--name", "audit", "--from-env"])
-            .arg("FYRR_TEST_CREDENTIAL")
-            .env("FYRR_TEST_CREDENTIAL", value);
-        command
-    };
     let stored = async || {
         let loaded = fyrr_core::config::load(&config).unwrap().config;
         let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
@@ -768,4 +779,118 @@ async fn a_stale_credential_write_keeps_the_later_value_on_local_storage() {
 #[ignore = "real writer executables on the S3 fixture; scripts/ci"]
 async fn a_stale_credential_write_keeps_the_later_value_on_real_s3() {
     a_stale_credential_write_keeps_the_later_value(Backend::S3).await;
+}
+
+/// A credential store whose write landed but whose reply was lost (a 502 the
+/// client retries with the same condition, refused then) succeeds: the value
+/// it read back is its own. For a new credential and for a changed one. Local
+/// storage answers every write itself and retries none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer executables on the S3 fixture; scripts/ci"]
+async fn a_credential_whose_reply_was_lost_is_stored_on_real_s3() {
+    use super::corrections::{proxied, proxy_transform};
+    let (config, _root) = setup_sized(Backend::S3, 0);
+    success(&config, &["writer", "namespace", "create"]);
+    let lost = Arc::new(AtomicUsize::new(0));
+    let transform = {
+        let lost = lost.clone();
+        Arc::new(move |request: &str, response: &mut Vec<u8>| {
+            if request.starts_with("PUT ")
+                && request.contains("/credentials/")
+                && lost.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                *response =
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec();
+            }
+        })
+    };
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) =
+        proxy_transform(endpoint, Arc::new(AtomicBool::new(false)), transform, None);
+    let replying = proxied(&config, &proxy);
+    for value in ["first", "second"] {
+        lost.store(0, Ordering::SeqCst);
+        let stored = credential(&replying, value).output().unwrap();
+        assert!(stored.status.success(), "{value}: {}", report(&stored));
+        assert!(
+            lost.load(Ordering::SeqCst) >= 2,
+            "{value}: no reply was lost"
+        );
+        let stored: Value = serde_json::from_slice(&stored.stdout).unwrap();
+        assert_eq!(stored["changed"], true, "{value}");
+        let again = credential(&config, value).output().unwrap();
+        assert!(again.status.success(), "{}", report(&again));
+        let again: Value = serde_json::from_slice(&again.stdout).unwrap();
+        assert_eq!(again["changed"], false, "{value} is stored");
+    }
+}
+
+/// Writer A reads a credential and loses its lease before it writes; writer B
+/// takes the lease and reads the same version. A's write lands first, then B's
+/// is refused: B, which holds the lease, reads A's value and writes over it.
+async fn the_holder_writes_over_a_stale_write_that_landed_first(backend: Backend) {
+    use super::corrections::{RequestGate, proxy_at_boundary};
+    use std::time::Duration;
+    let (config, _root) = setup_sized(backend, 0);
+    success(&config, &["writer", "namespace", "create"]);
+    let first = credential(&config, "first").output().unwrap();
+    assert!(first.status.success(), "{}", report(&first));
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let held = |name: &str| {
+        let (gate, hook) = RequestGate::new(|request, _, after| {
+            !after && request.starts_with("PUT ") && request.contains("/credentials/")
+        });
+        let (proxy, guard) =
+            proxy_at_boundary(endpoint.clone(), Arc::new(AtomicBool::new(false)), hook);
+        (gate, behind(&config, &proxy, name), guard)
+    };
+    let (stale_gate, stale_config, _stale_guard) = held("stale.toml");
+    let (later_gate, later_config, _later_guard) = held("later.toml");
+    let spawn = |config: &Path, value: &str| {
+        credential(config, value)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let stale = spawn(&stale_config, "stale");
+    stale_gate.entered();
+    let signal = |name: &str| {
+        let pid = stale.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args([name, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    signal("-STOP");
+    fyrr_core::clock::advance(fyrr_core::limits::LEASE_TTL + Duration::from_secs(1)).unwrap();
+    let later = spawn(&later_config, "later");
+    later_gate.entered();
+    signal("-CONT");
+    stale_gate.release();
+    let _ = stale.wait_with_output().unwrap();
+    later_gate.release();
+    let later = later.wait_with_output().unwrap();
+    assert!(later.status.success(), "{}", report(&later));
+    let again = credential(&config, "later").output().unwrap();
+    assert!(again.status.success(), "{}", report(&again));
+    let again: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again["changed"], false, "the stale value stayed");
+    drop((stale_gate, later_gate));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer executables on local storage; scripts/ci"]
+async fn the_holder_writes_over_a_stale_write_that_landed_first_on_local_storage() {
+    the_holder_writes_over_a_stale_write_that_landed_first(Backend::Local).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer executables on the S3 fixture; scripts/ci"]
+async fn the_holder_writes_over_a_stale_write_that_landed_first_on_real_s3() {
+    the_holder_writes_over_a_stale_write_that_landed_first(Backend::S3).await;
 }
