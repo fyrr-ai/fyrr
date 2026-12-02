@@ -49,7 +49,7 @@ bound; it is what applies when the request names none.
 | `limits::mcp::MAX_CONTAINS` | 16 | `contains` conditions of one query. |
 | `limits::mcp::MAX_PHRASE_SLOP` | 0 | Tokens `phrase.slop` lets stand between two tokens of the phrase: none, because Lance loses matches for more. |
 | `limits::mcp::MAX_QUERY_ATTRIBUTES` | 8 | Attributes `query_attributes` names in one query. |
-| `limits::mcp::MAX_FUZZY_TERMS` | 32 | Different terms `query_fuzziness` allows edits in, over all attributes a query ranks by. |
+| `limits::mcp::MAX_FUZZY_TERMS` | 32 | Terms `query_fuzziness` allows edits in, a repeated one each time, over all attributes a query ranks by. |
 | `limits::mcp::MAX_FUZZY_TERM_CHARS` | 24 | Characters of a term `query_fuzziness` allows edits in; a longer one matches exactly. |
 | `limits::mcp::MIN_QUERY_ATTRIBUTE_WEIGHT` | 0.000001 | The smallest weight of an attribute of `query_attributes`. |
 | `limits::mcp::MAX_QUERY_ATTRIBUTE_WEIGHT` | 100 | The largest weight of an attribute of `query_attributes`. |

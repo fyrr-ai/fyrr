@@ -11,6 +11,7 @@ use lance_index::scalar::{
         tokenizer::document_tokenizer::{DocType, LanceTokenizer},
     },
 };
+use std::collections::HashMap;
 
 /// The first characters of a term that no edit may change: few misspellings change the
 /// first letter, and fewer words of the index are near.
@@ -103,26 +104,24 @@ impl TextMatch {
     }
 }
 
-/// The distinct terms of a query as the analyzer of an index reduces them, each with
-/// the edits it takes.
+/// The terms of a query as the analyzer of an index reduces them, one for each time
+/// the query holds one, each with the edits it takes.
 fn fuzzy_terms(
     fuzziness: Fuzziness,
     tokenizer: &mut dyn LanceTokenizer,
     text: &str,
 ) -> Result<Vec<(String, u32)>> {
-    let terms = crate::excerpt::query_terms(tokenizer, text).map_err(|_| ConfigurationInvalid)?;
     let edits = |term: &str| match fuzziness {
         _ if term.chars().count() > MAX_FUZZY_TERM_CHARS => 0,
         Fuzziness::Edits(edits) => edits,
         Fuzziness::Auto(_) => MatchQuery::auto_fuzziness(term),
     };
-    Ok(terms
-        .into_iter()
-        .map(|term| {
-            let edits = edits(&term);
-            (term, edits)
-        })
-        .collect())
+    let mut terms = Vec::new();
+    let mut stream = tokenizer.token_stream_for_search(text);
+    while let Some(token) = stream.try_next().map_err(|_| ConfigurationInvalid)? {
+        terms.push((token.text.clone(), edits(&token.text)));
+    }
+    Ok(terms)
 }
 
 fn tokenizer(analyzer: &Analyzer) -> Result<Box<dyn LanceTokenizer>> {
@@ -131,21 +130,42 @@ fn tokenizer(analyzer: &Analyzer) -> Result<Box<dyn LanceTokenizer>> {
         .map_err(|_| ConfigurationInvalid)
 }
 
-/// The words of the index of an attribute that are near a term of `text`, the terms
-/// themselves excepted: at most [`FUZZY_EXPANSIONS`] of each term, the nearest first and
-/// then in alphabetical order, over every segment. The session of the dataset holds the
-/// index open, and the search of the words reads the same of it.
+/// A text that the analyzer of the index reduces to `word`, a term of the index: the
+/// word itself, or, where lowercasing made `İ` (the one letter it makes two characters
+/// of) an `i` and a combining dot, the word with the `İ` back. None for a stem that its
+/// stemmer would reduce again.
+fn spelling(tokenizer: &mut dyn LanceTokenizer, word: &str) -> Result<Option<String>> {
+    for spelling in [word.to_owned(), word.replace("i\u{307}", "\u{130}")] {
+        let mut reduced = Vec::new();
+        let mut stream = tokenizer.token_stream_for_search(&spelling);
+        while let Some(token) = stream.try_next().map_err(|_| ConfigurationInvalid)? {
+            reduced.push(token.text.clone());
+        }
+        drop(stream);
+        if reduced == [word] {
+            return Ok(Some(spelling));
+        }
+    }
+    Ok(None)
+}
+
+/// For each time a term of `text` that takes edits occurs in it, the words of the index
+/// of an attribute near it, the term itself excepted, as texts the analyzer reduces to
+/// them: at most [`FUZZY_EXPANSIONS`], the nearest first and then in alphabetical order,
+/// over every segment. A word near two terms is near each, as in Lance's fuzzy match,
+/// which scores each term by the sum of the scores of its words. The session of the
+/// dataset holds the index open, and the search of the words reads the same of it.
 ///
-/// shortcut: a match query reduces its text by the analyzer, so a word that the
-/// stemmer of a language would reduce again is left out (2 % of the words of a
-/// vocabulary); pass the words as they are when Lance takes a query of terms.
+/// shortcut: a match query reduces its text by the analyzer, so a stem that the stemmer
+/// of a language would reduce again is no near word (2 % of the stems of a vocabulary);
+/// pass the words as they are when Lance takes a query of terms.
 async fn near_words(
     dataset: &Dataset,
     attribute: &str,
     fuzziness: Fuzziness,
     analyzer: &Analyzer,
     text: &str,
-) -> Result<BTreeSet<String>> {
+) -> Result<Vec<String>> {
     let name = TextMatch::index(attribute);
     let mut segments = Vec::new();
     let indexes = dataset
@@ -164,33 +184,47 @@ async fn near_words(
         segments.push(Arc::new(opened.clone()));
     }
     let mut tokenizer = tokenizer(analyzer)?;
-    let terms = fuzzy_terms(fuzziness, tokenizer.as_mut(), text)?;
-    let mut near = BTreeSet::new();
-    for (term, most) in &terms {
-        let mut words = Vec::new();
-        for edits in 1..=*most {
-            let params = FtsSearchParams::new()
-                .with_fuzziness(Some(edits))
-                // The term itself and the nearer words come back, too.
-                .with_max_expansions(FUZZY_EXPANSIONS + 1)
-                .with_prefix_length(FUZZY_PREFIX);
-            let tokens = Tokens::new(vec![term.clone()], DocType::Text);
-            let found = prepare_bm25_query(&segments, tokens, &params, None, None)
-                .await
-                .map_err(|_| StorageUnavailable)?;
-            for word in found.tokens().as_ref() {
-                if words.len() < FUZZY_EXPANSIONS && word != term && !words.contains(word) {
-                    words.push(word.clone());
+    let mut of_term: HashMap<String, Vec<String>> = HashMap::new();
+    let mut near = Vec::new();
+    for (term, most) in fuzzy_terms(fuzziness, tokenizer.as_mut(), text)? {
+        if let Some(spellings) = of_term.get(&term) {
+            near.extend_from_slice(spellings);
+            continue;
+        }
+        // The words in index order, each with the text that reduces to it.
+        let mut words: Vec<(String, String)> = Vec::new();
+        for edits in 1..=most {
+            // The term and the nearer words come back too; a window of words that are
+            // all taken or dropped is followed by a larger one.
+            let mut window = FUZZY_EXPANSIONS + 1;
+            loop {
+                let params = FtsSearchParams::new()
+                    .with_fuzziness(Some(edits))
+                    .with_max_expansions(window)
+                    .with_prefix_length(FUZZY_PREFIX);
+                let tokens = Tokens::new(vec![term.clone()], DocType::Text);
+                let found = prepare_bm25_query(&segments, tokens, &params, None, None)
+                    .await
+                    .map_err(|_| StorageUnavailable)?;
+                let found = found.tokens();
+                for word in found.as_ref() {
+                    if words.len() < FUZZY_EXPANSIONS
+                        && *word != term
+                        && words.iter().all(|(taken, _)| taken != word)
+                        && let Some(spelling) = spelling(tokenizer.as_mut(), word)?
+                    {
+                        words.push((word.clone(), spelling));
+                    }
                 }
+                if words.len() == FUZZY_EXPANSIONS || found.len() < window {
+                    break;
+                }
+                window *= 2;
             }
         }
-        for word in words {
-            let reduced = crate::excerpt::query_terms(tokenizer.as_mut(), &word)
-                .map_err(|_| ConfigurationInvalid)?;
-            if reduced == [word.as_str()] && terms.iter().all(|(term, _)| *term != word) {
-                near.insert(word);
-            }
-        }
+        let spellings: Vec<String> = words.into_iter().map(|(_, spelling)| spelling).collect();
+        near.extend_from_slice(&spellings);
+        of_term.insert(term, spellings);
     }
     Ok(near)
 }
@@ -227,10 +261,11 @@ impl PreparedReader {
             attributes,
             fuzzy: None,
         };
-        text.fuzzy = match args.members.query_fuzziness {
-            None | Some(Fuzziness::Edits(0)) => None,
-            Some(fuzziness) => Some((fuzziness, self.fuzzy_analyzers(&text)?)),
-        };
+        // `0` is refused where another value is, as `query_match: "any"` is.
+        if let Some(fuzziness) = args.members.query_fuzziness {
+            let analyzers = self.fuzzy_analyzers(&text)?;
+            text.fuzzy = (fuzziness != Fuzziness::Edits(0)).then_some((fuzziness, analyzers));
+        }
         if let Some((fuzziness, analyzers)) = &text.fuzzy {
             for query in queries {
                 let mut edited = 0;

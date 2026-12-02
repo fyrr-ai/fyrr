@@ -448,19 +448,23 @@ edits: `retreival` finds `retrieval` at 2 and under `"auto"`, not at 1.
   characters matches exactly.
 - A term always finds its own spelling, and at most 50 nearby words of the index: those
   one edit away first, then those two edits away, in alphabetical order.
-- Each nearby word scores by BM25 as a word of its own, so a rare misspelling in a
-  document can outrank a common word that the query spells right.
+- A term scores the sum of the BM25 scores of its spelling and its nearby words, each
+  scored as a word of its own, so a rare misspelling in a document can outrank a
+  common word that the query spells right. A word near two terms counts for each,
+  and a repeated term counts again, as in Lance's own fuzzy match.
 - With an analyzer that has a `language`, a word whose stem that stemmer would
-  shorten again (about 2 % of the words) is not a nearby word.
-- A query may hold at most 32 different terms that take edits, counted over all
-  `query_attributes`.
+  shorten again (about 2 % of the words) is not a nearby word and takes none of
+  the 50 places.
+- A query may hold at most 32 terms that take edits, a repeated one each time,
+  counted over all `query_attributes`.
 
 It applies to the text ranking only: `contains`, `phrase` and `filter` stay exact,
 and so do the excerpt and its highlights, which follow the words of the query. The
 excerpt of a hit found by a nearby word alone is the start of the text, and
 no range is marked. A reranker gets the query as it is sent. It is
 `invalid_argument` without a text query, with `query_match: "all"`, for another value,
-for more terms, and for an attribute whose index has the `ngram` tokenizer.
+for more terms, and for an attribute whose index has the `ngram` tokenizer; `0` is
+refused where another value is, as `query_match: "any"` is.
 
 ```sh
 curl https://fyrr.example.com/v1/namespaces/main/query \

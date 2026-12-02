@@ -1253,6 +1253,22 @@ async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage(
         .flat_map(|a| ('a'..='z').map(move |b| format!("z{a}{b}ra")))
         .collect::<Vec<_>>()
         .join(" ");
+    // Words whose English stems ("tbawe" of "tbaweed") the stemmer would reduce
+    // again, 148 of them within two edits of "trawe" and before "tyawl" in
+    // alphabetical order.
+    let stems = "bcdfghjklmnpqrstvwxz"
+        .chars()
+        .flat_map(|c| {
+            "aeiou"
+                .chars()
+                .flat_map(move |v| "wxy".chars().map(move |k| (c, v, k)))
+        })
+        .filter(|(c, v, k)| {
+            usize::from(*c != 'r') + usize::from(*v != 'a') + usize::from(*k != 'w') <= 2
+        })
+        .map(|(c, v, k)| format!("t{c}{v}{k}eed"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let rows = [
         ("word", "retrieval", "usr:x"),
         ("insert", "retrievals", "usr:x"),
@@ -1268,6 +1284,9 @@ async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage(
         ("stem", "agreed", "usr:x"),
         ("stem-again", "agr", "usr:x"),
         ("many", &many, "usr:other"),
+        ("turkish", "İzmir", "usr:x"),
+        ("stems", &stems, "usr:other"),
+        ("valid", "tyawl", "usr:x"),
     ];
     let mut texts: Vec<&str> = rows.iter().map(|(_, text, _)| *text).collect();
     texts.push("retrievel");
@@ -1373,6 +1392,13 @@ async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage(
     // it is no near word, and no other word is found for it.
     assert!(found("agrex", json!(1), by("title")).await.is_empty());
     assert_eq!(found("agreed", json!(0), by("title")).await, ["stem"]);
+    // The stems the stemmer would reduce again are no near words, and take no place
+    // among the 50 of a term.
+    assert_eq!(found("traweed", json!(2), by("title")).await, ["valid"]);
+    // Lowercasing makes the `İ` of "İzmir" an `i` and a combining dot, which the
+    // tokenizer would cut: the near word is asked for as "İzmir".
+    assert_eq!(found("İzmir", json!(0), none.clone()).await, ["turkish"]);
+    assert_eq!(found("izmir", json!(1), none.clone()).await, ["turkish"]);
     // A term holds what the tokenizer of the index leaves in a token, and the index
     // of an array has the words of its elements.
     assert_eq!(found("x-retrivl", json!(1), by("cut")).await, ["delete"]);
@@ -1410,6 +1436,9 @@ async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage(
         json!({"query": "retrieval", "query_fuzziness": 1,
                "query_attributes": [{"attribute": "code"}]}),
         json!({"query": "retrieval", "query_fuzziness": 1, "query_match": "all"}),
+        json!({"query": "retrieval", "query_fuzziness": 0, "query_match": "all"}),
+        json!({"query": "retrieval", "query_fuzziness": 0,
+               "query_attributes": [{"attribute": "code"}]}),
         json!({"query": "retrieval", "phrase": {"text": "retrieval", "query_fuzziness": 1}}),
         json!({"query": "retrieval",
                "contains": [{"attribute": "title", "all": "retrieval", "query_fuzziness": 1}]}),

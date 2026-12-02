@@ -86,7 +86,7 @@ class QueryRequest(TypedDict):
     query_match: NotRequired[TermMatch | None]
     """With `query`: `all` ranks only the documents that hold every term; default `any`."""
     query_fuzziness: NotRequired[Fuzziness | None]
-    """With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all`."""
+    """With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all`, also not `0`."""
     query_attributes: NotRequired[list[QueryAttribute] | None]
     """With `query` or `queries`: 1-8 attributes with a full-text index that the text ranking scores, each with a weight; default `searchable_text`. A string array attribute stands alone."""
     contains: NotRequired[list[Contains] | None]

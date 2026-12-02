@@ -51,10 +51,7 @@ pub fn analyzer_params(analyzer: &Analyzer) -> lance_core::Result<InvertedIndexP
 
 /// The tokens of `query` as the index analyzer cuts and reduces them, sorted
 /// and without duplicates.
-pub(crate) fn query_terms(
-    tokenizer: &mut dyn LanceTokenizer,
-    query: &str,
-) -> Result<Vec<String>, String> {
+fn query_terms(tokenizer: &mut dyn LanceTokenizer, query: &str) -> Result<Vec<String>, String> {
     let mut terms = Vec::new();
     let mut stream = tokenizer.token_stream_for_search(query);
     while let Some(token) = stream.try_next()? {

@@ -2395,14 +2395,15 @@ fn near_words(term: &'static str, distance: u32) -> BTreeSet<&'static str> {
         .collect()
 }
 
-/// A fuzzy text query as the reader builds it: one match of all terms and their near
-/// words, for every attribute with its weight.
+/// A fuzzy text query as the reader builds it: one match of the near words of every
+/// term, each term with its own, so that a word near two terms is in it twice, for every
+/// attribute with its weight.
 fn fuzzy_query(attributes: &[(&str, f32)], terms: &[&'static str], distance: u32) -> FtsQuery {
-    let words: BTreeSet<&str> = terms
+    let words: Vec<&str> = terms
         .iter()
         .flat_map(|term| near_words(term, distance))
         .collect();
-    let text = words.into_iter().collect::<Vec<_>>().join(" ");
+    let text = words.join(" ");
     let mut queries: Vec<FtsQuery> = attributes
         .iter()
         .map(|(column, weight)| {
@@ -2421,58 +2422,74 @@ fn fuzzy_query(attributes: &[(&str, f32)], terms: &[&'static str], distance: u32
     }
 }
 
-/// The score of every row that [`fuzzy_query`] finds, computed from the texts: each
-/// word once, by BM25 over every row.
+/// The score of every row that [`fuzzy_query`] finds, computed from the texts: of each
+/// term the sum of its words, each by BM25 over every row.
 fn fuzzy_truth(
     columns: &[Texts; 2],
     attributes: &[(&str, f32)],
     terms: &[&'static str],
     distance: u32,
 ) -> BTreeMap<i64, f32> {
-    let words: BTreeSet<&str> = terms
-        .iter()
-        .flat_map(|term| near_words(term, distance))
-        .collect();
-    let words: Vec<&str> = words.into_iter().collect();
     let mut scores: BTreeMap<i64, f32> = BTreeMap::new();
     for (texts, (_, weight)) in columns.iter().zip(attributes) {
-        for (id, score) in brute_bm25(texts, &words) {
-            *scores.entry(id).or_insert(0.0) += weight * score;
+        for term in terms {
+            let words: Vec<&str> = near_words(term, distance).into_iter().collect();
+            for (id, score) in brute_bm25(texts, &words) {
+                *scores.entry(id).or_insert(0.0) += weight * score;
+            }
         }
     }
     scores
 }
 
-/// Lance's own fuzzy match scores the rows as a match of the words it expands to. The
-/// reader uses that match: the fuzzy one collects every posting of every such word
-/// before it ranks, and the match reads only what it needs for the best rows.
+/// Lance's own fuzzy match scores a row by the sum, over the terms of the query, of the
+/// scores of the words each term expands to: a word near two terms counts for each, a
+/// repeated term counts again. It scores as the match of each term's words one after the
+/// other, which a repeated word counts again, too. The reader uses that match: the fuzzy
+/// one collects every posting of every such word before it ranks, and the match reads
+/// only what it needs for the best rows. (Lance's one budget of words for all terms
+/// does not bind here.)
 #[tokio::test]
 async fn a_fuzzy_match_scores_as_a_match_of_the_words_it_expands_to() {
-    let (dataset, _) = fuzzy_table("fuzzy-native", true).await;
-    for (term, distance) in [("park", 1), ("drive", 2)] {
-        let native = MatchQuery::new(term.into())
+    let (dataset, columns) = fuzzy_table("fuzzy-native", true).await;
+    let queries: [(&[&str], u32); 6] = [
+        (&["park"], 1),
+        (&["drive"], 2),
+        (&["park", "pork"], 1),
+        (&["park", "park"], 1),
+        (&["park", "perk", "spark", "pork"], 1),
+        (&["drive", "dive", "drove"], 2),
+    ];
+    for (terms, distance) in queries {
+        let native = MatchQuery::new(terms.join(" "))
             .with_column(Some("title".into()))
             .with_fuzziness(Some(distance))
+            .with_max_expansions(1000)
             .with_prefix_length(1);
         let native = found(&dataset, FtsQuery::Match(native), None, None).await;
-        let query = fuzzy_query(&[("title", 1.0)], &[term], distance);
+        let query = fuzzy_query(&[("title", 1.0)], terms, distance);
         let words = found(&dataset, query, None, None).await;
+        let truth = fuzzy_truth(&columns, &[("title", 1.0)], terms, distance);
         assert_eq!(
             native.keys().collect::<Vec<_>>(),
             words.keys().collect::<Vec<_>>()
         );
+        assert_eq!(truth.len(), words.len());
         for (id, score) in &native {
-            assert!((score - words[id]).abs() < 1e-3, "{term}: row {id}");
+            assert!((score - words[id]).abs() < 1e-3, "{terms:?}: row {id}");
+            assert!((score - truth[id]).abs() < 1e-3, "{terms:?}: row {id}");
         }
     }
 }
 
-const FUZZY_QUERIES: [(&[&str], u32); 5] = [
+const FUZZY_QUERIES: [(&[&str], u32); 7] = [
     (&["park"], 1),
     (&["drvie"], 2),
     (&["park", "drive"], 1),
     (&["prak", "drove", "stirve"], 2),
     (&["park", "nothing"], 1),
+    (&["park", "pork", "park"], 1),
+    (&["drive", "drove"], 2),
 ];
 const FUZZY_ATTRIBUTES: [&[(&str, f32)]; 2] = [&[("title", 1.0)], &[("title", 3.0), ("body", 1.0)]];
 

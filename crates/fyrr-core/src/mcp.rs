@@ -174,7 +174,7 @@ pub struct QueryMembers {
     pub sub_queries: Option<Vec<SubQuery>>,
     /// With `query`: `all` ranks only the documents that hold every term; default `any`.
     pub query_match: Option<TermMatch>,
-    /// With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all`.
+    /// With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all`, also not `0`.
     pub query_fuzziness: Option<Fuzziness>,
     /// With `query` or `queries`: 1-8 attributes with a full-text index that the text ranking scores, each with a weight; default `searchable_text`. A string array attribute stands alone.
     #[schemars(length(min = 1, max = 8))]
@@ -1548,11 +1548,11 @@ impl SearchInput {
             && self.members.query_fuzziness.is_none_or(|fuzziness| {
                 // Lance ranks a query that needs one of several words for each of several
                 // terms by all their postings: seconds of CPU for common words.
+                // `0` is refused where another value is, as `query_match: "any"` is.
                 fuzziness.is_valid()
                     && self.has_text()
                     && self.members.sub_queries.is_none()
-                    && (fuzziness == Fuzziness::Edits(0)
-                        || self.members.query_match != Some(TermMatch::All))
+                    && self.members.query_match != Some(TermMatch::All)
             })
             && self.members.query_attributes.as_ref().is_none_or(|attributes| {
                 // Only a text ranking has attributes to score, and a sub-query has its own.
