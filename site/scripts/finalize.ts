@@ -25,7 +25,7 @@ async function page(template: string, root: string, current: Parameters<typeof r
   }
   return html;
 }
-await writeFile('dist/index.html', await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'fog.js', 'ships.js', 'page.js']));
+await writeFile('dist/index.html', await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'fog.js', 'page.js']));
 await mkdir('dist/compare', { recursive: true });
 if (comparison.benchmark.evidence_archive) {
   const archive = comparison.benchmark.evidence_archive as { url: string };

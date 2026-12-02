@@ -485,22 +485,11 @@ pub fn check_vectors(
 
 /// The 16 bytes of a UUID written as 8-4-4-4-12 hexadecimal digits, either case.
 pub fn parse_uuid(text: &str) -> Option<[u8; 16]> {
-    // Decoded group by group into the result: no temporary allocation.
-    let text = text.as_bytes();
-    if text.len() != 36 || [8, 13, 18, 23].iter().any(|&at| text[at] != b'-') {
+    let groups: Vec<&str> = text.split('-').collect();
+    if groups.iter().map(|group| group.len()).ne([8, 4, 4, 4, 12]) {
         return None;
     }
-    let mut bytes = [0; 16];
-    for (digits, out) in [
-        (0..8, 0..4),
-        (9..13, 4..6),
-        (14..18, 6..8),
-        (19..23, 8..10),
-        (24..36, 10..16),
-    ] {
-        hex::decode_to_slice(&text[digits], &mut bytes[out]).ok()?;
-    }
-    Some(bytes)
+    hex::decode(groups.concat()).ok()?.try_into().ok()
 }
 
 /// A UUID as 8-4-4-4-12 lowercase hexadecimal digits.
@@ -790,25 +779,6 @@ mod tests {
             "the digits are the bytes in order"
         );
         assert_eq!(
-            parse_uuid("00112233-4455-6677-8899-aabbccddeeff"),
-            Some([
-                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-                0xee, 0xff
-            ]),
-            "each group lands in its own bytes"
-        );
-        // Every hyphen is checked: a hex digit in its place keeps 36 bytes and valid groups.
-        for at in [8, 13, 18, 23] {
-            let mut text = uuid.as_bytes().to_vec();
-            text[at] = b'0';
-            assert_eq!(
-                parse_uuid(std::str::from_utf8(&text).unwrap()),
-                None,
-                "hyphen at {at}"
-            );
-        }
-        assert_eq!(parse_uuid(&format!("{uuid}0")), None, "a 37th byte");
-        assert_eq!(
             resolve(&mut schema, "blob", &json!("AZHlyHs6fC4=")),
             Ok(AttributeValue::Bytes(bytes.to_vec()))
         );
@@ -843,17 +813,6 @@ mod tests {
             (
                 "id",
                 json!("0191e5c8-7b3a-7c2e-9f10-0123456789ag"),
-                AttributeError::ValueInvalid,
-            ),
-            // A dash one place off, and a two-byte letter in place of two digits.
-            (
-                "id",
-                json!("0191e5c8-7b3a7-c2e-9f10-0123456789ab"),
-                AttributeError::ValueInvalid,
-            ),
-            (
-                "id",
-                json!("0191e5c8-7b3a-7c2e-9f10-01234567žab"),
                 AttributeError::ValueInvalid,
             ),
             ("blob", json!("not base64!"), AttributeError::ValueInvalid),

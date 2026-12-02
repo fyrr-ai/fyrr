@@ -1,6 +1,7 @@
 /* ships.js — the yellow ships. sailShips(canvas, count, options) lets them cross open water;
    buildShips(canvas, count) builds them on slips down the left edge and sends them off.
-   2 CSS px per pixel, 15 fps. */
+   Both return start(): it runs the picture's loop and returns stop(), and the ships keep their
+   places in between, so whileVisible can pause a picture off screen. 2 CSS px per pixel, 15 fps. */
 (function (global) {
   'use strict';
   var SHIP = ['..........#....', '....#.....##...', '....##....###..', '....###...####.', '....####..#####', '....#####.#....', '....#.....#....', '..#############', '...###########.', '....#########..'];
@@ -24,7 +25,7 @@
      options.band: keep to a horizontal band of this fraction of the height, centred (with stay);
      options.wake: how many dots of wake each ship trails (default 18). */
   global.sailShips = function (c, count, options) {
-    var o = options || {}, ctx = c.getContext('2d'), ships = [], last = 0, seed = o.seed || 4711;
+    var o = options || {}, ctx = c.getContext('2d'), ships = [], last = 0, raf = 0, seed = o.seed || 4711;
     var rows = o.small ? BOAT : SHIP, half = (rows[0].length - 1) / 2, tall = rows.length - 1;
     var form = o.formation || [[0, 0]], speed = o.speed || 1, drift = o.drift || 1, margin = o.margin || 20;
     var reach = (o.stay ? half - 2 : 24) + Math.max.apply(null, form.map(function (m) { return Math.abs(m[0]); }));
@@ -40,7 +41,7 @@
       s.wake = []; s.lastWake = 0;
     }
     function frame(now) {
-      requestAnimationFrame(frame);
+      raf = requestAnimationFrame(frame);
       if (now - last < 66) return;
       var dt = Math.min(0.1, last ? (now - last) / 1000 : 0), t = now / 1000;
       last = now;
@@ -69,14 +70,19 @@
         });
       });
     }
-    requestAnimationFrame(frame);
+    function start() {
+      last = 0;                                                          // no time step across a pause
+      raf = requestAnimationFrame(frame);
+      return function stop() { cancelAnimationFrame(raf); };
+    }
+    return start;
   };
 
   /* A row of slips down the left edge: on each a ship rises keel first, pixel by pixel, the newest pixel
      still white-hot; when the last sail is set it sails off to the right, and as soon as it has left the
      slip the next keel is laid there. count: how many slips. */
   global.buildShips = function (c, count) {
-    var ctx = c.getContext('2d'), last = 0, slips = [], afloat = [], seed = 2024, order = [], r, q, k;
+    var ctx = c.getContext('2d'), last = 0, raf = 0, slips = [], afloat = [], seed = 2024, order = [], r, q, k;
     function rnd() { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; }
     for (r = SHIP.length - 1; r >= 0; r--) {
       var row = [];
@@ -87,7 +93,7 @@
     function pace(slip) { slip.step = 0.1 + rnd() * 0.08; slip.rest = 0.3 + rnd() * 1.5; slip.speed = 9 + rnd() * 6; }   // every slip works at its own pace
     for (k = 0; k < count; k++) { var sl = { placed: Math.floor(rnd() * order.length), clock: 0 }; pace(sl); slips.push(sl); }
     function frame(now) {
-      requestAnimationFrame(frame);
+      raf = requestAnimationFrame(frame);
       if (now - last < 66) return;
       var dt = Math.min(0.1, last ? (now - last) / 1000 : 0), t = now / 1000;
       last = now;
@@ -124,6 +130,11 @@
         }
       });
     }
-    requestAnimationFrame(frame);
+    function start() {
+      last = 0;                                                          // no time step across a pause
+      raf = requestAnimationFrame(frame);
+      return function stop() { cancelAnimationFrame(raf); };
+    }
+    return start;
   };
 })(window);
