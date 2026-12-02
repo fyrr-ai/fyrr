@@ -15,7 +15,15 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from ..arrow import Delete, Metadata, Section, Upsert, document_changes
+from ..arrow import (
+    Delete,
+    Metadata,
+    Section,
+    Upsert,
+    batch_bytes,
+    batch_weight,
+    document_changes,
+)
 from ..connector import Connector, ContentBatch, ListingBatch
 from ..validate import MAX_URI_BYTES
 from .changes import (
@@ -226,18 +234,21 @@ class Notion(Connector[Settings, Scope]):
 
         def hand(change: Upsert | Delete) -> Iterator[ContentBatch]:
             nonlocal size
-            # Include located-section metadata and Arrow offsets in the bound.
-            weight = document_changes([change]).get_total_buffer_size()
-            if weight > limits.max_bytes and isinstance(change, Upsert):
+            encoded = document_changes([change])
+            if encoded.get_total_buffer_size() > limits.max_bytes and isinstance(change, Upsert):
                 change = replace(change, sections=QUARANTINE)
-                weight = document_changes([change]).get_total_buffer_size()
-            if weight > limits.max_bytes:
+                encoded = document_changes([change])
+            if encoded.get_total_buffer_size() > limits.max_bytes:
                 raise ValueError("notion_batch_limit")
+            # The sum of the pending changes' `batch_weight`s bounds the batch's bytes.
+            weight = batch_weight(encoded)
             previous = pending.get(change.root_id)
-            old_weight = document_changes([previous]).get_total_buffer_size() if previous else 0
+            old_weight = batch_weight(document_changes([previous])) if previous else 0
+            candidate = {**pending, change.root_id: change}
+            bound = size - old_weight + weight
             if pending and (
                 (previous is None and len(pending) >= limits.max_rows)
-                or size - old_weight + weight > limits.max_bytes
+                or batch_bytes(candidate.values(), bound, limits.max_bytes) > limits.max_bytes
             ):
                 yield flush()
                 old_weight = 0

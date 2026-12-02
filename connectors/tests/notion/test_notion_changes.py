@@ -131,3 +131,29 @@ def test_too_many_roots_for_the_cursor_fail_instead_of_being_cut(
     with pytest.raises(ValueError, match="notion_cursor_too_large"):
         index.sync()
     assert index.cursor is None
+
+
+def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(notion):
+    """Alone, neither a page of located sections nor a quarantine marker holds
+    a location bitmap; together each location column does, so their batch is
+    larger than their sizes add up to. At one byte under it, they are two
+    batches (#605)."""
+    from notion_kit import Index
+
+    notion.page_size = 100
+    blocks = []
+    for n in range(2_000):
+        blocks += [block("heading_1", f"H{n}"), block("paragraph", f"T{n}.")]
+    notion.page("located", "root", title="Located", blocks=blocks)
+    notion.page("big", "root", title="Big", blocks=[block("paragraph", "x" * 70_000)])
+
+    def batches(max_bytes):
+        index = Index(notion)
+        index.limits = {**index.limits, "max_bytes": max_bytes}
+        return [b.changes for b in index.run() if b.changes.num_rows]
+
+    (whole,) = batches(1 << 24)
+    assert whole.num_rows == 2
+    limit = whole.get_total_buffer_size() - 1
+    sizes = [changes.get_total_buffer_size() for changes in batches(limit)]
+    assert len(sizes) == 2 and max(sizes) <= limit

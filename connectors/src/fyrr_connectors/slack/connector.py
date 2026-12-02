@@ -275,7 +275,7 @@ class Slack(Connector[Settings, Scope]):
         self._open(cursor)
         durable = cursor or Cursor(self.state.scope).encode()
         pending: dict[str, Upsert | Delete] = {}
-        # The Arrow bytes of each pending change alone; their sum bounds the batch's.
+        # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
         weights: dict[str, int] = {}
         acknowledged = set(self.known)
 

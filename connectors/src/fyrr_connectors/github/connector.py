@@ -267,7 +267,7 @@ class GitHub(Connector[Settings, Scope]):
         pending: dict[str, Upsert | Delete] = {}
         limits = self.context.limits
 
-        # The Arrow bytes of each pending change alone; their sum bounds the batch's.
+        # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
         weights: dict[str, int] = {}
 
         def flush(frontier: str) -> ContentBatch:
