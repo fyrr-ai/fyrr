@@ -532,6 +532,22 @@ async fn tools_batch_claims_the_lists_of_a_copied_namespace_on_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A warm reader's flat scan of 3,000 rows in one fragment decodes them in
+/// bounded batches.
+#[tokio::test]
+#[ignore = "real writer, publication of 3,000 rows and a warm reader"]
+async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
+    let (config, root, writer) = super::write_api::started("").await;
+    mirrored(&config);
+    posted(&writer, lists(&[(1, true); 3000], 0, true)).await;
+    drop(writer);
+    reader_test_on(
+        &config,
+        "serve::tests::embedding::a_warm_flat_scan_decodes_bounded_batches_on_storage",
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Lets the reader of `config` mirror long lists whole.
 fn mirrored(config: &std::path::Path) {
     let text = std::fs::read_to_string(config).unwrap();

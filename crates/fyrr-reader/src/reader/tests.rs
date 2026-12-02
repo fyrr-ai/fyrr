@@ -1111,19 +1111,6 @@ fn a_rescore_pool_is_flat_from_halfway_to_its_last_row() {
     assert!(!flat(1200, |n| if n < 74.0 { 1.0 } else { f32::NAN }));
 }
 
-/// Lance's flat scan decodes a batch for each compute thread at once
-/// (`batch_readahead`): together they are no more rows than a batch claims.
-#[test]
-fn a_flat_scan_decodes_no_more_rows_at_once_than_a_batch_claims() {
-    let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus();
-    let rows = super::dense::flat_batch_rows();
-    assert!(
-        rows * threads <= DENSE_CANDIDATES * RESCORE_MAXIMUM,
-        "{rows} × {threads}"
-    );
-    assert!((1..=256).contains(&rows));
-}
-
 #[test]
 fn an_exact_scan_stops_one_row_past_its_bound() {
     use super::dense::exact_scan_bound;

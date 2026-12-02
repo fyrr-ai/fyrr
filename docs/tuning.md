@@ -222,9 +222,12 @@ every vector of each rescored row (2 bytes per dimension, or 4 with
 queries (`queries` or `sub_queries`) reserves memory for the 1,200 rows it may rescore, each
 of the longest list a row of the attribute has held (each publication records it, and a copy
 keeps its source's), or for all the vectors the data files have room for if those are fewer
-or the longest list is not known, and answers `busy` when they do not fit. A search that scans
-the rows flat decodes no more rows at once than that: Lance decodes a batch on each compute
-thread, of 1,200 rows divided among them, at most 256. A namespace with fewer vectors than Lance trains an
+or the longest list is not known. The queries run one after the other, and it reserves, once,
+for the rows a flat scan of one holds at once: on a warm reader Lance decodes batches of 1,024
+rows, one ahead, computes the distances of one batch on each compute thread, and keeps up to
+2,400 rows in its top-k. It answers `busy` when they do not fit. Batches of 1,024 rows, one
+ahead, answered as fast as Lance's default ones decoded on every thread, or faster, on
+3,000,000 rows of 128 dimensions; smaller ones were up to 60 % slower. A namespace with fewer vectors than Lance trains an
 index from (a few hundred) is scanned. The partitions of the index are sized by
 the rows that hold vectors, not by the vectors in them.
 

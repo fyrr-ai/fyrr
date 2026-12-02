@@ -64,13 +64,22 @@ impl FilterPlan {
     }
 }
 
-/// The rows of a batch of Lance's own vector search, which scans the rows flat
-/// without the index. Lance decodes up to `batch_readahead` batches at once, by
-/// default one for each compute thread: together they hold no more rows than a
-/// batch claims (`batch_claim`), and a batch at most 256.
-pub(super) fn flat_batch_rows() -> usize {
+/// The rows of a batch of Lance's own vector search on a warm reader, when it
+/// scans the rows flat without the index, and the batches it decodes ahead of
+/// the distances (`batch_readahead`). Measured on 3,000,000 rows of 128
+/// dimensions (#591), these batches answered as fast as Lance's default ones of
+/// 8,192 rows decoded on every compute thread, or faster; smaller ones, slower.
+const FLAT_BATCH_ROWS: usize = 1024;
+const FLAT_READAHEAD: usize = 1;
+
+/// The rows whose vectors a flat scan of one query holds at once: the batches
+/// Lance decodes ahead, one batch on each compute thread whose distances
+/// `KNNVectorDistanceExec` computes, and the rows its top-k keeps, up to twice
+/// the most a search asks for. A cold reader's batches of 256 rows, decoded on
+/// every compute thread, are fewer.
+pub(crate) fn flat_rows() -> u64 {
     let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus();
-    (DENSE_CANDIDATES * RESCORE_MAXIMUM / threads.max(1)).clamp(1, 256)
+    ((FLAT_READAHEAD + threads) * FLAT_BATCH_ROWS + 2 * DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64
 }
 
 /// An exact search reads every selected row, so it takes at most
@@ -122,17 +131,18 @@ impl PreparedReader {
             .is_some_and(|vector| vector.multi)
     }
 
-    /// The numbers a rescored row of a vector attribute decodes: its dimensions,
-    /// times, of a multi-vector attribute, the longest list a row has held. The
-    /// rows a search rescores hold no more vectors than the table, so no more
-    /// than the data files have room for are counted for them together.
-    pub(super) fn row_numbers(&self, attribute: Option<&str>) -> Result<u64> {
+    /// The numbers that `rows` rows of a vector attribute decode, no fewer than
+    /// rows of the built-in vector: their dimensions, times, of a multi-vector
+    /// attribute, the longest list a row has held. The rows hold no more vectors
+    /// than the table, so no more than the data files have room for are counted.
+    pub(super) fn decoded_numbers(&self, attribute: Option<&str>, rows: u64) -> Result<u64> {
         let dimensions = u64::from(self.vector_dimensions(attribute)?);
+        let floor = rows.saturating_mul(u64::from(self.config.embedding.dimensions));
         let Some(name) = attribute.filter(|_| self.is_multi(attribute)) else {
-            return Ok(dimensions);
+            return Ok(rows.saturating_mul(dimensions).max(floor));
         };
         let fragments = &self.dataset.manifest().fragments;
-        let rows: u64 = fragments
+        let physical: u64 = fragments
             .iter()
             .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
             .sum();
@@ -140,14 +150,14 @@ impl PreparedReader {
             .iter()
             .map(crate::storage::data_bytes)
             .fold(0, u64::saturating_add);
-        let held = (self.config.namespace.settings).vectors_held(name, rows, bytes);
-        // A namespace copied from another starts without the longest lists.
+        let held = (self.config.namespace.settings).vectors_held(name, physical, bytes);
+        // A namespace that an older release wrote does not know its longest lists.
         let longest = self.manifest.longest_lists.get(name).copied();
-        let vectors = held
-            .div_ceil((DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64)
-            .min(longest.unwrap_or(u64::MAX))
-            .max(1);
-        Ok(dimensions.saturating_mul(vectors))
+        let vectors = rows
+            .saturating_mul(longest.unwrap_or(u64::MAX))
+            .min(held)
+            .max(rows);
+        Ok(dimensions.saturating_mul(vectors).max(floor))
     }
 
     /// Checks the numbers of a query of a vector attribute: one vector of its
@@ -541,7 +551,12 @@ impl PreparedReader {
             if self.filter_selection.as_ref().is_some_and(|f| f.masked) {
                 scan.with_row_id_prefilter(self.selected_rows().clone());
             }
-            scan.batch_size(flat_batch_rows());
+            if self.preparation_reservation.warm() {
+                scan.batch_size(FLAT_BATCH_ROWS);
+                scan.batch_readahead(FLAT_READAHEAD);
+            } else {
+                scan.batch_size(256);
+            }
             scan.nearest(column, query, requested)
                 .map_err(|_| EmbeddingInvalid)?
                 .use_index(use_index);
@@ -550,6 +565,11 @@ impl PreparedReader {
             ));
             scan.nprobes(nprobes)
                 .refine(u32::try_from((pool / requested).max(1)).map_err(|_| InvalidArgument)?);
+            #[cfg(test)]
+            if !use_index && self.test_hooks.flat_plan.lock().unwrap().is_some() {
+                let plan = scan.analyze_plan().await.map_err(|_| StorageUnavailable)?;
+                *self.test_hooks.flat_plan.lock().unwrap() = Some(plan);
+            }
             let batch = scan
                 .try_into_batch()
                 .await

@@ -1,5 +1,8 @@
 use super::*;
 
+/// The rows a search rescores: the deepest pool a tie expands to.
+const RESCORED_ROWS: u64 = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64;
+
 type LexicalQuery = Result<(Vec<Candidate>, u64, u64)>;
 type DenseQuery = Result<(Vec<Candidate>, Option<Vec<f32>>)>;
 impl PreparedReader {
@@ -169,10 +172,12 @@ impl PreparedReader {
         // Default requests retain their existing claims and executable path.
         self.response_claim =
             if args.queries.is_some() && self.selected_rows().max_len().unwrap_or(0) != 0 {
+                let attribute = args.vector_attribute.as_deref();
                 Some(self.batch_claim(
                     queries.len(),
                     queries.len() * k,
-                    self.row_numbers(args.vector_attribute.as_deref())?,
+                    self.decoded_numbers(attribute, RESCORED_ROWS)?,
+                    self.decoded_numbers(attribute, super::dense::flat_rows())?,
                 )?)
             } else {
                 None
@@ -288,31 +293,33 @@ impl PreparedReader {
         }
     }
 
-    /// The claim for a batch of `queries` retrievals, of rows that decode at
-    /// most `numbers` numbers ([`Self::row_numbers`]), that answer with at most
-    /// `documents` documents. It counts no fewer numbers than the built-in
-    /// vector has.
+    /// The claim for a batch of `queries` retrievals that answer with at most
+    /// `documents` documents. Each keeps the rows it rescores, whose vectors are
+    /// `rescored` numbers ([`Self::decoded_numbers`]); the queries run one after
+    /// the other, and the one that runs may scan rows flat, whose vectors are
+    /// `flat` numbers ([`super::dense::flat_rows`]).
     fn batch_claim(
         &self,
         queries: usize,
         documents: usize,
-        numbers: u64,
+        rescored: u64,
+        flat: u64,
     ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
-        let numbers = numbers.max(u64::from(self.config.embedding.dimensions));
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
         let candidate_bytes =
             (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES) as u64;
         // A selection masks rows after Lance decodes them: it does not bound them.
-        let candidates = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64;
         // Expanded tie sets, decoded vectors and distance-kernel scratch.
         let bytes = (queries as u64)
             .saturating_mul(
-                candidates
-                    .saturating_mul(candidate_bytes.saturating_add(numbers.saturating_mul(8)))
+                RESCORED_ROWS
+                    .saturating_mul(candidate_bytes)
+                    .saturating_add(rescored.saturating_mul(8))
                     .saturating_add(
                         LEXICAL_CANDIDATES as u64 * 1024u64.div_ceil(50) * candidate_bytes,
                     ),
             )
+            .saturating_add(flat.saturating_mul(8))
             // Includes hydrated metadata/text, typed/JSON copies and escaped
             // structured + textual MCP output through transport buffering.
             .saturating_add(documents.min(max_documents) as u64 * 1024 * 1024);
@@ -353,16 +360,17 @@ impl PreparedReader {
         if args.members.fusion.is_none() && documents > max_documents {
             return Err(InvalidArgument);
         }
-        let mut numbers = 0;
+        let (mut rescored, mut flat) = (0, 0);
         for sub in subs {
             let attribute = sub.vector_attribute.as_deref();
             self.check_vector_attribute(attribute, sub.vector.as_deref(), sub.vectors.as_deref())?;
-            numbers = numbers.max(self.row_numbers(attribute)?);
+            rescored = rescored.max(self.decoded_numbers(attribute, RESCORED_ROWS)?);
+            flat = flat.max(self.decoded_numbers(attribute, super::dense::flat_rows())?);
         }
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
             return Ok(self.nothing_admitted());
         }
-        self.response_claim = Some(self.batch_claim(subs.len(), documents, numbers)?);
+        self.response_claim = Some(self.batch_claim(subs.len(), documents, rescored, flat)?);
         // The vectors of the sub-queries that bring none, embedded together.
         // shortcut: a missing embedding is awaited with the execution slot
         // held, where a single query releases it; release it too if parked

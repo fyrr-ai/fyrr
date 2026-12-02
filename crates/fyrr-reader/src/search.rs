@@ -526,6 +526,8 @@ mod scope;
 mod authorization;
 #[path = "reader/dense.rs"]
 mod dense;
+#[cfg(test)]
+pub(crate) use dense::flat_rows;
 #[path = "reader/hydrate.rs"]
 mod hydrate;
 #[path = "reader/lexical.rs"]

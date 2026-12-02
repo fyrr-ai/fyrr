@@ -330,10 +330,10 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         let pages = reader.response_claim.take().unwrap().num_permits();
         claims.push(pages as u64 * crate::generation::PAGE_BYTES);
     }
-    // Two sub-queries of 1,200 candidate vectors, 8 bytes for each number,
-    // though the fixture selects fewer rows: Lance decodes a batch before the
-    // selection masks it.
-    let vectors = |dimensions: u64| 2 * 1200 * dimensions * 8;
+    // Two sub-queries of 1,200 candidate vectors, and the rows a flat scan holds
+    // once, 8 bytes for each number, though the fixture selects fewer rows:
+    // Lance decodes a batch before the selection masks it.
+    let vectors = |dimensions: u64| (2 * 1200 + crate::search::flat_rows()) * dimensions * 8;
     let grown = vectors(8192) - vectors(1024);
     assert!(
         claims[2].abs_diff(claims[0] + grown) <= crate::generation::PAGE_BYTES,
@@ -384,6 +384,51 @@ async fn a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
         claim >= 2 * vectors * 128 * 8,
         "{claim} < {vectors} vectors"
     );
+}
+
+/// A warm reader's flat scan decodes batches of at most 1,024 rows: an exact
+/// search of the publication's 3,000 rows of one fragment takes three or more.
+#[tokio::test]
+#[ignore = "real publication of 3,000 rows in one fragment"]
+async fn a_warm_flat_scan_decodes_bounded_batches_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    assert!(reader.preparation_reservation.warm());
+    *reader.test_hooks.flat_plan.lock().unwrap() = Some(String::new());
+    let mut vector = vec![0.0; 1024];
+    vector[1] = 1.0;
+    let args: SearchInput = serde_json::from_value(json!({
+        "vector": vector, "exact": true, "limit": 1, "output": "metadata",
+    }))
+    .unwrap();
+    reader.search(&args).await.unwrap();
+    let plan = reader.test_hooks.flat_plan.lock().unwrap().take().unwrap();
+    let knn = plan
+        .lines()
+        .find(|line| line.contains("KNNVectorDistance"))
+        .unwrap_or_else(|| panic!("{plan}"));
+    // DataFusion writes counts as "3000", "3.00 K" or "1.20 M".
+    let metric = |name: &str| -> f64 {
+        let value = knn
+            .split(&format!("{name}="))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{knn}"));
+        let value = value.split([',', ']']).next().unwrap();
+        let (number, unit) = value.split_once(' ').unwrap_or((value, ""));
+        let scale = match unit {
+            "K" => 1e3,
+            "M" => 1e6,
+            _ => 1.0,
+        };
+        number.parse::<f64>().unwrap() * scale
+    };
+    let (rows, batches) = (metric("output_rows"), metric("output_batches"));
+    assert!(rows >= 3000.0, "{knn}");
+    assert!(batches >= (rows / 1024.0).ceil(), "{knn}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
