@@ -23,6 +23,25 @@ pub(super) fn pause(stage: &str) {
     }
 }
 
+/// Callbacks a delimited listing runs before it checks a common prefix, by the
+/// prefix's directory: each runs once, and only the test that set it sees it.
+#[allow(clippy::type_complexity)]
+static BEFORE_PREFIX_CHECK: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(super) fn before_prefix_check(directory: &std::path::Path) {
+    let hook = {
+        let mut hooks = BEFORE_PREFIX_CHECK.lock().expect("prefix hooks");
+        hooks
+            .iter()
+            .position(|(path, _)| path == directory)
+            .map(|at| hooks.remove(at).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Test-only gate: with `FYRR_TEST_LOCAL_HOLD_<STAGE>` set, a write announces
 /// the stage once by creating the named file and continues when the file
 /// with the added extension `go` appears.
@@ -1529,5 +1548,35 @@ fn local_store_processes_stress_the_same_and_different_objects() {
         .delete_blocking(&at(&store, "namespaces/ns/missing"))
         .unwrap();
     assert!(staged(&root).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A namespace directory removed between the delimited walk and the check of
+/// its prefix is not listed, as a file removed during a listing is not
+/// (#399, N78). Any other failure still fails the listing.
+#[tokio::test]
+async fn local_store_delimited_listing_drops_a_prefix_that_vanished() {
+    let root = scratch("vanished-prefix");
+    let store = LocalStore::open(&root).unwrap();
+    for name in ["namespaces/kept/head.json", "namespaces/gone/head.json"] {
+        store
+            .put(&at(&store, name), b"{}".to_vec().into())
+            .await
+            .unwrap();
+    }
+    let gone = root.join("namespaces/gone");
+    let directory = store
+        .inner
+        .path_to_filesystem(&at(&store, "namespaces/gone"))
+        .unwrap();
+    BEFORE_PREFIX_CHECK.lock().unwrap().push((
+        directory,
+        Box::new(move || std::fs::remove_dir_all(&gone).unwrap()),
+    ));
+    let listed = store
+        .list_with_delimiter(Some(&at(&store, "namespaces")))
+        .await
+        .unwrap();
+    assert_eq!(listed.common_prefixes, [at(&store, "namespaces/kept")]);
     std::fs::remove_dir_all(root).unwrap();
 }
