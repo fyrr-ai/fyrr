@@ -162,6 +162,17 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
             .unwrap(),
         ))
     };
+    // The scheduler checks the publication and warms the namespace when it
+    // starts. A request queued behind that work on a busy host passed its
+    // deadline before its admission began; once the namespace is warm, the
+    // deadline passes while the admission is held.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while service.publication().await["warm_ready"] != true {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reader warms its namespace");
     // The admission scan is held, and never released, past the deadline.
     hooks
         .admission_scan
