@@ -12,7 +12,7 @@ import os
 import re
 import types
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import (
     Any,
     ClassVar,
@@ -111,7 +111,8 @@ class _Field:
     name: str
     annotation: Any
     required: bool
-    default: Any
+    #: Makes the default value: a fresh one for each parse and schema.
+    make_default: Callable[[], Any]
     constraints: Mapping[str, Any]
 
 
@@ -136,15 +137,15 @@ class ConfigModel:
                 field.default is not dataclasses.MISSING
                 or field.default_factory is not dataclasses.MISSING
             )
-            default = field.default
-            if field.default_factory is not dataclasses.MISSING:
-                default = field.default_factory()
+            make_default = field.default_factory
+            if make_default is dataclasses.MISSING:
+                make_default = lambda value=field.default: value  # noqa: E731
             fields.append(
                 _Field(
                     field.name,
                     hints[field.name],
                     not has_default,
-                    default,
+                    make_default,
                     field.metadata.get("fyrr", {}),
                 )
             )
@@ -162,8 +163,10 @@ class ConfigModel:
             schema.update(field.constraints)
             if field.required:
                 required.append(field.name)
-            elif field.default is not None and not _is_secret(field.annotation):
-                schema["default"] = _json_default(field.default)
+            elif not _is_secret(field.annotation):
+                default = field.make_default()
+                if default is not None:
+                    schema["default"] = _json_default(default)
             properties[field.name] = schema
         result: dict[str, Any] = {"type": "object"}
         if cls.__doc__ and cls.__doc__ is not ConfigModel.__doc__:
@@ -192,7 +195,7 @@ class ConfigModel:
             if field.name not in data:
                 if field.required:
                     raise ConfigError(at, "missing field")
-                values[field.name] = field.default
+                values[field.name] = field.make_default()
                 continue
             values[field.name] = _convert(field.annotation, data[field.name], at, field.constraints)
         return cls(**values)
