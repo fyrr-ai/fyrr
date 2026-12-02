@@ -401,10 +401,10 @@ pub fn complete_read(envelope: &PreparedEnvelope) -> bool {
 
 /// Per-row permissions are reapplied from their separate revision before content,
 /// in the publication `sequence`.
-/// A root's rows are read [`STEP_ROWS`] at a time and written in steps of at
-/// most a group's rows and bytes, a row alone being a step, so that an
-/// envelope is never refused for what it rewrites: the steps are staged as one
-/// change of the dataset.
+/// The rows of a page of changed roots are read with one scan, [`STEP_ROWS`] at a
+/// time, and written in steps of at most a group's rows and bytes, a row alone
+/// being a step, so that an envelope is never refused for what it rewrites: the
+/// steps are staged as one change of the dataset.
 pub async fn permissions(
     config: &Config,
     dataset: &Dataset,
@@ -422,6 +422,8 @@ pub async fn permissions(
     let previous = states(dataset, &envelope.source_id, &roots).await?;
     let mut changed = Vec::new();
     let mut steps = Steps::default();
+    // Each changed document, with its state and permission.
+    let mut writes = Vec::new();
     for document in &payload.documents {
         let mut state = previous.get(&document.root_id).cloned().unwrap_or_default();
         // Only a first publication applies content before permissions. There, as
@@ -449,46 +451,67 @@ pub async fn permissions(
             },
             containers: document.containers.clone(),
         };
-        let filter = keys_filter(&envelope.source_id, std::slice::from_ref(&document.root_id));
-        state.permission = Some(permission.clone());
+        state.permission = Some(permission);
+        changed.push(keys_filter(
+            &envelope.source_id,
+            std::slice::from_ref(&document.root_id),
+        ));
+        writes.push((document.root_id.clone(), state));
+    }
+    // The rows of the changed roots, a page of roots at a time.
+    for page in writes.chunks(256) {
+        let mut of_root: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (at, (root, ..)) in page.iter().enumerate() {
+            of_root.entry(root.as_str()).or_default().push(at);
+        }
+        let roots: Vec<String> = of_root.keys().map(|root| (*root).to_owned()).collect();
         let mut scan = dataset.scan();
-        scan.filter(&filter)
+        scan.filter(&keys_filter(&envelope.source_id, &roots))
             .map_err(|_| WriterError::ChangedRowsInvalid)?;
         let mut stream = in_steps(&mut scan)
             .try_into_stream()
             .await
             .map_err(|_| WriterError::ChangedRowScanFailed)?;
-        let mut found = false;
+        let mut found = vec![false; page.len()];
         while let Some(rows) = stream
             .try_next()
             .await
             .map_err(|_| WriterError::ChangedRowScanFailed)?
         {
             for row in 0..rows.num_rows() {
-                found = true;
-                let tokens = if strings(&rows, "source_id")?.value(row)
-                    == state_source(&envelope.source_id)
-                {
-                    Vec::new()
-                } else {
-                    effective_readers(own_readers(&rows, row)?.as_deref(), &permission.readers)
-                };
-                steps
-                    .push(config, with_state(&rows.slice(row, 1), &state, &tokens)?)
-                    .await?;
+                let root = strings(&rows, "root_id")?.value(row);
+                for &at in of_root.get(root).ok_or(WriterError::ChangedRowsInvalid)? {
+                    let (_, state) = &page[at];
+                    let permission = state
+                        .permission
+                        .as_ref()
+                        .ok_or(WriterError::ChangedRowsInvalid)?;
+                    found[at] = true;
+                    let tokens = if strings(&rows, "source_id")?.value(row)
+                        == state_source(&envelope.source_id)
+                    {
+                        Vec::new()
+                    } else {
+                        effective_readers(own_readers(&rows, row)?.as_deref(), &permission.readers)
+                    };
+                    steps
+                        .push(config, with_state(&rows.slice(row, 1), state, &tokens)?)
+                        .await?;
+                }
             }
         }
-        if !found {
-            let marker = marker_row(
-                config.embedding.dimensions,
-                config.namespace.settings.dense_element,
-                &envelope.source_id,
-                &document.root_id,
-                &state,
-            )?;
-            steps.push(config, marker).await?;
+        for ((root, state), found) in page.iter().zip(found) {
+            if !found {
+                let marker = marker_row(
+                    config.embedding.dimensions,
+                    config.namespace.settings.dense_element,
+                    &envelope.source_id,
+                    root,
+                    state,
+                )?;
+                steps.push(config, marker).await?;
+            }
         }
-        changed.push(filter);
     }
     Ok((changed, steps.finish(config).await?))
 }

@@ -79,6 +79,18 @@ pub async fn content(
     // The rows and bytes of the stored rows a patch loads, held until they are
     // written.
     let mut held = (0u64, 0u64);
+    let mut patched = Patched {
+        dataset,
+        source: &envelope.source_id,
+        roots: documents
+            .iter()
+            .filter(|d| d.patch.is_some() && d.intent != DocumentIntent::Delete)
+            .map(|d| d.root_id.clone())
+            .collect(),
+        next: 0,
+        page: BTreeMap::new(),
+        schema: None,
+    };
     for document in documents.iter() {
         let old = previous.get(&document.root_id);
         // A patch never creates a document: one that is not there is skipped.
@@ -187,16 +199,7 @@ pub async fn content(
                     containers: Vec::new(),
                 });
             }
-            let stored = dataset
-                .scan()
-                .filter(&rows_filter(
-                    &envelope.source_id,
-                    std::slice::from_ref(&document.root_id),
-                ))
-                .map_err(|_| WriterError::ChangedRowsInvalid)?
-                .try_into_batch()
-                .await
-                .map_err(|_| WriterError::ChangedRowScanFailed)?;
+            let stored = patched.rows(config, held, &document.root_id).await?;
             match hold_rows(config, &mut held, &stored) {
                 Ok(()) => {}
                 // A patch holds whole rows of what is stored, a size its request
@@ -478,6 +481,145 @@ async fn matching(
         .collect()))
 }
 
+/// The roots that patches read, in the order of the documents, whose stored rows
+/// are read a page of roots at a time.
+const PATCH_PAGE: usize = 32;
+
+/// The stored rows of a root of the page held.
+enum Held {
+    /// Read with the page.
+    Read(Vec<RecordBatch>),
+    /// The page had more rows than the envelope can still hold: each of its roots
+    /// is read alone.
+    Alone,
+}
+
+/// The stored rows of the roots that patches read: one scan reads those of a page
+/// of [`PATCH_PAGE`] roots, in steps, unless they are more than the envelope can
+/// still hold.
+struct Patched<'a> {
+    dataset: &'a Dataset,
+    source: &'a str,
+    roots: Vec<String>,
+    /// Where the page after the one held starts.
+    next: usize,
+    /// The roots of the page held that were not taken yet.
+    page: BTreeMap<String, Held>,
+    schema: Option<arrow_schema::SchemaRef>,
+}
+
+impl Patched<'_> {
+    /// The stored rows of `root`, the content rows without its tombstone, while
+    /// `held` is held.
+    async fn rows(&mut self, config: &Config, held: (u64, u64), root: &str) -> Result<RecordBatch> {
+        if !self.page.contains_key(root) {
+            let at = (self.roots[self.next..].iter().position(|r| r == root))
+                .map(|at| at + self.next)
+                .or_else(|| self.roots.iter().position(|r| r == root))
+                .ok_or(WriterError::ChangedRowsInvalid)?;
+            let end = (at + PATCH_PAGE).min(self.roots.len());
+            let roots = self.roots[at..end].to_vec();
+            // What the page held of roots that were not taken is let go first.
+            self.page.clear();
+            self.page = self.read(config, held, &roots).await?;
+            self.next = end;
+        }
+        let schema = self.schema.clone().ok_or(WriterError::ChangedRowsInvalid)?;
+        match self.page.remove(root) {
+            Some(Held::Read(batches)) => arrow_select::concat::concat_batches(&schema, &batches)
+                .map_err(|_| WriterError::ChangedRowsInvalid),
+            Some(Held::Alone) => self
+                .dataset
+                .scan()
+                .filter(&rows_filter(self.source, &[root.to_owned()]))
+                .map_err(|_| WriterError::ChangedRowsInvalid)?
+                .try_into_batch()
+                .await
+                .map_err(|_| WriterError::ChangedRowScanFailed),
+            None => Err(WriterError::ChangedRowsInvalid),
+        }
+    }
+
+    /// The rows of `roots`, split by root as they are read, or each root to be
+    /// read alone once they are more than what the envelope can hold beside `held`.
+    async fn read(
+        &mut self,
+        config: &Config,
+        held: (u64, u64),
+        roots: &[String],
+    ) -> Result<BTreeMap<String, Held>> {
+        debug_assert!(self.page.is_empty(), "a page is read while another is held");
+        let mut scan = self.dataset.scan();
+        scan.filter(&rows_filter(self.source, roots))
+            .map_err(|_| WriterError::ChangedRowsInvalid)?;
+        self.schema = Some(
+            scan.schema()
+                .await
+                .map_err(|_| WriterError::ChangedRowsInvalid)?,
+        );
+        let mut stream = in_steps(&mut scan)
+            .try_into_stream()
+            .await
+            .map_err(|_| WriterError::ChangedRowScanFailed)?;
+        let room = (
+            fyrr_reader::storage::group_max_rows().saturating_sub(held.0),
+            config
+                .writer
+                .commit
+                .group_max_bytes
+                .as_u64()
+                .saturating_sub(held.1),
+        );
+        // The rows and bytes read, as `hold_rows` counts them: the overhead of
+        // rows once.
+        let mut read = (0u64, crate::apply::ROW_OVERHEAD_BYTES);
+        let mut page: BTreeMap<String, Vec<RecordBatch>> = roots
+            .iter()
+            .map(|root| (root.clone(), Vec::new()))
+            .collect();
+        while let Some(batch) = stream
+            .try_next()
+            .await
+            .map_err(|_| WriterError::ChangedRowScanFailed)?
+        {
+            let (count, bytes) = row_size(std::slice::from_ref(&batch))?;
+            read = (
+                read.0.saturating_add(count),
+                read.1
+                    .saturating_add(bytes.saturating_sub(crate::apply::ROW_OVERHEAD_BYTES)),
+            );
+            if read.0 > room.0 || read.1 > room.1 {
+                return Ok(roots
+                    .iter()
+                    .map(|root| (root.clone(), Held::Alone))
+                    .collect());
+            }
+            let mut of_root: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+            let ids = strings(&batch, "root_id")?;
+            for row in 0..batch.num_rows() {
+                of_root
+                    .entry(ids.value(row))
+                    .or_default()
+                    .push(u32::try_from(row).map_err(|_| WriterError::ChangedRowsInvalid)?);
+            }
+            for (root, rows) in of_root {
+                let rows = arrow_select::take::take_record_batch(
+                    &batch,
+                    &arrow_array::UInt32Array::from(rows),
+                )
+                .map_err(|_| WriterError::ChangedRowsInvalid)?;
+                page.get_mut(root)
+                    .ok_or(WriterError::ChangedRowsInvalid)?
+                    .push(rows);
+            }
+        }
+        Ok(page
+            .into_iter()
+            .map(|(root, batches)| (root, Held::Read(batches)))
+            .collect())
+    }
+}
+
 type RecordReaders = BTreeMap<(String, String), Vec<String>>;
 pub(super) async fn content_state(
     dataset: &Dataset,
@@ -580,4 +722,62 @@ fn stage_row(
     }
     let batch = with_state(&row_batch, next, &tokens)?;
     Ok((batch, acl_changed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{RecordBatchIterator, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    /// What a page held of roots that were skipped is let go before the next page
+    /// is read: one page of stored rows at a time. Each root taken has its own rows.
+    #[tokio::test]
+    async fn a_page_of_patched_roots_is_let_go_before_the_next_is_read() {
+        let (config, storage) = crate::lease::tests::local_config("patch-pages");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let roots: Vec<String> = (0..2 * PATCH_PAGE).map(|r| format!("r{r:03}")).collect();
+        // Two rows a root.
+        let ids: Vec<&str> = roots.iter().flat_map(|r| [r.as_str(); 2]).collect();
+        let texts: Vec<String> = ids.iter().map(|id| format!("text of {id}")).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["s"; ids.len()])),
+                Arc::new(StringArray::from(ids)),
+                Arc::new(StringArray::from(texts)),
+            ],
+        )
+        .unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            storage.join("rows.lance").to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut patched = Patched {
+            dataset: &dataset,
+            source: "s",
+            roots: roots.clone(),
+            next: 0,
+            page: BTreeMap::new(),
+            schema: None,
+        };
+        // The first root of each page is taken; the others are skipped.
+        for root in [&roots[0], &roots[PATCH_PAGE]] {
+            let rows = patched.rows(&config, (0, 0), root).await.unwrap();
+            assert_eq!(rows.num_rows(), 2);
+            let taken = strings(&rows, "root_id").unwrap();
+            assert!(taken.iter().all(|id| id == Some(root.as_str())), "{root}");
+        }
+        assert_eq!(patched.page.len(), PATCH_PAGE - 1);
+        std::fs::remove_dir_all(storage).unwrap();
+    }
 }
