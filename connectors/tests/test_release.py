@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import os
+import shutil
 import subprocess
 import textwrap
 from pathlib import Path
@@ -123,3 +124,141 @@ def test_release_retry_finishes_before_publication(tmp_path, failure):
             )
             assert pushed < max(i for i, line in enumerate(events) if line == join)
             assert f"docker:image tag {image}:wt-0123456789ab {name}-{arch}" in events
+
+
+REPO = Path(__file__).parents[2]
+# Stand-ins for the preflight, the wheel build and rustc; each records how it ran.
+DOCTOR = """#!/usr/bin/env bash
+root="$(dirname "$0")/.."
+echo "doctor $*" >> "$root/events"
+[[ ! -e "$root/doctor-fails" ]] || { echo 'FAIL  forced'; exit 1; }
+echo 'doctor: OK'
+"""
+UV = """#!/usr/bin/env bash
+[[ ! -e "$FAKE_ROOT/uv-fails" ]] || { echo 'packaging failed' >&2; exit 1; }
+[[ "$1 $2" == "build --wheel" ]] || exit 2
+out="$5"
+mkdir -p "$out"
+date +%s%N > "$out/fyrr_connectors-0.0.0-py3-none-any.whl"
+"""
+PROGRAM = '#include <stdio.h>\nint main(void) { puts("fyrr 0.0.0 (%s)"); return 0; }\n'
+
+
+@pytest.fixture
+def release_root(tmp_path):
+    """A disposable checkout with the real release script and stand-in prerequisites."""
+    if not all(map(shutil.which, ("cc", "readelf", "sha256sum"))):
+        pytest.skip("needs cc, readelf and sha256sum")
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    for name in ("release", "lib.sh", "pins.env"):
+        (root / "scripts" / name).write_bytes((REPO / "scripts" / name).read_bytes())
+    (root / "scripts/release").chmod(0o755)
+    (root / "scripts/doctor").write_text(DOCTOR)
+    (root / "scripts/doctor").chmod(0o755)
+    for name in (
+        "LICENSE",
+        "NOTICE",
+        "schemas/openapi.json",
+        "fixtures/contracts/a.json",
+        "fixtures/mcp/b.json",
+    ):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(name)
+    (root / "connectors").mkdir()
+    (root / "target").mkdir()
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "uv").write_text(UV)
+    (tools / "rustc").write_text("#!/bin/sh\necho 'rustc 0.0.0 (stand-in)'\n")
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    binaries = tmp_path / "binaries"
+    binaries.mkdir()
+    for name, build in (("fyrr", "full build"), ("fyrr-reader", "reader-only build")):
+        source = tmp_path / f"{name}.c"
+        source.write_text(PROGRAM % build)
+        subprocess.run(["cc", "-o", str(binaries / name), str(source)], check=True)
+    return root, tools, binaries
+
+
+def release(root, tools, binaries, out, *args):
+    env = {
+        **os.environ,
+        "PATH": f"{tools}:{os.environ['PATH']}",
+        "CARGO_HOME": str(root / "no-cargo"),
+        "FAKE_ROOT": str(root),
+    }
+    command = [
+        str(root / "scripts/release"),
+        "--version",
+        "1.2.3",
+        "--out",
+        str(out),
+        "--binaries",
+        str(binaries),
+        *args,
+    ]
+    return subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+
+
+def verified(bundle):
+    subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS"], cwd=bundle, check=True)
+    return {file.name: file.read_bytes() for file in bundle.iterdir()}
+
+
+def test_release_rebuild_keeps_the_last_complete_bundle(release_root, tmp_path):
+    root, tools, binaries = release_root
+    out = tmp_path / "out"
+    bundle = out / "fyrr-1.2.3"
+
+    first = release(root, tools, binaries, out, "--no-images")
+    assert first.returncode == 0, first.stderr
+    before = verified(bundle)
+    manifest = before["manifest.txt"].decode()
+    assert manifest.startswith("fyrr 1.2.3\n")
+    assert "binary_build supplied\n" in manifest
+    assert "images  n/e  (--no-images)\n" in manifest
+    assert {
+        f"fyrr-1.2.3-linux-{os.uname().machine}",
+        "fyrr_connectors-0.0.0-py3-none-any.whl",
+        "SHA256SUMS",
+    } <= set(before)
+
+    # An early failure (preflight) and a late one (packaging, after the binaries
+    # are staged) leave the previous bundle and nothing else.
+    for marker, args in (("doctor-fails", ()), ("uv-fails", ("--no-images",))):
+        (root / marker).touch()
+        failed = release(root, tools, binaries, out, *args)
+        (root / marker).unlink()
+        assert failed.returncode != 0
+        assert verified(bundle) == before
+        assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
+        assert [
+            path.name for path in (root / "target").iterdir() if path.name != "release-logs"
+        ] == []
+
+    rebuilt = release(root, tools, binaries, out, "--no-images")
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    after = verified(bundle)
+    assert (
+        after["fyrr_connectors-0.0.0-py3-none-any.whl"]
+        != before["fyrr_connectors-0.0.0-py3-none-any.whl"]
+    )
+    assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
+
+
+def test_image_free_release_skips_only_the_docker_preflight(release_root, tmp_path):
+    root, tools, binaries = release_root
+    assert release(root, tools, binaries, tmp_path / "out", "--no-images").returncode == 0
+    (root / "doctor-fails").touch()
+    assert release(root, tools, binaries, tmp_path / "out").returncode != 0
+    assert (root / "events").read_text() == "doctor --local\ndoctor \n"
+
+
+def test_failed_first_release_leaves_no_output_directory(release_root, tmp_path):
+    root, tools, binaries = release_root
+    (root / "uv-fails").touch()
+    failed = release(root, tools, binaries, tmp_path / "missing/out", "--no-images")
+    assert failed.returncode != 0
+    assert not (tmp_path / "missing").exists()
