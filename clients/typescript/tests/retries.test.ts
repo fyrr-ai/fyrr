@@ -151,6 +151,19 @@ test("a request that is wrong is not retried, even a read", async (t) => {
   assert.deepEqual(waits, []);
 });
 
+test("a read is retried after an ERR_OUT_OF_RANGE of the caller's transport", async (t) => {
+  // A transport reading a short proxy answer with Buffer.readUInt32BE fails this way; only the
+  // client's own timeout refusal is final.
+  const waits = noSleep(t);
+  const shortRead = () => {
+    throw Object.assign(new RangeError("The value of \"offset\" is out of range."), { code: "ERR_OUT_OF_RANGE" });
+  };
+  const fake = script(shortRead, found());
+  assert.deepEqual((await client(fake).query("ns", {})).hits, []);
+  assert.equal(fake.seen.length, 2);
+  assert.equal(waits.length, 1);
+});
+
 test("a read is not retried after a certificate error", async (t) => {
   const waits = noSleep(t);
   for (const code of ["DEPTH_ZERO_SELF_SIGNED_CERT", "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"]) {

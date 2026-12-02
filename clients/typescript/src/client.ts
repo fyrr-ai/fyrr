@@ -41,7 +41,6 @@ const PERMANENT_CODES = new Set([
   "ERR_INVALID_HTTP_TOKEN",
   "ERR_UNESCAPED_CHARACTERS",
   "ERR_HTTP_INVALID_HEADER_VALUE",
-  "ERR_OUT_OF_RANGE",
   "ERR_FYRR_UNSUPPORTED_ANSWER",
 ]);
 // A certificate that does not verify does not verify the next time: TLS errors are permanent.
@@ -335,9 +334,21 @@ function checkedNumber(name: string, value: number, min: number, integer = false
   return value;
 }
 
+/**
+ * The refusal of a `timeoutMs` that `nodeTransport` cannot keep. A repeat is refused the same way,
+ * so it is final; other `ERR_OUT_OF_RANGE` errors, such as a caller's transport reading a short
+ * buffer, are retried as before.
+ */
+class NodeTimeoutError extends RangeError {
+  readonly code = "ERR_OUT_OF_RANGE";
+}
+
 /** A `timeoutMs` that `nodeTransport` can keep. */
 function checkedNodeTimeout(value: number): number {
-  return checkedNumber("timeoutMs", value, 1, true, MAX_NODE_TIMEOUT_MS);
+  if (!Number.isInteger(value) || value < 1 || value > MAX_NODE_TIMEOUT_MS) {
+    throw new NodeTimeoutError(`timeoutMs must be a whole number from 1 to ${MAX_NODE_TIMEOUT_MS}`);
+  }
+  return value;
 }
 
 /** Whether the connection could not be made, so the request was never sent. */
@@ -355,6 +366,7 @@ function isUnsent(failure: unknown): boolean {
 }
 
 function isPermanent(failure: unknown): boolean {
+  if (failure instanceof NodeTimeoutError) return true;
   const code = (failure as { code?: unknown } | null)?.code;
   return typeof code === "string" && (PERMANENT_CODES.has(code) || TLS_CODE.test(code));
 }
