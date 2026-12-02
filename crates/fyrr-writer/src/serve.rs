@@ -360,7 +360,6 @@ fn note(runs: &mut Runs, namespace: &str, due: &Due) {
 /// A turn of each run, until a write waits: none goes before a write that waited behind one.
 /// After a round of writes (`written`) only
 /// what keeps a namespace bounded is done, one step of it, and what is overdue.
-#[allow(clippy::print_stderr)]
 async fn maintain(
     config: &Config,
     runs: &mut Runs,
@@ -368,11 +367,29 @@ async fn maintain(
     written: bool,
     stop: &AtomicBool,
 ) {
+    let turned = take_turns(config, runs, queue, written, stop).await;
+    for (name, run) in runs.iter_mut() {
+        if !turned.contains(name) {
+            run.passed_over();
+        }
+    }
+}
+
+/// [`maintain`]: the namespaces that had a turn.
+#[allow(clippy::print_stderr)]
+async fn take_turns(
+    config: &Config,
+    runs: &mut Runs,
+    queue: &mut crate::commit::Queue,
+    written: bool,
+    stop: &AtomicBool,
+) -> Vec<String> {
+    let mut turned = Vec::new();
     let waits = |queue: &mut crate::commit::Queue| {
         stop.load(Ordering::Acquire) || crate::write_api::schema_change_waits() || queue.waits()
     };
     if !written && waits(queue) {
-        return;
+        return turned;
     }
     for _ in 0..runs.len() {
         if queue.passed() {
@@ -390,6 +407,7 @@ async fn maintain(
         let namespace = crate::write_api::named(config, &name);
         let turn =
             crate::maintenance::turn(&namespace, &mut run, one_step, &mut || waits(queue)).await;
+        turned.push(name.clone());
         queue.pass();
         match turn {
             Ok(Outcome::Completed) => eprintln!("writer_service event=maintained"),
@@ -414,6 +432,7 @@ async fn maintain(
             break;
         }
     }
+    turned
 }
 
 /// The served head, as far as it matters to a worker; `None` when unreadable.

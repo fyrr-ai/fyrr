@@ -190,8 +190,8 @@ and reads the head and the served manifest of each but the configured one
 (2 `GET`), one after the other, beside the writes. It writes nothing where no
 maintenance is due. A namespace that is due gets the turns above, one
 namespace at a time, when no write waits or when it is late. One that has
-had no turn for 10 seconds, while writes or schema changes come, gives its place
-up to the next, and is looked at again an hour later. A run belongs to one incarnation of its
+been passed over for 10 seconds by writes or schema changes that went first (the
+turns of other namespaces do not count) gives its place up to the next, and is looked at again an hour later. A run belongs to one incarnation of its
 namespace: it ends when the namespace was created again. A run that finds
 nothing to compact, merge or delete makes one publication; with the default
 `purge_window` that is one a day.

@@ -4,6 +4,8 @@ use super::super::write_api::{WRITE_KEY, Writer, configure, held_lease, vector};
 use super::turns::{LIMIT, history, reached, storage_of, until};
 use super::*;
 use fyrr_core::limits::VERSION_GRACE;
+/// How long an idle namespace that is passed over keeps its place.
+const TURN: Duration = Duration::from_millis(10_500);
 use std::sync::Mutex;
 
 const SECRET: &str = "xylophonequartz7391";
@@ -50,13 +52,22 @@ impl Deployment {
         Writer::start(&self.config, &self.root, self.address).await
     }
 
-    /// Its writer, with each request to storage shown to `hook`.
+    /// Its writer, with each request to storage and its body shown to `hook`.
     async fn serve_behind(
         &self,
-        hook: impl Fn(&str, bool) + Send + Sync + 'static,
+        hook: impl Fn(&str, &[u8], bool) + Send + Sync + 'static,
     ) -> (ProxyGuard, Writer) {
-        let hook: BoundaryHook = Arc::new(move |request, _, after| {
-            hook(request.lines().next().unwrap_or_default(), after);
+        self.serve_as(&self.config, hook).await
+    }
+
+    /// [`Self::serve_behind`] with the configuration `config`.
+    async fn serve_as(
+        &self,
+        config: &Path,
+        hook: impl Fn(&str, &[u8], bool) + Send + Sync + 'static,
+    ) -> (ProxyGuard, Writer) {
+        let hook: BoundaryHook = Arc::new(move |request, body, after| {
+            hook(request.lines().next().unwrap_or_default(), body, after);
             false
         });
         let (endpoint, guard) = proxy_at_boundary(
@@ -64,9 +75,20 @@ impl Deployment {
             Arc::new(AtomicBool::new(false)),
             hook,
         );
-        let proxied = proxied(&self.config, &endpoint);
+        let proxied = proxied(config, &endpoint);
         let writer = Writer::start(&proxied, &self.root, self.address).await;
         (guard, writer)
+    }
+
+    /// Its configuration with a lease of the usual length, which outlasts a test's, and `extra`
+    /// replacing `from`.
+    fn long_lease(&self, from: &str, extra: &str) -> PathBuf {
+        let path = self.config.with_file_name("long-lease.toml");
+        let text = std::fs::read_to_string(&self.config).unwrap();
+        assert!(text.contains(from));
+        let text = text.replace("# fyrr-test-lease-ttl = 5s\n", "");
+        std::fs::write(&path, text.replace(from, extra)).unwrap();
+        path
     }
 
     /// Another process of this deployment, with `from` as `to` in its configuration.
@@ -268,7 +290,7 @@ async fn maintenance_of_an_idle_namespace_leaves_one_replaced_meanwhile_on_stora
     let [held, go, ahead, taken]: [Arc<AtomicBool>; 4] = Default::default();
     let hook = {
         let (held, go, ahead, taken) = (held.clone(), go.clone(), ahead.clone(), taken.clone());
-        move |request: &str, after: bool| {
+        move |request: &str, _: &[u8], after: bool| {
             if after {
                 taken.fetch_or(
                     request.starts_with("PUT ") && request.contains("/shop-b/head.json"),
@@ -345,7 +367,7 @@ async fn maintenance_of_an_idle_namespace_waits_for_no_lease_on_storage() {
     let [stop, held, go]: [Arc<AtomicBool>; 3] = Default::default();
     let hook = {
         let (seen, stop, held, go) = (seen.clone(), stop.clone(), held.clone(), go.clone());
-        move |request: &str, after: bool| {
+        move |request: &str, _: &[u8], after: bool| {
             if after || !request.contains("/namespaces/shop-b/") {
                 return;
             }
@@ -415,7 +437,7 @@ async fn maintenance_of_an_idle_namespace_is_done_by_one_of_two_processes_on_sto
     let [held, go, taken]: [Arc<AtomicBool>; 3] = Default::default();
     let hook = {
         let (held, go, taken) = (held.clone(), go.clone(), taken.clone());
-        move |request: &str, after: bool| {
+        move |request: &str, _: &[u8], after: bool| {
             if after {
                 taken.fetch_or(
                     request.starts_with("PUT ") && request.contains("/shop-b/head.json"),
@@ -601,17 +623,24 @@ async fn maintenance_of_idle_namespaces_lets_a_write_pass_after_one_step_on_stor
 #[ignore = "real writer executables on local storage; scripts/ci"]
 async fn maintenance_of_a_namespace_replaced_by_one_of_connector_sources_ends_on_storage() {
     let deployment = Deployment::new();
+    // `armed` once the write gave the lease back: the next read of the head is of the turn.
     let [armed, held, go]: [Arc<AtomicBool>; 3] = Default::default();
     // Writes of the head after the replacement: the lease taken, and given back.
     let taken = Arc::new(Mutex::new(0));
     let hook = {
         let (armed, held, go, taken) = (armed.clone(), held.clone(), go.clone(), taken.clone());
-        move |request: &str, after: bool| {
+        move |request: &str, body: &[u8], after: bool| {
             let replaced = go.load(Ordering::SeqCst);
-            if after {
-                let put = request.starts_with("PUT ") && request.contains("/shop-b/head.json");
-                *taken.lock().unwrap() += usize::from(put && replaced);
-            } else if reads_head(request, "shop-b")
+            let put = request.starts_with("PUT ") && request.contains("/shop-b/head.json");
+            if after && put {
+                *taken.lock().unwrap() += usize::from(replaced);
+                let head: Value = serde_json::from_slice(body).unwrap_or_default();
+                let free = head["lease"]["expires_at"].as_str();
+                if !head["content"].is_null() && free.is_some_and(|at| at.starts_with("1970")) {
+                    armed.store(true, Ordering::SeqCst);
+                }
+            } else if !after
+                && reads_head(request, "shop-b")
                 && armed.load(Ordering::SeqCst)
                 && !held.swap(true, Ordering::SeqCst)
             {
@@ -623,7 +652,6 @@ async fn maintenance_of_a_namespace_replaced_by_one_of_connector_sources_ends_on
     // Never maintained: its run waits for the pause after the write.
     let body = json!({"upserts": [{"id": "a", "text": "a", "vector": vector(1, 1024)}]});
     post(&writer, "shop-b", &body).await;
-    armed.store(true, Ordering::SeqCst);
     reached(&held).await;
     let delete = ["writer", "namespace", "delete", "--delete-data", "shop-b"];
     success(&deployment.of("shop-b"), &delete);
@@ -674,7 +702,7 @@ async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
     let [looked, go]: [Arc<AtomicBool>; 2] = Default::default();
     let hook = {
         let (looked, go) = (looked.clone(), go.clone());
-        move |request: &str, after: bool| {
+        move |request: &str, _: &[u8], after: bool| {
             looked.fetch_or(after && reads_manifest(request, "shop-e"), Ordering::SeqCst);
             // The look waits for the first schema change to wait.
             if !after && reads_head(request, "shop-b") {
@@ -682,10 +710,7 @@ async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
             }
         }
     };
-    // A lease of the usual length, which outlasts the test's.
-    let long = deployment.config.with_file_name("long-lease.toml");
-    let text = std::fs::read_to_string(&deployment.config).unwrap();
-    std::fs::write(&long, text.replace("# fyrr-test-lease-ttl = 5s\n", "")).unwrap();
+    let long = deployment.long_lease("coalescing_timer='1s'", "coalescing_timer='1s'");
     let lease = held_lease(&long).await;
     let (_guard, writer) = deployment.serve_behind(hook).await;
     // shop-b has the place, shop-c waits to be taken, shop-d to be handed over and shop-e to be
@@ -735,5 +760,86 @@ async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
     for (name, at) in before {
         deployment.completed(name, at).await;
     }
+    drop(writer);
+}
+
+/// The turns of other runs do not count against an idle run: one whose turn ended, behind which
+/// another run takes long turns while nothing else waits, keeps its place to the end of its run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_of_an_idle_namespace_keeps_its_place_behind_long_turns_on_storage() {
+    let deployment = Deployment::new();
+    let writer = deployment.serve().await;
+    for name in ["shop-b", "shop-c"] {
+        deployment.forget(&writer, name).await;
+    }
+    drop(writer);
+    let completed = async |name: &str| {
+        let config = deployment.of(name);
+        publication(&config).await.1.maintenance_completed_at
+    };
+    let (before_b, before_c) = (completed("shop-b").await, completed("shop-c").await);
+    advance(HOUR);
+    // The first step of shop-b, and the turn of shop-d after it, each take longer than a turn.
+    let [go, looked, slow_b, b_done, slow_d, d_done]: [Arc<AtomicBool>; 6] = Default::default();
+    let hook = {
+        let (go, looked) = (go.clone(), looked.clone());
+        let (slow_b, b_done, slow_d, d_done) = (
+            slow_b.clone(),
+            b_done.clone(),
+            slow_d.clone(),
+            d_done.clone(),
+        );
+        move |request: &str, _: &[u8], after: bool| {
+            if after {
+                looked.fetch_or(reads_manifest(request, "shop-c"), Ordering::SeqCst);
+                return;
+            }
+            if reads_head(request, "shop-b") {
+                until(&go);
+            }
+            let put = request.starts_with("PUT ");
+            let data = put && request.contains("/data/");
+            if data && request.contains("/shop-b/") && !slow_b.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(TURN);
+                b_done.store(true, Ordering::SeqCst);
+            }
+            if put
+                && request.contains("/shop-d/")
+                && b_done.load(Ordering::SeqCst)
+                && !slow_d.swap(true, Ordering::SeqCst)
+            {
+                std::thread::sleep(TURN);
+                d_done.store(true, Ordering::SeqCst);
+            }
+        }
+    };
+    // No tick of the timer comes between the turns.
+    let long = deployment.long_lease("coalescing_timer='1s'", "coalescing_timer='10m'");
+    let lease = held_lease(&long).await;
+    let (_guard, writer) = deployment.serve_as(&long, hook).await;
+    // A schema change waits 5 s for the lease the test holds, and no turn begins meanwhile: the
+    // run of shop-d, which the write notes, comes behind the one of shop-b.
+    let change = async {
+        let body = json!({"settings": {"attributes": {"n0": "int"}}});
+        writer.post(WRITE_KEY, "dense-fixture", &body).await.0
+    };
+    let rest = async {
+        let began = Instant::now();
+        while !deployment.log().contains("writer_busy holder=") {
+            assert!(began.elapsed() < LIMIT, "{}", deployment.log());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        go.store(true, Ordering::SeqCst);
+        reached(&looked).await;
+        let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(4, 1024)}]});
+        post(&writer, "shop-d", &body).await;
+    };
+    let (status, ()) = tokio::join!(change, rest);
+    assert_eq!(status, 503);
+    lease.release().await.unwrap();
+    reached(&d_done).await;
+    deployment.completed("shop-b", before_b).await;
+    deployment.completed("shop-c", before_c).await;
     drop(writer);
 }

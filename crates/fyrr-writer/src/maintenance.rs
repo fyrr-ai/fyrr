@@ -551,7 +551,7 @@ pub(crate) struct Run {
     /// It was found by a look at the deployment: it keeps the identity and the policy that the
     /// namespace has, also once this process writes to it.
     swept: bool,
-    /// Of a namespace that nobody writes to: since when it waits for a turn.
+    /// Of a namespace that nobody writes to: since when it is passed over, with no turn since.
     waits: Option<tokio::time::Instant>,
     /// A step is due at once.
     step: bool,
@@ -608,13 +608,19 @@ impl Run {
         run.note(due);
         run.idle = Some(completed);
         run.swept = true;
-        run.waits = Some(tokio::time::Instant::now());
         run
     }
 
-    /// Whether the run of a namespace that nobody writes to has waited a turn ([`commit::TURN`])
-    /// for one of its own, while writes come: it then gives its place up to the next namespace,
-    /// and is looked at again the next time.
+    /// It had no turn where one could come: a write, a schema change or a pause went first.
+    pub(crate) fn passed_over(&mut self) {
+        if self.is_idle() {
+            self.waits.get_or_insert_with(tokio::time::Instant::now);
+        }
+    }
+
+    /// Whether the run of a namespace that nobody writes to has been passed over for a turn
+    /// ([`commit::TURN`]), the turns of other runs not counted: it then gives its place up to the
+    /// next namespace, and is looked at again the next time.
     pub(crate) fn waited_out(&self) -> bool {
         let waits = self.waits.filter(|_| self.is_idle());
         waits.is_some_and(|since| since.elapsed() >= commit::TURN)
@@ -760,9 +766,7 @@ pub(crate) async fn turn(
         }
     })
     .await;
-    if run.is_idle() {
-        run.waits = Some(tokio::time::Instant::now());
-    }
+    run.waits = None;
     outcome
 }
 
