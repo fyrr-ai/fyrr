@@ -201,11 +201,16 @@ pub async fn credential_put(config: &Config, name: &str, from: &str) -> Result<s
             };
             let envelope = seal(config, &path, secret.expose().as_bytes())?;
             // Each write is only over what was read. A refused one reads again: our
-            // value is there when only the reply was lost, and a writer that still
-            // holds the lease writes over what another, whose lease ran out, wrote
-            // meanwhile. One that no longer holds it leaves the next holder's value.
+            // value is there when only the reply was lost, and a writer that the
+            // stored head still names writes over what another, whose lease ran
+            // out, wrote meanwhile. One that it no longer names leaves the next
+            // holder's value.
             for retries in (0..=2).rev() {
-                let _ = lease.head().await?;
+                if retries == 2 {
+                    let _ = lease.head().await?;
+                } else {
+                    lease.held_in_storage().await?;
+                }
                 match crate::lease::cas_put(store.as_ref(), &path, &envelope, mode).await {
                     Ok(_) => break,
                     Err(

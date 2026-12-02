@@ -278,6 +278,26 @@ impl LeaseGuard {
         Ok(state.head.clone())
     }
 
+    /// [`head`](Self::head), and the stored head still names this holder: a
+    /// clock that disagrees with the next holder's cannot keep a lease that
+    /// storage gave to another.
+    pub(crate) async fn held_in_storage(&self) -> Result<()> {
+        self.head().await?;
+        let object = self.store.get(&self.path).await?;
+        let head: ServingHead = fyrr_reader::storage::parse_stored(
+            &object.bytes().await?,
+            StorageError::PublicationInvalid,
+        )?;
+        if head
+            .lease
+            .as_ref()
+            .is_none_or(|l| l.holder != self.lease.holder || l.epoch != self.lease.epoch)
+        {
+            return Err(WriterError::LeaseLost);
+        }
+        Ok(())
+    }
+
     /// Renewals and publication share one CAS token, serialized only in this holder.
     pub async fn publish(&self, mut head: ServingHead) -> Result<()> {
         // The head makes its manifest, policy and identity objects, the

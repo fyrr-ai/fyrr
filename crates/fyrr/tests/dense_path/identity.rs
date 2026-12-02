@@ -696,6 +696,16 @@ fn credential(config: &Path, value: &str) -> Command {
     command
 }
 
+/// The stored record of the credential `audit`.
+async fn stored_credential(config: &Path) -> Vec<u8> {
+    let loaded = fyrr_core::config::load(config).unwrap().config;
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let name = fyrr_core::limits::digest(b"audit");
+    let path = format!("{namespace}/credentials/{}.json", &name[7..]);
+    let object = store.get(&path.as_str().into()).await.unwrap();
+    object.bytes().await.unwrap().to_vec()
+}
+
 /// `config` with its storage behind `proxy`, written beside it as `name`.
 fn behind(config: &Path, proxy: &str, name: &str) -> PathBuf {
     let path = config.parent().unwrap().join(name);
@@ -713,14 +723,6 @@ async fn a_stale_credential_write_keeps_the_later_value(backend: Backend) {
     use std::time::Duration;
     let (config, _root) = setup_sized(backend, 0);
     success(&config, &["writer", "namespace", "create"]);
-    let stored = async || {
-        let loaded = fyrr_core::config::load(&config).unwrap().config;
-        let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
-        let name = fyrr_core::limits::digest(b"audit");
-        let path = format!("{namespace}/credentials/{}.json", &name[7..]);
-        let object = store.get(&path.as_str().into()).await.unwrap();
-        object.bytes().await.unwrap()
-    };
     let first = credential(&config, "first").output().unwrap();
     assert!(first.status.success(), "{}", report(&first));
     // Writer A is held at its write of the credential, after its lease check.
@@ -751,7 +753,7 @@ async fn a_stale_credential_write_keeps_the_later_value(backend: Backend) {
     fyrr_core::clock::advance(fyrr_core::limits::LEASE_TTL + Duration::from_secs(1)).unwrap();
     let later = credential(&config, "later").output().unwrap();
     assert!(later.status.success(), "{}", report(&later));
-    let held = stored().await;
+    let held = stored_credential(&config).await;
     signal("-CONT");
     gate.release();
     let stale = stale.wait_with_output().unwrap();
@@ -762,7 +764,7 @@ async fn a_stale_credential_write_keeps_the_later_value(backend: Backend) {
         report(&stale)
     );
     assert_eq!(
-        stored().await,
+        stored_credential(&config).await,
         held,
         "the stale write replaced the later value"
     );
@@ -854,6 +856,7 @@ async fn the_holder_writes_over_a_stale_write_that_landed_first(backend: Backend
             .spawn()
             .unwrap()
     };
+    let before = stored_credential(&config).await;
     let stale = spawn(&stale_config, "stale");
     stale_gate.entered();
     let signal = |name: &str| {
@@ -873,6 +876,11 @@ async fn the_holder_writes_over_a_stale_write_that_landed_first(backend: Backend
     signal("-CONT");
     stale_gate.release();
     let _ = stale.wait_with_output().unwrap();
+    assert_ne!(
+        stored_credential(&config).await,
+        before,
+        "the stale write did not land"
+    );
     later_gate.release();
     let later = later.wait_with_output().unwrap();
     assert!(later.status.success(), "{}", report(&later));
@@ -881,6 +889,74 @@ async fn the_holder_writes_over_a_stale_write_that_landed_first(backend: Backend
     let again: Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(again["changed"], false, "the stale value stayed");
     drop((stale_gate, later_gate));
+}
+
+/// Writer A holds the lease by its own clock, but writer B's clock is ahead:
+/// B takes the lease and stores another value while A waits at its write. A's
+/// write is refused, and although its lease looks live to A, the stored head
+/// names B: A writes nothing more, and B's value stays.
+async fn a_writer_whose_clock_lags_writes_nothing_over_the_holder(backend: Backend) {
+    use super::corrections::{RequestGate, proxy_at_boundary};
+    use std::os::unix::fs::PermissionsExt;
+    let (config, root) = setup_sized(backend, 0);
+    success(&config, &["writer", "namespace", "create"]);
+    let first = credential(&config, "first").output().unwrap();
+    assert!(first.status.success(), "{}", report(&first));
+    let (gate, hook) = RequestGate::new(|request, _, after| {
+        !after && request.starts_with("PUT ") && request.contains("/credentials/")
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let gate = gate; // Released before the proxy is joined.
+    let stale = credential(&behind(&config, &proxy, "lagging.toml"), "stale")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    gate.entered();
+    // B's clock is past A's lease; A's own clock and its renewals stay where they are.
+    let shared = std::env::var_os("FYRR_TEST_CLOCK_FILE").unwrap();
+    let offset: i64 = std::fs::read_to_string(shared)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let ahead = root.join("clock-ahead");
+    let skew = i64::try_from(fyrr_core::limits::LEASE_TTL.as_millis()).unwrap() + 1000;
+    std::fs::write(&ahead, (offset + skew).to_string()).unwrap();
+    std::fs::set_permissions(&ahead, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let later = credential(&config, "later")
+        .env("FYRR_TEST_CLOCK_FILE", &ahead)
+        .output()
+        .unwrap();
+    assert!(later.status.success(), "{}", report(&later));
+    let held = stored_credential(&config).await;
+    gate.release();
+    let stale = stale.wait_with_output().unwrap();
+    assert!(!stale.status.success(), "{}", report(&stale));
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("lease_lost"),
+        "{}",
+        report(&stale)
+    );
+    assert_eq!(
+        stored_credential(&config).await,
+        held,
+        "the lagging writer replaced the holder's value"
+    );
+    drop(gate);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer executables on local storage; scripts/ci"]
+async fn a_writer_whose_clock_lags_writes_nothing_over_the_holder_on_local_storage() {
+    a_writer_whose_clock_lags_writes_nothing_over_the_holder(Backend::Local).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer executables on the S3 fixture; scripts/ci"]
+async fn a_writer_whose_clock_lags_writes_nothing_over_the_holder_on_real_s3() {
+    a_writer_whose_clock_lags_writes_nothing_over_the_holder(Backend::S3).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
