@@ -354,12 +354,16 @@ fn local_store_crash_before_publication_keeps_the_old_object() {
         );
         assert_eq!(read(&store, &root), payload(round, 0), "{stage}");
         assert_eq!(current(&store), expected, "{stage}");
-        let listed: Vec<_> = futures::executor::block_on(
-            store
-                .list(Some(&at(&store, "namespaces")))
-                .try_collect::<Vec<_>>(),
-        )
-        .unwrap();
+        // The store checks a listing in Tokio's blocking pool.
+        let listed: Vec<_> = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(
+                store
+                    .list(Some(&at(&store, "namespaces")))
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap();
         assert_eq!(
             listed
                 .iter()
