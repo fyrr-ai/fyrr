@@ -64,7 +64,7 @@ nothing:
 
 | Request, per idle tick | Count |
 | --- | --- |
-| `GET` head | 2 (the committer's and the watch task's) |
+| `GET` head | 2 (the committer's, and the watch task's when sources are configured) |
 | `GET` policy | 1 |
 | `GET` identity | 1 |
 | `GET` publication manifest | 1 |
@@ -73,8 +73,8 @@ nothing:
 | `LIST` of the dataset's `_versions/` on S3 | 1 (estimate: the local store of the tests does not show it) |
 | `PUT` | 0 |
 
-That is 12 `GET` or `HEAD` and at least 2 `LIST` per tick on S3 Standard
-(the measured run saw 12 and 1). It does not grow with the number of
+That is 12 `GET` or `HEAD` (11 without sources) and at least 2 `LIST` per
+tick on S3 Standard (the measured run saw 12 and 1). It does not grow with the number of
 publications; the envelope `LIST` grows by one per 1,000 envelopes kept
 (`writer maintenance` removes applied ones). Both parts scale with the
 timer:
@@ -87,11 +87,12 @@ timer:
 
 At the default timer the 518,400 `GET` or `HEAD` cost $0.21 and the 86,400
 `LIST` at least $0.43. With `writer.serve.committer = false` only the watch
-task remains: one head `GET` per timer, 43,200 a month, $0.017.
+task remains: one head `GET` per timer, 43,200 a month, $0.017. A service
+without sources starts no watch task, so it then reads nothing.
 
 **The head watch** is a task that reads the head once per timer (the second
 head read above). A changed head, which carries rejections, wakes every
-source.
+source. A service without sources does not start it.
 
 **Sync workers** are started per source, and each source sleeps until a
 kind of it is due (`sources.intervals`: content 15 min and reconcile 1 day

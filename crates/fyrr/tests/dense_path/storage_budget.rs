@@ -1342,9 +1342,10 @@ pub(super) fn writes_storage(request: &str) -> bool {
 const TICKS: usize = 20;
 /// Storage requests of one idle committer tick, other than reads of
 /// publication manifests: the head, the policy, the envelope listing, the
-/// identity and the dataset open (11 measured), and the head once more for the
-/// service's own watch for a change of the head (12). None of them writes.
-const IDLE_TICK_BUDGET: usize = 12;
+/// identity and the dataset open (11 measured). None of them writes. A service
+/// with sources also watches the head (one more read per tick, passed as
+/// `held`).
+const IDLE_TICK_BUDGET: usize = 11;
 /// Reads of publication manifests by one idle tick: the served manifest,
 /// once for the receipt. A walk of the history would read `PUBLICATIONS` or
 /// more.
@@ -1547,7 +1548,8 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
         0,
     );
 
-    assert_idle_window(requests, ticks, published, 0);
+    // The service has sources, so its head watch reads the head once a tick.
+    assert_idle_window(requests, ticks, published, 1);
     std::fs::remove_dir_all(root).unwrap();
 }
 
