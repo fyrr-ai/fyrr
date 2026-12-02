@@ -12,6 +12,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "maintenance/idle.rs"]
+mod idle;
 #[path = "maintenance/turns.rs"]
 mod turns;
 

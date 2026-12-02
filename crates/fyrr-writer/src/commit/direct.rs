@@ -251,6 +251,12 @@ impl Queue {
         passed.any(|write| self.waits_for(&write.namespace, now))
     }
 
+    /// Whether a write to `namespace` waits, whenever it is to be published.
+    pub(crate) fn holds(&mut self, namespace: &str) -> bool {
+        self.take_in();
+        self.names().any(|name| name == namespace)
+    }
+
     /// Whether the lease of `namespace` is asked for.
     pub(crate) fn asks(&self, namespace: &str) -> bool {
         self.asked.contains_key(namespace)

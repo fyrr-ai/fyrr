@@ -1331,7 +1331,7 @@ const RESPAWN_WINDOW_SECS: u64 = 70;
 /// Whether a request changes storage: an idle service takes no lease and
 /// writes nothing, not even the head.
 pub(super) fn writes_storage(request: &str) -> bool {
-    !["GET ", "HEAD ", "LIST "]
+    !["GET ", "HEAD ", "LIST ", "LISTDIR "]
         .iter()
         .any(|read| request.starts_with(read))
 }
@@ -1643,8 +1643,140 @@ async fn an_idle_writer_service_with_held_back_content_stays_within_its_storage_
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A writer that wrote to many namespaces costs, idle, what one namespace costs:
-/// only the configured one is looked at, and nothing is written.
+/// Reads of a namespace nobody writes to, once per `VERSION_GRACE`: its head and the manifest that
+/// it serves.
+const SWEEP_NAMESPACE_READS: [&str; 2] = ["head.json", "publications/"];
+/// Listings of the deployment's names by such a look: one per 1,000.
+const SWEEP_LISTINGS: usize = 1;
+
+/// Once per `VERSION_GRACE` a writer service lists its deployment and reads the head and the served
+/// manifest of each namespace that nobody writes to, and writes nothing where no maintenance is
+/// due. Between two looks they cost nothing.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn an_idle_writer_service_reads_one_idle_namespace_once_an_hour() {
+    sweep_stays_within_its_budget(1).await;
+}
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn an_idle_writer_service_reads_each_of_100_idle_namespaces_once_an_hour() {
+    sweep_stays_within_its_budget(100).await;
+}
+
+async fn sweep_stays_within_its_budget(idle: usize) {
+    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    use object_store::ObjectStoreExt;
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "")
+        .replace("coalescing_timer='10m'", "coalescing_timer='1s'");
+    std::fs::write(&config, &text).unwrap();
+    embed(&root, &["blue shirt"]);
+    let writer = Writer::start(&config, &root, address).await;
+    for name in ["dense-fixture", "shop-0"] {
+        let body = json!({"upserts": [{"id": "a", "text": "blue shirt"}]});
+        assert_eq!(writer.post(WRITE_KEY, name, &body).await.0, 200);
+    }
+    let log = root.join("service.stderr");
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while std::fs::read_to_string(&log)
+        .unwrap()
+        .matches("event=maintained")
+        .count()
+        < 2
+    {
+        assert!(std::time::Instant::now() < deadline, "not maintained");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(writer);
+    // The look at a namespace reads nothing else of it. `put`: a local object has a tag.
+    let mut of = fyrr_core::config::load(&config).unwrap().config;
+    of.namespace.name = "shop-0".into();
+    let (store, root_of) = fyrr_reader::storage::namespace_store(&of).unwrap();
+    let published = fyrr_reader::storage::optional_head(&of).await.unwrap();
+    let manifest = published.unwrap().content.unwrap().manifest;
+    for object in ["head.json", &manifest] {
+        let from = object_store::path::Path::from(format!("{root_of}/{object}"));
+        let bytes = store.get(&from).await.unwrap().bytes().await.unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for n in 1..idle {
+            let name = format!("shop-{n}");
+            let to = from.as_ref().replace("/shop-0/", &format!("/{name}/"));
+            let text = text.replace("\"shop-0\"", &format!("\"{name}\""));
+            store.put(&to.into(), text.into()).await.unwrap();
+        }
+    }
+
+    // By namespace and method: what `Seen` shows names no namespace.
+    let swept = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Seen::default();
+    let hook: BoundaryHook = {
+        let (swept, also) = (swept.clone(), seen.hook());
+        Arc::new(move |request, body, after| {
+            let line = request.lines().next().unwrap_or_default();
+            let of_deployment = line.contains("LISTDIR") || line.contains("/namespaces/shop-");
+            if !after && of_deployment {
+                swept.lock().unwrap().push(line.to_owned());
+            }
+            also(request, body, after)
+        })
+    };
+    let text = std::fs::read_to_string(&config).unwrap();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, hook);
+    let mut writer = Writer::start(&service, &root, address).await;
+    let take = || std::mem::take(&mut *swept.lock().unwrap());
+    let assert_one_look = |requests: Vec<String>| {
+        let listings = requests.iter().filter(|r| r.contains("LISTDIR")).count();
+        assert_eq!(listings, SWEEP_LISTINGS, "{requests:#?}");
+        assert_eq!(
+            requests.len(),
+            SWEEP_LISTINGS + SWEEP_NAMESPACE_READS.len() * idle,
+            "{requests:#?}"
+        );
+        for n in 0..idle {
+            for read in SWEEP_NAMESPACE_READS {
+                let path = format!("/namespaces/shop-{n}/{read}");
+                let reads = requests
+                    .iter()
+                    .filter(|r| r.starts_with("GET ") && r.contains(&path));
+                assert_eq!(reads.count(), 1, "{path}");
+            }
+        }
+    };
+    // The look at the start, and a window in which there is none.
+    let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
+    assert_one_look(take());
+    assert_idle_window(requests, ticks, published, 0);
+    let (mark, began) = (seen.len(), std::time::Instant::now());
+    fyrr_core::clock::advance(fyrr_core::limits::VERSION_GRACE).unwrap();
+    let (_, _, _, _, published) = watch_idle(&mut writer.child, &seen, &log);
+    let requests = seen.all(mark);
+    let ticks = usize::try_from(began.elapsed().as_secs()).unwrap() + 1;
+    assert_eq!(published, 0);
+    let writes: Vec<_> = requests.iter().filter(|r| writes_storage(r)).collect();
+    assert!(writes.is_empty(), "it wrote {writes:?}");
+    assert_one_look(take());
+    within(
+        "idle writer with idle namespaces",
+        (0, requests),
+        (IDLE_TICK_BUDGET + IDLE_TICK_MANIFESTS) * ticks
+            + SWEEP_LISTINGS
+            + SWEEP_NAMESPACE_READS.len() * idle,
+        0,
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A writer that wrote to many namespaces costs, idle, what one namespace costs: between two looks
+/// at its deployment only the configured one is read, and nothing is written.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn an_idle_writer_service_that_wrote_to_many_namespaces_stays_within_the_budget_of_one() {

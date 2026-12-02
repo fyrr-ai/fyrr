@@ -23,6 +23,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   cleanup was incomplete no longer records its completion, and goes on. A missing
   attribute index is built first, in a publication of its own. See
   [maintenance and waiting writes](docs/operations.md#maintenance-and-waiting-writes).
+- `fyrr writer serve` with the write API maintains the namespaces of its deployment that nobody
+  writes to: at its start and once an hour it lists them and reads the head and the manifest of
+  each (2 `GET`), and one that is due gets its turns, one namespace at a time. What was deleted
+  by the last request to a namespace so leaves its retained versions without another one, with
+  the defaults in about two days. The namespaces of connector sources are left to the process
+  that is configured with them. It needs to list `namespaces/`; where it may not, it logs
+  `sweep_failed`. Every `writer serve` of a deployment needs the same `writer.purge_window`. See
+  [namespaces nobody writes to](docs/operations.md#namespaces-nobody-writes-to).
 - A content or permissions sync reads no envelope of another source, where it read each
   that waited. The first read of a kind of a source, and one whose cursor is lost, reads
   the envelopes of that kind one at a time, and a permissions read that is refused with

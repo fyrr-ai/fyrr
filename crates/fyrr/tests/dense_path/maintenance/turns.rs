@@ -14,7 +14,7 @@ const NAMESPACE: &str = "dense-fixture";
 /// How long a process that waits for a lease is left before it gets it.
 const TURN: Duration = Duration::from_secs(10);
 const ROWS: usize = 6 * 3;
-const LIMIT: Duration = Duration::from_secs(120);
+pub(super) const LIMIT: Duration = Duration::from_secs(120);
 
 fn row(id: &str) -> Value {
     json!({"upserts": [{"id": id, "text": id, "vector": vector(id.len(), 1024)}]})
@@ -129,7 +129,7 @@ async fn post(writer: &Writer, body: &Value) {
 }
 
 /// The publications, the oldest first.
-async fn history(config: &Path) -> Vec<ContentManifest> {
+pub(super) async fn history(config: &Path) -> Vec<ContentManifest> {
     let loaded = fyrr_core::config::load(config).unwrap();
     let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let head = publication(config).await.0.content.unwrap();
@@ -142,14 +142,14 @@ async fn history(config: &Path) -> Vec<ContentManifest> {
     history
 }
 
-fn until(flag: &AtomicBool) {
+pub(super) fn until(flag: &AtomicBool) {
     let began = Instant::now();
     while !flag.load(Ordering::SeqCst) && began.elapsed() < LIMIT {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-async fn reached(flag: &AtomicBool) {
+pub(super) async fn reached(flag: &AtomicBool) {
     let began = Instant::now();
     while !flag.load(Ordering::SeqCst) {
         assert!(began.elapsed() < LIMIT, "the writer did not get there");
@@ -336,7 +336,7 @@ async fn maintenance_lets_a_write_to_another_namespace_pass_after_one_step_on_st
     fixture.intact(&["w0"]).await;
 }
 
-fn storage_of(config: &Path, namespace: &str) -> PathBuf {
+pub(super) fn storage_of(config: &Path, namespace: &str) -> PathBuf {
     let loaded = fyrr_core::config::load(config).unwrap();
     let uri = loaded.config.storage.uri;
     PathBuf::from(uri.strip_prefix("file://").unwrap())

@@ -30,6 +30,19 @@ pub(crate) async fn commit_one(
     envelopes: Vec<PreparedEnvelope>,
     outcome: &mut Outcome,
 ) -> Result<u64> {
+    commit_as(config, true, stage_timings, lease, envelopes, outcome).await
+}
+
+/// [`commit_one`]; unless it `configures`, the identity and the policy stay as they are
+/// published, whatever the configuration of this process is.
+pub(crate) async fn commit_as(
+    config: &Config,
+    configures: bool,
+    stage_timings: bool,
+    lease: &LeaseGuard,
+    envelopes: Vec<PreparedEnvelope>,
+    outcome: &mut Outcome,
+) -> Result<u64> {
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;
     let mut head = lease.head().await?;
@@ -96,25 +109,31 @@ pub(crate) async fn commit_one(
     stage(stage_timings, "envelopes", preparation_start);
     // What the head was, before the grants of these envelopes were prepared.
     let unchanged = head.clone();
-    let identity_changed = refresh_identity(
-        config,
-        lease,
-        store.as_ref(),
-        &root,
-        &mut head,
-        &current_policy,
-        &envelopes,
-    )
-    .await?;
-    let (policy_changed, acl_changed) = refresh_policy(
-        config,
-        store.as_ref(),
-        &root,
-        &mut head,
-        &current_policy,
-        &envelopes,
-    )
-    .await?;
+    let identity_changed = configures
+        && refresh_identity(
+            config,
+            lease,
+            store.as_ref(),
+            &root,
+            &mut head,
+            &current_policy,
+            &envelopes,
+        )
+        .await?;
+    let (policy_changed, acl_changed) = match configures {
+        true => {
+            refresh_policy(
+                config,
+                store.as_ref(),
+                &root,
+                &mut head,
+                &current_policy,
+                &envelopes,
+            )
+            .await?
+        }
+        false => (false, false),
+    };
     let data_start = std::time::Instant::now();
     let mut work = native::ContentWork::open(config, lease, &head, acl_changed).await?;
     if envelopes.is_empty()

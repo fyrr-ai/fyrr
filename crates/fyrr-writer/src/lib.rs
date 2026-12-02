@@ -48,6 +48,7 @@ pub mod python;
 mod scratch;
 pub mod serve;
 pub mod source;
+mod sweep;
 pub mod sync;
 pub mod sync_lease;
 mod telemetry;

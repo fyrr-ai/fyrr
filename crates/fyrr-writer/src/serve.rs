@@ -81,6 +81,11 @@ pub async fn run(
     };
     let (writes, mut queue) = crate::commit::Queue::new();
     let admin = crate::admin::start(&loaded.config, stop.clone(), writes).await?;
+    let (found, mut idle) = tokio::sync::mpsc::channel(1);
+    let serve = &loaded.config.writer.serve;
+    let api = loaded.config.namespace.settings.write_api.is_some() && admin.is_some();
+    let sweep = (api && serve.committer && serve.maintenance)
+        .then(|| tokio::spawn(crate::sweep::run(loaded.config.clone(), found)));
     let stopped = stop.clone();
     let config = loaded.config.clone();
     let path = path.to_owned();
@@ -221,6 +226,13 @@ pub async fn run(
                     eprintln!("writer_service event=directory_pull_failed");
                 }
             },
+            // One at a time, so that the timer and the writes pass between two of them.
+            Some(found) = idle.recv(), if !runs.iter().any(|(_, run)| run.is_idle()) => {
+                // A write that waits judges its namespace as it is published.
+                if !queue.holds(&found.namespace) && !runs.iter().any(|(name, _)| *name == found.namespace) {
+                    runs.push_back((found.namespace, Run::idle(&found.due, found.completed)));
+                }
+            },
             // The timer commits the configured namespace; the writes of the API wait
             // for no timer.
             round = next_round(&mut timer, &mut queue, !runs.is_empty()), if loaded.config.writer.serve.committer => {
@@ -293,6 +305,10 @@ pub async fn run(
     }
     watch.abort();
     let _ = watch.await;
+    if let Some(sweep) = sweep {
+        sweep.abort();
+        let _ = sweep.await;
+    }
     if !shutdown.is_finished() {
         shutdown.abort();
         let _ = shutdown.await;
@@ -379,8 +395,17 @@ async fn maintain(
             Ok(Outcome::GoesOn) => runs.push_back((name, run)),
             Err(WriterError::CommitterBusy) => {
                 eprintln!("writer_service event=committer_busy");
-                runs.push_back((name, run));
+                // What another process works on is not idle.
+                if !run.is_idle() {
+                    runs.push_back((name, run));
+                }
             }
+            Err(WriterError::StorageUnavailable)
+                if run.is_idle()
+                    && matches!(
+                        fyrr_reader::storage::optional_head(&namespace).await,
+                        Ok(None)
+                    ) => {}
             Err(_) => eprintln!("writer_service event=maintenance_failed"),
         }
         if waits(queue) {
