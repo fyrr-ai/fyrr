@@ -319,3 +319,31 @@ def test_a_synced_copy_and_its_original_read_each_block_list_once(
     # The content walk reads what the listing reads, and the copies add nothing.
     assert len(content) == len(listing)
     assert content_charged == listing_charged
+
+
+@pytest.mark.parametrize("second_page", [False, True])
+def test_a_copy_that_cannot_be_read_leaves_its_original_to_be_read(
+    notion: FakeNotion, index: Index, second_page: bool
+) -> None:
+    """A copy's list that fails, on its first page or later, is not kept: the
+    original reads its own list and still finds the page beneath it."""
+    toggles = [
+        block("toggle", f"T{n}", block("paragraph", f"In {n}."), name=f"t{n}") for n in range(5)
+    ]
+    copy = block("synced_block", synced_from="plan/original", name="copy")
+    notion.page("plan", "root", blocks=[copy, _original(*toggles)])
+    _hidden_child(notion, "t4")
+    listed = f"/v1/blocks/{ident('plan/copy')}/children"
+    notion.fail(
+        lambda path, arguments: (
+            path == listed and bool(arguments.get("start_cursor")) == second_page
+        ),
+        404,
+        "object_not_found",
+    )
+    seen = index.sync()
+    assert sorted(seen) == ["kid", "plan"]
+    # What the copy showed before it failed is not given a second time.
+    for n in range(5):
+        assert text(seen["plan"]).count(f"T{n}") == text(seen["plan"]).count(f"In {n}.") == 1
+    assert index.listing() == ["kid", "plan", "root"]

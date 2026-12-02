@@ -55,6 +55,18 @@ def _origin(synced_from: object) -> str | None:
         return None
 
 
+def _walked(block: Mapping[str, Any]) -> Mapping[str, Any]:
+    """What a walk reads of a block it has rendered: no text."""
+    kind = block.get("type")
+    keys = ("object", "type", "id", "has_children", "archived", "in_trash")
+    kept: dict[str, Any] = {key: block.get(key) for key in keys}
+    if isinstance(kind, str):
+        data = block.get(kind)
+        if isinstance(data, Mapping) and data.get("synced_from") is not None:
+            kept[kind] = {"synced_from": data.get("synced_from")}
+    return kept
+
+
 def _parent(resource: Mapping[str, Any]) -> tuple[str, str] | None:
     """Where `resource` hangs: the endpoint and ID of its parent; None at the
     top of the workspace and in the trash."""
@@ -146,25 +158,34 @@ class Tree:
         # of a block is given once; a block reached through a copy is visited
         # again as this page's own, so the pages beneath it are still found.
         rendered, owned = {page_id}, {page_id}
-        # The block lists read, by the block that holds them (a copy's under its
-        # original): a second visit replays one, with no request and no charge.
+        # A content read keeps each complete block list inside a synced block, by
+        # the block that holds it (a copy's under its original), as much of each
+        # block as a walk needs: a second visit replays it, with no request and no
+        # charge. Only a synced block's lists can be shown twice, and a listing
+        # reads no copy, so nothing else is kept.
         lists: dict[str, list[Mapping[str, Any]]] = {}
 
-        def blocks_of(holder: str, block_id: str) -> tuple[Iterator[Mapping[str, Any]], bool]:
-            if holder in lists:
+        def blocks_of(
+            holder: str, block_id: str, keep: bool
+        ) -> tuple[Iterator[Mapping[str, Any]], bool]:
+            if keep and holder in lists:
                 return iter(lists[holder]), False
-            kept = lists[holder] = []
+            if not keep:
+                return self._blocks(block_id), True
 
             def read() -> Iterator[Mapping[str, Any]]:
+                kept = []
                 for item in self._blocks(block_id):
-                    kept.append(item)
+                    kept.append(_walked(item))
                     yield item
+                # A list that failed or ended early is read again next time.
+                lists[holder] = kept
 
             return read(), True
 
-        levels = [(*blocks_of(page_id, page_id), 0, True)]
+        levels = [(*blocks_of(page_id, page_id, False), 0, True, False)]
         while levels:
-            blocks, fresh, indent, own = levels[-1]
+            blocks, fresh, indent, own, keep = levels[-1]
             try:
                 block = next(blocks, None)
             except ApiError as error:
@@ -207,7 +228,15 @@ class Tree:
                 # a listing does not read them.
                 if owns or (text is not None and render):
                     holder = _origin(origin) or block_id
-                    levels.append((*blocks_of(holder, block_id), indent + (kind in NESTING), owns))
+                    within = text is not None and (keep or kind == "synced_block")
+                    levels.append(
+                        (
+                            *blocks_of(holder, block_id, within),
+                            indent + (kind in NESTING),
+                            owns,
+                            within,
+                        )
+                    )
         return children
 
     def rows(self, database_id: str) -> Iterator[list[Ref]]:
