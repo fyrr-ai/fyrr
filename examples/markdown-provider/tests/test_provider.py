@@ -58,6 +58,85 @@ def test_content_resumes_after_its_cursor(root: Path) -> None:
     ]
 
 
+def _changes(result: testkit.SyncResult) -> list[tuple[str, str, list[str]]]:
+    return [
+        (change["op"], change["root_id"], [section["text"] for section in change["sections"]])
+        for document in result.documents
+        for change in document["body"]["changes"]
+    ]
+
+
+def test_a_document_without_text_is_deleted(root: Path) -> None:
+    first = testkit.run_sync("markdown-dir", "content", scope={"root": str(root)})
+    cursor = first.documents[-1]["cursor"]["end"]
+    restore = root / "guides" / "restore.md"
+
+    for emptied in ("# Restoring a namespace\n\n## Checks  \n", ""):
+        restore.write_text(emptied, encoding="utf-8")
+        stamp = 1_759_300_000 + len(emptied)
+        os.utime(restore, (stamp, stamp))
+        changed = testkit.run_sync(
+            "markdown-dir", "content", scope={"root": str(root)}, cursor=cursor
+        )
+        assert _changes(changed) == [("delete", "guides/restore.md", [])]
+        # A replay from the start sends the same delete again.
+        assert ("delete", "guides/restore.md", []) in _changes(
+            testkit.run_sync("markdown-dir", "content", scope={"root": str(root)})
+        )
+
+    restore.write_text("# Réstore\n\nRun the job, then verify ✓.\n", encoding="utf-8")
+    os.utime(restore, (1_759_400_000, 1_759_400_000))
+    restored = testkit.run_sync("markdown-dir", "content", scope={"root": str(root)}, cursor=cursor)
+    assert _changes(restored) == [("upsert", "guides/restore.md", ["Run the job, then verify ✓."])]
+
+
+def test_a_path_that_is_no_root_id_is_skipped(tmp_path: Path) -> None:
+    valid = tmp_path / "ž.db.md"
+    valid.write_text("# Ž\n\nfirst\n", encoding="utf-8")
+    os.utime(valid, (1_759_225_000, 1_759_225_000))
+    first = testkit.run_sync("markdown-dir", "content", scope={"root": str(tmp_path)})
+    cursor = first.documents[-1]["cursor"]["end"]
+
+    # A leading no-break space is surrounding whitespace, which no root ID has.
+    for index, body in enumerate(("# Žirafa\n", "# Žirafa\n\nbody\n")):
+        invalid = tmp_path / "\u00a0ž.md"
+        invalid.write_text(body, encoding="utf-8")
+        os.utime(invalid, (1_759_225_060 + index, 1_759_225_060 + index))
+        valid.write_text(f"# Ž\n\nsecond {index}\n", encoding="utf-8")
+        os.utime(valid, (1_759_225_120 + index, 1_759_225_120 + index))
+        changed = testkit.run_sync(
+            "markdown-dir", "content", scope={"root": str(tmp_path)}, cursor=cursor
+        )
+        assert _changes(changed) == [("upsert", "ž.db.md", [f"second {index}"])]
+        assert changed.documents[-1]["cursor"]["end"] == f"{1_759_225_120 + index}000000000:ž.db.md"
+
+    listing = testkit.run_sync("markdown-dir", "reconcile", scope={"root": str(tmp_path)})
+    assert listing.documents[0]["body"]["root_ids"] == ["ž.db.md"]
+
+
+def test_a_path_that_is_not_utf8_is_skipped(tmp_path: Path) -> None:
+    valid = tmp_path / "valid.md"
+    valid.write_text("# Valid\n\nfirst\n", encoding="utf-8")
+    os.utime(valid, (1_759_225_000, 1_759_225_000))
+    first = testkit.run_sync("markdown-dir", "content", scope={"root": str(tmp_path)})
+    cursor = first.documents[-1]["cursor"]["end"]
+
+    # A file name that is not UTF-8 decodes to a surrogate, which no root ID holds.
+    invalid = os.path.join(os.fsencode(tmp_path), b"\xff.md")
+    with open(invalid, "wb") as file:
+        file.write(b"# Old\n\nbody\n")
+    os.utime(invalid, (1_759_224_000, 1_759_224_000))
+    valid.write_text("# Valid\n\nsecond\n", encoding="utf-8")
+    os.utime(valid, (1_759_225_060, 1_759_225_060))
+    changed = testkit.run_sync(
+        "markdown-dir", "content", scope={"root": str(tmp_path)}, cursor=cursor
+    )
+    assert _changes(changed) == [("upsert", "valid.md", ["second"])]
+
+    listing = testkit.run_sync("markdown-dir", "reconcile", scope={"root": str(tmp_path)})
+    assert listing.documents[0]["body"]["root_ids"] == ["valid.md"]
+
+
 def test_listing_is_complete(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     result = testkit.run_sync("markdown-dir", "reconcile", scope={"root": str(root)})
     body = result.documents[0]["body"]

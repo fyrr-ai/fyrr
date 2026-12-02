@@ -2,8 +2,11 @@
 
 Content: one document per file, ordered by (modification time, path); the
 cursor after a batch is the last file's `mtime_ns:path`, so a later sync
-resumes after it. Deletes are not seen by content syncs; the full-ID listing
+resumes after it. A file without text (empty or headings only) is sent as a
+delete. Removed files are not seen by content syncs; the full-ID listing
 (reconcile) lists every file in scope and is complete, so fyrr derives them.
+A file whose path is not a valid root ID (surrounding whitespace, control
+characters, over 512 bytes) is skipped by both, as it was never stored.
 Unavailable roots, directory symlinks and enumeration failures refuse the read.
 """
 
@@ -21,6 +24,8 @@ from fyrr_connectors import (
     ConfigModel,
     Connector,
     ContentBatch,
+    ContractViolation,
+    Delete,
     ListingBatch,
     Location,
     Metadata,
@@ -29,6 +34,7 @@ from fyrr_connectors import (
     document_changes,
     setting,
 )
+from fyrr_connectors.validate import MAX_ID_BYTES, check_text
 
 
 class Settings(ConfigModel):
@@ -71,6 +77,14 @@ def _matches(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
     if pattern[0] == "**":
         return any(_matches(parts[skip:], pattern[1:]) for skip in range(len(parts) + 1))
     return bool(parts) and fnmatchcase(parts[0], pattern[0]) and _matches(parts[1:], pattern[1:])
+
+
+def _is_root_id(relative: str) -> bool:
+    try:
+        check_text("root_id", relative, MAX_ID_BYTES)
+    except (ContractViolation, UnicodeEncodeError):
+        return False
+    return True
 
 
 def _front_matter(text: str) -> tuple[dict[str, str], str]:
@@ -131,7 +145,9 @@ class MarkdownConnector(Connector[Settings, Scope]):
                     relative = path.relative_to(root)
                     if path.is_symlink() and stat.S_ISDIR(path.stat().st_mode):
                         raise ValueError("source_unavailable")
-                    if not _matches(relative.parts, PurePath(self.context.scope.pattern).parts):
+                    if not _matches(
+                        relative.parts, PurePath(self.context.scope.pattern).parts
+                    ) or not _is_root_id(relative.as_posix()):
                         continue
                     info = path.stat()
                     if (
@@ -143,12 +159,14 @@ class MarkdownConnector(Connector[Settings, Scope]):
             raise ValueError("source_unavailable") from error
         return sorted(found)
 
-    def _document(self, relative: str, path: Path) -> Upsert | None:
+    def _document(self, relative: str, path: Path) -> Upsert | Delete:
         raw = path.read_bytes()
         fields, body = _front_matter(raw.decode("utf-8", errors="replace"))
         sections = _sections(body)
         if not sections:
-            return None
+            # A file without text (empty, or headings only) is no document;
+            # deleting it removes what an earlier version of it published.
+            return Delete(root_id=relative)
         title = fields.get("title")
         if title is None and sections[0].location is not None:
             title = sections[0].location.label
@@ -174,14 +192,12 @@ class MarkdownConnector(Connector[Settings, Scope]):
         if cursor:
             cursor_mtime, _, relative = cursor.partition(":")
             after = (int(cursor_mtime), relative)
-        pending: list[Upsert] = []
+        pending: list[Upsert | Delete] = []
         last = emitted = cursor
         for mtime, relative, path in self._files():
             if after is not None and (mtime, relative) <= after:
                 continue
-            document = self._document(relative, path)
-            if document is not None:
-                pending.append(document)
+            pending.append(self._document(relative, path))
             last = f"{mtime}:{relative}"
             if len(pending) >= self.context.settings.batch_size:
                 yield ContentBatch(changes=document_changes(pending), cursor=last)
