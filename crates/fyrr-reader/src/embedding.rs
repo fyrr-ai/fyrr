@@ -107,10 +107,17 @@ pub fn validate(vector: &[f32], dimensions: u32, element: DenseElement) -> Resul
         return Err(EmbeddingInvalid);
     }
     if element == DenseElement::F16 {
-        let originals: Vec<_> = vector.iter().copied().map(half::f16::from_f32).collect();
-        if originals.iter().any(|v| !v.is_finite())
-            || originals.iter().all(|v| *v == half::f16::ZERO)
-        {
+        // One pass over the rounded numbers: each finite, at least one nonzero
+        // (a negative zero is zero).
+        let mut nonzero = false;
+        for value in vector {
+            let half = half::f16::from_f32(*value);
+            if !half.is_finite() {
+                return Err(EmbeddingInvalid);
+            }
+            nonzero |= half != half::f16::ZERO;
+        }
+        if !nonzero {
             return Err(EmbeddingInvalid);
         }
     }

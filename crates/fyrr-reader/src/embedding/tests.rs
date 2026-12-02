@@ -37,6 +37,60 @@ fn a_32_bit_vector_is_checked_as_sent_and_a_16_bit_one_after_rounding() {
 }
 
 #[test]
+fn a_16_bit_vector_is_checked_at_the_bounds_of_half_rounding() {
+    let with = |rest: f32, first: f32| {
+        let mut vector = vec![rest; 1536];
+        vector[0] = first;
+        validate(&vector, 1536, DenseElement::F16)
+    };
+    // The largest finite half, and the first number that rounds past it.
+    assert!(with(0.0, 65_504.0).is_ok());
+    assert!(with(0.0, 65_520.0).is_err());
+    assert!(with(1.0, -65_520.0).is_err());
+    // The smallest half rounds to itself; below half of it a number is zero.
+    assert!(with(0.0, 5.97e-8).is_ok());
+    assert!(with(0.0, 2e-8).is_err());
+    // A negative zero is zero: with only zeros and a number that rounds to
+    // zero, the vector is zero once rounded, though its 32-bit norm is normal.
+    assert!(with(-0.0, 1e-8).is_err());
+    assert!(with(-0.0, 1e-3).is_ok());
+    assert!(with(-0.0, -1e-3).is_ok());
+    // A number past the last 16-bit one is refused wherever it is.
+    let mut late = vec![1.0; 8192];
+    late[8191] = 70_000.0;
+    assert!(validate(&late, 8192, DenseElement::F16).is_err());
+    assert!(validate(&late, 8192, DenseElement::F32).is_ok());
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(with(1.0, bad).is_err());
+    }
+}
+
+#[test]
+fn the_16_bit_check_accepts_what_the_rounded_copy_accepted() {
+    // The check before it rounded every number into a new vector first.
+    let rounded_copy = |vector: &[f32]| {
+        let halves: Vec<_> = vector.iter().copied().map(half::f16::from_f32).collect();
+        !(halves.iter().any(|v| !v.is_finite()) || halves.iter().all(|v| *v == half::f16::ZERO))
+    };
+    let values = [
+        0.0, -0.0, 1.0, -1.0, 1e-3, 2e-8, 5.97e-8, 6.1e-5, 65_504.0, 65_519.0, 65_520.0, -65_520.0,
+        1e6, -1e6,
+    ];
+    for &first in &values {
+        for &rest in &values {
+            let mut vector = vec![rest; 16];
+            vector[0] = first;
+            let f32_ok = validate(&vector, 16, DenseElement::F32).is_ok();
+            assert_eq!(
+                validate(&vector, 16, DenseElement::F16).is_ok(),
+                f32_ok && rounded_copy(&vector),
+                "{first} then {rest}"
+            );
+        }
+    }
+}
+
+#[test]
 fn profile_identity_always_records_settings_and_binds_roles() {
     let mut config = fyrr_core::config::parse(
         "[namespace]\nname='profile'\n[storage]\nuri='s3://profile'\n[embedding]\n\
