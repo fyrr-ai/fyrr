@@ -341,9 +341,10 @@ example_provider() {
 
 # The example wheel, built outside the workspace, installed into its own
 # directory and used by the already-built full binary: provider listed and
-# the Markdown source synced (dry run).
+# the Markdown source synced (dry run), then 257 files with `batch_size = 1000`
+# and a listing of 16,385 files, which must fit the writer's 256 rows a batch.
 example_wheels() {
-  local wheels="$ROOT/target/example-wheels" site="$ROOT/target/example-site" config output
+  local wheels="$ROOT/target/example-wheels" site="$ROOT/target/example-site" config output spec kind count expected
   rm -rf "$wheels" "$site"
   uv build --wheel --quiet --out-dir "$wheels" "$ROOT/examples/markdown-provider" || return 1
   uv pip install --quiet --no-deps --python "$ROOT/connectors/.venv/bin/python" \
@@ -366,7 +367,25 @@ example_wheels() {
     output="$(run_fyrr --config "$config" writer sync --dry-run)" &&
     printf '%s\n' "$output" &&
     grep -q 'upserts=2' <<<"$output" &&
-    grep -q 'dry run: 1 source(s) passed, 0 failed' <<<"$output"
+    grep -q 'dry run: 1 source(s) passed, 0 failed' <<<"$output" || return 1
+  python3 - "$site" <<'PY' || return 1
+import pathlib, sys
+site = pathlib.Path(sys.argv[1])
+for count in (257, 16_385):
+    for index in range(count):
+        path = site / f"docs-{count}" / f"d{index // 1000:02}" / f"doc-{index:05}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# {index}\n\nbody {index}\n")
+PY
+  for spec in content:257:upserts=257 reconcile:16385:root_ids=16385; do
+    IFS=: read -r kind count expected <<<"$spec"
+    sed -e "s|^root = .*|root = \"$site/docs-$count\"|" -e 's|^\[sources.scope\]|[sources.settings]\nbatch_size = 1000\n&|' \
+      "$config" >"$site/fyrr-$count.toml"
+    output="$(run_fyrr --config "$site/fyrr-$count.toml" writer sync --dry-run --kind "$kind")"
+    printf '%s\n' "$output"
+    grep -q "$expected" <<<"$output" &&
+      grep -q 'dry run: 1 source(s) passed, 0 failed' <<<"$output" || return 1
+  done
 }
 
 # A check this run did not perform: listed as n/e (not evaluated), never as

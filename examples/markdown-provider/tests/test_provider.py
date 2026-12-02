@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from fyrr_connectors import testkit
+from fyrr_connectors import Limits, testkit
 
 DATA = Path(__file__).parent / "data"
 GOLDEN = Path(__file__).parent / "golden"
@@ -172,6 +172,96 @@ def test_listing_is_complete(root: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(os, "scandir", denied)
     with pytest.raises(ValueError, match="source_unavailable"):
         testkit.run_sync("markdown-dir", "reconcile", scope={"root": str(root)})
+
+
+def _files(root: Path, names: list[str], text: str = "body") -> None:
+    """One Markdown file per relative name, with modification times in name order."""
+    for index, name in enumerate(names):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# {index}\n\n{text} {index}\n", encoding="utf-8")
+        os.utime(path, (1_759_225_000 + index, 1_759_225_000 + index))
+
+
+def _roots(result: testkit.SyncResult) -> list[str]:
+    return [change["root_id"] for doc in result.documents for change in doc["body"]["changes"]]
+
+
+def test_content_batches_stay_within_the_writer_limits(tmp_path: Path) -> None:
+    names = [f"doc-{index:03}.md" for index in range(257)]
+    _files(tmp_path, names)
+    scope = {"root": str(tmp_path)}
+    # A batch size above the writer's 256 rows is cut at 256.
+    result = testkit.run_sync("markdown-dir", "content", scope=scope, settings={"batch_size": 1000})
+    assert [batch.num_rows for batch in result.record_batches] == [256, 1]
+    assert _roots(result) == names
+    cursors = [doc["cursor"]["end"] for doc in result.documents]
+    assert cursors == ["1759225255000000000:doc-255.md", "1759225256000000000:doc-256.md"]
+    resumed = testkit.run_sync("markdown-dir", "content", scope=scope, cursor=cursors[0])
+    assert _roots(resumed) == ["doc-256.md"]
+
+
+def test_content_batches_stay_within_the_byte_limit(tmp_path: Path) -> None:
+    # Root IDs near the 512-byte limit, of two-byte characters, and multibyte text.
+    long = "ž" * 120
+    names = [f"{long}/{long}/ž{index:02}.md" for index in range(20)]
+    assert max(len(name.encode()) for name in names) > 480
+    _files(tmp_path, names, text="Žluťoučký kůň ✓ " * 50)
+    limits = Limits(max_rows=256, max_bytes=16 << 10, document_max_bytes=8 << 20)
+    result = testkit.run_sync(
+        "markdown-dir", "content", scope={"root": str(tmp_path)}, limits=limits
+    )
+    # The test kit checks every batch against `limits`.
+    assert len(result.record_batches) > 2
+    assert _roots(result) == names
+
+
+def _parts(result: testkit.SyncResult) -> list[dict]:
+    return [doc["body"] for doc in result.documents]
+
+
+def test_listing_parts_stay_within_the_writer_limits(tmp_path: Path) -> None:
+    names = [f"d{index // 1000:02}/doc-{index:05}.md" for index in range(16_385)]
+    for name in names:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"# x\n\ny\n")
+    result = testkit.run_sync("markdown-dir", "reconcile", scope={"root": str(tmp_path)})
+    parts = _parts(result)
+    assert len(parts) == 65
+    assert [part["part"] for part in parts] == list(range(65))
+    assert len({part["listing_id"] for part in parts}) == 1
+    assert [(part["last"], part["complete"]) for part in parts] == [(False, False)] * 64 + [
+        (True, True)
+    ]
+    assert [root for part in parts for root in part["root_ids"]] == sorted(names)
+
+    # A listing read again from a part's cursor is a new whole listing.
+    again = _parts(
+        testkit.run_sync(
+            "markdown-dir",
+            "reconcile",
+            scope={"root": str(tmp_path)},
+            cursor=result.documents[0]["cursor"]["end"],
+        )
+    )
+    assert [part["part"] for part in again] == list(range(65))
+    assert again[0]["listing_id"] != parts[0]["listing_id"]
+    assert [root for part in again for root in part["root_ids"]] == sorted(names)
+
+
+def test_listing_parts_stay_within_the_byte_limit(tmp_path: Path) -> None:
+    long = "ž" * 120
+    names = [f"{long}/{long}/ž{index:02}.md" for index in range(20)]
+    _files(tmp_path, names)
+    limits = Limits(max_rows=256, max_bytes=4 << 10, document_max_bytes=8 << 20)
+    result = testkit.run_sync(
+        "markdown-dir", "reconcile", scope={"root": str(tmp_path)}, limits=limits
+    )
+    parts = _parts(result)
+    assert len(parts) > 2
+    assert [root for part in parts for root in part["root_ids"]] == sorted(names)
+    assert [part["complete"] for part in parts] == [False] * (len(parts) - 1) + [True]
 
 
 def test_invalid_scope_is_refused(root: Path) -> None:
