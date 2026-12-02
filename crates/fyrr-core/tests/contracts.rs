@@ -1125,3 +1125,77 @@ fn provider_version_cases() {
         Err(ContractError::UnsupportedMajor { .. })
     ));
 }
+
+/// A directory snapshot refuses a repeated user key or token, a repeated group
+/// token, a token that names a user and a group, and an unhashed member; each
+/// kind keeps its message.
+#[test]
+fn directory_snapshot_refuses_repeated_tokens_with_the_message_of_their_kind() {
+    use fyrr_core::directory::{DirectoryGroup, DirectorySnapshot, DirectoryUser};
+    use fyrr_core::identity::HashingScheme;
+
+    let hashed = |prefix: &str, n: u32| format!("{prefix}{n:064x}");
+    let user = |key: u32, token: u32| DirectoryUser {
+        key: hashed("key:", key),
+        token: hashed("tok:", token),
+        active: true,
+        aliases: vec![],
+        subjects: vec![],
+    };
+    let group = |token: u32, members: Vec<String>| DirectoryGroup {
+        token: hashed("tok:", token),
+        members,
+    };
+    let snapshot = |users: Vec<DirectoryUser>, groups: Vec<DirectoryGroup>| DirectorySnapshot {
+        schema_version: DirectorySnapshot::VERSION,
+        namespace: "ns".into(),
+        provider: "scim".into(),
+        built_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+        hashing: HashingScheme {
+            algorithm: "hmac-sha256".into(),
+            key_id: "k1".into(),
+        },
+        users,
+        groups,
+        links: vec![],
+        state: None,
+    };
+    let member = hashed("key:", 1);
+    let valid = snapshot(
+        vec![user(1, 1), user(2, 2)],
+        vec![
+            group(3, vec![member.clone(), hashed("tok:", 4)]),
+            group(4, vec![]),
+        ],
+    );
+    assert_eq!(valid.validate(), Ok(()));
+    for (users, groups, message) in [
+        (
+            vec![user(1, 1), user(1, 2)],
+            vec![],
+            "directory user invalid",
+        ),
+        (
+            vec![user(1, 1), user(2, 1)],
+            vec![],
+            "directory user invalid",
+        ),
+        (
+            vec![],
+            vec![group(3, vec![]), group(3, vec![])],
+            "directory group invalid",
+        ),
+        (
+            vec![user(1, 1)],
+            vec![group(1, vec![])],
+            "directory group invalid",
+        ),
+        (
+            vec![],
+            vec![group(3, vec!["usr:alice".into()])],
+            "directory group invalid",
+        ),
+    ] {
+        assert_eq!(snapshot(users, groups).validate(), Err(message.into()));
+    }
+}
