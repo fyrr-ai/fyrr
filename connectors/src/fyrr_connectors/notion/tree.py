@@ -166,17 +166,23 @@ class Tree:
         # original's. Only a synced block's lists can be shown twice, and a
         # listing reads no copy, so nothing else is kept.
         lists: dict[str, tuple[str, list[Mapping[str, Any]]]] = {}
-        # Each block is charged against the walk's budget once, however often read.
-        charged: set[str] = set()
 
         def blocks_of(
             holder: str, block_id: str, keep: bool, own: bool
-        ) -> Iterator[Mapping[str, Any]]:
+        ) -> tuple[Iterator[Mapping[str, Any]], frozenset[str] | None]:
+            """The list's blocks, and the IDs among them not charged against
+            the walk's budget: all of a replay (None); of the original's own read
+            of a list a copy read, the entries the copy's read was charged for."""
             kept_list = lists.get(holder) if keep else None
             if kept_list is not None and (not own or kept_list[0] == block_id):
-                return iter(kept_list[1])
+                return iter(kept_list[1]), None
+            charged = frozenset(
+                item["id"]
+                for item in (kept_list[1] if kept_list else ())
+                if isinstance(item["id"], str)
+            )
             if not keep:
-                return self._blocks(block_id)
+                return self._blocks(block_id), charged
 
             def read() -> Iterator[Mapping[str, Any]]:
                 kept = []
@@ -186,11 +192,11 @@ class Tree:
                 # A list that failed or ended early is read again next time.
                 lists[holder] = (block_id, kept)
 
-            return read()
+            return read(), charged
 
-        levels = [(blocks_of(page_id, page_id, False, True), 0, True, False)]
+        levels = [(*blocks_of(page_id, page_id, False, True), 0, True, False)]
         while levels:
-            blocks, indent, own, keep = levels[-1]
+            blocks, charged, indent, own, keep = levels[-1]
             try:
                 block = next(blocks, None)
             except ApiError as error:
@@ -201,10 +207,8 @@ class Tree:
                 levels.pop()
                 continue
             raw = block.get("id")
-            if not (isinstance(raw, str) and raw in charged):
+            if charged is not None and not (isinstance(raw, str) and raw in charged):
                 self._take()
-                if isinstance(raw, str):
-                    charged.add(raw)
             if block.get("object") != "block" or not isinstance(block.get("type"), str):
                 raise ValueError("notion_response_invalid")
             kind = block.get("type")
@@ -239,7 +243,7 @@ class Tree:
                     within = text is not None and (keep or kind == "synced_block")
                     levels.append(
                         (
-                            blocks_of(holder, block_id, within, owns),
+                            *blocks_of(holder, block_id, within, owns),
                             indent + (kind in NESTING),
                             owns,
                             within,

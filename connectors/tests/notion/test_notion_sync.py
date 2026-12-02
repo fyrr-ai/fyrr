@@ -394,3 +394,40 @@ def test_a_nested_list_a_copy_read_in_part_is_read_again_by_the_original(
     seen = index.sync()
     assert sorted(seen) == ["kid", "plan"]
     assert [text(seen["plan"]).count(word) for word in ("One.", "Two.")] == [1, 1]
+
+
+@pytest.mark.parametrize("kind", ["content", "reconcile"])
+def test_a_plain_page_is_charged_for_every_entry_it_is_sent(
+    notion: FakeNotion, index: Index, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Responses that send the same blocks page after page are charged for
+    each entry: the walk stops at its node limit, as it does for new blocks."""
+    from fyrr_connectors.notion import tree
+
+    notion.page("plan", "root", blocks=[block("paragraph", "Body.")])
+    hundred = [
+        {
+            "object": "block",
+            "id": ident(f"plan/repeated-{n}"),
+            "type": "paragraph",
+            "has_children": False,
+            "paragraph": {"rich_text": []},
+        }
+        for n in range(100)
+    ]
+    sent = [0]
+    blocks = tree.Tree._blocks
+
+    def repeated(self: tree.Tree, parent: str):  # type: ignore[no-untyped-def]
+        if parent != ident("plan"):
+            yield from blocks(self, parent)
+            return
+        for _ in range(1500):  # 150,000 entries, one response after another
+            for item in hundred:
+                sent[0] += 1
+                yield item
+
+    monkeypatch.setattr(tree.Tree, "_blocks", repeated)
+    with pytest.raises(ValueError, match="notion_tree_limit"):
+        list(index.run(kind))
+    assert sent[0] <= tree.MAX_NODES + 1
