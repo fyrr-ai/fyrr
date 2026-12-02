@@ -1324,16 +1324,21 @@ impl ObjectStore for LocalStore {
             result
                 .common_prefixes
                 .retain(|prefix| !store.is_internal(prefix));
-            for prefix in &result.common_prefixes {
-                let names = store.names(prefix)?;
+            let mut kept = Vec::with_capacity(result.common_prefixes.len());
+            for prefix in std::mem::take(&mut result.common_prefixes) {
+                #[cfg(test)]
+                tests::before_prefix_check(&store.inner.path_to_filesystem(&prefix)?);
+                let names = store.names(&prefix)?;
                 match store.chain(&names, false) {
-                    Ok(_) => {}
+                    Ok(_) => kept.push(prefix),
+                    // Removed since the walk: not listed, as a removed file is not.
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
                     Err(error) => {
-                        return Err(failure(&store.inner.path_to_filesystem(prefix)?, error));
+                        return Err(failure(&store.inner.path_to_filesystem(&prefix)?, error));
                     }
                 }
             }
+            result.common_prefixes = kept;
             result.objects.sort_by(|a, b| a.location.cmp(&b.location));
             result.common_prefixes.sort();
             Ok(result)
