@@ -81,3 +81,5 @@ def test_slack_open_decodes_each_root_once_and_seeds_from_the_newest_windows(
     assert decodes == len(slack_index.revisions)
     assert sorted(resumed.state.channels) == [f"C{n:03}" for n in (*range(1, 9), 10)]
     assert resumed.gone == {"C777"}
+    # A channel known only from the cursor is still looked up in Slack.
+    assert "C009" in resumed.known_ids
