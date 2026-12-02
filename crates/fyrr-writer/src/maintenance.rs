@@ -443,15 +443,7 @@ async fn command_recover(
 ) -> Result<ServingHead> {
     commit::drain_authorization(config, lease, drained).await?;
     let outcome = &mut Default::default();
-    commit::commit_as(
-        config,
-        run.idle.is_none(),
-        false,
-        lease,
-        Vec::new(),
-        outcome,
-    )
-    .await?;
+    commit::commit_as(config, !run.swept, false, lease, Vec::new(), outcome).await?;
     lease.head().await
 }
 
@@ -556,6 +548,11 @@ pub(crate) struct Run {
     incarnation: String,
     /// Of a namespace that nobody writes to: when the maintenance before it was complete.
     idle: Option<Option<chrono::DateTime<Utc>>>,
+    /// It was found by a look at the deployment: it keeps the identity and the policy that the
+    /// namespace has, also once this process writes to it.
+    swept: bool,
+    /// Of a namespace that nobody writes to: since when it waits for a turn.
+    waits: Option<tokio::time::Instant>,
     /// A step is due at once.
     step: bool,
     /// A crowded index was merged: the next steps join neighbors, which its merge made possible,
@@ -610,7 +607,17 @@ impl Run {
         let mut run = Self::default();
         run.note(due);
         run.idle = Some(completed);
+        run.swept = true;
+        run.waits = Some(tokio::time::Instant::now());
         run
+    }
+
+    /// Whether the run of a namespace that nobody writes to has waited a turn ([`commit::TURN`])
+    /// for one of its own, while writes come: it then gives its place up to the next namespace,
+    /// and is looked at again the next time.
+    pub(crate) fn waited_out(&self) -> bool {
+        let waits = self.waits.filter(|_| self.is_idle());
+        waits.is_some_and(|since| since.elapsed() >= commit::TURN)
     }
 
     pub(crate) fn is_idle(&self) -> bool {
@@ -692,24 +699,25 @@ pub(crate) async fn turn(
     one_step: bool,
     waits: &mut dyn FnMut() -> bool,
 ) -> Result<Outcome> {
-    crate::lease::LeaseGuard::with(config, |lease| {
+    let outcome = crate::lease::LeaseGuard::with(config, |lease| {
         let run = &mut *run;
         async move {
             let began = tokio::time::Instant::now();
             let head = lease.head().await?;
             let (store, root) = namespace_store(config)?;
+            // A run is of one namespace: one created again meanwhile is another, which its own
+            // publications or a look at the deployment find due.
+            if !run.incarnation.is_empty() && run.incarnation != head.incarnation {
+                return Ok(Outcome::Ended);
+            }
             if let Some(completed) = run.idle {
-                // Deleted and created again, or maintained by another process: no longer due.
+                // Maintained by another process meanwhile: no longer due.
                 let manifest = commit::previous_manifest(store.as_ref(), &root, &head).await?;
                 let due =
                     |manifest: ContentManifest| manifest.maintenance_completed_at == completed;
-                if run.incarnation != head.incarnation || !manifest.is_some_and(due) {
+                if !manifest.is_some_and(due) {
                     return Ok(Outcome::Ended);
                 }
-            }
-            // A namespace that was deleted and created again meanwhile starts over.
-            if !run.incarnation.is_empty() && run.incarnation != head.incarnation {
-                *run = Run::default();
             }
             run.incarnation.clone_from(&head.incarnation);
             let mut turn = Boundaries {
@@ -751,7 +759,11 @@ pub(crate) async fn turn(
             result
         }
     })
-    .await
+    .await;
+    if run.is_idle() {
+        run.waits = Some(tokio::time::Instant::now());
+    }
+    outcome
 }
 
 fn version(head: &ServingHead) -> u64 {

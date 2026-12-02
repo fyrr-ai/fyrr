@@ -20,6 +20,10 @@ impl Deployment {
     fn new() -> Self {
         let (config, root) = setup_sized(Backend::Local, 0);
         let address = free_address();
+        // The namespace of connector sources that this file configures.
+        let text = std::fs::read_to_string(&config).unwrap();
+        let sources = config.with_file_name("sources.toml");
+        std::fs::write(&sources, text.replace("dense-fixture", "shop-b")).unwrap();
         configure(&config, &address, "open = true");
         let text = std::fs::read_to_string(&config).unwrap().replace(
             "coalescing_timer='10m'",
@@ -130,6 +134,10 @@ impl Deployment {
         std::fs::read_to_string(self.root.join("service.stderr")).unwrap_or_default()
     }
 
+    async fn ticks(&self, count: usize) {
+        ticks(&self.root.join("service.stderr"), count).await;
+    }
+
     /// The files of the namespace that hold the text of the deleted row.
     fn holding(&self, name: &str) -> Vec<PathBuf> {
         let mut held = Vec::new();
@@ -149,6 +157,26 @@ impl Deployment {
             }
         }
         held
+    }
+}
+
+/// Waits for `count` more rounds of the committer, after each of which a run that waits would
+/// have its turn.
+async fn ticks(log: &Path, count: usize) {
+    let idle = || {
+        let log = std::fs::read_to_string(log).unwrap_or_default();
+        ["idle", "published", "committer_busy"]
+            .iter()
+            .map(|event| {
+                log.matches(&format!("writer_service event={event}\n"))
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    let (before, began) = (idle(), Instant::now());
+    while idle() < before + count {
+        assert!(began.elapsed() < LIMIT, "the timer does not tick");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -283,7 +311,7 @@ async fn maintenance_of_an_idle_namespace_leaves_one_replaced_meanwhile_on_stora
     go.store(true, Ordering::SeqCst);
     reached(&taken).await;
     deployment.free("shop-b").await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    deployment.ticks(2).await;
     let (_, now) = publication(&deployment.of("shop-b")).await;
     assert_eq!(now, created);
     assert_eq!(now.maintenance_completed_at, None);
@@ -337,7 +365,12 @@ async fn maintenance_of_an_idle_namespace_waits_for_no_lease_on_storage() {
         }
     };
     let (_guard, writer) = deployment.serve_behind(hook).await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    let began = Instant::now();
+    while seen.lock().unwrap().0 == 0 {
+        assert!(began.elapsed() < LIMIT, "not looked at");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    deployment.ticks(2).await;
     assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), (1, Vec::new()));
     lease.release().await.unwrap();
 
@@ -351,7 +384,7 @@ async fn maintenance_of_an_idle_namespace_waits_for_no_lease_on_storage() {
         assert!(began.elapsed() < LIMIT, "{}", deployment.log());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    deployment.ticks(2).await;
     let (heads, others) = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(heads, 2);
     assert_eq!(others.len(), 1, "{others:?}");
@@ -419,7 +452,7 @@ async fn maintenance_of_an_idle_namespace_is_done_by_one_of_two_processes_on_sto
     go.store(true, Ordering::SeqCst);
     reached(&taken).await;
     deployment.free("shop-b").await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    deployment.ticks(2).await;
     assert_eq!(publication(&config).await.1, maintained);
     assert_eq!(deployment.log().matches("event=maintained").count(), 0);
     drop((writer, other));
@@ -462,7 +495,7 @@ async fn maintenance_leaves_an_idle_namespace_of_connector_sources_on_storage() 
     );
     let writer = Writer::start(&proxied(&config, &endpoint), &root, address).await;
     reached(&looked).await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    ticks(&root.join("service.stderr"), 2).await;
     drop(writer);
     let after = std::fs::read(storage_of(&commit, "dense-fixture").join("head.json")).unwrap();
     assert!(before == after, "its head was written");
@@ -558,6 +591,149 @@ async fn maintenance_of_idle_namespaces_lets_a_write_pass_after_one_step_on_stor
         deployment
             .completed(name, before.maintenance_completed_at)
             .await;
+    }
+    drop(writer);
+}
+
+/// A run is of one incarnation of its namespace. One begun by a write ends when the namespace is
+/// replaced by one of connector sources: their identity and policy stay as that one published them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executables on local storage; scripts/ci"]
+async fn maintenance_of_a_namespace_replaced_by_one_of_connector_sources_ends_on_storage() {
+    let deployment = Deployment::new();
+    let [armed, held, go]: [Arc<AtomicBool>; 3] = Default::default();
+    // Writes of the head after the replacement: the lease taken, and given back.
+    let taken = Arc::new(Mutex::new(0));
+    let hook = {
+        let (armed, held, go, taken) = (armed.clone(), held.clone(), go.clone(), taken.clone());
+        move |request: &str, after: bool| {
+            let replaced = go.load(Ordering::SeqCst);
+            if after {
+                let put = request.starts_with("PUT ") && request.contains("/shop-b/head.json");
+                *taken.lock().unwrap() += usize::from(put && replaced);
+            } else if reads_head(request, "shop-b")
+                && armed.load(Ordering::SeqCst)
+                && !held.swap(true, Ordering::SeqCst)
+            {
+                until(&go);
+            }
+        }
+    };
+    let (_guard, writer) = deployment.serve_behind(hook).await;
+    // Never maintained: its run waits for the pause after the write.
+    let body = json!({"upserts": [{"id": "a", "text": "a", "vector": vector(1, 1024)}]});
+    post(&writer, "shop-b", &body).await;
+    armed.store(true, Ordering::SeqCst);
+    reached(&held).await;
+    let delete = ["writer", "namespace", "delete", "--delete-data", "shop-b"];
+    success(&deployment.of("shop-b"), &delete);
+    let sources = deployment.config.with_file_name("sources.toml");
+    success(&sources, &["writer", "namespace", "create"]);
+    let path = storage_of(&deployment.config, "shop-b");
+    let objects = |prefix: &str| std::fs::read_dir(path.join(prefix)).unwrap().count();
+    let created: Value =
+        serde_json::from_slice(&std::fs::read(path.join("head.json")).unwrap()).unwrap();
+    let generations = (objects("policy"), objects("identity"));
+    go.store(true, Ordering::SeqCst);
+    let began = Instant::now();
+    while *taken.lock().unwrap() < 2 {
+        assert!(began.elapsed() < LIMIT, "{}", deployment.log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    deployment.ticks(2).await;
+    let now: Value =
+        serde_json::from_slice(&std::fs::read(path.join("head.json")).unwrap()).unwrap();
+    for pointer in ["policy", "identity", "incarnation", "content"] {
+        assert_eq!(now[pointer], created[pointer], "{pointer}");
+    }
+    assert_eq!((objects("policy"), objects("identity")), generations);
+    drop(writer);
+}
+
+/// An idle namespace that gets no turn for a while, here while schema changes wait for a lease
+/// that another process holds, gives its place up, so that the look at the deployment goes on:
+/// it reads at most two namespaces ahead of the one in the place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
+    let deployment = Deployment::new();
+    let writer = deployment.serve().await;
+    for name in ["shop-b", "shop-c", "shop-d", "shop-e"] {
+        deployment.forget(&writer, name).await;
+    }
+    drop(writer);
+    let mut before = Vec::new();
+    for name in ["shop-b", "shop-c", "shop-d", "shop-e"] {
+        let at = publication(&deployment.of(name))
+            .await
+            .1
+            .maintenance_completed_at;
+        before.push((name, at));
+    }
+    advance(HOUR);
+    let [looked, go]: [Arc<AtomicBool>; 2] = Default::default();
+    let hook = {
+        let (looked, go) = (looked.clone(), go.clone());
+        move |request: &str, after: bool| {
+            looked.fetch_or(after && reads_manifest(request, "shop-e"), Ordering::SeqCst);
+            // The look waits for the first schema change to wait.
+            if !after && reads_head(request, "shop-b") {
+                until(&go);
+            }
+        }
+    };
+    // A lease of the usual length, which outlasts the test's.
+    let long = deployment.config.with_file_name("long-lease.toml");
+    let text = std::fs::read_to_string(&deployment.config).unwrap();
+    std::fs::write(&long, text.replace("# fyrr-test-lease-ttl = 5s\n", "")).unwrap();
+    let lease = held_lease(&long).await;
+    let (_guard, writer) = deployment.serve_behind(hook).await;
+    // shop-b has the place, shop-c waits to be taken, shop-d to be handed over and shop-e to be
+    // looked at.
+    let stop = AtomicBool::new(false);
+    // Each waits 5 seconds; one begins every second.
+    let changes = futures::future::join_all((0..6).map(|lane| {
+        let (writer, stop) = (&writer, &stop);
+        async move {
+            tokio::time::sleep(Duration::from_secs(lane)).await;
+            let mut n = 0;
+            while !stop.load(Ordering::SeqCst) {
+                let attribute = format!("n{lane}x{n}");
+                let body = json!({"settings": {"attributes": {attribute: "int"}}});
+                let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+                assert_eq!(status, 503, "{answer}");
+                n += 1;
+            }
+        }
+    }));
+    let watch = async {
+        let began = Instant::now();
+        while !deployment.log().contains("writer_busy holder=") {
+            assert!(began.elapsed() < LIMIT, "{}", deployment.log());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        go.store(true, Ordering::SeqCst);
+        // Within the lease, which the schema changes would get then.
+        let began = Instant::now();
+        while !looked.load(Ordering::SeqCst) {
+            assert!(
+                began.elapsed() < Duration::from_secs(40),
+                "the look stopped"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !deployment.log().contains("event=maintained"),
+            "{}",
+            deployment.log()
+        );
+        stop.store(true, Ordering::SeqCst);
+    };
+    tokio::join!(changes, watch);
+    lease.release().await.unwrap();
+    advance(HOUR);
+    for (name, at) in before {
+        deployment.completed(name, at).await;
     }
     drop(writer);
 }

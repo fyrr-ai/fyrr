@@ -184,20 +184,24 @@ or whose steps fail, defers it.
 ### Namespaces nobody writes to
 
 `writer serve` with the write API, the committer and maintenance on looks at
-the namespaces of its deployment when it starts and then once an hour, at a
-`writer.commit.coalescing_timer`. It lists their names (one `LIST` per 1,000)
+the namespaces of its deployment when it starts and then once an hour of the
+wall clock, whatever `writer.commit.coalescing_timer` is. It lists their names (one `LIST` per 1,000)
 and reads the head and the served manifest of each but the configured one
 (2 `GET`), one after the other, beside the writes. It writes nothing where no
 maintenance is due. A namespace that is due gets the turns above, one
-namespace at a time, when no write waits or when it is late. A run that finds
+namespace at a time, when no write waits or when it is late. One that has
+had no turn for 10 seconds, while writes or schema changes come, gives its place
+up to the next, and is looked at again an hour later. A run belongs to one incarnation of its
+namespace: it ends when the namespace was created again. A run that finds
 nothing to compact, merge or delete makes one publication; with the default
 `purge_window` that is one a day.
 
 Left to others are namespaces of connector sources, which only the process that
 is configured with them maintains, and those of a newer release. A namespace
 that is deleted or created again meanwhile, whose lease another process holds
-or that a write waits for is skipped. So is one that cannot be read, which is
-logged as `writer_service event=sweep_incomplete`. All of them are looked at
+or that a write waits for is skipped. So is one that cannot be read, and one with a
+reranker where the process has no `[namespace.rerank]` to reach one with: a look
+that skipped such ones logs `writer_service event=sweep_incomplete unread=N rerank=M`. All of them are looked at
 again an hour later. Several `writer serve` of a deployment look at the same
 namespaces; the first that takes the lease maintains, and the others find the
 run complete. A run keeps the identity and the policy that the namespace has,
@@ -215,7 +219,8 @@ the others.
 
 A delete leaves the document's content in the files of the served version until
 a maintenance rewrites them, and in the older versions until a maintenance
-deletes those, the first one after they are `writer.purge_window` old. In a
+deletes those: the first one after a version is `writer.purge_window` old and
+has not been served for an hour. In a
 namespace that `writer serve` maintains the first is due an hour after the last
 complete maintenance and begins within another hour. The next ones follow
 within `purge_window` of each other (three days and an hour if that is shorter,

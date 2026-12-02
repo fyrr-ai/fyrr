@@ -226,8 +226,10 @@ pub async fn run(
                     eprintln!("writer_service event=directory_pull_failed");
                 }
             },
-            // One at a time, so that the timer and the writes pass between two of them.
-            Some(found) = idle.recv(), if !runs.iter().any(|(_, run)| run.is_idle()) => {
+            // One at a time, so that the timer and the writes pass between two of them. One that
+            // got no turn for a while gives its place up.
+            Some(found) = idle.recv(), if !runs.iter().any(|(_, run)| run.is_idle() && !run.waited_out()) => {
+                runs.retain(|(_, run)| !run.waited_out());
                 // A write that waits judges its namespace as it is published.
                 if !queue.holds(&found.namespace) && !runs.iter().any(|(name, _)| *name == found.namespace) {
                     runs.push_back((found.namespace, Run::idle(&found.due, found.completed)));

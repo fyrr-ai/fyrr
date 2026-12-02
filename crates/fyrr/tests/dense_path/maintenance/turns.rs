@@ -1162,8 +1162,8 @@ async fn maintenance_reads_the_history_again_after_it_was_cut_on_storage() {
     fixture.intact(&[]).await;
 }
 
-/// A namespace that another one of its name replaced before the first turn is not as late as that
-/// one was.
+/// The run of a namespace that another one of its name replaced before the first turn ends: the
+/// new one is maintained after its own publications, and is not as late as that one was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executables on local storage; scripts/ci"]
 async fn maintenance_of_a_replaced_namespace_has_its_own_age_on_storage() {
@@ -1190,20 +1190,23 @@ async fn maintenance_of_a_replaced_namespace_has_its_own_age_on_storage() {
     let copy = ["writer", "namespace", "copy", "--to-config", to];
     success(&fresh.config, &copy);
     let initial = publication(&fixture.config).await.1;
-    watch.after.store(0, Ordering::SeqCst);
+    let found = initial.sequence;
+    watch.after.store(found + 1, Ordering::SeqCst);
     watch.resume.store(true, Ordering::SeqCst);
     assert_eq!(old.await.unwrap().0, 200);
+    post(&writer, &row("fresh-write")).await;
     watch.held().await;
     let data = objects(&fixture.config, "dataset.lance/data").len();
-    let body = row("fresh-write");
+    let body = row("second-write");
     tokio::join!(post(&writer, &body), async {
         enqueued(&writer, &fixture.config, data, 1).await;
         watch.go();
     });
     let rows = async |sequence| fixture.publication(sequence).await.stats.rows;
-    let found = initial.sequence;
-    assert_eq!(rows(found + 1).await, initial.stats.rows);
+    // Nothing of the old run came before the write; one step came before the next one.
+    assert_eq!(rows(found + 1).await, initial.stats.rows + 1);
     assert_eq!(rows(found + 2).await, initial.stats.rows + 1);
+    assert_eq!(rows(found + 3).await, initial.stats.rows + 2);
 }
 
 /// A write that waits while a turn reads the last manifest of the history is published before the
