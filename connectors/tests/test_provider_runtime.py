@@ -401,6 +401,129 @@ def test_a_final_part_is_measured_as_final() -> None:
             list(_connector(256, exact - 1).listing_batches(None, roots, lambda c=complete: c))
 
 
+def _parts(connector, entries, make, cursor=None):
+    """`split_batches` of `entries`: the batches, or "refused"."""
+    try:
+        return list(connector.split_batches(SyncKind.RECONCILE, cursor, entries, make))
+    except ContractViolation:
+        return "refused"
+
+
+def _greedy(entries, make, limit, width, cursor=None):
+    """The reference: each part takes every entry that fits it, measured with
+    `last` exactly when the candidate ends the entries."""
+
+    def size(batch):
+        return runtime.header_bytes("testkit-source", SyncKind.RECONCILE, cursor, batch)
+
+    parts, start, part = [], 0, 0
+    while True:
+        end = start
+        while end < len(entries) and end - start < width:
+            if size(make(entries[start : end + 1], part, end + 1 == len(entries))) > limit:
+                break
+            end += 1
+        if end == start and start < len(entries):
+            return "refused"
+        batch = make(entries[start:end], part, end == len(entries))
+        if size(batch) > limit:
+            return "refused"
+        parts.append(batch)
+        if end == len(entries):
+            return parts
+        cursor, start, part = batch.cursor, end, part + 1
+
+
+def _make(tail: int, complete: bool, listing_id: str = "L"):
+    """Listing parts whose final cursor is `tail` bytes longer."""
+
+    def make(ids, part, last):
+        return ListingBatch(
+            listing_id=listing_id,
+            part=part,
+            last=last,
+            complete=last and complete,
+            root_ids=list(ids),
+            cursor=f"{listing_id}:{part}" + "f" * (tail if last else 0),
+        )
+
+    return make
+
+
+def test_a_longer_final_cursor_cuts_the_final_part() -> None:
+    # Both roots fit one part with an intermediate cursor, not with the final one.
+    roots, make = ["a" * 300, "b" * 300], _make(200, True)
+    limit = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, None, make(roots, 0, False))
+    parts = _parts(_connector(256, limit), iter(roots), make)
+    assert [part.root_ids for part in parts] == [roots[:1], roots[1:]]
+    assert [part.last for part in parts] == [False, True]
+
+
+def test_a_full_part_is_yielded_before_the_next_entry_is_read() -> None:
+    def roots():
+        yield from (f"r{index}" for index in range(257))
+        raise RuntimeError("the next page failed")
+
+    yielded = []
+    with pytest.raises(RuntimeError):
+        for batch in _connector(256).listing_batches(None, roots(), lambda: True):
+            yielded.append(batch)
+    assert [len(batch.root_ids) for batch in yielded] == [256]
+    assert not yielded[0].last and not yielded[0].complete
+
+
+ALPHABET = ["a", "z", '"', "\\", "\u00e9", "\u4e2d", "\U0001f600"]
+
+
+def check_greedy_reference(cases: int, seed: int = 598) -> None:
+    """Random entries, widths, limits, final cursors and listing outcomes: the
+    splitter cuts exactly as the greedy reference, and a listing calls
+    `complete` once, after its roots end."""
+    import random
+
+    rng = random.Random(seed)
+    for _ in range(cases):
+        roots = [
+            "".join(rng.choice(ALPHABET) for _ in range(rng.randint(1, 40)))
+            for _ in range(rng.randint(0, 12))
+        ]
+        width, tail, complete = rng.randint(1, 5), rng.choice([0, 0, 3, 60]), rng.random() < 0.5
+        make = _make(tail, complete)
+        base = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, None, make([], 0, True))
+        limit = base + rng.randint(0, 400)
+        expected = _greedy(roots, make, limit, width)
+        assert _parts(_connector(width, limit), iter(roots), make) == expected, (roots, limit)
+        if tail:
+            continue
+        # `listing_batches` names its listing with 32 hex digits.
+        expected = _greedy(roots, _make(0, complete, "0" * 32), limit, width)
+        calls = []
+        walked = iter(roots)
+
+        def completed(walked=walked, calls=calls, complete=complete):
+            assert next(walked, None) is None, "complete before the roots end"
+            calls.append(True)
+            return complete
+
+        def counted(walked=walked):
+            yield from walked
+
+        try:
+            parts = list(_connector(width, limit).listing_batches(None, counted(), completed))
+        except ContractViolation:
+            parts = "refused"
+        if expected == "refused":
+            assert parts == "refused"
+            continue
+        assert [part.root_ids for part in parts] == [part.root_ids for part in expected]
+        assert [part.complete for part in parts] == [part.complete for part in expected]
+        assert len(calls) == 1
+
+
+def test_parts_are_the_greedy_reference() -> None:
+    check_greedy_reference(3000)
+
+
 def test_an_entry_too_large_alone_fails_the_listing_incomplete() -> None:
     roots = ["a", "b" * 300, "c"]
     yielded = []

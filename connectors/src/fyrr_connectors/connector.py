@@ -190,10 +190,14 @@ class Connector(Generic[SettingsT, ScopeT]):
         """Cut `entries` into the batches `make(entries, part, last)` builds,
         each within `limits.max_rows` entries and `limits.max_bytes` bytes of
         the exact header fyrr receives: the first starts at `cursor`, every
-        later one at the cursor of the batch before it. `entries` is read
-        lazily, one entry ahead; `make` gets `last=True` only once `entries` is
-        exhausted, for the final batch. Raises `ContractViolation` for a batch
-        that cannot fit, such as an entry too large alone."""
+        later one at the cursor of the batch before it. Parts are greedy: each
+        takes every entry that fits it, measured as final only for the final
+        entry. `entries` is read lazily: a part is yielded as soon as the next
+        entry cannot join it, and one entry more is read only to learn whether
+        an entry that fits only as final is the last. `make(..., last=True)`
+        may measure such a candidate before `entries` is exhausted, and must
+        then encode no longer than the final batch it builds afterwards.
+        Raises `ContractViolation` for an entry that cannot fit a batch alone."""
         from .runtime import header_bytes
 
         width = max(1, min(self.context.limits.max_rows, MAX_READERS))
@@ -202,46 +206,57 @@ class Connector(Generic[SettingsT, ScopeT]):
         def size(batch: BatchT) -> int:
             return header_bytes(self.context.source_id, kind, cursor, batch)
 
-        def fits(bytes_: int) -> None:
-            if bytes_ > limit:
-                raise ContractViolation("a batch exceeds limits.max_bytes even with a single entry")
+        items = iter(entries)
+        ahead: list[EntryT] = []
 
-        def flagged() -> Iterator[tuple[EntryT, bool]]:
-            """Each entry and whether it is the final one."""
-            items = iter(entries)
-            for current in items:
-                for following in items:
-                    yield current, False
-                    current = following
-                yield current, True
+        def pull() -> list[EntryT]:
+            if ahead:
+                return [ahead.pop()]
+            for entry in items:
+                return [entry]
+            return []
+
+        def is_last() -> bool:
+            if not ahead:
+                ahead.extend(pull())
+            return not ahead
 
         part = 0
         pending: list[EntryT] = []
         empty = estimate = size(make([], part, False))
-        for entry, last in flagged():
-            if not pending:
-                estimate = size(make([entry], part, last))
-                fits(estimate)
-                pending.append(entry)
-                continue
-            # An upper bound: each entry adds its JSON and at most one ", ".
-            grown = estimate + size(make([entry], part, False)) - empty + 2
-            if grown > limit and len(pending) < width:
-                grown = size(make([*pending, entry], part, last))
-            if grown <= limit and len(pending) < width:
-                pending.append(entry)
-                estimate = grown
-                continue
-            batch = make(pending, part, False)
+        while pulled := pull():
+            entry = pulled[0]
+            if pending and len(pending) < width:
+                # An upper bound: each entry adds its JSON and at most one ", ".
+                grown = estimate + size(make([entry], part, False)) - empty + 2
+                if grown > limit:
+                    grown = size(make([*pending, entry], part, False))
+                if grown <= limit or (
+                    size(make([*pending, entry], part, True)) <= limit and is_last()
+                ):
+                    pending.append(entry)
+                    estimate = grown
+                    continue
+            if pending:
+                batch = make(pending, part, False)
+                yield batch
+                cursor, part = batch.cursor, part + 1
+                empty = size(make([], part, False))
+            pending = [entry]
+            estimate = size(make(pending, part, False))
+            if estimate > limit and not is_last():
+                raise ContractViolation("an entry exceeds limits.max_bytes alone")
+        final = make(pending, part, True)
+        if size(final) > limit and len(pending) > 1:
+            # The last entry joined as a non-final part, and the final one
+            # encodes longer: it goes alone.
+            batch = make(pending[:-1], part, False)
             yield batch
             cursor, part = batch.cursor, part + 1
-            empty = size(make([], part, False))
-            estimate = size(make([entry], part, last))
-            fits(estimate)
-            pending = [entry]
-        batch = make(pending, part, True)
-        fits(size(batch))
-        yield batch
+            final = make(pending[-1:], part, True)
+        if size(final) > limit:
+            raise ContractViolation("an entry exceeds limits.max_bytes alone")
+        yield final
 
     def listing_batches(
         self, cursor: str | None, roots: Iterable[str], complete: Callable[[], bool]
@@ -253,15 +268,23 @@ class Connector(Generic[SettingsT, ScopeT]):
         listing saw every document in scope."""
         listing_id = uuid4().hex
         complete = cache(complete)
+        walked: list[bool] = []
+
+        def walk() -> Iterator[str]:
+            yield from roots
+            walked.append(True)
+
         return self.split_batches(
             SyncKind.RECONCILE,
             cursor,
-            roots,
+            walk(),
             lambda ids, part, last: ListingBatch(
                 listing_id=listing_id,
                 part=part,
                 last=last,
-                complete=last and complete(),
+                # Before `roots` ends, a final part is measured as complete: the
+                # shorter of the two.
+                complete=last and (complete() if walked else True),
                 root_ids=ids,
                 cursor=f"{listing_id}:{part}",
             ),
