@@ -58,6 +58,38 @@ def test_content_resumes_after_its_cursor(root: Path) -> None:
     ]
 
 
+def _changes(result: testkit.SyncResult) -> list[tuple[str, str, list[str]]]:
+    return [
+        (change["op"], change["root_id"], [section["text"] for section in change["sections"]])
+        for document in result.documents
+        for change in document["body"]["changes"]
+    ]
+
+
+def test_a_document_without_text_is_deleted(root: Path) -> None:
+    first = testkit.run_sync("markdown-dir", "content", scope={"root": str(root)})
+    cursor = first.documents[-1]["cursor"]["end"]
+    restore = root / "guides" / "restore.md"
+
+    for emptied in ("# Restoring a namespace\n\n## Checks  \n", ""):
+        restore.write_text(emptied, encoding="utf-8")
+        stamp = 1_759_300_000 + len(emptied)
+        os.utime(restore, (stamp, stamp))
+        changed = testkit.run_sync(
+            "markdown-dir", "content", scope={"root": str(root)}, cursor=cursor
+        )
+        assert _changes(changed) == [("delete", "guides/restore.md", [])]
+        # A replay from the start sends the same delete again.
+        assert ("delete", "guides/restore.md", []) in _changes(
+            testkit.run_sync("markdown-dir", "content", scope={"root": str(root)})
+        )
+
+    restore.write_text("# Réstore\n\nRun the job, then verify ✓.\n", encoding="utf-8")
+    os.utime(restore, (1_759_400_000, 1_759_400_000))
+    restored = testkit.run_sync("markdown-dir", "content", scope={"root": str(root)}, cursor=cursor)
+    assert _changes(restored) == [("upsert", "guides/restore.md", ["Run the job, then verify ✓."])]
+
+
 def test_listing_is_complete(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     result = testkit.run_sync("markdown-dir", "reconcile", scope={"root": str(root)})
     body = result.documents[0]["body"]
