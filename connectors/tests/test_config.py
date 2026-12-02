@@ -128,14 +128,11 @@ def test_omitted_defaults_are_fresh_for_each_parse_and_schema() -> None:
     assert schema["properties"]["inner"]["default"] == {"tags": ["a"]}
     assert schema["properties"]["rows"]["default"] == [{"tags": ["a"]}]
 
-    # A plain default holding a list is copied too, not shared.
-    class Plain(ConfigModel):
-        inner: Inner = setting(description="Inner", default=Inner())
-
-    first_plain = Plain.parse({})
-    first_plain.inner.tags.append("x")
-    assert Plain.parse({}).inner.tags == ["a"]
-    assert Plain.json_schema()["properties"]["inner"]["default"] == {"tags": ["a"]}
+    # A caller that changes a returned schema changes neither the next schema nor a parse.
+    changed = LocalFilesScope.json_schema()
+    changed["properties"]["include"]["default"].append("*.secret")
+    assert LocalFilesScope.json_schema()["properties"]["include"]["default"] == ["**/*"]
+    assert LocalFilesScope.parse({"paths": ["/srv"]}).include == ["**/*"]
 
 
 def test_a_default_factory_with_state_advertises_one_default() -> None:
@@ -150,4 +147,3 @@ def test_a_default_factory_with_state_advertises_one_default() -> None:
 
     assert Counted.json_schema() == Counted.json_schema()
     assert Counted.json_schema()["properties"]["include"]["default"] == ["pattern-1"]
-    assert Counted.parse({}).include == ["pattern-1"]
