@@ -127,9 +127,8 @@ the served version has a vector index with more than 64 segments and two neighbo
 an hour, has fragments with deletions or has gone
 `writer.purge_window` minus one hour (or three days, if shorter) without it; `writer.serve.maintenance =
 false` turns that off; see also
-[waiting writes](#maintenance-and-waiting-writes). That cadence does not bound how long deleted content
-stays in retained old versions: run `writer maintain` often enough that it
-physically leaves namespace storage within the purge window. Both give the
+[waiting writes](#maintenance-and-waiting-writes) and
+[what a delete leaves](#what-a-delete-leaves-and-until-when). Both give the
 vector index of a grown namespace a model of more partitions, in steps (see
 [`dense_partition_rows`](tuning.md)). Physical purge
 removes one revoked document root per bounded step and publishes that step
@@ -179,9 +178,61 @@ cleanup passes, staging and retention.
 
 Segments and fragments are bounded while two neighboring fragments fit one
 step and the merges of the indexes end in theirs; a full-text index keeps about
-one segment for each 300 MB of its files with the default `step_max_duration`. No bound is given on when
-deleted content leaves storage. A late run goes first; a process that stops,
+one segment for each 300 MB of its files with the default `step_max_duration`. A late run goes first; a process that stops,
 or whose steps fail, defers it.
+
+### Namespaces nobody writes to
+
+`writer serve` with the write API, the committer and maintenance on looks at
+the namespaces of its deployment when it starts and then once an hour of the
+wall clock, whatever `writer.commit.coalescing_timer` is. It lists their names (one `LIST` per 1,000)
+and reads the head and the served manifest of each but the configured one
+(2 `GET`), one after the other, beside the writes. It writes nothing where no
+maintenance is due. A namespace that is due gets the turns above, one
+namespace at a time, when no write waits or when it is late. One that has
+been passed over for 10 seconds by writes or schema changes that went first (the
+turns of other namespaces do not count) gives its place up to the next, and is looked at again an hour later. A run belongs to one incarnation of its
+namespace: it ends when the namespace was created again. A run that finds
+nothing to compact, merge or delete makes one publication; with the default
+`purge_window` that is one a day.
+
+Left to others are namespaces of connector sources, which only the process that
+is configured with them maintains, and those of a newer release. A namespace
+that is deleted or created again meanwhile, whose lease another process holds
+or that a write waits for is skipped. So is one that cannot be read, and one with a
+reranker where the process has no `[namespace.rerank]` to reach one with: a look
+that skipped such ones logs `writer_service event=sweep_incomplete unread=N rerank=M`. All of them are looked at
+again an hour later. Several `writer serve` of a deployment look at the same
+namespaces; the first that takes the lease maintains, and the others find the
+run complete. A run keeps the identity and the policy that the namespace has,
+whatever the configuration of the process; `writer.purge_window` is that of the
+process, so give every one of a deployment the same.
+
+The look needs to list `namespaces/` below the storage root. Where the writer may
+not (a bucket policy that limits `s3:ListBucket` to one namespace), or the
+deployment has more than 10,000 namespaces, it logs
+`writer_service event=sweep_failed` once an hour and maintains, as before, the
+configured namespace and those written through it: run `writer maintain` for
+the others.
+
+### What a delete leaves, and until when
+
+A delete leaves the document's content in the files of the served version until
+a maintenance rewrites them, and in the older versions until a maintenance
+deletes those: the first one after a version is `writer.purge_window` old and
+has not been served for an hour. In a
+namespace that `writer serve` maintains the first is due an hour after the last
+complete maintenance and begins within another hour. The next ones follow
+within `purge_window` of each other (three days and an hour if that is shorter,
+two hours if that is longer). Content that was deleted has so left every
+retained version and its files within `purge_window`, that interval, two hours
+and the time the runs take: with the defaults about two days and two hours. The
+file that a request to the write API came with is in no version: it is
+kept for 7 days after the request, and the first maintenance after those
+deletes it. This is no hard bound: it is later after a process that is stopped, while steps fail, while
+storage cannot be read or listed, where the lease is held by others, and where
+many namespaces wait for their turn. For a shorter one run `writer maintain`
+after a delete and again when the versions are `purge_window` old.
 
 ### Working space
 

@@ -205,6 +205,10 @@ Other costs to add when they apply:
   $0.03, an estimate), plus the provider's own requests.
 - **Maintenance:** `writer maintenance` lists and reads the envelopes and
   dataset files it cleans up, and keeps the envelope listings short.
+- **Namespaces nobody writes to:** once an hour `writer serve` with the write
+  API reads the head and the manifest of each (2 `GET`, 1,460 a month) and lists
+  their names (one `LIST` per 1,000). Once per `writer.purge_window` minus an
+  hour (or three days, if shorter) a maintenance run of each publishes.
 - **Lambda and other environments without a disk that outlives them:** each
   execution environment fills its own mirror, so every cold start reads the
   publication's files once; a frozen environment makes no version check.

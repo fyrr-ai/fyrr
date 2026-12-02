@@ -81,6 +81,11 @@ pub async fn run(
     };
     let (writes, mut queue) = crate::commit::Queue::new();
     let admin = crate::admin::start(&loaded.config, stop.clone(), writes).await?;
+    let (found, mut idle) = tokio::sync::mpsc::channel(1);
+    let serve = &loaded.config.writer.serve;
+    let api = loaded.config.namespace.settings.write_api.is_some() && admin.is_some();
+    let sweep = (api && serve.committer && serve.maintenance)
+        .then(|| tokio::spawn(crate::sweep::run(loaded.config.clone(), found)));
     let stopped = stop.clone();
     let config = loaded.config.clone();
     let path = path.to_owned();
@@ -221,6 +226,15 @@ pub async fn run(
                     eprintln!("writer_service event=directory_pull_failed");
                 }
             },
+            // One at a time, so that the timer and the writes pass between two of them. One that
+            // got no turn for a while gives its place up.
+            Some(found) = idle.recv(), if !runs.iter().any(|(_, run)| run.is_idle() && !run.waited_out()) => {
+                runs.retain(|(_, run)| !run.waited_out());
+                // A write that waits judges its namespace as it is published.
+                if !queue.holds(&found.namespace) && !runs.iter().any(|(name, _)| *name == found.namespace) {
+                    runs.push_back((found.namespace, Run::idle(&found.due, found.completed)));
+                }
+            },
             // The timer commits the configured namespace; the writes of the API wait
             // for no timer.
             round = next_round(&mut timer, &mut queue, !runs.is_empty()), if loaded.config.writer.serve.committer => {
@@ -293,6 +307,10 @@ pub async fn run(
     }
     watch.abort();
     let _ = watch.await;
+    if let Some(sweep) = sweep {
+        sweep.abort();
+        let _ = sweep.await;
+    }
     if !shutdown.is_finished() {
         shutdown.abort();
         let _ = shutdown.await;
@@ -342,7 +360,6 @@ fn note(runs: &mut Runs, namespace: &str, due: &Due) {
 /// A turn of each run, until a write waits: none goes before a write that waited behind one.
 /// After a round of writes (`written`) only
 /// what keeps a namespace bounded is done, one step of it, and what is overdue.
-#[allow(clippy::print_stderr)]
 async fn maintain(
     config: &Config,
     runs: &mut Runs,
@@ -350,11 +367,29 @@ async fn maintain(
     written: bool,
     stop: &AtomicBool,
 ) {
+    let (turned, took) = take_turns(config, runs, queue, written, stop).await;
+    for (name, run) in runs.iter_mut() {
+        if !turned.contains(name) {
+            run.passed_over(took);
+        }
+    }
+}
+
+/// [`maintain`]: the namespaces that had a turn, and how long their turns took.
+#[allow(clippy::print_stderr)]
+async fn take_turns(
+    config: &Config,
+    runs: &mut Runs,
+    queue: &mut crate::commit::Queue,
+    written: bool,
+    stop: &AtomicBool,
+) -> (Vec<String>, Duration) {
+    let (mut turned, mut took) = (Vec::new(), Duration::ZERO);
     let waits = |queue: &mut crate::commit::Queue| {
         stop.load(Ordering::Acquire) || crate::write_api::schema_change_waits() || queue.waits()
     };
     if !written && waits(queue) {
-        return;
+        return (turned, took);
     }
     for _ in 0..runs.len() {
         if queue.passed() {
@@ -370,8 +405,11 @@ async fn maintain(
             continue;
         }
         let namespace = crate::write_api::named(config, &name);
+        let began = std::time::Instant::now();
         let turn =
             crate::maintenance::turn(&namespace, &mut run, one_step, &mut || waits(queue)).await;
+        took += began.elapsed();
+        turned.push(name.clone());
         queue.pass();
         match turn {
             Ok(Outcome::Completed) => eprintln!("writer_service event=maintained"),
@@ -379,14 +417,24 @@ async fn maintain(
             Ok(Outcome::GoesOn) => runs.push_back((name, run)),
             Err(WriterError::CommitterBusy) => {
                 eprintln!("writer_service event=committer_busy");
-                runs.push_back((name, run));
+                // What another process works on is not idle.
+                if !run.is_idle() {
+                    runs.push_back((name, run));
+                }
             }
+            Err(WriterError::StorageUnavailable)
+                if run.is_idle()
+                    && matches!(
+                        fyrr_reader::storage::optional_head(&namespace).await,
+                        Ok(None)
+                    ) => {}
             Err(_) => eprintln!("writer_service event=maintenance_failed"),
         }
         if waits(queue) {
             break;
         }
     }
+    (turned, took)
 }
 
 /// The served head, as far as it matters to a worker; `None` when unreadable.

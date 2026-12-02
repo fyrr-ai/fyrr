@@ -36,7 +36,7 @@ pub use copy::copy;
 pub(crate) use direct::{GAP, Queue, TURN, Write, direct};
 pub(crate) use group::{
     Outcome, VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, change_schema,
-    check_schema_change, commit_one, drop_attribute_indexes, part_before,
+    check_schema_change, commit_as, commit_one, drop_attribute_indexes, part_before,
 };
 pub use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;
@@ -44,7 +44,7 @@ pub(crate) use namespace::{configured_identity, takes_row_key};
 pub use namespace::{create, delete, set_read_only, set_read_only_held};
 pub(crate) use namespace::{create_with, in_use};
 pub(crate) use namespace::{ensure_writable, publish_policy, rewritable_policy};
-pub(crate) use publication::{previous_manifest, publish};
+pub(crate) use publication::{previous_manifest, publish, rewritable_manifest};
 
 pub async fn pending(config: &Config, head: &ServingHead) -> Result<Vec<PreparedEnvelope>> {
     pending_of(config, head, None, None).await

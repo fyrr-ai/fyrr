@@ -438,10 +438,12 @@ async fn boundary(
 async fn command_recover(
     config: &Config,
     lease: &LeaseGuard,
+    run: &Run,
     drained: &mut commit::Drained,
 ) -> Result<ServingHead> {
     commit::drain_authorization(config, lease, drained).await?;
-    commit::commit_one(config, false, lease, Vec::new(), &mut Default::default()).await?;
+    let outcome = &mut Default::default();
+    commit::commit_as(config, !run.swept, false, lease, Vec::new(), outcome).await?;
     lease.head().await
 }
 
@@ -544,6 +546,13 @@ async fn restore_held(
 #[derive(Default)]
 pub(crate) struct Run {
     incarnation: String,
+    /// Of a namespace that nobody writes to: when the maintenance before it was complete.
+    idle: Option<Option<chrono::DateTime<Utc>>>,
+    /// It was found by a look at the deployment: it keeps the identity and the policy that the
+    /// namespace has, also once this process writes to it.
+    swept: bool,
+    /// Of a namespace that nobody writes to: since when it is passed over, with no turn since.
+    waits: Option<tokio::time::Instant>,
     /// A step is due at once.
     step: bool,
     /// A crowded index was merged: the next steps join neighbors, which its merge made possible,
@@ -583,11 +592,44 @@ impl Run {
                 ..Self::default()
             };
         }
+        // What is written here is maintained like any other.
+        self.idle = None;
         self.step = due.step;
         self.since = match (self.since, due.run) {
             (Some(since), Some(run)) => Some(since.min(run)),
             (_, run) => run,
         };
+    }
+
+    /// The run of a namespace that nobody writes to, which is `due` since the maintenance that
+    /// was complete at `completed`.
+    pub(crate) fn idle(due: &Due, completed: Option<chrono::DateTime<Utc>>) -> Self {
+        let mut run = Self::default();
+        run.note(due);
+        run.idle = Some(completed);
+        run.swept = true;
+        run
+    }
+
+    /// It had no turn where one could come: a write, a schema change or a pause went first.
+    /// `took` is what the turns of other runs took meanwhile, which does not count.
+    pub(crate) fn passed_over(&mut self, took: std::time::Duration) {
+        if self.is_idle() {
+            let now = tokio::time::Instant::now;
+            self.waits = Some(self.waits.map_or_else(now, |since| since + took));
+        }
+    }
+
+    /// Whether the run of a namespace that nobody writes to has been passed over for a turn
+    /// ([`commit::TURN`]), the turns of other runs not counted: it then gives its place up to the
+    /// next namespace, and is looked at again the next time.
+    pub(crate) fn waited_out(&self) -> bool {
+        let waits = self.waits.filter(|_| self.is_idle());
+        waits.is_some_and(|since| since.elapsed() >= commit::TURN)
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        self.idle.is_some()
     }
 
     /// Whether it has a step for a turn that follows a publication.
@@ -647,6 +689,13 @@ pub async fn maintain(config: &Config) -> Result<serde_json::Value> {
             Ok(Outcome::GoesOn) => {}
             Ok(Outcome::Ended | Outcome::Completed) => break,
             Err(WriterError::CommitterBusy) if !run.incarnation.is_empty() => {}
+            // Deleted meanwhile, and maybe not created again yet.
+            Err(WriterError::StorageUnavailable)
+                if !run.incarnation.is_empty()
+                    && matches!(fyrr_reader::storage::optional_head(config).await, Ok(None)) =>
+            {
+                break;
+            }
             Err(error) => return Err(error),
         }
         tokio::time::sleep(commit::GAP).await;
@@ -665,14 +714,25 @@ pub(crate) async fn turn(
     one_step: bool,
     waits: &mut dyn FnMut() -> bool,
 ) -> Result<Outcome> {
-    crate::lease::LeaseGuard::with(config, |lease| {
+    let outcome = crate::lease::LeaseGuard::with(config, |lease| {
         let run = &mut *run;
         async move {
             let began = tokio::time::Instant::now();
             let head = lease.head().await?;
-            // A namespace that was deleted and created again meanwhile starts over.
+            let (store, root) = namespace_store(config)?;
+            // A run is of one namespace: one created again meanwhile is another, which its own
+            // publications or a look at the deployment find due.
             if !run.incarnation.is_empty() && run.incarnation != head.incarnation {
-                *run = Run::default();
+                return Ok(Outcome::Ended);
+            }
+            if let Some(completed) = run.idle {
+                // Maintained by another process meanwhile: no longer due.
+                let manifest = commit::previous_manifest(store.as_ref(), &root, &head).await?;
+                let due =
+                    |manifest: ContentManifest| manifest.maintenance_completed_at == completed;
+                if !manifest.is_some_and(due) {
+                    return Ok(Outcome::Ended);
+                }
             }
             run.incarnation.clone_from(&head.incarnation);
             let mut turn = Boundaries {
@@ -687,7 +747,6 @@ pub(crate) async fn turn(
             };
             run.step = false;
             // The settings may have changed since the turn before.
-            let (store, root) = namespace_store(config)?;
             let policy = commit::rewritable_policy(store.as_ref(), &root, &head).await?;
             let config = &config
                 .with_settings(&policy.settings)
@@ -701,7 +760,7 @@ pub(crate) async fn turn(
             if result
                 .as_ref()
                 .is_err_and(|error| *error == WriterError::MaintenanceStepDeadline)
-                && let Err(error) = command_recover(config, &lease, &mut drained).await
+                && let Err(error) = command_recover(config, &lease, run, &mut drained).await
             {
                 result = Err(error);
             }
@@ -715,7 +774,9 @@ pub(crate) async fn turn(
             result
         }
     })
-    .await
+    .await;
+    run.waits = None;
+    outcome
 }
 
 fn version(head: &ServingHead) -> u64 {
@@ -739,7 +800,7 @@ async fn turn_held(
     }
     // Recover the previous command's private suffix and reconcile configuration
     // once. Quiet native boundaries need only fresh authorization discovery.
-    let head = command_recover(config, lease, drained).await?;
+    let head = command_recover(config, lease, run, drained).await?;
     let (store, root) = namespace_store(config)?;
     let mut manifest = commit::previous_manifest(store.as_ref(), &root, &head).await?;
     if let Some(manifest) = manifest.as_ref().filter(|m| lacks_index(config, m)) {
@@ -778,7 +839,7 @@ async fn turn_held(
             run.join = match within_step(config, Box::pin(step)).await {
                 Ok(joined) => joined,
                 Err(WriterError::MaintenanceStepDeadline) => {
-                    command_recover(config, lease, drained).await?;
+                    command_recover(config, lease, run, drained).await?;
                     false
                 }
                 Err(error) => return Err(error),
@@ -823,13 +884,13 @@ async fn turn_held(
             // A wide step that ran out of time: the run goes on with the smallest ones, so that it
             // gets past the compaction wherever those fit.
             Err(WriterError::MaintenanceStepDeadline) if !run.narrow => {
-                command_recover(config, lease, drained).await?;
+                command_recover(config, lease, run, drained).await?;
                 run.narrow = true;
             }
             // A join is optional: the merges and the cleanup do not wait for it. Deleted rows must
             // leave storage, so a run that cannot rewrite their fragment does not complete.
             Err(WriterError::MaintenanceStepDeadline) if !deletions => {
-                command_recover(config, lease, drained).await?;
+                command_recover(config, lease, run, drained).await?;
                 run.compacted = true;
                 (run.join, run.joins) = (false, None);
             }
@@ -1058,7 +1119,7 @@ async fn merge_once(
             skip_merge(&config.namespace.name, name, at);
             run.skipped.insert(name.to_owned());
             crate::telemetry::index_merge_skipped(name);
-            command_recover(config, lease, drained).await?;
+            command_recover(config, lease, run, drained).await?;
             Ok(Some("skip"))
         }
         Err(error) => Err(error),
