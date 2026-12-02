@@ -837,6 +837,17 @@ mod tests {
         assert!(error.contains("appears twice"), "{error}");
     }
 
+    /// A prepared read keeps a row it cannot store out of its envelope, but a
+    /// batch that names one root twice is refused whole.
+    #[test]
+    fn a_prepared_batch_that_names_a_root_twice_is_refused() {
+        let rows = build(&[Row::default(), Row::default()]);
+        let error = checker()
+            .check_prepared(&header(None, "c1"), Some(&rows))
+            .expect_err("duplicate");
+        assert_eq!(error, "duplicate_document_change");
+    }
+
     #[test]
     fn cursors_chain_and_bounds_hold() {
         let mut checker = checker();

@@ -274,7 +274,7 @@ impl Preparation<'_> {
                 &mut checker,
                 policy,
                 errors,
-                |mut batch, _, stats| {
+                |mut batch, stats| {
                     if let Some((cache, budget)) = &mut content {
                         // The checker made the changes of the rows; the batch goes on
                         // without them, as its header was.

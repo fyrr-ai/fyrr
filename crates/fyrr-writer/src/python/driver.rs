@@ -3,7 +3,6 @@ use super::host::{Bounds, Failure, Host, Revisions, Rows};
 use crate::batch::{BatchChecker, KindStats};
 use crate::worker::Diagnostic;
 use crate::{Result, WriterError};
-use arrow_array::RecordBatch;
 use fyrr_core::connector::{ConnectorBatch, SyncKind};
 
 #[derive(Clone, Copy)]
@@ -67,7 +66,7 @@ pub(super) fn drive_provider<E: Copy>(
     checker: &mut BatchChecker,
     policy: RowPolicy,
     errors: ErrMap<E>,
-    mut on_batch: impl FnMut(ConnectorBatch, Option<&RecordBatch>, &mut KindStats) -> Result<(), E>,
+    mut on_batch: impl FnMut(ConnectorBatch, &mut KindStats) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut run = host
         .run(
@@ -107,7 +106,7 @@ pub(super) fn drive_provider<E: Copy>(
             }
         }
         .map_err(errors.validation)?;
-        on_batch(batch, rows.as_ref(), &mut checker.stats)?;
+        on_batch(batch, &mut checker.stats)?;
     }
     Ok(())
 }

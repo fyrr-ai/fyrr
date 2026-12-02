@@ -62,7 +62,7 @@ pub(crate) fn run_kind(
         checker,
         driver::RowPolicy::Optional,
         driver::ErrMap::DRY_RUN,
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
     )
 }
 

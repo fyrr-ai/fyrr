@@ -8594,8 +8594,7 @@ async fn incremental_a_late_part_of_a_begun_listing_is_finished_on_storage() {
 /// A prepared content batch through the provider boundary: documents of many
 /// sections with their own vectors and documents too large to keep. The rows
 /// are prepared once checked, the large ones quarantined, the cursor moves on
-/// and the rest is published. A batch that names a root twice fails whole and
-/// moves no cursor.
+/// and the rest is published with the vectors the source gave.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on_storage() {
@@ -8623,13 +8622,10 @@ async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on
         .collect();
     docs.extend((0..2).map(|d| doc(&format!("q{d}"), "r1", &"x".repeat(70 * 1024))));
     input(&root, json!({"epoch":5,"content":[docs]}));
-    let sync = || {
-        super::coordination::worker_command(&worker)
-            .args(["writer", "sync", "incremental", "--kind", "content"])
-            .output()
-            .unwrap()
-    };
-    let output = sync();
+    let output = super::coordination::worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{}", report(&output));
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     let stats = &result["kinds"][0]["stats"];
@@ -8637,22 +8633,13 @@ async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on
     assert_eq!(stats["sections"], kept * sections + 2, "{result}");
     assert_eq!(stats["quarantined"], 2, "{result}");
     assert_eq!(stats["cursor_advanced"], true, "{result}");
+    // The vectors are the sections' own: none of them is embedded.
+    assert_eq!(result["kinds"][0]["cache_misses"], 0, "{result}");
+    assert_eq!(result["kinds"][0]["paid_calls"], 0, "{result}");
     publish(&commit);
     let served = source_roots(&commit, "incremental").await;
     for d in 0..kept {
         assert!(served.contains(&format!("m{d}")), "m{d}: {served:?}");
     }
     assert!(!served.iter().any(|id| id.starts_with('q')), "{served:?}");
-    let cursor = cursor_of(&worker, SyncKind::Content).await;
-    let twice = [doc("m0", "r2", "again"), doc("m0", "r3", "and again")];
-    input(&root, json!({"epoch":6,"content":[twice]}));
-    let output = sync();
-    assert!(!output.status.success(), "{}", report(&output));
-    let after = cursor_of(&worker, SyncKind::Content).await;
-    assert_eq!(
-        (after.cursor, after.sequence),
-        (cursor.cursor, cursor.sequence)
-    );
-    publish(&commit);
-    assert_eq!(source_roots(&commit, "incremental").await, served);
 }
