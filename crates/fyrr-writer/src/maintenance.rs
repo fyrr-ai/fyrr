@@ -1440,7 +1440,9 @@ async fn vector_step(
             config.namespace.settings.dense_partition_rows as usize,
         )
         .min(largest);
-        (wanted > current && wanted >= (MODEL_GROWTH * current).min(largest)).then_some(wanted)
+        // A model near the largest grows only by a quarter or more: a step encodes every row again.
+        (4 * wanted >= 5 * current && wanted >= (MODEL_GROWTH * current).min(largest))
+            .then_some(wanted)
     };
     // The rows of the table bound the vectors, so only the rows' count opens every segment. The
     // vectors are the rows its segments index, not those that leave the column null (a segment
@@ -2904,6 +2906,60 @@ async fn compaction_tasks(
     Ok(tasks)
 }
 
+/// Encodes every fragment of a vector index whose segments a compaction left answering for none
+/// against the model of the newest of them, one version each. Lance's append would train a new
+/// model instead, sized by the rows of the table: for a column that few rows hold, more
+/// partitions than it has vectors, which fails every later run.
+async fn encode_uncovered(
+    config: &Config,
+    lease: &LeaseGuard,
+    dataset: &mut Dataset,
+    work: &mut CommitLineage,
+) -> Result<()> {
+    let fragments = fragment_rows(dataset);
+    let indices = dataset
+        .load_indices()
+        .await
+        .map_err(|_| WriterError::IndexBuildFailed)?;
+    let names: BTreeSet<_> = indices
+        .iter()
+        .map(|segment| segment.name.as_str())
+        .filter(|name| vector_column(config, name).is_some())
+        .collect();
+    for name in names {
+        let segments = index_segments(&indices, name, &fragments);
+        let Some((reference, _)) = segments.last() else {
+            continue;
+        };
+        if fragments.is_empty() || segments.iter().any(|(_, covered)| !covered.is_empty()) {
+            continue;
+        }
+        let task = OptimizeIndexTask {
+            plan_id: reference.uuid,
+            read_version: dataset.version().version,
+            group: 0,
+            fragments: fragments.keys().copied().collect(),
+            reference: reference.clone(),
+            old_segments: Vec::new(),
+            num_indices_to_merge: Some(0),
+            enable_partition_rebalancing: false,
+            retrain: false,
+        };
+        let replaces = segments.iter().map(|(segment, _)| segment.uuid).collect();
+        let before = dataset.version().version;
+        let encode = async {
+            let Some(mut result) = task.execute(dataset).await? else {
+                return Ok(());
+            };
+            result.replaces = replaces;
+            commit_optimize_indices(dataset, vec![result], &OptimizeOptions::append()).await
+        };
+        commit::native_step(lease, encode, WriterError::IndexBuildFailed).await?;
+        commit::record_transaction(dataset, work, before).await?;
+    }
+    Ok(())
+}
+
 /// One compaction step, of at most `most` fragments with deletions or pairs.
 async fn compact_step(
     config: &Config,
@@ -2958,6 +3014,7 @@ async fn compact_step(
     )
     .await?;
     commit::record_transaction(&dataset, &mut work, before).await?;
+    encode_uncovered(config, lease, &mut dataset, &mut work).await?;
     let before = dataset.version().version;
     crate::commit::native_step(
         lease,

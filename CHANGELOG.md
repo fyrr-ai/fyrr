@@ -14,7 +14,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   can train between two runs, by default about 1,720 partitions, kept the partitions of its
   first write; it now grows to the most that fit. A vector attribute that fewer than half the
   rows hold kept its model; its partitions are now counted by its vectors
-  ([#385](https://github.com/fyrr-ai/fyrr/issues/385)). See
+  ([#385](https://github.com/fyrr-ai/fyrr/issues/385)). A compaction that rewrote every
+  fragment a vector index answered for let Lance train a new model sized by the rows: it
+  reset a grown model, and for a column that few rows hold it asked for more partitions than
+  vectors, so every later `fyrr writer maintain` failed with `index_build_failed`. Such a
+  compaction now encodes the rows against the model the index has. See
   [`dense_partition_rows`](docs/tuning.md).
 
 - `fyrr writer maintain` and the maintenance of `fyrr writer serve` merge a full-text index

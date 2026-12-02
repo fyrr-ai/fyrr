@@ -1376,7 +1376,9 @@ async fn maintenance_trains_again_a_model_whose_segment_lost_its_rows_on_storage
 /// `FYRR_TEST_MODEL_PARTITIONS` (debug builds) lets a step train, as a model of
 /// 1,024 dimensions stops at the most whose training fits a step. `writer
 /// maintain` grows the model to those 20 partitions instead of keeping the 4 of
-/// the first write, and a query still finds its row.
+/// the first write. The next run compacts every fragment the index answers
+/// for, and the model keeps its 20 partitions, not the 50 of the rows. A query
+/// still finds its row.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_storage() {
@@ -1422,6 +1424,14 @@ async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_
     );
     let partitions = vector_partitions(&config).await;
     assert_eq!(partitions, vec![Some(20); partitions.len()]);
+    let output = run_with(
+        &config,
+        &["writer", "maintain"],
+        &[("FYRR_TEST_MODEL_PARTITIONS", "20")],
+    );
+    assert!(output.status.success(), "{}", report(&output));
+    assert_eq!(fragments(&config).await.len(), 1);
+    assert_eq!(vector_partitions(&config).await, [Some(20)]);
     let query = "zzprobe 1234";
     root.embedding
         .insert_both(query, clustered(1234 % 64, 1234));
@@ -1435,8 +1445,10 @@ async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_
 /// A vector attribute that few rows hold: 64 rows of 32-row partitions with an
 /// `image` give its index a model of 2, and four writes of 400 more rows, of
 /// which a quarter have one, ask for 14 by its 464 vectors but for 52 by the
-/// 1,664 rows. `writer maintain` grows the model by the vectors, to 14, and a
-/// query of the attribute finds its row.
+/// 1,664 rows. `writer maintain` grows the model by the vectors, to 14. The
+/// next run compacts every fragment the index answers for, and the model keeps
+/// its 14 partitions, not the 52 of the rows. A query of the attribute finds
+/// its row.
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
@@ -1479,15 +1491,87 @@ async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
     };
     assert_eq!(image().await, [Some(2); 5]);
     run_when_free(&config, &["writer", "maintain"]).await;
-    drop(writer);
     let partitions = image().await;
     assert_eq!(partitions, vec![Some(14); partitions.len()]);
+    run_when_free(&config, &["writer", "maintain"]).await;
+    drop(writer);
+    assert_eq!(fragments(&config).await.len(), 1);
+    assert_eq!(image().await, [Some(14)]);
     let mut client = tools::Mcp::open(&config);
     let found = tools::body(client.call(
         "search",
         json!({"vector": vector(200 + 5000, 16), "vector_attribute": "image", "limit": 3, "output": "metadata"}),
     ));
     assert_eq!(found["hits"][0]["root_id"], "r200", "{found}");
+    drop(client);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A vector attribute of 64 rows of 32-row partitions has a model of 2. Then
+/// 1,200 rows without one are written, and 59 of the 64 are written again
+/// without one: 5 vectors in 1,264 rows. A compaction that rewrites every
+/// fragment the index answers for leaves none of its segments answering for a
+/// row; the rows are encoded against the model it has, not against one Lance
+/// would train for the rows, 39 partitions of 5 vectors, which fails every
+/// later run.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
+    use super::write_api::{WRITE_KEY, Writer, configure, run_when_free, vector};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    // Maintenance runs when the test asks for it.
+    let text = std::fs::read_to_string(&config).unwrap().replacen(
+        "[namespace]\n",
+        "[namespace]\ndense_partition_rows = 32\n",
+        1,
+    );
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    let row = |n: usize, image: bool| {
+        let mut row =
+            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024)});
+        if image {
+            row["image"] = json!(vector(n + 5000, 16));
+        }
+        row
+    };
+    let first = json!({
+        "settings": {"vectors": {"image": {"dimensions": 16}}},
+        "upserts": (0..64).map(|n| row(n, true)).collect::<Vec<_>>(),
+    });
+    let again = json!({"upserts": (5..64).map(|n| row(n, false)).collect::<Vec<_>>()});
+    let writes = (0..3).map(|write| {
+        let rows = 64 + 400 * write..464 + 400 * write;
+        json!({"upserts": rows.map(|n| row(n, false)).collect::<Vec<_>>()})
+    });
+    for body in [first, again].into_iter().chain(writes) {
+        let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    let image = || async {
+        publication(&config)
+            .await
+            .1
+            .indexes
+            .into_iter()
+            .filter(|index| index.name == "vec_image_idx")
+            .map(|index| index.partitions)
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..3 {
+        run_when_free(&config, &["writer", "maintain"]).await;
+    }
+    drop(writer);
+    assert_eq!(fragments(&config).await.len(), 1);
+    assert_eq!(image().await, [Some(2)]);
+    let mut client = tools::Mcp::open(&config);
+    let found = tools::body(client.call(
+        "search",
+        json!({"vector": vector(3 + 5000, 16), "vector_attribute": "image", "limit": 3, "output": "metadata"}),
+    ));
+    assert_eq!(found["hits"][0]["root_id"], "r3", "{found}");
     drop(client);
     std::fs::remove_dir_all(root).unwrap();
 }
