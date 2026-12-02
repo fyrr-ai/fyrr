@@ -19,6 +19,12 @@ START = (
     "read -r _; fyrr_stop"
 )
 
+# A client that writes waits as long as the writer may take to answer: a write waits behind the
+# publication or maintenance step in progress, and the writer answers it within 10 minutes, with
+# `503 busy` or `503 outcome_unknown` when it is not published by then (docs/http-api.md, the
+# writer's `ANSWER_DEADLINE`). The client's default of 30 s covers the 10 s deadline of a read only.
+WRITE_TIMEOUT = 600.0 + 30.0
+
 
 @dataclass(frozen=True)
 class Deployment:
