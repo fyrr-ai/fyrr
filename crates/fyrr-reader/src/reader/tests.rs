@@ -227,10 +227,17 @@ async fn an_unindexed_tail_is_scored_flat_and_never_returns_a_row_the_caller_may
             &attributes
         ));
         let scored = async |predicate| {
-            let (found, _, _) =
-                PreparedReader::lexical(&dataset, &eligible, predicate, "alpha", &attributes, 5)
-                    .await
-                    .unwrap();
+            let (found, _, _) = PreparedReader::lexical(
+                &dataset,
+                &eligible,
+                predicate,
+                "alpha",
+                &attributes,
+                None,
+                5,
+            )
+            .await
+            .unwrap();
             let mut scored: Vec<_> = found.into_iter().map(|row| (row.root, row.score)).collect();
             scored.sort_by(|a, b| a.0.cmp(&b.0));
             let roots: Vec<_> = scored.iter().map(|(root, _)| root.as_str()).collect();
@@ -333,7 +340,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
     ] {
         let text = TextMatch::default();
         let lexical = async || {
-            PreparedReader::lexical(&dataset, &eligible, None, query, &text, LIMIT)
+            PreparedReader::lexical(&dataset, &eligible, None, query, &text, None, LIMIT)
                 .await
                 .unwrap()
         };
@@ -466,10 +473,17 @@ async fn a_row_with_more_matching_elements_than_the_fetch_bound_is_reported() {
             .await
             .unwrap();
         let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1]));
-        let (found, _, bound_hits) =
-            PreparedReader::lexical(&dataset, &eligible, None, "alpha", &text_attributes, 2)
-                .await
-                .unwrap();
+        let (found, _, bound_hits) = PreparedReader::lexical(
+            &dataset,
+            &eligible,
+            None,
+            "alpha",
+            &text_attributes,
+            None,
+            2,
+        )
+        .await
+        .unwrap();
         let roots: Vec<_> = found.iter().map(|row| row.root.as_str()).collect();
         assert_eq!(bound_hits, reported, "{elements} elements");
         // Within the bound both rows are candidates, once each; beyond it only
@@ -525,6 +539,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
         None,
         "needle",
         &TextMatch::default(),
+        None,
         2,
     )
     .await
@@ -569,6 +584,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
             None,
             "needle",
             &TextMatch::default(),
+            None,
             2
         )
         .await
@@ -616,6 +632,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
         Some(predicate),
         "needle",
         &TextMatch::default(),
+        None,
         1,
     )
     .await
@@ -656,6 +673,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
         None,
         "needle",
         &TextMatch::default(),
+        None,
         1,
     )
     .await

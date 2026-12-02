@@ -23,6 +23,30 @@ const FUZZY_EXPANSIONS: usize = 50;
 /// The most windows of [`FUZZY_EXPANSIONS`] near words of one term that are set
 /// aside because no row the caller may read holds any of them.
 const FUZZY_UNREADABLE_WINDOWS: usize = 3;
+/// The most searches of one request that check whether its caller may read a
+/// row of a full window of near words. Once they are spent, a full window is
+/// kept as it is.
+pub(super) const FUZZY_CHECKS: usize = 8;
+
+/// The rights a caller's full windows of near words are checked against: the
+/// rows its grant admits, and the SQL form of the grant where the text lane
+/// needs it. None for a caller whose grant admits every live row: its windows
+/// are kept as they are, unchecked.
+pub(crate) struct FuzzyRights<'a> {
+    pub(crate) rows: &'a RowAddrMask,
+    pub(crate) predicate: Option<&'a str>,
+    /// The checks left to the request.
+    pub(crate) checks: std::sync::atomic::AtomicUsize,
+}
+impl FuzzyRights<'_> {
+    /// Takes one check, unless they are spent.
+    fn take(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.checks
+            .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+            .is_ok()
+    }
+}
 
 /// What the text lane of a query matches and scores: whether a document needs
 /// every term, the full-text attributes it scores with their weights, and the
@@ -62,22 +86,15 @@ impl TextMatch {
     async fn query(
         &self,
         dataset: &Dataset,
-        eligible: &RowAddrMask,
+        rights: Option<&FuzzyRights<'_>>,
         text: &str,
     ) -> Result<FtsQuery> {
         let mut attributes = Vec::new();
         for (n, (attribute, weight)) in self.scored().into_iter().enumerate() {
             let mut text = text.to_owned();
             if let Some((fuzziness, analyzers)) = &self.fuzzy {
-                for word in near_words(
-                    dataset,
-                    eligible,
-                    attribute,
-                    *fuzziness,
-                    &analyzers[n],
-                    &text,
-                )
-                .await?
+                for word in
+                    near_words(dataset, rights, attribute, *fuzziness, &analyzers[n], &text).await?
                 {
                     text.push(' ');
                     text.push_str(&word);
@@ -187,7 +204,7 @@ thread_local! {
 /// Lance takes a query of terms.
 pub(super) async fn near_words(
     dataset: &Dataset,
-    eligible: &RowAddrMask,
+    rights: Option<&FuzzyRights<'_>>,
     attribute: &str,
     fuzziness: Fuzziness,
     analyzer: &Analyzer,
@@ -220,9 +237,11 @@ pub(super) async fn near_words(
         }
         // The words in index order, each with the text that reduces to it.
         let mut words: Vec<(String, String)> = Vec::new();
-        // Words that take every place, none of them in a row the caller may read,
-        // leave their places to the next words: they would match nothing it may
-        // read. At most `FUZZY_UNREADABLE_WINDOWS` times, which bounds the reads.
+        // Words that take every place, none of them in a row the caller's grant
+        // admits, leave their places to the next words: they would match nothing
+        // it may read. At most `FUZZY_UNREADABLE_WINDOWS` times for a term and
+        // `FUZZY_CHECKS` checks for a request, which bounds the reads; never for a
+        // caller whose grant admits every live row.
         let mut aside: HashSet<String> = HashSet::new();
         let mut set_aside = 0;
         for edits in 1..=most {
@@ -260,7 +279,9 @@ pub(super) async fn near_words(
                     }
                     if words.len() == FUZZY_EXPANSIONS
                         && set_aside < FUZZY_UNREADABLE_WINDOWS
-                        && !readable(dataset, eligible, attribute, &words).await?
+                        && let Some(rights) = rights
+                        && rights.take()
+                        && !readable(dataset, rights, attribute, &words).await?
                     {
                         set_aside += 1;
                         aside.extend(words.drain(..).map(|(word, _)| word));
@@ -279,11 +300,11 @@ pub(super) async fn near_words(
     Ok(near)
 }
 
-/// Whether a row `eligible` selects holds one of `words` in `attribute`: one
-/// search of its index, for one row.
+/// Whether a row the caller's grant admits holds one of `words` in
+/// `attribute`: one search of its index, for one row.
 async fn readable(
     dataset: &Dataset,
-    eligible: &RowAddrMask,
+    rights: &FuzzyRights<'_>,
     attribute: &str,
     words: &[(String, String)],
 ) -> Result<bool> {
@@ -295,8 +316,11 @@ async fn readable(
     let query = MatchQuery::new(text).with_column(Some(attribute.into()));
     let mut scan = dataset.scan();
     scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
+    if let Some(predicate) = rights.predicate {
+        scan.filter(predicate).map_err(|_| IncompatibleIndex)?;
+    }
     scan.prefilter(true)
-        .with_row_id_prefilter(eligible.clone())
+        .with_row_id_prefilter(rights.rows.clone())
         .with_row_id();
     scan.full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(query)).limit(Some(1)))
         .map_err(|_| IncompatibleIndex)?;
@@ -410,12 +434,13 @@ impl PreparedReader {
         predicate: Option<&str>,
         query: &str,
         text: &TextMatch,
+        rights: Option<&FuzzyRights<'_>>,
         candidates: usize,
     ) -> Result<(Vec<Candidate>, u64, u64)> {
         if eligible.max_len().unwrap_or(0) == 0 {
             return Ok((Vec::new(), 0, 0));
         }
-        let text_query = text.query(dataset, eligible, query).await?;
+        let text_query = text.query(dataset, rights, query).await?;
         let limit = candidates;
         let fetch_bound = candidates
             .saturating_mul(1024)

@@ -250,6 +250,9 @@ pub(crate) struct Admission {
     unindexed: RowAddrTreeMap,
     maps: Option<Vec<PartitionMap>>,
     fallback_probes: usize,
+    /// Whether the rights admit every live row of the pinned publication, as
+    /// decided when the rows were read, before any request filter.
+    pub(crate) every_row: bool,
 }
 impl Admission {
     /// Charged per roaring container on top of the serialized bitmap size.
@@ -262,6 +265,7 @@ impl Admission {
             unindexed: RowAddrTreeMap::new(),
             maps: None,
             fallback_probes: 0,
+            every_row: false,
         }
     }
     fn bitmap_bytes(&self) -> usize {
@@ -530,7 +534,7 @@ mod dense;
 mod hydrate;
 #[path = "reader/lexical.rs"]
 mod lexical;
-use lexical::TextMatch;
+use lexical::{FUZZY_CHECKS, FuzzyRights, TextMatch};
 #[path = "reader/open.rs"]
 mod open;
 #[path = "reader/query.rs"]

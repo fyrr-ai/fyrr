@@ -439,6 +439,7 @@ impl PreparedReader {
                         .then_some(predicate.as_str()),
                         text,
                         &TextMatch::default(),
+                        None,
                         LEXICAL_CANDIDATES,
                     )
                     .await?;
@@ -558,6 +559,18 @@ impl PreparedReader {
         } else {
             k
         };
+        // What full windows of near words are checked against: the grant's rows,
+        // with its SQL form where the lane needs that, unless the grant admits
+        // every live row; then nothing is checked, as before.
+        let authorization = lexical_predicate.and_then(|_| self.admission_predicate().ok());
+        let rights = (text.fuzzy.is_some()
+            && !self.admission.every_row
+            && lexical_predicate.is_some() == authorization.is_some())
+        .then(|| FuzzyRights {
+            rows: &self.admission.eligible,
+            predicate: authorization.as_deref(),
+            checks: std::sync::atomic::AtomicUsize::new(FUZZY_CHECKS),
+        });
         let mut results = Vec::with_capacity(queries.len());
         let mut elapsed = 0;
         for query in queries {
@@ -572,6 +585,7 @@ impl PreparedReader {
                     lexical_predicate,
                     query,
                     text,
+                    rights.as_ref(),
                     LEXICAL_CANDIDATES,
                 )
                 .await

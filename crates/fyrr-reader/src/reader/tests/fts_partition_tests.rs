@@ -194,7 +194,7 @@ async fn report(dataset: &Dataset, delta: bool) -> String {
                     let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
                         rows.iter().map(|&row| address(row, delta)),
                     ));
-                    PreparedReader::lexical(dataset, &eligible, None, &query, &text, LIMIT)
+                    PreparedReader::lexical(dataset, &eligible, None, &query, &text, None, LIMIT)
                         .await
                         .unwrap()
                         .0
@@ -363,9 +363,10 @@ async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
             .collect();
         let mut best: Vec<f32> = native.values().copied().collect();
         best.sort_by(|a, b| b.total_cmp(a));
-        let (rows, _, _) = PreparedReader::lexical(&dataset, &everyone, None, query, &text, LIMIT)
-            .await
-            .unwrap();
+        let (rows, _, _) =
+            PreparedReader::lexical(&dataset, &everyone, None, query, &text, None, LIMIT)
+                .await
+                .unwrap();
         assert_eq!(rows.len(), LIMIT.min(native.len()), "{query}");
         for (row, want) in rows.iter().zip(&best) {
             let native = f64::from(native[&row.root]);
@@ -394,12 +395,9 @@ async fn a_full_first_pass_of_near_words_ends_the_search() {
         let dataset = &dataset;
         async move {
             FUZZY_LOOKUPS.with(|count| count.set(0));
-            let everyone = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
-                (0..BASE_ROWS).map(|row| address(row, false)),
-            ));
             let words = near_words(
                 dataset,
-                &everyone,
+                None,
                 "searchable_text",
                 Fuzziness::Edits(edits),
                 &Analyzer::default(),
@@ -425,26 +423,9 @@ async fn a_full_first_pass_of_near_words_ends_the_search() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
-/// Near words that only rows the caller may not read hold take no place of the
-/// expansion: a caller who may read only the row of `zezra` finds it at one edit
-/// from `zebra`, though sixty other words one edit away sort before it.
-#[tokio::test]
-async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
-    use super::lexical::near_words;
-    let path = scratch("fuzzy-readable");
-    let mut words: Vec<String> = Vec::new();
-    for position in 1..5 {
-        for letter in 'a'..='y' {
-            let mut word: Vec<char> = "zebra".chars().collect();
-            word[position] = letter;
-            let word: String = word.into_iter().collect();
-            if word != "zebra" && word.as_str() < "zezra" && !words.contains(&word) {
-                words.push(word);
-            }
-        }
-    }
-    words.truncate(60);
-    words.push("zezra".into());
+/// A dataset of one row for each of `words`, its text the word, indexed.
+async fn words_dataset(name: &str, words: &[String]) -> (std::path::PathBuf, Dataset) {
+    let path = scratch(name);
     let schema = Arc::new(Schema::new(
         ["source_id", "root_id", "record_id", "searchable_text"]
             .into_iter()
@@ -455,7 +436,7 @@ async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
         schema.clone(),
         vec![
             Arc::new(StringArray::from(vec!["source"; words.len()])),
-            Arc::new(StringArray::from(words.clone())),
+            Arc::new(StringArray::from(words.to_vec())),
             Arc::new(StringArray::from(vec!["record"; words.len()])),
             Arc::new(StringArray::from(
                 words
@@ -474,56 +455,130 @@ async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
     .await
     .unwrap();
     index(&mut dataset, false).await;
+    (path, dataset)
+}
+
+/// The words one edit from `term`, its first letter kept, that sort before
+/// `before`, at most `most` of them.
+fn one_edit(term: &str, before: &str, most: usize) -> Vec<String> {
+    let mut words = Vec::new();
+    for position in 1..term.chars().count() {
+        for letter in 'a'..='y' {
+            let mut word: Vec<char> = term.chars().collect();
+            word[position] = letter;
+            let word: String = word.into_iter().collect();
+            if word != term && word.as_str() < before && !words.contains(&word) {
+                words.push(word);
+            }
+        }
+    }
+    words.truncate(most);
+    words
+}
+
+fn mask(rows: impl IntoIterator<Item = usize>) -> RowAddrMask {
+    RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+        rows.into_iter().map(|row| row as u64),
+    ))
+}
+
+/// The roots `term` finds at one edit among `eligible`, its full windows of near
+/// words checked against `grant` (none: the grant admits every live row).
+async fn fuzzy_roots(
+    dataset: &Dataset,
+    eligible: &RowAddrMask,
+    grant: Option<(&RowAddrMask, usize)>,
+    term: &str,
+) -> Vec<String> {
     let text = TextMatch {
         fuzzy: Some((Fuzziness::Edits(1), vec![Analyzer::default()])),
         ..TextMatch::default()
     };
-    let readable = |rows: &[usize]| {
-        RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
-            rows.iter().map(|row| *row as u64),
-        ))
-    };
-    let roots = |mask: &RowAddrMask| {
-        let dataset = &dataset;
-        let mask = mask.clone();
-        let text = &text;
-        async move {
-            let (rows, _, _) = PreparedReader::lexical(dataset, &mask, None, "zebra", text, LIMIT)
-                .await
-                .unwrap();
-            rows.into_iter().map(|row| row.root).collect::<Vec<_>>()
-        }
-    };
-    let zezra = words.len() - 1;
-    // Only the row of `zezra` readable: the sixty words before it hold no row
-    // the caller may read, and `zezra` takes a place.
-    assert_eq!(roots(&readable(&[zezra])).await, ["zezra"]);
-    // A caller who may read every row gets the fifty words before it, as before.
-    let everyone = readable(&(0..words.len()).collect::<Vec<_>>());
-    let near = |mask: RowAddrMask| {
-        let dataset = &dataset;
-        async move {
-            near_words(
-                dataset,
-                &mask,
-                "searchable_text",
-                Fuzziness::Edits(1),
-                &Analyzer::default(),
-                "zebra",
-            )
+    let rights = grant.map(|(rows, checks)| FuzzyRights {
+        rows,
+        predicate: None,
+        checks: std::sync::atomic::AtomicUsize::new(checks),
+    });
+    let (rows, _, _) =
+        PreparedReader::lexical(dataset, eligible, None, term, &text, rights.as_ref(), LIMIT)
             .await
-            .unwrap()
-        }
-    };
-    let first = near(everyone.clone()).await;
-    assert_eq!(first.len(), 50);
-    assert!(!first.contains(&"zezra".to_owned()));
-    let found = roots(&everyone).await;
+            .unwrap();
+    rows.into_iter().map(|row| row.root).collect()
+}
+
+/// Near words that only rows the caller's grant does not admit hold give their
+/// places to the next words: a caller who may read only the row of `zezra`
+/// finds it at one edit from `zebra`, though sixty other words one edit away
+/// sort before it. A caller whose grant admits every live row, a request
+/// filter or deleted rows aside, gets the fifty words before it, as before, and
+/// so does one that may read a row of one of them, or whose checks are spent.
+#[tokio::test]
+async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
+    use super::lexical::near_words;
+    let mut words = one_edit("zebra", "zezra", 60);
+    assert_eq!(words.len(), 60);
+    words.push("zezra".into());
+    let (path, mut dataset) = words_dataset("fuzzy-readable", &words).await;
+    let zezra = words.len() - 1;
+    let only = mask([zezra]);
+    let every = mask(0..words.len());
+
+    assert_eq!(
+        fuzzy_roots(&dataset, &only, Some((&only, FUZZY_CHECKS)), "zebra").await,
+        ["zezra"]
+    );
+    // A grant of every row, narrowed by a request filter: nothing is checked.
+    assert_eq!(
+        fuzzy_roots(&dataset, &only, None, "zebra").await,
+        [] as [String; 0]
+    );
+    let found = fuzzy_roots(&dataset, &every, None, "zebra").await;
     assert_eq!(found.len(), LIMIT);
     assert!(!found.contains(&"zezra".to_owned()));
-    // One readable word among the fifty keeps them, as before.
+    // A grant of one word of the window keeps it.
+    let first = near_words(
+        &dataset,
+        None,
+        "searchable_text",
+        Fuzziness::Edits(1),
+        &Analyzer::default(),
+        "zebra",
+    )
+    .await
+    .unwrap();
     let row = words.iter().position(|word| *word == first[0]).unwrap();
-    assert_eq!(near(readable(&[row, zezra])).await, first);
-    assert_eq!(roots(&readable(&[row, zezra])).await, [first[0].clone()]);
+    let partial = mask([row, zezra]);
+    assert_eq!(
+        fuzzy_roots(&dataset, &partial, Some((&partial, FUZZY_CHECKS)), "zebra").await,
+        [first[0].clone()]
+    );
+    // Spent checks keep the window.
+    assert_eq!(
+        fuzzy_roots(&dataset, &only, Some((&only, 0)), "zebra").await,
+        [] as [String; 0]
+    );
+
+    // The other sixty rows deleted, the index not rebuilt: the grant admits
+    // every live row, nothing is checked, and their words keep their places.
+    dataset.delete("root_id != 'zezra'").await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
+    assert_eq!(
+        fuzzy_roots(&dataset, &only, None, "zebra").await,
+        [] as [String; 0]
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// At most three windows of near words are set aside for a term: past 150
+/// words that no admitted row holds, the next fifty are kept.
+#[tokio::test]
+async fn at_most_three_windows_of_near_words_are_set_aside() {
+    let mut words = one_edit("zebraquest", "zzbraquest", 300);
+    assert!(words.len() > 200, "{}", words.len());
+    words.push("zzbraquest".into());
+    let (path, dataset) = words_dataset("fuzzy-bound", &words).await;
+    let only = mask([words.len() - 1]);
+    let roots = fuzzy_roots(&dataset, &only, Some((&only, FUZZY_CHECKS)), "zebraquest").await;
+    assert_eq!(roots, [] as [String; 0]);
     std::fs::remove_dir_all(path).unwrap();
 }
