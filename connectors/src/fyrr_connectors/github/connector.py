@@ -77,7 +77,8 @@ class GitHub(Connector[Settings, Scope]):
         ):
             raise ValueError("github_sync_private_only")
         self.known: dict[str, str] = {}
-        # Roots the effective view had no revision for, until this run changes one.
+        # Roots without a revision: those the effective view lacks, until this
+        # run upserts one, and those this run deletes.
         self.missed: set[str] = set()
         if self.context.next_revisions:
             while entries := self.context.next_revisions():
@@ -312,9 +313,12 @@ class GitHub(Connector[Settings, Scope]):
             weights[change.root_id] = weight
             if isinstance(change, Upsert):
                 self.known[change.root_id] = change.source_revision
+                self.missed.discard(change.root_id)
             else:
+                # Gone for the rest of the run: a later read that finds it again
+                # publishes it, though the view still holds the same revision.
                 self.known.pop(change.root_id, None)
-            self.missed.discard(change.root_id)
+                self.missed.add(change.root_id)
 
         for item in self.scope.repositories:
             if item.id not in self.repos:

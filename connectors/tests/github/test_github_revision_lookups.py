@@ -58,3 +58,36 @@ def test_a_new_file_is_looked_up_once(github, index, lookup_only):
     assert len(set(asked)) == len(asked) and set(new) <= set(asked)
     # Without the view the six kept files are asked for too.
     assert len(asked) == (10 if lookup_only else 4)
+
+
+def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
+    """A one-shot 404 queues a delete; a later read in the same run that finds
+    the issue unchanged publishes it again. The delete would stand otherwise:
+    the issue is then no longer refreshed, nor listed once its update is older
+    than the listing's overlap. An issue that stays 404 is deleted."""
+    github.topic(body="Issue body.")
+    github.comment(body="A comment.")
+    github.topic(number=2, body="Other issue.")
+    first = index.sync()
+    issue = next(root for root in first if root.endswith(":1"))
+    published = index.published[issue]
+
+    def later(run: int):
+        # Hours pass upstream, more than the listing's one-hour overlap.
+        github._tick += 180
+        github.topic(number=10 + run, body=f"Unrelated {run}.")
+        return index.sync()
+
+    github.fail("/repos/synthetic/repo-1/issues/1", 404, times=1)
+    changes = later(1)
+    assert issue not in changes or changes[issue]["op"] == "upsert"
+    assert index.published[issue] == published
+    for run in (2, 3):
+        later(run)
+        assert index.published[issue] == published
+
+    github.fail("/repos/synthetic/repo-1/issues/1", 404, times=1000)
+    # The refresh, which still knows it, reads it again within its rotation.
+    deleted = [run for run in range(4, 12) if later(run).get(issue, {}).get("op") == "delete"]
+    assert len(deleted) == 1
+    assert issue not in index.published
