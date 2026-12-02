@@ -57,7 +57,11 @@ source that already synced needs `fyrr writer sync --full`.
 - Docs are exported as Markdown and split at headings; Sheets as xlsx with
   one section per sheet in row groups of at most 16 KiB that repeat the
   header row; Slides as one section per slide (speaker notes are not
-  exported). Embedded images are dropped. Other file types and shortcuts
+  exported). A row that does not fit beside the header is a section of its
+  own, and the header, if no group carries it yet, a section before it; a
+  single header or row over 16 KiB is one section, which the writer cuts
+  into 16 KiB records. Each section's location is the sheet and its first
+  row, distinct within the document. Embedded images are dropped. Other file types and shortcuts
   are ignored; a document without text is not published.
 - The file name is searchable. In a Doc it is the first line of the first
   section, above the text, unless that line already is the name; in a Sheet

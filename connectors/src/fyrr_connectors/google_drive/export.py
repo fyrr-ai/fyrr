@@ -143,20 +143,44 @@ def _rows(sheet: object, cells_left: _Budget) -> Iterator[tuple[int, str]]:
 
 
 def _groups(rows: Iterator[tuple[int, str]]) -> Iterator[tuple[int, str]]:
-    """Row groups of at most `GROUP_BYTES`, each opening with the header row,
-    as `(first row number, text)`."""
+    """Row groups of at most `GROUP_BYTES`, as `(first row number, text)`.
+
+    A group opens with the header row and takes rows while it fits. A row
+    that does not fit beside the header is a section of its own, without
+    it. The header always appears: when the first row cannot carry it, it is
+    a section of its own before it. Each section is located at a row of its
+    own, so a document's locations stay distinct; a single header or row
+    over `GROUP_BYTES` stays one section, which the writer cuts into records."""
     first = next(rows, None)
     if first is None:
         return
-    start, header = first
-    group, size = [header], len(header.encode())
+    head, header = first
+    header_size = len(header.encode())
+    shown = False
+    group: list[str] = []
+    start, size = head, 0
     for number, line in rows:
-        if len(group) > 1 and size + len(line.encode()) + 1 > GROUP_BYTES:
+        line_size = len(line.encode())
+        if group and size + 1 + line_size <= GROUP_BYTES:
+            group.append(line)
+            size += 1 + line_size
+            continue
+        if group:
             yield start, "\n".join(group)
-            start, group, size = number, [header], len(header.encode())
-        group.append(line)
-        size += len(line.encode()) + 1
-    yield start, "\n".join(group)
+            group = []
+        if header_size + 1 + line_size <= GROUP_BYTES:
+            # The first group starts at the header row, later ones at their first row.
+            start = number if shown else head
+            group, size, shown = [header, line], header_size + 1 + line_size, True
+            continue
+        if not shown:
+            yield head, header
+            shown = True
+        yield number, line
+    if group:
+        yield start, "\n".join(group)
+    elif not shown:
+        yield head, header
 
 
 def _named(title: str | None, budget: _Budget, sections: list[Section]) -> None:

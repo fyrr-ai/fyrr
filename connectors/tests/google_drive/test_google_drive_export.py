@@ -122,3 +122,78 @@ def test_the_title_counts_toward_the_limit_in_bytes() -> None:
     assert len(export.presentation(pptx([[body]]), cells, title)) == 2
     with pytest.raises(Unexportable):
         export.presentation(pptx([[body]]), cells - 1, title)
+
+
+def _located(sections):
+    return [(section.location.index, section.text) for section in sections]
+
+
+def test_row_groups_repeat_the_header_and_stay_within_16_kib() -> None:
+    rows = [["h"]] + [[f"{n}" * 6000] for n in range(1, 6)]
+    assert _located(export.spreadsheet(xlsx({"S": rows}), LIMIT)) == [
+        (1, f"h\n{'1' * 6000}\n{'2' * 6000}"),
+        (4, f"h\n{'3' * 6000}\n{'4' * 6000}"),
+        (6, f"h\n{'5' * 6000}"),
+    ]
+
+
+@pytest.mark.parametrize("unit", ["a", "\u4e2d"], ids=["ascii", "multibyte"])
+def test_a_header_and_row_that_do_not_fit_together_are_sections_of_their_own(unit) -> None:
+    width = len(unit.encode())
+    header = unit * (8190 // width)
+    # At the cap: the header, a newline and the row are exactly 16,384 bytes.
+    row = unit * ((16_383 - len(header.encode())) // width)
+    row += "a" * (16_383 - len(header.encode()) - len(row.encode()))
+    at = _located(export.spreadsheet(xlsx({"S": [[header], [row], ["tail"]]}), LIMIT))
+    assert at == [(1, f"{header}\n{row}"), (3, f"{header}\ntail")]
+    assert len(at[0][1].encode()) == export.GROUP_BYTES
+    # One byte above: the header goes first alone, then the row without it.
+    above = _located(export.spreadsheet(xlsx({"S": [[header], [row + "a"], ["tail"]]}), LIMIT))
+    assert above == [(1, header), (2, row + "a"), (3, f"{header}\ntail")]
+
+
+@pytest.mark.parametrize("unit", ["a", "\u4e2d"], ids=["ascii", "multibyte"])
+def test_a_header_or_row_over_16_kib_is_one_section(unit) -> None:
+    # The writer cuts a section over 16 KiB into records; the export keeps it whole.
+    long = unit * (16_385 // len(unit.encode()) + 1)
+    assert _located(export.spreadsheet(xlsx({"S": [["h"], [long]]}), LIMIT)) == [
+        (1, "h"),
+        (2, long),
+    ]
+    assert _located(export.spreadsheet(xlsx({"S": [[long], ["x"]]}), LIMIT)) == [
+        (1, long),
+        (2, "x"),
+    ]
+
+
+def test_section_locations_are_distinct_within_a_document() -> None:
+    # The writer refuses a document whose sections share a location.
+    import random
+
+    rng = random.Random(603)
+    for _ in range(60):
+        sheets = {
+            f"S{sheet}": [
+                [rng.choice("a\u4e2d") * rng.choice([1, 3000, 8191, 8193, 17000])]
+                for _ in range(rng.randint(1, 6))
+            ]
+            for sheet in range(rng.randint(1, 2))
+        }
+        sections = export.spreadsheet(xlsx(sheets), 1 << 24, "Quokka plan")
+        located = [(s.location.kind, s.location.label, s.location.index) for s in sections]
+        assert len(located) == len(set(located)), located
+        texts = "\n".join(section.text for section in sections)
+        for rows in sheets.values():
+            assert all(row[0] in texts for row in rows)
+
+
+def test_wide_rows_keep_the_title_section_and_count_toward_the_limit() -> None:
+    header, row = "h" * 9000, "r" * 9000
+    data = xlsx({"S": [[header], [row]]})
+    sections = export.spreadsheet(data, LIMIT, "Quokka plan")
+    assert [section.location.kind for section in sections] == ["title", "sheet", "sheet"]
+    assert [section.text for section in sections] == ["Quokka plan", header, row]
+    # Every byte counts toward `document_max_bytes`, the title too: 18,011.
+    assert export.spreadsheet(data, 18_011, "Quokka plan") == sections
+    with pytest.raises(Unexportable):
+        export.spreadsheet(data, 18_010, "Quokka plan")
