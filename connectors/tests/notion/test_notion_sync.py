@@ -282,8 +282,9 @@ def test_a_page_under_a_synced_original_or_a_column_is_found(
 def test_a_synced_copy_and_its_original_read_each_block_list_once(
     notion: FakeNotion, index: Index, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The original replays the lists its copies read: no list is asked for
-    twice, and no block is counted against the walk's budget twice."""
+    """No list is asked for twice, and no block is counted against the walk's
+    budget twice. The copies after the first replay its list; the original
+    reads its own list once, and replays the lists beneath it."""
     from fyrr_connectors.notion import tree
 
     charged = [0]
@@ -316,8 +317,11 @@ def test_a_synced_copy_and_its_original_read_each_block_list_once(
     listing, listing_charged = read(index.listing)
     assert "kid" in index.published()
     assert len(content) == len(set(content)), "a block list read twice"
-    # The content walk reads what the listing reads, and the copies add nothing.
-    assert len(content) == len(listing)
+    # The content walk reads what the listing reads, and the first copy's list.
+    first_copy = f"/v1/blocks/{ident('plan/c0')}/children"
+    through_copies = [item for item in content if item not in listing]
+    assert through_copies and all(first_copy in item for item in through_copies)
+    assert sorted(set(content) - set(through_copies)) == sorted(listing)
     assert content_charged == listing_charged
 
 
@@ -347,3 +351,46 @@ def test_a_copy_that_cannot_be_read_leaves_its_original_to_be_read(
     for n in range(5):
         assert text(seen["plan"]).count(f"T{n}") == text(seen["plan"]).count(f"In {n}.") == 1
     assert index.listing() == ["kid", "plan", "root"]
+
+
+@pytest.mark.parametrize("paginated", [False, True])
+def test_the_original_reads_its_own_list_after_a_copy_showed_an_older_one(
+    notion: FakeNotion, index: Index, paginated: bool
+) -> None:
+    """A page restored under the original right after its copy's list was read
+    is found: the original reads its own list, not the copy's."""
+    toggles = [block("toggle", f"T{n}", name=f"t{n}") for n in range(3 if paginated else 1)]
+    copy = block("synced_block", synced_from="plan/original", name="copy")
+    notion.page("plan", "root", blocks=[copy, _original(*toggles)])
+    _hidden_child(notion, "original")
+    notion.trash("kid")
+    listed = f"/v1/blocks/{ident('plan/copy')}/children"
+    # The last page of the copy's list: the first when it has one.
+    notion.after(
+        lambda path, arguments: path == listed and bool(arguments.get("start_cursor")) == paginated,
+        lambda: notion.restore("kid"),
+    )
+    assert sorted(index.sync()) == ["kid", "plan"]
+    assert index.listing() == ["kid", "plan", "root"]
+
+
+def test_a_nested_list_a_copy_read_in_part_is_read_again_by_the_original(
+    notion: FakeNotion, index: Index
+) -> None:
+    """A toggle's list, the same block through a copy and the original, that
+    failed on its second page during the copy's walk is not replayed in part."""
+    toggle = block(
+        "toggle", "Details", block("paragraph", "One."), block("paragraph", "Two."), name="tg"
+    )
+    copy = block("synced_block", synced_from="plan/original", name="copy")
+    notion.page("plan", "root", blocks=[copy, _original(toggle)])
+    _hidden_child(notion, "tg")  # the third entry of the toggle's list: its second page
+    listed = f"/v1/blocks/{ident('plan/tg')}/children"
+    notion.fail(
+        lambda path, arguments: path == listed and bool(arguments.get("start_cursor")),
+        404,
+        "object_not_found",
+    )
+    seen = index.sync()
+    assert sorted(seen) == ["kid", "plan"]
+    assert [text(seen["plan"]).count(word) for word in ("One.", "Two.")] == [1, 1]

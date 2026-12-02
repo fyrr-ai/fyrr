@@ -159,19 +159,24 @@ class Tree:
         # again as this page's own, so the pages beneath it are still found.
         rendered, owned = {page_id}, {page_id}
         # A content read keeps each complete block list inside a synced block, by
-        # the block that holds it (a copy's under its original), as much of each
-        # block as a walk needs: a second visit replays it, with no request and no
-        # charge. Only a synced block's lists can be shown twice, and a listing
-        # reads no copy, so nothing else is kept.
-        lists: dict[str, list[Mapping[str, Any]]] = {}
+        # the block that holds it (a copy's under its original), with the block
+        # it was read from and as much of each block as a walk needs. A copy
+        # replays any of them; the page's own visit only one read from the same
+        # block, since what a copy's endpoint gave may be older than the
+        # original's. Only a synced block's lists can be shown twice, and a
+        # listing reads no copy, so nothing else is kept.
+        lists: dict[str, tuple[str, list[Mapping[str, Any]]]] = {}
+        # Each block is charged against the walk's budget once, however often read.
+        charged: set[str] = set()
 
         def blocks_of(
-            holder: str, block_id: str, keep: bool
-        ) -> tuple[Iterator[Mapping[str, Any]], bool]:
-            if keep and holder in lists:
-                return iter(lists[holder]), False
+            holder: str, block_id: str, keep: bool, own: bool
+        ) -> Iterator[Mapping[str, Any]]:
+            kept_list = lists.get(holder) if keep else None
+            if kept_list is not None and (not own or kept_list[0] == block_id):
+                return iter(kept_list[1])
             if not keep:
-                return self._blocks(block_id), True
+                return self._blocks(block_id)
 
             def read() -> Iterator[Mapping[str, Any]]:
                 kept = []
@@ -179,13 +184,13 @@ class Tree:
                     kept.append(_walked(item))
                     yield item
                 # A list that failed or ended early is read again next time.
-                lists[holder] = kept
+                lists[holder] = (block_id, kept)
 
-            return read(), True
+            return read()
 
-        levels = [(*blocks_of(page_id, page_id, False), 0, True, False)]
+        levels = [(blocks_of(page_id, page_id, False, True), 0, True, False)]
         while levels:
-            blocks, fresh, indent, own, keep = levels[-1]
+            blocks, indent, own, keep = levels[-1]
             try:
                 block = next(blocks, None)
             except ApiError as error:
@@ -195,8 +200,11 @@ class Tree:
             if block is None:
                 levels.pop()
                 continue
-            if fresh:
+            raw = block.get("id")
+            if not (isinstance(raw, str) and raw in charged):
                 self._take()
+                if isinstance(raw, str):
+                    charged.add(raw)
             if block.get("object") != "block" or not isinstance(block.get("type"), str):
                 raise ValueError("notion_response_invalid")
             kind = block.get("type")
@@ -231,7 +239,7 @@ class Tree:
                     within = text is not None and (keep or kind == "synced_block")
                     levels.append(
                         (
-                            *blocks_of(holder, block_id, within),
+                            blocks_of(holder, block_id, within, owns),
                             indent + (kind in NESTING),
                             owns,
                             within,
