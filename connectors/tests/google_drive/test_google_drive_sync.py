@@ -317,10 +317,9 @@ def _exported(file_id: str):
     return lambda path, _params: path.endswith(f"/files/{file_id}/export")
 
 
-def test_a_file_changed_again_follows_the_changes_before_it(drive: FakeDrive, index: Index) -> None:
-    """A change that replaces an earlier one of the same file in a batch takes
-    its place at the end: a delete between them stays before it, as the writer
-    needs when the later version holds more rows than a source may."""
+def test_a_file_changed_again_keeps_its_place_in_the_batch(drive: FakeDrive, index: Index) -> None:
+    """A later change of a file replaces the earlier one in its place, as on
+    main; a page hands over its deletes before its exports."""
     drive.put("doc-a", b"First.", owner=ALICE)
     drive.put("doc-b", b"B.", owner=ALICE)
     index.sync()
@@ -333,10 +332,80 @@ def test_a_file_changed_again_follows_the_changes_before_it(drive: FakeDrive, in
     last = index.batches[-1]
     assert [(root, change["op"]) for root, change in last.items()] == [
         ("doc-b", "delete"),
-        ("doc-c", "upsert"),
         ("doc-a", "upsert"),
+        ("doc-c", "upsert"),
     ]
     assert last["doc-a"]["sections"][0]["text"].endswith("Third.")
+
+
+def test_a_full_batch_is_sent_before_a_file_changed_again(drive: FakeDrive, index: Index) -> None:
+    """As on main, a batch of `max_rows` changes is sent before any further
+    change, one that replaces a change of it included: the delete and the
+    second version go together, the third version after them."""
+    drive.put("doc-a", b"First.", owner=ALICE)
+    drive.put("doc-b", b"B.", owner=ALICE)
+    index.sync()
+    index.limits = {**LIMITS, "max_rows": 2}
+    drive.put("doc-a", b"Second.", owner=ALICE)
+    drive.touch("doc-b", trashed=True)
+    drive.put("doc-c", b"C.", owner=ALICE)
+    drive.after(_exported("doc-a"), lambda: drive.put("doc-a", b"Third.", owner=ALICE))
+    before = len(index.batches)
+    index.sync()
+    sent = [
+        [
+            (root, change["op"], (change.get("sections") or [{"text": ""}])[0]["text"].split()[-1:])
+            for root, change in batch.items()
+        ]
+        for batch in index.batches[before:]
+    ]
+    assert sent == [
+        [("doc-b", "delete", []), ("doc-a", "upsert", ["Second."])],
+        [("doc-c", "upsert", ["C."]), ("doc-a", "upsert", ["Third."])],
+    ]
+
+
+def test_a_file_restored_after_its_delete_keeps_the_delete_s_place(
+    drive: FakeDrive, index: Index
+) -> None:
+    """A file trashed and restored within one sync is upserted where its delete
+    was, before a file added between them, as on main."""
+    drive.put("doc-a", b"A.", owner=ALICE)
+    index.sync()
+    drive.touch("doc-a", trashed=True)
+    drive.put("doc-b", b"B.", owner=ALICE)
+    drive.put("doc-d", b"D.", owner=ALICE)
+
+    def restore() -> None:
+        drive.touch("doc-a", trashed=False)
+        drive.put("doc-a", b"A again.", owner=ALICE)
+
+    drive.after(_exported("doc-b"), restore)
+    index.sync()
+    last = index.batches[-1]
+    assert [(root, change["op"]) for root, change in last.items()] == [
+        ("doc-a", "upsert"),
+        ("doc-b", "upsert"),
+        ("doc-d", "upsert"),
+    ]
+
+
+def test_a_marker_too_large_is_refused_only_when_a_batch_carries_it(
+    drive: FakeDrive, index: Index
+) -> None:
+    """At 300 bytes the quarantine marker of an edit (398 bytes) does not fit,
+    but the file is trashed on the next page before a batch carries it: its
+    delete (240 bytes) is sent instead."""
+    drive.put("doc-a", b"A.", owner=ALICE)
+    index.sync()
+    index.limits = {**LIMITS, "max_bytes": 300}
+    drive.put("doc-a", b"x" * 60000, owner=ALICE)
+    # Changes that hand nothing over: a file trashed before it was ever published.
+    drive.put("doc-z", b"Z.", owner=ALICE)
+    drive.touch("doc-z", trashed=True)
+    drive.after(_exported("doc-a"), lambda: drive.touch("doc-a", trashed=True))
+    changes = index.sync()
+    assert changes["doc-a"]["op"] == "delete"
 
 
 def test_an_oversized_edit_trashed_on_the_next_page_is_deleted(

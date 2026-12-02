@@ -326,24 +326,19 @@ class GoogleDrive(Connector[Settings, Scope]):
                         # The sum of the pending changes' `batch_weight`s bounds
                         # the batch's bytes, readers and metadata included.
                         weight = batch_weight(encoded)
-                        previous = pending.pop(change.root_id, None)
-                        oversized.discard(change.root_id)
-                        old_weight = batch_weight(document_changes([previous])) if previous else 0
-                        size -= old_weight
+                        candidate = {**pending, change.root_id: change}
                         if pending and (
                             len(pending) >= limits.max_rows
-                            or batch_bytes(
-                                [*pending.values(), change], size + weight, limits.max_bytes
-                            )
+                            or batch_bytes(candidate.values(), size + weight, limits.max_bytes)
                             > limits.max_bytes
                         ):
                             yield flush()
-                        # A later change of a file replaces an earlier one of this
-                        # batch, at the end: the others keep the order they came in.
                         pending[change.root_id] = change
                         size += weight
                         if encoded.get_total_buffer_size() > limits.max_bytes:
                             oversized.add(change.root_id)
+                        else:
+                            oversized.discard(change.root_id)
                 step()
                 durable = state.encode()
         if pending or durable != sent:
