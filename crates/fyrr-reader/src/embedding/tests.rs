@@ -58,8 +58,21 @@ fn a_16_bit_vector_is_checked_at_the_bounds_of_half_rounding() {
     // A number past the last 16-bit one is refused wherever it is.
     let mut late = vec![1.0; 8192];
     late[8191] = 70_000.0;
-    assert!(validate(&late, 8192, DenseElement::F16).is_err());
+    assert!(matches!(
+        validate(&late, 8192, DenseElement::F16),
+        Err(EmbeddingInvalid)
+    ));
     assert!(validate(&late, 8192, DenseElement::F32).is_ok());
+    // Only the last number is nonzero once rounded: the vector is not zero,
+    // and it is once the last number rounds to zero too.
+    let mut last = vec![1e-8; 8192];
+    last[8191] = 1e-3;
+    assert!(validate(&last, 8192, DenseElement::F16).is_ok());
+    last[8191] = 1e-8;
+    assert!(matches!(
+        validate(&last, 8192, DenseElement::F16),
+        Err(EmbeddingInvalid)
+    ));
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(with(1.0, bad).is_err());
     }

@@ -29,6 +29,17 @@ fn output(per_query: &[usize], texted: usize) -> SearchOutput {
     out
 }
 
+/// The bytes of the MCP `result` the reader sends for `out`: the tool result
+/// `serve/mcp.rs` builds from it, as rmcp's server handler puts it into the
+/// JSON-RPC response for the protocol versions the reader supports (all before
+/// 2026-07-28, so rmcp strips `resultType`).
+fn sent_len(out: &SearchOutput) -> usize {
+    let result = rmcp::model::CallToolResult::structured(serde_json::to_value(out).unwrap());
+    let mut sent = rmcp::model::ServerResult::CallToolResult(result);
+    sent.strip_result_type_for_legacy_peer();
+    serde_json::to_vec(&sent).unwrap().len()
+}
+
 fn per_query(out: &SearchOutput, query: u32) -> usize {
     out.hits
         .iter()
@@ -79,6 +90,9 @@ fn wire_size_accounting_matches_serde_with_escaped_text_and_counters() {
             }
             fitted.unwrap();
             assert!(response_len(&cut).unwrap() <= max, "{count} {max}");
+            // What is sent, not only what the budget counted.
+            assert_eq!(sent_len(&cut), response_len(&cut).unwrap(), "{count} {max}");
+            assert!(sent_len(&cut) <= max, "{count} {max}");
             if max >= size {
                 assert_eq!(cut, out);
             }

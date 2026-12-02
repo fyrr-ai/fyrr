@@ -409,7 +409,8 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .collect();
     assert_eq!(listed_ids, ids);
     assert_eq!(listed["Resources"][0]["id"], ids[0]);
-    assert_eq!(listed["Resources"].as_array().unwrap().len(), 1);
+    // The page holds the whole first resource, `meta` and all.
+    assert_eq!(listed["Resources"], json!([resources[0]]));
     let listed_other = resources.iter().find(|r| r["id"] == other["id"]).unwrap();
     assert_eq!(*listed_other, other);
     // A point read carries the version of the last write as its ETag header.
