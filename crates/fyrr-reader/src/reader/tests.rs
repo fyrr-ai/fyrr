@@ -1118,3 +1118,62 @@ fn an_exact_scan_stops_one_row_past_its_bound() {
     assert_eq!(exact_scan_bound(MAX_EXACT_ROWS), Ok(()));
     assert_eq!(exact_scan_bound(MAX_EXACT_ROWS + 1), Err(InvalidArgument));
 }
+
+/// A grant is checked without building its predicate: the check refuses
+/// exactly the principals whose predicate cannot be built, and accepts the
+/// others, under fixed grants and in a namespace written open.
+#[test]
+fn a_principal_check_refuses_what_the_predicate_refuses() {
+    let mut config = fyrr_core::config::parse(
+        "[namespace]\nname='acme'\n[storage]\nuri='s3://acme'\n[embedding]\n\
+            endpoint='https://cache.invalid'\n",
+    )
+    .unwrap()
+    .config;
+    config.identity.max_tokens_per_user = 3;
+    let mut policy: PolicyArtifact = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    let mut identity: IdentityArtifact = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/identity-artifact/artifact.json"
+    ))
+    .unwrap();
+    let tokens = u32::try_from(identity.tokens.len()).unwrap();
+    let key = identity.principals[0].key.clone();
+    let both = |identity: &IdentityArtifact, policy: &PolicyArtifact, key: Option<&str>| {
+        (
+            PreparedReader::principal_tokens(&config, identity, policy, key).map(|_| ()),
+            PreparedReader::predicate(&config, identity, policy, key).map(|_| ()),
+        )
+    };
+    for open in [false, true] {
+        policy.settings.namespace.write_api.as_mut().unwrap().open = open;
+        for fixed in [false, true] {
+            policy.fixed_grants.clear();
+            if fixed {
+                policy
+                    .fixed_grants
+                    .insert("fixed".into(), vec![identity.tokens[0].clone()]);
+            }
+            for held in [vec![0], vec![], vec![0, 0, 0, 0], vec![0, tokens]] {
+                identity.principals[0].tokens = held.clone();
+                let (checked, built) = both(&identity, &policy, Some(&key));
+                assert_eq!(checked, built, "open {open} fixed {fixed} tokens {held:?}");
+                // Only an open namespace skips the checks of the tokens.
+                assert_eq!(checked.is_ok(), open || held == [0]);
+            }
+            let (checked, built) = both(&identity, &policy, Some("key:unknown"));
+            assert_eq!(
+                (checked, built),
+                (Err(AuthorizationUnavailable), Err(AuthorizationUnavailable))
+            );
+            // No principal and no stdio user to hash.
+            let (checked, built) = both(&identity, &policy, None);
+            assert_eq!(
+                (checked, built),
+                (Err(AuthorizationUnavailable), Err(AuthorizationUnavailable))
+            );
+        }
+    }
+}

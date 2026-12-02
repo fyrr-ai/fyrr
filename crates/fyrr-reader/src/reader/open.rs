@@ -154,7 +154,7 @@ impl PreparedReader {
         };
         let mirror = Arc::new(mirror.for_publication(&manifest));
         if config.reader.http.is_none() {
-            Self::predicate(config, &identity, &policy, None)?;
+            Self::principal_tokens(config, &identity, &policy, None)?;
         }
         let (dataset, mirror_pin, generation_state, native_session, preparation_reservation) =
             Self::open_generation(
