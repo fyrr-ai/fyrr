@@ -790,6 +790,25 @@ mod tests {
             "the digits are the bytes in order"
         );
         assert_eq!(
+            parse_uuid("00112233-4455-6677-8899-aabbccddeeff"),
+            Some([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff
+            ]),
+            "each group lands in its own bytes"
+        );
+        // Every hyphen is checked: a hex digit in its place keeps 36 bytes and valid groups.
+        for at in [8, 13, 18, 23] {
+            let mut text = uuid.as_bytes().to_vec();
+            text[at] = b'0';
+            assert_eq!(
+                parse_uuid(std::str::from_utf8(&text).unwrap()),
+                None,
+                "hyphen at {at}"
+            );
+        }
+        assert_eq!(parse_uuid(&format!("{uuid}0")), None, "a 37th byte");
+        assert_eq!(
             resolve(&mut schema, "blob", &json!("AZHlyHs6fC4=")),
             Ok(AttributeValue::Bytes(bytes.to_vec()))
         );
