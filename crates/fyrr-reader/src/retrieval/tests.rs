@@ -472,3 +472,54 @@ fn a_hit_is_a_record_only_when_the_request_asks_for_every_record() {
     };
     assert_eq!(keys(&run(&capped)), ["d0:1", "d0:2", "d1:1"]);
 }
+#[test]
+fn the_final_pass_keeps_one_row_per_record_and_refuses_a_nonfinite_score() {
+    let with_id = |row_id: u64, score: f64| Candidate {
+        row_id,
+        ..row("a", "d0", "1", score)
+    };
+    let every = Selection {
+        records: true,
+        caps: vec![],
+    };
+    // A record twice in the dense lane, boosted: one row, the better one.
+    let bonus = Bonus::from([(1, 0.5), (2, 0.25)]);
+    let hits = dense_only(vec![with_id(1, 0.2), with_id(2, 0.9)], 10, &bonus, &every).unwrap();
+    assert_eq!(hits.iter().map(|hit| hit.row_id).collect::<Vec<_>>(), [2]);
+    let hits = compose(
+        vec![with_id(1, 0.2), with_id(2, 0.9)],
+        vec![with_id(3, 4.0), with_id(4, 1.0)],
+        10,
+        &RetrievalConfig::default(),
+        &bonus,
+        &every,
+    )
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    // A bonus that makes a score nonfinite reaches the final check of both paths.
+    for bad in [f64::NAN, f64::INFINITY] {
+        let bonus = Bonus::from([(1, bad)]);
+        assert_eq!(
+            dense_only(
+                vec![with_id(1, 0.2), row("a", "d1", "1", 0.1)],
+                10,
+                &bonus,
+                &every
+            )
+            .map(|_| ()),
+            Err(ReaderError::StorageUnavailable)
+        );
+        assert_eq!(
+            compose(
+                vec![with_id(1, 0.2)],
+                vec![],
+                10,
+                &RetrievalConfig::default(),
+                &bonus,
+                &every
+            )
+            .map(|_| ()),
+            Err(ReaderError::StorageUnavailable)
+        );
+    }
+}

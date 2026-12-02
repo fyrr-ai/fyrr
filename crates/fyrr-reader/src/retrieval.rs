@@ -104,7 +104,8 @@ impl Selection {
     /// The best row of each document, or with `records` every row, in the order of `rows`.
     fn group(&self, rows: Vec<Candidate>) -> Vec<Candidate> {
         if self.records {
-            // `ranked` already left one row per record.
+            // The rows are one per record already: `ranked` made the lanes so,
+            // and the union holds each record once.
             return rows;
         }
         let mut seen = BTreeSet::new();
