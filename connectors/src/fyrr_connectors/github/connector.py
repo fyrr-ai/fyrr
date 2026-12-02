@@ -11,7 +11,15 @@ from dataclasses import replace
 from typing import Any, TypeVar
 
 from .._http import MAX_ENTRIES
-from ..arrow import Delete, Metadata, Section, Upsert, batch_bytes, document_changes
+from ..arrow import (
+    Delete,
+    Metadata,
+    Section,
+    Upsert,
+    batch_bytes,
+    batch_weight,
+    document_changes,
+)
 from ..connector import (
     Connector,
     ContainerGrant,
@@ -284,9 +292,10 @@ class GitHub(Connector[Settings, Scope]):
                             source_uri="https://github.com", source_type="github-document"
                         ),
                     )
-            weight = document_changes([change]).get_total_buffer_size()
-            if weight > limits.max_bytes:
+            encoded = document_changes([change])
+            if encoded.get_total_buffer_size() > limits.max_bytes:
                 raise ValueError("github_batch_limit")
+            weight = batch_weight(encoded)
             candidate = {**pending, change.root_id: change}
             bound = sum(weights.values()) - weights.get(change.root_id, 0) + weight
             if pending and (

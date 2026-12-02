@@ -8,7 +8,15 @@ from bisect import bisect_left, bisect_right
 from dataclasses import replace
 
 from .._http import MAX_ENTRIES
-from ..arrow import Delete, Metadata, Section, Upsert, batch_bytes, document_changes
+from ..arrow import (
+    Delete,
+    Metadata,
+    Section,
+    Upsert,
+    batch_bytes,
+    batch_weight,
+    document_changes,
+)
 from ..connector import (
     Connector,
     ContainerGrant,
@@ -320,9 +328,10 @@ class Slack(Connector[Settings, Scope]):
                     section.text == "\0" for section in change.sections
                 ):
                     bad.add(change.root_id)
-                weight = document_changes([change]).get_total_buffer_size()
-                if weight > self.context.limits.max_bytes:
+                encoded = document_changes([change])
+                if encoded.get_total_buffer_size() > self.context.limits.max_bytes:
                     raise ValueError("slack_batch_limit")
+                weight = batch_weight(encoded)
                 candidate = {**pending, change.root_id: change}
                 bound = sum(weights.values()) - weights.get(change.root_id, 0) + weight
 

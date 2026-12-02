@@ -6,7 +6,15 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from .._http import MAX_ENTRIES
-from ..arrow import Delete, Metadata, Section, Upsert, batch_bytes, document_changes
+from ..arrow import (
+    Delete,
+    Metadata,
+    Section,
+    Upsert,
+    batch_bytes,
+    batch_weight,
+    document_changes,
+)
 from ..connector import (
     Connector,
     ContainerGrant,
@@ -305,7 +313,7 @@ class Jira(Connector[Settings, Scope]):
                     ):
                         continue
                     candidate = [*pending, change]
-                    weight = document_changes([change]).get_total_buffer_size()
+                    weight = batch_weight(document_changes([change]))
                     limit = self.context.limits.max_bytes
                     if pending and batch_bytes(candidate, bound + weight, limit) > limit:
                         yield ContentBatch(changes=document_changes(pending), cursor=durable)

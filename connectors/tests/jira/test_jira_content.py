@@ -161,16 +161,16 @@ def test_jira_converts_each_change_a_bounded_number_of_times(jira, jira_index, m
     from dataclasses import replace
 
     from fyrr_connectors import arrow
-    from fyrr_connectors.jira import connector
 
+    # Every change converted to an Arrow row, by the provider or a helper.
     rows = []
+    convert = arrow._row
 
-    def counted(changes):
-        changes = list(changes)
-        rows.append(len(changes))
-        return arrow.document_changes(changes)
+    def counted(change):
+        rows.append(1)
+        return convert(change)
 
-    monkeypatch.setattr(connector, "document_changes", counted)
+    monkeypatch.setattr(arrow, "_row", counted)
     jira_index.limits = replace(jira_index.limits, max_rows=32)
     for n in range(101, 133):
         jira.issue(n, summary=f"Úkol {n}: žluťoučký kůň")

@@ -163,16 +163,16 @@ def test_slack_converts_each_change_a_bounded_number_of_times(slack, slack_index
     from dataclasses import replace
 
     from fyrr_connectors import arrow
-    from fyrr_connectors.slack import connector
 
+    # Every change converted to an Arrow row, by the provider or a helper.
     rows = []
+    convert = arrow._row
 
-    def counted(changes):
-        changes = list(changes)
-        rows.append(len(changes))
-        return arrow.document_changes(changes)
+    def counted(change):
+        rows.append(1)
+        return convert(change)
 
-    monkeypatch.setattr(connector, "document_changes", counted)
+    monkeypatch.setattr(arrow, "_row", counted)
     slack_index.limits = replace(slack_index.limits, max_rows=32)
     slack.page_size = 1000
     for n in range(32):
