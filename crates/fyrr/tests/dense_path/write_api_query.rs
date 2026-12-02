@@ -2616,3 +2616,86 @@ async fn identity_write_api_gives_each_sub_query_its_own_excerpt_of_a_shared_rec
     let end = text.chars().count();
     assert_eq!(bravo[0]["highlights"], json!([[end - 5, end]]));
 }
+
+/// The words one edit from `term`, its first letter kept, that sort before
+/// `before`, at most `most` of them.
+fn one_edit(term: &str, before: &str, most: usize) -> Vec<String> {
+    let mut words = Vec::new();
+    for position in 1..term.chars().count() {
+        for letter in 'a'..='y' {
+            let mut word: Vec<char> = term.chars().collect();
+            word[position] = letter;
+            let word: String = word.into_iter().collect();
+            if word != term && word.as_str() < before && !words.contains(&word) {
+                words.push(word);
+            }
+        }
+    }
+    words.truncate(most);
+    words
+}
+
+/// Near words that only documents outside the caller's grant hold give their
+/// places to the next words. Ten families of sixty such words and a target the
+/// read key is granted, one edit from a base: a request of the ten bases finds
+/// the targets of the first eight, which take the eight checks of the request.
+/// A family the key is granted whole keeps main's answer under a filter that
+/// selects its target, and once its other documents are deleted.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_gives_near_word_places_of_ungranted_documents_to_granted_ones_on_storage()
+ {
+    let (config, root, writer) = started("").await;
+    let bases = [
+        "bebra", "cebra", "debra", "febra", "gebra", "hebra", "kebra", "lebra", "mebra", "nebra",
+    ];
+    let target = |base: &str| format!("{}ezra", &base[..1]);
+    let upsert = async |words: &[String], reader: &str| {
+        let rows: Vec<Value> = words
+            .iter()
+            .enumerate()
+            .map(|(n, word)| {
+                json!({"id": word, "text": format!("{word} filler"), "vector": vector(n, 1024),
+                       "readers": [reader]})
+            })
+            .collect();
+        let answer = writer
+            .post(WRITE_KEY, "dense-fixture", &json!({"upserts": rows}))
+            .await;
+        assert_eq!(answer.0, 200, "{}", answer.1);
+    };
+    let mut families = Vec::new();
+    for base in bases {
+        let others = one_edit(base, &target(base), 60);
+        assert_eq!(others.len(), 60, "{base}");
+        upsert(&others, "usr:y").await;
+        upsert(&[target(base)], "usr:x").await;
+        families.push(others);
+    }
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let ask_fuzzy = async |body: Value| {
+        let mut body = body;
+        body["query_fuzziness"] = json!(1);
+        body["consistency"] = json!("strong");
+        roots(&ask(&reader, body).await)
+    };
+
+    let found = ask_fuzzy(json!({"queries": bases, "limit": 2})).await;
+    for (n, base) in bases.iter().enumerate() {
+        assert_eq!(found.contains(&target(base)), n < 8, "{base}: {found:?}");
+    }
+
+    // The read key granted every document of the first family.
+    upsert(&families[0], "usr:x").await;
+    let filtered = json!({"query": bases[0],
+        "filter": {"field": "root_id", "op": "in", "value": [target(bases[0])]}});
+    assert_eq!(ask_fuzzy(filtered).await, [] as [String; 0]);
+    let answer = writer
+        .post(WRITE_KEY, "dense-fixture", &json!({"deletes": families[0]}))
+        .await;
+    assert_eq!(answer.0, 200, "{}", answer.1);
+    assert_eq!(
+        ask_fuzzy(json!({"query": bases[0]})).await,
+        [] as [String; 0]
+    );
+}

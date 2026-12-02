@@ -530,7 +530,7 @@ mod dense;
 mod hydrate;
 #[path = "reader/lexical.rs"]
 mod lexical;
-use lexical::TextMatch;
+use lexical::{FUZZY_CHECKS, FuzzyRights, TextMatch};
 #[path = "reader/open.rs"]
 mod open;
 #[path = "reader/query.rs"]

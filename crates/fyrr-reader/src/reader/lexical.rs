@@ -11,7 +11,7 @@ use lance_index::scalar::{
         tokenizer::document_tokenizer::{DocType, LanceTokenizer},
     },
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The first characters of a term that no edit may change: few misspellings change the
 /// first letter, and fewer words of the index are near.
@@ -20,6 +20,32 @@ const FUZZY_PREFIX: u32 = 1;
 /// for a fuzzy match. Each is one more term that Lance ranks by; over three million rows
 /// 128 of them cost five times the CPU of 50.
 const FUZZY_EXPANSIONS: usize = 50;
+/// The most windows of [`FUZZY_EXPANSIONS`] near words of one term that are set
+/// aside because no row the caller may read holds any of them.
+const FUZZY_UNREADABLE_WINDOWS: usize = 3;
+/// The most searches of one request that check whether its caller may read a
+/// row of a full window of near words. Once they are spent, a full window is
+/// kept as it is.
+pub(super) const FUZZY_CHECKS: usize = 8;
+
+/// The rights a caller's full windows of near words are checked against: the
+/// rows its grant admits, and the SQL form of the grant where the text lane
+/// needs it, with the checks one request may make.
+pub(crate) struct FuzzyRights<'a> {
+    pub(crate) rows: &'a RowAddrMask,
+    pub(crate) predicate: Option<&'a str>,
+    /// The checks left to the request.
+    pub(crate) checks: std::sync::atomic::AtomicUsize,
+}
+impl FuzzyRights<'_> {
+    /// Takes one check, unless they are spent.
+    fn take(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.checks
+            .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+            .is_ok()
+    }
+}
 
 /// What the text lane of a query matches and scores: whether a document needs
 /// every term, the full-text attributes it scores with their weights, and the
@@ -56,12 +82,18 @@ impl TextMatch {
     /// expands to, seconds of CPU for one short term over three million rows, where a
     /// match of the same words reads what it needs for the best rows and scores alike
     /// (the pin test records that both score alike).
-    async fn query(&self, dataset: &Dataset, text: &str) -> Result<FtsQuery> {
+    async fn query(
+        &self,
+        dataset: &Dataset,
+        rights: Option<&FuzzyRights<'_>>,
+        text: &str,
+    ) -> Result<FtsQuery> {
         let mut attributes = Vec::new();
         for (n, (attribute, weight)) in self.scored().into_iter().enumerate() {
             let mut text = text.to_owned();
             if let Some((fuzziness, analyzers)) = &self.fuzzy {
-                for word in near_words(dataset, attribute, *fuzziness, &analyzers[n], &text).await?
+                for word in
+                    near_words(dataset, rights, attribute, *fuzziness, &analyzers[n], &text).await?
                 {
                     text.push(' ');
                     text.push_str(&word);
@@ -171,6 +203,7 @@ thread_local! {
 /// Lance takes a query of terms.
 pub(super) async fn near_words(
     dataset: &Dataset,
+    rights: Option<&FuzzyRights<'_>>,
     attribute: &str,
     fuzziness: Fuzziness,
     analyzer: &Analyzer,
@@ -203,6 +236,14 @@ pub(super) async fn near_words(
         }
         // The words in index order, each with the text that reduces to it.
         let mut words: Vec<(String, String)> = Vec::new();
+        // Words that take every place, none of them in a row the caller's grant
+        // admits but some in a live row it does not, leave their places to the
+        // next words: they would match nothing it may read. Words that no live
+        // row holds keep them, as for a caller granted every row. At most
+        // `FUZZY_UNREADABLE_WINDOWS` times for a term and `FUZZY_CHECKS` checks
+        // for a request, which bounds the reads.
+        let mut aside: HashSet<String> = HashSet::new();
+        let mut set_aside = 0;
         for edits in 1..=most {
             // Nearer words that take every place leave none to farther ones, so a
             // search that could add none is not made, nor can its failure refuse
@@ -226,12 +267,25 @@ pub(super) async fn near_words(
                     .map_err(|_| StorageUnavailable)?;
                 let found = found.tokens();
                 for word in found.as_ref() {
-                    if words.len() < FUZZY_EXPANSIONS
-                        && *word != term
+                    if words.len() == FUZZY_EXPANSIONS {
+                        break;
+                    }
+                    if *word != term
+                        && !aside.contains(word)
                         && words.iter().all(|(taken, _)| taken != word)
                         && let Some(spelling) = spelling(tokenizer.as_mut(), word)?
                     {
                         words.push((word.clone(), spelling));
+                    }
+                    if words.len() == FUZZY_EXPANSIONS
+                        && set_aside < FUZZY_UNREADABLE_WINDOWS
+                        && let Some(rights) = rights
+                        && rights.take()
+                        && !holds(dataset, Some(rights), attribute, &words).await?
+                        && holds(dataset, None, attribute, &words).await?
+                    {
+                        set_aside += 1;
+                        aside.extend(words.drain(..).map(|(word, _)| word));
                     }
                 }
                 if words.len() == FUZZY_EXPANSIONS || found.len() < window {
@@ -245,6 +299,39 @@ pub(super) async fn near_words(
         of_term.insert(term, spellings);
     }
     Ok(near)
+}
+
+/// Whether a live row holds one of `words` in `attribute`, of the rows the
+/// grant of `rights` admits if given: one search of its index, for one row.
+async fn holds(
+    dataset: &Dataset,
+    rights: Option<&FuzzyRights<'_>>,
+    attribute: &str,
+    words: &[(String, String)],
+) -> Result<bool> {
+    let text = words
+        .iter()
+        .map(|(_, spelling)| spelling.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query = MatchQuery::new(text).with_column(Some(attribute.into()));
+    let mut scan = dataset.scan();
+    scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
+    if let Some(rights) = rights {
+        if let Some(predicate) = rights.predicate {
+            scan.filter(predicate).map_err(|_| IncompatibleIndex)?;
+        }
+        scan.prefilter(true)
+            .with_row_id_prefilter(rights.rows.clone());
+    }
+    scan.with_row_id();
+    scan.full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(query)).limit(Some(1)))
+        .map_err(|_| IncompatibleIndex)?;
+    let batch = scan
+        .try_into_batch()
+        .await
+        .map_err(|_| StorageUnavailable)?;
+    Ok(batch.num_rows() > 0)
 }
 
 impl PreparedReader {
@@ -350,12 +437,13 @@ impl PreparedReader {
         predicate: Option<&str>,
         query: &str,
         text: &TextMatch,
+        rights: Option<&FuzzyRights<'_>>,
         candidates: usize,
     ) -> Result<(Vec<Candidate>, u64, u64)> {
         if eligible.max_len().unwrap_or(0) == 0 {
             return Ok((Vec::new(), 0, 0));
         }
-        let text_query = text.query(dataset, query).await?;
+        let text_query = text.query(dataset, rights, query).await?;
         let limit = candidates;
         let fetch_bound = candidates
             .saturating_mul(1024)

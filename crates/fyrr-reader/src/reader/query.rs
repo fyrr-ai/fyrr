@@ -32,13 +32,15 @@ impl PreparedReader {
             .map_or(&self.admission.eligible, |filter| &filter.eligible)
     }
     pub(crate) fn request_predicate(&self) -> Result<String> {
-        let authorization = self.admission_predicate()?;
-        Ok(self
-            .filter_selection
+        Ok(self.with_request_filter(&self.admission_predicate()?))
+    }
+    /// The SQL of the request: the grant's `authorization` and the filter.
+    fn with_request_filter(&self, authorization: &str) -> String {
+        self.filter_selection
             .as_ref()
-            .map_or(authorization.clone(), |filter| {
+            .map_or(authorization.to_owned(), |filter| {
                 format!("({authorization}) AND ({})", filter.predicate)
-            }))
+            })
     }
     pub(crate) async fn search_input(
         &mut self,
@@ -147,10 +149,12 @@ impl PreparedReader {
         self.apply_contains(args.members.contains.as_deref(), args.phrase.as_ref())
             .await?;
         let text = self.text_match(args, queries)?;
-        let predicate = self.request_predicate()?;
-        let lexical_predicate =
+        let authorization = self.admission_predicate()?;
+        let predicate = self.with_request_filter(&authorization);
+        // The request's SQL and the grant's, where the text lane needs SQL.
+        let lexical_predicates =
             Self::fts_requires_sql_prefilter(&self.dataset, &self.indexes, &text)
-                .then_some(predicate.as_str());
+                .then_some((predicate.as_str(), authorization.as_str()));
         self.stage(&mut telemetry, "predicate", stage, filter_counters);
         // Determine participation before preparing query vectors or consulting
         // the process cache. Refused arms cannot observe shared cache membership.
@@ -223,7 +227,7 @@ impl PreparedReader {
             self.lexical_batch(
                 args,
                 queries,
-                lexical_predicate,
+                lexical_predicates,
                 &text,
                 fallback_needed,
                 fallback_telemetry
@@ -439,6 +443,7 @@ impl PreparedReader {
                         .then_some(predicate.as_str()),
                         text,
                         &TextMatch::default(),
+                        None,
                         LEXICAL_CANDIDATES,
                     )
                     .await?;
@@ -545,7 +550,7 @@ impl PreparedReader {
         &self,
         args: &SearchInput,
         queries: &[&str],
-        lexical_predicate: Option<&str>,
+        lexical_predicates: Option<(&str, &str)>,
         text: &TextMatch,
         fallback_needed: bool,
         fallback_telemetry: Telemetry,
@@ -558,6 +563,15 @@ impl PreparedReader {
         } else {
             k
         };
+        let lexical_predicate = lexical_predicates.map(|(request, _)| request);
+        // What full windows of near words are checked against, over all the
+        // queries of the request: the grant's rows, and its SQL where the text
+        // lane needs SQL.
+        let rights = text.fuzzy.is_some().then(|| FuzzyRights {
+            rows: &self.admission.eligible,
+            predicate: lexical_predicates.map(|(_, grant)| grant),
+            checks: std::sync::atomic::AtomicUsize::new(FUZZY_CHECKS),
+        });
         let mut results = Vec::with_capacity(queries.len());
         let mut elapsed = 0;
         for query in queries {
@@ -572,6 +586,7 @@ impl PreparedReader {
                     lexical_predicate,
                     query,
                     text,
+                    rights.as_ref(),
                     LEXICAL_CANDIDATES,
                 )
                 .await
