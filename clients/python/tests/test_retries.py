@@ -13,7 +13,7 @@ import pytest
 
 from fyrr_client import AsyncClient, Client, FyrrError
 from fyrr_client import client as client_module
-from fyrr_client.models import WriteRequest
+from fyrr_client.models import SearchHit, WriteRequest
 
 READER, WRITER = "http://reader.test", "http://writer.test"
 
@@ -306,3 +306,48 @@ def test_the_async_iter_namespaces_lists_and_raises_alike() -> None:
     assert asyncio.run(names(["a1", "b", "c"], limit=2)) == ["a1", "b", "c"]
     with pytest.raises(FyrrError):
         asyncio.run(names(["a", "a1", "a2", "b"], limit=2))
+
+
+def _scan_pages() -> Script:
+    # The first page is cut short by `reader.max_response_bytes`; one root ID is in two sources.
+    return Script(
+        httpx.Response(
+            200,
+            json={
+                "hits": [{"source_id": "a", "root_id": "x"}, {"source_id": "b", "root_id": "x"}],
+                "truncated": {"hits_dropped": 1, "text_dropped": 0},
+            },
+        ),
+        httpx.Response(200, json={"hits": [{"source_id": "b", "root_id": "y"}]}),
+        found(),
+    )
+
+
+def _resumed_after(script: Script) -> list[list[str]]:
+    filters = [json.loads(request.content)["filter"] for request in script.requests[1:]]
+    return [[part["value"] for part in key["or"][1]["and"]] for key in filters]
+
+
+def _edit(hit: SearchHit) -> str:
+    key = f"{hit['source_id']}/{hit['root_id']}"
+    hit["source_id"] = hit["root_id"] = "~"
+    return key
+
+
+def test_iter_documents_resumes_from_the_key_it_read_before_yielding() -> None:
+    script = _scan_pages()
+    with client(script) as sync:
+        seen = [_edit(hit) for hit in sync.iter_documents("ns", page_size=3)]
+    assert seen == ["a/x", "b/x", "b/y"]
+    assert _resumed_after(script) == [["b", "x"], ["b", "y"]]
+
+    script = _scan_pages()
+
+    async def scan() -> list[str]:
+        async with AsyncClient(
+            READER, WRITER, api_key="k", transport=httpx.MockTransport(script)
+        ) as asynchronous:
+            return [_edit(hit) async for hit in asynchronous.iter_documents("ns", page_size=3)]
+
+    assert asyncio.run(scan()) == ["a/x", "b/x", "b/y"]
+    assert _resumed_after(script) == [["b", "x"], ["b", "y"]]

@@ -6,6 +6,7 @@ import https from "node:https";
 import type {
   Consistency,
   DeleteNamespaceResponse,
+  DocumentKey,
   Filter,
   NamespaceList,
   NamespaceReport,
@@ -221,12 +222,14 @@ export class Client {
     options: IterDocumentsOptions = {},
   ): AsyncGenerator<SearchHit, void, undefined> {
     const { filter, pageSize = 1000, consistency } = options;
-    let after: SearchHit | undefined;
+    let after: DocumentKey | undefined;
     for (;;) {
       const { hits } = await this.query(namespace, scanRequest(after, filter, pageSize, consistency));
+      const last = hits.at(-1);
+      if (last === undefined) return;
+      // The key is read before the caller gets the hits, which it may change.
+      after = { source_id: last.source_id, root_id: last.root_id };
       yield* hits;
-      after = hits.at(-1);
-      if (after === undefined) return;
     }
   }
 
@@ -443,7 +446,7 @@ function namespacePath(namespace: string): string {
 
 /** The next page of a scan by the document key (docs/mcp-tools.md, Paging and scanning). */
 function scanRequest(
-  after: SearchHit | undefined,
+  after: DocumentKey | undefined,
   filter: Filter | undefined,
   pageSize: number,
   consistency: Consistency | undefined,

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 
-import { Client, FyrrError, type WriteRequest } from "../src/index.ts";
+import { Client, FyrrError, type SearchHit, type WriteRequest } from "../src/index.ts";
 import { Deployment } from "./deployment.ts";
 
 let deployment: Deployment;
@@ -43,6 +43,16 @@ async function collect<T>(items: AsyncIterable<T>): Promise<T[]> {
   return all;
 }
 
+/** The root IDs of `hits`, giving each hit a key that sorts after every document once read. */
+async function edited(hits: AsyncIterable<SearchHit>): Promise<string[]> {
+  const roots: string[] = [];
+  for await (const hit of hits) {
+    roots.push(hit.root_id);
+    hit.source_id = hit.root_id = "~";
+  }
+  return roots;
+}
+
 test("write, query, describe and list", async () => {
   const client = admin();
   const namespace = freshNamespace();
@@ -61,6 +71,11 @@ test("iterDocuments pages through every document", async () => {
   assert.deepEqual(
     every.map((hit) => hit.root_id),
     Array.from({ length: 7 }, (_, n) => `doc-${String(n).padStart(2, "0")}`),
+  );
+  // A caller that changes the hits it gets does not change where the scan goes on.
+  assert.deepEqual(
+    await edited(client.iterDocuments(namespace, { pageSize: 3, consistency: "strong" })),
+    every.map((hit) => hit.root_id),
   );
   const some = await collect(
     client.iterDocuments(namespace, {
