@@ -23,6 +23,11 @@ pub(crate) async fn publish(
     carry: Option<&AttributeIndexes>,
     checked: Option<(&ContentPointer, &ContentManifest)>,
 ) -> Result<u64> {
+    // Reading the manifest again stopped a writer whose lease ran out, as the
+    // next one may have removed it: without that read, the lease stops it first.
+    if checked.is_some() {
+        lease.head().await?;
+    }
     let manifest = write_manifest(
         config,
         dataset,
@@ -436,4 +441,74 @@ async fn file_inventory(
         .map(|(path, size_bytes)| FileRef { path, size_bytes })
         .collect();
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+
+    /// A writer whose lease is gone when it publishes from a manifest its commit
+    /// checked stops before it builds the next one: it reads nothing of a
+    /// namespace that another writer may have replaced meanwhile, and writes
+    /// nothing. Reading that manifest again stopped it before.
+    #[tokio::test]
+    async fn a_writer_without_its_lease_builds_no_manifest_on_local_storage() {
+        let (config, root) = crate::lease::tests::local_config("checked-manifest");
+        let mut head = crate::lease::tests::put_head(&config).await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        lease.release().await.unwrap();
+        let path = crate::repo().join("fixtures/contracts/content-manifest/manifest.json");
+        let manifest: ContentManifest =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        let pointer = ContentPointer {
+            publication_id: manifest.publication_id.clone(),
+            sequence: manifest.sequence,
+            lance_version: manifest.lance_version,
+            manifest: format!("publications/{}.json", manifest.publication_id),
+            committed_at: manifest.committed_at,
+        };
+        head.content = Some(pointer.clone());
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int32, false)]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+            .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(rows)], schema),
+            root.join("dataset").to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let (store, ns) = namespace_store(&config).unwrap();
+        let objects = async || {
+            let listed: Vec<_> = store.list(Some(&ns)).try_collect().await.unwrap();
+            listed.into_iter().map(|o| o.location).collect::<Vec<_>>()
+        };
+        let before = objects().await;
+        let lineage = CommitLineage {
+            holder: lease.holder().holder.clone(),
+            epoch: lease.holder().epoch,
+            base_version: manifest.lance_version,
+            recovery_version: None,
+            transactions: Vec::new(),
+        };
+        let checked = Some((&pointer, &manifest));
+        let published = publish(
+            &config,
+            &lease,
+            &dataset,
+            head,
+            lineage,
+            &[],
+            false,
+            false,
+            None,
+            checked,
+        )
+        .await;
+        assert_eq!(published.err(), Some(WriterError::LeaseLost));
+        assert_eq!(objects().await, before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

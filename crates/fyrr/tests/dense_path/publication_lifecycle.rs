@@ -796,7 +796,7 @@ async fn a_write_reads_the_manifest_it_builds_on_at_most_twice_on_storage() {
         "second write: {predecessor} GET of the manifest it builds on; operations {methods:?}"
     );
     assert!(
-        predecessor <= 2,
+        (1..=2).contains(&predecessor),
         "{predecessor} GET of {manifest}; operations {methods:?}"
     );
 }
