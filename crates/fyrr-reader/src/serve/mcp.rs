@@ -341,8 +341,13 @@ impl ServerHandler for McpService {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        serde_json::from_value(fyrr_core::mcp::tools_list())
-            .map_err(|_| rmcp::ErrorData::internal_error("storage_unavailable", None))
+        // The catalog is the same for every request of the process: built on
+        // the first, cloned for the others.
+        static TOOLS: std::sync::LazyLock<Option<ListToolsResult>> =
+            std::sync::LazyLock::new(|| serde_json::from_value(fyrr_core::mcp::tools_list()).ok());
+        TOOLS
+            .clone()
+            .ok_or_else(|| rmcp::ErrorData::internal_error("storage_unavailable", None))
     }
     async fn call_tool(
         &self,
