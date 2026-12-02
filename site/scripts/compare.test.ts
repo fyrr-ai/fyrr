@@ -878,6 +878,22 @@ test('connector folder metadata lists the Connectors group in order, wherever th
     assert.throws(() => docsMeta(escaped), new RegExp(`outside connectors/: ${file.replaceAll('.', '\\.')}`), file);
   }
 });
+test('the link checker resolves exported links with public URL semantics', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fyrr-site-links-'));
+  try {
+    mkdirSync(join(dir, 'dist/docs'), { recursive: true });
+    // A file beside the export must not satisfy a link that leaves the URL root.
+    writeFileSync(join(dir, 'notes.txt'), 'outside the export');
+    writeFileSync(join(dir, 'dist/a b ✓.txt'), 'encoded name');
+    writeFileSync(join(dir, 'dist/index.html'), `<main id="top">${['../notes.txt', '/notes.txt', 'docs/', 'docs/guide#setup', 'docs/guide#nope', '?view=all', 'a%20b%20%E2%9C%93.txt', 'a b ✓.txt', '#top', '#missing', '/docs/guide?x=1#set%20up'].map(href => `<a href="${href}">x</a>`).join('')}</main>`);
+    writeFileSync(join(dir, 'dist/docs/guide.html'), `<h2 id="setup">Setup</h2><h2 id="set up">Spaced</h2>${['../index.html#top', '../a%20b%20%E2%9C%93.txt', '../', '../../notes.txt', 'guide'].map(href => `<a href="${href}">x</a>`).join('')}`);
+    writeFileSync(join(dir, 'dist/docs/index.html'), '<a href="guide#setup">x</a><a href="../docs/">x</a>');
+    const child = spawnSync(process.execPath, [join(process.cwd(), 'scripts/check-links.ts')], { cwd: dir, encoding: 'utf8' });
+    assert.notEqual(child.status, 0);
+    const errors = child.stderr.match(/^(?:error: )?\S+: (?:missing|malformed) .*$/gm)!.map(line => line.replace(/^error: /, ''));
+    assert.deepEqual(errors.sort(), ['docs/guide.html: missing file ../../notes.txt', 'index.html: missing anchor #missing', 'index.html: missing anchor docs/guide#nope', 'index.html: missing file ../notes.txt', 'index.html: missing file /notes.txt']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 const measuredData = await readResults();
 const fingerprint = 'e'.repeat(64);
 // Runs the real importer over `current` in a fresh directory and returns the canonical file before and after.
