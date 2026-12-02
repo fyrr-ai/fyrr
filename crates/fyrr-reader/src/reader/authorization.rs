@@ -323,8 +323,6 @@ impl PreparedReader {
         let indexes = self.indexes.clone();
         let mut maps = Vec::new();
 
-        #[cfg(test)]
-        self.test_hooks.partition_walk.wait_once().await;
         if !self.settle_roots().await? {
             return Err(PreparationBudgetExhausted);
         }
@@ -340,6 +338,8 @@ impl PreparedReader {
             // A partition is a few local reads, and an index of the size its rows ask for has
             // thousands of them in every segment: read them INDEX_OPEN_CONCURRENCY at a time.
             let index = &index;
+            #[cfg(test)]
+            let hooks = &self.test_hooks.clone();
             let counts: Vec<(u32, u64, bool)> = futures::stream::iter(0..index.total_partitions())
                 .map(|partition| async move {
                     let mut stream = index
@@ -367,6 +367,11 @@ impl PreparedReader {
                                 foreign |= eligible.selected(*id);
                             }
                         }
+                    }
+                    // Held after the first partition, while the others are not counted.
+                    #[cfg(test)]
+                    if partition == 0 {
+                        hooks.partition_walk.wait_once().await;
                     }
                     Ok::<_, ReaderError>((rows, indexed, foreign))
                 })

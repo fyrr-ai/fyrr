@@ -310,6 +310,17 @@ pub(crate) async fn cache_test_enqueue(
     request: ToolCall,
     subject: crate::auth::AuthenticatedSubject,
 ) -> oneshot::Receiver<CallToolResult> {
+    cache_test_enqueue_for(service, request, subject, Duration::from_secs(300)).await
+}
+
+/// `cache_test_enqueue` with a deadline `within` from now.
+#[cfg(test)]
+pub(crate) async fn cache_test_enqueue_for(
+    service: &McpService,
+    request: ToolCall,
+    subject: crate::auth::AuthenticatedSubject,
+    within: Duration,
+) -> oneshot::Receiver<CallToolResult> {
     let permit = Arc::new(service.slots.clone().try_acquire_owned().unwrap());
     let (reply, receiver) = oneshot::channel();
     let now = Instant::now();
@@ -325,7 +336,7 @@ pub(crate) async fn cache_test_enqueue(
             strong: false,
             timing: RequestTiming {
                 arrived: now,
-                deadline: now + Duration::from_secs(300),
+                deadline: now + within,
                 cancelled: CancellationToken::new(),
                 authorization_build_us: 0,
             },

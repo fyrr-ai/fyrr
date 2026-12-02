@@ -2555,11 +2555,12 @@ async fn only_a_dense_search_walks_the_vector_index() {
         let (_, others) = counted.seen.since(mark);
         let of_vector = counted.of_vector(&others);
         eprintln!("budget a subject's first {phase}: {of_vector} requests to the vector index");
-        assert_eq!(
-            of_vector > ROOT_REQUESTS,
-            phase == "dense search",
-            "{phase}: {others:#?}"
-        );
+        if phase == "dense search" {
+            assert!(of_vector > ROOT_REQUESTS, "{phase}: {others:#?}");
+        } else {
+            // The first binding opens the roots, as main's does.
+            assert_eq!(of_vector, ROOT_REQUESTS, "{phase}: {others:#?}");
+        }
         reader.stop().await;
     }
     counted

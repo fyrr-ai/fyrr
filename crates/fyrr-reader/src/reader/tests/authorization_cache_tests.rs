@@ -240,7 +240,8 @@ async fn maps_come_with_the_first_dense_search(
     assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
     assert!(rows.maps.is_none() && !first.maps_enabled);
 
-    // A cancelled walk leaves no maps and the rows of the binding.
+    // A walk dropped after its first partition leaves no maps and the rows of
+    // the binding.
     let walk = &reader.test_hooks.partition_walk;
     walk.enabled.store(true, Ordering::SeqCst);
     tokio::select! {
@@ -346,6 +347,47 @@ fn over_http(config: &fyrr_core::config::Config) -> fyrr_core::config::Config {
     );
     config
 }
+/// A request whose deadline passes after the walk counted its first partition,
+/// with others still to count, answers `deadline_exceeded` and leaves the
+/// cache with the rows of the binding only; the next request walks again.
+async fn a_walk_past_its_deadline_publishes_no_maps(
+    config: &fyrr_core::config::Config,
+    subject: &crate::auth::AuthenticatedSubject,
+) {
+    let reader = PreparedReader::open(&over_http(config)).await.unwrap();
+    let (cache, hooks) = (reader.admission_cache.clone(), reader.test_hooks.clone());
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    let dense: SearchInput =
+        serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap();
+    let service = crate::serve::start(reader).await.unwrap();
+    let call = || ToolCall::Search(Box::new(dense.clone()));
+    hooks.partition_walk.enabled.store(true, Ordering::SeqCst);
+    let within = std::time::Duration::from_secs(3);
+    let mut expired =
+        crate::serve::cache_test_enqueue_for(&service, call(), subject.clone(), within).await;
+    held_boundary(&hooks.partition_walk, &mut expired).await;
+    let reply = expired.await.unwrap();
+    assert_eq!(reply.is_error, Some(true));
+    assert_eq!(
+        reply.structured_content.unwrap()["code"],
+        "deadline_exceeded"
+    );
+    assert!(
+        cached(&cache, subject).maps.is_none(),
+        "a partial walk published maps"
+    );
+    let reply = cache_test_enqueue(&service, call(), subject.clone()).await;
+    let answer = reply.await.unwrap().structured_content.unwrap();
+    assert_eq!(answer["hits"].as_array().unwrap().len(), 10, "{answer}");
+    assert_eq!(answer["hits"][0]["root_id"], "0.txt");
+    let walked = cached(&cache, subject);
+    let maps = walked.maps.as_deref().unwrap();
+    assert!(
+        maps.iter().map(|map| map.admitted.len()).sum::<usize>() > 1,
+        "the walk has more than the partition it was held after"
+    );
+}
+
 fn served_memory(reader: &PreparedReader) -> (Arc<PreparationReservation>, MemoryPool) {
     (
         reader.preparation_reservation.clone(),
@@ -662,6 +704,7 @@ async fn authorization_cache_budget_on_storage() {
     .unwrap();
     no_claim_waits_for_a_dense_search(&config, &subjects[0]).await;
     maps_come_with_the_first_dense_search(&reader, &subjects[0]).await;
+    a_walk_past_its_deadline_publishes_no_maps(&config, &subjects[0]).await;
     cache.lock().unwrap().entries.clear();
     let service = crate::serve::start(reader).await.unwrap();
     filters(&service, &subjects[0]).await;
