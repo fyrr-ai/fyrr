@@ -873,6 +873,10 @@ test('connector folder metadata lists the Connectors group in order, wherever th
   const reordered = docsMeta([...navigation].reverse());
   assert.deepEqual(reordered.connectors, connectors);
   assert.deepEqual(new Set(reordered.root.pages), new Set(root.pages));
+  for (const file of ['connectors/../architecture.md', 'connectors/./notion.md', 'connectors//notion.md', 'guides/connectors/notion.md']) {
+    const escaped = navigation.map(([group, items]) => [group, group === 'Connectors' ? [...items, [file, 'Escaped', ''] as const] : items] as const);
+    assert.throws(() => docsMeta(escaped), new RegExp(`outside connectors/: ${file.replaceAll('.', '\\.')}`), file);
+  }
 });
 const measuredData = await readResults();
 const fingerprint = 'e'.repeat(64);
