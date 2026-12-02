@@ -445,8 +445,9 @@ fn leave_free(reader: &PreparedReader, bytes: u64) -> tokio::sync::OwnedSemaphor
 }
 
 /// Two queries of the built-in vector that its index answers claim no flat scan:
-/// they are admitted with 64 MiB of the pool free, where a flat scan of 1,024
-/// dimensions on every compute thread would not fit.
+/// they are admitted with 40 MiB of the pool free. Their batch claim is about
+/// 37.8 MiB, and any flat scan of 1,024 dimensions claims more than the rest:
+/// its top-k alone is 4.7 MiB, whatever the number of compute threads.
 #[tokio::test]
 #[ignore = "real publication of 3,000 rows with a vector index"]
 async fn an_index_search_batch_claims_no_flat_scan_on_storage() {
@@ -461,7 +462,7 @@ async fn an_index_search_batch_claims_no_flat_scan_on_storage() {
     let sub = json!({"vector": vector, "limit": 1});
     let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
     args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
-    let _held = leave_free(&reader, 64 << 20);
+    let _held = leave_free(&reader, 40 << 20);
     let answer = reader.search(&args).await.unwrap();
     assert!(!answer.hits.is_empty());
 }

@@ -141,7 +141,10 @@ impl PreparedReader {
         let batch = (FLAT_BATCH_BYTES / vector_bytes).clamp(least, most);
         let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus() as u64;
         let (rows, vectors) = match attribute.filter(|_| self.is_multi(attribute)) {
-            None => (batch, (1 + threads) * batch + 2 * RESCORED_ROWS),
+            None => {
+                let held = self.held_vectors(attribute.unwrap_or("vector"));
+                (batch, ((1 + threads) * batch + 2 * RESCORED_ROWS).min(held))
+            }
             Some(name) => {
                 let held = self.held_vectors(name);
                 match self.manifest.longest_lists.get(name).copied() {
@@ -159,8 +162,8 @@ impl PreparedReader {
         Ok((rows, vectors.saturating_mul(vector_bytes)))
     }
 
-    /// The most vectors of the multi-vector attribute `name` the table holds: as
-    /// many as its data files have room for.
+    /// The most vectors of the vector attribute `name` the table holds: a row
+    /// each, or of a multi-vector attribute as many as its data files have room for.
     fn held_vectors(&self, name: &str) -> u64 {
         let fragments = &self.dataset.manifest().fragments;
         let rows: u64 = fragments
