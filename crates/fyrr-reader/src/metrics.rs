@@ -314,8 +314,10 @@ mod tests {
         let scrape = || async { client.get(&url).send().await?.error_for_status() };
         scrape().await.unwrap();
         // EMFILE: the process is out of file descriptors.
-        fault.send(std::io::Error::from_raw_os_error(24)).unwrap();
+        // Start the clock before the fault: another worker may begin the pause
+        // before this one runs again, and a sleep never ends early.
         let began = std::time::Instant::now();
+        fault.send(std::io::Error::from_raw_os_error(24)).unwrap();
         scrape().await.unwrap();
         assert!(began.elapsed() >= ACCEPT_BACKOFF, "retried without a pause");
         task.abort();
