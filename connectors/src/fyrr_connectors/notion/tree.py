@@ -132,7 +132,10 @@ class Tree:
         order. A nested block list that is gone is left out; the page's own
         list, and any other failure, raises."""
         children: list[Ref] = []
-        seen = {page_id}
+        # A synced copy shows its original's blocks, with their IDs. The text
+        # of a block is given once; a block reached through a copy is visited
+        # again as this page's own, so the pages beneath it are still found.
+        rendered, owned = {page_id}, {page_id}
         levels = [(self._blocks(page_id), 0, True)]
         while levels:
             blocks, indent, own = levels[-1]
@@ -152,16 +155,19 @@ class Tree:
             if trashed(block):
                 continue
             block_id = ident(block.get("id"))
-            if block_id in seen:
+            if block_id in owned or (not own and block_id in rendered):
                 continue
-            seen.add(block_id)
+            if own:
+                owned.add(block_id)
+            render = block_id not in rendered
+            rendered.add(block_id)
             if kind in ("child_page", "child_database"):
                 # Its blocks are its own document, never this page's text.
                 if own:
                     children.append(Ref(kind.removeprefix("child_"), block_id))
                     self._parents.setdefault(block_id, ("pages", page_id))
                 continue
-            if text is not None:
+            if text is not None and render:
                 text.block(indent, block)
             if block.get("has_children") is True:
                 data = block.get(kind) if isinstance(kind, str) else None
@@ -171,7 +177,7 @@ class Tree:
                 owns = own and kind != "table" and not copy
                 # Without text to render, blocks that own no page add nothing:
                 # a listing does not read them.
-                if owns or text is not None:
+                if owns or (text is not None and render):
                     levels.append((self._blocks(block_id), indent + (kind in NESTING), owns))
         return children
 

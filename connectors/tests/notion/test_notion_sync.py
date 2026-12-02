@@ -237,3 +237,43 @@ def test_a_standalone_page_title_is_indexed_and_a_row_title_is_not_repeated(
     assert text(changes["same"]) == "Same"
     assert "bare" not in changes, "a page without text is not published"
     assert text(changes["task"]) == "Name: Row title\n---\nRow body."
+
+
+def _hidden_child(notion: FakeNotion, under: str) -> None:
+    """A page beneath block `under` of `plan` that search does not return: only
+    a walk through the blocks finds it."""
+    notion.page("kid", "plan", under=under, blocks=[block("paragraph", "Kid text.")])
+    notion.hidden.add(ident("kid"))
+
+
+def _original(*children: dict) -> dict:
+    return block("synced_block", "", *children, name="original")
+
+
+@pytest.mark.parametrize("copy_first", [True, False])
+def test_a_page_under_a_synced_original_is_found_wherever_its_copy_is(
+    notion: FakeNotion, index: Index, copy_first: bool
+) -> None:
+    toggle = block("toggle", "Details", block("paragraph", "Inside."), name="tg")
+    original = _original(
+        block("column_list", "", block("column", "", toggle, name="col"), name="cols")
+    )
+    copy = block("synced_block", synced_from="plan/original")
+    notion.page("plan", "root", blocks=[copy, original] if copy_first else [original, copy])
+    _hidden_child(notion, "tg")
+    seen = index.sync()
+    assert sorted(seen) == ["kid", "plan"]
+    # The copy and the original show the same blocks once.
+    assert text(seen["plan"]).count("Inside.") == 1
+    assert index.listing() == ["kid", "plan", "root"]
+
+
+@pytest.mark.parametrize("under", ["original", "col"])
+def test_a_page_under_a_synced_original_or_a_column_is_found(
+    notion: FakeNotion, index: Index, under: str
+) -> None:
+    columns = block("column_list", "", block("column", "", name="col"), name="cols")
+    notion.page("plan", "root", blocks=[_original(block("paragraph", "Shared.")), columns])
+    _hidden_child(notion, under)
+    assert sorted(index.sync()) == ["kid", "plan"]
+    assert index.listing() == ["kid", "plan", "root"]
