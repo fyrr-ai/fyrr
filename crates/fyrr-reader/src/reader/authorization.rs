@@ -49,27 +49,10 @@ impl PreparedReader {
         // selected, and the next request that takes rows builds the mask again.
         self.grant()?;
         let build_started = Instant::now();
-        let key = AuthorizationCacheKey {
-            namespace: self.config.namespace.name.clone(),
-            incarnation: self.manifest.incarnation.clone(),
-            subject: self.scope.http_key().cloned().unwrap_or(self.principal()?),
-            identity: self.head.identity.digest.clone(),
-            identity_generation: self.head.identity.generation,
-            policy: self.head.policy.digest.clone(),
-            policy_generation: self.head.policy.generation,
-            content: self.manifest.lance_version,
-        };
-        if let Some(entry) = self
-            .admission_cache
-            .lock()
-            .map_err(|_| AuthorizationUnavailable)?
-            .get(&key)
-            && (!self.preparation_reservation.warm() || self.maps_match(&entry.admission))
-        {
-            self.maps_enabled = self.preparation_reservation.warm();
-            self.fallback_probes = entry.admission.fallback_probes;
-            self.admission = entry.admission.clone();
-            self.rows_admitted = true;
+        let key = self.cache_key()?;
+        if let Some(admission) = self.cached(&key)? {
+            self.bind(admission);
+            self.settle_once().await;
             return Ok(());
         }
         let mut eligible = {
@@ -127,53 +110,160 @@ impl PreparedReader {
                 })
         })?;
         let eligible = RowAddrMask::from_allowed(eligible);
-        let mut maps = None;
-        if let Ok(found) = self.partition_admission(&eligible).await
-            && !found.is_empty()
-        {
-            maps = Some(found);
-        }
-        if maps.is_some() {
-            use lance::cache::DeepSizeOf;
-            let roots = self.vector_roots.get().map_or(0, |roots| {
-                roots.iter().map(|r| r.deep_size_of() as u64).sum()
-            });
-            if !self.preparation_reservation.settle(roots)? {
-                maps = None;
-                self.vector_roots = Arc::default();
-                self.generation_state = GenerationState::Cold;
-                self.admission_cache
-                    .lock()
-                    .map_err(|_| AuthorizationUnavailable)?
-                    .retain_content(u64::MAX);
-            }
-        }
-        self.maps_enabled = maps.is_some();
-        let admission = Arc::new(Admission {
-            eligible,
-            unindexed,
-            maps,
-            fallback_probes: self.fallback_probes,
-        });
-        self.admission = admission.clone();
-        self.rows_admitted = true;
+        self.keep(
+            key,
+            Admission {
+                eligible,
+                unindexed,
+                maps: None,
+                fallback_probes: self.fallback_probes,
+            },
+        )?;
+        self.settle_once().await;
         self.admission_build_us = micros(build_started.elapsed());
-        // The cache pays for the one shared admission. Workers that bind it
-        // hold the same allocation, so no per-worker copy exists to charge.
-        let incoming = key.memory_bound() + admission.memory_bound();
-        let mut cache = self
+        Ok(())
+    }
+
+    /// Builds the partition maps of the admission, for a request that is about
+    /// to probe the index of the built-in vector, unless this reader has them.
+    /// A walk that fails or is cancelled leaves none: Lance's own search under
+    /// the permission predicate answers, and the next such request walks again.
+    /// Two workers may walk for one grant at once; the later one's maps stay.
+    pub(super) async fn route(&mut self, telemetry: &mut Telemetry) -> Result<()> {
+        if !self.rows_admitted || self.maps_enabled || !self.preparation_reservation.warm() {
+            return Ok(());
+        }
+        let (stage, before) = (Instant::now(), self.mirror.counters());
+        let key = self.cache_key()?;
+        // Another worker may have walked for this grant meanwhile.
+        if let Some(admission) = self.cached(&key)?
+            && self.maps_match(&admission)
+        {
+            self.bind(admission);
+            return Ok(());
+        }
+        let admission = self.admission.clone();
+        let maps = self.partition_admission(&admission.eligible).await;
+        self.stage(telemetry, "admission", stage, before);
+        let Ok(maps) = maps else { return Ok(()) };
+        if maps.is_empty() {
+            return Ok(());
+        }
+        self.keep(
+            key,
+            Admission {
+                eligible: admission.eligible.clone(),
+                unindexed: admission.unindexed.clone(),
+                maps: Some(maps),
+                fallback_probes: self.fallback_probes,
+            },
+        )
+    }
+
+    /// What stdio builds before it serves: its one subject is known then, so
+    /// its walk is outside every request.
+    pub(crate) async fn prepare_admission(&mut self) -> Result<()> {
+        self.rebuild_admission().await?;
+        self.route(&mut Telemetry::default()).await
+    }
+
+    /// The first binding of a warm generation settles its reservation; a
+    /// failure leaves it unsettled, as a failed walk did, for the next one.
+    async fn settle_once(&mut self) {
+        if self.preparation_reservation.unsettled() {
+            let _ = self.settle_roots().await;
+        }
+    }
+
+    /// Opens the roots of the vector index and returns to the pool what the
+    /// reservation holds beyond them. Whether the generation is warm: roots
+    /// above their estimate leave it cold.
+    async fn settle_roots(&mut self) -> Result<bool> {
+        use lance::cache::DeepSizeOf;
+        if !self.preparation_reservation.warm() {
+            return Ok(false);
+        }
+        // The files are copied whole first: the roots are opened from them, and
+        // the walk reads every partition of every vector segment, which paged
+        // costs several small ranged requests per partition (tens of thousands
+        // at 3,000,000 rows); whole, one request a file. A file the mirror has
+        // no room for, or that does not match the manifest, is not kept and
+        // both read pages as before.
+        let _ = self
+            .mirror
+            .prewarm_if_room(
+                self.control_backend.clone(),
+                &PreparationReservation::vector_index_files(&self.manifest)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+        let roots = self.vector_roots.clone();
+        let roots = roots
+            .get_or_try_init(|| async {
+                let mut roots = Vec::new();
+                for metadata in self
+                    .indexes
+                    .iter()
+                    .filter(|i| i.name == Layout::VECTOR_INDEX)
+                {
+                    roots.push(
+                        self.dataset
+                            .open_vector_index("vector", &metadata.uuid, &NoOpMetricsCollector)
+                            .await
+                            .map_err(|_| PartitionMapUnavailable)?,
+                    );
+                }
+                Ok::<_, ReaderError>(roots)
+            })
+            .await?;
+        let bytes = roots.iter().map(|root| root.deep_size_of() as u64).sum();
+        let warm = self.preparation_reservation.settle(bytes)?;
+        if !warm {
+            self.vector_roots = Arc::default();
+            self.generation_state = GenerationState::Cold;
+        }
+        Ok(warm)
+    }
+
+    /// The cache key of the certified grant on the pinned publication.
+    fn cache_key(&self) -> Result<AuthorizationCacheKey> {
+        Ok(AuthorizationCacheKey {
+            namespace: self.config.namespace.name.clone(),
+            incarnation: self.manifest.incarnation.clone(),
+            subject: self.scope.http_key().cloned().unwrap_or(self.principal()?),
+            identity: self.head.identity.digest.clone(),
+            identity_generation: self.head.identity.generation,
+            policy: self.head.policy.digest.clone(),
+            policy_generation: self.head.policy.generation,
+            content: self.manifest.lance_version,
+        })
+    }
+
+    fn cached(&self, key: &AuthorizationCacheKey) -> Result<Option<Arc<Admission>>> {
+        Ok(self
             .admission_cache
             .lock()
-            .map_err(|_| AuthorizationUnavailable)?;
-        if let Some(claim) = cache.reserve(&key, incoming) {
-            cache.insert(
-                key,
-                CachedAdmission {
-                    _cache_claim: claim,
-                    admission,
-                },
-            );
-        }
+            .map_err(|_| AuthorizationUnavailable)?
+            .get(key)
+            .map(|entry| entry.admission.clone()))
+    }
+
+    fn bind(&mut self, admission: Arc<Admission>) {
+        self.maps_enabled = self.preparation_reservation.warm() && self.maps_match(&admission);
+        self.fallback_probes = self.fallback_probes.max(admission.fallback_probes);
+        self.admission = admission;
+        self.rows_admitted = true;
+    }
+
+    /// Gives a complete admission to the cache and binds the one it keeps.
+    fn keep(&mut self, key: AuthorizationCacheKey, admission: Admission) -> Result<()> {
+        let kept = self
+            .admission_cache
+            .lock()
+            .map_err(|_| AuthorizationUnavailable)?
+            .keep(key, Arc::new(admission));
+        self.bind(kept);
         Ok(())
     }
 
@@ -230,41 +320,14 @@ impl PreparedReader {
     }
 
     async fn partition_admission(&mut self, eligible: &RowAddrMask) -> Result<Vec<PartitionMap>> {
-        let indexes = &self.indexes;
+        let indexes = self.indexes.clone();
         let mut maps = Vec::new();
 
-        if !self.preparation_reservation.warm() {
+        if !self.settle_roots().await? {
             return Err(PreparationBudgetExhausted);
         }
-        // The walk below reads every partition of every vector segment. Paged,
-        // a merged index costs several small ranged requests per partition
-        // (tens of thousands at 3,000,000 rows); whole, one request a file.
-        // A file the mirror has no room for, or that does not match the
-        // manifest, is not kept and the walk reads pages as before.
-        let _ = self
-            .mirror
-            .prewarm_if_room(
-                self.control_backend.clone(),
-                &PreparationReservation::vector_index_files(&self.manifest)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
-            .await;
         let roots = self.vector_roots.clone();
-        let roots = roots
-            .get_or_try_init(|| async {
-                let mut roots = Vec::new();
-                for metadata in indexes.iter().filter(|i| i.name == Layout::VECTOR_INDEX) {
-                    roots.push(
-                        self.dataset
-                            .open_vector_index("vector", &metadata.uuid, &NoOpMetricsCollector)
-                            .await
-                            .map_err(|_| PartitionMapUnavailable)?,
-                    );
-                }
-                Ok::<_, ReaderError>(roots)
-            })
-            .await?;
+        let roots = roots.get().ok_or(PartitionMapUnavailable)?;
         for (metadata, index) in indexes
             .iter()
             .filter(|i| i.name == Layout::VECTOR_INDEX)
@@ -275,6 +338,8 @@ impl PreparedReader {
             // A partition is a few local reads, and an index of the size its rows ask for has
             // thousands of them in every segment: read them INDEX_OPEN_CONCURRENCY at a time.
             let index = &index;
+            #[cfg(test)]
+            let hooks = &self.test_hooks.clone();
             let counts: Vec<(u32, u64, bool)> = futures::stream::iter(0..index.total_partitions())
                 .map(|partition| async move {
                     let mut stream = index
@@ -302,6 +367,11 @@ impl PreparedReader {
                                 foreign |= eligible.selected(*id);
                             }
                         }
+                    }
+                    // Held after the first partition, while the others are not counted.
+                    #[cfg(test)]
+                    if partition == 0 {
+                        hooks.partition_walk.wait_once().await;
                     }
                     Ok::<_, ReaderError>((rows, indexed, foreign))
                 })

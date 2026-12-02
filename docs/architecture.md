@@ -118,9 +118,11 @@ them with a digest of each page, checked once per process before the page is
 served. A response whose size differs from the content manifest, or whose
 ETag differs from the first, fails that read and drops the kept pages.
 Version and transaction files are copied whole, and warming replaces pages
-with the complete file. Building the subject's partition map walks every
-partition of the vector index, so it first copies the files of the vector
-index whole, one request each instead of several per partition, when the
+with the complete file. The first request of a publication that reads rows
+opens the vector index, and the first search of an HTTP subject that probes it
+builds the subject's partition map (that of the stdio user is built when the
+reader opens a publication), which walks every partition of the index. The
+opening first copies the files of the vector index whole, one request each instead of several per partition, when the
 mirror has free room for them; it asks nothing for a file it has no room for,
 and reads pages as before; the room is reserved before the request, so two
 files that do not fit together are not both fetched. A copy whose size is not
@@ -156,7 +158,9 @@ Every `search`, `fetch`, `list_filters` and `aggregate` call passes three gates:
    the filter checks the readers in the current policy, not the stored rows.
    `aggregate`, `list_filters` and a listing (a `search` without a query)
    scan under this filter alone: they build neither the subject's set of rows
-   nor its partition map.
+   nor its partition map. Over HTTP, a `fetch`, a search without a dense lane,
+   of a named vector attribute or with `exact` builds the set of rows, and no
+   partition map.
 3. **Final check.** Before a result or error is returned, the reader checks
    the serving head again, as its latest version check read it. If the policy
    or identity it shows changed during the request, the

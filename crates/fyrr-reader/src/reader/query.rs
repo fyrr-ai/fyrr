@@ -186,6 +186,13 @@ impl PreparedReader {
         telemetry
             .stage_us
             .insert("embedding".into(), micros(start.elapsed()));
+        // A missing vector fails the dense lane unless it is fetched below.
+        if args.vector_attribute.is_none()
+            && args.exact != Some(true)
+            && (self.config.embedding.reader_live || vectors.vectors.iter().all(Result::is_ok))
+        {
+            self.route(&mut telemetry).await?;
+        }
         let fallback_needed = self.execution_slot.is_some()
             && self.config.embedding.reader_live
             && self.selected_rows().max_len().unwrap_or(0) != 0
@@ -421,6 +428,9 @@ impl PreparedReader {
                         micros(start.elapsed());
                 }
                 if let Ok(vector) = &vector {
+                    if sub.vector_attribute.is_none() {
+                        self.route(&mut telemetry).await?;
+                    }
                     dense = self
                         .dense_attribute(
                             sub.vector_attribute.as_deref(),

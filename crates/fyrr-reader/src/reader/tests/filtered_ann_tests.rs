@@ -19,6 +19,7 @@ async fn filtered_dense(
         .apply_filters(args.filter_tree().as_ref(), None)
         .await
         .unwrap();
+    reader.route(&mut telemetry).await.unwrap();
     // The fixture's query vector is its first document's vector.
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     if sources.is_empty() {

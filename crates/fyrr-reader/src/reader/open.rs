@@ -218,7 +218,7 @@ impl PreparedReader {
         };
         reader.authorization()?;
         if reader.config.reader.http.is_none() {
-            reader.rebuild_admission().await?;
+            reader.prepare_admission().await?;
         }
         // The dataset is opened by URI and version, which a namespace created
         // again in its place reuses: its rows are never served under the policy
@@ -495,7 +495,9 @@ impl PreparedReader {
                 response_claim: None,
                 execution_slot: None,
             };
-            if worker.config.reader.http.is_none() || worker.scope.principal().is_some() {
+            if worker.config.reader.http.is_none() {
+                worker.prepare_admission().await?;
+            } else if worker.scope.principal().is_some() {
                 worker.rebuild_admission().await?;
             }
             Ok(worker)
@@ -515,8 +517,8 @@ impl PreparedReader {
         if !self.preparation_reservation.warm() {
             return Ok(());
         }
-        // The first query of a subject reads the vector index files whole to
-        // build its partition maps, and waits for a fill already in flight.
+        // The first binding of a subject reads the vector index files whole to
+        // open its roots, and waits for a fill already in flight.
         // They are filled first, on their own, so that they do not share the
         // bandwidth with the rest of the generation's files.
         let vector = PreparationReservation::vector_index_files(&self.manifest)

@@ -59,6 +59,33 @@ fn authorization_cache_budget_oversized_leaves_allowance() {
         AUTHORIZATION_CACHE_MAX_BYTES
     );
 }
+/// A late binding has the maps of the worker that walked meanwhile.
+#[test]
+fn an_entry_without_maps_does_not_replace_one_with_them() {
+    let mut cache = AuthorizationCache::default();
+    let admission = |maps: Option<Vec<PartitionMap>>| {
+        Arc::new(Admission {
+            maps,
+            ..Admission::nothing()
+        })
+    };
+    let (rows, routed) = (admission(None), admission(Some(Vec::new())));
+    let kept = |cache: &mut AuthorizationCache| cache.get(&key("one")).unwrap().admission.clone();
+    assert!(Arc::ptr_eq(&cache.keep(key("one"), rows.clone()), &rows));
+    assert!(Arc::ptr_eq(
+        &cache.keep(key("one"), routed.clone()),
+        &routed
+    ));
+    assert!(Arc::ptr_eq(&kept(&mut cache), &routed));
+    assert!(Arc::ptr_eq(&cache.keep(key("one"), rows.clone()), &routed));
+    assert!(Arc::ptr_eq(&kept(&mut cache), &routed));
+    // The later walk of two stays, and another subject has its own entry.
+    let later = admission(Some(Vec::new()));
+    assert!(Arc::ptr_eq(&cache.keep(key("one"), later.clone()), &later));
+    assert!(Arc::ptr_eq(&kept(&mut cache), &later));
+    assert!(Arc::ptr_eq(&cache.keep(key("two"), rows.clone()), &rows));
+}
+
 /// Binds `count` subjects in turn, each charged `bytes` more than its smallest
 /// entry, and returns the subjects the cache holds and the bytes it accounts.
 fn fill(count: usize, bytes: usize) -> (usize, usize) {
@@ -167,6 +194,400 @@ fn cache_subjects(
         .collect()
 }
 
+fn cached(
+    cache: &std::sync::Mutex<AuthorizationCache>,
+    subject: &crate::auth::AuthenticatedSubject,
+) -> Arc<Admission> {
+    let cache = cache.lock().unwrap();
+    let mut entries = cache.entries.iter();
+    let entry = entries.find(|(key, _)| key.subject == subject.key);
+    entry.unwrap().1.admission.clone()
+}
+
+/// The partition maps of a subject come with its first dense search, not with
+/// its binding, and change neither its rows nor an answer.
+async fn maps_come_with_the_first_dense_search(
+    reader: &PreparedReader,
+    subject: &crate::auth::AuthenticatedSubject,
+) {
+    let cache = &reader.admission_cache;
+    // The fixture's first document.
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    let search = |body: serde_json::Value| -> SearchInput { serde_json::from_value(body).unwrap() };
+    let dense = search(serde_json::json!({"vector": vector, "limit": 10}));
+    let (mut first, mut second) = (
+        reader.worker().await.unwrap(),
+        reader.worker().await.unwrap(),
+    );
+    first.bind_subject(subject, true).await.unwrap();
+    let fetched = first
+        .fetch(
+            &serde_json::from_value(
+                serde_json::json!({"source_id": "allowed", "root_id": "0.txt"}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetched.documents.len(), 1);
+    let exact = search(serde_json::json!({"vector": vector, "limit": 10, "exact": true}));
+    first.search(&exact).await.unwrap();
+    // Two workers binding one subject share the cache's allocation: a hit
+    // copies nothing, and nothing a worker does can change another's mask.
+    second.bind_subject(subject, true).await.unwrap();
+    let rows = first.admission.clone();
+    assert!(Arc::ptr_eq(&rows, &second.admission));
+    assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
+    assert!(rows.maps.is_none() && !first.maps_enabled);
+
+    // A walk dropped after its first partition leaves no maps and the rows of
+    // the binding.
+    let walk = &reader.test_hooks.partition_walk;
+    walk.enabled.store(true, Ordering::SeqCst);
+    tokio::select! {
+        () = walk.entered.notified() => {},
+        result = first.search(&dense) => panic!("searched without a walk: {result:?}"),
+    }
+    assert!(Arc::ptr_eq(&rows, &first.admission) && !first.maps_enabled);
+    assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
+
+    // The next dense search walks, and shares what it found with a worker that
+    // was bound before it.
+    let after_fetch = first.search(&dense).await.unwrap();
+    assert!(first.maps_enabled && first.admission.maps.is_some());
+    assert_eq!(first.admission.eligible, rows.eligible);
+    assert_eq!(first.admission.unindexed, rows.unindexed);
+    assert!(Arc::ptr_eq(&first.admission, &cached(cache, subject)));
+    assert!(rows.maps.is_none(), "a bound admission never changes");
+    second.search(&dense).await.unwrap();
+    assert!(second.maps_enabled && Arc::ptr_eq(&first.admission, &second.admission));
+    assert_eq!(
+        cached(cache, subject).memory_bound(),
+        rows.memory_bound()
+            + first.admission.partition_bytes()
+            + first.admission.maps.as_ref().unwrap().len() * 128,
+        "the cache is charged for the maps"
+    );
+
+    // Without the fetch, and with the sub-query and recall lanes, the search
+    // is the routed one: it rescores more rows than Lance's own search reads.
+    let (routed, by_index) = {
+        let mut telemetry = Telemetry::default();
+        let (rows, by_index) = first
+            .dense_traced(&vector, DENSE_CANDIDATES, false, &mut telemetry)
+            .await
+            .unwrap();
+        assert!(telemetry.stage_us.contains_key("dense_sparse_read"));
+        assert_eq!(rows[0].root, "0.txt");
+        (telemetry.dense_candidates_fetched, by_index)
+    };
+    assert!(by_index && routed >= (DENSE_CANDIDATES * RESCORE_INITIAL) as u64);
+    assert_eq!(
+        after_fetch.metadata.telemetry.dense_candidates_fetched,
+        routed
+    );
+    let mut sub_queries = search(serde_json::json!({}));
+    sub_queries.members.sub_queries = Some(vec![
+        serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap(),
+    ]);
+    for lane in [&dense, &sub_queries] {
+        cache.lock().unwrap().entries.clear();
+        let mut worker = reader.worker().await.unwrap();
+        worker.bind_subject(subject, true).await.unwrap();
+        assert!(!worker.maps_enabled);
+        let answer = worker.search(lane).await.unwrap();
+        assert!(worker.maps_enabled);
+        assert_eq!(answer.metadata.telemetry.dense_candidates_fetched, routed);
+        let found = |hits: &[fyrr_core::mcp::SearchHit]| -> Vec<(String, f64)> {
+            hits.iter()
+                .map(|hit| (hit.root_id.clone(), hit.score))
+                .collect()
+        };
+        assert_eq!(found(&answer.hits), found(&after_fetch.hits));
+    }
+    // A binding that ends after the walk of another worker keeps its maps.
+    cache.lock().unwrap().entries.clear();
+    let (mut slow, mut quick) = (
+        reader.worker().await.unwrap(),
+        reader.worker().await.unwrap(),
+    );
+    let scan = &reader.test_hooks.admission_scan;
+    scan.enabled.store(true, Ordering::SeqCst);
+    let mut build = Box::pin(slow.bind_subject(subject, true));
+    tokio::select! {
+        () = scan.entered.notified() => {},
+        result = &mut build => panic!("bound before it was held: {result:?}"),
+    }
+    quick.bind_subject(subject, true).await.unwrap();
+    quick.search(&dense).await.unwrap();
+    scan.release.add_permits(1);
+    build.await.unwrap();
+    assert!(Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
+    assert!(slow.maps_enabled && Arc::ptr_eq(&slow.admission, &quick.admission));
+    // An entry does not lower the probes of the fallback search.
+    quick.fallback_probes = 4096;
+    quick.bind_subject(subject, true).await.unwrap();
+    assert_eq!(quick.fallback_probes, 4096);
+
+    cache.lock().unwrap().entries.clear();
+    let mut worker = reader.worker().await.unwrap();
+    worker.bind_subject(subject, true).await.unwrap();
+    let recall = serde_json::from_value(serde_json::json!({"count": 1})).unwrap();
+    assert!(worker.recall(&recall, None).await.unwrap().approximate);
+    assert!(worker.maps_enabled);
+}
+
+fn over_http(config: &fyrr_core::config::Config) -> fyrr_core::config::Config {
+    let mut config = config.clone();
+    config.reader.http = Some(
+        serde_json::from_value(serde_json::json!({
+            "listen": "127.0.0.1:0", "public_url": "http://127.0.0.1:1/mcp"
+        }))
+        .unwrap(),
+    );
+    config
+}
+/// A request whose deadline passes after the walk counted its first partition,
+/// with others still to count, answers `deadline_exceeded` and leaves the
+/// cache with the rows of the binding only; the next request walks again.
+async fn a_walk_past_its_deadline_publishes_no_maps(
+    config: &fyrr_core::config::Config,
+    subject: &crate::auth::AuthenticatedSubject,
+) {
+    let reader = PreparedReader::open(&over_http(config)).await.unwrap();
+    let (cache, hooks) = (reader.admission_cache.clone(), reader.test_hooks.clone());
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    let dense: SearchInput =
+        serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap();
+    let service = crate::serve::start(reader).await.unwrap();
+    let call = || ToolCall::Search(Box::new(dense.clone()));
+    hooks.partition_walk.enabled.store(true, Ordering::SeqCst);
+    // The binding, the roots and the first partition come first; a short
+    // deadline would expire before the gate on a loaded host.
+    let within = std::time::Duration::from_secs(20);
+    let mut expired =
+        crate::serve::cache_test_enqueue_for(&service, call(), subject.clone(), within).await;
+    held_boundary(&hooks.partition_walk, &mut expired).await;
+    let reply = expired.await.unwrap();
+    assert_eq!(reply.is_error, Some(true));
+    assert_eq!(
+        reply.structured_content.unwrap()["code"],
+        "deadline_exceeded"
+    );
+    assert!(
+        cached(&cache, subject).maps.is_none(),
+        "a partial walk published maps"
+    );
+    let reply = cache_test_enqueue(&service, call(), subject.clone()).await;
+    let answer = reply.await.unwrap().structured_content.unwrap();
+    assert_eq!(answer["hits"].as_array().unwrap().len(), 10, "{answer}");
+    assert_eq!(answer["hits"][0]["root_id"], "0.txt");
+    let walked = cached(&cache, subject);
+    let maps = walked.maps.as_deref().unwrap();
+    assert!(
+        maps.iter().map(|map| map.admitted.len()).sum::<usize>() > 1,
+        "the walk has more than the partition it was held after"
+    );
+}
+
+fn served_memory(reader: &PreparedReader) -> (Arc<PreparationReservation>, MemoryPool) {
+    (
+        reader.preparation_reservation.clone(),
+        reader.preparation_budget.clone(),
+    )
+}
+
+/// The claim for opening the vector index goes back to the pool when the index
+/// files are warm, and before a request that probes the index claims memory:
+/// both find the room that they found when a binding walked the index.
+async fn no_claim_waits_for_a_dense_search(
+    config: &fyrr_core::config::Config,
+    subject: &crate::auth::AuthenticatedSubject,
+) {
+    let mut config = over_http(config);
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    let dense: SearchInput =
+        serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap();
+    // Eight sub-queries by vector, or by text without a live embedding.
+    let batch = |text: bool| {
+        let sub = if text {
+            serde_json::json!({"query": "fixture", "limit": 1})
+        } else {
+            serde_json::json!({"vector": vector, "limit": 1})
+        };
+        let mut batch: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+        batch.members.sub_queries = Some(vec![serde_json::from_value(sub).unwrap(); 8]);
+        batch
+    };
+    let indices = std::path::Path::new(config.storage.uri.strip_prefix("file://").unwrap())
+        .join("namespaces")
+        .join(&config.namespace.name)
+        .join("dataset.lance/_indices");
+    // What a generation holds after a dense search, and what the batch claims.
+    let (mut measured, mut files, mut manifest) = (Vec::new(), Vec::new(), None);
+    for text in [false, true] {
+        config.embedding.reader_live = !text;
+        let reader = PreparedReader::open(&config).await.unwrap();
+        let mut worker = reader.worker().await.unwrap();
+        worker.bind_subject(subject, true).await.unwrap();
+        worker.search(&dense).await.unwrap();
+        let settled = reader.preparation_reservation.bytes();
+        worker.search(&batch(text)).await.unwrap();
+        let claimed = worker.response_claim.take().unwrap().num_permits();
+        assert!(settled < reader.preparation_reservation.warm_bytes());
+        measured.push((
+            settled,
+            claimed,
+            reader.preparation_reservation.warm_bytes(),
+        ));
+        files = PreparationReservation::vector_index_files(&reader.manifest)
+            .map(|file| indices.join(file.path.split('/').nth(1).unwrap()))
+            .collect();
+        files.dedup();
+        manifest = Some(reader.manifest.clone());
+    }
+    let manifest = manifest.unwrap();
+    let pages = |bytes: u64| usize::try_from(bytes / crate::generation::PAGE_BYTES).unwrap();
+    let vector_bytes: u64 = PreparationReservation::vector_index_files(&manifest)
+        .map(|file| file.size_bytes)
+        .sum();
+
+    // The first request of a reader is a batch and the pool has its claim left:
+    // it is answered, whether the batch probes the index or is text alone,
+    // while the warming waits, after an outage it failed in, and with a mirror
+    // that has no room for the index files or has none at all.
+    let room = config.reader.mirror_max_bytes;
+    for (case, (mirror, warming, outage, text)) in [
+        (room, false, false, false),
+        (room, false, true, false),
+        (room, false, false, true),
+        (room, true, true, true),
+        (0, true, false, true),
+        (vector_bytes + 1, true, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut config = config.clone();
+        config.reader.mirror_path = config
+            .reader
+            .mirror_path
+            .map(|path| format!("{path}-cold-{case}"));
+        config.reader.mirror_max_bytes = mirror;
+        config.embedding.reader_live = !text;
+        let hide = |back: bool| {
+            for path in &files {
+                let hidden = path.with_extension("hidden");
+                let (from, to) = if back {
+                    (&hidden, path)
+                } else {
+                    (path, &hidden)
+                };
+                std::fs::rename(from, to).unwrap();
+            }
+        };
+        if outage {
+            hide(false);
+        }
+        let mut reader = PreparedReader::open(&config).await.unwrap();
+        // The files of a full mirror are those that opening read.
+        if warming {
+            let expected = if outage {
+                StorageUnavailable
+            } else {
+                MirrorCapacityExhausted
+            };
+            assert_eq!(reader.prewarm_files().await, Err(expected), "case {case}");
+        }
+        let hooks = reader.test_hooks.clone();
+        hooks.cache_warming.enabled.store(true, Ordering::SeqCst);
+        let (reservation, pool) = served_memory(&reader);
+        let service = crate::serve::start(reader).await;
+        if outage {
+            hide(true);
+        }
+        let service = service.unwrap();
+        let (settled, claimed, _) = measured[usize::from(text)];
+        let unsettled = pages(reservation.bytes() - settled);
+        assert_ne!(unsettled, 0, "case {case}");
+        let held = pool.permits.available_permits() + unsettled - claimed;
+        let held = pool
+            .permits
+            .clone()
+            .try_acquire_many_owned(u32::try_from(held).unwrap())
+            .unwrap();
+        for _ in 0..3 {
+            let call = ToolCall::Search(Box::new(batch(text)));
+            let reply = cache_test_enqueue(&service, call, subject.clone()).await;
+            let reply = reply.await.unwrap();
+            assert_ne!(
+                reply.is_error,
+                Some(true),
+                "case {case}: {:?}",
+                reply.structured_content
+            );
+        }
+        assert_eq!(reservation.bytes(), settled);
+        drop((held, service));
+    }
+
+    config.embedding.reader_live = true;
+    let (settled, _, warm) = measured[0];
+    let native = PreparationReservation::cache_bytes(&manifest);
+    // Without room in the mirror a fetch settles, with no need for the memory.
+    let fetch = serde_json::json!({"source_id": "allowed", "root_id": "0.txt"});
+    for mirror in [0, vector_bytes + 1] {
+        let mut config = config.clone();
+        config.reader.mirror_path = config
+            .reader
+            .mirror_path
+            .map(|path| format!("{path}-no-room-{mirror}"));
+        config.reader.mirror_max_bytes = mirror;
+        let reader = PreparedReader::open(&config).await.unwrap();
+        let hooks = reader.test_hooks.clone();
+        hooks.cache_warming.enabled.store(true, Ordering::SeqCst);
+        let (reservation, _) = served_memory(&reader);
+        let service = crate::serve::start(reader).await.unwrap();
+        assert_ne!(reservation.bytes(), settled);
+        let call = ToolCall::Fetch(serde_json::from_value(fetch.clone()).unwrap());
+        let reply = cache_test_enqueue(&service, call, subject.clone()).await;
+        assert_ne!(reply.await.unwrap().is_error, Some(true));
+        assert_eq!(reservation.bytes(), settled, "mirror of {mirror} bytes");
+    }
+    // One namespace answered a fetch and has warmed, a second is idle: a third
+    // is funded in full where the first alone has settled.
+    let reader = PreparedReader::open(&config).await.unwrap();
+    let (first, pool) = served_memory(&reader);
+    let directory = PreparedReader::mirror_dataset_directory(&config).unwrap();
+    let service = crate::serve::start(reader).await.unwrap();
+    let call = ToolCall::Fetch(serde_json::from_value(fetch).unwrap());
+    let reply = cache_test_enqueue(&service, call, subject.clone()).await;
+    assert_ne!(reply.await.unwrap().is_error, Some(true));
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    while first.bytes() != settled {
+        assert!(Instant::now() < deadline, "warming settled nothing");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let open = || async {
+        PreparedReader::open_in(&config, pool.clone(), 1024 * 1024, Some(directory.clone()))
+            .await
+            .unwrap()
+    };
+    let second = open().await;
+    let warming = second.test_hooks.clone();
+    warming.cache_warming.enabled.store(true, Ordering::SeqCst);
+    let _second = crate::serve::start(second).await.unwrap();
+    let third = pages(PreparationReservation::minimum_bytes(0, warm, native));
+    let _held = pool
+        .permits
+        .clone()
+        .try_acquire_many_owned(u32::try_from(pool.permits.available_permits() - third).unwrap())
+        .unwrap();
+    let state = open().await.readiness_state();
+    assert_ne!(state.state, GenerationState::Cold);
+    assert!(!state.cache_degraded);
+}
+
 struct CachePressure {
     budget: Arc<tokio::sync::Semaphore>,
     pressure: tokio::sync::OwnedSemaphorePermit,
@@ -252,7 +673,11 @@ async fn authorization_cache_budget_on_storage() {
     // The first worker builds the stdio subject's admission into the cache
     // (`open` leaves it empty); the next ones bind the cached one.
     {
-        let _builds_admission = reader.worker().await.unwrap();
+        // The stdio subject's maps are ready before any request, in the opened
+        // reader and in its workers.
+        assert!(reader.maps_enabled && reader.admission.maps.is_some());
+        let builds_admission = reader.worker().await.unwrap();
+        assert!(builds_admission.maps_enabled);
         let before = reader.mirror.totals();
         let (first, second) = (
             reader.worker().await.unwrap(),
@@ -279,28 +704,10 @@ async fn authorization_cache_budget_on_storage() {
         "exclude":[{"source_id":"allowed", "root_id":"cache-next.txt"}],
     }))
     .unwrap();
-    // Two workers binding one subject share the cache's allocation: a hit
-    // copies nothing, and nothing a worker does can change another's mask.
-    {
-        let (mut first, mut second) = (
-            reader.worker().await.unwrap(),
-            reader.worker().await.unwrap(),
-        );
-        first.bind_subject(&subjects[0], true).await.unwrap();
-        second.bind_subject(&subjects[0], true).await.unwrap();
-        assert!(Arc::ptr_eq(&first.admission, &second.admission));
-        let cached = cache
-            .lock()
-            .unwrap()
-            .entries
-            .iter()
-            .find(|(key, _)| key.subject == subjects[0].key)
-            .map(|(_, entry)| entry.admission.clone())
-            .unwrap();
-        assert!(Arc::ptr_eq(&cached, &first.admission));
-        assert!(first.maps_enabled && first.admission.maps.is_some());
-        cache.lock().unwrap().entries.clear();
-    }
+    no_claim_waits_for_a_dense_search(&config, &subjects[0]).await;
+    maps_come_with_the_first_dense_search(&reader, &subjects[0]).await;
+    a_walk_past_its_deadline_publishes_no_maps(&config, &subjects[0]).await;
+    cache.lock().unwrap().entries.clear();
     let service = crate::serve::start(reader).await.unwrap();
     filters(&service, &subjects[0]).await;
     assert!(
@@ -421,6 +828,7 @@ async fn authorization_cache_budget_on_storage() {
         .authorization_output
         .enabled
         .store(true, Ordering::SeqCst);
+    cache.lock().unwrap().entries.clear();
     let mut revoked = cache_test_enqueue(
         &service,
         ToolCall::Search(Box::new(args)),
@@ -428,6 +836,10 @@ async fn authorization_cache_budget_on_storage() {
     )
     .await;
     held_boundary(&hooks.authorization_output, &mut revoked).await;
+    assert!(
+        cached(&cache, &subjects[0]).maps.is_some(),
+        "the request held at its output walked the vector index"
+    );
     hooks.hydration.enabled.store(true, Ordering::SeqCst);
     let listing = serde_json::from_value(serde_json::json!({"order":"updated_at"})).unwrap();
     let mut listed = cache_test_enqueue(
@@ -535,9 +947,6 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     assert_eq!(new.manifest.lance_version, old.manifest.lance_version);
     assert_eq!(new.head.identity, old.head.identity);
     assert_eq!(new.head.policy, old.head.policy);
-    // Roots above their estimate leave a generation cold. Only a warm one
-    // compares the vector segments of a cached mask with its own.
-    assert!(!new.preparation_reservation.settle(u64::MAX).unwrap());
 
     hooks.admission_scan.release.add_permits(1);
     build.await.unwrap();
