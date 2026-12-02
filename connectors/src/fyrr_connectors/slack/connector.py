@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import time
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left, bisect_right, insort
 from dataclasses import replace
 
 from .._http import MAX_ENTRIES
@@ -66,17 +66,29 @@ class Slack(Connector[Settings, Scope]):
                 self.known.update(page)
                 if len(self.known) > MAX_ENTRIES:
                     raise ValueError("slack_revision_view_limit")
-        self.known_ids = {
-            parts[0] for key in self.known if (parts := decode(key, self.settings.workspace_id))
-        } | set(self.state.channels)
+        # One pass over the published roots: the channels that have one, and for
+        # a channel the cursor lacks, its newest window stamps, the most a seed
+        # takes. The identity read below is of this workspace.
+        seeds_max = 8
+        live: set[str] = set()
+        windows: dict[str, list[int]] = {}
+        for key in self.known:
+            if parts := decode(key, self.settings.workspace_id):
+                live.add(parts[0])
+                if parts[1] == "window" and parts[0] not in self.state.channels:
+                    newest = windows.setdefault(parts[0], [])
+                    if parts[2] not in newest and (len(newest) < seeds_max or parts[2] > newest[0]):
+                        insort(newest, parts[2])
+                        del newest[:-seeds_max]
+        self.known_ids = live | set(self.state.channels)
         self.client = Client(self.settings.api_endpoint, self.settings.token.reveal())
         self.identity = Identity.read(self.client, self.settings)
         self.channels, self.gone = catalog(self.client, self.scope, self.known_ids)
-        allocation = min(8, 64 // max(1, len(self.channels)))
+        allocation = min(seeds_max, 64 // max(1, len(self.channels)))
         for channel in self.channels.values():
             if channel.id not in self.state.channels:
                 seeds = []
-                for stamp in self._refs(channel, "window")[-allocation:]:
+                for stamp in windows.get(channel.id, [])[-allocation:]:
                     revision = self.known[
                         root(self.identity.workspace, channel.id, "window", stamp)
                     ]
@@ -88,13 +100,7 @@ class Slack(Connector[Settings, Scope]):
         self.state.channels = {
             key: value
             for key, value in self.state.channels.items()
-            if key in self.channels
-            and key
-            in {
-                parts[0]
-                for root_id in self.known
-                if (parts := decode(root_id, self.identity.workspace))
-            }
+            if key in self.channels and key in live
         }
         self.migrations = {}
         self.names = {}
