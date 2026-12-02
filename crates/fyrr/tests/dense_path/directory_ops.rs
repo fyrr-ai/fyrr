@@ -399,13 +399,33 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .request(Method::GET, "/scim/v2/Users", Value::Null, None, 200)
         .await;
     let resources = all["Resources"].as_array().unwrap();
-    assert_eq!(listed["Resources"], json!([resources[0]]));
+    // Lists are in ID order: the full list and its first page, whatever order
+    // the resources were created in.
+    let mut ids = [u["id"].as_str().unwrap(), other["id"].as_str().unwrap()];
+    ids.sort_unstable();
+    let listed_ids: Vec<_> = resources
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, ids);
+    assert_eq!(listed["Resources"][0]["id"], ids[0]);
+    assert_eq!(listed["Resources"].as_array().unwrap().len(), 1);
     let listed_other = resources.iter().find(|r| r["id"] == other["id"]).unwrap();
     assert_eq!(*listed_other, other);
+    // A point read carries the version of the last write as its ETag header.
     let point = service
-        .request(Method::GET, &path(&other, true), Value::Null, None, 200)
-        .await;
-    assert_eq!(point, other);
+        .client
+        .get(format!("{}{}", service.endpoint, path(&other, true)))
+        .bearer_auth(SCIM_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(point.status().as_u16(), 200);
+    assert_eq!(
+        point.headers().get("ETag").and_then(|v| v.to_str().ok()),
+        Some(version(&other))
+    );
+    assert_eq!(point.json::<Value>().await.unwrap(), other);
     let filtered = service
         .request(
             Method::GET,
