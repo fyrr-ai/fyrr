@@ -143,8 +143,10 @@ read nothing from object storage.
   hold. A prewarmed namespace holds its place no
   longer than any other that is idle, and can be closed before its first query.
 - **Idle.** A namespace with a prewarm in progress keeps checking its version and goes on
-  until it is warm, its warming fails or 15 minutes have passed since the request. Then
-  it makes no request until the next one, as any idle namespace.
+  until it is warm or its warming fails. The prewarm stops waiting 15 minutes after the
+  request, but an open or a warming that has started then goes on to its end, as when a
+  client of a query disconnects; after that the namespace makes no request until the next
+  one, as any idle namespace.
 - **Changes.** A version published meanwhile is warmed instead of the one before. A
   namespace created in place of a deleted one is opened and warmed like any open one; the
   prewarm returns no row, and every later request is authorized by itself.
