@@ -42,12 +42,16 @@ fn texted(out: &SearchOutput) -> usize {
 
 #[test]
 fn wire_size_accounting_matches_serde_with_escaped_text_and_counters() {
+    // Quotes, backslashes, control characters (escaped as `\n` or `\u0001`)
+    // and multibyte text, which the text copy escapes a second time.
+    let escaped = "\"\\\n\t\u{1}\u{1f}\u{7f}😃é\u{2028}";
     for count in [0, 1, 2, 9, 10, 20] {
         let mut out = output(&[count, count], count);
         for hit in &mut out.hits {
             if let Some(excerpt) = &mut hit.excerpt {
-                excerpt.text = "\"\\\n😃é".repeat(7);
+                excerpt.text = escaped.repeat(7);
             }
+            hit.title = Some(escaped.into());
         }
         for dropped in [0, 9, 10, 99, 100, u32::MAX] {
             out.truncated = Some(Truncation {
@@ -61,7 +65,37 @@ fn wire_size_accounting_matches_serde_with_escaped_text_and_counters() {
                 response_len(&out).unwrap()
             );
         }
+        // At, one below and one above the budget: the trimmed answer fits,
+        // keeps the order of what it holds, and one that fits is untouched.
+        out.truncated = None;
+        out.metadata.omitted_bytes = 0;
+        let size = response_len(&out).unwrap();
+        for max in [size - 1, size, size + 1] {
+            let mut cut = out.clone();
+            let fitted = fit_response(&mut cut, max);
+            if fitted == Err(ReaderError::Busy) {
+                assert!(out.hits.is_empty() && max < size, "{count} {max}");
+                continue;
+            }
+            fitted.unwrap();
+            assert!(response_len(&cut).unwrap() <= max, "{count} {max}");
+            if max >= size {
+                assert_eq!(cut, out);
+            }
+            let positions: Vec<_> = cut
+                .hits
+                .iter()
+                .map(|hit| out.hits.iter().position(|h| h.root_id == hit.root_id))
+                .collect();
+            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        }
     }
+    // A hit's text copy is counted, not serialized into a second buffer.
+    let hit = &output(&[1], 1).hits[0];
+    BUDGET_SERIALIZED_BYTES.with(|count| count.set(0));
+    hit_wire_len(hit).unwrap();
+    let buffered = BUDGET_SERIALIZED_BYTES.with(|count| count.get());
+    assert_eq!(buffered, serde_json::to_vec(hit).unwrap().len());
 }
 
 #[test]
