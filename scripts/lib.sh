@@ -23,10 +23,11 @@ worktree_image_tag() { printf 'wt-%s\n' "$(printf '%s' "$ROOT" | sha256sum | cut
 # command "$@" writes to stdout. Fails when the command, the archive listing or
 # the match fails, so success with no output means a complete listing with no
 # Python in it.
+# The listing streams through pipes, never a temporary file, and the input is
+# drained after the end-of-archive marker so record padding cannot kill the
+# producer with SIGPIPE.
 archive_python_files() {
-  local listing
-  listing="$("$@" | tar -t)" || return 1
-  grep -E '(^|/)(libpython[^/]*|python3[^/]*)$' <<<"$listing" || (($? == 1))
+  "$@" | { tar -t && cat >/dev/null; } | { grep -E '(^|/)(libpython[^/]*|python3[^/]*)$' || (($? == 1)); }
 }
 
 log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
