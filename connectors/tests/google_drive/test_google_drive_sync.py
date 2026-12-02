@@ -3,10 +3,11 @@
 from pathlib import Path
 
 import pytest
-from conftest import ALICE, BOB, SETTINGS, Index, pptx, xlsx
+from conftest import ALICE, BOB, LIMITS, SETTINGS, Index, pptx, xlsx
 from fake_drive import FOLDER, SHEET, SLIDES, FakeDrive
 
 from fyrr_connectors import testkit
+from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.google_drive.client import ApiError
 
 GOLDEN = Path(__file__).parent / "golden"
@@ -280,3 +281,33 @@ def test_a_name_that_pushes_a_file_over_the_limit_quarantines_it(
     seen = index.sync()
     assert seen["doc-fits"]["sections"][0]["text"] == "t" * 7 + "\n\n" + "b" * 11
     assert seen["doc-over"]["sections"] == [{"text": "\0"}]
+
+
+def test_a_batch_counts_the_readers_of_its_documents_against_the_limit(
+    drive: FakeDrive, index: Index
+) -> None:
+    """Two tiny documents with a thousand long readers each: a batch of both is
+    refused at one byte under its size, and taken whole at its size."""
+    index.readers = [f"grp:{n:04}" + "r" * 590 for n in range(1000)]
+    drive.put("doc-a", b"A.", owner=ALICE)
+    drive.put("doc-b", b"B.", owner=ALICE)
+
+    def batches(max_bytes: int) -> list[tuple[list[str], int]]:
+        index.limits = {**LIMITS, "max_bytes": max_bytes}
+        return [
+            (
+                [change["root_id"] for change in rows_to_json(batch.changes)],
+                batch.changes.get_total_buffer_size(),
+            )
+            for batch in index.run(permissions="fixed")
+            if batch.changes.num_rows
+        ]
+
+    together = batches(1 << 30)
+    assert [roots for roots, _ in together] == [["doc-a", "doc-b"]]
+    size = together[0][1]
+    assert size > 1 << 20
+    split = batches(size - 1)
+    assert [roots for roots, _ in split] == [["doc-a"], ["doc-b"]]
+    assert all(bytes_ <= size - 1 for _, bytes_ in split)
+    assert [roots for roots, _ in batches(size)] == [["doc-a", "doc-b"]]

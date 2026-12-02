@@ -14,12 +14,21 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial, wraps
 from typing import Any
 from urllib.parse import quote
 
-from ..arrow import Delete, Metadata, Section, Upsert, document_changes
+from ..arrow import (
+    Delete,
+    Metadata,
+    Section,
+    Upsert,
+    batch_bytes,
+    batch_weight,
+    document_changes,
+)
 from ..connector import (
     Connector,
     ContainerGrant,
@@ -300,14 +309,31 @@ class GoogleDrive(Connector[Settings, Scope]):
             for files, step in pages(self._client, feed, state, self._mime_types):
                 for candidates in self._candidates(feed, files):
                     for change in self._changes(feed, candidates, pending):
-                        sections = change.sections if isinstance(change, Upsert) else ()
-                        weight = 4096 + sum(len(section.text.encode()) for section in sections)
+                        encoded = document_changes([change])
+                        if encoded.get_total_buffer_size() > limits.max_bytes and isinstance(
+                            change, Upsert
+                        ):
+                            change = replace(change, sections=QUARANTINE)
+                            encoded = document_changes([change])
+                        if encoded.get_total_buffer_size() > limits.max_bytes:
+                            raise ValueError("google_drive_batch_limit")
+                        # The sum of the pending changes' `batch_weight`s bounds
+                        # the batch's bytes, readers and metadata included.
+                        weight = batch_weight(encoded)
+                        previous = pending.get(change.root_id)
+                        old_weight = batch_weight(document_changes([previous])) if previous else 0
+                        candidate = {**pending, change.root_id: change}
+                        bound = size - old_weight + weight
                         if pending and (
-                            len(pending) >= limits.max_rows or size + weight > limits.max_bytes // 2
+                            (previous is None and len(pending) >= limits.max_rows)
+                            or batch_bytes(candidate.values(), bound, limits.max_bytes)
+                            > limits.max_bytes
                         ):
                             yield flush()
+                            old_weight = 0
+                        # A later change of a file replaces an earlier one of this batch.
                         pending[change.root_id] = change
-                        size += weight
+                        size += weight - old_weight
                 step()
                 durable = state.encode()
         if pending or durable != sent:
