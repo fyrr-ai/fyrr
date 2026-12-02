@@ -8,21 +8,48 @@ class ADFError(ValueError):
 
 def link(value):
     if isinstance(value, str) and value.lower().startswith(("http://", "https://")):
-        return text(value)
+        return string(value)
     return None
+
+
+def string(value):
+    """A plain string of a node: anything else is invalid."""
+    if not isinstance(value, str) or "\0" in value:
+        raise ADFError()
+    try:
+        value.encode()
+    except UnicodeError:
+        raise ADFError() from None
+    return value
+
+
+def attrs(node):
+    """A node's or mark's attributes: an object, or none."""
+    value = node.get("attrs")
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ADFError()
+    return value
+
+
+def marks(node):
+    """A text node's marks: a list of objects, each with a string type."""
+    value = node.get("marks")
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(
+        isinstance(mark, dict) and isinstance(mark.get("type"), str) for mark in value
+    ):
+        raise ADFError()
+    return value
 
 
 def text(value):
     if value is None:
         return ""
     if isinstance(value, str):
-        if "\0" in value:
-            raise ADFError()
-        try:
-            value.encode()
-        except UnicodeError:
-            raise ADFError() from None
-        return value
+        return string(value)
     if not isinstance(value, dict) or value.get("type") != "doc" or value.get("version") != 1:
         raise ADFError()
     stack = [(value, 0)]
@@ -45,22 +72,19 @@ def text(value):
             continue
         if kind in ("inlineCard", "blockCard", "embedCard"):
             # A smart link is a pasted URL; one without a plain web URL stays dropped.
-            url = link(node.get("attrs", {}).get("url")) or ""
+            url = link(attrs(node).get("url")) or ""
             # Block and embed cards stand between paragraphs.
             out.append(url if kind == "inlineCard" or not url else url + "\n")
         elif kind == "text":
-            body = text(node.get("text"))
-            for mark in node.get("marks", ()):
-                href = mark.get("type") == "link" and link(mark.get("attrs", {}).get("href"))
+            body = string(node.get("text"))
+            for mark in marks(node):
+                href = mark["type"] == "link" and link(attrs(mark).get("href"))
                 if href:
                     body = body if body == href else f"{body} ({href})"
                     break
             out.append(body)
         elif kind == "mention":
-            attrs = node.get("attrs", {})
-            if not isinstance(attrs, dict):
-                raise ADFError()
-            out.append("@" + text(attrs.get("text") or "user"))
+            out.append("@" + string(attrs(node).get("text") or "user"))
         elif kind == "hardBreak" or kind == "_end":
             out.append("\n")
         else:
