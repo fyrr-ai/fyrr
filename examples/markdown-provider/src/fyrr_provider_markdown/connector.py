@@ -5,6 +5,8 @@ cursor after a batch is the last file's `mtime_ns:path`, so a later sync
 resumes after it. A file without text (empty or headings only) is sent as a
 delete. Removed files are not seen by content syncs; the full-ID listing
 (reconcile) lists every file in scope and is complete, so fyrr derives them.
+A file whose path is not a valid root ID (surrounding whitespace, control
+characters, over 512 bytes) is skipped by both, as it was never stored.
 Unavailable roots, directory symlinks and enumeration failures refuse the read.
 """
 
@@ -22,6 +24,7 @@ from fyrr_connectors import (
     ConfigModel,
     Connector,
     ContentBatch,
+    ContractViolation,
     Delete,
     ListingBatch,
     Location,
@@ -31,6 +34,7 @@ from fyrr_connectors import (
     document_changes,
     setting,
 )
+from fyrr_connectors.validate import MAX_ID_BYTES, check_text
 
 
 class Settings(ConfigModel):
@@ -73,6 +77,14 @@ def _matches(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
     if pattern[0] == "**":
         return any(_matches(parts[skip:], pattern[1:]) for skip in range(len(parts) + 1))
     return bool(parts) and fnmatchcase(parts[0], pattern[0]) and _matches(parts[1:], pattern[1:])
+
+
+def _is_root_id(relative: str) -> bool:
+    try:
+        check_text("root_id", relative, MAX_ID_BYTES)
+    except ContractViolation:
+        return False
+    return True
 
 
 def _front_matter(text: str) -> tuple[dict[str, str], str]:
@@ -133,7 +145,9 @@ class MarkdownConnector(Connector[Settings, Scope]):
                     relative = path.relative_to(root)
                     if path.is_symlink() and stat.S_ISDIR(path.stat().st_mode):
                         raise ValueError("source_unavailable")
-                    if not _matches(relative.parts, PurePath(self.context.scope.pattern).parts):
+                    if not _matches(
+                        relative.parts, PurePath(self.context.scope.pattern).parts
+                    ) or not _is_root_id(relative.as_posix()):
                         continue
                     info = path.stat()
                     if (
