@@ -82,7 +82,7 @@ def _matches(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
 def _is_root_id(relative: str) -> bool:
     try:
         check_text("root_id", relative, MAX_ID_BYTES)
-    except ContractViolation:
+    except (ContractViolation, UnicodeEncodeError):
         return False
     return True
 

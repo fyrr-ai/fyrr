@@ -114,6 +114,29 @@ def test_a_path_that_is_no_root_id_is_skipped(tmp_path: Path) -> None:
     assert listing.documents[0]["body"]["root_ids"] == ["ž.db.md"]
 
 
+def test_a_path_that_is_not_utf8_is_skipped(tmp_path: Path) -> None:
+    valid = tmp_path / "valid.md"
+    valid.write_text("# Valid\n\nfirst\n", encoding="utf-8")
+    os.utime(valid, (1_759_225_000, 1_759_225_000))
+    first = testkit.run_sync("markdown-dir", "content", scope={"root": str(tmp_path)})
+    cursor = first.documents[-1]["cursor"]["end"]
+
+    # A file name that is not UTF-8 decodes to a surrogate, which no root ID holds.
+    invalid = os.path.join(os.fsencode(tmp_path), b"\xff.md")
+    with open(invalid, "wb") as file:
+        file.write(b"# Old\n\nbody\n")
+    os.utime(invalid, (1_759_224_000, 1_759_224_000))
+    valid.write_text("# Valid\n\nsecond\n", encoding="utf-8")
+    os.utime(valid, (1_759_225_060, 1_759_225_060))
+    changed = testkit.run_sync(
+        "markdown-dir", "content", scope={"root": str(tmp_path)}, cursor=cursor
+    )
+    assert _changes(changed) == [("upsert", "valid.md", ["second"])]
+
+    listing = testkit.run_sync("markdown-dir", "reconcile", scope={"root": str(tmp_path)})
+    assert listing.documents[0]["body"]["root_ids"] == ["valid.md"]
+
+
 def test_listing_is_complete(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     result = testkit.run_sync("markdown-dir", "reconcile", scope={"root": str(root)})
     body = result.documents[0]["body"]
