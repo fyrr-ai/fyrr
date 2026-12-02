@@ -1908,6 +1908,8 @@ async fn scores(config: &Path, root: &Path, queries: &[Value]) -> Vec<Vec<(Strin
         let mut body = query.clone();
         body["limit"] = json!(50);
         body["fields"] = json!({"scores": true});
+        // The scores are the point, not the time: a loaded host may pass the default 10 s.
+        body["deadline_ms"] = json!(60_000);
         let (status, answer) = super::write_api_query::ask(&reader, body).await;
         assert_eq!(status, 200, "{answer}");
         let hits = answer["hits"].as_array().unwrap().iter();
@@ -2040,6 +2042,61 @@ async fn maintenance_scores_as_one_merge_after_rows_of_a_full_segment_are_gone_o
     assert_eq!(segments(&config).await["fts_idx"], 1);
     assert_eq!(scores(&config, &root, &queries).await, tiered);
     assert_ne!(stale, tiered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A run that Lance packs by the rows that are left can read far more than a step: here two
+/// segments of four rows, of which one row each is left, before another run of two single rows.
+/// With the files priced by their bytes (`FYRR_TEST_TEXT_ROW_BYTES`, debug builds) that run
+/// waits, and the steps rewrite its stale segments first. The scores end as those of one merge.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn maintenance_rewrites_stale_text_before_a_run_whose_files_pass_a_step_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let single = |n: usize| {
+        let mut row = worded(n);
+        row.as_object_mut().unwrap().remove("word");
+        json!({ "upserts": [row] })
+    };
+    written(&config, &root, (0..16).map(single)).await;
+    maintained(&config, "4").await;
+    assert_eq!(segments(&config).await["fts_idx"], 4);
+    let gone = ["s0", "s1", "s2", "s4", "s5", "s6"];
+    written(&config, &root, std::iter::once(json!({ "deletes": gone }))).await;
+    written(&config, &root, (16..18).map(single)).await;
+    let indexes = lance::index::DatasetIndexExt::load_indices(&served(&config).await)
+        .await
+        .unwrap();
+    let text = indexes.iter().filter(|segment| segment.name == "fts_idx");
+    let files = text.map(|segment| segment.files.iter().flatten().map(|f| f.size_bytes).sum());
+    let largest: u64 = files.max().unwrap();
+    // A segment of four rows costs two of the three rows of a step, and the run of the first
+    // two about four, while it holds two rows that are left.
+    let row = (largest / 2).to_string();
+    let key = super::write_api::secret(super::write_api::READ_KEY);
+    let env = [
+        ("FYRR_TEST_STEP_ROWS", "3"),
+        ("FYRR_TEST_TEXT_ROW_BYTES", row.as_str()),
+        ("FYRR_TEST_READ_KEY", key.as_str()),
+    ];
+    let output = run_with(&config, &["writer", "maintain"], &env);
+    assert!(output.status.success(), "{}", report(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("index_merge=skipped"), "{stderr}");
+    // The other indexes merge all rows in one step, and the vector one copies.
+    let all = format!(
+        "rows={} ",
+        served(&config).await.count_rows(None).await.unwrap()
+    );
+    let mut steps = stderr.lines().filter(|line| {
+        line.contains("index_merge=done") && !line.contains("kind=copy") && !line.contains(&all)
+    });
+    assert!(steps.next().unwrap().contains(" rows=1 "), "{stderr}");
+    assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+    let tiered = scores(&config, &root, &worded_queries()[..3]).await;
+    maintained(&config, "64").await;
+    assert_eq!(segments(&config).await["fts_idx"], 1);
+    assert_eq!(scores(&config, &root, &worded_queries()[..3]).await, tiered);
     std::fs::remove_dir_all(root).unwrap();
 }
 

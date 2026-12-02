@@ -25,8 +25,8 @@ use lance::dataset::transaction::{Operation, RewriteGroup};
 use lance::index::DatasetIndexExt;
 use lance::index::DatasetIndexInternalExt;
 use lance::index::optimize::{
-    IndexSegmentResult, OptimizeIndexTask, OptimizeIndicesPlan, commit_optimize_indices,
-    plan_optimize_indices,
+    IndexSegmentResult, OptimizeIndexMerge, OptimizeIndexTask, OptimizeIndicesPlan,
+    commit_optimize_indices, plan_optimize_indices,
 };
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
@@ -101,7 +101,10 @@ fn step_cost(work: Work) -> f64 {
                 .sum::<f64>()
                 / ENCODE_DISTANCES_PER_SECOND
         }
-        Work::Copy { rows, .. } | Work::Text { rows, .. } if test => rows as f64,
+        Work::Copy { rows, .. } if test => rows as f64,
+        Work::Text { rows, bytes } if test => {
+            test_text_row_bytes().map_or(rows as f64, |row| bytes as f64 / row)
+        }
         Work::Train { .. } | Work::Rewrite { .. } if test => 0.0,
         Work::Rewrite { bytes } => bytes as f64 / REWRITE_BYTES_PER_SECOND,
         Work::Copy { rows, dimensions } => {
@@ -161,6 +164,19 @@ fn test_step_rows() -> Option<u64> {
         .and_then(|rows| rows.parse().ok())
     {
         return Some(rows);
+    }
+    None
+}
+
+/// Debug builds only: with `FYRR_TEST_STEP_ROWS`, `FYRR_TEST_TEXT_ROW_BYTES` bytes of full-text
+/// files cost as much as a row, so that a test of a small namespace prices them by their bytes.
+fn test_text_row_bytes() -> Option<f64> {
+    #[cfg(debug_assertions)]
+    if let Some(bytes) = std::env::var("FYRR_TEST_TEXT_ROW_BYTES")
+        .ok()
+        .and_then(|bytes| bytes.parse().ok())
+    {
+        return Some(bytes);
     }
     None
 }
@@ -1106,8 +1122,9 @@ async fn is_text(dataset: &Dataset, name: &str) -> lance::Result<bool> {
 /// larger one is merged in tiers, each step one segment of at most the rows that a step merges:
 ///
 /// 1. The runs of neighbors that fit together, but for the last one, which grows with the writes.
-/// 2. The segments in no run that hold documents of fragments that are gone, if they fit a step:
-///    BM25 counts a document until its segment is rewritten.
+/// 2. The segments in no run that hold documents of fragments that are gone, if they fit the
+///    whole time of a step: BM25 counts a document until its segment is rewritten. A run whose
+///    files are more than a step, because few of their rows are left, waits for these.
 /// 3. The last run, which is second for a crowded index.
 ///
 /// `tier` is a step with another one after it. `merge` is the last one, which takes in what is
@@ -1124,38 +1141,73 @@ async fn text_step(
     let fragments = fragment_rows(dataset);
     let rows_of = |covered: &[u32]| covered.iter().map(|id| fragments[id]).sum::<u64>();
     let segments = index_segments(&dataset.load_indices().await?, name, &fragments);
-    // What merging segments of `rows` costs, by their files.
-    let cost = |segments: &[(lance::table::format::IndexMetadata, Vec<u32>)], rows| {
-        let files = segments
-            .iter()
-            .flat_map(|(segment, _)| segment.files.iter().flatten());
-        let bytes = files.map(|file| file.size_bytes).sum();
+    // What merging segments costs: their files, which a merge reads whole, and their rows.
+    let live: BTreeMap<_, _> = segments
+        .iter()
+        .map(|(segment, covered)| (segment.uuid, rows_of(covered)))
+        .collect();
+    let cost = |segments: &mut dyn Iterator<Item = &lance::table::format::IndexMetadata>| {
+        let (mut bytes, mut rows) = (0, 0);
+        for segment in segments {
+            let files = segment.files.iter().flatten();
+            bytes += files.map(|file| file.size_bytes).sum::<u64>();
+            rows += live.get(&segment.uuid).copied().unwrap_or(0);
+        }
         step_cost(Work::Text { rows, bytes })
     };
     let budget = step_budget(config);
-    let rows: u64 = segments.iter().map(|(_, covered)| rows_of(covered)).sum();
-    let whole = cost(&segments, rows);
+    let rows: u64 = live.values().sum();
+    let whole = cost(&mut segments.iter().map(|(segment, _)| segment));
     if whole <= budget {
         dataset.optimize_indices(&options).await?;
         return Ok(("merge", rows));
     }
     options.max_rows_per_segment = Some(rows_within(budget, whole / rows.max(1) as f64));
     // Planning opens every segment of the index, so its cost grows with their number.
-    let plan = plan_optimize_indices(dataset, &options).await?;
-    let mut stale = segments.iter().filter(|one @ (segment, covered)| {
-        let held = segment
-            .fragment_bitmap
-            .as_ref()
-            .map_or(0, |held| held.len());
-        let mut merged = plan.merges.iter().flat_map(|merge| &merge.old_segments);
-        !covered.is_empty()
-            && held > covered.len() as u64
-            && cost(std::slice::from_ref(one), rows_of(covered)) <= budget
-            && !merged.any(|other| other.uuid == segment.uuid)
-    });
-    let steps = plan.merges.len() + stale.clone().count();
+    let mut plan = plan_optimize_indices(dataset, &options).await?;
+    // Lance packs runs by the rows that are left, and a merge reads the files whole.
+    let heavy = |merge: &OptimizeIndexMerge| cost(&mut merge.old_segments.iter()) > budget;
+    let taken = |segment: &lance::table::format::IndexMetadata,
+                 runs: &mut dyn Iterator<Item = &OptimizeIndexMerge>| {
+        let tasks = plan.tasks.iter().flat_map(|task| &task.old_segments);
+        let mut merged = runs.flat_map(|merge| &merge.old_segments).chain(tasks);
+        merged.any(|other| other.uuid == segment.uuid)
+    };
+    // A rewrite reads one segment that may have been filled to the budget with longer rows than
+    // the mean: it may take the step's whole time.
+    let stale: Vec<_> = segments
+        .iter()
+        .filter(|(segment, covered)| {
+            let held = segment
+                .fragment_bitmap
+                .as_ref()
+                .map_or(0, |held| held.len());
+            !covered.is_empty()
+                && held > covered.len() as u64
+                && cost(&mut std::iter::once(segment)) <= 2.0 * budget
+                && !taken(
+                    segment,
+                    &mut plan.merges.iter().filter(|merge| !heavy(merge)),
+                )
+        })
+        .collect();
+    // A run that reads more than a step waits until its stale segments are rewritten.
+    let waits = |merge: &OptimizeIndexMerge| {
+        heavy(merge)
+            && stale
+                .iter()
+                .any(|(segment, _)| taken(segment, &mut std::iter::once(merge)))
+    };
+    let runs: Vec<_> = plan
+        .merges
+        .iter()
+        .filter(|merge| !waits(merge))
+        .cloned()
+        .collect();
+    plan.merges = runs;
+    let steps = plan.merges.len() + stale.len();
     let last = usize::from(segments.len() <= INDEX_SEGMENT_LIMIT);
-    let merged = match stale.next().filter(|_| plan.merges.len() <= last) {
+    let merged = match stale.first().filter(|_| plan.merges.len() <= last) {
         Some((segment, covered)) => rewritten(dataset, &plan, segment, covered, &fragments)
             .await?
             .map(|result| (result, rows_of(covered))),
