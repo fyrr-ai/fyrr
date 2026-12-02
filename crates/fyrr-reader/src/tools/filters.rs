@@ -638,12 +638,15 @@ impl PreparedReader {
                 if cost > self.config.reader.filter_count_max_rows {
                     return Err(ScanLimitExceeded);
                 }
+                let (sources, roots) = (strings(&batch, "source_id")?, strings(&batch, "root_id")?);
                 for row in 0..batch.num_rows() {
-                    let key = (
-                        strings(&batch, "source_id")?.value(row).to_owned(),
-                        strings(&batch, "root_id")?.value(row).to_owned(),
-                    );
-                    if seen.insert(key) {
+                    let key = (sources.value(row), roots.value(row));
+                    // The records of a document mostly follow one another: one
+                    // whose row before it was of the same document is seen.
+                    if row > 0 && key == (sources.value(row - 1), roots.value(row - 1)) {
+                        continue;
+                    }
+                    if seen.insert((key.0.to_owned(), key.1.to_owned())) {
                         visit(&batch, row)?;
                     }
                 }
