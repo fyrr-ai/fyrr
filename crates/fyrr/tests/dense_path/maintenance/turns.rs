@@ -787,6 +787,79 @@ async fn maintenance_lets_every_write_that_waited_pass_before_the_next_step_on_s
     assert_eq!(rows(first + 3).await, written + 2);
 }
 
+/// A write that waits behind the first tier of a full-text merge is the publication after it, and
+/// the next turns merge the other tiers (`FYRR_TEST_STEP_ROWS = 3`, debug builds).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_lets_a_write_pass_between_two_tiers_of_text_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    written(&config, &root, (0..9).map(|n| row(&format!("s{n}")))).await;
+    let text = std::fs::read_to_string(&config).unwrap();
+    let listen = text
+        .lines()
+        .find_map(|line| line.strip_prefix("listen='")?.strip_suffix('\''));
+    let address = listen.unwrap().parse().unwrap();
+    std::fs::write(
+        &config,
+        text.replace("[writer.serve]\nmaintenance=false\n", ""),
+    )
+    .unwrap();
+    let pending = publication(&config).await.1.sequence + 1;
+    let fixture = Fixture {
+        config,
+        root,
+        address,
+        pending,
+    };
+    // Holds the first tier: the words of a partition, after another index was merged.
+    let log = fixture.root.join("service.stderr");
+    let watch = Watch::also(u64::MAX, move |watch, request| {
+        let merges = || std::fs::read_to_string(&log).unwrap_or_default();
+        if request.starts_with("PUT ")
+            && request.contains("_tokens.lance")
+            && merges().contains("index_merge=done")
+            && !watch.held.swap(true, Ordering::SeqCst)
+        {
+            until(&watch.go);
+        }
+    });
+    let (proxied, _guard) = watch.proxied(&fixture.config);
+    let env = [("FYRR_TEST_STEP_ROWS", "3")];
+    let writer = Writer::start_with(&proxied, &fixture.root, address, &env).await;
+    post(&writer, &row("w0")).await;
+    watch.held().await;
+    let data = objects(&fixture.config, "dataset.lance/data").len();
+    let body = row("w1");
+    let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, NAMESPACE, &body), async {
+        enqueued(&writer, &fixture.config, data, 1).await;
+        watch.go();
+    });
+    assert_eq!(answer.0, 200, "{}", answer.1);
+    fixture.completed().await;
+    drop(writer);
+    let history = history(&fixture.config).await;
+    let text = |manifest: &ContentManifest| {
+        let indexes = manifest.indexes.iter();
+        indexes.filter(|index| index.name == "fts_idx").count()
+    };
+    let tiers: Vec<_> = (1..history.len())
+        .filter(|&n| text(&history[n]) < text(&history[n - 1]))
+        .collect();
+    // Of three rows each, and the last of `w0` and `w1`.
+    assert_eq!(tiers.len(), 4, "{}", fixture.log());
+    let (tier, write) = (&history[tiers[0]], &history[tiers[0] + 1]);
+    assert_eq!(text(tier), 8);
+    assert_eq!(write.stats.rows, tier.stats.rows + 1);
+    assert_eq!(text(history.last().unwrap()), 4);
+    let dataset = served(&fixture.config).await;
+    let rows = dataset.count_rows(Some("root_id LIKE 's%' OR root_id LIKE 'w%'".into()));
+    assert_eq!(rows.await.unwrap(), 11);
+    assert_eq!(
+        command(&fixture.config, &["writer", "verify"])["verified"],
+        true
+    );
+}
+
 /// A namespace that was never maintained is due since its first publication, whichever process
 /// finds it: one of two days is late at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

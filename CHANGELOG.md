@@ -9,6 +9,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- `fyrr writer maintain` and the maintenance of `fyrr writer serve` merge a full-text index
+  larger than one step (300 MB of files by default) in tiers of segments, one a step, where
+  one merge of the whole index passed `writer.maintenance.step_max_duration` as it grew and
+  was then skipped. Such an index keeps several segments; documents and scores are those of
+  one. See [full-text partitions](docs/tuning.md#full-text-partitions).
 - Maintenance runs in turns: `fyrr writer serve` gives the namespace lease up at the end of
   a step when a write to any of its namespaces or a schema change waits, and a write so waits
   behind at most one step of its namespace, not behind a run; a run that is late goes first.
