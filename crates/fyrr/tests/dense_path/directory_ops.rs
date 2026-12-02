@@ -393,6 +393,79 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .await;
     assert_eq!(listed["totalResults"], 2);
     assert_eq!(listed["itemsPerPage"], 1);
+    // A read formats only what it returns; each response is whole: a point
+    // read, a filtered page, an empty page and a missing ID.
+    let all = service
+        .request(Method::GET, "/scim/v2/Users", Value::Null, None, 200)
+        .await;
+    let resources = all["Resources"].as_array().unwrap();
+    // Lists are in ID order: the full list and its first page, whatever order
+    // the resources were created in.
+    let mut ids = [u["id"].as_str().unwrap(), other["id"].as_str().unwrap()];
+    ids.sort_unstable();
+    let listed_ids: Vec<_> = resources
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, ids);
+    assert_eq!(listed["Resources"][0]["id"], ids[0]);
+    assert_eq!(listed["Resources"].as_array().unwrap().len(), 1);
+    let listed_other = resources.iter().find(|r| r["id"] == other["id"]).unwrap();
+    assert_eq!(*listed_other, other);
+    // A point read carries the version of the last write as its ETag header.
+    let point = service
+        .client
+        .get(format!("{}{}", service.endpoint, path(&other, true)))
+        .bearer_auth(SCIM_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(point.status().as_u16(), 200);
+    assert_eq!(
+        point.headers().get("ETag").and_then(|v| v.to_str().ok()),
+        Some(version(&other))
+    );
+    assert_eq!(point.json::<Value>().await.unwrap(), other);
+    let filtered = service
+        .request(
+            Method::GET,
+            "/scim/v2/Users?filter=userName%20eq%20%22OTHER@example.test%22",
+            Value::Null,
+            None,
+            200,
+        )
+        .await;
+    let list = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
+    assert_eq!(
+        filtered,
+        json!({"schemas":[list],"totalResults":1,"startIndex":1,"itemsPerPage":1,"Resources":[other]})
+    );
+    let empty = service
+        .request(
+            Method::GET,
+            "/scim/v2/Users?count=0",
+            Value::Null,
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(
+        empty,
+        json!({"schemas":[list],"totalResults":2,"startIndex":1,"itemsPerPage":0,"Resources":[]})
+    );
+    let missing = service
+        .request(
+            Method::GET,
+            "/scim/v2/Users/no-such-user",
+            Value::Null,
+            None,
+            404,
+        )
+        .await;
+    assert_eq!(
+        missing,
+        json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":"404","detail":"Request could not be applied"})
+    );
     let too_large = service
         .client
         .post(format!("{}/scim/v2/Users", service.endpoint))

@@ -137,11 +137,9 @@ impl KeycloakRead {
                 .send()
                 .await
                 .map_err(|_| WriterError::DirectoryPullFailed)?;
-            let page = response_json(response)
-                .await?
-                .as_array()
-                .cloned()
-                .ok_or(WriterError::DirectoryPullFailed)?;
+            let Value::Array(page) = response_json(response).await? else {
+                return Err(WriterError::DirectoryPullFailed);
+            };
             if page.len() > 100 {
                 return Err(WriterError::DirectoryPullFailed);
             }
@@ -438,6 +436,59 @@ mod tests {
                 assert_eq!(result.unwrap().len(), capacity);
             } else {
                 assert!(matches!(result, Err(WriterError::DirectoryPullLimit)));
+            }
+        }
+    }
+    /// Pages are accumulated whole and in order, a partial final page ends
+    /// the pull, and a page that is not an array of at most 100 fails it.
+    #[tokio::test]
+    async fn pages_keep_order_across_a_final_partial_page() {
+        use axum::{Json, Router, http::Uri, routing::get};
+        for (total, oversized, expected) in [(250usize, false, Ok(250)), (250, true, Err(()))] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new().route(
+                "/",
+                get(move |uri: Uri| async move {
+                    let query: BTreeMap<_, _> =
+                        reqwest::Url::parse(&format!("http://localhost{uri}"))
+                            .unwrap()
+                            .query_pairs()
+                            .into_owned()
+                            .collect();
+                    let first: usize = query["first"].parse().unwrap();
+                    let size = if oversized && first == 100 { 101 } else { 100 };
+                    let entries: Vec<Value> = (first..total.min(first + size))
+                        .map(
+                            |n| serde_json::json!({"id":format!("u{n:03}"),"attributes":{"n":[n]}}),
+                        )
+                        .collect();
+                    Json(entries)
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut api = KeycloakRead {
+                client: reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build()
+                    .unwrap(),
+                base: format!("http://{address}").parse().unwrap(),
+                token: "fixture-token".into(),
+            };
+            let result = api.pages(&[]).await;
+            server.abort();
+            let _ = server.await;
+            match expected {
+                Ok(count) => {
+                    let ids: Vec<String> = result
+                        .unwrap()
+                        .iter()
+                        .map(|v| v["id"].as_str().unwrap().to_owned())
+                        .collect();
+                    let order: Vec<String> = (0..count).map(|n| format!("u{n:03}")).collect();
+                    assert_eq!(ids, order);
+                }
+                Err(()) => assert!(matches!(result, Err(WriterError::DirectoryPullFailed))),
             }
         }
     }

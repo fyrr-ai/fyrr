@@ -520,9 +520,12 @@ async fn read_resources(
     };
     if let Some(id) = id {
         return resources
-            .into_iter()
+            .iter()
             .find(|v| v["id"].as_str() == Some(&id))
-            .map_or_else(|| error(ScimError::new(404, "notFound")), |v| reply(200, v));
+            .map_or_else(
+                || error(ScimError::new(404, "notFound")),
+                |v| reply(200, crate::scim::response(v, users)),
+            );
     }
     let mut start = 1usize;
     let mut count = 100usize;
@@ -562,8 +565,14 @@ async fn read_resources(
             _ => return error(ScimError::new(400, "invalidValue")),
         }
     }
+    // Filters read stored attributes, which `response` keeps; it adds `meta`.
     let total = resources.len();
-    let page: Vec<_> = resources.into_iter().skip(start - 1).take(count).collect();
+    let page: Vec<_> = resources
+        .iter()
+        .skip(start - 1)
+        .take(count)
+        .map(|v| crate::scim::response(v, users))
+        .collect();
     reply(
         200,
         json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:ListResponse"],"totalResults":total,"startIndex":start,"itemsPerPage":page.len(),"Resources":page}),
