@@ -431,6 +431,28 @@ fn listed_bytes(config: &Config, attributes: &[(String, ArrayRef)]) -> u64 {
         .saturating_mul(config.namespace.settings.dense_element.bytes())
 }
 
+/// Of each multi-vector attribute in `attributes`, the most vectors one row
+/// carries; none of an attribute whose rows carry none.
+pub(crate) fn longest_lists(
+    config: &Config,
+    attributes: &[(String, ArrayRef)],
+) -> std::collections::BTreeMap<String, u64> {
+    config
+        .namespace
+        .settings
+        .vectors
+        .iter()
+        .filter(|(_, spec)| spec.multi)
+        .filter_map(|(name, _)| {
+            let (_, column) = attributes.iter().find(|(named, _)| named == name)?;
+            let lists = column.as_any().downcast_ref::<ListArray>()?;
+            let offsets = lists.value_offsets();
+            let longest = offsets.windows(2).map(|row| row[1] - row[0]).max()?;
+            Some((name.clone(), u64::try_from(longest).ok()?)).filter(|(_, n)| *n > 0)
+        })
+        .collect()
+}
+
 /// What an envelope weighs before its first change.
 const BASE_BYTES: u64 = 16384;
 

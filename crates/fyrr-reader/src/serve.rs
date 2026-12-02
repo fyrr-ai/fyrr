@@ -228,6 +228,8 @@ pub(crate) struct TestHooks {
     pub(crate) cache_warming: TestGate,
     pub(crate) warming_busy: tokio::sync::Notify,
     pub(crate) cleanup: TestGate,
+    /// Set to `Some`: the analyzed plan of the next flat scan of Lance's vector search.
+    pub(crate) flat_plan: std::sync::Mutex<Option<String>>,
 }
 
 #[cfg(test)]

@@ -236,16 +236,13 @@ fn compaction_fits(config: &Config, Extent { rows, bytes, .. }: Extent) -> bool 
     let settings = &config.namespace.settings;
     let encode: f64 = settings
         .vectors
-        .values()
-        .map(|vector| (vector.dimensions, vector.multi))
-        .chain([(config.embedding.dimensions, false)])
-        .map(|(dimensions, multi)| {
-            // How many vectors a row of a multi-vector attribute holds is in no metadata: at
-            // most as many as the data files have room for.
-            let held = bytes / (u64::from(dimensions) * settings.dense_element.bytes());
+        .iter()
+        .map(|(name, vector)| (name.as_str(), vector.dimensions))
+        .chain([("vector", config.embedding.dimensions)])
+        .map(|(name, dimensions)| {
             let dimensions = dimensions as usize;
             step_cost(Work::Encode {
-                rows: if multi { rows.max(held) } else { rows },
+                rows: settings.vectors_held(name, rows, bytes),
                 models: &[(largest_model(config, dimensions), dimensions)],
             })
         })
@@ -1383,8 +1380,9 @@ async fn newest_model(
     Ok(Some((segment.clone(), column, model)))
 }
 
-/// One step of a vector index: its kind and the rows it rewrote, 0 if the index is as it should
-/// be.
+/// One step of a vector index: its kind and the rows it rewrote (of an encode step, the vectors),
+/// 0 if the index is as it should be. A row of a multi-vector attribute counts as the vectors its
+/// fragment's data files have room for (`vectors_held`).
 ///
 /// Every segment is encoded against an IVF model, and a write encodes against the model of the
 /// newest segment. The model of the first write has the partitions of that write's rows, so an
@@ -1411,7 +1409,7 @@ async fn vector_step(
     config: &Config,
     dataset: &mut Dataset,
     name: &str,
-    mut options: OptimizeOptions,
+    options: OptimizeOptions,
 ) -> lance::Result<(&'static str, u64)> {
     let fragments = fragment_rows(dataset);
     let segments = index_segments(&dataset.load_indices().await?, name, &fragments);
@@ -1419,8 +1417,16 @@ async fn vector_step(
         return Ok(("copy", 0));
     };
     let dimensions = model.ivf_model().dimension();
-    // shortcut: a row is one vector. A row of a multi-vector attribute holds several, which a
-    // step encodes each (#385).
+    // A row of a multi-vector attribute holds a list, and a step encodes or copies each of its
+    // vectors: the budgets below count the vectors of each fragment.
+    let settings = &config.namespace.settings;
+    let vectors: BTreeMap<u32, u64> = (dataset.manifest().fragments.iter())
+        .map(|fragment| {
+            let id = crate::narrow_u32(fragment.id);
+            let bytes = fyrr_reader::storage::data_bytes(fragment);
+            (id, settings.vectors_held(&column, fragments[&id], bytes))
+        })
+        .collect();
     let encode_rows = |partitions: usize, share: f64| {
         rows_within(
             step_budget(config) * share,
@@ -1446,21 +1452,22 @@ async fn vector_step(
         (4 * wanted >= 5 * current && wanted >= (MODEL_GROWTH * current).min(largest))
             .then_some(wanted)
     };
-    // The rows of the table bound the vectors, so only the rows' count opens every segment. The
-    // vectors are the rows its segments index, not those that leave the column null (a segment
-    // may still hold some of rows since deleted).
-    let mut wanted = partitions(fragments.values().sum());
+    // The vectors the fragments have room for bound those of the index (a row of a multi-vector
+    // attribute holds several), so only their count opens every segment. The vectors are those
+    // its segments index, not rows that leave the column null (a segment may still hold some of
+    // rows since deleted).
+    let mut wanted = partitions(vectors.values().sum());
     if wanted.is_some() {
-        let mut vectors = 0;
+        let mut indexed = 0;
         for (segment, covered) in &segments {
             if !covered.is_empty() {
-                vectors += dataset
+                indexed += dataset
                     .open_vector_index(&column, &segment.uuid, &NoOpMetricsCollector)
                     .await?
                     .num_rows();
             }
         }
-        wanted = partitions(vectors);
+        wanted = partitions(indexed);
     }
     // shortcut: training runs in the step's process and cannot stop at the deadline. It holds
     // the sample, 4,096 × 64 vectors (1.07 GB of 1,024 dimensions); `step_cost` keeps it within
@@ -1517,12 +1524,13 @@ async fn vector_step(
         ("encode", None, stale, budget)
     };
     stale.retain(|(_, covered)| !covered.is_empty());
-    let rows_of = |covered: &[u32]| covered.iter().map(|id| fragments[id]).sum::<u64>();
+    let rows_of = |covered: &[u32]| covered.iter().map(|id| vectors[id]).sum::<u64>();
     if stale.is_empty() {
-        let sizes: Vec<u64> = segments
-            .iter()
-            .map(|(_, covered)| rows_of(covered))
-            .collect();
+        // Neighbors in fragment order, packed by their vectors as Lance packs segments by their
+        // rows, and merged directly, as they share the model: the first run of two or more.
+        let mut order: Vec<_> = segments.iter().filter(|(_, c)| !c.is_empty()).collect();
+        order.sort_by_key(|(_, covered)| covered[0]);
+        let sizes: Vec<u64> = order.iter().map(|(_, covered)| rows_of(covered)).collect();
         let largest = sizes.iter().copied().max().unwrap_or(0);
         let others = sizes.iter().sum::<u64>() - largest;
         let run = if 2 * others >= largest || largest + others <= budget {
@@ -1530,12 +1538,33 @@ async fn vector_step(
         } else {
             2 * others
         };
-        options.max_rows_per_segment = Some(copy_rows(config, dimensions).min(run).max(1));
-        // Planning opens every segment of the index, so its cost grows with their number.
-        let plan = plan_optimize_indices(dataset, &options).await?;
-        let Some((result, rows)) = merge_tier(dataset, &plan).await? else {
+        let limit = copy_rows(config, dimensions).min(run).max(1);
+        let mut runs: Vec<(Vec<usize>, u64)> = Vec::new();
+        for (at, &size) in sizes.iter().enumerate() {
+            match runs.last_mut() {
+                Some((members, sum)) if *sum + size <= limit => {
+                    members.push(at);
+                    *sum += size;
+                }
+                _ => runs.push((vec![at], size)),
+            }
+        }
+        let Some((members, _)) = runs.into_iter().find(|(members, _)| members.len() > 1) else {
             return Ok(("copy", 0));
         };
+        let merge = OptimizeIndexMerge {
+            plan_id: newest.uuid,
+            read_version: dataset.version().version,
+            group: 0,
+            old_segments: members.iter().map(|&at| order[at].0.clone()).collect(),
+            replaces: Vec::new(),
+        };
+        let Some(result) = merge.execute(dataset, &[]).await? else {
+            return Ok(("copy", 0));
+        };
+        let rows = (members.iter().flat_map(|&at| &order[at].1))
+            .map(|id| fragments[id])
+            .sum();
         commit_optimize_indices(dataset, vec![result], &options).await?;
         return Ok(("copy", rows));
     }
@@ -1554,7 +1583,8 @@ async fn vector_step(
     // shortcut: a fragment is encoded whole. A compacted one holds at most what `compaction_fits`,
     // half of what a step encodes against the largest model, and a write's one at most
     // 50,000 rows (`write::MAX_ROWS`, within an encode step up to 1,024 dimensions); a wider
-    // vector column can make one step encode more than its budget (#385).
+    // vector column, or a write of long lists of a multi-vector one, can make one step encode
+    // more than its budget (#385).
     let (mut encode, mut replaces, mut rows) = (Vec::new(), Vec::new(), 0u64);
     let mut rest = None;
     for (segment, covered) in stale {
@@ -1568,11 +1598,11 @@ async fn vector_step(
         if replaces.is_empty() {
             let mut taken = 0;
             for id in covered {
-                if taken > 0 && rows + fragments[id] > budget {
+                if taken > 0 && rows + vectors[id] > budget {
                     break;
                 }
                 encode.push(*id);
-                rows += fragments[id];
+                rows += vectors[id];
                 taken += 1;
             }
             if taken == covered.len() {
@@ -2861,16 +2891,10 @@ async fn compaction_tasks(
 ) -> Result<Vec<CompactionTask>> {
     use lance::table::format::Fragment;
     let fragments = &dataset.manifest().fragments;
-    let size = |fragment: &Fragment| {
-        let bytes = fragment.files.iter().map(|file| {
-            let bytes = file.file_size_bytes.get();
-            bytes.map_or(u64::MAX, std::num::NonZero::get)
-        });
-        Extent {
-            fragments: 1,
-            rows: fragment.physical_rows.unwrap_or(0) as u64,
-            bytes: bytes.fold(0, u64::saturating_add),
-        }
+    let size = |fragment: &Fragment| Extent {
+        fragments: 1,
+        rows: fragment.physical_rows.unwrap_or(0) as u64,
+        bytes: fyrr_reader::storage::data_bytes(fragment),
     };
     // shortcut: a fragment with deletions is rewritten whole, since its deleted rows must leave
     // storage. It holds at most 50,000 rows (`write::MAX_ROWS`) or, once compacted,

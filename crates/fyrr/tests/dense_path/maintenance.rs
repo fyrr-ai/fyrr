@@ -2163,6 +2163,101 @@ async fn maintenance_joins_no_more_than_the_budget_of_a_step_on_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A row of a multi-vector attribute holds a list, and a step copies each of its vectors: 12
+/// single-row publications of 256 vectors each leave 12 segments of `vec_parts_idx`, 3,072
+/// vectors in all. With `FYRR_TEST_STEP_ROWS = 3000` (debug builds) a step copies at most 3,000
+/// vectors, so no segment that `writer maintain` leaves holds more, though the 12 rows would
+/// fit.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_copies_no_more_vectors_than_the_budget_of_a_step_on_storage() {
+    use super::write_api::vector;
+    const INDEX: &str = "vec_parts_idx";
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let single = |n: usize| {
+        let parts: Vec<_> = (0..256).map(|j| vector(n * 256 + j, 16)).collect();
+        let row = json!({"id": format!("s{n}"), "text": "row", "vector": vector(n, 1024), "parts": parts});
+        let settings = json!({"vectors": {"parts": {"dimensions": 16, "multi": true}}});
+        if n == 0 {
+            json!({"settings": settings, "upserts": [row]})
+        } else {
+            json!({"upserts": [row]})
+        }
+    };
+    written(&config, &root, (0..12).map(single)).await;
+    assert_eq!(segments(&config).await[INDEX], 12);
+    let output = run_with(
+        &config,
+        &["writer", "maintain"],
+        &[("FYRR_TEST_STEP_ROWS", "3000")],
+    );
+    assert!(output.status.success(), "{}", report(&output));
+    let vectors = segment_vectors(&config, INDEX).await;
+    assert_eq!(vectors.iter().sum::<u64>(), 12 * 256, "{vectors:?}");
+    assert!(vectors.len() < 12, "no step copied: {vectors:?}");
+    assert!(vectors.iter().all(|&v| v <= 3000), "{vectors:?}");
+    assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A copy step packs neighbors by their vectors, not by rows at the mean of the index: a row of
+/// 3,000 vectors of `parts` does not keep its two neighbors of 64 apart. With
+/// `FYRR_TEST_STEP_ROWS = 1500` (debug builds) the two are copied into one segment, and the
+/// long one stays alone.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_copies_short_lists_beside_a_long_one_on_storage() {
+    use super::write_api::vector;
+    const INDEX: &str = "vec_parts_idx";
+    let (config, root) = setup_sized(Backend::Local, 0);
+    // Vectors of zeros and ones keep a row's body under the 1 MiB of a row.
+    let axis = |at: usize| -> Vec<u8> { (0..16).map(|d| u8::from(d == at % 16)).collect() };
+    let single = |(n, length): (usize, usize)| {
+        let parts: Vec<_> = (0..length).map(|j| axis(n + j)).collect();
+        let row = json!({"id": format!("s{n}"), "text": "row", "vector": vector(n, 1024), "parts": parts});
+        let settings = json!({"vectors": {"parts": {"dimensions": 16, "multi": true}}});
+        if n == 0 {
+            json!({"settings": settings, "upserts": [row]})
+        } else {
+            json!({"upserts": [row]})
+        }
+    };
+    written(
+        &config,
+        &root,
+        [3000, 64, 64].into_iter().enumerate().map(single),
+    )
+    .await;
+    assert_eq!(segment_vectors(&config, INDEX).await, [3000, 64, 64]);
+    let output = run_with(
+        &config,
+        &["writer", "maintain"],
+        &[("FYRR_TEST_STEP_ROWS", "1500")],
+    );
+    assert!(output.status.success(), "{}", report(&output));
+    let mut vectors = segment_vectors(&config, INDEX).await;
+    vectors.sort_unstable();
+    assert_eq!(vectors, [128, 3000]);
+    assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The vectors each segment of the vector index `index` holds, in the order of the manifest.
+async fn segment_vectors(config: &Path, index: &str) -> Vec<u64> {
+    let dataset = served(config).await;
+    let stats = lance::index::DatasetIndexExt::index_statistics(&dataset, index).await;
+    let stats: Value = serde_json::from_str(&stats.unwrap()).unwrap();
+    stats["indices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|segment| {
+            let partitions = segment["partitions"].as_array().unwrap();
+            partitions.iter().map(|p| p["size"].as_u64().unwrap()).sum()
+        })
+        .collect()
+}
+
 /// `writer maintain` with steps of `rows` rows (debug builds), and what it logged. It binds the
 /// key of the queries again, as the writer that serves does.
 async fn maintained(config: &Path, rows: &str) -> String {

@@ -1,3 +1,4 @@
+use super::dense::RESCORED_ROWS;
 use super::*;
 
 type LexicalQuery = Result<(Vec<Candidate>, u64, u64)>;
@@ -169,10 +170,11 @@ impl PreparedReader {
         // Default requests retain their existing claims and executable path.
         self.response_claim =
             if args.queries.is_some() && self.selected_rows().max_len().unwrap_or(0) != 0 {
+                let attribute = args.vector_attribute.as_deref();
                 Some(self.batch_claim(
                     queries.len(),
                     queries.len() * k,
-                    self.vector_dimensions(args.vector_attribute.as_deref())?,
+                    self.decoded_numbers(attribute, RESCORED_ROWS)?,
                 )?)
             } else {
                 None
@@ -288,27 +290,33 @@ impl PreparedReader {
         }
     }
 
-    /// The claim for a batch of `queries` retrievals, of vectors of at most
-    /// `dimensions` numbers, that answer with at most `documents` documents. It
-    /// counts no fewer numbers than the built-in vector has.
+    /// The claim for a batch of `queries` retrievals that answer with at most
+    /// `documents` documents. Each keeps the rows it rescores, whose vectors are
+    /// `rescored` numbers ([`Self::decoded_numbers`]). A flat scan claims what
+    /// it holds while it runs ([`Self::flat_scan`]).
     fn batch_claim(
         &self,
         queries: usize,
         documents: usize,
-        dimensions: u32,
+        rescored: u64,
     ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
-        let dimensions = dimensions.max(self.config.embedding.dimensions);
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
         let candidate_bytes =
             (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES) as u64;
+        // A selection masks rows after Lance decodes them: it does not bound them.
         // Expanded tie sets, decoded vectors and distance-kernel scratch.
-        let bytes = queries as u64
-                * ((DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64
-                    * (candidate_bytes + u64::from(dimensions) * 8)
-                    + LEXICAL_CANDIDATES as u64 * 1024u64.div_ceil(50) * candidate_bytes)
-                // Includes hydrated metadata/text, typed/JSON copies and escaped
-                // structured + textual MCP output through transport buffering.
-                + documents.min(max_documents) as u64 * 1024 * 1024;
+        let bytes = (queries as u64)
+            .saturating_mul(
+                RESCORED_ROWS
+                    .saturating_mul(candidate_bytes)
+                    .saturating_add(rescored.saturating_mul(8))
+                    .saturating_add(
+                        LEXICAL_CANDIDATES as u64 * 1024u64.div_ceil(50) * candidate_bytes,
+                    ),
+            )
+            // Includes hydrated metadata/text, typed/JSON copies and escaped
+            // structured + textual MCP output through transport buffering.
+            .saturating_add(documents.min(max_documents) as u64 * 1024 * 1024);
         Ok(Arc::new(
             self.preparation_budget.try_claim(bytes).ok_or(Busy)?,
         ))
@@ -346,16 +354,16 @@ impl PreparedReader {
         if args.members.fusion.is_none() && documents > max_documents {
             return Err(InvalidArgument);
         }
-        let mut dimensions = 0;
+        let mut rescored = 0;
         for sub in subs {
             let attribute = sub.vector_attribute.as_deref();
             self.check_vector_attribute(attribute, sub.vector.as_deref(), sub.vectors.as_deref())?;
-            dimensions = dimensions.max(self.vector_dimensions(attribute)?);
+            rescored = rescored.max(self.decoded_numbers(attribute, RESCORED_ROWS)?);
         }
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
             return Ok(self.nothing_admitted());
         }
-        self.response_claim = Some(self.batch_claim(subs.len(), documents, dimensions)?);
+        self.response_claim = Some(self.batch_claim(subs.len(), documents, rescored)?);
         // The vectors of the sub-queries that bring none, embedded together.
         // shortcut: a missing embedding is awaited with the execution slot
         // held, where a single query releases it; release it too if parked

@@ -330,7 +330,9 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         let pages = reader.response_claim.take().unwrap().num_permits();
         claims.push(pages as u64 * crate::generation::PAGE_BYTES);
     }
-    // Two sub-queries of 1,200 candidate vectors, 8 bytes for each number.
+    // Two sub-queries of 1,200 candidate vectors, 8 bytes for each number,
+    // though the fixture selects fewer rows: Lance decodes a batch before the
+    // selection masks it.
     let vectors = |dimensions: u64| 2 * 1200 * dimensions * 8;
     let grown = vectors(8192) - vectors(1024);
     assert!(
@@ -340,6 +342,153 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
     assert_eq!(claims[2], claims[3]);
     // Never less than the built-in vector's.
     assert_eq!(claims[1], claims[0], "{claims:?}");
+}
+
+/// A row of a multi-vector attribute decodes its whole list, so a batch claims
+/// every vector of the 1,200 rows it may rescore: of the rows the caller may
+/// read in the publication's `tokens` (128 dimensions), the longest.
+#[tokio::test]
+#[ignore = "real publication of a multi-vector attribute and the serving memory budget"]
+async fn a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    let sub = json!({"vectors": [vec![1.0; 128]], "vector_attribute": "tokens", "limit": 1});
+    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
+    let answer = reader.search(&args).await;
+    let Some(claim) = reader.response_claim.take() else {
+        panic!("no claim: {:?}", answer.err());
+    };
+    let claim = claim.num_permits() as u64 * crate::generation::PAGE_BYTES;
+    let mut scan = reader.dataset.scan();
+    scan.project(&["tokens"]).unwrap();
+    scan.with_row_id()
+        .with_row_id_prefilter(reader.selected_rows().clone());
+    let batch = scan.try_into_batch().await.unwrap();
+    let lists = batch["tokens"]
+        .as_any()
+        .downcast_ref::<arrow_array::ListArray>()
+        .unwrap();
+    let mut lengths: Vec<u64> = (lists.value_offsets().windows(2))
+        .map(|row| u64::try_from(row[1] - row[0]).unwrap())
+        .collect();
+    lengths.sort_unstable_by(|a, b| b.cmp(a));
+    let vectors: u64 = lengths.iter().take(1200).sum();
+    assert!(vectors >= 1024, "{lengths:?}");
+    // Two sub-queries, 8 bytes for each number.
+    assert!(
+        claim >= 2 * vectors * 128 * 8,
+        "{claim} < {vectors} vectors"
+    );
+}
+
+/// A warm reader's flat scan decodes batches of at most 1,024 rows: an exact
+/// search of the publication's 3,000 rows of one fragment takes three or more.
+#[tokio::test]
+#[ignore = "real publication of 3,000 rows in one fragment"]
+async fn a_warm_flat_scan_decodes_bounded_batches_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    assert!(reader.preparation_reservation.warm());
+    *reader.test_hooks.flat_plan.lock().unwrap() = Some(String::new());
+    let mut vector = vec![0.0; 1024];
+    vector[1] = 1.0;
+    let args: SearchInput = serde_json::from_value(json!({
+        "vector": vector, "exact": true, "limit": 1, "output": "metadata",
+    }))
+    .unwrap();
+    reader.search(&args).await.unwrap();
+    let plan = reader.test_hooks.flat_plan.lock().unwrap().take().unwrap();
+    let knn = plan
+        .lines()
+        .find(|line| line.contains("KNNVectorDistance"))
+        .unwrap_or_else(|| panic!("{plan}"));
+    // DataFusion writes counts as "3000", "3.00 K" or "1.20 M".
+    let metric = |name: &str| -> f64 {
+        let value = knn
+            .split(&format!("{name}="))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{knn}"));
+        let value = value.split([',', ']']).next().unwrap();
+        let (number, unit) = value.split_once(' ').unwrap_or((value, ""));
+        let scale = match unit {
+            "K" => 1e3,
+            "M" => 1e6,
+            _ => 1.0,
+        };
+        number.parse::<f64>().unwrap() * scale
+    };
+    let (rows, batches) = (metric("output_rows"), metric("output_batches"));
+    assert!(rows >= 3000.0, "{knn}");
+    assert!(batches >= (rows / 1024.0).ceil(), "{knn}");
+    // Lance decodes one batch ahead of the distances.
+    assert!(
+        plan.contains("flat read: OnePartitionMultipleThreads(1)"),
+        "{plan}"
+    );
+}
+
+/// Leaves `bytes` of the reader's preparation pool free while the permit lives.
+fn leave_free(reader: &PreparedReader, bytes: u64) -> tokio::sync::OwnedSemaphorePermit {
+    let permits = &reader.preparation_budget.permits;
+    let free = u32::try_from(bytes.div_ceil(crate::generation::PAGE_BYTES)).unwrap();
+    let held = u32::try_from(permits.available_permits()).unwrap() - free;
+    permits.clone().try_acquire_many_owned(held).unwrap()
+}
+
+/// Two queries of the built-in vector that its index answers claim no flat scan:
+/// they are admitted with 40 MiB of the pool free. Their batch claim is about
+/// 37.8 MiB, and any flat scan of 1,024 dimensions claims more than the rest:
+/// its top-k alone is 4.7 MiB, whatever the number of compute threads.
+#[tokio::test]
+#[ignore = "real publication of 3,000 rows with a vector index"]
+async fn an_index_search_batch_claims_no_flat_scan_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    let mut vector = vec![0.0; 1024];
+    vector[1] = 1.0;
+    let sub = json!({"vector": vector, "limit": 1});
+    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
+    let _held = leave_free(&reader, 40 << 20);
+    let answer = reader.search(&args).await.unwrap();
+    assert!(!answer.hits.is_empty());
+}
+
+/// A multi-vector attribute of 8,192 dimensions whose rows hold 16 vectors each:
+/// a batch of two queries is admitted with 230 MiB of the pool free. The batch
+/// claims 169 MiB for the rows it rescores; its flat scan claims the vectors of
+/// the table at their 4 bytes while it runs, not 8 bytes for every row a scan
+/// could hold.
+#[tokio::test]
+#[ignore = "real publication of a multi-vector attribute and the serving memory budget"]
+async fn a_wide_multi_vector_batch_is_admitted_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    let mut vector = vec![0.0; 8192];
+    vector[1] = 1.0;
+    let sub = json!({"vectors": [vector], "vector_attribute": "wide", "limit": 1});
+    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
+    let _held = leave_free(&reader, 230 << 20);
+    let answer = reader.search(&args).await.unwrap();
+    assert!(!answer.hits.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

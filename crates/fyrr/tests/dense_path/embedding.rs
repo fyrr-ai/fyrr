@@ -469,8 +469,169 @@ fn tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
     );
 }
 
+/// 24 rows of a multi-vector attribute of 1,024 vectors of 128 dimensions each: a
+/// Lance batch of 12.6 MB in `f32`, which the claim of a batch must cover (#399).
+#[tokio::test]
+#[ignore = "real writer, publication of a multi-vector attribute and the serving memory budget"]
+async fn tools_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
+    multi_vector_claim(&[(1024, true); 24]).await;
+}
+
+/// 64 rows of 1,024 vectors that the caller may read among 1,920 of one that it
+/// may not: the rows a search rescores are the longest, not those of the mean.
+#[tokio::test]
+#[ignore = "real writer, publication of a multi-vector attribute and the serving memory budget"]
+async fn tools_batch_claims_the_longest_lists_a_caller_may_read_on_storage() {
+    let rows: Vec<_> = (0..1984)
+        .map(|n| if n < 64 { (1024, true) } else { (1, false) })
+        .collect();
+    multi_vector_claim(&rows).await;
+}
+
+/// Publishes rows whose `tokens` (128 dimensions) hold lists of the given lengths,
+/// readable by the reader's caller or not, and runs the reader's test of the claim
+/// of a batch of them.
+async fn multi_vector_claim(rows: &[(usize, bool)]) {
+    let (config, root, writer) = super::write_api::started("").await;
+    mirrored(&config);
+    posted(&writer, lists(rows, 0, true)).await;
+    drop(writer);
+    let manifest = super::coordination::publication(&config).await.1;
+    let longest = rows.iter().map(|&(length, _)| length as u64).max();
+    assert_eq!(manifest.longest_lists.get("tokens").copied(), longest);
+    reader_test_on(
+        &config,
+        "serve::tests::embedding::a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage",
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A copy keeps the longest lists of its source: 64 lists of 1,024 vectors copied,
+/// then one of a single vector written to the copy, still claim for 1,024.
+#[tokio::test]
+#[ignore = "real writer, namespace copy, publication of a multi-vector attribute and the serving memory budget"]
+async fn tools_batch_claims_the_lists_of_a_copied_namespace_on_storage() {
+    let (config, root, writer) = super::write_api::started("").await;
+    mirrored(&config);
+    posted(&writer, lists(&[(1024, true); 64], 0, true)).await;
+    drop(writer);
+    let copy = super::namespace_copy::elsewhere(&config, "copy", None);
+    super::namespace_copy::copied(&config, &copy);
+    let text = std::fs::read_to_string(&copy).unwrap();
+    let listen = text.lines().find_map(|line| line.strip_prefix("listen='"));
+    let address = listen.unwrap().trim_end_matches('\'').parse().unwrap();
+    let writer = super::write_api::Writer::start(&copy, &root, address).await;
+    posted(&writer, lists(&[(1, true)], 64, false)).await;
+    drop(writer);
+    let manifest = super::coordination::publication(&copy).await.1;
+    assert_eq!(manifest.longest_lists.get("tokens").copied(), Some(1024));
+    reader_test_on(
+        &copy,
+        "serve::tests::embedding::a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage",
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A warm reader's flat scan of 3,000 rows in one fragment decodes them in
+/// bounded batches, one ahead, and a batch the index answers claims no flat scan.
+#[tokio::test]
+#[ignore = "real writer, publication of 3,000 rows and a warm reader"]
+async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
+    let (config, root, writer) = super::write_api::started("").await;
+    mirrored(&config);
+    posted(&writer, lists(&[(1, true); 3000], 0, true)).await;
+    drop(writer);
+    for test in [
+        "an_index_search_batch_claims_no_flat_scan_on_storage",
+        "a_warm_flat_scan_decodes_bounded_batches_on_storage",
+    ] {
+        reader_test_on(&config, &format!("serve::tests::embedding::{test}"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// 64 rows of a multi-vector attribute of 8,192 dimensions, 16 vectors each: a
+/// batch of two queries fits a pool its flat scan priced at every row would not.
+#[tokio::test]
+#[ignore = "real writer, publication of a multi-vector attribute and the serving memory budget"]
+async fn tools_a_wide_multi_vector_batch_is_admitted_on_storage() {
+    let (config, root, writer) = super::write_api::started("").await;
+    mirrored(&config);
+    let axis = |at: usize, dimensions: usize| -> Vec<u8> {
+        (0..dimensions)
+            .map(|d| u8::from(d == at % dimensions))
+            .collect()
+    };
+    let upserts: Vec<Value> = (0..64)
+        .map(|n| {
+            let wide: Vec<_> = (0..16).map(|j| axis(n * 16 + j, 8192)).collect();
+            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": axis(n, 1024),
+                "readers": ["grp:allow"], "wide": wide})
+        })
+        .collect();
+    let settings = json!({"dense_element": "f32",
+        "vectors": {"wide": {"dimensions": 8192, "multi": true}}});
+    posted(&writer, json!({"settings": settings, "upserts": upserts})).await;
+    drop(writer);
+    reader_test_on(
+        &config,
+        "serve::tests::embedding::a_wide_multi_vector_batch_is_admitted_on_storage",
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Lets the reader of `config` mirror long lists whole.
+fn mirrored(config: &std::path::Path) {
+    let text = std::fs::read_to_string(config).unwrap();
+    let mirror = text.replace(
+        "mirror_max_bytes = 16777216",
+        "mirror_max_bytes = 134217728",
+    );
+    assert_ne!(mirror, text);
+    std::fs::write(config, mirror).unwrap();
+}
+
+/// A write of rows `r{first}`.. whose `tokens` (128 dimensions) hold lists of the given
+/// lengths, readable by the reader's caller or not; the first write declares `tokens`.
+fn lists(rows: &[(usize, bool)], first: usize, declares: bool) -> Value {
+    // Vectors of zeros and ones keep a row's body under the 1 MiB of a row.
+    let axis = |at: usize, dimensions: usize| -> Vec<u8> {
+        (0..dimensions)
+            .map(|d| u8::from(d == at % dimensions))
+            .collect()
+    };
+    let upserts: Vec<Value> = (rows.iter().enumerate())
+        .map(|(n, &(length, readable))| {
+            let n = first + n;
+            let tokens: Vec<_> = (0..length).map(|j| axis(n + j, 128)).collect();
+            let readers = [if readable { "grp:allow" } else { "grp:deny" }];
+            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": axis(n, 1024),
+                "readers": readers, "tokens": tokens})
+        })
+        .collect();
+    let mut body = json!({"upserts": upserts});
+    if declares {
+        body["settings"] = json!({"dense_element": "f32",
+            "vectors": {"tokens": {"dimensions": 128, "multi": true}}});
+    }
+    body
+}
+
+async fn posted(writer: &super::write_api::Writer, body: Value) {
+    let (status, answer) = writer
+        .post(super::write_api::WRITE_KEY, "dense-fixture", &body)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+}
+
 fn parked_reader_test(selection: &str) {
     let (config, root, _) = tools::fixture();
+    reader_test_on(&config, selection);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Runs the reader's libtest `selection` against the publication of `config`.
+fn reader_test_on(config: &std::path::Path, selection: &str) {
     let binary =
         std::env::var_os("FYRR_ROUTING_TEST_BINARY").expect("reader libtest built by scripts/ci");
     let output = Command::new(binary)
@@ -485,7 +646,6 @@ fn parked_reader_test(selection: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -638,6 +638,7 @@ pub(crate) mod tests {
                 fragments: Vec::new(),
                 quarantined: Vec::new(),
                 filter_writes: None,
+                longest_lists: std::collections::BTreeMap::new(),
             }),
         }
     }

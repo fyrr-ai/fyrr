@@ -39,6 +39,7 @@ pub(crate) async fn publish(
         maintenance_completed,
         carry,
         checked,
+        None,
     )
     .await?;
     verify_lineage(dataset, &lineage).await?;
@@ -64,6 +65,7 @@ pub(crate) async fn write_manifest(
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
     checked: Option<(&ContentPointer, &ContentManifest)>,
+    copied_from: Option<&ContentManifest>,
 ) -> Result<ContentManifest> {
     let (store, root) = namespace_store(config)?;
     // A manifest is immutable: the one checked by the pointer the head still holds is it.
@@ -253,6 +255,15 @@ pub(crate) async fn write_manifest(
     let rejected = &head.rejected_envelope_ids;
     advance(&mut chains, receipts.iter().chain(rejected));
     let open_rejections = open_rejections(open.iter().chain(rejected), applied);
+    // Those of the source of a copy, or of the version before.
+    let before = copied_from.or(previous_manifest);
+    let taken: Vec<_> = (applied.iter())
+        .filter_map(|envelope| match &envelope.payload {
+            fyrr_core::envelope::EnvelopePayload::Content(payload) => Some(&payload.longest_lists),
+            _ => None,
+        })
+        .collect();
+    let longest_lists = longest_lists(config, before.map(|m| &m.longest_lists), &taken);
     let manifest = ContentManifest {
         schema_version: MANIFEST_CONTRACT_VERSION,
         namespace: config.namespace.name.clone(),
@@ -275,6 +286,7 @@ pub(crate) async fn write_manifest(
                 crate::maintenance::crowded_pair_rows(segments).map(|rows| (name, rows))
             })
             .collect(),
+        longest_lists,
         files,
         envelope_ids: receipts,
         lineage: lineage.clone(),
@@ -302,6 +314,25 @@ pub(crate) async fn write_manifest(
     });
     head.updated_at = fyrr_core::clock::now();
     Ok(manifest)
+}
+
+/// The longest list of each multi-vector attribute a publication records: what `before`
+/// recorded, none before the first publication, raised by the lists of what it `taken`. An
+/// attribute `before` does not know (an older release wrote it) stays unknown.
+fn longest_lists(
+    config: &Config,
+    before: Option<&BTreeMap<String, u64>>,
+    taken: &[&BTreeMap<String, u64>],
+) -> BTreeMap<String, u64> {
+    let multi = config.namespace.settings.vectors.iter();
+    multi
+        .filter(|(_, vector)| vector.multi)
+        .filter_map(|(name, _)| {
+            let known = before.map_or(Some(0), |before| before.get(name).copied())?;
+            let longest = taken.iter().filter_map(|lists| lists.get(name).copied());
+            Some((name.clone(), longest.fold(known, u64::max)))
+        })
+        .collect()
 }
 
 /// [`previous_manifest`], whose next one this build writes.
@@ -510,5 +541,35 @@ mod tests {
         assert_eq!(published.err(), Some(WriterError::LeaseLost));
         assert_eq!(objects().await, before);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The longest lists start at nothing with the first publication, rise with what a
+    /// publication takes, and stay unknown after a version that did not know them.
+    #[test]
+    fn longest_lists_are_known_from_the_first_publication_on() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='lists'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n[namespace.write_api]\n\
+             [namespace.vectors.m]\ndimensions=8\nmulti=true\n\
+             [namespace.vectors.s]\ndimensions=8\n",
+        )
+        .unwrap()
+        .config;
+        let lists = |n: u64| BTreeMap::from([("m".to_owned(), n)]);
+        let none = BTreeMap::new();
+        assert_eq!(longest_lists(&config, None, &[]), lists(0));
+        assert_eq!(
+            longest_lists(&config, None, &[&lists(3), &lists(2)]),
+            lists(3)
+        );
+        assert_eq!(
+            longest_lists(&config, Some(&lists(5)), &[&lists(2)]),
+            lists(5)
+        );
+        assert_eq!(
+            longest_lists(&config, Some(&lists(5)), &[&lists(9)]),
+            lists(9)
+        );
+        assert_eq!(longest_lists(&config, Some(&none), &[&lists(1)]), none);
     }
 }

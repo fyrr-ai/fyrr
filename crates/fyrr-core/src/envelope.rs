@@ -156,6 +156,10 @@ pub struct ContentPayload {
     /// written by the write API only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_writes: Option<Box<FilterWrites>>,
+    /// Of each multi-vector attribute the rows carry lists of, the most vectors
+    /// one row carries; written by the write API only.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub longest_lists: std::collections::BTreeMap<String, u64>,
 }
 
 /// What an envelope does to the documents that match a filter. Deletes apply

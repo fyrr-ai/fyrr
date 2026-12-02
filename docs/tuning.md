@@ -218,7 +218,19 @@ codes, then reads the stored vectors of the best of them, about as many rows as 
 a returned score is exact, but a row whose codes score it too low can be
 missing, and `exact: true` scans instead of probing. A query therefore reads
 every vector of each rescored row (2 bytes per dimension, or 4 with
-`dense_element = "f32"`), so its cost grows with the vectors per row. A namespace with fewer vectors than Lance trains an
+`dense_element = "f32"`), so its cost grows with the vectors per row. A request of several
+queries (`queries` or `sub_queries`) reserves memory for the 1,200 rows it may rescore, each
+of the longest list a row of the attribute has held (each publication records it, and a copy
+keeps its source's), or for all the vectors the data files have room for if those are fewer
+or the longest list is not known. The queries run one after the other; while one of them scans
+rows flat (a filter, `exact`, or the rows no index answers for yet), the request also reserves
+what that scan holds at once, and answers `busy` when it does not fit. Lance decodes batches of
+about 1 MiB of vectors, 64 to 1,024 of them (rows of a multi-vector attribute: as many as hold
+that many vectors at the longest list), one batch ahead, computes the distances of one batch
+on each compute thread, and keeps up to 2,400 rows in its top-k; the vectors count at the bytes
+of `dense_element`, and never more than the table holds. Batches of 1,024 rows of 128
+dimensions, one ahead, answered as fast as Lance's default ones decoded on every thread, or
+faster, on 3,000,000 rows; smaller ones were up to 60 % slower. A namespace with fewer vectors than Lance trains an
 index from (a few hundred) is scanned. The partitions of the index are sized by
 the rows that hold vectors, not by the vectors in them.
 
