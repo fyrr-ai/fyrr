@@ -164,8 +164,10 @@ impl MirrorStore {
             let _host = self.host_lock().await.map_err(|_| Self::failure())?;
             self.discard_blob(&file)?;
         }
-        // A complete file that failed verification is downloaded again whole.
-        let unverified = file.symlink_metadata().is_ok();
+        // A complete file that failed verification, or whose download did not
+        // have the recorded digest, is downloaded again whole.
+        let unverified =
+            file.symlink_metadata().is_ok() || crate::sync::lock(&self.refused).contains(&file);
         // A small data file is downloaded whole when the mirror has room for
         // it; otherwise, as a larger one, in pages or past the mirror.
         if let (Some(size), Some(range), false) = (size, &options.range, unverified)
@@ -269,6 +271,11 @@ impl MirrorStore {
             if !self.make_room(metadata.size)? {
                 drop(_host);
                 drop(_lock);
+                if let Some(expected) = self.manifest_digest(&file) {
+                    return self
+                        .verified_in_memory(location, options, counters, &file, download, &expected)
+                        .await;
+                }
                 self.record(counters, Io::Request, 1);
                 let result = self.target().get_opts(location, options).await?;
                 self.record(counters, Io::Bytes, result.range.end - result.range.start);
@@ -302,6 +309,15 @@ impl MirrorStore {
         if written != metadata.size {
             return Err(Self::failure());
         }
+        let actual = hex::encode(hasher.finalize());
+        // A complete file is kept only with the bytes the writer recorded.
+        if self
+            .manifest_digest(&file)
+            .is_some_and(|expected| expected.strip_prefix("sha256:") != Some(actual.as_str()))
+        {
+            crate::sync::lock(&self.refused).insert(file);
+            return Err(Self::failure());
+        }
         #[cfg(test)]
         tests::pause("downloaded");
         let _lock = self.lock.lock().await;
@@ -311,13 +327,14 @@ impl MirrorStore {
         let mut proof = Self::private_file(&checksum, true).map_err(|_| Self::failure())?;
         proof.set_len(0).map_err(|_| Self::failure())?;
         proof.rewind().map_err(|_| Self::failure())?;
-        write!(proof, "{}", hex::encode(hasher.finalize())).map_err(|_| Self::failure())?;
+        write!(proof, "{actual}").map_err(|_| Self::failure())?;
         // Both files are recoverable. Restart verifies their size and checksum.
         #[cfg(test)]
         tests::pause("proof");
         std::fs::rename(&temporary, &file).map_err(|_| Self::failure())?;
         // Pages a concurrent read kept meanwhile are superseded too.
         self.remove_pages(&file).map_err(|_| Self::failure())?;
+        crate::sync::lock(&self.refused).remove(&file);
         #[cfg(test)]
         tests::pause("published");
         crate::sync::lock(&self.verified).insert(
@@ -330,6 +347,54 @@ impl MirrorStore {
             .map_err(|_| Self::failure())?
             .ok_or_else(Self::failure)?;
         Self::blob_result(location, file, options, opened, metadata)
+    }
+
+    /// A small pinned file the mirror has no room for, answered from memory
+    /// once its download has the recorded digest; a larger one is refused
+    /// rather than served unverified.
+    async fn verified_in_memory(
+        &self,
+        location: &Path,
+        options: GetOptions,
+        counters: &IoCounters,
+        file: &std::path::Path,
+        download: GetResult,
+        expected: &str,
+    ) -> Result<GetResult> {
+        let meta = download.meta.clone();
+        if meta.size > range::WHOLE_FILE_BYTES {
+            return Err(Self::failure());
+        }
+        let bytes = download.bytes().await?;
+        self.record(counters, Io::Bytes, bytes.len() as u64);
+        if bytes.len() as u64 != meta.size
+            || expected.strip_prefix("sha256:")
+                != Some(hex::encode(Sha256::digest(&bytes)).as_str())
+        {
+            crate::sync::lock(&self.refused).insert(file.to_owned());
+            return Err(Self::failure());
+        }
+        let range = match (options.head, options.range) {
+            (true, _) => 0..0,
+            (false, Some(range)) => range.as_range(meta.size).map_err(|source| Error::Generic {
+                store: "fyrr immutable mirror",
+                source: Box::new(source),
+            })?,
+            (false, None) => 0..meta.size,
+        };
+        let part = bytes.slice(Self::local(range.start)?..Self::local(range.end)?);
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(
+                futures::stream::once(async move { Ok(part) }).boxed(),
+            ),
+            meta: ObjectMeta {
+                location: location.clone(),
+                ..meta
+            },
+            range,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        })
     }
 
     fn remember_oversized(

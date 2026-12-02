@@ -156,16 +156,42 @@ impl PreparedReader {
         if config.reader.http.is_none() {
             Self::predicate(config, &identity, &policy, None)?;
         }
+        let opened = Self::open_generation(
+            config,
+            &manifest,
+            &mirror,
+            shared_session,
+            &preparation_budget,
+            options,
+        )
+        .await;
         let (dataset, mirror_pin, generation_state, native_session, preparation_reservation) =
-            Self::open_generation(
-                config,
-                &manifest,
-                &mirror,
-                shared_session,
-                &preparation_budget,
-                options,
-            )
-            .await?;
+            match opened {
+                Ok(opened) => opened,
+                // A namespace created again in its place meanwhile has other bytes
+                // at the version's paths, which the mirror refuses: the open was
+                // superseded, as the check below reports when the bytes agree.
+                // Only a head read that shows it says so; any other error stands.
+                Err(StorageUnavailable) => {
+                    let moved = head_cache
+                        .read_fresh(store.as_ref(), &root)
+                        .await
+                        .is_ok_and(|latest| {
+                            !Self::same_lineage(
+                                &latest,
+                                &manifest.publication_id,
+                                manifest.sequence,
+                                &manifest.incarnation,
+                            )
+                        });
+                    return Err(if moved {
+                        PreparationSuperseded
+                    } else {
+                        StorageUnavailable
+                    });
+                }
+                Err(error) => return Err(error),
+            };
         let indexes = verify_indices(&dataset, &manifest, config).await?;
         let reranker = config
             .namespace

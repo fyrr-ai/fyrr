@@ -29,6 +29,15 @@ Serving many users over HTTP is in [HTTP login and users](http-users.md).
   itself; protect the bucket and the mirror host with your own access control
   and storage encryption (see [Encryption at rest](#encryption-at-rest)).
   Anyone who can read the bucket can read every document.
+- **The reader mirror keeps only the files the writer wrote.** The content
+  manifest records the SHA-256 of each file, and a reader keeps no complete
+  copy whose bytes differ: an object replaced, torn or padded to its old size
+  in the bucket, or left from an earlier namespace at the same path, fails
+  with `storage_unavailable` instead of being served from the mirror. This is
+  an integrity check, not a signature: the manifest lies in the same bucket,
+  so whoever can write the bucket can write a manifest that matches other
+  bytes. Pages read before warming has the complete file, and files larger
+  than `reader.mirror_max_bytes`, are not checked against the manifest.
 - **Identity values are hashed, not encrypted.** Reader tokens and subject
   keys are stored as HMAC-SHA256 digests keyed by `identity.hashing_key`, so
   the artifacts do not list user or group names. This hides identities; it

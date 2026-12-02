@@ -159,6 +159,7 @@ fn reservation_falls_back_and_stays_owned_until_last_reference() {
                 .uuid
         ),
         size_bytes: 32 * 1024 * 1024,
+        digest: format!("sha256:{}", "0".repeat(64)),
     });
     let cold = usize::try_from(
         (32 * 1024 * 1024 + 64 * (config.reader.concurrency as u64 + 1)).div_ceil(4096),

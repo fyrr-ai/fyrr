@@ -181,7 +181,14 @@ pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
         transactions: Vec::new(),
     };
     // The copy continues the source's publication sequence: its rows' state
-    // is compared with it.
+    // is compared with it. Its data and index files keep the digests the
+    // source recorded, and a file copied with other bytes is refused.
+    let carried: Vec<_> = manifest
+        .files
+        .iter()
+        .filter(|file| whole(&file.path))
+        .cloned()
+        .collect();
     let copied = write_manifest(
         &destination,
         &cloned,
@@ -192,6 +199,7 @@ pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
         false,
         false,
         Some(&manifest.settings.namespace.attribute_indexes),
+        &carried,
     )
     .await?;
 

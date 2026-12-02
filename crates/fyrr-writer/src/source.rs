@@ -194,6 +194,7 @@ pub async fn purge(config: &Config, source: &str, confirm: bool) -> Result<serde
                 true,
                 false,
                 None,
+                &[],
             )
             .await?;
         }

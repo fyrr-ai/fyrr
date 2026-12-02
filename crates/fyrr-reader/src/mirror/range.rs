@@ -116,6 +116,11 @@ impl MirrorStore {
         let name = blob.file_name()?.to_str()?;
         crate::sync::lock(&self.manifest_sizes).get(name).copied()
     }
+    /// The digest a pinned manifest states for the object behind `blob`.
+    pub(super) fn manifest_digest(&self, blob: &std::path::Path) -> Option<String> {
+        let name = blob.file_name()?.to_str()?;
+        crate::sync::lock(&self.manifest_digests).get(name).cloned()
+    }
     /// A head of a paged file answered from the manifest: no request, no download.
     pub(super) fn head_result(location: &Path, blob: &std::path::Path, size: u64) -> GetResult {
         GetResult {
@@ -143,7 +148,7 @@ impl MirrorStore {
         }
     }
     /// An offset or length within one response or page.
-    fn local(value: u64) -> Result<usize> {
+    pub(super) fn local(value: u64) -> Result<usize> {
         usize::try_from(value).map_err(|_| Self::failure())
     }
     fn page_len(size: u64, page: u64) -> u64 {

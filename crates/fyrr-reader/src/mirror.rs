@@ -46,6 +46,13 @@ pub struct MirrorStore {
     dataset_cache_key: Arc<std::sync::Mutex<Option<(String, String)>>>,
     /// Object sizes stated by the pinned manifests, by blob name.
     manifest_sizes: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
+    /// Digests the pinned manifests state, `sha256:<hex>`, by blob name.
+    manifest_digests: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+    /// Complete files whose download did not have the recorded digest. They are
+    /// read whole again, never in pages, until a download has it.
+    refused: Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
+    /// The digests the bound publication records, by path relative to the dataset root.
+    digests: Option<Arc<std::collections::HashMap<String, String>>>,
     /// Pages of `data/` and `_indices/` files verified in this process, by blob path.
     verified_pages: Arc<std::sync::Mutex<BTreeMap<PathBuf, range::VerifiedPages>>>,
     /// The content publication that version manifest entries are bound to.
@@ -346,10 +353,22 @@ impl MirrorStore {
     /// namespace recreated at the same URI reuses their names for other bytes. Their
     /// entries are bound to the content publication that pins them, and are not
     /// cached (`None`) without one. Every other immutable name is unique to the
-    /// write that created it and is reached only through such a manifest.
+    /// write that created it and is reached only through such a manifest. A file
+    /// whose digest the bound publication records is also bound to that digest:
+    /// publications that expect other bytes at one path (a restore, a copy)
+    /// never share a copy or its verification.
     fn blob_name(&self, prefix: &str, path: &str) -> Option<String> {
+        let expected = self.digests.as_ref().and_then(|digests| {
+            let key = crate::sync::lock(&self.dataset_cache_key);
+            let relative = path
+                .strip_prefix(key.as_ref()?.1.as_str())?
+                .strip_prefix('/')?;
+            digests.get(relative).cloned()
+        });
         let key = if self.version_manifest(path) {
             format!("{prefix}:{path}:{}", self.publication.as_deref()?)
+        } else if let Some(expected) = expected {
+            format!("{prefix}:{path}:{expected}")
         } else {
             format!("{prefix}:{path}")
         };
@@ -494,6 +513,9 @@ impl MirrorStore {
             sizes: Arc::default(),
             dataset_cache_key: Arc::default(),
             manifest_sizes: Arc::default(),
+            manifest_digests: Arc::default(),
+            refused: Arc::default(),
+            digests: None,
             verified_pages: Arc::default(),
             publication: None,
             version_manifests: None,
@@ -508,6 +530,13 @@ impl MirrorStore {
         let mut bound = self.clone();
         bound.publication = Some(digest(&fyrr_core::write_contract(manifest)));
         bound.version_manifests = Some(Self::version_manifests(&manifest.files));
+        bound.digests = Some(Arc::new(
+            manifest
+                .files
+                .iter()
+                .map(|file| (file.path.clone(), file.digest.clone()))
+                .collect(),
+        ));
         bound
     }
     /// The version manifests among a publication's files.
@@ -678,6 +707,12 @@ impl MirrorStore {
                 .cloned()
                 .zip(files.iter().map(|f| f.size_bytes)),
         );
+        crate::sync::lock(&self.manifest_digests).extend(
+            blobs
+                .iter()
+                .cloned()
+                .zip(files.iter().map(|f| f.digest.clone())),
+        );
         Ok(Arc::new(MirrorLease {
             mirror: self.clone(),
             holder: std::sync::Mutex::new(Some(Arc::new(holder))),
@@ -700,6 +735,11 @@ impl MirrorStore {
             return Ok(());
         }
         crate::sync::lock(&self.manifest_sizes).retain(|name, _| allowed.contains(name));
+        crate::sync::lock(&self.manifest_digests).retain(|name, _| allowed.contains(name));
+        crate::sync::lock(&self.refused).retain(|blob| {
+            blob.file_name()
+                .is_some_and(|name| allowed.contains(name.to_string_lossy().as_ref()))
+        });
         crate::sync::lock(&self.verified_pages).retain(|blob, _| {
             blob.file_name()
                 .is_some_and(|name| allowed.contains(name.to_string_lossy().as_ref()))
@@ -910,6 +950,13 @@ impl MirrorStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
+        // A copy kept for an earlier pin holds the bytes the writer recorded too.
+        if self
+            .manifest_digest(path)
+            .is_some_and(|expected| expected.strip_prefix("sha256:") != Some(proof.as_str()))
+        {
+            return Ok(false);
+        }
         if proof != crate::file_digest::sha256(&mut file)?
             || CachedFile::of(&file.metadata()?) != *fingerprint
             || Self::file_fingerprint(&path.with_extension("checksum"))?.as_ref() != checksum

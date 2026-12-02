@@ -2521,6 +2521,52 @@ async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A restore takes the files of the older publication back with the digests
+/// their writer recorded, not with what their bytes are now: a file damaged
+/// since then is refused by readers.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_restore_keeps_the_recorded_digests_on_storage() {
+    use super::coordination::publication;
+    let (config, root, writer) = started("open = true").await;
+    let namespace = "dense-fixture";
+    let row = |n: usize| json!({"id": format!("d{n}"), "text": format!("text {n}"), "vector": vector(n, 16)});
+    let post = async |body: &Value| writer.post(ADMIN_KEY, namespace, body).await;
+    let settings = json!({"embedding": {"dimensions": 16}});
+    let first = json!({"settings": settings, "upserts": [row(0)]});
+    assert_eq!(post(&first).await.0, 200);
+    let before = publication(&config).await.1;
+    let replace = json!({"upserts": [row(1)], "deletes": ["d0"]});
+    assert_eq!(post(&replace).await.0, 200);
+    let current = publication(&config).await.1;
+    let gone = before
+        .files
+        .iter()
+        .find(|file| {
+            file.path.starts_with("data/") && !current.files.iter().any(|c| c.path == file.path)
+        })
+        .expect("the first data file is not in the current version")
+        .clone();
+    let file = storage(&config).join("dataset.lance").join(&gone.path);
+    let mut bytes = std::fs::read(&file).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xff;
+    std::fs::write(&file, &bytes).unwrap();
+
+    run_when_free(&config, &["writer", "restore", &before.publication_id]).await;
+    let restored = publication(&config).await.1;
+    let entry = restored.files.iter().find(|f| f.path == gone.path).unwrap();
+    assert_eq!(entry.digest, gone.digest);
+    drop(writer);
+    let prewarm = run(&config, &["reader", "prewarm"]);
+    assert!(
+        !prewarm.status.success() && report(&prewarm).contains("storage_unavailable"),
+        "{}",
+        report(&prewarm)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Refused writes of the API are answered 409 each time, also after a restore; the
 /// writes between them publish, and none leaves an envelope ID, a marker, a chain or
 /// a data file.

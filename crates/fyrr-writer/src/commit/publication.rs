@@ -8,7 +8,8 @@ use lance_index::metrics::NoOpMetricsCollector;
 /// `applied` are the envelopes it applies; the head names those it rejects.
 /// `carry` holds the options of the indexes that stand as they were built: the
 /// manifest before's by default. An index that is not in it was built by this
-/// work, with the analyzer of the settings.
+/// work, with the analyzer of the settings. `known` are files of another
+/// publication that this one takes as they are, with the digests recorded there.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish(
     config: &Config,
@@ -20,6 +21,7 @@ pub(crate) async fn publish(
     acl_changed: bool,
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
+    known: &[FileRef],
 ) -> Result<u64> {
     let manifest = write_manifest(
         config,
@@ -31,6 +33,7 @@ pub(crate) async fn publish(
         acl_changed,
         maintenance_completed,
         carry,
+        known,
     )
     .await?;
     verify_lineage(dataset, &lineage).await?;
@@ -55,6 +58,7 @@ pub(crate) async fn write_manifest(
     acl_changed: bool,
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
+    known: &[FileRef],
 ) -> Result<ContentManifest> {
     let (store, root) = namespace_store(config)?;
     let previous_manifest = rewritable_manifest(store.as_ref(), &root, head).await?;
@@ -160,6 +164,8 @@ pub(crate) async fn write_manifest(
         previous_manifest.as_ref(),
         &indexes,
         &actual,
+        applied,
+        known,
     )
     .await?;
     let sizes = fyrr_reader::storage::file_sizes(&files);
@@ -332,6 +338,7 @@ pub(crate) async fn previous_manifest(
     Ok(previous_manifest)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn file_inventory(
     store: &dyn ObjectStore,
     root: &Path,
@@ -339,20 +346,23 @@ async fn file_inventory(
     previous_manifest: Option<&ContentManifest>,
     indexes: &[IndexIdentity],
     segments: &[IndexMetadata],
+    applied: &[&PreparedEnvelope],
+    known: &[FileRef],
 ) -> Result<Vec<FileRef>> {
     let index_uuids: HashSet<_> = indexes.iter().map(|index| index.uuid.as_str()).collect();
-    // Carry immutable file sizes forward. Incremental publications inspect only
-    // new data/deletion files, not the whole S3 corpus; Lance's metadata names the
-    // files of a new index segment and their sizes.
+    // Carry immutable files forward. Incremental publications inspect only the
+    // new data, deletion, manifest and transaction files, not the whole S3
+    // corpus; Lance's metadata names the files of a new index segment.
     let dataset_root = root.clone().join("dataset.lance");
-    let mut inventory: std::collections::BTreeMap<String, u64> = previous_manifest
+    let mut inventory: BTreeMap<String, (u64, String)> = previous_manifest
         .map(|m| {
             m.files
                 .iter()
-                .map(|f| (f.path.clone(), f.size_bytes))
+                .map(|f| (f.path.clone(), (f.size_bytes, f.digest.clone())))
                 .collect()
         })
         .unwrap_or_default();
+    let mut new_paths = Vec::new();
     if previous_manifest.is_none() {
         let objects: Vec<_> = store
             .list(Some(&dataset_root))
@@ -361,36 +371,27 @@ async fn file_inventory(
             .map_err(|_| WriterError::FileInventoryUnavailable)?;
         for object in objects {
             if object.location.prefix_match(&dataset_root).is_some() {
-                inventory.insert(
-                    fyrr_reader::storage::relative_path(&object.location, &dataset_root),
-                    object.size,
-                );
+                new_paths.push(fyrr_reader::storage::relative_path(
+                    &object.location,
+                    &dataset_root,
+                ));
             }
         }
     } else {
         let mut paths = fyrr_reader::storage::data_paths(dataset);
         let manifest_path = &dataset.manifest_location().path;
-        let relative = fyrr_reader::storage::relative_path(manifest_path, &dataset_root);
-        paths.insert(relative);
+        paths.insert(fyrr_reader::storage::relative_path(
+            manifest_path,
+            &dataset_root,
+        ));
         if let Some(transaction) = &dataset.manifest().transaction_file {
             paths.insert(format!("_transactions/{transaction}"));
         }
-        let new_paths = paths
-            .into_iter()
-            .filter(|path| !inventory.contains_key(path))
-            .collect::<Vec<_>>();
-        let native_root = &dataset_root;
-        for (path, size) in crate::io::bounded(new_paths, |path| async move {
-            let metadata = store
-                .head(&Path::from(format!("{native_root}/{path}")))
-                .await
-                .map_err(|_| WriterError::FileInventoryUnavailable)?;
-            Ok((path, metadata.size))
-        })
-        .await?
-        {
-            inventory.insert(path, size);
-        }
+        new_paths.extend(
+            paths
+                .into_iter()
+                .filter(|path| !inventory.contains_key(path)),
+        );
         let old_uuids: BTreeSet<_> = previous_manifest
             .iter()
             .flat_map(|m| &m.indexes)
@@ -403,32 +404,101 @@ async fn file_inventory(
                     .files
                     .as_ref()
                     .ok_or(WriterError::FileInventoryUnavailable)?;
-                inventory.extend(
+                new_paths.extend(
                     files
                         .iter()
-                        .map(|file| (format!("_indices/{uuid}/{}", file.path), file.size_bytes)),
+                        .map(|file| format!("_indices/{uuid}/{}", file.path)),
                 );
             }
         }
     }
     let referenced = fyrr_reader::storage::data_paths(dataset);
     let manifest_path = dataset.manifest_location().path.to_string();
-    inventory.retain(|path, _| {
+    let published = |path: &str| {
         referenced.contains(path)
             || manifest_path.ends_with(&format!("/{path}"))
             || dataset
                 .manifest()
                 .transaction_file
                 .as_ref()
-                .is_some_and(|tx| path == &format!("_transactions/{tx}"))
+                .is_some_and(|tx| path == format!("_transactions/{tx}"))
             || path
                 .strip_prefix("_indices/")
                 .and_then(|path| path.split_once('/'))
                 .is_some_and(|(uuid, _)| index_uuids.contains(uuid))
-    });
+    };
+    new_paths.retain(|path| published(path));
+    // A new file's size and digest come from what wrote it: the worker that
+    // prepared its fragment (the committer read it back to verify it), or this
+    // process, whose writes through Lance are digested on their way to storage.
+    let prepared: HashMap<&str, &FileRef> = applied
+        .iter()
+        .filter_map(|envelope| match &envelope.payload {
+            EnvelopePayload::Content(content) => Some(&content.fragments),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|fragment| &fragment.files)
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    let data = dataset.data_dir();
+    let lance_root = data
+        .as_ref()
+        .strip_suffix("/data")
+        .ok_or(WriterError::FileInventoryUnavailable)?;
+    let known: HashMap<&str, &FileRef> = known.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut unknown = Vec::new();
+    for path in new_paths {
+        let written = fyrr_reader::storage::written::take(&format!("{lance_root}/{path}"));
+        // A file another publication recorded keeps its digest: a copy of other
+        // bytes is refused, and one copied server-side or not copied at all (a
+        // restore) is not read again.
+        if let Some(file) = known.get(path.as_str()) {
+            if written
+                .is_some_and(|(size, digest)| (size, &digest) != (file.size_bytes, &file.digest))
+            {
+                return Err(WriterError::CopyIncomplete);
+            }
+            inventory.insert(path, (file.size_bytes, file.digest.clone()));
+            continue;
+        }
+        match written.or_else(|| {
+            prepared
+                .get(path.as_str())
+                .map(|file| (file.size_bytes, file.digest.clone()))
+        }) {
+            Some(written) => {
+                inventory.insert(path, written);
+            }
+            None => unknown.push(path),
+        }
+    }
+    // Only a file that neither knows is read back: one an earlier process
+    // wrote before it stopped (a recovered commit), or one Lance wrote through
+    // a store this process does not record (`namespace copy` into a fresh
+    // namespace records its own).
+    let native_root = &dataset_root;
+    for (path, read) in crate::io::bounded(unknown, |path| async move {
+        let read = fyrr_reader::storage::written::read(
+            store,
+            &Path::from(format!("{native_root}/{path}")),
+        )
+        .await
+        .map_err(|_| WriterError::FileInventoryUnavailable)?;
+        Ok((path, read))
+    })
+    .await?
+    {
+        inventory.insert(path, read);
+    }
+    inventory.retain(|path, _| published(path));
     let files = inventory
         .into_iter()
-        .map(|(path, size_bytes)| FileRef { path, size_bytes })
+        .map(|(path, (size_bytes, digest))| FileRef {
+            path,
+            size_bytes,
+            digest,
+        })
         .collect();
     Ok(files)
 }

@@ -1344,10 +1344,12 @@ pub(crate) async fn bind_files(
             .await?
             .bytes()
             .await?;
-        bound.extend_from_slice(digest(&bytes).as_bytes());
+        let file = digest(&bytes);
+        bound.extend_from_slice(file.as_bytes());
         files.push(FileRef {
             path: path.clone(),
             size_bytes: bytes.len() as u64,
+            digest: file,
         });
     }
     Ok((files, digest(&bound)))

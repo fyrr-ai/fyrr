@@ -142,6 +142,36 @@ fn fetched(config: &Path, root_id: &str) -> String {
     found["structuredContent"]["documents"].to_string()
 }
 
+/// A source file whose bytes are not the ones the source recorded is not
+/// copied as the copy's own: the copy is refused before its head is written,
+/// and completes once the recorded bytes are back.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_copy_refuses_a_source_file_the_writer_did_not_write_on_local_storage() {
+    let (config, root) = setup_on(Backend::Local);
+    success(&config, &["writer", "namespace", "create"]);
+    sync(&config);
+    success(&config, &["writer", "commit"]);
+    let file =
+        std::fs::read_dir(storage_of(&config).join("namespaces/dense-fixture/dataset.lance/data"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .max_by_key(|path| path.metadata().unwrap().len())
+            .unwrap();
+    let written = std::fs::read(&file).unwrap();
+    let mut damaged = written.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 0xff;
+    std::fs::write(&file, &damaged).unwrap();
+
+    let destination = elsewhere(&config, "damaged", None);
+    refused(&copy(&config, &destination), "copy_incomplete");
+    std::fs::write(&file, &written).unwrap();
+    copied(&config, &destination);
+    success(&destination, &["reader", "prewarm"]);
+    drop(root);
+}
+
 #[allow(clippy::print_stderr)]
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]

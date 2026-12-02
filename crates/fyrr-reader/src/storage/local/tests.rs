@@ -215,6 +215,7 @@ fn local_store_child_process() {
                 &[fyrr_core::envelope::FileRef {
                     path: "data/new.lance".into(),
                     size_bytes: 6,
+                    digest: format!("sha256:{}", "0".repeat(64)),
                 }],
             )
             .unwrap();
@@ -1231,6 +1232,7 @@ fn local_native_process_restart_preserves_unpublished_reference() {
             &[fyrr_core::envelope::FileRef {
                 path: "data/new.lance".into(),
                 size_bytes: 6,
+                digest: format!("sha256:{}", "0".repeat(64)),
             }],
         )
         .unwrap();

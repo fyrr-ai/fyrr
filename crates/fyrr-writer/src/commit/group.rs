@@ -244,6 +244,7 @@ pub(crate) async fn commit_as(
         acl_changed,
         false,
         None,
+        &[],
     )
     .await?;
     stage(stage_timings, "publication", publication_start);
