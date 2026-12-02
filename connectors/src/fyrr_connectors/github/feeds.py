@@ -11,7 +11,7 @@ from enum import StrEnum
 from typing import Any
 
 from ..validate import MAX_CURSOR_BYTES
-from .client import Client, instant, number, object_id
+from .client import ApiError, Client, instant, number, object_id
 from .config import RepositoryScope, Scope
 
 
@@ -216,7 +216,29 @@ class Cursor:
         return text
 
 
-def conversations(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
+def _hint_parent(client: Client, path: str) -> dict[str, Any] | None:
+    """The parent of a hint, or None when it answers 404: the hint is stale (a
+    deleted or transferred issue or pull request) and is skipped. Skipping
+    deletes nothing; the canonical read of a known root decides that."""
+    try:
+        return client.get(path)
+    except ApiError as error:
+        if error.status == 404:
+            return None
+        raise
+
+
+def conversations(
+    client: Client,
+    repo: Repository,
+    scope: RepositoryScope,
+    since: str | None,
+    *,
+    skip_missing: bool = False,
+):
+    """Issues and pull requests updated since `since`. A pull request whose own
+    resource answers 404 fails the read, unless `skip_missing` (content hints)
+    skips it: a listing must not leave out what it could not read."""
     bound = instant(since)
     overlap = (bound - timedelta(hours=1)).isoformat() if bound else None
     if scope.issues or scope.pull_requests:
@@ -232,9 +254,11 @@ def conversations(client: Client, repo: Repository, scope: RepositoryScope, sinc
                     )
                 elif "pull_request" in entry and scope.pull_requests:
                     ordinal = number(entry.get("number"))
-                    parent = client.get(repo.path + f"/pulls/{ordinal}")
+                    path = repo.path + f"/pulls/{ordinal}"
+                    parent = _hint_parent(client, path) if skip_missing else client.get(path)
                     repo.verify(client)
-                    yield ConversationRef(repo.id, FeedKind.PR, object_id(parent), ordinal)
+                    if parent is not None:
+                        yield ConversationRef(repo.id, FeedKind.PR, object_id(parent), ordinal)
 
 
 def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
@@ -265,11 +289,15 @@ def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, sinc
                 if match is None:
                     raise ValueError("github_response_invalid")
                 kind, ordinal = match.groups()
-                parent = client.get(repo.path + f"/{kind}/{ordinal}")
+                parent = _hint_parent(client, repo.path + f"/{kind}/{ordinal}")
+                if parent is None:
+                    continue
                 is_pr = kind == "pulls" or "pull_request" in parent
                 if is_pr and scope.pull_requests:
                     if kind != "pulls":
-                        parent = client.get(repo.path + f"/pulls/{ordinal}")
+                        parent = _hint_parent(client, repo.path + f"/pulls/{ordinal}")
+                        if parent is None:
+                            continue
                     yield ConversationRef(
                         repo.id, FeedKind.PR, object_id(parent), number(int(ordinal))
                     )

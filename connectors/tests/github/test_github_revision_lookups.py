@@ -5,6 +5,8 @@ from dataclasses import replace
 
 import pytest
 
+from fyrr_connectors.github.client import ApiError
+
 
 def counted(index, *, lookup_only=False):
     """The roots of each `lookup_revisions` call the next runs make."""
@@ -91,3 +93,47 @@ def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
     deleted = [run for run in range(4, 12) if later(run).get(issue, {}).get("op") == "delete"]
     assert len(deleted) == 1
     assert issue not in index.published
+
+
+@pytest.mark.parametrize(
+    ("path", "setup"),
+    [
+        # The issue listing names pull request 5, whose own resource is gone.
+        ("/repos/synthetic/repo-1/pulls/5", lambda github: github.topic(kind="pr", number=5)),
+        # A comment hint names issue 3, whose own resource is gone.
+        (
+            "/repos/synthetic/repo-1/issues/3",
+            lambda github: (github.topic(number=3), github.comment(number=3, body="Hint.")),
+        ),
+    ],
+    ids=["pull-request", "comment"],
+)
+def test_a_hint_whose_parent_stays_404_is_skipped_and_the_run_moves_on(github, index, path, setup):
+    """A stale hint (its issue or pull request deleted or transferred) answered
+    404 on every read and failed every run at the same cursor. It is skipped:
+    the run publishes the rest and moves on, and deletes nothing for it (#399, N81)."""
+    github.topic(body="Issue body.")
+    index.sync()
+    github._tick += 180
+    setup(github)
+    github.topic(number=2, body="Healthy.")
+    github.fail(path, 404, times=1000)
+    for _ in range(2):
+        before = index.cursor
+        changes = index.sync()
+        assert index.cursor != before
+        assert all(change["op"] == "upsert" for change in changes.values())
+    assert any(root.endswith(":2") for root in index.published)
+
+
+@pytest.mark.parametrize("status", [500, 403])
+def test_a_hint_parent_that_fails_otherwise_still_fails_the_run(github, index, status):
+    github.topic(body="Issue body.")
+    index.sync()
+    github._tick += 180
+    github.topic(kind="pr", number=5)
+    github.fail("/repos/synthetic/repo-1/pulls/5", status, times=1000)
+    before = index.cursor
+    with pytest.raises(ApiError):
+        index.sync()
+    assert index.cursor == before

@@ -326,7 +326,7 @@ class GitHub(Connector[Settings, Scope]):
             repo = self.repos[item.id]
             previous = state.repos.get(item.id, RepoCursor())
             frontier = self.client.server_time.isoformat()
-            refs = list(conversations(self.client, repo, item, previous.since))
+            refs = list(conversations(self.client, repo, item, previous.since, skip_missing=True))
             if len(refs) > MAX_ENTRIES:
                 raise ValueError("github_conversation_limit")
             # Hints are not deduplicated: a later canonical read can contradict an earlier one.
