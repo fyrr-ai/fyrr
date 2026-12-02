@@ -339,10 +339,12 @@ impl PreparedReader {
             .enumerate()
             .map(|(row, id)| (*id, row))
             .collect();
-        for hit in &selected {
-            let candidate = &hit.candidate;
-            let row = *rows.get(&candidate.row_id).ok_or(StorageUnavailable)?;
-            let raw = strings(&batch, "metadata_json")?.value(row);
+        let texts = strings(&batch, "metadata_json")?;
+        // A row that several sub-queries select is read once: what is read here
+        // depends on the row alone, and the excerpts stay per hit.
+        for row_id in &row_ids {
+            let row = *rows.get(row_id).ok_or(StorageUnavailable)?;
+            let raw = texts.value(row);
 
             // Typed parsing skips potentially large private permission state.
             let stored: StoredText =
@@ -354,12 +356,9 @@ impl PreparedReader {
                 serde_json::from_str(raw).map_err(|_| PublicationRowsInvalid)?;
             let common =
                 self.with_connector_columns(&batch, row, common.ok_or(PublicationRowsInvalid)?)?;
-            metadata.insert(candidate.row_id, (common, private));
+            metadata.insert(*row_id, (common, private));
             if !returned.is_empty() {
-                attributes.insert(
-                    candidate.row_id,
-                    self.row_attributes(&batch, row, returned)?,
-                );
+                attributes.insert(*row_id, self.row_attributes(&batch, row, returned)?);
             }
         }
         if recency_text.is_some() {

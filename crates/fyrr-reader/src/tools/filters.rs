@@ -638,15 +638,7 @@ impl PreparedReader {
                 if cost > self.config.reader.filter_count_max_rows {
                     return Err(ScanLimitExceeded);
                 }
-                for row in 0..batch.num_rows() {
-                    let key = (
-                        strings(&batch, "source_id")?.value(row).to_owned(),
-                        strings(&batch, "root_id")?.value(row).to_owned(),
-                    );
-                    if seen.insert(key) {
-                        visit(&batch, row)?;
-                    }
-                }
+                visit_new_documents(&batch, &mut seen, &mut visit)?;
             }
             telemetry.filter_rows_scanned = cost as u64;
             self.stage(&mut telemetry, "filter_counts", stage, counters);
@@ -708,3 +700,29 @@ impl PreparedReader {
         })
     }
 }
+
+/// Calls `visit` for each row of `batch` whose document (`source_id`,
+/// `root_id`) `seen` does not hold yet, and adds it to `seen`. The records of a
+/// document mostly follow one another: a row of the same document as the row
+/// before it is seen, and is skipped without allocating.
+fn visit_new_documents(
+    batch: &RecordBatch,
+    seen: &mut BTreeSet<(String, String)>,
+    mut visit: impl FnMut(&RecordBatch, usize) -> Result<()>,
+) -> Result<()> {
+    let (sources, roots) = (strings(batch, "source_id")?, strings(batch, "root_id")?);
+    for row in 0..batch.num_rows() {
+        let key = (sources.value(row), roots.value(row));
+        if row > 0 && key == (sources.value(row - 1), roots.value(row - 1)) {
+            continue;
+        }
+        if seen.insert((key.0.to_owned(), key.1.to_owned())) {
+            visit(batch, row)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "scan_tests.rs"]
+mod scan_tests;

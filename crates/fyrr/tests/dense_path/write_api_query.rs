@@ -2560,3 +2560,59 @@ async fn identity_write_api_refuses_a_phrase_on_a_namespace_without_positions_on
         );
     }
 }
+
+/// Sub-queries that find the same record each get their own excerpt: the
+/// record is a hit of each, in request order, with the passage and highlights
+/// of its own query, as a request with that query alone answers.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_gives_each_sub_query_its_own_excerpt_of_a_shared_record_on_storage() {
+    let (config, root, writer) = started("").await;
+    // `alpha` opens the record and `bravo` ends it, farther apart than an excerpt.
+    let text = format!("alpha {}bravo", "filler words between them. ".repeat(100));
+    assert!(text.chars().count() > 2 * 1200);
+    embed(&root, &[&text, "alpha", "bravo"]);
+    let row = json!({"id": "x", "text": text, "readers": ["usr:x"]});
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &json!({"upserts": [row]}))
+            .await
+            .0,
+        200
+    );
+    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let excerpts = |answer: &(u16, Value)| -> Vec<Value> {
+        assert_eq!(answer.0, 200, "{}", answer.1);
+        answer.1["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| {
+                assert_eq!(hit["record_id"], "x:0", "{hit}");
+                hit["excerpt"].clone()
+            })
+            .collect()
+    };
+    let fields = json!({"highlights": true});
+    let alone = |query: &str| json!({"query": query, "limit": 1, "fields": fields});
+    let alpha = excerpts(&ask(&reader, alone("alpha")).await);
+    let bravo = excerpts(&ask(&reader, alone("bravo")).await);
+    let both = ask(
+        &reader,
+        json!({"sub_queries": [{"query": "alpha", "limit": 1}, {"query": "bravo", "limit": 1}],
+               "fields": fields}),
+    )
+    .await;
+    let indexes: Vec<_> = both.1["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["query_index"].clone())
+        .collect();
+    assert_eq!(indexes, [json!(0), json!(1)], "{}", both.1);
+    assert_eq!(excerpts(&both), [alpha[0].clone(), bravo[0].clone()]);
+    assert_ne!(alpha[0]["start"], bravo[0]["start"]);
+    assert_eq!(alpha[0]["highlights"], json!([[0, 5]]));
+    let end = text.chars().count();
+    assert_eq!(bravo[0]["highlights"], json!([[end - 5, end]]));
+}
