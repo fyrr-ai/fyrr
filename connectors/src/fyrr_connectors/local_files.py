@@ -4,6 +4,7 @@ import errno
 import hashlib
 import os
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 from .arrow import Delete, Metadata, Section, Upsert, document_changes
@@ -99,6 +100,10 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
         def hand(change: Upsert | Delete) -> Iterator[ContentBatch]:
             nonlocal size
             weight = document_changes([change]).get_total_buffer_size()
+            if weight > self.context.limits.max_bytes and isinstance(change, Upsert):
+                # Its own row is over a batch: quarantined, as a file over the text limit is.
+                change = replace(change, sections=[Section(text="\0")])
+                weight = document_changes([change]).get_total_buffer_size()
             if changes and size + weight > self.context.limits.max_bytes:
                 yield batch()
             changes.append(change)

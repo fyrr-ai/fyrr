@@ -280,3 +280,27 @@ def test_a_directory_replaced_by_a_link_before_its_walk_is_not_followed(
     writer = Writer()
     writer.sync([root])
     assert sorted(writer.commit()) == ["top.txt"]
+
+
+def test_a_file_whose_row_is_over_a_batch_is_quarantined(tmp_path: Path) -> None:
+    """A batch limit of 1 MiB with a text limit one byte under it, as validation
+    allows: a file at the text limit is not quarantined for its text, but its
+    row is over a batch, which fyrr refuses on every retry. It is quarantined."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "big.txt").write_bytes(b"a" * ((1 << 20) - 1))
+    limits = Limits(max_rows=256, max_bytes=1 << 20, document_max_bytes=(1 << 20) - 1)
+    connector = LocalFiles(
+        SourceContext(
+            source_id="files",
+            permissions="fixed",
+            readers=("grp:a",),
+            settings=NoConfig(),
+            scope=LocalFilesScope.parse({"paths": [str(root)]}),
+            limits=limits,
+        )
+    )
+    (batch,) = connector.content(None)
+    assert batch.changes.get_total_buffer_size() <= limits.max_bytes
+    (change,) = rows_to_json(batch.changes)
+    assert [section["text"] for section in change["sections"]] == ["\0"]
