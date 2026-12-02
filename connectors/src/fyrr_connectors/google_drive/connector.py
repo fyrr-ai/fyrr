@@ -297,9 +297,15 @@ class GoogleDrive(Connector[Settings, Scope]):
         durable, sent = state.encode(), cursor
         pending: dict[str, Upsert | Delete] = {}
         size = 0
+        # Pending changes that exceed the limit alone, even quarantined: refused
+        # once a batch would carry one, unless a later change of the file
+        # replaces it first.
+        oversized: set[str] = set()
 
         def flush() -> ContentBatch:
             nonlocal size, sent
+            if oversized:
+                raise ValueError("google_drive_batch_limit")
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=durable)
             pending.clear()
             size, sent = 0, durable
@@ -313,27 +319,31 @@ class GoogleDrive(Connector[Settings, Scope]):
                         if encoded.get_total_buffer_size() > limits.max_bytes and isinstance(
                             change, Upsert
                         ):
-                            change = replace(change, sections=QUARANTINE)
+                            # The writer applies a fixed connection's readers
+                            # from the source configuration: the marker needs none.
+                            change = replace(change, sections=QUARANTINE, readers=())
                             encoded = document_changes([change])
-                        if encoded.get_total_buffer_size() > limits.max_bytes:
-                            raise ValueError("google_drive_batch_limit")
                         # The sum of the pending changes' `batch_weight`s bounds
                         # the batch's bytes, readers and metadata included.
                         weight = batch_weight(encoded)
-                        previous = pending.get(change.root_id)
+                        previous = pending.pop(change.root_id, None)
+                        oversized.discard(change.root_id)
                         old_weight = batch_weight(document_changes([previous])) if previous else 0
-                        candidate = {**pending, change.root_id: change}
-                        bound = size - old_weight + weight
+                        size -= old_weight
                         if pending and (
-                            (previous is None and len(pending) >= limits.max_rows)
-                            or batch_bytes(candidate.values(), bound, limits.max_bytes)
+                            len(pending) >= limits.max_rows
+                            or batch_bytes(
+                                [*pending.values(), change], size + weight, limits.max_bytes
+                            )
                             > limits.max_bytes
                         ):
                             yield flush()
-                            old_weight = 0
-                        # A later change of a file replaces an earlier one of this batch.
+                        # A later change of a file replaces an earlier one of this
+                        # batch, at the end: the others keep the order they came in.
                         pending[change.root_id] = change
-                        size += weight - old_weight
+                        size += weight
+                        if encoded.get_total_buffer_size() > limits.max_bytes:
+                            oversized.add(change.root_id)
                 step()
                 durable = state.encode()
         if pending or durable != sent:

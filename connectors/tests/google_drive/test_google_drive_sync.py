@@ -311,3 +311,62 @@ def test_a_batch_counts_the_readers_of_its_documents_against_the_limit(
     assert [roots for roots, _ in split] == [["doc-a"], ["doc-b"]]
     assert all(bytes_ <= size - 1 for _, bytes_ in split)
     assert [roots for roots, _ in batches(size)] == [["doc-a", "doc-b"]]
+
+
+def _exported(file_id: str):
+    return lambda path, _params: path.endswith(f"/files/{file_id}/export")
+
+
+def test_a_file_changed_again_follows_the_changes_before_it(drive: FakeDrive, index: Index) -> None:
+    """A change that replaces an earlier one of the same file in a batch takes
+    its place at the end: a delete between them stays before it, as the writer
+    needs when the later version holds more rows than a source may."""
+    drive.put("doc-a", b"First.", owner=ALICE)
+    drive.put("doc-b", b"B.", owner=ALICE)
+    index.sync()
+    drive.put("doc-a", b"Second.", owner=ALICE)
+    drive.touch("doc-b", trashed=True)
+    drive.put("doc-c", b"C.", owner=ALICE)
+    # While the sync reads it, the file changes again: the next page reports it.
+    drive.after(_exported("doc-a"), lambda: drive.put("doc-a", b"Third.", owner=ALICE))
+    index.sync()
+    last = index.batches[-1]
+    assert [(root, change["op"]) for root, change in last.items()] == [
+        ("doc-b", "delete"),
+        ("doc-c", "upsert"),
+        ("doc-a", "upsert"),
+    ]
+    assert last["doc-a"]["sections"][0]["text"].endswith("Third.")
+
+
+def test_an_oversized_edit_trashed_on_the_next_page_is_deleted(
+    drive: FakeDrive, index: Index
+) -> None:
+    """An edit too large with its readers is quarantined without them, and a
+    trash event on a later page replaces it before any batch carries it."""
+    drive.put("doc-a", b"A.", owner=ALICE)
+    drive.put("doc-b", b"B.", owner=ALICE)
+    index.sync()
+    index.readers = [f"grp:{n:04}" + "r" * 590 for n in range(1800)]
+    drive.put("doc-a", b"Edited.", owner=ALICE)
+    drive.put("doc-c", b"C.", owner=ALICE)
+    drive.put("doc-d", b"D.", owner=ALICE)
+    # Trashed while the sync reads it: the next page reports it.
+    drive.after(_exported("doc-a"), lambda: drive.touch("doc-a", trashed=True))
+    changes = index.sync()
+    assert changes["doc-a"]["op"] == "delete"
+
+
+def test_a_file_too_large_for_a_batch_is_quarantined(drive: FakeDrive, index: Index) -> None:
+    drive.put("doc-big", b"x" * 60000, owner=ALICE)
+    index.limits = {**LIMITS, "max_bytes": 30000}
+    seen = index.sync()
+    assert seen["doc-big"]["sections"] == [{"text": "\0"}]
+    assert seen["doc-big"]["readers"] == []
+
+
+def test_a_marker_too_large_for_a_batch_is_refused(drive: FakeDrive, index: Index) -> None:
+    drive.put("doc-big", b"x" * 60000, owner=ALICE)
+    index.limits = {**LIMITS, "max_bytes": 64}
+    with pytest.raises(ValueError, match="google_drive_batch_limit"):
+        index.sync()
