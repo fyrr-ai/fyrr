@@ -141,6 +141,14 @@ out="$5"
 mkdir -p "$out"
 date +%s%N > "$out/fyrr_connectors-0.0.0-py3-none-any.whl"
 """
+# Fails the swap's second rename, as a full disk or an interrupt would leave it.
+MV = """#!/usr/bin/env bash
+if [[ -e "$FAKE_ROOT/mv-fails" && "$1" == -T && "$3" == */release ]]; then
+  echo 'mv: No space left on device' >&2
+  exit 1
+fi
+PATH="${PATH#*:}" exec mv "$@"
+"""
 PROGRAM = '#include <stdio.h>\nint main(void) { puts("fyrr 0.0.0 (%s)"); return 0; }\n'
 
 
@@ -170,6 +178,9 @@ def release_root(tmp_path):
     tools = tmp_path / "bin"
     tools.mkdir()
     (tools / "uv").write_text(UV)
+    (tools / "mv").write_text(MV)
+    (tools / "mbx").write_text("#!/bin/sh\necho 'mbx 0.0.0'\n[ \"$1\" = --version ]\n")
+    (root / "mise.toml").write_text('[tools]\nmr-boxington = "9.9.9"\n')
     (tools / "rustc").write_text("#!/bin/sh\necho 'rustc 0.0.0 (stand-in)'\n")
     for tool in tools.iterdir():
         tool.chmod(0o755)
@@ -182,7 +193,7 @@ def release_root(tmp_path):
     return root, tools, binaries
 
 
-def release(root, tools, binaries, out, *args):
+def release(root, tools, binaries, out, *args, supplied=True):
     env = {
         **os.environ,
         "PATH": f"{tools}:{os.environ['PATH']}",
@@ -195,8 +206,7 @@ def release(root, tools, binaries, out, *args):
         "1.2.3",
         "--out",
         str(out),
-        "--binaries",
-        str(binaries),
+        *(("--binaries", str(binaries)) if supplied else ()),
         *args,
     ]
     return subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
@@ -262,3 +272,25 @@ def test_failed_first_release_leaves_no_output_directory(release_root, tmp_path)
     failed = release(root, tools, binaries, tmp_path / "missing/out", "--no-images")
     assert failed.returncode != 0
     assert not (tmp_path / "missing").exists()
+
+
+def test_failed_swap_restores_the_previous_bundle(release_root, tmp_path):
+    root, tools, binaries = release_root
+    out = tmp_path / "out"
+    assert release(root, tools, binaries, out, "--no-images").returncode == 0
+    before = verified(out / "fyrr-1.2.3")
+    (root / "mv-fails").touch()
+    failed = release(root, tools, binaries, out, "--no-images")
+    assert failed.returncode != 0
+    assert "No space left on device" in failed.stderr
+    assert verified(out / "fyrr-1.2.3") == before
+    assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
+
+
+def test_image_free_host_compile_still_requires_the_pinned_mbx(release_root, tmp_path):
+    root, tools, binaries = release_root
+    failed = release(root, tools, binaries, tmp_path / "out", "--no-images", supplied=False)
+    assert failed.returncode != 0
+    assert "compiling the binaries needs mr-boxington 9.9.9" in failed.stderr
+    assert (root / "events").read_text() == "doctor --local\n"
+    assert not (tmp_path / "out").exists()
