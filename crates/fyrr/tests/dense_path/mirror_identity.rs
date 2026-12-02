@@ -33,6 +33,62 @@ fn mirror_holds(mirror: &Path, text: &str) -> bool {
         })
 }
 
+/// The largest data file of the namespace that `config` names on local storage.
+fn largest_data_file(config: &Path) -> PathBuf {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let Some(fyrr_core::config::StorageBackend::Local { root: storage }) =
+        loaded.config.storage.backend()
+    else {
+        panic!("local fixture");
+    };
+    std::fs::read_dir(storage.join("namespaces/dense-fixture/dataset.lance/data"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .max_by_key(|path| path.metadata().unwrap().len())
+        .expect("a published data file")
+}
+
+/// A stored file replaced by bytes of the same size that the writer did not
+/// write (tampered, or torn and padded) is kept in no form by the mirror:
+/// warming fails with `storage_unavailable` and reports no warm-ready state.
+/// The writer's bytes put back warm as before.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_reader_refuses_a_stored_file_the_writer_did_not_write_on_local_storage() {
+    let (config, root) = setup_on(Backend::Local);
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    publish(&config, &root, FIRST);
+    let file = largest_data_file(&config);
+    let written = std::fs::read(&file).unwrap();
+    let mut tampered = written.clone();
+    let middle = tampered.len() / 2;
+    tampered[middle] ^= 0xff;
+    std::fs::write(&file, &tampered).unwrap();
+
+    let prewarm = run(&config, &["reader", "prewarm"]);
+    assert!(!prewarm.status.success(), "{}", report(&prewarm));
+    assert!(
+        report(&prewarm).contains("storage_unavailable"),
+        "{}",
+        report(&prewarm)
+    );
+    let kept = std::fs::read_dir(root.join("mirror"))
+        .unwrap()
+        .flat_map(|directory| std::fs::read_dir(directory.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.metadata()
+                .is_ok_and(|meta| meta.len() == tampered.len() as u64)
+        })
+        .any(|path| std::fs::read(path).unwrap() == tampered);
+    assert!(!kept, "the tampered bytes are kept in no form");
+
+    std::fs::write(&file, &written).unwrap();
+    let warmed = success(&config, &["reader", "prewarm"]);
+    assert_eq!(warmed["warm_ready"], true, "{warmed}");
+}
+
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn recreated_namespace_at_same_uri_never_serves_old_mirror_entries_on_local_storage() {

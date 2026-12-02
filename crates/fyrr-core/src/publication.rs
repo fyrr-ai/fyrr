@@ -502,6 +502,9 @@ impl Contract for ContentManifest {
                 }
             }
         }
+        for file in &self.files {
+            check_digest("files[].digest", &file.digest)?;
+        }
         check_unique("open_rejections", &self.open_rejections)?;
         if self
             .open_rejections

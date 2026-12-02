@@ -166,10 +166,7 @@ async fn a_version_manifest_the_publication_lacks_needs_no_storage_request() {
     assert_eq!(source.requests(), 1);
 
     mirror.publication = Some("publication".into());
-    let file = |path: &str| fyrr_core::envelope::FileRef {
-        path: path.into(),
-        size_bytes: 8,
-    };
+    let file = |path: &str| file_ref(path, b"manifest");
     // A publication that lists no version manifest decides nothing.
     mirror.version_manifests = Some(MirrorStore::version_manifests(&[file("data/a.lance")]));
     let store = mirror.wrap("s3$bucket", Arc::new(source.clone()));
@@ -443,10 +440,8 @@ async fn prewarm_rejects_manifest_size_mismatch() {
         .put(&Path::from("dataset.lance/data/file.lance"), "data".into())
         .await
         .unwrap();
-    let mut files = vec![fyrr_core::envelope::FileRef {
-        path: "data/file.lance".into(),
-        size_bytes: 5,
-    }];
+    let mut files = vec![file_ref("data/file.lance", b"data")];
+    files[0].size_bytes = 5;
     assert_eq!(
         mirror.prewarm(store.clone(), &files).await,
         Err(StorageUnavailable)
@@ -466,6 +461,182 @@ async fn prewarm_rejects_manifest_size_mismatch() {
     );
     files[0].size_bytes = 4;
     assert!(mirror.prewarm(store, &files).await.is_ok());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// An object of the stated size whose bytes are not the ones the writer
+/// recorded (replaced, or torn and padded) fails a whole fill, by warming or
+/// by a read, and is kept in no form; the recorded bytes are kept.
+#[tokio::test]
+async fn a_whole_fill_refuses_bytes_the_writer_did_not_record() {
+    let directory = temporary_directory("digest");
+    let mirror = Arc::new(MirrorStore::new(directory.clone(), 1024).unwrap());
+    mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/file.lance");
+    source.put(&path, "evil".into()).await.unwrap();
+    let files = vec![file_ref("data/file.lance", b"data")];
+    let _lease = mirror.pin(&files).await.unwrap();
+    assert_eq!(
+        mirror.prewarm(source.clone(), &files).await,
+        Err(StorageUnavailable)
+    );
+    let store = mirror.wrap("s3$bucket", source.clone());
+    assert!(store.get(&path).await.is_err());
+    assert!(
+        std::fs::read_dir(&directory).unwrap().all(|entry| {
+            let path = entry.unwrap().path();
+            !["blob", "partial", "checksum"]
+                .iter()
+                .any(|extension| path.extension().is_some_and(|e| e == *extension))
+        }),
+        "a replaced object is kept in no form"
+    );
+    source.put(&path, "data".into()).await.unwrap();
+    assert!(mirror.prewarm(source, &files).await.is_ok());
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        "data"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A file whose download did not have the recorded digest is not read in
+/// pages afterwards, by this reader or another one of the same mirror: each
+/// read downloads it whole again and is refused until the recorded bytes are back.
+#[tokio::test]
+async fn a_refused_file_is_not_read_in_pages() {
+    let directory = temporary_directory("refused-pages");
+    let mirror = bound_mirror(&directory, 10 * PAGED_SIZE as u64);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/_indices/u/index.idx");
+    let good = PagedFixture::bytes(0);
+    let mut evil = good.clone();
+    evil[50_000] ^= 1;
+    source.put(&path, evil.into()).await.unwrap();
+    let files = vec![file_ref("_indices/u/index.idx", &good)];
+    let _lease = mirror.pin(&files).await.unwrap();
+    let store = mirror.wrap("s3$bucket", source.clone());
+    // Pages kept before the refusal are dropped with it.
+    store.get_range(&path, 0..4096).await.unwrap();
+    assert_eq!(
+        mirror.prewarm_if_room(source.clone(), &files).await,
+        Err(StorageUnavailable)
+    );
+    let other = bound_mirror(&directory, 10 * PAGED_SIZE as u64);
+    let _other_lease = other.pin(&files).await.unwrap();
+    let other_store = other.wrap("s3$bucket", source.clone());
+    for store in [&store, &other_store] {
+        assert!(store.get_range(&path, 0..4096).await.is_err());
+        assert!(store.get_range(&path, 49_000..51_000).await.is_err());
+    }
+    source.put(&path, good.clone().into()).await.unwrap();
+    assert_eq!(
+        other_store
+            .get_range(&path, 0..4096)
+            .await
+            .unwrap()
+            .to_vec(),
+        good[..4096]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A pinned file that a full mirror cannot keep is never served unchecked: a
+/// read fails, and warming reports the mirror full.
+#[tokio::test]
+async fn a_full_mirror_serves_no_pinned_file_it_cannot_check() {
+    let directory = temporary_directory("full-unverified");
+    let mirror = bound_mirror(&directory, 150);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let (kept, other) = (
+        Path::from("dataset.lance/_deletions/a.arrow"),
+        Path::from("dataset.lance/_deletions/b.arrow"),
+    );
+    source.put(&kept, vec![1; 100].into()).await.unwrap();
+    source.put(&other, vec![2; 100].into()).await.unwrap();
+    let files = vec![
+        file_ref("_deletions/a.arrow", &[1; 100]),
+        file_ref("_deletions/b.arrow", &[2; 100]),
+    ];
+    let _lease = mirror.pin(&files).await.unwrap();
+    let store = mirror.wrap("s3$bucket", source.clone());
+    store.get(&kept).await.unwrap().bytes().await.unwrap();
+    assert!(store.get(&other).await.is_err(), "unchecked bytes served");
+    assert_eq!(
+        mirror.prewarm(source, &files[1..]).await,
+        Err(MirrorCapacityExhausted)
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// An object of another size than the pinned manifest records is refused,
+/// also one that has grown past the mirror, and never read past the mirror.
+#[tokio::test]
+async fn an_object_of_another_size_is_refused_however_large() {
+    let directory = temporary_directory("other-size");
+    let mirror = bound_mirror(&directory, 256);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/_deletions/a.arrow");
+    let files = vec![file_ref("_deletions/a.arrow", &[1; 100])];
+    let _lease = mirror.pin(&files).await.unwrap();
+    let store = mirror.wrap("s3$bucket", source.clone());
+    for bytes in [vec![2; 100], vec![1; 300], vec![2; 100]] {
+        source.put(&path, bytes.clone().into()).await.unwrap();
+        assert!(store.get(&path).await.is_err(), "{} bytes", bytes.len());
+    }
+    source.put(&path, vec![1; 100].into()).await.unwrap();
+    assert_eq!(
+        store
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec(),
+        vec![1; 100]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Two publications that record other bytes at one path (a restore, a copy)
+/// share neither a copy nor its verification: each reads the bytes it records.
+#[tokio::test]
+async fn publications_that_record_other_bytes_at_one_path_share_no_copy() {
+    let directory = temporary_directory("two-digests");
+    let mirror = MirrorStore::new(directory.clone(), 1 << 20).unwrap();
+    mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let manifest = |bytes: &[u8], sequence: u64| {
+        let mut manifest: fyrr_core::publication::ContentManifest = serde_json::from_str(
+            include_str!("../../../../fixtures/contracts/content-manifest/manifest.json"),
+        )
+        .unwrap();
+        manifest.sequence = sequence;
+        manifest.files = vec![file_ref("data/f.lance", bytes)];
+        manifest
+    };
+    let mut leases = Vec::new();
+    for (sequence, bytes) in [(1, b"first"), (2, b"other")] {
+        source.put(&path, bytes.to_vec().into()).await.unwrap();
+        let published = manifest(bytes, sequence);
+        let bound = Arc::new(mirror.for_publication(&published));
+        leases.push(bound.pin(&published.files).await.unwrap());
+        assert!(
+            bound
+                .prewarm(source.clone(), &published.files)
+                .await
+                .is_ok()
+        );
+        let store = bound.wrap("s3$bucket", source.clone());
+        assert_eq!(
+            store.get(&path).await.unwrap().bytes().await.unwrap(),
+            bytes.to_vec(),
+            "publication {sequence}"
+        );
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -554,10 +725,7 @@ async fn retired_request_drops_schedule_one_sweep() {
     store.get(&path).await.unwrap().bytes().await.unwrap();
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
     let lease = mirror
-        .pin(&[fyrr_core::envelope::FileRef {
-            path: "data/file.lance".into(),
-            size_bytes: 4,
-        }])
+        .pin(&[file_ref("data/file.lance", b"data")])
         .await
         .unwrap();
     let first = lease.request().unwrap();
@@ -604,6 +772,16 @@ fn temporary_directory(name: &str) -> PathBuf {
     ))
 }
 
+/// The manifest entry of `bytes` at `path`.
+fn file_ref(path: &str, bytes: &[u8]) -> fyrr_core::envelope::FileRef {
+    use sha2::Digest;
+    fyrr_core::envelope::FileRef {
+        path: path.into(),
+        size_bytes: bytes.len() as u64,
+        digest: format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes))),
+    }
+}
+
 /// `count` objects of `size` bytes under `dataset.lance/data/`, named in manifest order.
 async fn numbered_files(
     source: &object_store::memory::InMemory,
@@ -615,13 +793,13 @@ async fn numbered_files(
         let path = format!("data/f{index:03}.lance");
         let bytes = vec![u8::try_from(index % 251).unwrap(); size];
         source
-            .put(&Path::from(format!("dataset.lance/{path}")), bytes.into())
+            .put(
+                &Path::from(format!("dataset.lance/{path}")),
+                bytes.clone().into(),
+            )
             .await
             .unwrap();
-        files.push(fyrr_core::envelope::FileRef {
-            path,
-            size_bytes: size as u64,
-        });
+        files.push(file_ref(&path, &bytes));
     }
     files
 }
@@ -971,10 +1149,7 @@ impl PagedFixture {
         let source = Arc::new(object_store::memory::InMemory::new());
         let path = Path::from(format!("dataset.lance/{relative}"));
         source.put(&path, Self::bytes(0).into()).await.unwrap();
-        let files = vec![fyrr_core::envelope::FileRef {
-            path: relative.into(),
-            size_bytes: PAGED_SIZE as u64,
-        }];
+        let files = vec![file_ref(relative, &Self::bytes(0))];
         let lease = Some(mirror.pin(&files).await.unwrap());
         let store = mirror.wrap("s3$bucket", source.clone());
         let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
@@ -1029,14 +1204,10 @@ async fn small_file(
     });
     let source = Arc::new(object_store::memory::InMemory::new());
     let path = Path::from("dataset.lance/data/f.lance");
+    let mut file = file_ref("data/f.lance", &content);
+    file.size_bytes = PAGED_SIZE as u64;
     source.put(&path, content.into()).await.unwrap();
-    let lease = mirror
-        .pin(&[fyrr_core::envelope::FileRef {
-            path: "data/f.lance".into(),
-            size_bytes: PAGED_SIZE as u64,
-        }])
-        .await
-        .unwrap();
+    let lease = mirror.pin(&[file]).await.unwrap();
     let store = mirror.wrap("s3$bucket", source);
     (directory, mirror, store, lease, path)
 }
@@ -1070,10 +1241,7 @@ async fn a_small_data_file_that_cannot_be_kept_whole_is_not_downloaded_whole() {
     source.put(&path, expected.clone().into()).await.unwrap();
     source.put(&other, expected.clone().into()).await.unwrap();
     let _other_lease = mirror
-        .pin(&[fyrr_core::envelope::FileRef {
-            path: "data/g.lance".into(),
-            size_bytes: PAGED_SIZE as u64,
-        }])
+        .pin(&[file_ref("data/g.lance", &expected)])
         .await
         .unwrap();
     let store_both = mirror.wrap("s3$bucket", source);
@@ -1135,13 +1303,7 @@ async fn small_file_is_downloaded_whole(relative: &str) {
     let path = Path::from(format!("dataset.lance/{relative}"));
     let expected = PagedFixture::bytes(0);
     source.put(&path, expected.clone().into()).await.unwrap();
-    let _lease = mirror
-        .pin(&[fyrr_core::envelope::FileRef {
-            path: relative.into(),
-            size_bytes: PAGED_SIZE as u64,
-        }])
-        .await
-        .unwrap();
+    let _lease = mirror.pin(&[file_ref(relative, &expected)]).await.unwrap();
     let store = mirror.wrap("s3$bucket", source);
     assert_eq!(store.head(&path).await.unwrap().size, PAGED_SIZE as u64);
     assert_eq!(
@@ -1541,10 +1703,7 @@ async fn heads_of_other_files_are_not_answered_from_the_manifest() {
     let path = Path::from("dataset.lance/_deletions/i/part.arrow");
     source.put(&path, vec![7; 100].into()).await.unwrap();
     let _lease = mirror
-        .pin(&[fyrr_core::envelope::FileRef {
-            path: "_deletions/i/part.arrow".into(),
-            size_bytes: 100,
-        }])
+        .pin(&[file_ref("_deletions/i/part.arrow", &[7; 100])])
         .await
         .unwrap();
     let store = mirror.wrap("s3$bucket", source);
@@ -1642,10 +1801,7 @@ async fn prewarm_if_room_reserves_room_for_one_of_two_files_that_do_not_fit_toge
             )
             .await
             .unwrap();
-        files.push(fyrr_core::envelope::FileRef {
-            path: relative,
-            size_bytes: PAGED_SIZE as u64,
-        });
+        files.push(file_ref(&relative, &PagedFixture::bytes(0)));
     }
     let _lease = mirror.pin(&files).await.unwrap();
     for _ in 0..2 {

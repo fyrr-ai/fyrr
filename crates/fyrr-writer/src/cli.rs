@@ -226,6 +226,9 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
         WriterCommand::Worker(job) => return worker(job, path),
         _ => {}
     }
+    // A publication records the digest of each new file from the bytes this
+    // process writes; a worker's files are digested where it binds them.
+    fyrr_reader::storage::written::enable();
     // Creating or deleting a namespace starts from the file's own settings.
     // A connector sync only starts workers, which take the settings themselves,
     // and a commit takes them from the policy it reads at each tick.

@@ -478,6 +478,35 @@ async fn restore_held(
             age(m.committed_at).is_some_and(|age| age < config.writer.purge_window.as_duration())
         })
         .ok_or(WriterError::RestoreHorizonExpired)?;
+    // A file the restore takes back must have the bytes the target records:
+    // one that is gone or was replaced since is refused before anything is
+    // written. Those the served publication records alike were read by it.
+    let served = head.content.as_ref().map(|p| p.publication_id.as_str());
+    let kept: std::collections::HashSet<_> = retained
+        .iter()
+        .filter(|m| Some(m.publication_id.as_str()) == served)
+        .flat_map(|m| m.files.iter().map(|f| (f.path.as_str(), f.digest.as_str())))
+        .collect();
+    let (store, root) = namespace_store(config)?;
+    let dataset_root = root.join("dataset.lance");
+    let (store, dataset_root) = (store.as_ref(), &dataset_root);
+    crate::io::bounded(
+        target
+            .files
+            .iter()
+            .filter(|f| !kept.contains(&(f.path.as_str(), f.digest.as_str()))),
+        |file| async move {
+            let path = object_store::path::Path::from(format!("{dataset_root}/{}", file.path));
+            match fyrr_reader::storage::written::read(store, &path).await {
+                Ok(read) if read == (file.size_bytes, file.digest.clone()) => Ok(()),
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {
+                    Err(WriterError::RestoreHorizonExpired)
+                }
+                Err(_) => Err(WriterError::StorageUnavailable),
+            }
+        },
+    )
+    .await?;
     let mut dataset = pinned(config, &head)
         .await?
         .checkout_version(target.lance_version)
@@ -512,6 +541,8 @@ async fn restore_held(
         false,
         // The indexes stand as the restored publication built them.
         Some(&target.settings.namespace.attribute_indexes),
+        // Its files come back with the digests their writer recorded.
+        &target.files,
     )
     .await?;
     Ok(serde_json::json!({
@@ -994,7 +1025,19 @@ async fn turn_held(
     if head.content.is_some() {
         let dataset = pinned(config, &head).await?;
         let work = lineage(lease, &head);
-        commit::publish(config, lease, &dataset, head, work, &[], false, true, None).await?;
+        commit::publish(
+            config,
+            lease,
+            &dataset,
+            head,
+            work,
+            &[],
+            false,
+            true,
+            None,
+            &[],
+        )
+        .await?;
     }
     Ok(Outcome::Completed)
 }
@@ -1031,6 +1074,7 @@ async fn build_indexes(
         false,
         false,
         Some(&built),
+        &[],
     )
     .await?;
     Ok(())
@@ -1674,7 +1718,19 @@ async fn merge_step(
     if dataset.version().version == before {
         return Ok(None);
     }
-    commit::publish(config, lease, &dataset, head, work, &[], false, false, None).await?;
+    commit::publish(
+        config,
+        lease,
+        &dataset,
+        head,
+        work,
+        &[],
+        false,
+        false,
+        None,
+        &[],
+    )
+    .await?;
     Ok(Some(rows))
 }
 
@@ -1731,6 +1787,7 @@ async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -
             true,
             false,
             None,
+            &[],
         )
         .await?;
         return Ok(true);
@@ -3012,7 +3069,19 @@ async fn compact_step(
     )
     .await?;
     commit::record_transaction(&dataset, &mut work, before).await?;
-    commit::publish(config, lease, &dataset, head, work, &[], false, false, None).await?;
+    commit::publish(
+        config,
+        lease,
+        &dataset,
+        head,
+        work,
+        &[],
+        false,
+        false,
+        None,
+        &[],
+    )
+    .await?;
     crate::telemetry::compaction_done(rewritten, start.elapsed());
     Ok(true)
 }

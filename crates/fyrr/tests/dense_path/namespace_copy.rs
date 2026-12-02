@@ -142,6 +142,76 @@ fn fetched(config: &Path, root_id: &str) -> String {
     found["structuredContent"]["documents"].to_string()
 }
 
+/// A source file whose bytes are not the ones the source recorded is not
+/// copied as the copy's own, also when the store copies it on the server
+/// side: the copy is refused before its head is written, and completes once
+/// the recorded bytes are back.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_copy_refuses_a_source_file_the_writer_did_not_write_on_local_storage() {
+    a_copy_refuses_a_damaged_source_file(Backend::Local).await;
+}
+
+#[tokio::test]
+#[ignore = "real executable and S3; scripts/ci"]
+async fn a_copy_refuses_a_source_file_the_writer_did_not_write_on_real_s3() {
+    a_copy_refuses_a_damaged_source_file(Backend::S3).await;
+}
+
+async fn a_copy_refuses_a_damaged_source_file(backend: Backend) {
+    let (config, root) = setup_sized(backend, 8);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let base = fyrr_core::config::load(&config).unwrap().config.storage.uri;
+    let at = |name: &str, uri: &str| {
+        let path = root.join(name);
+        std::fs::write(
+            &path,
+            text.replace(&format!("\"{base}\""), &format!("\"{uri}\"")),
+        )
+        .unwrap();
+        path
+    };
+    let source = at("source.toml", &format!("{base}/source"));
+    let destination = at("destination.toml", &format!("{base}/destination"));
+    success(&source, &["writer", "namespace", "create"]);
+    sync(&source);
+    success(&source, &["writer", "commit"]);
+    let loaded = fyrr_core::config::load(&source).unwrap();
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let data = object_store::path::Path::from(format!("{namespace}/dataset.lance/data"));
+    let largest = store
+        .list(Some(&data))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .max_by_key(|object| object.size)
+        .unwrap()
+        .location;
+    let written = store.get(&largest).await.unwrap().bytes().await.unwrap();
+    let mut damaged = written.to_vec();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 0xff;
+    store.put(&largest, damaged.into()).await.unwrap();
+
+    let copy = || {
+        std::process::Command::new(crate::common::binary())
+            .arg("--config")
+            .arg(&source)
+            .args(["writer", "namespace", "copy", "--to-config"])
+            .arg(&destination)
+            .env("LANCE_IO_SERVER_SIDE_COPY_ENABLED", "true")
+            .output()
+            .unwrap()
+    };
+    refused(&copy(), "copy_incomplete");
+    store.put(&largest, written.into()).await.unwrap();
+    let copied = copy();
+    assert!(copied.status.success(), "{}", report(&copied));
+    success(&destination, &["reader", "prewarm"]);
+    drop(root);
+}
+
 #[allow(clippy::print_stderr)]
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]

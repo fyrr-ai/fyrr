@@ -127,7 +127,27 @@ mirror has free room for them; it asks nothing for a file it has no room for,
 and reads pages as before; the room is reserved before the request, so two
 files that do not fit together are not both fetched. A copy whose size is not
 the manifest's is not kept, and a complete copy of another length than the
-manifest states is removed when it is read. The size of a pinned data file comes from the
+manifest states is removed when it is read. The manifest also records the
+SHA-256 of each file as the writer wrote it (`files[].digest`): a complete copy
+whose bytes differ is not kept either, the read or the warming that downloads it
+fails with `storage_unavailable`, and the reader reports no `warm_ready` for that
+publication. Its pages are dropped, and a `.refused` mark in the mirror makes
+every reader of it download the file whole again, never in pages, until the
+recorded bytes are back. An object of another size than the manifest records is
+refused the same way, also one larger than the mirror. A pinned file the mirror
+has no room for is not read past it: warming reports the mirror full, and a read
+fails with `storage_unavailable`. A copy is
+bound to the digest it was checked against, so two publications that record
+other bytes at one path (after a restore) never share it. A page read before
+the complete file is first downloaded is checked only against the digest the
+reader took when it fetched the page, not against the writer's, and a file
+larger than `reader.mirror_max_bytes`, read from storage without being kept, is
+not checked at all. A restore takes the files of the older publication back
+with the digests recorded there, after it has read each file the served
+publication does not record alike, and a copy keeps the source's digests and
+checks the bytes it copied: a file that is gone or whose bytes changed since
+refuses the restore (`restore_horizon_expired`) or the copy (`copy_incomplete`)
+before either writes its head. The size of a pinned data file comes from the
 content manifest, so asking for it reads nothing.
 
 ## Authorization

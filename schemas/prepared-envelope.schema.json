@@ -588,13 +588,18 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "digest": {
+          "type": "string",
+          "description": "`sha256:<hex>` of the file's bytes."
         }
       },
       "required": [
         "path",
-        "size_bytes"
+        "size_bytes",
+        "digest"
       ],
-      "description": "A file with its size, for accounting and the mirror."
+      "description": "A file with its size, for accounting and the mirror, and the digest of its\nbytes as they were written, which a reader checks a complete copy against."
     },
     "QuarantineEntry": {
       "type": "object",

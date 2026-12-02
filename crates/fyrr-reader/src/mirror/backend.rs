@@ -164,8 +164,10 @@ impl MirrorStore {
             let _host = self.host_lock().await.map_err(|_| Self::failure())?;
             self.discard_blob(&file)?;
         }
-        // A complete file that failed verification is downloaded again whole.
-        let unverified = file.symlink_metadata().is_ok();
+        // A complete file that failed verification, or whose download did not
+        // have the recorded digest, is downloaded again whole.
+        let unverified = file.symlink_metadata().is_ok()
+            || file.with_extension("refused").symlink_metadata().is_ok();
         // A small data file is downloaded whole when the mirror has room for
         // it; otherwise, as a larger one, in pages or past the mirror.
         if let (Some(size), Some(range), false) = (size, &options.range, unverified)
@@ -207,7 +209,9 @@ impl MirrorStore {
         paged: Option<u64>,
         fill: Option<Fill>,
     ) -> Result<GetResult> {
-        let expected = paged.or(fill.map(|f| f.size));
+        // An object of another size than its pinned manifest records is refused,
+        // whatever its size: never mirrored, and never read past the mirror.
+        let expected = [self.manifest_size(&file), paged, fill.map(|f| f.size)];
         let temporary = file.with_extension("partial");
         let _lock = self.lock.lock().await;
         let _host = self.host_lock().await.map_err(|_| Self::failure())?;
@@ -250,7 +254,7 @@ impl MirrorStore {
         let download = self.target().get(location).await?;
         let metadata = download.meta.clone();
         // A pinned data file has the size its manifest states, as in pages.
-        if expected.is_some_and(|size| size != metadata.size) {
+        if expected.iter().flatten().any(|size| *size != metadata.size) {
             return Err(Self::failure());
         }
         if metadata.size > self.max_bytes {
@@ -269,6 +273,14 @@ impl MirrorStore {
             if !self.make_room(metadata.size)? {
                 drop(_host);
                 drop(_lock);
+                // A pinned file is never served unverified: a fill finds no room,
+                // which frees room from idle namespaces, and a read fails.
+                if self.manifest_digest(&file).is_some() {
+                    return match fill {
+                        Some(_) => Ok(Self::head_result(location, &file, metadata.size)),
+                        None => Err(Self::failure()),
+                    };
+                }
                 self.record(counters, Io::Request, 1);
                 let result = self.target().get_opts(location, options).await?;
                 self.record(counters, Io::Bytes, result.range.end - result.range.start);
@@ -302,22 +314,36 @@ impl MirrorStore {
         if written != metadata.size {
             return Err(Self::failure());
         }
+        let actual = hex::encode(hasher.finalize());
         #[cfg(test)]
         tests::pause("downloaded");
         let _lock = self.lock.lock().await;
         let _host = self.host_lock().await.map_err(|_| Self::failure())?;
+        // A complete file is kept only with the bytes the writer recorded. Other
+        // bytes are kept in no form, pages included, and a `.refused` mark makes
+        // every reader of this mirror read the file whole until a download has them.
+        let refused = file.with_extension("refused");
+        if self
+            .manifest_digest(&file)
+            .is_some_and(|expected| expected.strip_prefix("sha256:") != Some(actual.as_str()))
+        {
+            self.remove_pages(&file).map_err(|_| Self::failure())?;
+            Self::private_file(&refused, true).map_err(|_| Self::failure())?;
+            return Err(Self::failure());
+        }
         let checksum = file.with_extension("checksum");
         // Readers never trust a checksum until it matches the complete immutable blob.
         let mut proof = Self::private_file(&checksum, true).map_err(|_| Self::failure())?;
         proof.set_len(0).map_err(|_| Self::failure())?;
         proof.rewind().map_err(|_| Self::failure())?;
-        write!(proof, "{}", hex::encode(hasher.finalize())).map_err(|_| Self::failure())?;
+        write!(proof, "{actual}").map_err(|_| Self::failure())?;
         // Both files are recoverable. Restart verifies their size and checksum.
         #[cfg(test)]
         tests::pause("proof");
         std::fs::rename(&temporary, &file).map_err(|_| Self::failure())?;
         // Pages a concurrent read kept meanwhile are superseded too.
         self.remove_pages(&file).map_err(|_| Self::failure())?;
+        Self::remove_partial(&refused).map_err(|_| Self::failure())?;
         #[cfg(test)]
         tests::pause("published");
         crate::sync::lock(&self.verified).insert(

@@ -90,14 +90,14 @@ See [provider installation and discovery](deployment.md#providers-in-the-image).
 
 | Code | Meaning |
 | --- | --- |
-| `restore_horizon_expired` | The publication is not retained, or older than `writer.purge_window`. Nothing was published. |
+| `restore_horizon_expired` | The publication is not retained, or older than `writer.purge_window`, or a file it takes back is gone or has other bytes than it records. Nothing was published. |
 | `restore_unsupported` | The namespace holds connector sources, or a source is retired and its purged rows would come back. A namespace of connector sources is a derived index: sync it again, or copy a backup back with `writer namespace copy`. Nothing was written. |
 
 ### Namespace copy failures
 
 | Code | Meaning |
 | --- | --- |
-| `copy_incomplete` | A file of the version is missing in the copy, as when the source removed it while Lance copied. Nothing was published; run the command again. |
+| `copy_incomplete` | A file of the version is missing in the copy, as when the source removed it while Lance copied, or a copied file has other bytes than the source's manifest records. Nothing was published; run the command again, and for other bytes, repair the source file first. |
 | `copy_inputs_unsupported` | The source's identity holds snapshots of a `permissions = "sync"` source or a directory. They are sealed for the namespace's storage, so a copy could not read them; sync the permissions into a new namespace instead. |
 | `copy_same_storage` | `--to-config` names the source's storage, or one that contains it or lies inside it. Use a directory or S3 prefix beside the source's. A copy under another name would need new hashes and is not supported. |
 | `copy_source_changed` | The source was deleted and created again while it was copied. Nothing was published. |

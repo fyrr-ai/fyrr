@@ -251,11 +251,14 @@ pub struct PreparedFragment {
     pub digest: String,
 }
 
-/// A file with its size, for accounting and the mirror.
+/// A file with its size, for accounting and the mirror, and the digest of its
+/// bytes as they were written, which a reader checks a complete copy against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FileRef {
     pub path: String,
     pub size_bytes: u64,
+    /// `sha256:<hex>` of the file's bytes.
+    pub digest: String,
 }
 
 /// The embedding identity bound into envelopes and publications.
@@ -439,6 +442,9 @@ impl Contract for PreparedEnvelope {
                 )?;
                 for fragment in &content.fragments {
                     check_digest("fragments[].digest", &fragment.digest)?;
+                    for file in &fragment.files {
+                        check_digest("fragments[].files[].digest", &file.digest)?;
+                    }
                 }
                 for entry in &content.quarantined {
                     check_digest("quarantined[].root_digest", &entry.root_digest)?;
