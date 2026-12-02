@@ -48,6 +48,7 @@ class Index:
     lookup: bool = True
     limits: dict[str, int] = field(default_factory=lambda: dict(LIMITS))
     settings: dict[str, Any] = field(default_factory=lambda: dict(SETTINGS))
+    readers: list[str] = field(default_factory=lambda: ["grp:staff"])
 
     def run(
         self,
@@ -61,7 +62,7 @@ class Index:
             "source_id": "drive",
             "provider": "google-drive",
             "permissions": permissions,
-            "readers": ["grp:staff"],
+            "readers": self.readers,
             "settings": self.settings,
             "scope": scope,
             "limits": self.limits,

@@ -14,12 +14,21 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial, wraps
 from typing import Any
 from urllib.parse import quote
 
-from ..arrow import Delete, Metadata, Section, Upsert, document_changes
+from ..arrow import (
+    Delete,
+    Metadata,
+    Section,
+    Upsert,
+    batch_bytes,
+    batch_weight,
+    document_changes,
+)
 from ..connector import (
     Connector,
     ContainerGrant,
@@ -288,9 +297,15 @@ class GoogleDrive(Connector[Settings, Scope]):
         durable, sent = state.encode(), cursor
         pending: dict[str, Upsert | Delete] = {}
         size = 0
+        # Pending changes that exceed the limit alone, even quarantined: refused
+        # once a batch would carry one, unless a later change of the file
+        # replaces it first.
+        oversized: set[str] = set()
 
         def flush() -> ContentBatch:
             nonlocal size, sent
+            if oversized:
+                raise ValueError("google_drive_batch_limit")
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=durable)
             pending.clear()
             size, sent = 0, durable
@@ -300,14 +315,38 @@ class GoogleDrive(Connector[Settings, Scope]):
             for files, step in pages(self._client, feed, state, self._mime_types):
                 for candidates in self._candidates(feed, files):
                     for change in self._changes(feed, candidates, pending):
-                        sections = change.sections if isinstance(change, Upsert) else ()
-                        weight = 4096 + sum(len(section.text.encode()) for section in sections)
+                        encoded = document_changes([change])
+                        if encoded.get_total_buffer_size() > limits.max_bytes and isinstance(
+                            change, Upsert
+                        ):
+                            # The writer applies a fixed connection's readers
+                            # from the source configuration: the marker needs none.
+                            change = replace(change, sections=QUARANTINE, readers=())
+                            encoded = document_changes([change])
+                        # The sum of the pending changes' `batch_weight`s bounds
+                        # the batch's bytes, readers and metadata included.
+                        weight = batch_weight(encoded)
+                        if (
+                            isinstance(pending.get(change.root_id), Delete)
+                            and isinstance(change, Upsert)
+                            and change.sections == QUARANTINE
+                        ):
+                            # A marker keeps what is published: the delete it
+                            # would replace goes first.
+                            yield flush()
+                        candidate = {**pending, change.root_id: change}
                         if pending and (
-                            len(pending) >= limits.max_rows or size + weight > limits.max_bytes // 2
+                            len(pending) >= limits.max_rows
+                            or batch_bytes(candidate.values(), size + weight, limits.max_bytes)
+                            > limits.max_bytes
                         ):
                             yield flush()
                         pending[change.root_id] = change
                         size += weight
+                        if encoded.get_total_buffer_size() > limits.max_bytes:
+                            oversized.add(change.root_id)
+                        else:
+                            oversized.discard(change.root_id)
                 step()
                 durable = state.encode()
         if pending or durable != sent:
