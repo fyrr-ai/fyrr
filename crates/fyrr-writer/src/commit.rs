@@ -59,7 +59,7 @@ pub(crate) type Drained = BTreeMap<Path, object_store::ObjectMeta>;
 /// [`pending`], with the policy of `head` when the caller has read it; with
 /// `drained`, an object the listing shows as `drained` holds it is not read, and
 /// what it reads that is taken or not of an authorization kind goes into
-/// `drained`.
+/// `drained`. That read is partial and leaves the pending gauge as it is.
 async fn pending_of(
     config: &Config,
     head: &ServingHead,
@@ -101,7 +101,9 @@ async fn pending_of(
     }
     let mut result = confirmed(config, head, policy, result, &unreadable, &known).await?;
     result.sort_by(|a, b| (&a.source_id, a.sequence).cmp(&(&b.source_id, b.sequence)));
-    crate::telemetry::pending_envelopes(&config.namespace.name, result.len());
+    if drained.is_none() {
+        crate::telemetry::pending_envelopes(&config.namespace.name, result.len());
+    }
     Ok(result)
 }
 
@@ -1803,13 +1805,17 @@ mod taken_tests {
 mod chain_tests {
     use super::*;
 
-    /// A permissions envelope of `source` in a chain: sequence, and the one before it.
+    /// An envelope of `source` and `kind` in a chain: sequence, and the one before it.
     fn link(
         config: &Config,
+        kind: SyncKind,
         sequence: u64,
         previous: Option<&PreparedEnvelope>,
     ) -> PreparedEnvelope {
-        let path = crate::repo().join("fixtures/contracts/prepared-envelope/permissions.json");
+        let path = crate::repo().join(format!(
+            "fixtures/contracts/prepared-envelope/{}.json",
+            kind.as_str()
+        ));
         let mut envelope: PreparedEnvelope =
             fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
         envelope.namespace.clone_from(&config.namespace.name);
@@ -1834,10 +1840,15 @@ mod chain_tests {
     /// Three links the cursor of `source` confirms, written to storage.
     async fn confirmed_chain(config: &Config) -> Vec<PreparedEnvelope> {
         crate::lease::tests::put_head(config).await;
+        confirmed_chain_of(config, SyncKind::Permissions).await
+    }
+
+    /// [`confirmed_chain`], of `kind`, in a namespace that exists.
+    async fn confirmed_chain_of(config: &Config, kind: SyncKind) -> Vec<PreparedEnvelope> {
         let (store, root) = namespace_store(config).unwrap();
         let mut links: Vec<PreparedEnvelope> = Vec::new();
         for sequence in 1..=3 {
-            let envelope = link(config, sequence, links.last());
+            let envelope = link(config, kind, sequence, links.last());
             put_immutable(
                 store.as_ref(),
                 &root
@@ -1851,7 +1862,7 @@ mod chain_tests {
             links.push(envelope);
         }
         // The cursor of the worker that chained them.
-        let mut state = crate::prepare::initial_cursor(config, "source", SyncKind::Permissions);
+        let mut state = crate::prepare::initial_cursor(config, "source", kind);
         state.sequence = 3;
         state.last = Some(fyrr_core::connector::LastEnvelope {
             sequence: 3,
@@ -1859,7 +1870,7 @@ mod chain_tests {
         });
         store
             .put(
-                &root.join("cursors").join("source-permissions.json"),
+                &crate::sync_lease::cursor_path(&root, "source", kind),
                 write_contract(&state).into(),
             )
             .await
@@ -2007,5 +2018,69 @@ mod chain_tests {
         }
         assert_eq!(found, [true, false], "nothing applied: nothing lost");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Only a complete read of what waits sets what a namespace adds to the pending gauge. The
+    /// authorization drain of maintenance reads no content: it keeps the count of the content
+    /// that waits. A complete read that finds none clears it, and another namespace's stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_authorization_drain_keeps_the_pending_count_of_waiting_content_on_local_storage() {
+        let (config, root) = crate::lease::tests::local_config("pending-drain");
+        let (other, other_root) = crate::lease::tests::local_config("pending-drain-other");
+        let observed = |config: &Config| crate::telemetry::pending_of(&config.namespace.name);
+        let mut links = Vec::new();
+        for config in [&other, &config] {
+            // A namespace with a policy and no content yet.
+            let (store, ns) = namespace_store(config).unwrap();
+            let policy = PolicyArtifact {
+                fixed_grants: Default::default(),
+                row_acl_sequence: None,
+                retired_sources: Default::default(),
+                read_only: false,
+                schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
+                namespace: config.namespace.name.clone(),
+                generation: 1,
+                settings: namespace_settings(config),
+            };
+            let mut head = crate::lease::tests::put_head(config).await;
+            head.policy = crate::prepare::put_generation(store.as_ref(), &ns, "policy", 1, &policy)
+                .await
+                .unwrap();
+            let path = ns.join("head.json");
+            store
+                .put(&path, write_contract(&head).into())
+                .await
+                .unwrap();
+            // The chain of `config`, the last one here, is the one taken away below.
+            links = confirmed_chain_of(config, SyncKind::Content).await;
+            assert_eq!(pending(config, &head).await.unwrap().len(), 3);
+            assert_eq!(observed(config), Some(3));
+        }
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let groups = drain_authorization(&config, &lease, &mut Drained::new()).await;
+        assert_eq!(groups, Ok(0));
+        assert_eq!(
+            observed(&config),
+            Some(3),
+            "a partial read replaced the count"
+        );
+        // The content no longer waits: a complete read clears the count.
+        let (store, ns) = namespace_store(&config).unwrap();
+        for link in &links {
+            let path = ns.clone().join("envelopes");
+            let path = path.join(format!("{}.json", link.envelope_id));
+            store.delete(&path).await.unwrap();
+        }
+        assert!(
+            pending(&config, &lease.head().await.unwrap())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(observed(&config), None);
+        assert_eq!(observed(&other), Some(3));
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(other_root).unwrap();
     }
 }

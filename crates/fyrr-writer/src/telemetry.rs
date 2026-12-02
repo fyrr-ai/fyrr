@@ -27,11 +27,13 @@ pub(crate) static REJECTED_ENVELOPES: Metric = Metric::counter(
     "Envelopes the committer rejected.",
 );
 
+/// The last pending count of each namespace, which [`PENDING_ENVELOPES`] sums.
+static PENDING: std::sync::Mutex<std::collections::BTreeMap<String, i64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// Records the pending count a read of `namespace` found and exports the sum
 /// over namespaces; the namespace itself is never a label.
 pub(crate) fn pending_envelopes(namespace: &str, count: usize) {
-    static PENDING: std::sync::Mutex<std::collections::BTreeMap<String, i64>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
     let mut counts = PENDING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -47,6 +49,17 @@ pub(crate) fn pending_envelopes(namespace: &str, count: usize) {
         .values()
         .fold(0, |sum: i64, n| sum.saturating_add(*n));
     fyrr_reader::metrics::set(&PENDING_ENVELOPES, &[], total);
+}
+
+/// What `namespace` adds to [`PENDING_ENVELOPES`]: tests of one namespace
+/// cannot read the sum while others run.
+#[cfg(test)]
+pub(crate) fn pending_of(namespace: &str) -> Option<i64> {
+    PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(namespace)
+        .copied()
 }
 
 pub(crate) enum HeadWriteStage {
