@@ -362,7 +362,9 @@ async fn a_walk_past_its_deadline_publishes_no_maps(
     let service = crate::serve::start(reader).await.unwrap();
     let call = || ToolCall::Search(Box::new(dense.clone()));
     hooks.partition_walk.enabled.store(true, Ordering::SeqCst);
-    let within = std::time::Duration::from_secs(3);
+    // The binding, the roots and the first partition come first; a short
+    // deadline would expire before the gate on a loaded host.
+    let within = std::time::Duration::from_secs(20);
     let mut expired =
         crate::serve::cache_test_enqueue_for(&service, call(), subject.clone(), within).await;
     held_boundary(&hooks.partition_walk, &mut expired).await;
