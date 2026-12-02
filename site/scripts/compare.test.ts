@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { type Results, readResults, parseResults, assertPublishable, headlineVerdict, comparisonScope, headlineSystems, renderMetric, renderSections, renderProducts, renderScoreboard, renderStories, renderSupportingDetails, renderDetailView, renderControls, renderLambdaProjection, lambdaProjectionCost, renderMethodology, renderProvenance, clientResults, verifyEvidenceArchive, relativeValue } from '../lib/compare';
+import { type Results, readResults, parseResults, runKey, assertPublishable, headlineVerdict, comparisonScope, headlineSystems, renderMetric, renderSections, renderProducts, renderScoreboard, renderStories, renderSupportingDetails, renderDetailView, renderControls, renderLambdaProjection, lambdaProjectionCost, renderMethodology, renderProvenance, clientResults, verifyEvidenceArchive, relativeValue } from '../lib/compare';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -862,6 +862,107 @@ test('import retains partial C8 measurements and refusals despite conservative r
     assert.deepEqual(actual, run);
     assert(renderMetric(parseResults(imported), 'first_ask_c8_p50_ms').includes('partial · unranked'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+const measuredData = await readResults();
+const fingerprint = 'e'.repeat(64);
+// Runs the real importer over `current` in a fresh directory and returns the canonical file before and after.
+function importInto(current: unknown, incoming: unknown) {
+  const dir = mkdtempSync(join(tmpdir(), 'fyrr-site-fingerprint-'));
+  try {
+    mkdirSync(join(dir, 'data'));
+    const canonical = join(dir, 'data/compare-results.json');
+    const before = JSON.stringify(current);
+    writeFileSync(canonical, before);
+    writeFileSync(join(dir, 'incoming.json'), JSON.stringify(incoming));
+    const child = spawnSync(process.execPath, [join(process.cwd(), 'scripts/import-compare.ts'), join(dir, 'incoming.json')], { cwd: dir, encoding: 'utf8' });
+    return { child, before, after: readFileSync(canonical, 'utf8') };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+const reimport = (change: Record<string, string>, data: Partial<Results> = {}) => ({ ...structuredClone(measuredData), ...structuredClone(data), benchmark: { ...structuredClone(measuredData.benchmark), ...change } });
+const oneRun = (change: Record<string, string>) => reimport(change, { systems: [{ ...measuredData.systems[0], date: '2026-12-01T00:00:00Z' }], details: [] });
+function assertRejected(result: ReturnType<typeof importInto>, pattern: RegExp) {
+  assert.notEqual(result.child.status, 0, result.child.stderr);
+  assert.match(result.child.stderr, pattern);
+  assert.equal(result.after, result.before);
+}
+test('a partial import keeps earlier runs and cells under the same benchmark fingerprints', () => {
+  assert(measuredData.systems.length > 1 && measuredData.details?.length);
+  const control = importInto(measuredData, oneRun({}));
+  assert.equal(control.child.status, 0, control.child.stderr);
+  const kept = parseResults(JSON.parse(control.after));
+  assert.deepEqual(kept.systems.map(runKey), measuredData.systems.map(runKey));
+  assert.deepEqual(kept.details, measuredData.details);
+});
+test('a partial import refuses an ID, freeze or protocol mismatch before writing', () => {
+  for (const field of ['id', 'freeze_sha256', 'protocol_sha256']) {
+    const value = field === 'id' ? 'enterpriserag-small-v2' : fingerprint;
+    assertRejected(importInto(measuredData, oneRun({ [field]: value })), new RegExp(`benchmark\\.${field} differs .*${value}.*${runKey(measuredData.systems[1])}`));
+  }
+});
+test('an import under new fingerprints must replace every measured run and detail cell', () => {
+  const full = importInto(measuredData, reimport({ protocol_sha256: fingerprint }));
+  assert.equal(full.child.status, 0, full.child.stderr);
+  assertRejected(importInto(measuredData, reimport({ freeze_sha256: fingerprint }, { details: [] })), /benchmark\.freeze_sha256 differs .*category\//);
+});
+test('the fingerprint guard checks the detail rows and cells the merge keeps', () => {
+  // The last of repeated detail keys wins, with or without an explicit default variant.
+  const repeated: NonNullable<Results['details']>[number] = { ...structuredClone(measuredData.details![0]), variant: undefined, results: {} };
+  assertRejected(importInto(measuredData, reimport({ freeze_sha256: fingerprint }, { details: [...measuredData.details!, repeated] })), /benchmark\.freeze_sha256 differs .*category\//);
+  // A cell named like an Object.prototype member is absent unless the incoming row owns it.
+  const inherited = structuredClone(measuredData);
+  inherited.systems.push({ ...structuredClone(measuredData.systems[1]), id: 'constructor' });
+  inherited.details![0].results = Object.fromEntries([...Object.entries(inherited.details![0].results), ['constructor', structuredClone(Object.values(measuredData.details![0].results)[0])]]);
+  const incoming = structuredClone(inherited);
+  incoming.benchmark.freeze_sha256 = fingerprint;
+  incoming.details![0].results = Object.fromEntries(Object.entries(incoming.details![0].results).filter(([id]) => id !== 'constructor'));
+  assertRejected(importInto(inherited, incoming), /benchmark\.freeze_sha256 differs .*\/constructor/);
+});
+test('a first import replaces unmeasured placeholders but keeps a legacy ingest diagnostic out of new fingerprints', () => {
+  const first = importInto(fixture, oneRun({ freeze_sha256: fingerprint }));
+  assert.equal(first.child.status, 0, first.child.stderr);
+  const imported = parseResults(JSON.parse(first.after));
+  assert.equal(imported.benchmark.freeze_sha256, fingerprint);
+  assert.deepEqual(imported.systems.map(runKey).sort(), [...new Set([...fixture.systems.map(runKey), runKey(measuredData.systems[0])])].sort());
+  // An ingest diagnostic is a measurement even when the run has no date, version or measured metric.
+  const diagnosed = structuredClone(fixture);
+  diagnosed.systems.find(system => system.id === 'onyx')!.ingest_diagnostics = [{ configuration_id: 'legacy', comparable: false, docs_per_min: 37 }];
+  assertRejected(importInto(diagnosed, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
+});
+test('ingest fields without a recorded observation leave a placeholder unmeasured, and zero is an observation', () => {
+  const empty = structuredClone(fixture);
+  const [onyx, pipeshub] = ['onyx', 'pipeshub'].map(id => empty.systems.find(system => system.id === id)!);
+  onyx.default_ingest_baseline = { docs_per_min: null, interval_seconds: null, projected_20000_seconds: null, newly_completed_documents: null };
+  onyx.ingest_diagnostics = [{ configuration_id: 'legacy', comparable: false, docs_per_min: null, notes: ['No observation recorded.'] }];
+  pipeshub.default_ingest_baseline = {};
+  const first = importInto(empty, oneRun({ freeze_sha256: fingerprint }));
+  assert.equal(first.child.status, 0, first.child.stderr);
+  const zero = structuredClone(fixture);
+  zero.systems.find(system => system.id === 'onyx')!.default_ingest_baseline = { newly_completed_documents: 0 };
+  assertRejected(importInto(zero, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
+  // Any number in an ingest diagnostic is an observation, whatever the field is called.
+  const counted = structuredClone(fixture);
+  counted.systems.find(system => system.id === 'onyx')!.ingest_diagnostics = [{ configuration_id: 'legacy', comparable: false, submitted: 1000, accepted: 900, rejected: 100 }];
+  assertRejected(importInto(counted, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
+});
+test('an import refuses detail results that are not an object keyed by system', () => {
+  for (const results of [[], '']) {
+    const row = { ...structuredClone(measuredData.details![0]), results };
+    assertRejected(importInto(measuredData, { ...oneRun({}), details: [row] }), /detail rows whose results are an object/);
+  }
+});
+test('detail rows whose fields join to the same text stay separate', () => {
+  const cell = structuredClone(Object.values(measuredData.details![0].results)[0]);
+  const current = structuredClone(measuredData);
+  const kept = { id: 'a/b', label: 'kept', kind: 'question' as const, metric: 'recall_at_10', results: { onyx: cell } };
+  current.details = [...current.details!, kept];
+  const added = { id: 'b', label: 'added', kind: 'question' as const, metric: 'recall_at_10/a', results: { fyrr: cell } };
+  const result = importInto(current, { ...oneRun({}), details: [added] });
+  assert.equal(result.child.status, 0, result.child.stderr);
+  const imported = parseResults(JSON.parse(result.after)).details!;
+  assert.deepEqual(imported.find(row => row.id === 'a/b'), kept);
+  assert.deepEqual(imported.find(row => row.id === 'b'), added);
+  const full = importInto(current, { ...reimport({ freeze_sha256: fingerprint }), details: [...current.details, added] });
+  assert.equal(full.child.status, 0, full.child.stderr);
 });
 test('a sole incomplete product attempt stays visible without a fictional default run', () => {
   const dir = mkdtempSync(join(tmpdir(), 'fyrr-site-unavailable-'));
