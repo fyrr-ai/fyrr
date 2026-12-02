@@ -16,6 +16,7 @@ import httpx
 from .models import (
     Consistency,
     DeleteNamespaceResponse,
+    DocumentKey,
     Filter,
     NamespaceList,
     NamespaceReport,
@@ -188,7 +189,10 @@ def _namespace_path(namespace: str) -> str:
 
 
 def _scan_request(
-    after: SearchHit | None, filter: Filter | None, page_size: int, consistency: Consistency | None
+    after: DocumentKey | None,
+    filter: Filter | None,
+    page_size: int,
+    consistency: Consistency | None,
 ) -> QueryRequest:
     """The next page of a scan by the document key (docs/mcp-tools.md, Paging and scanning)."""
     conditions: list[Filter] = [filter] if filter else []
@@ -322,15 +326,16 @@ class Client(_Base):
         consistency: Consistency | None = None,
     ) -> Iterator[SearchHit]:
         """Every document the key may read that passes `filter`, once, by the document key."""
-        after = None
+        after: DocumentKey | None = None
         while True:
             hits = self.query(namespace, _scan_request(after, filter, page_size, consistency))[
                 "hits"
             ]
             if not hits:
                 return
+            # The key is read before the caller gets the hits, which it may change.
+            after = {"source_id": hits[-1]["source_id"], "root_id": hits[-1]["root_id"]}
             yield from hits
-            after = hits[-1]
 
 
 class AsyncClient(_Base):
@@ -417,11 +422,13 @@ class AsyncClient(_Base):
         page_size: int = 1000,
         consistency: Consistency | None = None,
     ) -> AsyncIterator[SearchHit]:
-        after = None
+        after: DocumentKey | None = None
         while True:
             page = await self.query(namespace, _scan_request(after, filter, page_size, consistency))
-            if not page["hits"]:
+            hits = page["hits"]
+            if not hits:
                 return
-            for hit in page["hits"]:
+            # The key is read before the caller gets the hits, which it may change.
+            after = {"source_id": hits[-1]["source_id"], "root_id": hits[-1]["root_id"]}
+            for hit in hits:
                 yield hit
-            after = page["hits"][-1]

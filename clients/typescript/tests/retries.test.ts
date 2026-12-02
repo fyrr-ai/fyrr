@@ -406,3 +406,32 @@ test("iterDocuments keeps the filter of the caller on every page", async () => {
   assert.deepEqual(second.filter.and[0], filter);
   assert.equal(second.filter.and.length, 2);
 });
+
+test("iterDocuments resumes from each page's last key, also when the caller edits the hits", async () => {
+  // The first page is cut short by `reader.max_response_bytes`; one root ID is in two sources.
+  const fake = script(
+    json({
+      hits: [
+        { source_id: "a", root_id: "x" },
+        { source_id: "b", root_id: "x" },
+      ],
+      truncated: { hits_dropped: 1, text_dropped: 0 },
+    }),
+    json({ hits: [{ source_id: "b", root_id: "y" }] }),
+    json({ hits: [] }),
+  );
+  const seen: string[] = [];
+  for await (const hit of client(fake).iterDocuments("ns", { pageSize: 3 })) {
+    seen.push(`${hit.source_id}/${hit.root_id}`);
+    hit.source_id = hit.root_id = "~";
+  }
+  assert.deepEqual(seen, ["a/x", "b/x", "b/y"]);
+  const after = fake.seen
+    .slice(1)
+    .map(({ body }) => (JSON.parse(String(body)) as { filter: { or: [unknown, { and: { value: string }[] }] } }).filter)
+    .map(({ or: [, { and }] }) => and.map(({ value }) => value));
+  assert.deepEqual(after, [
+    ["b", "x"],
+    ["b", "y"],
+  ]);
+});
