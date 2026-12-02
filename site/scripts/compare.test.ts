@@ -928,6 +928,38 @@ test('a first import replaces unmeasured placeholders but keeps a legacy ingest 
   diagnosed.systems.find(system => system.id === 'onyx')!.ingest_diagnostics = [{ configuration_id: 'legacy', comparable: false, docs_per_min: 37 }];
   assertRejected(importInto(diagnosed, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
 });
+test('ingest fields without a recorded observation leave a placeholder unmeasured, and zero is an observation', () => {
+  const empty = structuredClone(fixture);
+  const [onyx, pipeshub] = ['onyx', 'pipeshub'].map(id => empty.systems.find(system => system.id === id)!);
+  onyx.default_ingest_baseline = { docs_per_min: null, interval_seconds: null, projected_20000_seconds: null, newly_completed_documents: null };
+  onyx.ingest_diagnostics = [{ configuration_id: 'legacy', comparable: false, docs_per_min: null, notes: ['No observation recorded.'] }];
+  pipeshub.default_ingest_baseline = {};
+  const first = importInto(empty, oneRun({ freeze_sha256: fingerprint }));
+  assert.equal(first.child.status, 0, first.child.stderr);
+  const zero = structuredClone(fixture);
+  zero.systems.find(system => system.id === 'onyx')!.default_ingest_baseline = { newly_completed_documents: 0 };
+  assertRejected(importInto(zero, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
+});
+test('an import refuses detail results that are not an object keyed by system', () => {
+  for (const results of [[], '']) {
+    const row = { ...structuredClone(measuredData.details![0]), results };
+    assertRejected(importInto(measuredData, { ...oneRun({}), details: [row] }), /detail rows whose results are an object/);
+  }
+});
+test('detail rows whose fields join to the same text stay separate', () => {
+  const cell = structuredClone(Object.values(measuredData.details![0].results)[0]);
+  const current = structuredClone(measuredData);
+  const kept = { id: 'a/b', label: 'kept', kind: 'question' as const, metric: 'recall_at_10', results: { onyx: cell } };
+  current.details = [...current.details!, kept];
+  const added = { id: 'b', label: 'added', kind: 'question' as const, metric: 'recall_at_10/a', results: { fyrr: cell } };
+  const result = importInto(current, { ...oneRun({}), details: [added] });
+  assert.equal(result.child.status, 0, result.child.stderr);
+  const imported = parseResults(JSON.parse(result.after)).details!;
+  assert.deepEqual(imported.find(row => row.id === 'a/b'), kept);
+  assert.deepEqual(imported.find(row => row.id === 'b'), added);
+  const full = importInto(current, { ...reimport({ freeze_sha256: fingerprint }), details: [...current.details, added] });
+  assert.equal(full.child.status, 0, full.child.stderr);
+});
 test('a sole incomplete product attempt stays visible without a fictional default run', () => {
   const dir = mkdtempSync(join(tmpdir(), 'fyrr-site-unavailable-'));
   try {
