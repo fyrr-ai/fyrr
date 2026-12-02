@@ -5,7 +5,8 @@
   'use strict';
   document.documentElement.classList.add('js');
 
-  /* run(el, start) keeps start(el)'s loop going only while el is on screen and the tab is visible */
+  /* whileVisible(el, start) keeps start(el)'s loop going only while el is on screen and the tab is
+     visible: start returns stop, and runs again when el comes back */
   function whileVisible(el, start) {
     var stop = null, visible = false;
     function update() {
@@ -16,6 +17,7 @@
     new IntersectionObserver(function (entries) { visible = entries[0].isIntersecting; update(); }, { rootMargin: '100px 0px' }).observe(el);
     document.addEventListener('visibilitychange', update);
   }
+  global.whileVisible = whileVisible;
 
   /* reveal(nodes) fades the given .rv elements in as they scroll into view; pages call it for late content */
   var io = !matchMedia('(prefers-reduced-motion: reduce)').matches && 'IntersectionObserver' in window && new IntersectionObserver(function (entries) {

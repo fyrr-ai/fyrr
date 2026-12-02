@@ -50,7 +50,7 @@ try {
     await page.getByRole('button', { name: /^Search docs/ }).click();
     // An unauthored character must use the original full variable font.
     const fullFont = page.waitForResponse(response => response.url().endsWith('/geist-sans-full.woff2'));
-    await page.getByRole('combobox').fill('café');
+    await page.getByRole('combobox').fill('naïve'); // 'é' is authored (docs/tuning.md) since #278
     assert.equal((await fullFont).status(), 200);
     await page.evaluate(async () => { await document.fonts.ready; });
     await page.getByRole('combobox').fill('permissions');
@@ -66,8 +66,63 @@ try {
     const copiedCode = await page.evaluate(() => navigator.clipboard.readText());
     assert.equal(copiedCode.trimEnd(), expectedCode.trimEnd(), 'Copy keeps the exact code text');
     await page.screenshot({ path: `${process.env.REPORT_DIR ?? '../target'}/fumadocs-${width}.png` });
+    // Each ship picture runs only on screen: it must still draw once scrolled into view.
+    // Pending ship frames are counted by wrapping requestAnimationFrame; a ship loop's
+    // frame function is the one that draws sprites or slips.
+    await page.addInitScript(() => {
+      const pending = window.__shipFrames = new Set(), request = requestAnimationFrame.bind(window), cancel = cancelAnimationFrame.bind(window);
+      window.requestAnimationFrame = callback => {
+        const id = request(now => { pending.delete(id); callback(now); });
+        if (/drawSprite|slips\.forEach/.test(String(callback))) pending.add(id);
+        return id;
+      };
+      window.cancelAnimationFrame = id => { pending.delete(id); cancel(id); };
+    });
+    // whileVisible starts a picture 100 px before it scrolls in, so it is already moving.
+    const loops = () => page.evaluate(() => ({ pending: window.__shipFrames.size, near: [...document.querySelectorAll('.step__sea')].filter(canvas => {
+      const box = canvas.getBoundingClientRect();
+      return !document.hidden && box.bottom > -100 && box.top < innerHeight + 100;
+    }).length }));
+    const settled = async where => {
+      await page.waitForTimeout(300);
+      const { pending, near } = await loops();
+      assert.equal(pending, near, `${where} at ${width}: ${pending} ship loops for ${near} pictures in view`);
+    };
+    await page.goto(`${base}/use-cases`);
+    const ships = await page.locator('.step__sea').count();
+    assert(ships > 0, 'The use-cases page has ship pictures');
+    for (let index = 0; index < ships; index++) {
+      await page.locator('.step__sea').nth(index).scrollIntoViewIfNeeded();
+      await page.waitForFunction(index => {
+        const canvas = document.querySelectorAll('.step__sea')[index];
+        const pixels = canvas.width && canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+        return pixels && pixels.some((value, offset) => offset % 4 === 3 && value > 0);
+      }, index);
+    }
+    // The first picture is now far above the viewport: its loop is suspended, so it does not change.
+    const firstPicture = () => page.evaluate(() => { const canvas = document.querySelector('.step__sea'); return canvas.toDataURL(); });
+    const before = await firstPicture();
+    await page.waitForTimeout(500);
+    assert.equal(await firstPicture(), before, `An offscreen ship picture kept drawing at ${width}`);
+    await settled('Scrolled to the last picture');
+    // Back in view, the first picture runs again, as one loop.
+    await page.evaluate(() => document.querySelector('.step__sea').scrollIntoView({ block: 'center' }));
+    await page.waitForFunction(before => document.querySelector('.step__sea').toDataURL() !== before, before, { timeout: 500 })
+      .catch(() => assert.fail(`The first ship picture did not move again at ${width}`));
+    await settled('Back at the first picture');
+    // A hidden tab runs no ship loop; shown again, each picture in view runs one.
+    const visibility = hidden => page.evaluate(hidden => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+    await visibility(true);
+    await settled('Hidden tab');
+    assert.equal((await loops()).pending, 0, `Ship loops run in a hidden tab at ${width}`);
+    await visibility(false);
+    await settled('Shown tab');
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Overflow: use-cases at ${width}`);
     assert.deepEqual(errors, [], `Browser errors at ${width}`);
     await context.close();
-    console.log(`${width}px: ${navigation.reduce((count, [, entries]) => count + entries.length, 0)} docs pages, legacy URL, Unicode font loading, search, result navigation, ${width >= 992 ? 'desktop table of contents, ' : ''}exact code copying passed`);
+    console.log(`${width}px: ${navigation.reduce((count, [, entries]) => count + entries.length, 0)} docs pages, legacy URL, Unicode font loading, search, result navigation, ${width >= 992 ? 'desktop table of contents, ' : ''}exact code copying, ${ships} ship pictures passed`);
   }
 } finally { await browser.close(); }

@@ -110,11 +110,11 @@
   chartBehind(document.getElementById('top-map'), document.getElementById('map-labels'), document.querySelector('.top__copy'), 2718);
   Array.prototype.forEach.call(document.querySelectorAll('.step__sea'), function (c) {
     var kind = c.dataset.scene;
-    if (kind === 'you') sailShips(c, 1, { stay: true, band: 0.4, wake: 6 });
-    else if (kind === 'team') sailShips(c, 1, { seed: 311, formation: [[0, 0], [18, -9], [18, 9]], stay: true, band: 0.3, wake: 6 });
-    else if (kind === 'factory') sailShips(c, 2, { seed: 53, formation: [[0, 0], [18, 0], [36, 0]], stay: true, band: 0.6, wake: 6 });
-    else if (kind === 'company') sailShips(c, function (width) { return width < 400 ? 5 : 8; }, { seed: 97, speed: 1.3, drift: 5, margin: 16, wake: 6 });
-    else buildShips(c, 5);
+    whileVisible(c, kind === 'you' ? sailShips(c, 1, { stay: true, band: 0.4, wake: 6 })
+      : kind === 'team' ? sailShips(c, 1, { seed: 311, formation: [[0, 0], [18, -9], [18, 9]], stay: true, band: 0.3, wake: 6 })
+      : kind === 'factory' ? sailShips(c, 2, { seed: 53, formation: [[0, 0], [18, 0], [36, 0]], stay: true, band: 0.6, wake: 6 })
+      : kind === 'company' ? sailShips(c, function (width) { return width < 400 ? 5 : 8; }, { seed: 97, speed: 1.3, drift: 5, margin: 16, wake: 6 })
+      : buildShips(c, 5));
   });
 })();
 </script>
