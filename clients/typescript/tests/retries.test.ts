@@ -62,7 +62,10 @@ const timedOut = () => {
   throw new DOMException("The operation timed out", "TimeoutError");
 };
 
-function client(fake: { transport: Transport }, options: { maxRetries?: number; backoffMs?: number } = {}) {
+function client(
+  fake: { transport: Transport },
+  options: { maxRetries?: number; backoffMs?: number; timeoutMs?: number } = {},
+) {
   return new Client({ readerUrl: READER, writerUrl: WRITER, apiKey: "k", transport: fake.transport, ...options });
 }
 
@@ -324,12 +327,27 @@ test("a URL or a number that is wrong is refused at construction", () => {
   for (const bad of [{ timeoutMs: 0 }, { maxRetries: -1 }, { maxRetries: 1.5 }, { backoffMs: Number.NaN }]) {
     assert.throws(() => new Client({ ...options, ...bad }), RangeError);
   }
-  // A Node.js timer refuses a fraction and fires at once beyond 2^31 - 1 ms.
+  // A Node.js timer refuses a fraction and fires at once beyond 2^31 - 1 ms: the default
+  // transport cannot keep these.
   for (const timeoutMs of [1.5, 2 ** 31, 2 ** 32 - 1, 2 ** 32, Number.POSITIVE_INFINITY]) {
     assert.throws(() => new Client({ ...options, timeoutMs }), {
       name: "RangeError",
       message: "timeoutMs must be a whole number from 1 to 2147483647",
     });
+  }
+});
+
+test("a transport of the caller's gets any timeout of at least 1 ms", async () => {
+  for (const timeoutMs of [1.5, 2 ** 31]) {
+    const fake = script(found());
+    await client(fake, { timeoutMs }).query("ns", {});
+    assert.deepEqual(
+      fake.seen.map((request) => request.timeoutMs),
+      [timeoutMs],
+    );
+  }
+  for (const timeoutMs of [0, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => client(script(), { timeoutMs }), RangeError);
   }
 });
 

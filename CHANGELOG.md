@@ -440,6 +440,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `fyrr writer status` reports a null `source_reads` entry for a cursor whose namespace,
   source or kind is not its own, which the writer refuses, where it reported that cursor's
   read time.
+- The TypeScript client with its default transport takes a `timeoutMs` that is a whole
+  number from 1 to 2,147,483,647 and refuses any other at construction with a `RangeError`;
+  `nodeTransport` refuses one, without sending or retrying, when called directly. A fraction
+  or a value above 2^32 − 1 failed every attempt before sending, and one from 2^31 to
+  2^32 − 1 timed out after 1 ms. A transport of your own still gets any `timeoutMs` of at least 1
+  ([#625](https://github.com/fyrr-ai/fyrr/issues/625)).
 
 ### Added
 

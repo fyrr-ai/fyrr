@@ -83,9 +83,11 @@ your own `transport` (a function from a request to a response, which may wrap
 the exported `nodeTransport`) to use a proxy. The default `timeoutMs` is **30,000**, above the 10 seconds that
 the server gives a read before it answers `408 deadline_exceeded`
 (`deadline_ms`), and it applies to each attempt. A request with a longer
-`deadline_ms` (at most 300,000) needs a larger `timeoutMs`. It is a whole number
-of milliseconds from 1 to 2,147,483,647 (about 24.8 days), the longest delay a
-Node.js timer keeps; the constructor refuses any other value with a `RangeError`. A write is answered
+`deadline_ms` (at most 300,000) needs a larger `timeoutMs`. With the default
+transport it is a whole number of milliseconds from 1 to 2,147,483,647 (about
+24.8 days), the longest delay a Node.js timer keeps; the constructor refuses any
+other value with a `RangeError`, and so does `nodeTransport` before it sends
+anything. Your own transport gets any `timeoutMs` of at least 1. A write is answered
 when readers serve it, and the server may take up to 10 minutes for that before
 it answers `503 busy` or `503 outcome_unknown`; and `deleteNamespace` waits two
 minutes by default
