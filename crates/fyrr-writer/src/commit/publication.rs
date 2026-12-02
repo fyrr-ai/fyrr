@@ -8,7 +8,8 @@ use lance_index::metrics::NoOpMetricsCollector;
 /// `applied` are the envelopes it applies; the head names those it rejects.
 /// `carry` holds the options of the indexes that stand as they were built: the
 /// manifest before's by default. An index that is not in it was built by this
-/// work, with the analyzer of the settings.
+/// work, with the analyzer of the settings. `checked` is the manifest a
+/// caller has read with [`rewritable_manifest`], and the head pointer it read it by.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish(
     config: &Config,
@@ -20,7 +21,13 @@ pub(crate) async fn publish(
     acl_changed: bool,
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
+    checked: Option<(&ContentPointer, &ContentManifest)>,
 ) -> Result<u64> {
+    // Reading the manifest again stopped a writer whose lease ran out, as the
+    // next one may have removed it: without that read, the lease stops it first.
+    if checked.is_some() {
+        lease.head().await?;
+    }
     let manifest = write_manifest(
         config,
         dataset,
@@ -31,6 +38,7 @@ pub(crate) async fn publish(
         acl_changed,
         maintenance_completed,
         carry,
+        checked,
     )
     .await?;
     verify_lineage(dataset, &lineage).await?;
@@ -55,9 +63,18 @@ pub(crate) async fn write_manifest(
     acl_changed: bool,
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
+    checked: Option<(&ContentPointer, &ContentManifest)>,
 ) -> Result<ContentManifest> {
     let (store, root) = namespace_store(config)?;
-    let previous_manifest = rewritable_manifest(store.as_ref(), &root, head).await?;
+    // A manifest is immutable: the one checked by the pointer the head still holds is it.
+    let read;
+    let previous_manifest = match checked {
+        Some((pointer, manifest)) if head.content.as_ref() == Some(pointer) => Some(manifest),
+        _ => {
+            read = rewritable_manifest(store.as_ref(), &root, head).await?;
+            read.as_ref()
+        }
+    };
     let actual = dataset.load_indices().await?;
     let fragment_rows: std::collections::HashMap<u32, u64> = dataset
         .manifest()
@@ -81,7 +98,7 @@ pub(crate) async fn write_manifest(
         let partitions = if let Some(column) = vector {
             // A segment's partitions never change, so the previous manifest's
             // count stands; only a segment it does not know is read from Lance.
-            let known = previous_manifest.as_ref().and_then(|m| {
+            let known = previous_manifest.and_then(|m| {
                 m.indexes
                     .iter()
                     .find(|previous| previous.uuid == uuid)
@@ -128,9 +145,7 @@ pub(crate) async fn write_manifest(
     // switched on waits for maintenance, and a reader expects what is built.
     // A full-text index that stands has the analyzer it was built with, which
     // the settings may have left since.
-    let carry = carry.or(previous_manifest
-        .as_ref()
-        .map(|m| &m.settings.namespace.attribute_indexes));
+    let carry = carry.or(previous_manifest.map(|m| &m.settings.namespace.attribute_indexes));
     let attribute_indexes = indexes_present(
         &config.namespace.settings.attributes,
         |name| indexes.iter().any(|index| index.name == name),
@@ -157,7 +172,7 @@ pub(crate) async fn write_manifest(
         store.as_ref(),
         &root,
         dataset,
-        previous_manifest.as_ref(),
+        previous_manifest,
         &indexes,
         &actual,
     )
@@ -172,11 +187,9 @@ pub(crate) async fn write_manifest(
     let stats = PublicationStats {
         rows,
         logical_bytes,
-        first_published_at: previous_manifest
-            .as_ref()
-            .map_or_else(fyrr_core::clock::now, |previous| {
-                previous.stats.first_published_at
-            }),
+        first_published_at: previous_manifest.map_or_else(fyrr_core::clock::now, |previous| {
+            previous.stats.first_published_at
+        }),
     };
     let durable: BTreeSet<_> = previous_manifest
         .iter()
@@ -235,7 +248,6 @@ pub(crate) async fn write_manifest(
     }
     // Carried forward, and moved on by what this one took.
     let (mut chains, open) = previous_manifest
-        .as_ref()
         .map(|m| (m.chains.clone(), m.open_rejections.clone()))
         .unwrap_or_default();
     let rejected = &head.rejected_envelope_ids;
@@ -252,9 +264,7 @@ pub(crate) async fn write_manifest(
         maintenance_completed_at: if maintenance_completed {
             Some(fyrr_core::clock::now())
         } else {
-            previous_manifest
-                .as_ref()
-                .and_then(|m| m.maintenance_completed_at)
+            previous_manifest.and_then(|m| m.maintenance_completed_at)
         },
         settings,
         chunk_profile: chunk_identity(),
@@ -431,4 +441,74 @@ async fn file_inventory(
         .map(|(path, size_bytes)| FileRef { path, size_bytes })
         .collect();
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+
+    /// A writer whose lease is gone when it publishes from a manifest its commit
+    /// checked stops before it builds the next one: it reads nothing of a
+    /// namespace that another writer may have replaced meanwhile, and writes
+    /// nothing. Reading that manifest again stopped it before.
+    #[tokio::test]
+    async fn a_writer_without_its_lease_builds_no_manifest_on_local_storage() {
+        let (config, root) = crate::lease::tests::local_config("checked-manifest");
+        let mut head = crate::lease::tests::put_head(&config).await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        lease.release().await.unwrap();
+        let path = crate::repo().join("fixtures/contracts/content-manifest/manifest.json");
+        let manifest: ContentManifest =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        let pointer = ContentPointer {
+            publication_id: manifest.publication_id.clone(),
+            sequence: manifest.sequence,
+            lance_version: manifest.lance_version,
+            manifest: format!("publications/{}.json", manifest.publication_id),
+            committed_at: manifest.committed_at,
+        };
+        head.content = Some(pointer.clone());
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int32, false)]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+            .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(rows)], schema),
+            root.join("dataset").to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let (store, ns) = namespace_store(&config).unwrap();
+        let objects = async || {
+            let listed: Vec<_> = store.list(Some(&ns)).try_collect().await.unwrap();
+            listed.into_iter().map(|o| o.location).collect::<Vec<_>>()
+        };
+        let before = objects().await;
+        let lineage = CommitLineage {
+            holder: lease.holder().holder.clone(),
+            epoch: lease.holder().epoch,
+            base_version: manifest.lance_version,
+            recovery_version: None,
+            transactions: Vec::new(),
+        };
+        let checked = Some((&pointer, &manifest));
+        let published = publish(
+            &config,
+            &lease,
+            &dataset,
+            head,
+            lineage,
+            &[],
+            false,
+            false,
+            None,
+            checked,
+        )
+        .await;
+        assert_eq!(published.err(), Some(WriterError::LeaseLost));
+        assert_eq!(objects().await, before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

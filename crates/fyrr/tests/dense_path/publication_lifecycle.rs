@@ -738,3 +738,65 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
         assert!(!body.contains(private), "{private}\n{body}");
     }
 }
+
+/// The second of two single-row writes reads the manifest it builds on, which
+/// the stored head names, at most twice: the commit checks it and the
+/// publication reuses it.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+#[allow(clippy::print_stderr)]
+async fn a_write_reads_the_manifest_it_builds_on_at_most_twice_on_storage() {
+    use super::write_api::{WRITE_KEY, Writer, configure, vector};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let log = root.join("object-store.jsonl");
+    let diagnostics = [("FYRR_OBJECT_STORE_DIAGNOSTICS", log.to_str().unwrap())];
+    let writer = Writer::start_with(&config, &root, address, &diagnostics).await;
+    let write = async |n: usize| {
+        let row =
+            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024)});
+        let (status, answer) = writer
+            .post(WRITE_KEY, "dense-fixture", &json!({"upserts": [row]}))
+            .await;
+        assert_eq!(status, 200, "{answer}");
+    };
+    let records = || -> Vec<Value> {
+        let text = std::fs::read_to_string(&log).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    write(0).await;
+    let loaded = fyrr_core::config::load(&config).unwrap().config;
+    let head = fyrr_reader::storage::optional_head(&loaded)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let manifest = format!("{namespace}/{}", head.content.unwrap().manifest);
+    let key = fyrr_core::limits::digest(manifest.as_bytes());
+    let key = key.trim_start_matches("sha256:");
+    let mark = records().len();
+    write(1).await;
+    let second = records().split_off(mark);
+    let mut methods = std::collections::BTreeMap::<String, usize>::new();
+    for record in &second {
+        *methods
+            .entry(record["method"].as_str().unwrap().into())
+            .or_default() += 1;
+    }
+    let predecessor = second
+        .iter()
+        .filter(|record| record["method"] == "GET" && record["key_sha256"] == key)
+        .count();
+    eprintln!(
+        "second write: {predecessor} GET of the manifest it builds on; operations {methods:?}"
+    );
+    assert!(
+        (1..=2).contains(&predecessor),
+        "{predecessor} GET of {manifest}; operations {methods:?}"
+    );
+}

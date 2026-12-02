@@ -50,6 +50,7 @@ pub(crate) async fn commit_as(
         return Err(WriterError::PublicationNamespaceInvalid);
     }
     let previous_manifest = rewritable_manifest(store.as_ref(), &root, &head).await?;
+    let read_by = head.content.clone();
     let taken = taken(config, &head).await?;
     let markers = RejectionFences::new(&taken.open_rejections);
     let current_policy = rewritable_policy(store.as_ref(), &root, &head).await?;
@@ -244,6 +245,7 @@ pub(crate) async fn commit_as(
         acl_changed,
         false,
         None,
+        read_by.as_ref().zip(previous_manifest.as_ref()),
     )
     .await?;
     stage(stage_timings, "publication", publication_start);
