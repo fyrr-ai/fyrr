@@ -5,7 +5,7 @@ import json
 
 import pytest
 from fake_notion import FakeNotion, block, ident
-from notion_kit import Index
+from notion_kit import Index, text
 
 from fyrr_connectors.notion import tree
 from fyrr_connectors.notion.client import ATTEMPTS, ApiError, Client
@@ -180,3 +180,22 @@ def test_an_id_that_is_no_notion_id_never_reaches_a_request(
     with pytest.raises(ValueError, match="notion_id_invalid"):
         index.sync()
     assert all("users" not in path for path in notion.paths())
+
+
+def test_a_listing_reads_no_table_children_while_content_renders_every_row(notion, index):
+    """A table holds only cells, never a page: a listing has no use for its
+    rows, while the content export renders all of them (#629)."""
+    rows = [block("table_row", cells=[f"r{n}", f"{n}"]) for n in range(7)]
+    notion.page(
+        "plan",
+        "root",
+        title="Plan",
+        blocks=[block("paragraph", "Intro."), block("table", "", *rows, name="grid")],
+    )
+    notion.page("child", "plan", title="Child", blocks=[block("paragraph", "Below.")])
+    table = f"blocks/{ident('plan/grid')}/children"
+    assert index.listing() == ["child", "plan", "root"]
+    assert notion.count(table) == 0
+    changes = index.sync()
+    assert all(f"r{n}" in text(changes["plan"]) for n in range(7))
+    assert notion.count(table) == 4

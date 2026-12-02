@@ -168,13 +168,11 @@ class Tree:
                 # A synced copy shows the original's blocks; what lies beneath
                 # them belongs to the original's page. A table holds only cells.
                 copy = isinstance(data, Mapping) and data.get("synced_from") is not None
-                levels.append(
-                    (
-                        self._blocks(block_id),
-                        indent + (kind in NESTING),
-                        own and kind != "table" and not copy,
-                    )
-                )
+                owns = own and kind != "table" and not copy
+                # Without text to render, blocks that own no page add nothing:
+                # a listing does not read them.
+                if owns or text is not None:
+                    levels.append((self._blocks(block_id), indent + (kind in NESTING), owns))
         return children
 
     def rows(self, database_id: str) -> Iterator[list[Ref]]:
