@@ -30,12 +30,13 @@ fn output(per_query: &[usize], texted: usize) -> SearchOutput {
 }
 
 /// The bytes of the MCP `result` the reader sends for `out`: the tool result
-/// `serve/mcp.rs` builds from it, as rmcp's server handler puts it into the
-/// JSON-RPC response for the protocol versions the reader supports (all before
-/// 2026-07-28, so rmcp strips `resultType`).
+/// built from it as `serve/mcp.rs` builds it, through the reader's own
+/// `tool_response`, as rmcp's server handler serializes it for the protocol
+/// versions the reader supports.
 fn sent_len(out: &SearchOutput) -> usize {
     let result = rmcp::model::CallToolResult::structured(serde_json::to_value(out).unwrap());
-    let mut sent = rmcp::model::ServerResult::CallToolResult(result);
+    let response = crate::serve::mcp::tool_response(result).unwrap();
+    let mut sent = rmcp::model::ServerResult::from(response);
     sent.strip_result_type_for_legacy_peer();
     serde_json::to_vec(&sent).unwrap().len()
 }
