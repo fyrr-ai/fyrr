@@ -86,7 +86,9 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
     Ok(plaintext.to_vec())
 }
 async fn sealed(store: &dyn ObjectStore, path: &Path) -> Result<EncryptedSecret> {
-    let object = store.get(path).await?;
+    parse_sealed(store.get(path).await?).await
+}
+async fn parse_sealed(object: object_store::GetResult) -> Result<EncryptedSecret> {
     if object.meta.size > 34 * 1024 * 1024 {
         return Err(WriterError::EncryptedInputInvalid);
     }
@@ -159,9 +161,9 @@ pub async fn credential_put(config: &Config, name: &str, from: &str) -> Result<s
             let (store, root) = fyrr_reader::storage::namespace_store(config)?;
             let path = credential_path(&root, name);
             // Refuse old envelopes after rotation, even if a fresh source secret is supplied.
-            match store.head(&path).await {
-                Ok(_) => {
-                    let held = sealed(store.as_ref(), &path).await?;
+            match store.get(&path).await {
+                Ok(object) => {
+                    let held = parse_sealed(object).await?;
                     crate::lease::rewritten::<EncryptedSecret>(held.schema_version)?;
                     if open(config, &path, &held)? == secret.expose().as_bytes() {
                         return Ok(serde_json::json!({"stored":true,"changed":false}));
