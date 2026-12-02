@@ -722,14 +722,13 @@ impl Prewarmed {
         format!("/{}/dataset.lance/_indices/{}/", Self::NAME, vector.uuid)
     }
     async fn post(&self, key: usize, route: &str) -> (u16, String) {
+        self.post_to(Self::NAME, key, route).await
+    }
+    async fn post_to(&self, name: &str, key: usize, route: &str) -> (u16, String) {
         answered(|| {
             self.reader
                 .client
-                .post(format!(
-                    "{}/v1/namespaces/{}/{route}",
-                    self.reader.base,
-                    Self::NAME
-                ))
+                .post(format!("{}/v1/namespaces/{name}/{route}", self.reader.base))
                 .bearer_auth(format!("fyrr_key_{key:064}"))
                 .json(&match route {
                     "query" => json!({"query": "ledger"}),
@@ -945,6 +944,142 @@ async fn a_version_published_during_a_prewarm_is_warmed_in_its_place() {
     assert!(others.is_empty(), "{others:?}");
     test.end().await;
 }
+
+/// The reads of the head of a namespace opened by its path, with background
+/// warming settled. One request opens it with `ONE_OPEN` reads: one finds it,
+/// one in the open, one checks it after the open, and one ends the warming.
+/// Each further request that finds it closed at the same time reads it once
+/// more. A request it answers warm reads none, and neither does one after it
+/// was replaced and the version check followed. The version check runs every
+/// 30 s, and is allowed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn the_head_reads_of_a_namespace_opened_by_its_path() {
+    let test = Prewarmed::new("30s").await;
+    let checks =
+        |started: std::time::Instant| usize::try_from(started.elapsed().as_secs() / 30).unwrap();
+    let four = || futures::future::join_all((0..4).map(|_| test.post(6, "query")));
+    let written = |config: &Path, args: &[&str]| {
+        let output = Prewarmed::writer(config).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", report(&output));
+    };
+
+    let (mark, started) = (test.seen.len(), std::time::Instant::now());
+    let (status, body) = test.post(6, "query").await;
+    assert_eq!(status, 200, "{body}");
+    test.seen.settle();
+    let cold = test.seen.since(mark);
+    within(
+        "a cold query",
+        cold,
+        OPEN_BUDGET,
+        ONE_OPEN + checks(started),
+    );
+
+    let (mark, started) = (test.seen.len(), std::time::Instant::now());
+    for (status, body) in four().await {
+        assert_eq!(status, 200, "{body}");
+    }
+    within(
+        "four warm queries",
+        test.seen.since(mark),
+        0,
+        checks(started),
+    );
+
+    // Eight namespaces opened after it take every place: it is closed.
+    let text = std::fs::read_to_string(&test.second).unwrap();
+    for n in 0..8 {
+        let name = format!("dense-filler-{n}");
+        let config = test.root.join(format!("{name}.toml"));
+        let named = format!("name = \"{name}\"");
+        let filler = text.replace(&format!("name = \"{}\"", Prewarmed::NAME), &named);
+        std::fs::write(&config, filler).unwrap();
+        written(&config, &["namespace", "create"]);
+        sync_texts(&config, &test.root, &[("kept.txt", KEPT)]);
+        written(&config, &["commit"]);
+        let (status, body) = test.post_to(&name, 6, "query").await;
+        assert_eq!(status, 200, "{name}: {body}");
+    }
+    test.seen.settle();
+    let (mark, started) = (test.seen.len(), std::time::Instant::now());
+    for (status, body) in four().await {
+        assert_eq!(status, 200, "{body}");
+    }
+    test.seen.settle();
+    let (heads, others) = test.seen.since(mark);
+    assert!(heads > 0, "not opened again: {others:?}");
+    within(
+        "four queries of a closed namespace",
+        (heads, others),
+        OPEN_BUDGET,
+        ONE_OPEN + 3 + checks(started),
+    );
+
+    // Replaced while it is open: the version check follows it, and a query
+    // of the new namespace reads no head.
+    written(
+        &super::namespace_delete::quick_lease(&test.second),
+        &["namespace", "delete", "--delete-data", Prewarmed::NAME],
+    );
+    written(&test.second, &["namespace", "create"]);
+    sync_texts(
+        &test.second,
+        &test.root,
+        &[("kept.txt", KEPT), ("extra.txt", EXTRA)],
+    );
+    test.bind(&[6]);
+    let published = super::coordination::publication(&test.second).await.1;
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    loop {
+        let (status, body) = test.post(6, "query").await;
+        if status == 200
+            && serde_json::from_str::<Value>(&body).unwrap()["metadata"]["publication_id"]
+                == published.publication_id
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{status} {body}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    test.seen.settle();
+    let (mark, started) = (test.seen.len(), std::time::Instant::now());
+    for (status, body) in four().await {
+        assert_eq!(status, 200, "{body}");
+    }
+    within(
+        "four queries of a replaced namespace",
+        test.seen.since(mark),
+        0,
+        checks(started),
+    );
+    test.end().await;
+}
+
+/// Four requests that find a namespace never opened at the same time read its
+/// head as [`the_head_reads_of_a_namespace_opened_by_its_path`] counts.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn the_head_reads_of_four_requests_that_open_a_namespace_together() {
+    let test = Prewarmed::new("30s").await;
+    let (mark, started) = (test.seen.len(), std::time::Instant::now());
+    let four = futures::future::join_all((0..4).map(|_| test.post(6, "query"))).await;
+    for (status, body) in four {
+        assert_eq!(status, 200, "{body}");
+    }
+    test.seen.settle();
+    let checks = usize::try_from(started.elapsed().as_secs() / 30).unwrap();
+    within(
+        "four cold queries",
+        test.seen.since(mark),
+        OPEN_BUDGET,
+        ONE_OPEN + 3 + checks,
+    );
+    test.end().await;
+}
+
+/// The reads of the head that one request opening a namespace by its path makes.
+const ONE_OPEN: usize = 4;
 
 /// A namespace report is built from the head and one manifest at most.
 const REPORT_READS: usize = 2;
