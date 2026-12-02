@@ -412,26 +412,25 @@ pub(crate) async fn direct(
             }
         }
         queue.waiting.splice(..0, begun);
-        if error == WriterError::NewerReleaseRequired {
+        let mut refuse_all = |refusal: &dyn Fn(&Write) -> ApiError| {
             queue.tried.remove(name);
             while let Some(at) = queue.first(name) {
                 let write = queue.waiting.remove(at);
-                // The head of an earlier try may hold one that is still taken.
-                let refusal = match write.taken.load(Ordering::Acquire) {
-                    true => ApiError(503, "outcome_unknown"),
-                    false => error.into(),
-                };
-                write.answer(Err(refusal));
+                let refused = refusal(&write);
+                write.answer(Err(refused));
             }
+        };
+        if error == WriterError::NewerReleaseRequired {
+            // The head of an earlier try may hold one that is still taken.
+            refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
+                true => ApiError(503, "outcome_unknown"),
+                false => error.into(),
+            });
         }
         if error == WriterError::StorageUnavailable
             && let Ok(None) = fyrr_reader::storage::optional_head(config).await
         {
-            queue.tried.remove(name);
-            while let Some(at) = queue.first(name) {
-                let write = queue.waiting.remove(at);
-                write.answer(Err(WriterError::NamespaceChanged.into()));
-            }
+            refuse_all(&|_| WriterError::NamespaceChanged.into());
         }
     }
     result

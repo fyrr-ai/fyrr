@@ -91,7 +91,7 @@ enum Work<'a> {
 /// merged row costs one and the rest nothing, so that a test does not depend on how fast its host
 /// is.
 fn step_cost(work: Work) -> f64 {
-    let test = test_step_rows().is_some();
+    let test = test_env::<u64>("FYRR_TEST_STEP_ROWS").is_some();
     match work {
         Work::Encode { rows, models } if test => (rows * models.len().max(1) as u64) as f64,
         Work::Encode { rows, models } => {
@@ -102,9 +102,8 @@ fn step_cost(work: Work) -> f64 {
                 / ENCODE_DISTANCES_PER_SECOND
         }
         Work::Copy { rows, .. } if test => rows as f64,
-        Work::Text { rows, bytes } if test => {
-            test_text_row_bytes().map_or(rows as f64, |row| bytes as f64 / row)
-        }
+        Work::Text { rows, bytes } if test => test_env::<f64>("FYRR_TEST_TEXT_ROW_BYTES")
+            .map_or(rows as f64, |row| bytes as f64 / row),
         Work::Train { .. } | Work::Rewrite { .. } if test => 0.0,
         Work::Rewrite { bytes } => bytes as f64 / REWRITE_BYTES_PER_SECOND,
         Work::Copy { rows, dimensions } => {
@@ -124,7 +123,7 @@ fn step_cost(work: Work) -> f64 {
 /// What a step's main work may cost: half of `step_max_duration`, in the units of `step_cost`.
 /// The other half covers opening the segments, writing the version and publishing it.
 fn step_budget(config: &Config) -> f64 {
-    test_step_rows().map_or_else(
+    test_env::<u64>("FYRR_TEST_STEP_ROWS").map_or_else(
         || {
             config
                 .writer
@@ -155,43 +154,19 @@ pub(crate) fn age(at: chrono::DateTime<Utc>) -> Option<std::time::Duration> {
     (fyrr_core::clock::now() - at).to_std().ok()
 }
 
-/// Debug builds only: `FYRR_TEST_STEP_ROWS` fixes the rows a step encodes, so that a test of
-/// small namespaces does not depend on how fast its host is.
-fn test_step_rows() -> Option<u64> {
-    #[cfg(debug_assertions)]
-    if let Some(rows) = std::env::var("FYRR_TEST_STEP_ROWS")
-        .ok()
-        .and_then(|rows| rows.parse().ok())
-    {
-        return Some(rows);
+/// Debug builds only: the test variable `name`, so that a test of small namespaces does not
+/// depend on how fast its host is. `FYRR_TEST_STEP_ROWS` fixes the rows a step encodes; with it,
+/// `FYRR_TEST_TEXT_ROW_BYTES` bytes of full-text files cost as much as a row.
+/// `FYRR_TEST_VECTOR_STEPS` ends a run's vector index steps after that many, so that a test can
+/// leave an index between two models.
+fn test_env<T: std::str::FromStr>(name: &str) -> Option<T> {
+    if cfg!(debug_assertions) {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+    } else {
+        None
     }
-    None
-}
-
-/// Debug builds only: with `FYRR_TEST_STEP_ROWS`, `FYRR_TEST_TEXT_ROW_BYTES` bytes of full-text
-/// files cost as much as a row, so that a test of a small namespace prices them by their bytes.
-fn test_text_row_bytes() -> Option<f64> {
-    #[cfg(debug_assertions)]
-    if let Some(bytes) = std::env::var("FYRR_TEST_TEXT_ROW_BYTES")
-        .ok()
-        .and_then(|bytes| bytes.parse().ok())
-    {
-        return Some(bytes);
-    }
-    None
-}
-
-/// Debug builds only: `FYRR_TEST_VECTOR_STEPS` ends a run's vector index steps after that many, so
-/// that a test can leave an index between two models.
-fn test_vector_steps() -> Option<usize> {
-    #[cfg(debug_assertions)]
-    if let Some(steps) = std::env::var("FYRR_TEST_VECTOR_STEPS")
-        .ok()
-        .and_then(|steps| steps.parse().ok())
-    {
-        return Some(steps);
-    }
-    None
 }
 
 /// The most rows of which `work` (given for one row) fits `budget`, at least 1.
@@ -931,7 +906,8 @@ async fn turn_held(
                     return Ok(Outcome::GoesOn);
                 }
                 if kind == "skip"
-                    || test_vector_steps().is_some_and(|most| run.vector_steps >= most)
+                    || test_env::<usize>("FYRR_TEST_VECTOR_STEPS")
+                        .is_some_and(|most| run.vector_steps >= most)
                 {
                     break;
                 }
@@ -1097,7 +1073,12 @@ async fn merge_once(
     }
     let start = std::time::Instant::now();
     let at = version(&head);
-    match merge_index(config, lease, dataset, head, name.to_owned()).await {
+    match within_step(
+        config,
+        merge_step(config, lease, dataset, head, name.to_owned()),
+    )
+    .await
+    {
         Ok(Some((kind, rows))) => {
             run.index_merge_steps += 1;
             run.vector_steps += usize::from(vector_column(config, name).is_some());
@@ -1615,16 +1596,6 @@ async fn vector_step(
     results.push(result);
     commit_optimize_indices(dataset, results, &options).await?;
     Ok((kind, rows))
-}
-
-async fn merge_index(
-    config: &Config,
-    lease: &LeaseGuard,
-    dataset: Dataset,
-    head: ServingHead,
-    name: String,
-) -> Result<Option<(&'static str, u64)>> {
-    within_step(config, merge_step(config, lease, dataset, head, name)).await
 }
 
 async fn merge_step(
