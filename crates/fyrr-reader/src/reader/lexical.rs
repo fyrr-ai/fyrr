@@ -11,7 +11,7 @@ use lance_index::scalar::{
         tokenizer::document_tokenizer::{DocType, LanceTokenizer},
     },
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The first characters of a term that no edit may change: few misspellings change the
 /// first letter, and fewer words of the index are near.
@@ -20,6 +20,9 @@ const FUZZY_PREFIX: u32 = 1;
 /// for a fuzzy match. Each is one more term that Lance ranks by; over three million rows
 /// 128 of them cost five times the CPU of 50.
 const FUZZY_EXPANSIONS: usize = 50;
+/// The most windows of [`FUZZY_EXPANSIONS`] near words of one term that are set
+/// aside because no row the caller may read holds any of them.
+const FUZZY_UNREADABLE_WINDOWS: usize = 3;
 
 /// What the text lane of a query matches and scores: whether a document needs
 /// every term, the full-text attributes it scores with their weights, and the
@@ -56,12 +59,25 @@ impl TextMatch {
     /// expands to, seconds of CPU for one short term over three million rows, where a
     /// match of the same words reads what it needs for the best rows and scores alike
     /// (the pin test records that both score alike).
-    async fn query(&self, dataset: &Dataset, text: &str) -> Result<FtsQuery> {
+    async fn query(
+        &self,
+        dataset: &Dataset,
+        eligible: &RowAddrMask,
+        text: &str,
+    ) -> Result<FtsQuery> {
         let mut attributes = Vec::new();
         for (n, (attribute, weight)) in self.scored().into_iter().enumerate() {
             let mut text = text.to_owned();
             if let Some((fuzziness, analyzers)) = &self.fuzzy {
-                for word in near_words(dataset, attribute, *fuzziness, &analyzers[n], &text).await?
+                for word in near_words(
+                    dataset,
+                    eligible,
+                    attribute,
+                    *fuzziness,
+                    &analyzers[n],
+                    &text,
+                )
+                .await?
                 {
                     text.push(' ');
                     text.push_str(&word);
@@ -171,6 +187,7 @@ thread_local! {
 /// Lance takes a query of terms.
 pub(super) async fn near_words(
     dataset: &Dataset,
+    eligible: &RowAddrMask,
     attribute: &str,
     fuzziness: Fuzziness,
     analyzer: &Analyzer,
@@ -203,6 +220,11 @@ pub(super) async fn near_words(
         }
         // The words in index order, each with the text that reduces to it.
         let mut words: Vec<(String, String)> = Vec::new();
+        // Words that take every place, none of them in a row the caller may read,
+        // leave their places to the next words: they would match nothing it may
+        // read. At most `FUZZY_UNREADABLE_WINDOWS` times, which bounds the reads.
+        let mut aside: HashSet<String> = HashSet::new();
+        let mut set_aside = 0;
         for edits in 1..=most {
             // Nearer words that take every place leave none to farther ones, so a
             // search that could add none is not made, nor can its failure refuse
@@ -226,12 +248,22 @@ pub(super) async fn near_words(
                     .map_err(|_| StorageUnavailable)?;
                 let found = found.tokens();
                 for word in found.as_ref() {
-                    if words.len() < FUZZY_EXPANSIONS
-                        && *word != term
+                    if words.len() == FUZZY_EXPANSIONS {
+                        break;
+                    }
+                    if *word != term
+                        && !aside.contains(word)
                         && words.iter().all(|(taken, _)| taken != word)
                         && let Some(spelling) = spelling(tokenizer.as_mut(), word)?
                     {
                         words.push((word.clone(), spelling));
+                    }
+                    if words.len() == FUZZY_EXPANSIONS
+                        && set_aside < FUZZY_UNREADABLE_WINDOWS
+                        && !readable(dataset, eligible, attribute, &words).await?
+                    {
+                        set_aside += 1;
+                        aside.extend(words.drain(..).map(|(word, _)| word));
                     }
                 }
                 if words.len() == FUZZY_EXPANSIONS || found.len() < window {
@@ -245,6 +277,34 @@ pub(super) async fn near_words(
         of_term.insert(term, spellings);
     }
     Ok(near)
+}
+
+/// Whether a row `eligible` selects holds one of `words` in `attribute`: one
+/// search of its index, for one row.
+async fn readable(
+    dataset: &Dataset,
+    eligible: &RowAddrMask,
+    attribute: &str,
+    words: &[(String, String)],
+) -> Result<bool> {
+    let text = words
+        .iter()
+        .map(|(_, spelling)| spelling.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query = MatchQuery::new(text).with_column(Some(attribute.into()));
+    let mut scan = dataset.scan();
+    scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
+    scan.prefilter(true)
+        .with_row_id_prefilter(eligible.clone())
+        .with_row_id();
+    scan.full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(query)).limit(Some(1)))
+        .map_err(|_| IncompatibleIndex)?;
+    let batch = scan
+        .try_into_batch()
+        .await
+        .map_err(|_| StorageUnavailable)?;
+    Ok(batch.num_rows() > 0)
 }
 
 impl PreparedReader {
@@ -355,7 +415,7 @@ impl PreparedReader {
         if eligible.max_len().unwrap_or(0) == 0 {
             return Ok((Vec::new(), 0, 0));
         }
-        let text_query = text.query(dataset, query).await?;
+        let text_query = text.query(dataset, eligible, query).await?;
         let limit = candidates;
         let fetch_bound = candidates
             .saturating_mul(1024)

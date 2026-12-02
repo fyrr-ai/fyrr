@@ -394,8 +394,12 @@ async fn a_full_first_pass_of_near_words_ends_the_search() {
         let dataset = &dataset;
         async move {
             FUZZY_LOOKUPS.with(|count| count.set(0));
+            let everyone = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+                (0..BASE_ROWS).map(|row| address(row, false)),
+            ));
             let words = near_words(
                 dataset,
+                &everyone,
                 "searchable_text",
                 Fuzziness::Edits(edits),
                 &Analyzer::default(),
@@ -418,5 +422,108 @@ async fn a_full_first_pass_of_near_words_ends_the_search() {
     // `needle` has no word one edit away: the search at two edits is made.
     let (_, lookups) = near(2, "needle").await;
     assert_eq!(lookups, 2);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Near words that only rows the caller may not read hold take no place of the
+/// expansion: a caller who may read only the row of `zezra` finds it at one edit
+/// from `zebra`, though sixty other words one edit away sort before it.
+#[tokio::test]
+async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
+    use super::lexical::near_words;
+    let path = scratch("fuzzy-readable");
+    let mut words: Vec<String> = Vec::new();
+    for position in 1..5 {
+        for letter in 'a'..='y' {
+            let mut word: Vec<char> = "zebra".chars().collect();
+            word[position] = letter;
+            let word: String = word.into_iter().collect();
+            if word != "zebra" && word.as_str() < "zezra" && !words.contains(&word) {
+                words.push(word);
+            }
+        }
+    }
+    words.truncate(60);
+    words.push("zezra".into());
+    let schema = Arc::new(Schema::new(
+        ["source_id", "root_id", "record_id", "searchable_text"]
+            .into_iter()
+            .map(|name| Field::new(name, DataType::Utf8, false))
+            .collect::<Vec<_>>(),
+    ));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["source"; words.len()])),
+            Arc::new(StringArray::from(words.clone())),
+            Arc::new(StringArray::from(vec!["record"; words.len()])),
+            Arc::new(StringArray::from(
+                words
+                    .iter()
+                    .map(|word| format!("{word} filler"))
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        path.to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    index(&mut dataset, false).await;
+    let text = TextMatch {
+        fuzzy: Some((Fuzziness::Edits(1), vec![Analyzer::default()])),
+        ..TextMatch::default()
+    };
+    let readable = |rows: &[usize]| {
+        RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+            rows.iter().map(|row| *row as u64),
+        ))
+    };
+    let roots = |mask: &RowAddrMask| {
+        let dataset = &dataset;
+        let mask = mask.clone();
+        let text = &text;
+        async move {
+            let (rows, _, _) = PreparedReader::lexical(dataset, &mask, None, "zebra", text, LIMIT)
+                .await
+                .unwrap();
+            rows.into_iter().map(|row| row.root).collect::<Vec<_>>()
+        }
+    };
+    let zezra = words.len() - 1;
+    // Only the row of `zezra` readable: the sixty words before it hold no row
+    // the caller may read, and `zezra` takes a place.
+    assert_eq!(roots(&readable(&[zezra])).await, ["zezra"]);
+    // A caller who may read every row gets the fifty words before it, as before.
+    let everyone = readable(&(0..words.len()).collect::<Vec<_>>());
+    let near = |mask: RowAddrMask| {
+        let dataset = &dataset;
+        async move {
+            near_words(
+                dataset,
+                &mask,
+                "searchable_text",
+                Fuzziness::Edits(1),
+                &Analyzer::default(),
+                "zebra",
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let first = near(everyone.clone()).await;
+    assert_eq!(first.len(), 50);
+    assert!(!first.contains(&"zezra".to_owned()));
+    let found = roots(&everyone).await;
+    assert_eq!(found.len(), LIMIT);
+    assert!(!found.contains(&"zezra".to_owned()));
+    // One readable word among the fifty keeps them, as before.
+    let row = words.iter().position(|word| *word == first[0]).unwrap();
+    assert_eq!(near(readable(&[row, zezra])).await, first);
+    assert_eq!(roots(&readable(&[row, zezra])).await, [first[0].clone()]);
     std::fs::remove_dir_all(path).unwrap();
 }

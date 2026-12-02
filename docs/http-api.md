@@ -447,7 +447,9 @@ edits: `retreival` finds `retrieval` at 2 and under `"auto"`, not at 1.
 - The first character of a term is never edited, and a term of more than 24
   characters matches exactly.
 - A term always finds its own spelling, and at most 50 nearby words of the index: those
-  one edit away first, then those two edits away, in alphabetical order.
+  one edit away first, then those two edits away, in alphabetical order. Fifty that no
+  document the caller may read holds give their places to the next ones, up to three
+  times.
 - A term scores the sum of the BM25 scores of its spelling and its nearby words, each
   scored as a word of its own, so a rare misspelling in a document can outrank a
   common word that the query spells right. A word near two terms counts for each,
