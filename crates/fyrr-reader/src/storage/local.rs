@@ -1298,8 +1298,16 @@ impl ObjectStore for LocalStore {
         let listing = self.inner.list(Some(prefix.unwrap_or(&self.root)));
         let store = self.clone();
         stream::once(async move {
-            let mut objects = store.current(listing.try_collect().await?)?;
-            objects.sort_by(|a, b| a.location.cmp(&b.location));
+            let listed = listing.try_collect().await?;
+            // The checks open each directory and look at each file: off the runtime,
+            // as every other filesystem call of this store.
+            let objects = store
+                .blocking(move |store| {
+                    let mut objects = store.current(listed)?;
+                    objects.sort_by(|a, b| a.location.cmp(&b.location));
+                    Ok(objects)
+                })
+                .await?;
             Ok::<_, Error>(stream::iter(objects.into_iter().map(Ok)))
         })
         .try_flatten()
@@ -1309,24 +1317,28 @@ impl ObjectStore for LocalStore {
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         let prefix = prefix.unwrap_or(&self.root);
         let mut result = self.inner.list_with_delimiter(Some(prefix)).await?;
-        result.objects = self.current(result.objects)?;
-        // Neither the staging directory nor a file of an older release is an object prefix.
-        result
-            .common_prefixes
-            .retain(|prefix| !self.is_internal(prefix));
-        for prefix in &result.common_prefixes {
-            let names = self.names(prefix)?;
-            match self.chain(&names, false) {
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(failure(&self.inner.path_to_filesystem(prefix)?, error));
+        // The checks open each directory: off the runtime, as in `list`.
+        self.blocking(move |store| {
+            result.objects = store.current(result.objects)?;
+            // Neither the staging directory nor a file of an older release is an object prefix.
+            result
+                .common_prefixes
+                .retain(|prefix| !store.is_internal(prefix));
+            for prefix in &result.common_prefixes {
+                let names = store.names(prefix)?;
+                match store.chain(&names, false) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(failure(&store.inner.path_to_filesystem(prefix)?, error));
+                    }
                 }
             }
-        }
-        result.objects.sort_by(|a, b| a.location.cmp(&b.location));
-        result.common_prefixes.sort();
-        Ok(result)
+            result.objects.sort_by(|a, b| a.location.cmp(&b.location));
+            result.common_prefixes.sort();
+            Ok(result)
+        })
+        .await
     }
 
     /// fyrr never copies control objects through this store.
