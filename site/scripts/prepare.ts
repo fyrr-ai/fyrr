@@ -7,7 +7,7 @@ import remarkStringify from 'remark-stringify';
 import { toString } from 'mdast-util-to-string';
 import { visit } from 'unist-util-visit';
 import subsetFont from 'subset-font';
-import { navigation } from '../lib/navigation';
+import { docsMeta, navigation, slug } from '../lib/navigation';
 import { readResults, assertPublishable } from '../lib/compare';
 import { siteScripts } from '../lib/site';
 
@@ -20,9 +20,6 @@ await rm(content, { recursive: true, force: true });
 await mkdir(content, { recursive: true });
 const pages = navigation.flatMap(([, items]) => [...items]);
 const known = new Set<string>(pages.map(([file]) => file));
-function slug(file: string) {
-  return file.replace(/README\.md$/, 'index.md').replace(/\.md$/, '');
-}
 async function inventory(dir: string): Promise<string[]> {
   return (await Promise.all((await readdir(dir, { withFileTypes: true })).map(async entry =>
     entry.isDirectory() ? inventory(path.join(dir, entry.name)) : [path.join(dir, entry.name)]))).flat();
@@ -90,8 +87,9 @@ for (const [file, , description] of pages) {
   await mkdir(path.dirname(dest), { recursive: true });
   await writeFile(dest, `---\ntitle: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(description)}\n---\n\n${parser.stringify(tree)}`);
 }
-await writeFile(path.join(content, 'meta.json'), JSON.stringify({ pages: navigation.flatMap(([group, items]) => group === 'Connectors' ? ['connectors'] : [`---${group}---`, ...items.map(([file]) => slug(file))]) }));
-await writeFile(path.join(content, 'connectors/meta.json'), JSON.stringify({ title: 'Connectors', pages: navigation[3][1].map(([file]) => slug(file).split('/').at(-1)) }));
+const meta = docsMeta();
+await writeFile(path.join(content, 'meta.json'), JSON.stringify(meta.root));
+await writeFile(path.join(content, 'connectors/meta.json'), JSON.stringify(meta.connectors));
 await rm('public', { recursive: true, force: true });
 await mkdir('public', { recursive: true });
 await writeFile('public/geist-sans-full.woff2', sans);
