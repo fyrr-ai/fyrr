@@ -541,6 +541,8 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
     })
     .await
 }
+/// The stored resources of one kind in ID order, as stored: a read formats
+/// with `response` only the ones it returns.
 pub(crate) async fn resources(config: &Config, users: bool) -> Result<Vec<Value>> {
     let head = fyrr_reader::storage::optional_head(config)
         .await?
@@ -548,8 +550,7 @@ pub(crate) async fn resources(config: &Config, users: bool) -> Result<Vec<Value>
     let snapshot = crate::directory_pull::current(config, &head).await?;
     let state = ScimState::load(config, snapshot.as_ref()).await?;
     Ok(if users { state.users } else { state.groups }
-        .values()
-        .map(|v| response(v, users))
+        .into_values()
         .collect())
 }
 

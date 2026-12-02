@@ -393,6 +393,59 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .await;
     assert_eq!(listed["totalResults"], 2);
     assert_eq!(listed["itemsPerPage"], 1);
+    // A read formats only what it returns; each response is whole: a point
+    // read, a filtered page, an empty page and a missing ID.
+    let all = service
+        .request(Method::GET, "/scim/v2/Users", Value::Null, None, 200)
+        .await;
+    let resources = all["Resources"].as_array().unwrap();
+    assert_eq!(listed["Resources"], json!([resources[0]]));
+    let listed_other = resources.iter().find(|r| r["id"] == other["id"]).unwrap();
+    assert_eq!(*listed_other, other);
+    let point = service
+        .request(Method::GET, &path(&other, true), Value::Null, None, 200)
+        .await;
+    assert_eq!(point, other);
+    let filtered = service
+        .request(
+            Method::GET,
+            "/scim/v2/Users?filter=userName%20eq%20%22OTHER@example.test%22",
+            Value::Null,
+            None,
+            200,
+        )
+        .await;
+    let list = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
+    assert_eq!(
+        filtered,
+        json!({"schemas":[list],"totalResults":1,"startIndex":1,"itemsPerPage":1,"Resources":[other]})
+    );
+    let empty = service
+        .request(
+            Method::GET,
+            "/scim/v2/Users?count=0",
+            Value::Null,
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(
+        empty,
+        json!({"schemas":[list],"totalResults":2,"startIndex":1,"itemsPerPage":0,"Resources":[]})
+    );
+    let missing = service
+        .request(
+            Method::GET,
+            "/scim/v2/Users/no-such-user",
+            Value::Null,
+            None,
+            404,
+        )
+        .await;
+    assert_eq!(
+        missing,
+        json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":"404","detail":"Request could not be applied"})
+    );
     let too_large = service
         .client
         .post(format!("{}/scim/v2/Users", service.endpoint))
