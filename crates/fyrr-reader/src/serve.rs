@@ -359,7 +359,7 @@ pub(crate) async fn cache_test_enqueue_for(
 #[path = "serve/tests.rs"]
 mod tests;
 
-mod mcp;
+pub(crate) mod mcp;
 mod preparation;
 mod recall;
 mod scheduler;

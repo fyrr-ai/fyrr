@@ -445,7 +445,7 @@ pub(super) fn from_http<T: Clone + Send + Sync + 'static>(
         .cloned()
 }
 
-pub(super) fn tool_response(
+pub(crate) fn tool_response(
     mut value: CallToolResult,
 ) -> Result<CallToolResponse, rmcp::ErrorData> {
     // Preserve the original wire contract; SDK builders default to an explicit result type.

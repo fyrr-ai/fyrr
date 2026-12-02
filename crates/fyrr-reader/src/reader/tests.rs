@@ -1163,6 +1163,15 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
                 // Only an open namespace skips the checks of the tokens.
                 assert_eq!(checked.is_ok(), open || held == [0]);
             }
+            // Exactly as many tokens as a user may hold.
+            for held in [vec![0, 0, 0], vec![0, 1, 2]] {
+                identity.principals[0].tokens = held.clone();
+                assert_eq!(
+                    both(&identity, &policy, Some(&key)),
+                    (Ok(()), Ok(())),
+                    "open {open} fixed {fixed} tokens {held:?}"
+                );
+            }
             let (checked, built) = both(&identity, &policy, Some("key:unknown"));
             assert_eq!(
                 (checked, built),
