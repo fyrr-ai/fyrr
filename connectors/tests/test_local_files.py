@@ -304,3 +304,45 @@ def test_a_file_whose_row_is_over_a_batch_is_quarantined(tmp_path: Path) -> None
     assert batch.changes.get_total_buffer_size() <= limits.max_bytes
     (change,) = rows_to_json(batch.changes)
     assert [section["text"] for section in change["sections"]] == ["\0"]
+
+
+def test_the_largest_marker_fits_the_bound_config_validation_reserves(tmp_path: Path) -> None:
+    """Config validation leaves room in a batch for a local-files quarantine
+    marker beside the readers (`LOCAL_FILES_MARKER_BYTES`): the marker this
+    connector emits for an oversized file, with a root ID and a source URI at
+    their contract maxima, fits it."""
+    import re
+
+    from fyrr_connectors.validate import MAX_ID_BYTES, MAX_URI_BYTES
+
+    rust = Path(__file__).parents[2] / "crates/fyrr-core/src/config/validation.rs"
+    (bound,) = re.findall(r"const LOCAL_FILES_MARKER_BYTES: u64 = ([0-9_]+);", rust.read_text())
+    # A root ID of 512 bytes, in path components of at most 255.
+    relative = "/".join(("a" * 250, "b" * 250, "c" * (MAX_ID_BYTES - 502)))
+    # A base deep enough that `file://` and the file's path take 4,096 bytes.
+    base = tmp_path
+    left = MAX_URI_BYTES - len("file://") - len(str(tmp_path)) - 1 - len(relative)
+    while left > 1:
+        part = min(255, left - 1)
+        base = base / ("d" * part)
+        left -= part + 1
+    base = base / ("e" * left) if left else base
+    (base / relative).parent.mkdir(parents=True)
+    (base / relative).write_bytes(b"too long for the text limit")
+    connector = LocalFiles(
+        SourceContext(
+            source_id="files",
+            permissions="fixed",
+            readers=(),
+            settings=NoConfig(),
+            scope=LocalFilesScope.parse({"paths": [str(base)]}),
+            limits=Limits(max_rows=256, max_bytes=1 << 20, document_max_bytes=16),
+        )
+    )
+    (batch,) = connector.content(None)
+    (change,) = rows_to_json(batch.changes)
+    assert len(change["root_id"].encode()) == MAX_ID_BYTES
+    assert len(change["metadata"]["source_uri"].encode()) == MAX_URI_BYTES
+    assert [section["text"] for section in change["sections"]] == ["\0"]
+    size = batch.changes.get_total_buffer_size()
+    assert size <= int(bound.replace("_", "")), size

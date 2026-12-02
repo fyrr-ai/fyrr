@@ -1845,3 +1845,48 @@ fn chat_sources_default_corporate_domains_to_verified_domains() {
             .contains_key("corporate_domains")
     );
 }
+
+/// The readers of a local-files source are in every row, a quarantine marker's
+/// too: with a small group they must leave room for the rest of the marker
+/// (5,120 bytes), or every sync of the source would send a batch over the
+/// limit (#399, N79). Providers whose rows do not carry them are not bounded.
+#[test]
+fn local_files_readers_must_fit_a_marker_row_of_a_connector_batch() {
+    let source = |provider: &str, group: &str, document: &str, readers: &[String]| {
+        let list: Vec<String> = readers.iter().map(|r| format!("\"{r}\"")).collect();
+        format!(
+            "[writer]\ndocument_max_bytes = \"{document}\"\n[writer.commit]\ngroup_max_bytes = \"{group}\"\n\
+             [[sources]]\nid = \"files\"\ntype = \"{provider}\"\npermissions = \"fixed\"\n\
+             readers = [{}]\n[sources.scope]\npaths = [\"/srv/docs\"]",
+            list.join(", ")
+        )
+    };
+    let reader = |n: usize, len: usize| format!("grp:{n:04}{}", "x".repeat(len - 8));
+    let many: Vec<String> = (0..2_000).map(|n| reader(n, 600)).collect();
+    // N79: 2,000 readers of 600 bytes make a 1,208,481-byte marker row at 1 MiB.
+    assert_error(
+        &source("local-files", "1MiB", "512KiB", &many),
+        "sources[0].readers",
+    );
+    // A provider whose rows do not carry the readers takes them at any size.
+    let other = errors_with(&source("markdown-dir", "1MiB", "512KiB", &many));
+    assert!(
+        other.iter().all(|e| !e.contains("sources[0].readers")),
+        "{other:#?}"
+    );
+    // 200 readers of 600 bytes publish at a group of 200 KiB.
+    let some: Vec<String> = (0..200).map(|n| reader(n, 600)).collect();
+    let small = errors_with(&source("local-files", "200KiB", "64KiB", &some));
+    assert!(small.is_empty(), "{small:#?}");
+    // 1 MiB less the marker leaves 1,043,456 bytes: each reader takes its
+    // length and a 4-byte offset.
+    let mut fits: Vec<String> = (0..1_727).map(|n| reader(n, 600)).collect();
+    fits.push(reader(9_999, 344));
+    let exact = errors_with(&source("local-files", "1MiB", "512KiB", &fits));
+    assert!(exact.is_empty(), "{exact:#?}");
+    *fits.last_mut().unwrap() = reader(9_999, 345);
+    assert_error(
+        &source("local-files", "1MiB", "512KiB", &fits),
+        "sources[0].readers",
+    );
+}
