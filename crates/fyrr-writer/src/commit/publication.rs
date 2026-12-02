@@ -39,6 +39,7 @@ pub(crate) async fn publish(
         maintenance_completed,
         carry,
         checked,
+        None,
     )
     .await?;
     verify_lineage(dataset, &lineage).await?;
@@ -64,6 +65,7 @@ pub(crate) async fn write_manifest(
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
     checked: Option<(&ContentPointer, &ContentManifest)>,
+    copied_from: Option<&ContentManifest>,
 ) -> Result<ContentManifest> {
     let (store, root) = namespace_store(config)?;
     // A manifest is immutable: the one checked by the pointer the head still holds is it.
@@ -253,18 +255,23 @@ pub(crate) async fn write_manifest(
     let rejected = &head.rejected_envelope_ids;
     advance(&mut chains, receipts.iter().chain(rejected));
     let open_rejections = open_rejections(open.iter().chain(rejected), applied);
-    // The longest lists ever written: what this one took raises them.
-    let mut longest_lists = previous_manifest
-        .as_ref()
-        .map(|m| m.longest_lists.clone())
-        .unwrap_or_default();
-    for envelope in applied {
-        if let fyrr_core::envelope::EnvelopePayload::Content(payload) = &envelope.payload {
-            for (name, &vectors) in &payload.longest_lists {
-                let longest = longest_lists.entry(name.clone()).or_default();
-                *longest = (*longest).max(vectors);
+    // The longest lists ever written, raised by what this one took: none before the first
+    // publication, and those of the source of a copy. Lists the version before did not know
+    // (written by an older release) stay unknown.
+    let before = copied_from.or(previous_manifest);
+    let mut longest_lists = std::collections::BTreeMap::new();
+    let multi = config.namespace.settings.vectors.iter();
+    for (name, _) in multi.filter(|(_, vector)| vector.multi) {
+        let Some(mut longest) = before.map_or(Some(0), |m| m.longest_lists.get(name).copied())
+        else {
+            continue;
+        };
+        for envelope in applied {
+            if let fyrr_core::envelope::EnvelopePayload::Content(payload) = &envelope.payload {
+                longest = longest.max(payload.longest_lists.get(name).copied().unwrap_or(0));
             }
         }
+        longest_lists.insert(name.clone(), longest);
     }
     let manifest = ContentManifest {
         schema_version: MANIFEST_CONTRACT_VERSION,

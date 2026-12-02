@@ -492,35 +492,9 @@ async fn tools_batch_claims_the_longest_lists_a_caller_may_read_on_storage() {
 /// readable by the reader's caller or not, and runs the reader's test of the claim
 /// of a batch of them.
 async fn multi_vector_claim(rows: &[(usize, bool)]) {
-    use super::write_api::{WRITE_KEY, started};
-    let (config, root, writer) = started("").await;
-    // The reader mirrors the long lists whole.
-    let text = std::fs::read_to_string(&config).unwrap();
-    let mirror = text.replace(
-        "mirror_max_bytes = 16777216",
-        "mirror_max_bytes = 134217728",
-    );
-    assert_ne!(mirror, text);
-    std::fs::write(&config, mirror).unwrap();
-    // Vectors of zeros and ones keep a row's body under the 1 MiB of a row.
-    let axis = |at: usize, dimensions: usize| -> Vec<u8> {
-        (0..dimensions)
-            .map(|d| u8::from(d == at % dimensions))
-            .collect()
-    };
-    let upserts: Vec<Value> = (rows.iter().enumerate())
-        .map(|(n, &(length, readable))| {
-            let tokens: Vec<_> = (0..length).map(|j| axis(n + j, 128)).collect();
-            let readers = [if readable { "grp:allow" } else { "grp:deny" }];
-            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": axis(n, 1024),
-                "readers": readers, "tokens": tokens})
-        })
-        .collect();
-    let settings = json!({"dense_element": "f32",
-        "vectors": {"tokens": {"dimensions": 128, "multi": true}}});
-    let body = json!({"settings": settings, "upserts": upserts});
-    let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
-    assert_eq!(status, 200, "{answer}");
+    let (config, root, writer) = super::write_api::started("").await;
+    mirrored(&config);
+    posted(&writer, lists(rows, 0, true)).await;
     drop(writer);
     let manifest = super::coordination::publication(&config).await.1;
     let longest = rows.iter().map(|&(length, _)| length as u64).max();
@@ -530,6 +504,76 @@ async fn multi_vector_claim(rows: &[(usize, bool)]) {
         "serve::tests::embedding::a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage",
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A copy keeps the longest lists of its source: 64 lists of 1,024 vectors copied,
+/// then one of a single vector written to the copy, still claim for 1,024.
+#[tokio::test]
+#[ignore = "real writer, namespace copy, publication of a multi-vector attribute and the serving memory budget"]
+async fn tools_batch_claims_the_lists_of_a_copied_namespace_on_storage() {
+    let (config, root, writer) = super::write_api::started("").await;
+    mirrored(&config);
+    posted(&writer, lists(&[(1024, true); 64], 0, true)).await;
+    drop(writer);
+    let copy = super::namespace_copy::elsewhere(&config, "copy", None);
+    super::namespace_copy::copied(&config, &copy);
+    let text = std::fs::read_to_string(&copy).unwrap();
+    let listen = text.lines().find_map(|line| line.strip_prefix("listen='"));
+    let address = listen.unwrap().trim_end_matches('\'').parse().unwrap();
+    let writer = super::write_api::Writer::start(&copy, &root, address).await;
+    posted(&writer, lists(&[(1, true)], 64, false)).await;
+    drop(writer);
+    let manifest = super::coordination::publication(&copy).await.1;
+    assert_eq!(manifest.longest_lists.get("tokens").copied(), Some(1024));
+    reader_test_on(
+        &copy,
+        "serve::tests::embedding::a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage",
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Lets the reader of `config` mirror long lists whole.
+fn mirrored(config: &std::path::Path) {
+    let text = std::fs::read_to_string(config).unwrap();
+    let mirror = text.replace(
+        "mirror_max_bytes = 16777216",
+        "mirror_max_bytes = 134217728",
+    );
+    assert_ne!(mirror, text);
+    std::fs::write(config, mirror).unwrap();
+}
+
+/// A write of rows `r{first}`.. whose `tokens` (128 dimensions) hold lists of the given
+/// lengths, readable by the reader's caller or not; the first write declares `tokens`.
+fn lists(rows: &[(usize, bool)], first: usize, declares: bool) -> Value {
+    // Vectors of zeros and ones keep a row's body under the 1 MiB of a row.
+    let axis = |at: usize, dimensions: usize| -> Vec<u8> {
+        (0..dimensions)
+            .map(|d| u8::from(d == at % dimensions))
+            .collect()
+    };
+    let upserts: Vec<Value> = (rows.iter().enumerate())
+        .map(|(n, &(length, readable))| {
+            let n = first + n;
+            let tokens: Vec<_> = (0..length).map(|j| axis(n + j, 128)).collect();
+            let readers = [if readable { "grp:allow" } else { "grp:deny" }];
+            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": axis(n, 1024),
+                "readers": readers, "tokens": tokens})
+        })
+        .collect();
+    let mut body = json!({"upserts": upserts});
+    if declares {
+        body["settings"] = json!({"dense_element": "f32",
+            "vectors": {"tokens": {"dimensions": 128, "multi": true}}});
+    }
+    body
+}
+
+async fn posted(writer: &super::write_api::Writer, body: Value) {
+    let (status, answer) = writer
+        .post(super::write_api::WRITE_KEY, "dense-fixture", &body)
+        .await;
+    assert_eq!(status, 200, "{answer}");
 }
 
 fn parked_reader_test(selection: &str) {

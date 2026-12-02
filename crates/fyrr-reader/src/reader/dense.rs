@@ -64,6 +64,15 @@ impl FilterPlan {
     }
 }
 
+/// The rows of a batch of Lance's own vector search, which scans the rows flat
+/// without the index. Lance decodes up to `batch_readahead` batches at once, by
+/// default one for each compute thread: together they hold no more rows than a
+/// batch claims (`batch_claim`), and a batch at most 256.
+pub(super) fn flat_batch_rows() -> usize {
+    let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus();
+    (DENSE_CANDIDATES * RESCORE_MAXIMUM / threads.max(1)).clamp(1, 256)
+}
+
 /// An exact search reads every selected row, so it takes at most
 /// `MAX_EXACT_ROWS` of them; a larger selection needs a narrower filter.
 pub(super) fn exact_scan_bound(selected: u64) -> Result<()> {
@@ -532,9 +541,7 @@ impl PreparedReader {
             if self.filter_selection.as_ref().is_some_and(|f| f.masked) {
                 scan.with_row_id_prefilter(self.selected_rows().clone());
             }
-            if !self.preparation_reservation.warm() {
-                scan.batch_size(256);
-            }
+            scan.batch_size(flat_batch_rows());
             scan.nearest(column, query, requested)
                 .map_err(|_| EmbeddingInvalid)?
                 .use_index(use_index);
