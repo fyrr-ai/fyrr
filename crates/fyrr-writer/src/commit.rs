@@ -1434,9 +1434,12 @@ fn envelope_work(config: &Config, envelope: &PreparedEnvelope) -> Result<(u64, u
             write_contract(envelope).len() as u64,
         ),
         EnvelopePayload::Members(p) => (p.principals, write_contract(envelope).len() as u64),
+        // A listing part is weighed by its root IDs as compact JSON: never more
+        // than the header its worker's batch checker bounded, whatever the
+        // envelope's own encoding adds.
         EnvelopePayload::Reconcile(p) => (
             p.root_ids.len() as u64,
-            write_contract(envelope).len() as u64,
+            serde_json::to_vec(&p.root_ids).map_or(u64::MAX, |json| json.len() as u64),
         ),
     })
 }

@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 
 from fyrr_connectors import ContractViolation, provider_info, testkit
-from fyrr_connectors.connector import EmailVerification
-from fyrr_connectors.runtime import encode
+from fyrr_connectors.connector import EmailVerification, SyncKind
+from fyrr_connectors.runtime import encode, header_bytes
 from fyrr_connectors.slack import Slack
 from fyrr_connectors.slack.client import ApiError
 
@@ -412,3 +412,22 @@ def test_permission_read_splits_at_the_writer_row_bound(slack, slack_index, wind
     assert sum(len(body["container_grants"]) for body in bodies) == 1
     cursors = [document["cursor"]["end"] for document in result.documents]
     assert len(set(cursors)) == parts and result.cursor == cursors[-1]
+
+
+def test_a_workspace_group_that_fits_only_as_the_final_part_is_yielded(slack, slack_index):
+    # 8,192 users fill 32 parts of 256; the workspace group is the final part alone,
+    # and the limit is exactly its header.
+    slack.page_size = 1000
+    for number in range(2, 8193):
+        slack.user(f"U{number:04}")
+    slack_index.mode = "sync"
+    slack_index.limits = replace(slack_index.limits, max_rows=256, max_bytes=1 << 24)
+    loose = list(slack_index.run("members"))
+    assert len(loose) == 33 and loose[-1].groups and not loose[-1].users
+    exact = header_bytes("slack", SyncKind.MEMBERS, loose[-2].cursor, loose[-1])
+    slack_index.limits = replace(slack_index.limits, max_bytes=exact)
+    parts = list(slack_index.run("members"))
+    assert len(parts) == 33 and parts[-1].last and parts[-1].groups == loose[-1].groups
+    slack_index.limits = replace(slack_index.limits, max_bytes=exact - 1)
+    with pytest.raises(ContractViolation, match="max_bytes"):
+        list(slack_index.run("members"))

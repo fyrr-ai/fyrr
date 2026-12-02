@@ -408,3 +408,25 @@ def test_member_snapshot_splits_at_the_writer_row_bound(
     users = [user["id"] for body in bodies for user in body["users"]]
     assert len(users) == len(set(users)) == people
     assert [group["id"] for body in bodies for group in body["groups"]] == ["domain:example.com"]
+
+
+# The writer takes 256 entries per batch: 257 changed shared drives need two
+# parts of one read, each with the read's durable cursor.
+@pytest.mark.parametrize(("drives", "parts"), [(256, 1), (257, 2)])
+def test_shared_drive_grants_split_at_the_writer_row_bound(
+    drive: FakeDrive, drives: int, parts: int
+) -> None:
+    drive.page_size = 1000
+    for number in range(drives):
+        drive.drive(f"drive-{number:03}", f"Drive {number}", [ALICE])
+    result = testkit.run_sync(
+        "google-drive", "permissions", settings=SETTINGS, scope={}, permissions="sync"
+    )
+    grants = [document["body"]["container_grants"] for document in result.documents]
+    assert [len(part) for part in grants if part] == [256, drives - 256][:parts]
+    ids = [grant["container_id"] for part in grants for grant in part]
+    assert len(ids) == len(set(ids)) == drives
+    ends = {
+        doc["cursor"]["end"] for doc, part in zip(result.documents, grants, strict=True) if part
+    }
+    assert len(ends) == 1

@@ -13,6 +13,7 @@ from fyrr_connectors import (
     ContentBatch,
     ContractViolation,
     Limits,
+    ListingBatch,
     PrincipalBatch,
     SourceGroup,
     SourceUser,
@@ -342,8 +343,6 @@ def _kit_listing(roots: list[str], limits: Limits, start: str | None = None):
 def test_listing_splits_at_the_exact_header_bytes_the_writer_counts(root, start) -> None:
     roots = [f"{index:03}{root}" for index in range(256)]
     (whole,) = _connector(256).listing_batches(start, roots, lambda: True)
-    # Parts are measured as not final, which encodes at least as long as final.
-    whole = replace(whole, last=False, complete=False)
     size = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, start, whole)
     for max_bytes, parts in [(size, 1), (size - 1, 2), (204_800, None)]:
         limits = replace(testkit.DEFAULT_LIMITS, max_bytes=max_bytes)
@@ -381,6 +380,27 @@ def test_test_kit_refuses_json_batches_over_the_writer_bounds() -> None:
         testkit.run_sync(info, "members", limits=replace(limits, max_bytes=size - 1))
 
 
+def test_a_final_part_is_measured_as_final() -> None:
+    # The last root fits a part alone only as the final part: `"last": true`
+    # (and `"complete": true`) encodes shorter than the `false` of an earlier part.
+    roots = ["a" * 40, "b" * 300]
+    for complete in (True, False):
+        final = ListingBatch(
+            listing_id="0" * 32,
+            part=1,
+            last=True,
+            complete=complete,
+            root_ids=roots[1:],
+            cursor="0" * 32 + ":1",
+        )
+        exact = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, "0" * 32 + ":0", final)
+        parts = list(_connector(256, exact).listing_batches(None, roots, lambda c=complete: c))
+        assert [part.root_ids for part in parts] == [roots[:1], roots[1:]]
+        assert [(part.last, part.complete) for part in parts] == [(False, False), (True, complete)]
+        with pytest.raises(ContractViolation, match="max_bytes"):
+            list(_connector(256, exact - 1).listing_batches(None, roots, lambda c=complete: c))
+
+
 def test_an_entry_too_large_alone_fails_the_listing_incomplete() -> None:
     roots = ["a", "b" * 300, "c"]
     yielded = []
@@ -394,9 +414,13 @@ def test_an_entry_too_large_alone_fails_the_listing_incomplete() -> None:
 def test_a_listing_longer_than_the_contract_allows_in_one_part_is_split(tmp_path) -> None:
     for index in range(MAX_READERS + 1):
         (tmp_path / f"f{index}.txt").write_text("x")
+    # Rows alone would allow one part; the contract caps a part at MAX_READERS IDs.
     result = testkit.run_sync(
-        "local-files", "reconcile", scope={"paths": [str(tmp_path)]}, readers=("grp:a",)
+        "local-files",
+        "reconcile",
+        scope={"paths": [str(tmp_path)]},
+        readers=("grp:a",),
+        limits=replace(testkit.DEFAULT_LIMITS, max_rows=MAX_READERS + 1),
     )
     parts = [document["body"]["root_ids"] for document in result.documents]
-    assert len(parts) > 1 and max(map(len, parts)) <= MAX_READERS
-    assert sum(map(len, parts)) == MAX_READERS + 1
+    assert list(map(len, parts)) == [MAX_READERS, 1]

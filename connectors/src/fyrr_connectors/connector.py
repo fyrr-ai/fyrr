@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
 from typing import ClassVar, Generic, TypeVar
 from uuid import uuid4
 
@@ -190,9 +191,9 @@ class Connector(Generic[SettingsT, ScopeT]):
         each within `limits.max_rows` entries and `limits.max_bytes` bytes of
         the exact header fyrr receives: the first starts at `cursor`, every
         later one at the cursor of the batch before it. `entries` is read
-        lazily and `make` gets `last=True` only for the final batch, called
-        once `entries` is exhausted. Raises `ContractViolation` for a batch that
-        cannot fit, such as an entry too large alone."""
+        lazily, one entry ahead; `make` gets `last=True` only once `entries` is
+        exhausted, for the final batch. Raises `ContractViolation` for a batch
+        that cannot fit, such as an entry too large alone."""
         from .runtime import header_bytes
 
         width = max(1, min(self.context.limits.max_rows, MAX_READERS))
@@ -205,16 +206,29 @@ class Connector(Generic[SettingsT, ScopeT]):
             if bytes_ > limit:
                 raise ContractViolation("a batch exceeds limits.max_bytes even with a single entry")
 
+        def flagged() -> Iterator[tuple[EntryT, bool]]:
+            """Each entry and whether it is the final one."""
+            items = iter(entries)
+            for current in items:
+                for following in items:
+                    yield current, False
+                    current = following
+                yield current, True
+
         part = 0
         pending: list[EntryT] = []
         empty = estimate = size(make([], part, False))
-        for entry in entries:
+        for entry, last in flagged():
+            if not pending:
+                estimate = size(make([entry], part, last))
+                fits(estimate)
+                pending.append(entry)
+                continue
             # An upper bound: each entry adds its JSON and at most one ", ".
-            grown = estimate + size(make([entry], part, False)) - empty + 2 * bool(pending)
-            if pending and grown > limit and len(pending) < width:
-                grown = size(make([*pending, entry], part, False))
-            if not pending or (grown <= limit and len(pending) < width):
-                fits(grown)
+            grown = estimate + size(make([entry], part, False)) - empty + 2
+            if grown > limit and len(pending) < width:
+                grown = size(make([*pending, entry], part, last))
+            if grown <= limit and len(pending) < width:
                 pending.append(entry)
                 estimate = grown
                 continue
@@ -222,7 +236,7 @@ class Connector(Generic[SettingsT, ScopeT]):
             yield batch
             cursor, part = batch.cursor, part + 1
             empty = size(make([], part, False))
-            estimate = size(make([entry], part, False))
+            estimate = size(make([entry], part, last))
             fits(estimate)
             pending = [entry]
         batch = make(pending, part, True)
@@ -238,6 +252,7 @@ class Connector(Generic[SettingsT, ScopeT]):
         `complete` is called once `roots` is exhausted and says whether the
         listing saw every document in scope."""
         listing_id = uuid4().hex
+        complete = cache(complete)
         return self.split_batches(
             SyncKind.RECONCILE,
             cursor,

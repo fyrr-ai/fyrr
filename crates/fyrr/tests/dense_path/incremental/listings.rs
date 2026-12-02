@@ -1492,3 +1492,26 @@ async fn incremental_a_listing_outlasts_a_storage_error_on_storage() {
         settled(&commit, json!([]));
     }
 }
+
+/// A listing the SDK cuts at the bytes of a batch header (#598): with IDs whose
+/// quotes JSON escapes, each part commits within the bound of a group, and the
+/// document the listing leaves out is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_of_escaped_ids_cut_at_the_header_bytes_deletes_on_storage() {
+    let ids: Vec<String> = (0..256)
+        .map(|n| format!("{n:03}{}", "\"".repeat(400)))
+        .collect();
+    let (worker, commit, root) =
+        published_with(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+    super::equal_limits(&[&worker, &commit], "200KiB");
+    let mut kept: Vec<String> = ["a", "b"].map(String::from).into();
+    kept.extend(ids[1..].iter().cloned());
+    input(&root, json!({"epoch":3,"split_listing":kept}));
+    read_ok(&worker);
+    assert!(listings(&worker).await.len() >= 2, "the listing has parts");
+    publish(&commit);
+    kept.sort();
+    assert_eq!(documents(&worker).await, kept);
+    settled(&commit, json!([]));
+}

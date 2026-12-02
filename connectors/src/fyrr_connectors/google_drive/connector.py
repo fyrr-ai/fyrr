@@ -475,16 +475,20 @@ class GoogleDrive(Connector[Settings, Scope]):
 
         def flush() -> PermissionBatch:
             nonlocal sent
-            batch = PermissionBatch(
-                documents=list(pending.values()), container_grants=list(grants), cursor=durable
-            )
+            batch = PermissionBatch(documents=list(pending.values()), cursor=durable)
             pending.clear()
-            grants.clear()
             sent = durable
             return batch
 
         if grants:
-            yield flush()
+            # Every part repeats the durable cursor: the writer holds a read whole.
+            yield from self.split_batches(
+                SyncKind.PERMISSIONS,
+                cursor,
+                grants,
+                lambda rows, part, last: PermissionBatch(container_grants=rows, cursor=durable),
+            )
+            sent = durable
         for feed in feeds:
             for files, step in pages(
                 self._client, feed, state, self._mime_types, PERMISSION_FILE_FIELDS
