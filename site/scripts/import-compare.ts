@@ -22,8 +22,8 @@ const detailKey = (row: Detail) => JSON.stringify([row.kind, row.metric, row.id,
 const incomingDetails = new Map<string, Detail>((incoming.details ?? []).map((row: Detail) => [detailKey(row), row]));
 const currentDetails = new Map((current.details ?? []).map(row => [detailKey(row), row]));
 // A run without a date, a version or any recorded observation is an empty site placeholder.
-const observed = (row?: Record<string, unknown>) => ['docs_per_min', 'interval_seconds', 'projected_20000_seconds', 'newly_completed_documents'].some(key => typeof row?.[key] === 'number');
-const unmeasured = (system: Run) => !system.date && Object.keys(system.version).length === 0 && Object.values(system.metrics).every(metric => metric.status === 'n/e') && !system.ingest_diagnostics?.some(observed) && !observed(system.default_ingest_baseline);
+const observed = (value: unknown): boolean => Number.isFinite(value) || value !== null && typeof value === 'object' && Object.values(value).some(observed);
+const unmeasured = (system: Run) => !system.date && Object.keys(system.version).length === 0 && Object.values(system.metrics).every(metric => metric.status === 'n/e') && !observed([system.ingest_diagnostics, system.default_ingest_baseline]);
 // Replace an empty site fixture when the product's actual attempt has another
 // variant identity. Retain every real measured or interrupted historical run.
 const retained = current.systems.filter(system => {

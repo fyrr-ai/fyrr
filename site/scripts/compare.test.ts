@@ -939,6 +939,10 @@ test('ingest fields without a recorded observation leave a placeholder unmeasure
   const zero = structuredClone(fixture);
   zero.systems.find(system => system.id === 'onyx')!.default_ingest_baseline = { newly_completed_documents: 0 };
   assertRejected(importInto(zero, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
+  // Any number in an ingest diagnostic is an observation, whatever the field is called.
+  const counted = structuredClone(fixture);
+  counted.systems.find(system => system.id === 'onyx')!.ingest_diagnostics = [{ configuration_id: 'legacy', comparable: false, submitted: 1000, accepted: 900, rejected: 100 }];
+  assertRejected(importInto(counted, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
 });
 test('an import refuses detail results that are not an object keyed by system', () => {
   for (const results of [[], '']) {
