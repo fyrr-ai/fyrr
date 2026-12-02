@@ -131,3 +131,11 @@ pub(super) fn synced(output: &Output) -> Value {
     assert!(output.status.success(), "{}", report(output));
     serde_json::from_slice(&output.stdout).expect("single JSON result")
 }
+
+/// The statistics of `kind` in a sync report.
+#[track_caller]
+pub(super) fn kind_stats<'a>(report: &'a Value, kind: &str) -> &'a Value {
+    let kinds = report["kinds"].as_array().expect("report kinds");
+    let found = kinds.iter().find(|item| item["kind"] == kind);
+    &found.unwrap_or_else(|| panic!("no {kind} in {report}"))["stats"]
+}

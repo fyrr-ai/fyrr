@@ -1,6 +1,6 @@
 //! Slack through the actual worker/reader and owned RustFS, using the one HTTP fake.
 use super::incremental::{publish, source_roots};
-use super::synthetic::{FIXED, SYNC, Server as Fake, connector_fixture};
+use super::synthetic::{FIXED, SYNC, Server as Fake, connector_fixture, kind_stats};
 use super::*;
 
 fn fixture(fake: &Fake, permissions: &str) -> (PathBuf, PathBuf, FixtureRoot) {
@@ -21,6 +21,26 @@ fn sync(worker: &Path, args: &[&str]) -> Output {
 #[track_caller]
 fn synced(worker: &Path, args: &[&str]) -> Value {
     super::synthetic::synced(&sync(worker, args))
+}
+
+/// Both reads of the fixture's two users and two windows, in two parts each.
+#[track_caller]
+fn assert_split(report: &Value) {
+    let members = kind_stats(report, "members");
+    assert_eq!(
+        (&members["batches"], &members["users"], &members["groups"]),
+        (&json!(2), &json!(2), &json!(1))
+    );
+    assert_eq!(members["members_complete"], true);
+    let permissions = kind_stats(report, "permissions");
+    assert_eq!(
+        (
+            &permissions["batches"],
+            &permissions["permission_documents"],
+            &permissions["container_grants"]
+        ),
+        (&json!(2), &json!(2), &json!(1))
+    );
 }
 
 #[tokio::test]
@@ -94,17 +114,20 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
         message["ts"].as_str().unwrap().replace('.', "")
     );
     super::identity::link_account(&worker, "slack", "slack.com:T001:U001").await;
-    synced(
-        &worker,
-        &[
-            "--kind",
-            "permissions",
-            "--kind",
-            "members",
-            "--kind",
-            "content",
-        ],
-    );
+    let every_kind = [
+        "--kind",
+        "permissions",
+        "--kind",
+        "members",
+        "--kind",
+        "content",
+    ];
+    // The fixture negotiates 2 entries per batch: two users and the workspace
+    // group, or two windows and their channel grant, need two batches.
+    fake.call("user", json!({"identity":"U002"}));
+    fake.call("post", json!({"text":"fixture document 1","seconds":400}));
+    let report = synced(&worker, &every_kind);
+    assert_split(&report);
     publish(&commit);
     let mut reader = super::tools::Mcp::open(&worker);
     for request in [
@@ -128,7 +151,9 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
             .is_empty()
     );
     fake.call("set_members", json!({"channel":"C001","members":[]}));
-    synced(&worker, &["--kind", "permissions", "--kind", "members"]);
+    // The revoke arrives in a read of several parts.
+    let report = synced(&worker, &["--kind", "permissions", "--kind", "members"]);
+    assert_split(&report);
     publish(&commit);
     // A running session reads the head at every request here and answers
     // under the published identity: the revoke reaches it without a new session.

@@ -4,7 +4,7 @@
 //! docs/connectors/google-drive.md §6.
 use super::coordination::{command, committer_host, earlier_release, worker_command, worker_sync};
 use super::incremental::{envelopes, publish, roots, row_readers, source_rows};
-use super::synthetic::FIXED;
+use super::synthetic::{FIXED, kind_stats};
 use super::tools::Mcp;
 use super::*;
 use fyrr_core::connector::SyncKind;
@@ -85,7 +85,7 @@ impl Drive {
     fn sync(&self, config: &Path, args: &[&str]) -> Output {
         self.sync_command(config).args(args).output().unwrap()
     }
-    fn synced(&self, config: &Path, args: &[&str]) {
+    fn synced(&self, config: &Path, args: &[&str]) -> Value {
         let output = self.sync(config, args);
         assert!(
             output.status.success(),
@@ -93,6 +93,7 @@ impl Drive {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        serde_json::from_slice(&output.stdout).expect("single JSON result")
     }
     fn refused(&self, config: &Path, args: &[&str]) {
         let output = self.sync(config, args);
@@ -229,6 +230,15 @@ async fn google_drive_sync_source_grants_and_revokes_in_every_lane_on_storage() 
         .server
         .call_async("user", json!({"email":READER}))
         .await;
+    // With the staff and domain groups, the Directory holds the 256 entries a
+    // batch may: the first snapshot fits one part.
+    for number in 0..252 {
+        let email = format!("user{number:03}@example.test");
+        drive
+            .server
+            .call_async("user", json!({"email":email}))
+            .await;
+    }
     drive
         .server
         .call_async("group", json!({"email":staff,"members":[[READER,"USER"]]}))
@@ -272,7 +282,12 @@ async fn google_drive_sync_source_grants_and_revokes_in_every_lane_on_storage() 
         "--kind",
         "members",
     ];
-    drive.synced(&worker, &every_kind);
+    let report = drive.synced(&worker, &every_kind);
+    let members = kind_stats(&report, "members");
+    assert_eq!(
+        (&members["batches"], &members["users"], &members["groups"]),
+        (&json!(1), &json!(254), &json!(2))
+    );
     publish(&commit);
     assert_eq!(
         published(&worker).await,
@@ -320,12 +335,23 @@ async fn google_drive_sync_source_grants_and_revokes_in_every_lane_on_storage() 
     assert!(!readable(&worker, "direct"));
     in_every_lane(&worker, &["shared", "team"]);
 
-    // The reader leaves the group.
+    // The reader leaves the group, and one user more splits the snapshot: the
+    // revoke needs its every part.
     drive
         .server
         .call_async("group", json!({"email":staff,"members":[]}))
         .await;
-    drive.synced(&worker, &["--kind", "members"]);
+    drive
+        .server
+        .call_async("user", json!({"email":"user252@example.test"}))
+        .await;
+    let report = drive.synced(&worker, &["--kind", "members"]);
+    let members = kind_stats(&report, "members");
+    assert_eq!(
+        (&members["batches"], &members["users"], &members["groups"]),
+        (&json!(2), &json!(255), &json!(2))
+    );
+    assert_eq!(members["members_complete"], true);
     publish(&commit);
     assert!(!readable(&worker, "team"));
     in_every_lane(&worker, &["shared"]);

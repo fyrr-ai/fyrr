@@ -12,6 +12,11 @@ from fyrr_connectors import (
     Connector,
     ContentBatch,
     ContractViolation,
+    Limits,
+    PrincipalBatch,
+    SourceGroup,
+    SourceUser,
+    SyncKind,
     document_changes,
     provider_info,
     runtime,
@@ -290,13 +295,21 @@ def test_local_files_normalizes_controls_without_changing_raw_revision_identity(
     assert invalid["sections"][0]["text"] == "\0"
 
 
+def _connector(max_rows: int, max_bytes: int = 1 << 20) -> Connector:
+    return Connector(
+        SimpleNamespace(
+            source_id="testkit-source",
+            limits=SimpleNamespace(max_rows=max_rows, max_bytes=max_bytes),
+        )
+    )
+
+
 @pytest.mark.parametrize(
     ("count", "parts"), [(0, [0]), (1, [1]), (3, [3]), (4, [3, 1]), (6, [3, 3]), (7, [3, 3, 1])]
 )
 def test_listing_batches_cut_roots_into_parts_of_one_listing(count, parts) -> None:
-    context = SimpleNamespace(limits=SimpleNamespace(max_rows=3))
     roots = [f"r{index}" for index in range(count)]
-    batches = list(Connector(context).listing_batches(iter(roots), lambda: True))
+    batches = list(_connector(3).listing_batches(None, iter(roots), lambda: True))
     assert [len(batch.root_ids) for batch in batches] == parts
     assert [id for batch in batches for id in batch.root_ids] == roots
     assert [batch.part for batch in batches] == list(range(len(parts)))
@@ -307,6 +320,75 @@ def test_listing_batches_cut_roots_into_parts_of_one_listing(count, parts) -> No
     assert [batch.cursor for batch in batches] == [
         f"{batches[0].listing_id}:{part}" for part in range(len(parts))
     ]
+
+
+def _kit_listing(roots: list[str], limits: Limits, start: str | None = None):
+    """A reconcile through the test kit; its listing ID and cursors are fixed-width."""
+
+    class Listing(Connector):
+        def listing(self, cursor):
+            yield from self.listing_batches(cursor, iter(roots), lambda: True)
+
+    WrongKindHolder.Connector = Listing
+    info = provider_info(name="listing", connector=Listing, min_sdk_version="0.1.0")
+    info["connector"] = "test_provider_runtime:WrongKindHolder.Connector"
+    return testkit.run_sync(info, "reconcile", cursor=start, limits=limits)
+
+
+# An ASCII ID, one JSON escapes to \\uXXXX (3 bytes in UTF-8, 6 in JSON), one of
+# quotes (2 bytes each in JSON) and one outside the BMP (a surrogate pair, 12 bytes).
+@pytest.mark.parametrize("root", ["r" * 400, "\u4e2d" * 169, '"' * 500, "\U0001f600" * 127])
+@pytest.mark.parametrize("start", [None, "c" * 300])
+def test_listing_splits_at_the_exact_header_bytes_the_writer_counts(root, start) -> None:
+    roots = [f"{index:03}{root}" for index in range(256)]
+    (whole,) = _connector(256).listing_batches(start, roots, lambda: True)
+    # Parts are measured as not final, which encodes at least as long as final.
+    whole = replace(whole, last=False, complete=False)
+    size = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, start, whole)
+    for max_bytes, parts in [(size, 1), (size - 1, 2), (204_800, None)]:
+        limits = replace(testkit.DEFAULT_LIMITS, max_bytes=max_bytes)
+        result = _kit_listing(roots, limits, start)
+        bodies = [document["body"] for document in result.documents]
+        assert len(bodies) == (parts or -(-size // 204_800))
+        assert [id for body in bodies for id in body["root_ids"]] == roots
+        assert [body["part"] for body in bodies] == list(range(len(bodies)))
+        assert [body["complete"] for body in bodies] == [False] * (len(bodies) - 1) + [True]
+        assert max(len(json.dumps(doc).encode()) for doc in result.documents) <= max_bytes
+
+
+def test_test_kit_refuses_json_batches_over_the_writer_bounds() -> None:
+    class Members(Connector):
+        def members(self, cursor):
+            yield PrincipalBatch(
+                snapshot_id="s",
+                part=0,
+                last=True,
+                users=[SourceUser(id=f"u{index}", active=True) for index in range(256)],
+                groups=[SourceGroup(id="g", members=["usr:u0"])],
+                cursor="c",
+            )
+
+    WrongKindHolder.Connector = Members
+    info = provider_info(name="members", connector=Members, min_sdk_version="0.1.0")
+    info["connector"] = "test_provider_runtime:WrongKindHolder.Connector"
+    with pytest.raises(AssertionError, match="batch 0 exceeds max_rows"):
+        testkit.run_sync(info, "members")
+    batch = next(Members(None).members(None))
+    size = runtime.header_bytes("testkit-source", SyncKind.MEMBERS, None, batch)
+    limits = replace(testkit.DEFAULT_LIMITS, max_rows=257, max_bytes=size)
+    testkit.run_sync(info, "members", limits=limits)
+    with pytest.raises(AssertionError, match="batch 0 header exceeds max_bytes"):
+        testkit.run_sync(info, "members", limits=replace(limits, max_bytes=size - 1))
+
+
+def test_an_entry_too_large_alone_fails_the_listing_incomplete() -> None:
+    roots = ["a", "b" * 300, "c"]
+    yielded = []
+    with pytest.raises(ContractViolation, match="max_bytes"):
+        for batch in _connector(256, 400).listing_batches(None, iter(roots), lambda: True):
+            yielded.append(batch)
+    assert [batch.root_ids for batch in yielded] == [["a"]]
+    assert not any(batch.complete or batch.last for batch in yielded)
 
 
 def test_a_listing_longer_than_the_contract_allows_in_one_part_is_split(tmp_path) -> None:

@@ -26,9 +26,9 @@ from .runtime import provider_entry_point as provider_entry_point
 from .validate import ContractViolation, check_batch
 from .versions import SDK_SERIES, sdk_series
 
-#: Bounds for checks outside fyrr: its bytes of a batch and its default
-#: `writer.document_max_bytes`. fyrr itself gives a provider 256 rows per batch.
-DEFAULT_LIMITS = Limits(max_rows=50_000, max_bytes=256 << 20, document_max_bytes=8 << 20)
+#: fyrr's default bounds: 256 rows or entries and 256 MiB per batch, and its
+#: default `writer.document_max_bytes`.
+DEFAULT_LIMITS = Limits(max_rows=256, max_bytes=256 << 20, document_max_bytes=8 << 20)
 
 
 def published_schema(name: str) -> dict[str, Any]:
@@ -232,7 +232,20 @@ def run_sync(
     result = SyncResult(kind=sync_kind, cursor=cursor)
     for index, batch in enumerate(connector.run(sync_kind, cursor)):
         header, rows = runtime.encode(source_id, sync_kind, result.cursor, batch)
-        if rows is not None:
+        # The writer's bounds: the header as `runtime.run` sends it, then every
+        # entry of a JSON body or every Arrow row.
+        _require(
+            len(json.dumps(header).encode()) <= limits.max_bytes,
+            f"batch {index} header exceeds max_bytes",
+        )
+        if rows is None:
+            body = header["body"]
+            entries = sum(
+                len(body.get(name, ()))
+                for name in ("documents", "container_grants", "users", "groups", "root_ids")
+            )
+            _require(entries <= limits.max_rows, f"batch {index} exceeds max_rows")
+        else:
             _require(rows.num_rows <= limits.max_rows, f"batch {index} exceeds max_rows")
             _require(
                 rows.get_total_buffer_size() <= limits.max_bytes,

@@ -472,7 +472,7 @@ class GitHub(Connector[Settings, Scope]):
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
         self._open()
         yield from self.listing_batches(
-            sorted(self._listing_ids()), lambda: self.context.next_revisions is not None
+            cursor, sorted(self._listing_ids()), lambda: self.context.next_revisions is not None
         )
 
     def permissions(self, cursor: str | None) -> Iterator[PermissionBatch]:

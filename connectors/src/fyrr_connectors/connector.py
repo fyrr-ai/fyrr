@@ -19,9 +19,11 @@ from uuid import uuid4
 import pyarrow as pa
 
 from .config import ConfigModel, NoConfig
-from .validate import MAX_READERS
+from .validate import MAX_READERS, ContractViolation
 
 SettingsT = TypeVar("SettingsT", bound=ConfigModel)
+EntryT = TypeVar("EntryT")
+BatchT = TypeVar("BatchT", bound="Batch")
 ScopeT = TypeVar("ScopeT", bound=ConfigModel)
 
 
@@ -38,10 +40,10 @@ class SyncKind(StrEnum):
 class Limits:
     """Bounds of fyrr and its configuration."""
 
-    #: Rows per content batch: 256.
+    #: Rows per content batch, entries per other batch: 256.
     max_rows: int
-    #: Complete Arrow buffer bytes per content batch: 256 MiB, or
-    #: `writer.commit.group_max_bytes` where that is less.
+    #: Complete Arrow buffer bytes per content batch, and bytes of every batch's
+    #: JSON header: 256 MiB, or `writer.commit.group_max_bytes` where that is less.
     max_bytes: int
     #: Text bytes per document (`writer.document_max_bytes`); larger ones are quarantined.
     document_max_bytes: int
@@ -177,38 +179,77 @@ class Connector(Generic[SettingsT, ScopeT]):
         """A full-ID listing of every document in scope (reconcile)."""
         raise NotImplementedError
 
-    def listing_batches(
-        self, roots: Iterable[str], complete: Callable[[], bool]
-    ) -> Iterator[ListingBatch]:
-        """Cut the root IDs a `listing` found into parts of `limits.max_rows`
-        IDs (never more than the contract allows) under one new listing ID.
-        `roots` is read lazily, so a listing streams. `complete` is called
-        once `roots` is exhausted and says whether the listing saw every
-        document in scope."""
-        listing_id = uuid4().hex
+    def split_batches(
+        self,
+        kind: SyncKind,
+        cursor: str | None,
+        entries: Iterable[EntryT],
+        make: Callable[[list[EntryT], int, bool], BatchT],
+    ) -> Iterator[BatchT]:
+        """Cut `entries` into the batches `make(entries, part, last)` builds,
+        each within `limits.max_rows` entries and `limits.max_bytes` bytes of
+        the exact header fyrr receives: the first starts at `cursor`, every
+        later one at the cursor of the batch before it. `entries` is read
+        lazily and `make` gets `last=True` only for the final batch, called
+        once `entries` is exhausted. Raises `ContractViolation` for a batch that
+        cannot fit, such as an entry too large alone."""
+        from .runtime import header_bytes
+
         width = max(1, min(self.context.limits.max_rows, MAX_READERS))
+        limit = self.context.limits.max_bytes
+
+        def size(batch: BatchT) -> int:
+            return header_bytes(self.context.source_id, kind, cursor, batch)
+
+        def fits(bytes_: int) -> None:
+            if bytes_ > limit:
+                raise ContractViolation("a batch exceeds limits.max_bytes even with a single entry")
+
         part = 0
-        ids: list[str] = []
-        for root in roots:
-            if len(ids) == width:
-                yield ListingBatch(
-                    listing_id=listing_id,
-                    part=part,
-                    last=False,
-                    complete=False,
-                    root_ids=ids,
-                    cursor=f"{listing_id}:{part}",
-                )
-                part += 1
-                ids = []
-            ids.append(root)
-        yield ListingBatch(
-            listing_id=listing_id,
-            part=part,
-            last=True,
-            complete=complete(),
-            root_ids=ids,
-            cursor=f"{listing_id}:{part}",
+        pending: list[EntryT] = []
+        empty = estimate = size(make([], part, False))
+        for entry in entries:
+            # An upper bound: each entry adds its JSON and at most one ", ".
+            grown = estimate + size(make([entry], part, False)) - empty + 2 * bool(pending)
+            if pending and grown > limit and len(pending) < width:
+                grown = size(make([*pending, entry], part, False))
+            if not pending or (grown <= limit and len(pending) < width):
+                fits(grown)
+                pending.append(entry)
+                estimate = grown
+                continue
+            batch = make(pending, part, False)
+            yield batch
+            cursor, part = batch.cursor, part + 1
+            empty = size(make([], part, False))
+            estimate = size(make([entry], part, False))
+            fits(estimate)
+            pending = [entry]
+        batch = make(pending, part, True)
+        fits(size(batch))
+        yield batch
+
+    def listing_batches(
+        self, cursor: str | None, roots: Iterable[str], complete: Callable[[], bool]
+    ) -> Iterator[ListingBatch]:
+        """Cut the root IDs a `listing(cursor)` found into parts under one new
+        listing ID, each within `limits.max_rows` IDs and `limits.max_bytes`
+        (`split_batches`). `roots` is read lazily, so a listing streams.
+        `complete` is called once `roots` is exhausted and says whether the
+        listing saw every document in scope."""
+        listing_id = uuid4().hex
+        return self.split_batches(
+            SyncKind.RECONCILE,
+            cursor,
+            roots,
+            lambda ids, part, last: ListingBatch(
+                listing_id=listing_id,
+                part=part,
+                last=last,
+                complete=last and complete(),
+                root_ids=ids,
+                cursor=f"{listing_id}:{part}",
+            ),
         )
 
     @classmethod
