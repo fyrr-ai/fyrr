@@ -1012,8 +1012,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - A row of a multi-vector attribute counts as its vectors, not as one. A request of several
   queries reserves memory for the rows it may rescore at the longest list a row of the
   attribute has held, which each publication now records (`longest_lists`), where rows of
-  long lists passed its claim. It also reserves for the rows a flat scan of vectors holds
-  at once; on a warm reader such a scan reads batches of 1,024 rows, one ahead. The encode and copy steps of maintenance count the vectors
+  long lists passed its claim. While a query of it scans rows flat, it also reserves what
+  that scan holds at once; such a scan reads batches of about 1 MiB of vectors (at most
+  1,024), one ahead. The encode and copy steps of maintenance count the vectors
   of the fragments they take, as compaction does, and a copy step joins neighboring
   segments by their vectors, where a step of long lists ran past
   `writer.maintenance.step_max_duration`.

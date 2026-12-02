@@ -200,6 +200,7 @@
     "cases": {
       "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage": {"tier": "quick", "seconds": 5},
       "full:fyrr:test:integration/dense_path::embedding::tools_a_warm_flat_scan_decodes_bounded_batches_on_storage": {"tier": "quick", "seconds": 15},
+      "full:fyrr:test:integration/dense_path::embedding::tools_a_wide_multi_vector_batch_is_admitted_on_storage": {"tier": "quick", "seconds": 15},
       "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_lists_of_a_copied_namespace_on_storage": {"tier": "quick", "seconds": 20},
       "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_longest_lists_a_caller_may_read_on_storage": {"tier": "quick", "seconds": 20},
       "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage": {"tier": "quick", "seconds": 10},
@@ -219,6 +220,18 @@
         ]
       },
       "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_warm_flat_scan_decodes_bounded_batches_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::embedding::tools_a_warm_flat_scan_decodes_bounded_batches_on_storage"
+        ]
+      },
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_wide_multi_vector_batch_is_admitted_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::embedding::tools_a_wide_multi_vector_batch_is_admitted_on_storage"
+        ]
+      },
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::an_index_search_batch_claims_no_flat_scan_on_storage": {
         "tier": "quick",
         "parents": [
           "full:fyrr:test:integration/dense_path::embedding::tools_a_warm_flat_scan_decodes_bounded_batches_on_storage"

@@ -533,7 +533,7 @@ async fn tools_batch_claims_the_lists_of_a_copied_namespace_on_storage() {
 }
 
 /// A warm reader's flat scan of 3,000 rows in one fragment decodes them in
-/// bounded batches.
+/// bounded batches, one ahead, and a batch the index answers claims no flat scan.
 #[tokio::test]
 #[ignore = "real writer, publication of 3,000 rows and a warm reader"]
 async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
@@ -541,9 +541,41 @@ async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
     mirrored(&config);
     posted(&writer, lists(&[(1, true); 3000], 0, true)).await;
     drop(writer);
+    for test in [
+        "an_index_search_batch_claims_no_flat_scan_on_storage",
+        "a_warm_flat_scan_decodes_bounded_batches_on_storage",
+    ] {
+        reader_test_on(&config, &format!("serve::tests::embedding::{test}"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// 64 rows of a multi-vector attribute of 8,192 dimensions, 16 vectors each: a
+/// batch of two queries fits a pool its flat scan priced at every row would not.
+#[tokio::test]
+#[ignore = "real writer, publication of a multi-vector attribute and the serving memory budget"]
+async fn tools_a_wide_multi_vector_batch_is_admitted_on_storage() {
+    let (config, root, writer) = super::write_api::started("").await;
+    mirrored(&config);
+    let axis = |at: usize, dimensions: usize| -> Vec<u8> {
+        (0..dimensions)
+            .map(|d| u8::from(d == at % dimensions))
+            .collect()
+    };
+    let upserts: Vec<Value> = (0..64)
+        .map(|n| {
+            let wide: Vec<_> = (0..16).map(|j| axis(n * 16 + j, 8192)).collect();
+            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": axis(n, 1024),
+                "readers": ["grp:allow"], "wide": wide})
+        })
+        .collect();
+    let settings = json!({"dense_element": "f32",
+        "vectors": {"wide": {"dimensions": 8192, "multi": true}}});
+    posted(&writer, json!({"settings": settings, "upserts": upserts})).await;
+    drop(writer);
     reader_test_on(
         &config,
-        "serve::tests::embedding::a_warm_flat_scan_decodes_bounded_batches_on_storage",
+        "serve::tests::embedding::a_wide_multi_vector_batch_is_admitted_on_storage",
     );
     std::fs::remove_dir_all(root).unwrap();
 }

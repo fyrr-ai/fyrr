@@ -330,10 +330,10 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         let pages = reader.response_claim.take().unwrap().num_permits();
         claims.push(pages as u64 * crate::generation::PAGE_BYTES);
     }
-    // Two sub-queries of 1,200 candidate vectors, and the rows a flat scan holds
-    // once, 8 bytes for each number, though the fixture selects fewer rows:
-    // Lance decodes a batch before the selection masks it.
-    let vectors = |dimensions: u64| (2 * 1200 + crate::search::flat_rows()) * dimensions * 8;
+    // Two sub-queries of 1,200 candidate vectors, 8 bytes for each number,
+    // though the fixture selects fewer rows: Lance decodes a batch before the
+    // selection masks it.
+    let vectors = |dimensions: u64| 2 * 1200 * dimensions * 8;
     let grown = vectors(8192) - vectors(1024);
     assert!(
         claims[2].abs_diff(claims[0] + grown) <= crate::generation::PAGE_BYTES,
@@ -429,6 +429,65 @@ async fn a_warm_flat_scan_decodes_bounded_batches_on_storage() {
     let (rows, batches) = (metric("output_rows"), metric("output_batches"));
     assert!(rows >= 3000.0, "{knn}");
     assert!(batches >= (rows / 1024.0).ceil(), "{knn}");
+    // Lance decodes one batch ahead of the distances.
+    assert!(
+        plan.contains("flat read: OnePartitionMultipleThreads(1)"),
+        "{plan}"
+    );
+}
+
+/// Leaves `bytes` of the reader's preparation pool free while the permit lives.
+fn leave_free(reader: &PreparedReader, bytes: u64) -> tokio::sync::OwnedSemaphorePermit {
+    let permits = &reader.preparation_budget.permits;
+    let free = u32::try_from(bytes.div_ceil(crate::generation::PAGE_BYTES)).unwrap();
+    let held = u32::try_from(permits.available_permits()).unwrap() - free;
+    permits.clone().try_acquire_many_owned(held).unwrap()
+}
+
+/// Two queries of the built-in vector that its index answers claim no flat scan:
+/// they are admitted with 64 MiB of the pool free, where a flat scan of 1,024
+/// dimensions on every compute thread would not fit.
+#[tokio::test]
+#[ignore = "real publication of 3,000 rows with a vector index"]
+async fn an_index_search_batch_claims_no_flat_scan_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    let mut vector = vec![0.0; 1024];
+    vector[1] = 1.0;
+    let sub = json!({"vector": vector, "limit": 1});
+    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
+    let _held = leave_free(&reader, 64 << 20);
+    let answer = reader.search(&args).await.unwrap();
+    assert!(!answer.hits.is_empty());
+}
+
+/// A multi-vector attribute of 8,192 dimensions whose rows hold 16 vectors each:
+/// a batch of two queries is admitted with 230 MiB of the pool free. The batch
+/// claims 169 MiB for the rows it rescores; its flat scan claims the vectors of
+/// the table at their 4 bytes while it runs, not 8 bytes for every row a scan
+/// could hold.
+#[tokio::test]
+#[ignore = "real publication of a multi-vector attribute and the serving memory budget"]
+async fn a_wide_multi_vector_batch_is_admitted_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    reader.prewarm().await.unwrap();
+    let mut vector = vec![0.0; 8192];
+    vector[1] = 1.0;
+    let sub = json!({"vectors": [vector], "vector_attribute": "wide", "limit": 1});
+    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
+    let _held = leave_free(&reader, 230 << 20);
+    let answer = reader.search(&args).await.unwrap();
+    assert!(!answer.hits.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

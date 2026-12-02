@@ -1,7 +1,5 @@
+use super::dense::RESCORED_ROWS;
 use super::*;
-
-/// The rows a search rescores: the deepest pool a tie expands to.
-const RESCORED_ROWS: u64 = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64;
 
 type LexicalQuery = Result<(Vec<Candidate>, u64, u64)>;
 type DenseQuery = Result<(Vec<Candidate>, Option<Vec<f32>>)>;
@@ -177,7 +175,6 @@ impl PreparedReader {
                     queries.len(),
                     queries.len() * k,
                     self.decoded_numbers(attribute, RESCORED_ROWS)?,
-                    self.decoded_numbers(attribute, super::dense::flat_rows())?,
                 )?)
             } else {
                 None
@@ -295,15 +292,13 @@ impl PreparedReader {
 
     /// The claim for a batch of `queries` retrievals that answer with at most
     /// `documents` documents. Each keeps the rows it rescores, whose vectors are
-    /// `rescored` numbers ([`Self::decoded_numbers`]); the queries run one after
-    /// the other, and the one that runs may scan rows flat, whose vectors are
-    /// `flat` numbers ([`super::dense::flat_rows`]).
+    /// `rescored` numbers ([`Self::decoded_numbers`]). A flat scan claims what
+    /// it holds while it runs ([`Self::flat_scan`]).
     fn batch_claim(
         &self,
         queries: usize,
         documents: usize,
         rescored: u64,
-        flat: u64,
     ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
         let candidate_bytes =
@@ -319,7 +314,6 @@ impl PreparedReader {
                         LEXICAL_CANDIDATES as u64 * 1024u64.div_ceil(50) * candidate_bytes,
                     ),
             )
-            .saturating_add(flat.saturating_mul(8))
             // Includes hydrated metadata/text, typed/JSON copies and escaped
             // structured + textual MCP output through transport buffering.
             .saturating_add(documents.min(max_documents) as u64 * 1024 * 1024);
@@ -360,17 +354,16 @@ impl PreparedReader {
         if args.members.fusion.is_none() && documents > max_documents {
             return Err(InvalidArgument);
         }
-        let (mut rescored, mut flat) = (0, 0);
+        let mut rescored = 0;
         for sub in subs {
             let attribute = sub.vector_attribute.as_deref();
             self.check_vector_attribute(attribute, sub.vector.as_deref(), sub.vectors.as_deref())?;
             rescored = rescored.max(self.decoded_numbers(attribute, RESCORED_ROWS)?);
-            flat = flat.max(self.decoded_numbers(attribute, super::dense::flat_rows())?);
         }
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
             return Ok(self.nothing_admitted());
         }
-        self.response_claim = Some(self.batch_claim(subs.len(), documents, rescored, flat)?);
+        self.response_claim = Some(self.batch_claim(subs.len(), documents, rescored)?);
         // The vectors of the sub-queries that bring none, embedded together.
         // shortcut: a missing embedding is awaited with the execution slot
         // held, where a single query releases it; release it too if parked

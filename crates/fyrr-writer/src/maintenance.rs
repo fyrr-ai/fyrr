@@ -1452,21 +1452,22 @@ async fn vector_step(
         (4 * wanted >= 5 * current && wanted >= (MODEL_GROWTH * current).min(largest))
             .then_some(wanted)
     };
-    // The rows of the table bound the vectors, so only the rows' count opens every segment. The
-    // vectors are the rows its segments index, not those that leave the column null (a segment
-    // may still hold some of rows since deleted).
-    let mut wanted = partitions(fragments.values().sum());
+    // The vectors the fragments have room for bound those of the index (a row of a multi-vector
+    // attribute holds several), so only their count opens every segment. The vectors are those
+    // its segments index, not rows that leave the column null (a segment may still hold some of
+    // rows since deleted).
+    let mut wanted = partitions(vectors.values().sum());
     if wanted.is_some() {
-        let mut vectors = 0;
+        let mut indexed = 0;
         for (segment, covered) in &segments {
             if !covered.is_empty() {
-                vectors += dataset
+                indexed += dataset
                     .open_vector_index(&column, &segment.uuid, &NoOpMetricsCollector)
                     .await?
                     .num_rows();
             }
         }
-        wanted = partitions(vectors);
+        wanted = partitions(indexed);
     }
     // shortcut: training runs in the step's process and cannot stop at the deadline. It holds
     // the sample, 4,096 × 64 vectors (1.07 GB of 1,024 dimensions); `step_cost` keeps it within
