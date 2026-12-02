@@ -153,16 +153,38 @@ def test_a_header_and_row_that_do_not_fit_together_are_sections_of_their_own(uni
 
 
 @pytest.mark.parametrize("unit", ["a", "\u4e2d"], ids=["ascii", "multibyte"])
-def test_a_header_or_row_over_16_kib_is_cut_at_character_boundaries(unit) -> None:
+def test_a_header_or_row_over_16_kib_is_one_section(unit) -> None:
+    # The writer cuts a section over 16 KiB into records; the export keeps it whole.
     long = unit * (16_385 // len(unit.encode()) + 1)
-    for rows, number in (([["h"], [long]], 2), ([[long]], 1)):
-        sections = _located(export.spreadsheet(xlsx({"S": rows}), LIMIT))
-        pieces = [text for index, text in sections if index == number]
-        assert "".join(pieces) == long and len(pieces) == 2
-        assert all(len(text.encode()) <= export.GROUP_BYTES for _, text in sections)
-    exact = unit * (export.GROUP_BYTES // len(unit.encode()))
-    exact += "a" * (export.GROUP_BYTES - len(exact.encode()))
-    assert _located(export.spreadsheet(xlsx({"S": [[exact]]}), LIMIT)) == [(1, exact)]
+    assert _located(export.spreadsheet(xlsx({"S": [["h"], [long]]}), LIMIT)) == [
+        (1, "h"),
+        (2, long),
+    ]
+    assert _located(export.spreadsheet(xlsx({"S": [[long], ["x"]]}), LIMIT)) == [
+        (1, long),
+        (2, "x"),
+    ]
+
+
+def test_section_locations_are_distinct_within_a_document() -> None:
+    # The writer refuses a document whose sections share a location.
+    import random
+
+    rng = random.Random(603)
+    for _ in range(60):
+        sheets = {
+            f"S{sheet}": [
+                [rng.choice("a\u4e2d") * rng.choice([1, 3000, 8191, 8193, 17000])]
+                for _ in range(rng.randint(1, 6))
+            ]
+            for sheet in range(rng.randint(1, 2))
+        }
+        sections = export.spreadsheet(xlsx(sheets), 1 << 24, "Quokka plan")
+        located = [(s.location.kind, s.location.label, s.location.index) for s in sections]
+        assert len(located) == len(set(located)), located
+        texts = "\n".join(section.text for section in sections)
+        for rows in sheets.values():
+            assert all(row[0] in texts for row in rows)
 
 
 def test_wide_rows_keep_the_title_section_and_count_toward_the_limit() -> None:

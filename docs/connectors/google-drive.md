@@ -59,8 +59,9 @@ source that already synced needs `fyrr writer sync --full`.
   header row; Slides as one section per slide (speaker notes are not
   exported). A row that does not fit beside the header is a section of its
   own, and the header, if no group carries it yet, a section before it; a
-  header or row over 16 KiB is cut at character boundaries into consecutive
-  sections. Each section's location is the sheet and its first row. Embedded images are dropped. Other file types and shortcuts
+  single header or row over 16 KiB is one section, which the writer cuts
+  into 16 KiB records. Each section's location is the sheet and its first
+  row, distinct within the document. Embedded images are dropped. Other file types and shortcuts
   are ignored; a document without text is not published.
 - The file name is searchable. In a Doc it is the first line of the first
   section, above the text, unless that line already is the name; in a Sheet

@@ -142,26 +142,15 @@ def _rows(sheet: object, cells_left: _Budget) -> Iterator[tuple[int, str]]:
             yield number, " | ".join(cells)
 
 
-def _pieces(line: str) -> list[str]:
-    """`line` cut at character boundaries into pieces of at most `GROUP_BYTES`."""
-    data, pieces = line.encode(), []
-    while data:
-        cut = GROUP_BYTES
-        while cut < len(data) and data[cut] & 0xC0 == 0x80:
-            cut -= 1
-        pieces.append(data[:cut].decode())
-        data = data[cut:]
-    return pieces
-
-
 def _groups(rows: Iterator[tuple[int, str]]) -> Iterator[tuple[int, str]]:
-    """Sections of at most `GROUP_BYTES`, as `(first row number, text)`.
+    """Row groups of at most `GROUP_BYTES`, as `(first row number, text)`.
 
     A group opens with the header row and takes rows while it fits. A row
     that does not fit beside the header is a section of its own, without
-    it; a header or row over `GROUP_BYTES` is cut at character boundaries
-    into consecutive sections of that row. The header always appears: when
-    the first row cannot carry it, it is a section of its own before it."""
+    it. The header always appears: when the first row cannot carry it, it is
+    a section of its own before it. Each section is located at a row of its
+    own, so a document's locations stay distinct; a single header or row
+    over `GROUP_BYTES` stays one section, which the writer cuts into records."""
     first = next(rows, None)
     if first is None:
         return
@@ -185,13 +174,13 @@ def _groups(rows: Iterator[tuple[int, str]]) -> Iterator[tuple[int, str]]:
             group, size, shown = [header, line], header_size + 1 + line_size, True
             continue
         if not shown:
-            yield from ((head, piece) for piece in _pieces(header))
+            yield head, header
             shown = True
-        yield from ((number, piece) for piece in _pieces(line))
+        yield number, line
     if group:
         yield start, "\n".join(group)
     elif not shown:
-        yield from ((head, piece) for piece in _pieces(header))
+        yield head, header
 
 
 def _named(title: str | None, budget: _Budget, sections: list[Section]) -> None:
