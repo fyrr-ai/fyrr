@@ -6,13 +6,14 @@ value when needed; generated schemas mark these fields with x-fyrr-secret.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import inspect
 import os
 import re
 import types
 import typing
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import (
     Any,
     ClassVar,
@@ -111,8 +112,9 @@ class _Field:
     name: str
     annotation: Any
     required: bool
-    #: Makes the default value: a fresh one for each parse and schema.
-    make_default: Callable[[], Any]
+    #: The default, made once at class definition; each parse and schema gets a deep copy, so
+    #: a caller that changes a returned value changes neither the next parse nor the schema.
+    default: Any
     constraints: Mapping[str, Any]
 
 
@@ -137,15 +139,16 @@ class ConfigModel:
                 field.default is not dataclasses.MISSING
                 or field.default_factory is not dataclasses.MISSING
             )
-            make_default = field.default_factory
-            if make_default is dataclasses.MISSING:
-                make_default = lambda value=field.default: value  # noqa: E731
+            if field.default_factory is not dataclasses.MISSING:
+                default = field.default_factory()
+            else:
+                default = field.default
             fields.append(
                 _Field(
                     field.name,
                     hints[field.name],
                     not has_default,
-                    make_default,
+                    default,
                     field.metadata.get("fyrr", {}),
                 )
             )
@@ -164,7 +167,7 @@ class ConfigModel:
             if field.required:
                 required.append(field.name)
             elif not _is_secret(field.annotation):
-                default = field.make_default()
+                default = field.default
                 if default is not None:
                     schema["default"] = _json_default(default)
             properties[field.name] = schema
@@ -195,7 +198,7 @@ class ConfigModel:
             if field.name not in data:
                 if field.required:
                     raise ConfigError(at, "missing field")
-                values[field.name] = field.make_default()
+                values[field.name] = copy.deepcopy(field.default)
                 continue
             values[field.name] = _convert(field.annotation, data[field.name], at, field.constraints)
         return cls(**values)
