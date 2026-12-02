@@ -10,7 +10,7 @@ import pytest
 from fyrr_client import AsyncClient, Client, FyrrError
 from fyrr_client.models import WriteRequest
 
-from .conftest import Deployment
+from .conftest import WRITE_TIMEOUT, Deployment
 
 
 def fresh_namespace() -> str:
@@ -34,7 +34,10 @@ def rows(count: int) -> WriteRequest:
 def test_write_query_describe_list(deployment: Deployment) -> None:
     namespace = fresh_namespace()
     with Client(
-        deployment.reader_url, deployment.writer_url, api_key=deployment.admin_key
+        deployment.reader_url,
+        deployment.writer_url,
+        api_key=deployment.admin_key,
+        timeout=WRITE_TIMEOUT,
     ) as client:
         assert client.write(namespace, rows(3))["upserted"] == 3
         found = client.query(namespace, {"query": "document", "consistency": "strong"})
@@ -46,7 +49,10 @@ def test_write_query_describe_list(deployment: Deployment) -> None:
 def test_iter_documents_pages_through_every_document(deployment: Deployment) -> None:
     namespace = fresh_namespace()
     with Client(
-        deployment.reader_url, deployment.writer_url, api_key=deployment.admin_key
+        deployment.reader_url,
+        deployment.writer_url,
+        api_key=deployment.admin_key,
+        timeout=WRITE_TIMEOUT,
     ) as client:
         client.write(namespace, rows(7))
         every = [
@@ -77,7 +83,10 @@ def test_error_answers_raise_with_status_and_code(deployment: Deployment) -> Non
 def test_a_conditional_write_applies_or_skips(deployment: Deployment) -> None:
     namespace = fresh_namespace()
     with Client(
-        deployment.reader_url, deployment.writer_url, api_key=deployment.admin_key
+        deployment.reader_url,
+        deployment.writer_url,
+        api_key=deployment.admin_key,
+        timeout=WRITE_TIMEOUT,
     ) as client:
         client.write(namespace, {"settings": {"attributes": {"version": "int"}}})
         first: WriteRequest = {
@@ -96,7 +105,10 @@ def test_async_client_covers_the_same_routes(deployment: Deployment) -> None:
 
     async def scenario() -> None:
         async with AsyncClient(
-            deployment.reader_url, deployment.writer_url, api_key=deployment.admin_key
+            deployment.reader_url,
+            deployment.writer_url,
+            api_key=deployment.admin_key,
+            timeout=WRITE_TIMEOUT,
         ) as client:
             assert (await client.write(namespace, rows(5)))["upserted"] == 5
             found = await client.query(namespace, {"query": "document", "consistency": "strong"})
