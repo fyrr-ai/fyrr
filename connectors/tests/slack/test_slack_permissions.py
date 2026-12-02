@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from fyrr_connectors import testkit
-from fyrr_connectors.connector import EmailVerification
-from fyrr_connectors.runtime import encode
+from fyrr_connectors import ContractViolation, provider_info, testkit
+from fyrr_connectors.connector import EmailVerification, SyncKind
+from fyrr_connectors.runtime import encode, header_bytes
+from fyrr_connectors.slack import Slack
 from fyrr_connectors.slack.client import ApiError
 
 GROUP = "grp:slack.com:T001:workspace"
@@ -272,7 +273,7 @@ def test_frame_bound_preflight_yields_nothing(slack, slack_index, kind):
     slack_index.mode = "sync"
     slack_index.limits = replace(slack_index.limits, max_bytes=100)
     yielded = []
-    with pytest.raises(ValueError, match="envelope_limit"):
+    with pytest.raises(ContractViolation, match="max_bytes"):
         for batch in slack_index.run(kind):
             yielded.append(batch)
     assert yielded == []
@@ -347,9 +348,9 @@ def test_all_member_frames_are_preflighted_before_first_yield(slack, slack_index
     slack.page_size = 100
     for number in range(2, 1001):
         slack.user(f"U{number:03}")
-    # The first 500-user frame fits; the last frame's workspace group does not.
-    slack_index.limits = replace(slack_index.limits, max_bytes=40000)
-    with pytest.raises(ValueError, match="envelope_limit"):
+    # Every user fits a frame; the workspace group of 1,000 members fits none.
+    slack_index.limits = replace(slack_index.limits, max_bytes=20000)
+    with pytest.raises(ContractViolation, match="max_bytes"):
         next(iter(slack_index.run("members")))
 
 
@@ -362,6 +363,71 @@ def test_no_provider_reads_after_member_yield_begins(slack, slack_index):
     first = next(iterator)
     assert not first.last
     requests = list(slack.requests)
-    second = next(iterator)
-    assert second.last and second.groups
+    rest = list(iterator)
+    assert rest[-1].last and rest[-1].groups
     assert slack.requests == requests
+
+
+def _kit(slack_index, kind):
+    info = provider_info(name="slack", connector=Slack, min_sdk_version="0.1.0")
+    return testkit.run_sync(
+        info,
+        kind,
+        permissions="sync",
+        settings=slack_index.settings,
+        scope=slack_index.scope,
+        limits=replace(testkit.DEFAULT_LIMITS, max_bytes=204_800),
+    )
+
+
+# The writer takes 256 entries per batch: 255 users and the workspace group fit
+# one part, one user more needs a second.
+@pytest.mark.parametrize(("people", "parts"), [(255, 1), (256, 2), (511, 2), (512, 3)])
+def test_member_snapshot_splits_at_the_writer_row_bound(slack, slack_index, people, parts):
+    slack.page_size = 1000
+    for number in range(2, people + 1):
+        slack.user(f"U{number:03}")
+    bodies = [document["body"] for document in _kit(slack_index, "members").documents]
+    assert len(bodies) == parts
+    assert [body["part"] for body in bodies] == list(range(parts))
+    assert [body["last"] for body in bodies] == [False] * (parts - 1) + [True]
+    assert len({body["snapshot_id"] for body in bodies}) == 1
+    users = [user["id"] for body in bodies for user in body["users"]]
+    assert len(users) == len(set(users)) == people
+    assert [len(body["groups"]) for body in bodies] == [0] * (parts - 1) + [1]
+
+
+# 255 windows and one channel grant fit one batch; one window more needs a second.
+@pytest.mark.parametrize(("windows", "parts"), [(255, 1), (256, 2), (257, 2), (511, 2), (512, 3)])
+def test_permission_read_splits_at_the_writer_row_bound(slack, slack_index, windows, parts):
+    slack.page_size = 1000
+    for number in range(windows):
+        slack.post(text=f"Window {number}.", seconds=400)
+    result = _kit(slack_index, "permissions")
+    bodies = [document["body"] for document in result.documents]
+    assert len(bodies) == parts
+    assert max(len(body["documents"]) + len(body["container_grants"]) for body in bodies) <= 256
+    roots = [document["root_id"] for body in bodies for document in body["documents"]]
+    assert len(roots) == len(set(roots)) == windows
+    assert sum(len(body["container_grants"]) for body in bodies) == 1
+    cursors = [document["cursor"]["end"] for document in result.documents]
+    assert len(set(cursors)) == parts and result.cursor == cursors[-1]
+
+
+def test_a_workspace_group_that_fits_only_as_the_final_part_is_yielded(slack, slack_index):
+    # 8,192 users fill 32 parts of 256; the workspace group is the final part alone,
+    # and the limit is exactly its header.
+    slack.page_size = 1000
+    for number in range(2, 8193):
+        slack.user(f"U{number:04}")
+    slack_index.mode = "sync"
+    slack_index.limits = replace(slack_index.limits, max_rows=256, max_bytes=1 << 24)
+    loose = list(slack_index.run("members"))
+    assert len(loose) == 33 and loose[-1].groups and not loose[-1].users
+    exact = header_bytes("slack", SyncKind.MEMBERS, loose[-2].cursor, loose[-1])
+    slack_index.limits = replace(slack_index.limits, max_bytes=exact)
+    parts = list(slack_index.run("members"))
+    assert len(parts) == 33 and parts[-1].last and parts[-1].groups == loose[-1].groups
+    slack_index.limits = replace(slack_index.limits, max_bytes=exact - 1)
+    with pytest.raises(ContractViolation, match="max_bytes"):
+        list(slack_index.run("members"))

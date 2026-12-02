@@ -13,15 +13,18 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
 from typing import ClassVar, Generic, TypeVar
 from uuid import uuid4
 
 import pyarrow as pa
 
 from .config import ConfigModel, NoConfig
-from .validate import MAX_READERS
+from .validate import MAX_READERS, ContractViolation
 
 SettingsT = TypeVar("SettingsT", bound=ConfigModel)
+EntryT = TypeVar("EntryT")
+BatchT = TypeVar("BatchT", bound="Batch")
 ScopeT = TypeVar("ScopeT", bound=ConfigModel)
 
 
@@ -38,10 +41,10 @@ class SyncKind(StrEnum):
 class Limits:
     """Bounds of fyrr and its configuration."""
 
-    #: Rows per content batch: 256.
+    #: Rows per content batch, entries per other batch: 256.
     max_rows: int
-    #: Complete Arrow buffer bytes per content batch: 256 MiB, or
-    #: `writer.commit.group_max_bytes` where that is less.
+    #: Complete Arrow buffer bytes per content batch, and bytes of every batch's
+    #: JSON header: 256 MiB, or `writer.commit.group_max_bytes` where that is less.
     max_bytes: int
     #: Text bytes per document (`writer.document_max_bytes`); larger ones are quarantined.
     document_max_bytes: int
@@ -177,38 +180,114 @@ class Connector(Generic[SettingsT, ScopeT]):
         """A full-ID listing of every document in scope (reconcile)."""
         raise NotImplementedError
 
-    def listing_batches(
-        self, roots: Iterable[str], complete: Callable[[], bool]
-    ) -> Iterator[ListingBatch]:
-        """Cut the root IDs a `listing` found into parts of `limits.max_rows`
-        IDs (never more than the contract allows) under one new listing ID.
-        `roots` is read lazily, so a listing streams. `complete` is called
-        once `roots` is exhausted and says whether the listing saw every
-        document in scope."""
-        listing_id = uuid4().hex
+    def split_batches(
+        self,
+        kind: SyncKind,
+        cursor: str | None,
+        entries: Iterable[EntryT],
+        make: Callable[[list[EntryT], int, bool], BatchT],
+    ) -> Iterator[BatchT]:
+        """Cut `entries` into the batches `make(entries, part, last)` builds,
+        each within `limits.max_rows` entries and `limits.max_bytes` bytes of
+        the exact header fyrr receives: the first starts at `cursor`, every
+        later one at the cursor of the batch before it. Parts are greedy: each
+        takes every entry that fits it, measured as final only for the final
+        entry. `entries` is read lazily: a part is yielded as soon as the next
+        entry cannot join it, and one entry more is read only to learn whether
+        an entry that fits only as final is the last. `make(..., last=True)`
+        may measure such a candidate before `entries` is exhausted, and must
+        then encode no longer than the final batch it builds afterwards.
+        Raises `ContractViolation` for an entry that cannot fit a batch alone."""
+        from .runtime import header_bytes
+
         width = max(1, min(self.context.limits.max_rows, MAX_READERS))
+        limit = self.context.limits.max_bytes
+
+        def size(batch: BatchT) -> int:
+            return header_bytes(self.context.source_id, kind, cursor, batch)
+
+        items = iter(entries)
+        ahead: list[EntryT] = []
+
+        def pull() -> list[EntryT]:
+            if ahead:
+                return [ahead.pop()]
+            for entry in items:
+                return [entry]
+            return []
+
+        def is_last() -> bool:
+            if not ahead:
+                ahead.extend(pull())
+            return not ahead
+
         part = 0
-        ids: list[str] = []
-        for root in roots:
-            if len(ids) == width:
-                yield ListingBatch(
-                    listing_id=listing_id,
-                    part=part,
-                    last=False,
-                    complete=False,
-                    root_ids=ids,
-                    cursor=f"{listing_id}:{part}",
-                )
-                part += 1
-                ids = []
-            ids.append(root)
-        yield ListingBatch(
-            listing_id=listing_id,
-            part=part,
-            last=True,
-            complete=complete(),
-            root_ids=ids,
-            cursor=f"{listing_id}:{part}",
+        pending: list[EntryT] = []
+        empty = estimate = size(make([], part, False))
+        while pulled := pull():
+            entry = pulled[0]
+            if pending and len(pending) < width:
+                # An upper bound: each entry adds its JSON and at most one ", ".
+                grown = estimate + size(make([entry], part, False)) - empty + 2
+                if grown > limit:
+                    grown = size(make([*pending, entry], part, False))
+                if grown <= limit or (
+                    size(make([*pending, entry], part, True)) <= limit and is_last()
+                ):
+                    pending.append(entry)
+                    estimate = grown
+                    continue
+            if pending:
+                batch = make(pending, part, False)
+                yield batch
+                cursor, part = batch.cursor, part + 1
+                empty = size(make([], part, False))
+            pending = [entry]
+            estimate = size(make(pending, part, False))
+            if estimate > limit and not is_last():
+                raise ContractViolation("an entry exceeds limits.max_bytes alone")
+        final = make(pending, part, True)
+        if size(final) > limit and len(pending) > 1:
+            # The last entry joined as a non-final part, and the final one
+            # encodes longer: it goes alone.
+            batch = make(pending[:-1], part, False)
+            yield batch
+            cursor, part = batch.cursor, part + 1
+            final = make(pending[-1:], part, True)
+        if size(final) > limit:
+            raise ContractViolation("an entry exceeds limits.max_bytes alone")
+        yield final
+
+    def listing_batches(
+        self, cursor: str | None, roots: Iterable[str], complete: Callable[[], bool]
+    ) -> Iterator[ListingBatch]:
+        """Cut the root IDs a `listing(cursor)` found into parts under one new
+        listing ID, each within `limits.max_rows` IDs and `limits.max_bytes`
+        (`split_batches`). `roots` is read lazily, so a listing streams.
+        `complete` is called once `roots` is exhausted and says whether the
+        listing saw every document in scope."""
+        listing_id = uuid4().hex
+        complete = cache(complete)
+        walked: list[bool] = []
+
+        def walk() -> Iterator[str]:
+            yield from roots
+            walked.append(True)
+
+        return self.split_batches(
+            SyncKind.RECONCILE,
+            cursor,
+            walk(),
+            lambda ids, part, last: ListingBatch(
+                listing_id=listing_id,
+                part=part,
+                last=last,
+                # Before `roots` ends, a final part is measured as complete: the
+                # shorter of the two.
+                complete=last and (complete() if walked else True),
+                root_ids=ids,
+                cursor=f"{listing_id}:{part}",
+            ),
         )
 
     @classmethod

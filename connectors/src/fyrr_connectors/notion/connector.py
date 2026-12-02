@@ -385,7 +385,7 @@ class Notion(Connector[Settings, Scope]):
                             yield from scan(ident(page_id), set())
 
         yield from self.listing_batches(
-            found(), lambda: converged and self.context.next_revisions is not None
+            cursor, found(), lambda: converged and self.context.next_revisions is not None
         )
 
 

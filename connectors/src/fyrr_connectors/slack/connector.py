@@ -16,9 +16,10 @@ from ..connector import (
     DocumentPermission,
     PermissionBatch,
     PrincipalBatch,
+    SourceGroup,
+    SourceUser,
     SyncKind,
 )
-from ..runtime import header_bytes
 from . import render, threads
 from .auth import Identity
 from .client import ApiError, Client
@@ -489,7 +490,7 @@ class Slack(Connector[Settings, Scope]):
         # cursor: reconstruct the bounded seed ledger from live first messages.
         self._open()
         yield from self.listing_batches(
-            sorted(self._listing_ids()), lambda: self.context.next_revisions is not None
+            cursor, sorted(self._listing_ids()), lambda: self.context.next_revisions is not None
         )
 
     def _access(self):
@@ -500,16 +501,6 @@ class Slack(Connector[Settings, Scope]):
         self.gone.update(self.known_ids - self.channels.keys())
         self.labels = {key: value.name for key, value in self.channels.items()}
         return snapshot
-
-    def _check_batches(self, kind, cursor, batches):
-        # Preflight every frame before yielding, so no later size error leaves
-        # part of the read yielded.
-        for batch in batches:
-            if header_bytes(self.context.source_id, kind, cursor, batch) > (
-                self.context.limits.max_bytes
-            ):
-                raise ValueError("slack_snapshot_envelope_limit")
-            cursor = batch.cursor
 
     def permissions(self, cursor):
         if self.context.permissions == "fixed":
@@ -552,39 +543,37 @@ class Slack(Connector[Settings, Scope]):
             for key, values in sorted(grants.items())
         ]
         token = hashlib.sha256(f"{cursor}:{time.time_ns()}".encode()).hexdigest()
-        batches = [
-            PermissionBatch(documents=documents[start : start + 500], cursor=f"{token}:d:{start}")
-            for start in range(0, len(documents), 500)
-        ]
-        batches += [
-            PermissionBatch(
-                container_grants=containers[start : start + 64], cursor=f"{token}:g:{start}"
+        # Sealed before the first yield: a size error leaves nothing of the read yielded.
+        yield from list(
+            self.split_batches(
+                SyncKind.PERMISSIONS,
+                cursor,
+                [*documents, *containers],
+                lambda entries, part, last: PermissionBatch(
+                    documents=[e for e in entries if isinstance(e, DocumentPermission)],
+                    container_grants=[e for e in entries if isinstance(e, ContainerGrant)],
+                    cursor=f"{token}:{part}",
+                ),
             )
-            for start in range(0, len(containers), 64)
-        ]
-        if not batches:
-            batches = [PermissionBatch(cursor=token)]
-        self._check_batches(SyncKind.PERMISSIONS, cursor, batches)
-        yield from batches
+        )
 
     def members(self, cursor):
         if self.context.permissions == "fixed":
             return
         access = self._access()
         token = hashlib.sha256(f"{cursor}:{time.time_ns()}".encode()).hexdigest()
-        pages = [
-            access.users[start : start + 500] for start in range(0, len(access.users), 500)
-        ] or [()]
-        batches = [
-            PrincipalBatch(
-                snapshot_id=token,
-                part=part,
-                last=part == len(pages) - 1,
-                users=users,
-                groups=(access.group,) if part == len(pages) - 1 else (),
-                cursor=f"{token}:{part}",
+        yield from list(
+            self.split_batches(
+                SyncKind.MEMBERS,
+                cursor,
+                [*access.users, access.group],
+                lambda entries, part, last: PrincipalBatch(
+                    snapshot_id=token,
+                    part=part,
+                    last=last,
+                    users=[e for e in entries if isinstance(e, SourceUser)],
+                    groups=[e for e in entries if isinstance(e, SourceGroup)],
+                    cursor=f"{token}:{part}",
+                ),
             )
-            for part, users in enumerate(pages)
-        ]
-        self._check_batches(SyncKind.MEMBERS, cursor, batches)
-        yield from batches
+        )

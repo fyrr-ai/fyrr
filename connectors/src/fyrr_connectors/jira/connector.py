@@ -374,7 +374,7 @@ class Jira(Connector[Settings, Scope]):
         else:
             raise ValueError("jira_listing_did_not_converge")
         yield from self.listing_batches(
-            sorted(roots), lambda: self.context.next_revisions is not None
+            cursor, sorted(roots), lambda: self.context.next_revisions is not None
         )
 
     def _graph(self):

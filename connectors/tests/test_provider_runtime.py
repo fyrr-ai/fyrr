@@ -12,6 +12,12 @@ from fyrr_connectors import (
     Connector,
     ContentBatch,
     ContractViolation,
+    Limits,
+    ListingBatch,
+    PrincipalBatch,
+    SourceGroup,
+    SourceUser,
+    SyncKind,
     document_changes,
     provider_info,
     runtime,
@@ -290,13 +296,21 @@ def test_local_files_normalizes_controls_without_changing_raw_revision_identity(
     assert invalid["sections"][0]["text"] == "\0"
 
 
+def _connector(max_rows: int, max_bytes: int = 1 << 20) -> Connector:
+    return Connector(
+        SimpleNamespace(
+            source_id="testkit-source",
+            limits=SimpleNamespace(max_rows=max_rows, max_bytes=max_bytes),
+        )
+    )
+
+
 @pytest.mark.parametrize(
     ("count", "parts"), [(0, [0]), (1, [1]), (3, [3]), (4, [3, 1]), (6, [3, 3]), (7, [3, 3, 1])]
 )
 def test_listing_batches_cut_roots_into_parts_of_one_listing(count, parts) -> None:
-    context = SimpleNamespace(limits=SimpleNamespace(max_rows=3))
     roots = [f"r{index}" for index in range(count)]
-    batches = list(Connector(context).listing_batches(iter(roots), lambda: True))
+    batches = list(_connector(3).listing_batches(None, iter(roots), lambda: True))
     assert [len(batch.root_ids) for batch in batches] == parts
     assert [id for batch in batches for id in batch.root_ids] == roots
     assert [batch.part for batch in batches] == list(range(len(parts)))
@@ -309,12 +323,227 @@ def test_listing_batches_cut_roots_into_parts_of_one_listing(count, parts) -> No
     ]
 
 
+def _kit_listing(roots: list[str], limits: Limits, start: str | None = None):
+    """A reconcile through the test kit; its listing ID and cursors are fixed-width."""
+
+    class Listing(Connector):
+        def listing(self, cursor):
+            yield from self.listing_batches(cursor, iter(roots), lambda: True)
+
+    WrongKindHolder.Connector = Listing
+    info = provider_info(name="listing", connector=Listing, min_sdk_version="0.1.0")
+    info["connector"] = "test_provider_runtime:WrongKindHolder.Connector"
+    return testkit.run_sync(info, "reconcile", cursor=start, limits=limits)
+
+
+# An ASCII ID, one JSON escapes to \\uXXXX (3 bytes in UTF-8, 6 in JSON), one of
+# quotes (2 bytes each in JSON) and one outside the BMP (a surrogate pair, 12 bytes).
+@pytest.mark.parametrize("root", ["r" * 400, "\u4e2d" * 169, '"' * 500, "\U0001f600" * 127])
+@pytest.mark.parametrize("start", [None, "c" * 300])
+def test_listing_splits_at_the_exact_header_bytes_the_writer_counts(root, start) -> None:
+    roots = [f"{index:03}{root}" for index in range(256)]
+    (whole,) = _connector(256).listing_batches(start, roots, lambda: True)
+    size = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, start, whole)
+    for max_bytes, parts in [(size, 1), (size - 1, 2), (204_800, None)]:
+        limits = replace(testkit.DEFAULT_LIMITS, max_bytes=max_bytes)
+        result = _kit_listing(roots, limits, start)
+        bodies = [document["body"] for document in result.documents]
+        assert len(bodies) == (parts or -(-size // 204_800))
+        assert [id for body in bodies for id in body["root_ids"]] == roots
+        assert [body["part"] for body in bodies] == list(range(len(bodies)))
+        assert [body["complete"] for body in bodies] == [False] * (len(bodies) - 1) + [True]
+        assert max(len(json.dumps(doc).encode()) for doc in result.documents) <= max_bytes
+
+
+def test_test_kit_refuses_json_batches_over_the_writer_bounds() -> None:
+    class Members(Connector):
+        def members(self, cursor):
+            yield PrincipalBatch(
+                snapshot_id="s",
+                part=0,
+                last=True,
+                users=[SourceUser(id=f"u{index}", active=True) for index in range(256)],
+                groups=[SourceGroup(id="g", members=["usr:u0"])],
+                cursor="c",
+            )
+
+    WrongKindHolder.Connector = Members
+    info = provider_info(name="members", connector=Members, min_sdk_version="0.1.0")
+    info["connector"] = "test_provider_runtime:WrongKindHolder.Connector"
+    with pytest.raises(AssertionError, match="batch 0 exceeds max_rows"):
+        testkit.run_sync(info, "members")
+    batch = next(Members(None).members(None))
+    size = runtime.header_bytes("testkit-source", SyncKind.MEMBERS, None, batch)
+    limits = replace(testkit.DEFAULT_LIMITS, max_rows=257, max_bytes=size)
+    testkit.run_sync(info, "members", limits=limits)
+    with pytest.raises(AssertionError, match="batch 0 header exceeds max_bytes"):
+        testkit.run_sync(info, "members", limits=replace(limits, max_bytes=size - 1))
+
+
+def test_a_final_part_is_measured_as_final() -> None:
+    # The last root fits a part alone only as the final part: `"last": true`
+    # (and `"complete": true`) encodes shorter than the `false` of an earlier part.
+    roots = ["a" * 40, "b" * 300]
+    for complete in (True, False):
+        final = ListingBatch(
+            listing_id="0" * 32,
+            part=1,
+            last=True,
+            complete=complete,
+            root_ids=roots[1:],
+            cursor="0" * 32 + ":1",
+        )
+        exact = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, "0" * 32 + ":0", final)
+        parts = list(_connector(256, exact).listing_batches(None, roots, lambda c=complete: c))
+        assert [part.root_ids for part in parts] == [roots[:1], roots[1:]]
+        assert [(part.last, part.complete) for part in parts] == [(False, False), (True, complete)]
+        with pytest.raises(ContractViolation, match="max_bytes"):
+            list(_connector(256, exact - 1).listing_batches(None, roots, lambda c=complete: c))
+
+
+def _parts(connector, entries, make, cursor=None):
+    """`split_batches` of `entries`: the batches, or "refused"."""
+    try:
+        return list(connector.split_batches(SyncKind.RECONCILE, cursor, entries, make))
+    except ContractViolation:
+        return "refused"
+
+
+def _greedy(entries, make, limit, width, cursor=None):
+    """The reference: each part takes every entry that fits it, measured with
+    `last` exactly when the candidate ends the entries."""
+
+    def size(batch):
+        return runtime.header_bytes("testkit-source", SyncKind.RECONCILE, cursor, batch)
+
+    parts, start, part = [], 0, 0
+    while True:
+        end = start
+        while end < len(entries) and end - start < width:
+            if size(make(entries[start : end + 1], part, end + 1 == len(entries))) > limit:
+                break
+            end += 1
+        if end == start and start < len(entries):
+            return "refused"
+        batch = make(entries[start:end], part, end == len(entries))
+        if size(batch) > limit:
+            return "refused"
+        parts.append(batch)
+        if end == len(entries):
+            return parts
+        cursor, start, part = batch.cursor, end, part + 1
+
+
+def _make(tail: int, complete: bool, listing_id: str = "L"):
+    """Listing parts whose final cursor is `tail` bytes longer."""
+
+    def make(ids, part, last):
+        return ListingBatch(
+            listing_id=listing_id,
+            part=part,
+            last=last,
+            complete=last and complete,
+            root_ids=list(ids),
+            cursor=f"{listing_id}:{part}" + "f" * (tail if last else 0),
+        )
+
+    return make
+
+
+def test_a_longer_final_cursor_cuts_the_final_part() -> None:
+    # Both roots fit one part with an intermediate cursor, not with the final one.
+    roots, make = ["a" * 300, "b" * 300], _make(200, True)
+    limit = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, None, make(roots, 0, False))
+    parts = _parts(_connector(256, limit), iter(roots), make)
+    assert [part.root_ids for part in parts] == [roots[:1], roots[1:]]
+    assert [part.last for part in parts] == [False, True]
+
+
+def test_a_full_part_is_yielded_before_the_next_entry_is_read() -> None:
+    def roots():
+        yield from (f"r{index}" for index in range(257))
+        raise RuntimeError("the next page failed")
+
+    yielded = []
+    with pytest.raises(RuntimeError):
+        for batch in _connector(256).listing_batches(None, roots(), lambda: True):
+            yielded.append(batch)
+    assert [len(batch.root_ids) for batch in yielded] == [256]
+    assert not yielded[0].last and not yielded[0].complete
+
+
+ALPHABET = ["a", "z", '"', "\\", "\u00e9", "\u4e2d", "\U0001f600"]
+
+
+def check_greedy_reference(cases: int, seed: int = 598) -> None:
+    """Random entries, widths, limits, final cursors and listing outcomes: the
+    splitter cuts exactly as the greedy reference, and a listing calls
+    `complete` once, after its roots end."""
+    import random
+
+    rng = random.Random(seed)
+    for _ in range(cases):
+        roots = [
+            "".join(rng.choice(ALPHABET) for _ in range(rng.randint(1, 40)))
+            for _ in range(rng.randint(0, 12))
+        ]
+        width, tail, complete = rng.randint(1, 5), rng.choice([0, 0, 3, 60]), rng.random() < 0.5
+        make = _make(tail, complete)
+        base = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, None, make([], 0, True))
+        limit = base + rng.randint(0, 400)
+        expected = _greedy(roots, make, limit, width)
+        assert _parts(_connector(width, limit), iter(roots), make) == expected, (roots, limit)
+        if tail:
+            continue
+        # `listing_batches` names its listing with 32 hex digits.
+        expected = _greedy(roots, _make(0, complete, "0" * 32), limit, width)
+        calls = []
+        walked = iter(roots)
+
+        def completed(walked=walked, calls=calls, complete=complete):
+            assert next(walked, None) is None, "complete before the roots end"
+            calls.append(True)
+            return complete
+
+        def counted(walked=walked):
+            yield from walked
+
+        try:
+            parts = list(_connector(width, limit).listing_batches(None, counted(), completed))
+        except ContractViolation:
+            parts = "refused"
+        if expected == "refused":
+            assert parts == "refused"
+            continue
+        assert [part.root_ids for part in parts] == [part.root_ids for part in expected]
+        assert [part.complete for part in parts] == [part.complete for part in expected]
+        assert len(calls) == 1
+
+
+def test_parts_are_the_greedy_reference() -> None:
+    check_greedy_reference(3000)
+
+
+def test_an_entry_too_large_alone_fails_the_listing_incomplete() -> None:
+    roots = ["a", "b" * 300, "c"]
+    yielded = []
+    with pytest.raises(ContractViolation, match="max_bytes"):
+        for batch in _connector(256, 400).listing_batches(None, iter(roots), lambda: True):
+            yielded.append(batch)
+    assert [batch.root_ids for batch in yielded] == [["a"]]
+    assert not any(batch.complete or batch.last for batch in yielded)
+
+
 def test_a_listing_longer_than_the_contract_allows_in_one_part_is_split(tmp_path) -> None:
     for index in range(MAX_READERS + 1):
         (tmp_path / f"f{index}.txt").write_text("x")
+    # Rows alone would allow one part; the contract caps a part at MAX_READERS IDs.
     result = testkit.run_sync(
-        "local-files", "reconcile", scope={"paths": [str(tmp_path)]}, readers=("grp:a",)
+        "local-files",
+        "reconcile",
+        scope={"paths": [str(tmp_path)]},
+        readers=("grp:a",),
+        limits=replace(testkit.DEFAULT_LIMITS, max_rows=MAX_READERS + 1),
     )
     parts = [document["body"]["root_ids"] for document in result.documents]
-    assert len(parts) > 1 and max(map(len, parts)) <= MAX_READERS
-    assert sum(map(len, parts)) == MAX_READERS + 1
+    assert list(map(len, parts)) == [MAX_READERS, 1]

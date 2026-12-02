@@ -1,6 +1,7 @@
 """`permissions = "sync"`: the mapping, the permission stream and
 the membership snapshot (block B)."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,6 @@ from conftest import ALICE, BOB, SETTINGS, Index, pptx
 from fake_drive import ADMIN, FOLDER, SLIDES, FakeDrive
 
 from fyrr_connectors import EmailVerification, SourceGroup, SourceUser, testkit
-from fyrr_connectors.google_drive import connector
 from fyrr_connectors.google_drive.client import ApiError
 from fyrr_connectors.google_drive.permissions import principals, reader, readers, revision
 
@@ -327,7 +327,7 @@ def test_only_active_directory_users_are_read(drive: FakeDrive, index: Index) ->
 
 
 def test_the_membership_snapshot_holds_users_groups_and_domains(
-    drive: FakeDrive, index: Index, monkeypatch: pytest.MonkeyPatch
+    drive: FakeDrive, index: Index
 ) -> None:
     drive.user("dana@example.com", suspended=True)
     drive.user("frank@other.example")
@@ -339,7 +339,7 @@ def test_the_membership_snapshot_holds_users_groups_and_domains(
     )
     drive.group("leads@example.com", (BOB, "USER"))
     drive.group("all@example.com", ("", "CUSTOMER"))
-    monkeypatch.setattr(connector, "MEMBER_ROWS", 3)
+    index.limits = {**index.limits, "max_rows": 3}
     parts = list(index.run("members", "sync"))
     assert [part.last for part in parts] == [False, False, True]
     assert len({part.snapshot_id for part in parts}) == 1 and [p.part for p in parts] == [0, 1, 2]
@@ -382,3 +382,51 @@ def test_principals_are_plain_values() -> None:
         SourceGroup(id="g@example.com", members=[]),
         SourceGroup(id="domain:example.com", members=["usr:a@example.com"]),
     ]
+
+
+# The writer takes 256 entries per batch: 255 users and their domain group fit
+# one part, one user more needs a second.
+@pytest.mark.parametrize(("people", "parts"), [(255, 1), (256, 2), (511, 2), (512, 3)])
+def test_member_snapshot_splits_at_the_writer_row_bound(
+    drive: FakeDrive, people: int, parts: int
+) -> None:
+    for number in range(people - 2):
+        drive.user(f"u{number:03}@example.com")
+    result = testkit.run_sync(
+        "google-drive",
+        "members",
+        settings=SETTINGS,
+        scope={},
+        permissions="sync",
+        limits=replace(testkit.DEFAULT_LIMITS, max_bytes=204_800),
+    )
+    bodies = [document["body"] for document in result.documents]
+    assert len(bodies) == parts
+    assert [body["part"] for body in bodies] == list(range(parts))
+    assert [body["last"] for body in bodies] == [False] * (parts - 1) + [True]
+    assert len({body["snapshot_id"] for body in bodies}) == 1
+    users = [user["id"] for body in bodies for user in body["users"]]
+    assert len(users) == len(set(users)) == people
+    assert [group["id"] for body in bodies for group in body["groups"]] == ["domain:example.com"]
+
+
+# The writer takes 256 entries per batch: 257 changed shared drives need two
+# parts of one read, each with the read's durable cursor.
+@pytest.mark.parametrize(("drives", "parts"), [(256, 1), (257, 2)])
+def test_shared_drive_grants_split_at_the_writer_row_bound(
+    drive: FakeDrive, drives: int, parts: int
+) -> None:
+    drive.page_size = 1000
+    for number in range(drives):
+        drive.drive(f"drive-{number:03}", f"Drive {number}", [ALICE])
+    result = testkit.run_sync(
+        "google-drive", "permissions", settings=SETTINGS, scope={}, permissions="sync"
+    )
+    grants = [document["body"]["container_grants"] for document in result.documents]
+    assert [len(part) for part in grants if part] == [256, drives - 256][:parts]
+    ids = [grant["container_id"] for part in grants for grant in part]
+    assert len(ids) == len(set(ids)) == drives
+    ends = {
+        doc["cursor"]["end"] for doc, part in zip(result.documents, grants, strict=True) if part
+    }
+    assert len(ends) == 1

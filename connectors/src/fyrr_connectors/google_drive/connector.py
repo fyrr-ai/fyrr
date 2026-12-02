@@ -16,7 +16,6 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from functools import partial, wraps
-from itertools import chain, islice
 from typing import Any
 from urllib.parse import quote
 
@@ -31,6 +30,7 @@ from ..connector import (
     PrincipalBatch,
     SourceGroup,
     SourceUser,
+    SyncKind,
 )
 from .bounds import Budget
 from .client import DIRECTORY, ApiError, Client
@@ -56,8 +56,6 @@ EXPORT_FORMAT = 2
 EXPORT_WORKERS = 8
 #: The worker's revision lookup takes at most this many documents.
 LOOKUP_ROWS = 256
-#: Principals per part of a membership snapshot.
-MEMBER_ROWS = 500
 #: A My Drive file's own resource carries its permissions for who may share
 #: it; other users and shared-drive files need a list call.
 PERMISSION_FILE_FIELDS = (
@@ -393,7 +391,7 @@ class GoogleDrive(Connector[Settings, Scope]):
                     settled = True
                     break
 
-        yield from self.listing_batches(roots(), lambda: settled)
+        yield from self.listing_batches(cursor, roots(), lambda: settled)
 
     def _listed_permissions(
         self, subject: str, file_id: str, **params: Any
@@ -477,16 +475,20 @@ class GoogleDrive(Connector[Settings, Scope]):
 
         def flush() -> PermissionBatch:
             nonlocal sent
-            batch = PermissionBatch(
-                documents=list(pending.values()), container_grants=list(grants), cursor=durable
-            )
+            batch = PermissionBatch(documents=list(pending.values()), cursor=durable)
             pending.clear()
-            grants.clear()
             sent = durable
             return batch
 
         if grants:
-            yield flush()
+            # Every part repeats the durable cursor: the writer holds a read whole.
+            yield from self.split_batches(
+                SyncKind.PERMISSIONS,
+                cursor,
+                grants,
+                lambda rows, part, last: PermissionBatch(container_grants=rows, cursor=durable),
+            )
+            sent = durable
         for feed in feeds:
             for files, step in pages(
                 self._client, feed, state, self._mime_types, PERMISSION_FILE_FIELDS
@@ -542,17 +544,18 @@ class GoogleDrive(Connector[Settings, Scope]):
             )
         }
         users, found = principals(self._directory_users(), groups)
-        total = len(users) + len(found)
-        entries = iter(chain(users, found))
         snapshot_id = hashlib.sha256(f"{cursor}:{time.time_ns()}".encode()).hexdigest()
         # A failed Directory read raised above: no part exists, nothing is applied.
-        for part, start in enumerate(range(0, max(total, 1), MEMBER_ROWS)):
-            page = list(islice(entries, MEMBER_ROWS))
-            yield PrincipalBatch(
+        yield from self.split_batches(
+            SyncKind.MEMBERS,
+            cursor,
+            [*users, *found],
+            lambda entries, part, last: PrincipalBatch(
                 snapshot_id=snapshot_id,
                 part=part,
-                last=start + MEMBER_ROWS >= total,
-                users=[entry for entry in page if isinstance(entry, SourceUser)],
-                groups=[entry for entry in page if isinstance(entry, SourceGroup)],
+                last=last,
+                users=[entry for entry in entries if isinstance(entry, SourceUser)],
+                groups=[entry for entry in entries if isinstance(entry, SourceGroup)],
                 cursor=f"{snapshot_id}:{part}",
-            )
+            ),
+        )

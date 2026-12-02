@@ -156,4 +156,4 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
             yield batch()
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
-        yield from self.listing_batches((root for root, _ in self._files()), lambda: True)
+        yield from self.listing_batches(cursor, (root for root, _ in self._files()), lambda: True)

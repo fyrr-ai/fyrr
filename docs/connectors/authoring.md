@@ -118,7 +118,7 @@ state. The provider metadata lists the kinds the class overrides.
 | Method | Yields | Required |
 | --- | --- | --- |
 | `content(cursor)` | `ContentBatch(changes, cursor)` with an Arrow batch from `document_changes([...])` | yes |
-| `listing(cursor)` | `ListingBatch(listing_id, part, last, complete, root_ids, cursor)`: a full-ID listing in parts; `complete=True` only on the last part and only if every document in scope was seen. fyrr derives deletes from a complete listing and never from an incomplete one. Of those that wait for a commit only the newest deletes. `self.listing_batches(root_ids, lambda: complete)` cuts the IDs into parts of `limits.max_rows` under one listing ID. The parts of a listing are consecutive from 0 and all read against one publication: a listing that fyrr refuses is read again whole, with `cursor` `None`. The whole listing of a connector that resumes from its cursor should fit into one `--timeout` too. | yes for reconcile |
+| `listing(cursor)` | `ListingBatch(listing_id, part, last, complete, root_ids, cursor)`: a full-ID listing in parts; `complete=True` only on the last part and only if every document in scope was seen. fyrr derives deletes from a complete listing and never from an incomplete one. Of those that wait for a commit only the newest deletes. `self.listing_batches(cursor, root_ids, lambda: complete)` cuts the IDs into parts within `limits.max_rows` IDs and `limits.max_bytes` under one listing ID. The parts of a listing are consecutive from 0 and all read against one publication: a listing that fyrr refuses is read again whole, with `cursor` `None`. The whole listing of a connector that resumes from its cursor should fit into one `--timeout` too. | yes for reconcile |
 | `permissions(cursor)` | `PermissionBatch(documents, container_grants, cursor)`: `DocumentPermission(root_id, permission_revision, readers, containers)` and `ContainerGrant(container_id, container_kind, permission_revision, readers)` | for `sync` connections |
 | `members(cursor)` | `PrincipalBatch(snapshot_id, part, last, users, groups, cursor)`: a full snapshot of `SourceUser(id, active, email, email_verification)` and `SourceGroup(id, members)` | for `sync` connections |
 
@@ -253,8 +253,13 @@ when a pass completed; a changed scope must restart from `None`.
 
 ## Limits and failures
 
-`context.limits.max_rows` is 256. Use the supplied limit for every
-content batch.
+`context.limits.max_rows` is 256. Use the supplied limits for every
+batch: a content batch holds at most `max_rows` rows, any other batch at most
+`max_rows` entries (documents and container grants, users and groups, or root
+IDs), and fyrr refuses a batch whose JSON header, as the host sends it, is over
+`max_bytes`. `self.split_batches(kind, cursor, entries, make)` cuts a
+permission read, a member snapshot or a listing into such batches; the test
+kit checks both bounds.
 
 Providers run in a Python host process with a time limit, a memory limit
 and no stdin, stdout or stderr. Raise

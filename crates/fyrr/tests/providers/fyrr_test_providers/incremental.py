@@ -221,6 +221,10 @@ class Incremental(Connector):
         data = self.data()
         if "record_revisions" in data:
             self.record_revisions(data)
+        if "split_listing" in data:
+            # The roots of one listing, cut into parts by the SDK.
+            yield from self.listing_batches(cursor, data["split_listing"], lambda: True)
+            return
         # A source that resumes from its cursor, the part it yielded last.
         resumed = data.get("resume") and (cursor or "").startswith(f"{data['epoch']}-")
         start = int(cursor.rsplit("-", 1)[1]) + 1 if resumed else 0
