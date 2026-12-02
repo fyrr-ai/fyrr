@@ -4077,12 +4077,13 @@ async fn identity_write_api_records_the_index_files_that_storage_lists_on_storag
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A patch by filter of many documents reads their stored rows a page of
-/// documents at a time, not with a scan of its own for each: fewer storage reads
-/// than documents, and each document patched once.
+/// A patch of many documents reads their stored rows a page of documents at a
+/// time, not with a scan of its own for each: fewer storage reads than
+/// documents, and each document has its own values and readers afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_patches_many_documents_in_pages_on_storage() {
+    use arrow_array::{Array, cast::AsArray};
     let n = 300;
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
@@ -4100,17 +4101,50 @@ async fn identity_write_api_patches_many_documents_in_pages_on_storage() {
         json!({"settings": {"attributes": {"team": "string", "price": "float"}}, "upserts": rows});
     assert_eq!(writer.post(ADMIN_KEY, "dense-fixture", &body).await.0, 200);
     let reads = || {
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let text = std::fs::read_to_string(&log).unwrap();
         text.lines()
             .filter(|line| line.contains("\"method\":\"GET\""))
             .count()
     };
     let before = reads();
-    let patch = json!({"patch_where": {"filter": {"field": "team", "op": "eq", "value": "t1"}, "set": {"price": 9.5}}});
-    let (status, answer) = writer.post(ADMIN_KEY, "dense-fixture", &patch).await;
+    assert!(before > 0, "the diagnostics log holds no read");
+    // Each document its own price; two of them their own readers.
+    let patches: Vec<Value> = (0..n)
+        .map(|i| match i {
+            7 => json!({"id": "d7", "price": 7.5, "readers": ["usr:seven"]}),
+            8 => json!({"id": "d8", "price": 8.5, "readers": ["usr:eight"]}),
+            _ => json!({"id": format!("d{i}"), "price": i as f64 + 0.5}),
+        })
+        .collect();
+    let (status, answer) = writer
+        .post(ADMIN_KEY, "dense-fixture", &json!({"patches": patches}))
+        .await;
     assert_eq!(status, 200, "{answer}");
     let gets = reads() - before;
     assert!(gets < n, "the patch of {n} documents made {gets} GETs");
-    assert_eq!(stored(&config, "price = 9.5").await.num_rows(), n);
-    assert_eq!(stored(&config, "price = 1.0").await.num_rows(), 0);
+    let stored = stored(&config, "price >= 0").await;
+    assert_eq!(stored.num_rows(), n);
+    let ids = stored.column_by_name("root_id").unwrap().as_string::<i32>();
+    let prices = stored
+        .column_by_name("price")
+        .unwrap()
+        .as_primitive::<arrow_array::types::Float64Type>();
+    let readers = stored.column_by_name("readers").unwrap().as_list::<i32>();
+    let mut of = std::collections::BTreeMap::new();
+    for row in 0..stored.num_rows() {
+        let id = ids.value(row).to_owned();
+        let at: usize = id[1..].parse().unwrap();
+        assert_eq!(prices.value(row), at as f64 + 0.5, "{id}");
+        let tokens = readers.value(row);
+        let tokens = tokens.as_string::<i32>();
+        let tokens: Vec<String> = (0..tokens.len())
+            .map(|t| tokens.value(t).to_owned())
+            .collect();
+        of.insert(at, tokens);
+    }
+    assert_eq!(of[&0], of[&9], "the readers of documents not patched");
+    assert!(
+        of[&7] != of[&0] && of[&8] != of[&0] && of[&7] != of[&8],
+        "{of:?}"
+    );
 }

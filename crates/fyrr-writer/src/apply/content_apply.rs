@@ -89,7 +89,7 @@ pub async fn content(
             .collect(),
         next: 0,
         page: BTreeMap::new(),
-        empty: None,
+        schema: None,
     };
     for document in documents.iter() {
         let old = previous.get(&document.root_id);
@@ -199,7 +199,7 @@ pub async fn content(
                     containers: Vec::new(),
                 });
             }
-            let stored = patched.rows(&document.root_id).await?;
+            let stored = patched.rows(config, held, &document.root_id).await?;
             match hold_rows(config, &mut held, &stored) {
                 Ok(()) => {}
                 // A patch holds whole rows of what is stored, a size its request
@@ -485,65 +485,129 @@ async fn matching(
 /// are read a page of roots at a time.
 const PATCH_PAGE: usize = 32;
 
+/// The stored rows of a root of the page held.
+enum Held {
+    /// Read with the page.
+    Read(Vec<RecordBatch>),
+    /// The page had more rows than the envelope can still hold: each of its roots
+    /// is read alone.
+    Alone,
+}
+
 /// The stored rows of the roots that patches read: one scan reads those of a page
-/// of [`PATCH_PAGE`] roots, held until the next page is read.
+/// of [`PATCH_PAGE`] roots, in steps, unless they are more than the envelope can
+/// still hold.
 struct Patched<'a> {
     dataset: &'a Dataset,
     source: &'a str,
     roots: Vec<String>,
     /// Where the page after the one held starts.
     next: usize,
-    /// The rows of each root of the page held, its roots without rows absent.
-    page: BTreeMap<String, Option<RecordBatch>>,
-    /// No rows, with the schema of the stored rows.
-    empty: Option<RecordBatch>,
+    /// The roots of the page held that were not taken yet.
+    page: BTreeMap<String, Held>,
+    schema: Option<arrow_schema::SchemaRef>,
 }
 
 impl Patched<'_> {
-    /// The stored rows of `root`, the content rows without its tombstone.
-    async fn rows(&mut self, root: &str) -> Result<RecordBatch> {
+    /// The stored rows of `root`, the content rows without its tombstone, while
+    /// `held` is held.
+    async fn rows(&mut self, config: &Config, held: (u64, u64), root: &str) -> Result<RecordBatch> {
         if !self.page.contains_key(root) {
             let at = (self.roots[self.next..].iter().position(|r| r == root))
                 .map(|at| at + self.next)
                 .or_else(|| self.roots.iter().position(|r| r == root))
                 .ok_or(WriterError::ChangedRowsInvalid)?;
             let end = (at + PATCH_PAGE).min(self.roots.len());
-            let roots = &self.roots[at..end];
-            let stored = self
+            let roots = self.roots[at..end].to_vec();
+            self.page = self.read(config, held, &roots).await?;
+            self.next = end;
+        }
+        let schema = self.schema.clone().ok_or(WriterError::ChangedRowsInvalid)?;
+        match self.page.remove(root) {
+            Some(Held::Read(batches)) => arrow_select::concat::concat_batches(&schema, &batches)
+                .map_err(|_| WriterError::ChangedRowsInvalid),
+            Some(Held::Alone) => self
                 .dataset
                 .scan()
-                .filter(&rows_filter(self.source, roots))
+                .filter(&rows_filter(self.source, &[root.to_owned()]))
                 .map_err(|_| WriterError::ChangedRowsInvalid)?
                 .try_into_batch()
                 .await
-                .map_err(|_| WriterError::ChangedRowScanFailed)?;
+                .map_err(|_| WriterError::ChangedRowScanFailed),
+            None => Err(WriterError::ChangedRowsInvalid),
+        }
+    }
+
+    /// The rows of `roots`, split by root as they are read, or each root to be
+    /// read alone once they are more than what the envelope can hold beside `held`.
+    async fn read(
+        &mut self,
+        config: &Config,
+        held: (u64, u64),
+        roots: &[String],
+    ) -> Result<BTreeMap<String, Held>> {
+        let mut scan = self.dataset.scan();
+        scan.filter(&rows_filter(self.source, roots))
+            .map_err(|_| WriterError::ChangedRowsInvalid)?;
+        self.schema = Some(
+            scan.schema()
+                .await
+                .map_err(|_| WriterError::ChangedRowsInvalid)?,
+        );
+        let mut stream = in_steps(&mut scan)
+            .try_into_stream()
+            .await
+            .map_err(|_| WriterError::ChangedRowScanFailed)?;
+        let room = (
+            fyrr_reader::storage::group_max_rows().saturating_sub(held.0),
+            config
+                .writer
+                .commit
+                .group_max_bytes
+                .as_u64()
+                .saturating_sub(held.1),
+        );
+        let mut read = (0u64, 0u64);
+        let mut page: BTreeMap<String, Vec<RecordBatch>> = roots
+            .iter()
+            .map(|root| (root.clone(), Vec::new()))
+            .collect();
+        while let Some(batch) = stream
+            .try_next()
+            .await
+            .map_err(|_| WriterError::ChangedRowScanFailed)?
+        {
+            let (count, bytes) = row_size(std::slice::from_ref(&batch))?;
+            read = (read.0.saturating_add(count), read.1.saturating_add(bytes));
+            if read.0 > room.0 || read.1 > room.1 {
+                return Ok(roots
+                    .iter()
+                    .map(|root| (root.clone(), Held::Alone))
+                    .collect());
+            }
             let mut of_root: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
-            let ids = strings(&stored, "root_id")?;
-            for row in 0..stored.num_rows() {
+            let ids = strings(&batch, "root_id")?;
+            for row in 0..batch.num_rows() {
                 of_root
                     .entry(ids.value(row))
                     .or_default()
                     .push(u32::try_from(row).map_err(|_| WriterError::ChangedRowsInvalid)?);
             }
-            let mut page: BTreeMap<String, Option<RecordBatch>> =
-                roots.iter().map(|root| (root.clone(), None)).collect();
             for (root, rows) in of_root {
                 let rows = arrow_select::take::take_record_batch(
-                    &stored,
+                    &batch,
                     &arrow_array::UInt32Array::from(rows),
                 )
                 .map_err(|_| WriterError::ChangedRowsInvalid)?;
-                page.insert(root.to_owned(), Some(rows));
+                page.get_mut(root)
+                    .ok_or(WriterError::ChangedRowsInvalid)?
+                    .push(rows);
             }
-            self.empty = Some(stored.slice(0, 0));
-            self.page = page;
-            self.next = end;
         }
-        match (self.page.get(root), &self.empty) {
-            (Some(Some(rows)), _) => Ok(rows.clone()),
-            (Some(None), Some(empty)) => Ok(empty.clone()),
-            _ => Err(WriterError::ChangedRowsInvalid),
-        }
+        Ok(page
+            .into_iter()
+            .map(|(root, batches)| (root, Held::Read(batches)))
+            .collect())
     }
 }
 

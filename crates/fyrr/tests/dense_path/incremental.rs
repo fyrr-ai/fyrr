@@ -8646,12 +8646,14 @@ async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on
 
 /// A permissions envelope for many roots reads their rows a page of roots at a
 /// time, not with a scan of its own for each: its commit makes fewer storage
-/// reads than roots, and every root is published with its new readers.
+/// reads than roots. Every record gets its own root's readers, those of a root
+/// of more records than one step of a scan reads too, and a reader taken away
+/// leaves every record of that root.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_storage() {
     use arrow_array::cast::AsArray;
-    let n = 300;
+    let (n, records) = (300, 129);
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let ids: Vec<usize> = (0..n).collect();
@@ -8660,19 +8662,52 @@ async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_stora
             .map(|chunk| chunk.iter().map(|i| document(*i)).collect())
             .collect()
     };
+    let vector =
+        |i: usize| -> Vec<f32> { (0..1024).map(|d| ((i * 1024 + d) as f32).sin()).collect() };
     let content = batches(&|i| {
-        let vector: Vec<f32> = (0..1024).map(|d| ((i * 1024 + d) as f32).sin()).collect();
-        json!({"id": format!("p{i}"), "revision": "r1", "texts": [format!("document {i}")],
-               "vectors": [vector]})
+        // p0 holds `records` records, one a section; the rest one each.
+        let sections = if i == 0 { records } else { 1 };
+        let texts: Vec<String> = (0..sections)
+            .map(|s| format!("document {i} section {s}"))
+            .collect();
+        let vectors: Vec<Vec<f32>> = (0..sections).map(|s| vector(i * records + s)).collect();
+        json!({"id": format!("p{i}"), "revision": "r1", "texts": texts, "vectors": vectors,
+               "section_readers": vec![Value::Null; sections]})
     });
     input(&root, json!({"epoch":2,"content":content}));
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     publish(&commit);
-    let permissions = batches(
-        &|i| json!({"id": format!("p{i}"), "revision": "p3", "readers": ["grp:group", "usr:extra"]}),
-    );
-    input(&root, json!({"epoch":3,"permissions":permissions}));
-    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    let grant = |epoch: u64, readers: &dyn Fn(usize) -> Value| {
+        let permissions = batches(
+            &|i| json!({"id": format!("p{i}"), "revision": format!("p{epoch}"), "readers": readers(i)}),
+        );
+        input(&root, json!({"epoch":epoch,"permissions":permissions}));
+        worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    };
+    // The readers of every record of each `p` root, by root.
+    let readers_of = async || {
+        let rows = rows(&commit).await;
+        let roots = rows.column_by_name("root_id").unwrap().as_string::<i32>();
+        let readers = rows.column_by_name("readers").unwrap().as_list::<i32>();
+        let mut of: std::collections::BTreeMap<String, Vec<std::collections::BTreeSet<String>>> =
+            Default::default();
+        for row in 0..rows.num_rows() {
+            let root = roots.value(row);
+            if root.starts_with('p') {
+                let tokens = readers.value(row);
+                let tokens = tokens.as_string::<i32>();
+                let tokens = (0..tokens.len())
+                    .map(|t| tokens.value(t).to_owned())
+                    .collect();
+                of.entry(root.to_owned()).or_default().push(tokens);
+            }
+        }
+        of
+    };
+    grant(3, &|i| match i {
+        1 => json!(["grp:group", "usr:other"]),
+        _ => json!(["grp:group", "usr:extra"]),
+    });
     let log = root.join("objects.jsonl");
     let output = super::coordination::host_command(&commit)
         .args(["writer", "commit"])
@@ -8685,19 +8720,40 @@ async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_stora
         .lines()
         .filter(|line| line.contains("\"method\":\"GET\""))
         .count();
+    assert!(gets > 0, "the diagnostics log holds no read");
     assert!(
         gets < n,
         "the commit of {n} roots' permissions made {gets} GETs"
     );
-    let rows = rows(&commit).await;
-    let roots = rows.column_by_name("root_id").unwrap().as_string::<i32>();
-    let readers = rows.column_by_name("readers").unwrap().as_list::<i32>();
-    let mut extended = std::collections::BTreeSet::new();
-    for row in 0..rows.num_rows() {
-        let root = roots.value(row);
-        if root.starts_with('p') && readers.value(row).len() == 2 {
-            extended.insert(root.to_owned());
-        }
+    let of = readers_of().await;
+    assert_eq!(of.len(), n);
+    let (extra, other) = (of["p2"][0].clone(), of["p1"][0].clone());
+    assert_eq!((extra.len(), other.len()), (2, 2));
+    assert_ne!(extra, other);
+    assert_eq!(of["p0"].len(), records);
+    for (root, records) in &of {
+        let expected = if root == "p1" { &other } else { &extra };
+        assert!(
+            records.iter().all(|tokens| tokens == expected),
+            "{root}: {records:?}"
+        );
     }
-    assert_eq!(extended.len(), n, "every root has both readers");
+    // p0 loses a reader; the rest keep theirs.
+    grant(4, &|i| match i {
+        0 => json!(["grp:group"]),
+        1 => json!(["grp:group", "usr:other"]),
+        _ => json!(["grp:group", "usr:extra"]),
+    });
+    publish(&commit);
+    let of = readers_of().await;
+    let narrowed = &of["p0"];
+    assert_eq!(narrowed.len(), records);
+    assert!(
+        narrowed
+            .iter()
+            .all(|tokens| tokens.len() == 1 && tokens.is_subset(&extra) && *tokens == narrowed[0]),
+        "{narrowed:?}"
+    );
+    assert!(of["p1"].iter().all(|tokens| *tokens == other));
+    assert!(of["p2"].iter().all(|tokens| *tokens == extra));
 }

@@ -451,12 +451,12 @@ pub async fn permissions(
             },
             containers: document.containers.clone(),
         };
-        state.permission = Some(permission.clone());
+        state.permission = Some(permission);
         changed.push(keys_filter(
             &envelope.source_id,
             std::slice::from_ref(&document.root_id),
         ));
-        writes.push((document.root_id.clone(), state, permission));
+        writes.push((document.root_id.clone(), state));
     }
     // The rows of the changed roots, a page of roots at a time.
     for page in writes.chunks(256) {
@@ -481,7 +481,11 @@ pub async fn permissions(
             for row in 0..rows.num_rows() {
                 let root = strings(&rows, "root_id")?.value(row);
                 for &at in of_root.get(root).ok_or(WriterError::ChangedRowsInvalid)? {
-                    let (_, state, permission) = &page[at];
+                    let (_, state) = &page[at];
+                    let permission = state
+                        .permission
+                        .as_ref()
+                        .ok_or(WriterError::ChangedRowsInvalid)?;
                     found[at] = true;
                     let tokens = if strings(&rows, "source_id")?.value(row)
                         == state_source(&envelope.source_id)
@@ -496,7 +500,7 @@ pub async fn permissions(
                 }
             }
         }
-        for ((root, state, _), found) in page.iter().zip(found) {
+        for ((root, state), found) in page.iter().zip(found) {
             if !found {
                 let marker = marker_row(
                     config.embedding.dimensions,
