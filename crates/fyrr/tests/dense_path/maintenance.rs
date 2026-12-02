@@ -1576,6 +1576,87 @@ async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A writer of 32-row partitions whose maintenance runs when a test asks for it.
+async fn sparse_writer() -> (PathBuf, FixtureRoot, super::write_api::Writer) {
+    use super::write_api::{Writer, configure};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap().replacen(
+        "[namespace]\n",
+        "[namespace]\ndense_partition_rows = 32\n",
+        1,
+    );
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    (config, root, writer)
+}
+
+/// Row `n` of a sparse writer, with an `image` or without.
+fn sparse_row(n: usize, image: bool) -> Value {
+    use super::write_api::vector;
+    let mut row =
+        json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024)});
+    if image {
+        row["image"] = json!(vector(n + 5000, 16));
+    }
+    row
+}
+
+/// The writes of 64 rows that each have an `image`, and of `then`, are
+/// answered, the namespace is maintained, and a query of the attribute finds
+/// row `found`.
+async fn sparse_writes(then: Value, found: usize) {
+    use super::write_api::{WRITE_KEY, run_when_free, vector};
+    let (config, root, writer) = sparse_writer().await;
+    let first = json!({
+        "settings": {"vectors": {"image": {"dimensions": 16}}},
+        "upserts": (0..64).map(|n| sparse_row(n, true)).collect::<Vec<_>>(),
+    });
+    for body in [first, then] {
+        let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    let (status, answer) = writer
+        .post(
+            WRITE_KEY,
+            "dense-fixture",
+            &json!({"upserts": [sparse_row(found, true)]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    run_when_free(&config, &["writer", "maintain"]).await;
+    drop(writer);
+    let mut client = tools::Mcp::open(&config);
+    let hits = tools::body(client.call(
+        "search",
+        json!({"vector": vector(found + 5000, 16), "vector_attribute": "image", "limit": 3, "output": "metadata"}),
+    ));
+    assert_eq!(hits["hits"][0]["root_id"], format!("r{found}"), "{hits}");
+    drop(client);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A write that deletes every row of the namespace, of which every row has an
+/// `image`, is answered, and so are the writes after it.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn a_write_that_deletes_every_row_of_a_vector_attribute_publishes_on_storage() {
+    let deletes: Vec<_> = (0..64).map(|n| format!("r{n}")).collect();
+    sparse_writes(json!({"deletes": deletes}), 70).await;
+}
+
+/// One write deletes the 64 rows of the model of an `image` index and adds 400
+/// rows, 2 with an `image`: fewer vectors than Lance's model for the rows has
+/// partitions. It is answered, and so are the writes after it.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn a_write_that_replaces_every_row_of_a_sparse_vector_attribute_publishes_on_storage() {
+    let deletes: Vec<_> = (0..64).map(|n| format!("r{n}")).collect();
+    let upserts: Vec<_> = (100..500).map(|n| sparse_row(n, n < 102)).collect();
+    sparse_writes(json!({"deletes": deletes, "upserts": upserts}), 600).await;
+}
+
 /// 66 writes of 10 rows leave 66 vector segments, more than `writer serve`
 /// lets an index keep before it maintains it. With `FYRR_TEST_STEP_ROWS = 15`
 /// (debug builds) no step can copy two of them into one: `writer maintain`

@@ -161,7 +161,8 @@ pub(crate) fn age(at: chrono::DateTime<Utc>) -> Option<std::time::Duration> {
 /// depend on how fast its host is. `FYRR_TEST_STEP_ROWS` fixes the rows a step encodes; with it,
 /// `FYRR_TEST_TEXT_ROW_BYTES` bytes of full-text files cost as much as a row.
 /// `FYRR_TEST_VECTOR_STEPS` ends a run's vector index steps after that many, so that a test can
-/// leave an index between two models.
+/// leave an index between two models. `FYRR_TEST_MODEL_PARTITIONS` is the most partitions a model
+/// grows to, as if training more did not fit a step.
 fn test_env<T: std::str::FromStr>(name: &str) -> Option<T> {
     if cfg!(debug_assertions) {
         std::env::var(name)
@@ -170,19 +171,6 @@ fn test_env<T: std::str::FromStr>(name: &str) -> Option<T> {
     } else {
         None
     }
-}
-
-/// Debug builds only: `FYRR_TEST_MODEL_PARTITIONS` is the most partitions a model grows to, as
-/// if training more did not fit a step, so that a test of a small namespace reaches that limit.
-fn test_model_partitions() -> Option<usize> {
-    #[cfg(debug_assertions)]
-    if let Some(partitions) = std::env::var("FYRR_TEST_MODEL_PARTITIONS")
-        .ok()
-        .and_then(|partitions| partitions.parse().ok())
-    {
-        return Some(partitions);
-    }
-    None
 }
 
 /// The most rows of which `work` (given for one row) fits `budget`, at least 1.
@@ -217,7 +205,7 @@ fn largest_model(config: &Config, dimensions: usize) -> usize {
     let fits = rows_within(step_budget(config), one) as f64;
     usize::try_from(rows_within(fits.sqrt(), 1.0))
         .unwrap_or(ceiling)
-        .min(test_model_partitions().unwrap_or(ceiling))
+        .min(test_env("FYRR_TEST_MODEL_PARTITIONS").unwrap_or(ceiling))
         .min(ceiling)
 }
 
@@ -2906,11 +2894,12 @@ async fn compaction_tasks(
     Ok(tasks)
 }
 
-/// Encodes every fragment of a vector index whose segments a compaction left answering for none
-/// against the model of the newest of them, one version each. Lance's append would train a new
-/// model instead, sized by the rows of the table: for a column that few rows hold, more
-/// partitions than it has vectors, which fails every later run.
-async fn encode_uncovered(
+/// Encodes every fragment of a vector index whose segments answer for none against the model of
+/// the newest of them, one version each. A compaction that rewrites, or a write that removes,
+/// every fragment an index answers for leaves it so (Lance's Update keeps one such segment).
+/// Lance's append would train a new model instead, sized by the rows of the table: for a column
+/// that few rows hold, more partitions than it has vectors, which fails every later attempt.
+pub(crate) async fn encode_uncovered(
     config: &Config,
     lease: &LeaseGuard,
     dataset: &mut Dataset,

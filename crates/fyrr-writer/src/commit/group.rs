@@ -835,6 +835,7 @@ async fn build_indexes(
     stage_timings: bool,
 ) -> Result<()> {
     if !first {
+        crate::maintenance::encode_uncovered(config, lease, dataset, lineage).await?;
         let before = dataset.version().version;
         native_step(
             lease,

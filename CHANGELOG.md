@@ -17,8 +17,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   ([#385](https://github.com/fyrr-ai/fyrr/issues/385)). A compaction that rewrote every
   fragment a vector index answered for let Lance train a new model sized by the rows: it
   reset a grown model, and for a column that few rows hold it asked for more partitions than
-  vectors, so every later `fyrr writer maintain` failed with `index_build_failed`. Such a
-  compaction now encodes the rows against the model the index has. See
+  vectors, so every later `fyrr writer maintain` failed with `index_build_failed`. A write
+  that removed every fragment such an index answered for, by deleting or replacing all its
+  rows, failed the same way, and the namespace published nothing more. Both now encode the
+  rows against the model the index has. See
   [`dense_partition_rows`](docs/tuning.md).
 
 - `fyrr writer maintain` and the maintenance of `fyrr writer serve` merge a full-text index
