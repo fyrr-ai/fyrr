@@ -23,12 +23,17 @@
 #                    compiling, for binaries built elsewhere from this commit
 #                    (for example in docker/Dockerfile's builder stage)
 # --no-images        skip the images (their row in manifest.txt is then n/e)
+#                    and the preflight's Docker checks (scripts/doctor --local,
+#                    which only warns about cargo-deny); compiling the binaries
+#                    on the host still requires the pinned mbx
 # --prebuilt-images  fail instead of compiling a second time for the images
 #
 # Output: DIR/fyrr-V/ with LICENSE and NOTICE, the full and reader-only
 # binaries, the SDK wheel, the generated schemas and MCP fixtures (with
 # LICENSE and NOTICE), the OpenAPI description (fyrr-openapi-V.json), the image
-# archives, manifest.txt and SHA256SUMS.
+# archives, manifest.txt and SHA256SUMS. The new directory is assembled and
+# verified beside the old one and replaces it only when complete, so a failed
+# rebuild leaves the previous bundle as it was.
 # Binaries and image archives carry the build host's platform (linux-x86_64
 # or linux-aarch64) in their names; scripts/release-combine joins the
 # directories of several platforms into one release.
@@ -74,15 +79,43 @@ case "$(uname -m)" in
   x86_64 | aarch64) PLATFORM="linux-$(uname -m)" ;;
   *) die "release artifacts are built on x86-64 and aarch64 only" ;;
 esac
-DIR="$OUT/fyrr-$VERSION"
+DESTINATION="$OUT/fyrr-$VERSION"
 LOGS="$ROOT/target/release-logs/$VERSION"
 
-rm -rf "$DIR"
-mkdir -p "$DIR"
 mkdir -p "$LOGS"
-log "assembling fyrr $VERSION in ${DIR#"$ROOT"/}"
+log "assembling fyrr $VERSION in ${DESTINATION#"$ROOT"/}"
 
-"$ROOT/scripts/doctor" >"$LOGS/doctor.log" 2>&1 || { tail -n 20 "$LOGS/doctor.log"; die "scripts/doctor failed"; }
+doctor=("$ROOT/scripts/doctor")
+((IMAGES)) || doctor+=(--local)
+"${doctor[@]}" >"$LOGS/doctor.log" 2>&1 || { tail -n 20 "$LOGS/doctor.log"; die "scripts/doctor failed"; }
+# doctor --local only warns about mbx, which the host compile needs.
+if [[ -z "$SUPPLIED" ]]; then
+  mbx_pin="$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' "$ROOT/mise.toml")"
+  [[ "$(mbx --version 2>/dev/null)" == "mbx $mbx_pin" ]] || die "compiling the binaries needs mr-boxington $mbx_pin; run: mise install"
+fi
+
+# Keep the previous bundle until the new one passes every check.
+# A failed first attempt also removes the output directories it created.
+created=""
+missing="$OUT"
+while [[ ! -e "$missing" ]]; do created="$missing"; missing="$(dirname -- "$missing")"; done
+mkdir -p -- "$OUT"
+STAGING="" BINARIES=""
+cleanup() {
+  local status=$? dir
+  # An interrupted swap puts the previous bundle back.
+  [[ -e "$DESTINATION" || ! -d "$STAGING/previous" ]] || mv -T -- "$STAGING/previous" "$DESTINATION"
+  for dir in "$STAGING" "$BINARIES"; do [[ -z "$dir" ]] || rm -rf -- "$dir"; done
+  dir="$OUT"
+  if ((status)) && [[ -n "$created" ]]; then
+    while rmdir -- "$dir" 2>/dev/null && [[ "$dir" != "$created" ]]; do dir="$(dirname -- "$dir")"; done
+  fi
+}
+trap cleanup EXIT
+STAGING="$(mktemp -d -- "$DESTINATION.tmp.XXXXXXXXXX")"
+BINARIES="$(mktemp -d "$ROOT/target/release-binaries.XXXXXX")"
+DIR="$STAGING/release"
+mkdir -- "$DIR"
 
 # Runtime facts come from the exported ELF, not the build host's libc version.
 binary_runtime() {
@@ -107,8 +140,6 @@ binary_runtime() {
 }
 
 # --- binaries (the shipping release profile) ------------------
-BINARIES="$(mktemp -d "$ROOT/target/release-binaries.XXXXXX")"
-trap 'rm -rf -- "$BINARIES"' EXIT
 if [[ -n "$SUPPLIED" ]]; then
   log "using the binaries in $SUPPLIED"
   for binary in fyrr fyrr-reader; do
@@ -201,5 +232,7 @@ fi
   done
 } >"$DIR/manifest.txt"
 (cd "$DIR" && sha256sum -- * >SHA256SUMS && sha256sum --check --quiet SHA256SUMS)
-log "done: ${DIR#"$ROOT"/} ($(grep -c . "$DIR/SHA256SUMS") files, SHA256SUMS verified); nothing was published"
-cat "$DIR/manifest.txt"
+[[ ! -e "$DESTINATION" ]] || mv -T -- "$DESTINATION" "$STAGING/previous"
+mv -T -- "$DIR" "$DESTINATION"
+log "done: ${DESTINATION#"$ROOT"/} ($(grep -c . "$DESTINATION/SHA256SUMS") files, SHA256SUMS verified); nothing was published"
+cat "$DESTINATION/manifest.txt"
