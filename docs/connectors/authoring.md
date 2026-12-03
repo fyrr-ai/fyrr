@@ -35,7 +35,7 @@ def provider_info():
     return _provider_info(
         name="markdown-dir",                 # must equal the entry point name
         connector=MarkdownConnector,
-        min_sdk_version="0.1.0",             # oldest SDK the provider works with
+        min_sdk_version="0.1.3",             # oldest SDK the provider works with
         connection_types=("fixed",),         # "sync" and/or "fixed"
         description="Markdown files in a local directory",
     )

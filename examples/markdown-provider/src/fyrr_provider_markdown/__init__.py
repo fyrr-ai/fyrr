@@ -14,7 +14,7 @@ def provider_info() -> dict[str, Any]:
     return _provider_info(
         name="markdown-dir",
         connector=MarkdownConnector,
-        min_sdk_version="0.1.0",
+        min_sdk_version="0.1.3",
         connection_types=("fixed",),
         description="Markdown files in a local directory (example provider)",
     )
