@@ -30,6 +30,9 @@ pub struct MirrorStore {
     sweep_runs: Arc<AtomicU64>,
     #[cfg(test)]
     room_probes: Arc<RoomProbes>,
+    /// Makes reading a checksum proof fail, for tests.
+    #[cfg(test)]
+    checksum_read_fails: Arc<AtomicBool>,
     directory: PathBuf,
     max_bytes: u64,
     /// A data file up to this size is downloaded whole on its first read.
@@ -484,6 +487,8 @@ impl MirrorStore {
             sweep_runs: Arc::default(),
             #[cfg(test)]
             room_probes: Arc::default(),
+            #[cfg(test)]
+            checksum_read_fails: Arc::default(),
             directory,
             max_bytes,
             whole_bytes: range::WHOLE_FILE_BYTES,
@@ -906,16 +911,23 @@ impl MirrorStore {
                 if meta.len() != 64 || Some(&CachedFile::of(&meta)) != checksum {
                     return Ok(false);
                 }
-                let mut text = String::new();
-                if proof.read_to_string(&mut text).is_err() {
-                    return Ok(false);
-                }
+                // A proof that cannot be read is an error, not a mismatch:
+                // only a computed digest that differs condemns the blob.
+                let mut text = Vec::new();
+                let read = proof.read_to_end(&mut text);
+                #[cfg(test)]
+                let read = if self.checksum_read_fails.load(Ordering::Relaxed) {
+                    Err(std::io::Error::other("injected read error"))
+                } else {
+                    read
+                };
+                read?;
                 text
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
-        if proof != crate::file_digest::sha256(&mut file)?
+        if proof != crate::file_digest::sha256(&mut file)?.as_bytes()
             || CachedFile::of(&file.metadata()?) != *fingerprint
             || Self::file_fingerprint(&path.with_extension("checksum"))?.as_ref() != checksum
         {
@@ -993,8 +1005,13 @@ impl MirrorStore {
             let Some(result) = receiver.borrow().clone() else {
                 unreachable!("the verification task has completed");
             };
-            if matches!(result, Ok(true)) {
-                crate::sync::lock(&self.verified).insert(path.to_owned(), fingerprint);
+            match &result {
+                Ok(true) => {
+                    crate::sync::lock(&self.verified).insert(path.to_owned(), fingerprint);
+                }
+                Ok(false) => {}
+                // An error is no verdict on the file: the next read verifies it again.
+                Err(_) => Verifications::forget(path),
             }
             return result.map_err(std::io::Error::other);
         }

@@ -1786,6 +1786,68 @@ async fn a_damaged_complete_file_on_a_tight_mirror_is_replaced() {
     assert!(restarted.verified_file(&f.blob).await.unwrap());
 }
 
+/// A pinned file read past a mirror without room for it has the size its
+/// manifest states, or the read fails: a body of another length is never
+/// served, nor is the file then sent past the mirror unchecked.
+#[tokio::test]
+async fn a_read_without_room_refuses_a_size_the_manifest_does_not_state() {
+    let directory = temporary_directory("room-size");
+    let mirror = bound_mirror(&directory, 150_000);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    source.put(&path, vec![7; 190_000].into()).await.unwrap();
+    let files = vec![fyrr_core::envelope::FileRef {
+        path: "data/f.lance".into(),
+        size_bytes: 200_000,
+    }];
+    let _lease = mirror.pin(&files).await.unwrap();
+    let store = mirror.wrap("s3$bucket", source);
+    for _ in 0..2 {
+        assert!(store.get(&path).await.is_err());
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A checksum proof that cannot be read fails the read and leaves the
+/// complete file in place; only a digest that differs replaces it.
+#[tokio::test]
+async fn a_checksum_read_error_keeps_the_file() {
+    let directory = temporary_directory("proof-read-error");
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let bytes: Vec<u8> = (0..5_000_u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    let files = vec![fyrr_core::envelope::FileRef {
+        path: "data/f.lance".into(),
+        size_bytes: 5_000,
+    }];
+    mirror.prewarm(source.clone(), &files).await.unwrap();
+    let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    let digest = std::fs::read(blob.with_extension("checksum")).unwrap();
+    // A new process: nothing is verified yet.
+    let restarted = bound_mirror(&directory, 1 << 20);
+    restarted.checksum_read_fails.store(true, Ordering::SeqCst);
+    let _lease = restarted.pin(&files).await.unwrap();
+    let store = restarted.wrap("s3$bucket", source);
+    assert!(store.get(&path).await.is_err());
+    assert_eq!(restarted.totals().requests, 0);
+    assert_eq!(std::fs::read(&blob).unwrap(), bytes, "the file stays");
+    assert_eq!(
+        std::fs::read(blob.with_extension("checksum")).unwrap(),
+        digest
+    );
+    restarted.checksum_read_fails.store(false, Ordering::SeqCst);
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        bytes
+    );
+    assert_eq!(restarted.totals().requests, 0, "served from the mirror");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// `prewarm_if_room` goes on past a file without room: the later files that
 /// fit are copied whole.
 #[tokio::test]

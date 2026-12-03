@@ -240,8 +240,8 @@ impl MirrorStore {
         if let Some(size) = expected {
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
             let evict = fill.is_none_or(|fill| fill.evict);
-            let room = if size > self.max_bytes {
-                Self::remember_oversized(&self.oversized, file.clone());
+            let oversized = size > self.max_bytes;
+            let room = if oversized {
                 false
             } else if evict {
                 // The complete file supersedes any pages of the same object;
@@ -257,7 +257,16 @@ impl MirrorStore {
                 }
                 drop(_host);
                 drop(_lock);
-                return self.pass_through(location, options, counters).await;
+                let result = self.pass_through(location, options, counters).await?;
+                // A pinned data file has the size its manifest states, as after
+                // a download; only then are its later reads sent past the mirror.
+                if result.meta.size != size {
+                    return Err(Self::failure());
+                }
+                if oversized {
+                    Self::remember_oversized(&self.oversized, file);
+                }
+                return Ok(result);
             }
             let output = std::fs::OpenOptions::new()
                 .write(true)
