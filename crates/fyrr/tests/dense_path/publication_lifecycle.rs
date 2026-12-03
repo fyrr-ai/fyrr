@@ -284,8 +284,8 @@ async fn serve_timer_disabled_committer_on_storage() {
     );
     worker_sync(&config, &["incremental", "--kind", "content"]);
     // Each completed head read and the body of each head write. Without sources
-    // or an admin listener, only the startup read, the head watch (once per
-    // coalescing period) and the committer touch the head.
+    // or an admin listener, only the committer touches the head: no head watch
+    // runs for workers the service does not have.
     let (sender, events) = mpsc::channel::<(Instant, Option<Vec<u8>>)>();
     let hook: super::corrections::BoundaryHook = Arc::new(move |request, body, after| {
         let write = !after && request.starts_with("PUT ");
@@ -347,15 +347,11 @@ async fn serve_timer_disabled_committer_on_storage() {
     };
     let (process, log, started) = serve();
     // An enabled committer starts its first round one period after its timer
-    // started. Watch the head until the service's own head watch reads it half
-    // a period after that.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // started. Watch the head for two periods after that.
+    let until = started + period * 3;
     let mut writes = Vec::new();
-    loop {
-        let (at, write) = next(deadline);
-        if write.is_none() && at >= started + period * 3 / 2 {
-            break;
-        }
+    while let Ok((_, write)) = events.recv_timeout(until.saturating_duration_since(Instant::now()))
+    {
         writes.extend(write);
     }
     terminate(process, log);

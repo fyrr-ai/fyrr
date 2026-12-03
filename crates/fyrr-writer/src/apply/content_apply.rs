@@ -58,6 +58,16 @@ pub async fn content(
         .iter()
         .map(|d| d.root_id.clone())
         .collect::<Vec<_>>();
+    // The staged rows of each root, in their order: a replacement takes its
+    // own rows without looking at the others'.
+    let mut staged_rows: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let staged_roots = strings(&staged, "root_id")?;
+    for row in 0..staged.num_rows() {
+        staged_rows
+            .entry(staged_roots.value(row))
+            .or_default()
+            .push(row);
+    }
     let (previous, mut readers) = content_state(dataset, &envelope.source_id, &roots).await?;
     let fixed_readers = config
         .sources
@@ -265,10 +275,11 @@ pub async fn content(
             (envelope.source_id.clone(), document.root_id.clone()),
             document.records,
         );
-        for row in 0..staged.num_rows() {
-            if strings(&staged, "root_id")?.value(row) != document.root_id {
-                continue;
-            }
+        for &row in staged_rows
+            .get(document.root_id.as_str())
+            .into_iter()
+            .flatten()
+        {
             let (batch, narrowed) = stage_row(
                 &staged,
                 fixed_readers.as_deref(),
