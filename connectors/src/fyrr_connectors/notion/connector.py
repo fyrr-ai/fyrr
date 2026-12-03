@@ -15,16 +15,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from ..arrow import (
-    Delete,
-    Metadata,
-    Section,
-    Upsert,
-    batch_bytes,
-    batch_weight,
-    document_changes,
-)
-from ..connector import Connector, ContentBatch, ListingBatch
+from ..arrow import Delete, Metadata, Section, Upsert
+from ..connector import Connector, ContentBatch, ContentBatcher, ListingBatch
 from ..validate import MAX_URI_BYTES
 from .changes import (
     MAX_WALKS,
@@ -45,8 +37,6 @@ from .tree import Ref, Tree, ident, trashed
 
 #: Bumped when the rendered text of an unchanged page would differ.
 RENDER_FORMAT = "3"
-#: The worker's revision lookup takes at most this many documents.
-LOOKUP_ROWS = 256
 #: Marks a document the worker must quarantine, as `local_files` does.
 QUARANTINE = [Section(text="\0")]
 _ROW_PARENTS = ("data_source_id", "database_id")
@@ -95,12 +85,10 @@ class Notion(Connector[Settings, Scope]):
         """Learn the published and pending revisions of `pages`."""
         lookup = self.context.lookup_revisions
         unknown = [page for page in dict.fromkeys(pages) if page not in self._known]
-        if lookup is None:
+        if lookup is None or not unknown:
             return
-        for start in range(0, len(unknown), LOOKUP_ROWS):
-            part = unknown[start : start + LOOKUP_ROWS]
-            found = lookup(part)
-            self._known.update({page: found.get(page) for page in part})
+        found = lookup(unknown)
+        self._known.update({page: found.get(page) for page in unknown})
 
     def _author(self, page: Mapping[str, Any]) -> str | None:
         """The name of the page's creator; None when Notion will not tell."""
@@ -221,41 +209,32 @@ class Notion(Connector[Settings, Scope]):
         # watermark moves only with the last batch of the pass: after a crash
         # search is read again and the revision lookup skips what is durable.
         durable, sent = state.encode(), cursor
-        pending: dict[str, Upsert | Delete] = {}
-        touched: set[str] = set()
-        size = 0
+        batcher = ContentBatcher(limits)
+        #: The documents handed over in this run: the delete if that came last.
+        handed: dict[str, Delete | None] = {}
 
         def flush() -> ContentBatch:
-            nonlocal size, sent
-            batch = ContentBatch(changes=document_changes(pending.values()), cursor=durable)
-            pending.clear()
-            size, sent = 0, durable
+            nonlocal sent
+            batch = ContentBatch(changes=batcher.take()[1], cursor=durable)
+            sent = durable
             return batch
 
         def hand(change: Upsert | Delete) -> Iterator[ContentBatch]:
-            nonlocal size
-            encoded = document_changes([change])
-            if encoded.get_total_buffer_size() > limits.max_bytes and isinstance(change, Upsert):
-                change = replace(change, sections=QUARANTINE)
-                encoded = document_changes([change])
-            if encoded.get_total_buffer_size() > limits.max_bytes:
+            # Search can show a trashed page twice in one pass; the same
+            # delete again would only repeat what fyrr already has.
+            if isinstance(change, Delete) and handed.get(change.root_id) == change:
+                return
+            encoded = batcher.encode(change)
+            if batcher.oversized(encoded) and isinstance(change, Upsert):
+                encoded = batcher.encode(replace(change, sections=QUARANTINE))
+            if batcher.oversized(encoded):
                 raise ValueError("notion_batch_limit")
-            # The sum of the pending changes' `batch_weight`s bounds the batch's bytes.
-            weight = batch_weight(encoded)
-            previous = pending.get(change.root_id)
-            old_weight = batch_weight(document_changes([previous])) if previous else 0
-            candidate = {**pending, change.root_id: change}
-            bound = size - old_weight + weight
-            if pending and (
-                (previous is None and len(pending) >= limits.max_rows)
-                or batch_bytes(candidate.values(), bound, limits.max_bytes) > limits.max_bytes
-            ):
+            # A full batch is taken when the next change comes, so its cursor
+            # is the position after the page of its last change.
+            if batcher.full or not batcher.fits(encoded):
                 yield flush()
-                old_weight = 0
-            # A later change of a document replaces an earlier one of this batch.
-            pending[change.root_id] = change
-            touched.add(change.root_id)
-            size += weight - old_weight
+            batcher.add(encoded)
+            handed[change.root_id] = change if isinstance(change, Delete) else None
             self._known[change.root_id] = (
                 change.source_revision if isinstance(change, Upsert) else None
             )
@@ -301,7 +280,7 @@ class Notion(Connector[Settings, Scope]):
                         or self._examined.get(page_id) == _revision(hint, "settled")
                     )
                     and page_id not in self._tree.ancestors
-                    and page_id not in touched
+                    and page_id not in handed
                 ):
                     continue
                 # Search can be behind: the page is read again by ID.
@@ -333,7 +312,7 @@ class Notion(Connector[Settings, Scope]):
                     yield from walks()
         state.since = earlier(self._unsettled, head)
         durable = state.encode()
-        if pending or durable != sent:
+        if batcher or durable != sent:
             yield flush()
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:

@@ -9,6 +9,15 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A Notion content sync packs its changes with the SDK's `ContentBatcher`, which builds and
+  checks each change once. A second change of a document already in a batch starts the next
+  batch, and near `max_bytes` a batch may end one change earlier; a delete the same as the
+  last change handed over for that document in the run is not sent again. The Notion client
+  reads each answer once, no longer follows redirects and waits at most 10 seconds to
+  connect. `scope.root_pages` takes at most 56 pages, the most whose largest cursor fits in
+  16 KiB: a source with more could fail a run part way with `notion_cursor_too_large`, and
+  is now refused when it is loaded ([#766](https://github.com/fyrr-ai/fyrr/issues/766)).
+
 - `reader.max_response_bytes` counts what each transport sends. A JSON route such as
   `POST /v1/namespaces/{namespace}/query` sends the answer once, so it now keeps every hit
   while its body fits the budget, where it was trimmed at about half of it; an MCP tool

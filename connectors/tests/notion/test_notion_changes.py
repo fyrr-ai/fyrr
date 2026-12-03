@@ -8,6 +8,10 @@ import pytest
 from fake_notion import FakeNotion, block, ident
 from notion_kit import Index
 
+from fyrr_connectors.config import ConfigError
+from fyrr_connectors.notion.changes import MAX_WALKS, PATH_LEVELS, Cursor
+from fyrr_connectors.notion.config import MAX_ROOTS
+
 
 def _note(words: str) -> list[dict]:
     return [block("paragraph", words)]
@@ -122,13 +126,32 @@ def test_an_invalid_cursor_is_refused(notion: FakeNotion, index: Index, cursor: 
         list(index.run(cursor=cursor))
 
 
-def test_too_many_roots_for_the_cursor_fail_instead_of_being_cut(
+def _largest(roots: int) -> Cursor:
+    """A cursor of `roots` roots with every root's walk queued behind a
+    full queue of walks, the deepest path and every root's revision."""
+    own = [ident(f"root-{number}") for number in range(roots)]
+    return Cursor(
+        since="2026-12-03T10:00:00.000Z",
+        roots=own,
+        walks=[("database", ident(f"queued-{n}")) for n in range(MAX_WALKS)]
+        + [("page", root) for root in own],
+        path=[ident(f"level-{n}") for n in range(PATH_LEVELS)],
+        root_revisions=dict.fromkeys(own, "f" * 32),
+    )
+
+
+def test_the_cursor_of_the_most_roots_fits_and_more_roots_are_refused(
     notion: FakeNotion, index: Index
 ) -> None:
-    index.roots = [f"root-{number}" for number in range(300)]
-    for root in index.roots:
-        notion.page(root, None)
+    """`MAX_ROOTS` is the most roots whose largest cursor fits; one more
+    does not fit, and a cursor that does not fit fails instead of being cut."""
+    fits = _largest(MAX_ROOTS)
+    assert Cursor.decode(fits.encode()) == fits
     with pytest.raises(ValueError, match="notion_cursor_too_large"):
+        _largest(MAX_ROOTS + 1).encode()
+
+    index.roots = [f"root-{number}" for number in range(MAX_ROOTS + 1)]
+    with pytest.raises(ConfigError, match="root_pages: allows at most 56"):
         index.sync()
     assert index.cursor is None
 
@@ -157,3 +180,23 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(noti
     limit = whole.get_total_buffer_size() - 1
     sizes = [changes.get_total_buffer_size() for changes in batches(limit)]
     assert len(sizes) == 2 and max(sizes) <= limit
+
+
+def test_a_page_search_shows_twice_is_deleted_once(notion: FakeNotion, index: Index) -> None:
+    """A page edited while search is paged moves to its front and shifts the
+    rest: a trashed page at the end of one answer opens the next one too."""
+    index.lookup = False
+    notion.search_trashed = True
+    for name in ("x", "gone", "z"):
+        notion.page(name, "root", blocks=_note(f"{name}."))
+    index.sync()
+    notion.trash("gone")
+    notion.page("z", blocks=_note("Z, edited."))
+    notion.after(
+        lambda path, sent: path == "/v1/search" and "start_cursor" not in sent,
+        lambda: notion.page("fresh", "root", blocks=_note("Fresh.")),
+    )
+    index.batches.clear()
+    index.sync()
+    deletes = [batch["gone"] for batch in index.batches if "gone" in batch]
+    assert [change["op"] for change in deletes] == ["delete"]

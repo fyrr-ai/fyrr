@@ -31,7 +31,7 @@ readers = ["grp:staff"]
 token = { env = "FYRR_NOTION_TOKEN" }
 
 [sources.scope]
-root_pages = ["11111111-2222-3333-4444-555555555555"]   # page IDs, dashes optional
+root_pages = ["11111111-2222-3333-4444-555555555555"]   # page IDs, dashes optional, at most 56
 ```
 
 ## Documents
@@ -72,6 +72,11 @@ Authors use `created_by.name` when present, otherwise null.
   errors back off with jitter and `Retry-After` for six attempts, then the
   run fails with the cursor unmoved. 401 and 403 fail the run except that a missing or unshared parent
   during an ancestry lookup places the page outside the configured roots.
+- A source takes at most 56 root pages: the most whose largest cursor (a
+  walk queued for every root behind 64 queued walks, a 100-level path and
+  every root's revision) fits in 16 KiB. A larger source could fail a run
+  part way with `notion_cursor_too_large`; now it is refused when it is
+  loaded. Use several sources for more.
 - Responses stop at 16 MiB, lists at 10,000 pages of up to 100 entries, each tree run at
   100,000 visited entries, parent walks at 100 levels; reaching a bound
   fails the pass and never marks a listing complete.
