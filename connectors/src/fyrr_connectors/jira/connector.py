@@ -31,6 +31,15 @@ from .members import Directory, account_id, user_id
 from .permissions import DYNAMIC, PolicyGraph, container, digest, field_id, policy_token
 from .projects import Project, lead
 
+#: Issue IDs one search reconciles (`reconcileIssues` takes at most 50).
+RECONCILE_IDS = 50
+
+
+def _mark(hint):
+    """What a search answer says of an issue that its binding depends on."""
+    fields = hint["fields"]
+    return fields["updated"], number(fields["project"]["id"]), render.number_level(fields)
+
 
 class Jira(Connector[Settings, Scope]):
     Settings = Settings
@@ -336,7 +345,6 @@ class Jira(Connector[Settings, Scope]):
                     )
                     for identity, (issue, comments) in readings.items()
                 ]
-                self._confirm()
                 for encoded in changes:
                     change = encoded.change
                     if (
@@ -345,9 +353,11 @@ class Jira(Connector[Settings, Scope]):
                     ):
                         continue
                     if not batcher.fits(encoded):
+                        self._confirm()
                         yield ContentBatch(changes=batcher.take()[1], cursor=durable)
                     batcher.add(encoded)
                 if batcher:
+                    self._confirm()
                     yield ContentBatch(changes=batcher.take()[1], cursor=durable)
             catchup = self._candidates(lower, self.client.now)
             candidates = {
@@ -379,19 +389,24 @@ class Jira(Connector[Settings, Scope]):
         for _ in range(3):
             census = self._candidates(upper=self.client.now)
             bindings = {}
-            hints = {}
+            hints = {identity: _mark(hint) for identity, hint in census.items()}
+            # Search can lag. An issue whose hint did not move since the pass
+            # before read it is taken as it was only when a search reconciled
+            # for its ID shows it unchanged too.
+            same = [i for i, mark in hints.items() if i in before and before[i][0] == mark]
+            unchanged = set()
+            for offset in range(0, len(same), RECONCILE_IDS):
+                ids = same[offset : offset + RECONCILE_IDS]
+                query = self._query(extra="id in (" + ",".join(map(str, ids)) + ")")
+                for item in self.client.search(query, reconcile=ids):
+                    identity = number(item["id"])
+                    if identity in before and before[identity][0] == _mark(item):
+                        unchanged.add(identity)
             for identity, hint in census.items():
-                project = number(hint["fields"]["project"]["id"])
-                hints[identity] = (
-                    hint["fields"]["updated"],
-                    project,
-                    render.number_level(hint["fields"]),
-                )
-                if identity in before and before[identity][0] == hints[identity]:
-                    # Unchanged since the pass before read it.
+                if identity in unchanged:
                     bindings[identity] = before[identity][1]
                     continue
-                issue = self._fetch(identity, project)
+                issue = self._fetch(identity, number(hint["fields"]["project"]["id"]))
                 if issue:
                     bindings[identity] = (
                         number(issue["fields"]["project"]["id"]),
@@ -440,15 +455,13 @@ class Jira(Connector[Settings, Scope]):
         return self.graph
 
     def _content_binding(self, issue, comments):
-        # Content needs the holders' definitions only; `_access` builds the
-        # graph with the directory first and reads who each holds.
+        # Content checks and resolves the holders but reads no member list;
+        # `_access` builds the graph with the directory first and reads who
+        # each holds.
         graph = self._graph(members=False)
         members = graph.directory is not None
         project = number(issue["fields"]["project"]["id"])
-        if members:
-            graph.project(project)
-        else:
-            graph.definitions(project)
+        graph.project(project)
         level = render.number_level(issue["fields"])
         holders = graph.rules[project] + graph.levels[project].get(level, [])
         dynamic = False

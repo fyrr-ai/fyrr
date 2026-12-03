@@ -117,6 +117,8 @@ def test_jira_a_subject_in_many_policy_groups_is_left_to_the_reader(jira, jira_i
     assert len(groups) == 5002
     member = "usr:atlassian.net:" + jira.cloud + ":U001"
     assert all(member in group.members for group in groups)
+    shared = next(group for group in groups if group.id == "policy-shared")
+    assert shared.members == (member, "usr:atlassian.net:" + jira.cloud + ":U002")
 
 
 def test_jira_permission_reader_identity_cannot_come_from_another_project(jira, jira_index):

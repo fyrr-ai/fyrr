@@ -116,9 +116,11 @@ key changes, project renames and moves keep their identity.
   the parent are caught by a rotation over published issues targeting 12
   hours. A project that leaves the scope, is archived or deleted loses its
   grants and its documents at the next complete listing.
-- A listing reads every issue its search finds, then searches again and
-  reads again only an issue whose `updated` time, project or security level
-  moved; it completes when two searches agree and no project moved.
+- A listing reads every issue its search finds, then searches again. An
+  issue whose `updated` time, project and security level did not move is
+  checked with a search reconciled for its ID (`reconcileIssues`, 50 IDs per
+  search) instead of being read again; every other issue is read again. The
+  listing completes when two passes agree and no project moved.
 - An archived issue is deleted by the first complete listing whose searches no
   longer return it, also not one reconciled for its ID (`reconcileIssues`);
   Jira still answers a direct read of it. An issue that changes while it is
@@ -140,9 +142,13 @@ A run reads each project, the application-role list, each group a holder or
 comment names and each project's role catalog once. Before it hands anything
 over it reads each of them again: one that moved fails the run
 (`jira_project_changed_during_read`, `jira_policy_catalog_changed`), and the
-next run reads them afresh. A content sync reads holder definitions only,
-never the user directory or a member list; an incomplete directory fails the
-permissions and members reads.
+next run reads them afresh. A content sync checks and resolves the Browse and
+security-level holders (group names and IDs, application-role keys, role IDs)
+and fails as the permissions read does when one does not resolve, but never
+reads the user directory or a member list. A user directory missing a member,
+or a role actor Jira does not describe, fails only the permissions and members
+reads: content synced meanwhile keeps the readers of the last successful
+permissions read until the next one succeeds.
 
 Under `sync` the audience of an issue is the intersection of three layers:
 the project's static Browse holders, the issue's security level and each

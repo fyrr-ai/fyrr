@@ -75,7 +75,7 @@ class PolicyGraph:
     def _read(self, key):
         kind, *arguments = key
         if kind == "applications":
-            return self.client.call("/applicationrole")
+            return _applications(self.client.call("/applicationrole"))
         if kind == "groups":
             return self.client.snapshot("/group/bulk", "values", params=dict(arguments))
         return self.client.call(f"/project/{arguments[0]}/role")
@@ -166,29 +166,29 @@ class PolicyGraph:
         return self.roles[key]
 
     def logged_in(self, application=None):
-        apps = self._lookup("applications")
-        if not isinstance(apps, list):
-            raise ValueError("jira_application_roles_invalid")
-        values = set()
-        found = application is None
-        for app in apps:
-            if application and app.get("key") != application:
-                continue
-            found = True
-            groups = app.get("groupDetails")
-            if not isinstance(groups, list):
-                raise ValueError("jira_application_groups_unproven")
-            for group in groups:
-                values.update(self.group(group.get("groupId")))
-        if not found:
+        roles = self._lookup("applications")
+        if application and application not in roles:
             raise ValueError("jira_application_identity_unproven")
+        values = set()
+        for groups in roles.values() if not application else [roles[application]]:
+            if groups is None:
+                raise ValueError("jira_application_groups_unproven")
+            for group in sorted(groups):
+                if self.directory is None:
+                    account_id(group)
+                else:
+                    values.update(self.group(group))
         if application is None:
             self.audiences["atlassian.net:" + self.settings.cloud_id + ":licensed"] = set(values)
         return values
 
     def holders(self, project, holders, issue=None):
+        """Who `holders` grant. Without the directory, each holder is checked
+        and resolved as far as it can be without a member list, and nobody
+        is returned."""
         if not isinstance(holders, list) or len(holders) > MAX_ENTRIES:
             raise ValueError("jira_holders_invalid")
+        members = self.directory is not None
         values = set()
         for holder in holders:
             if not isinstance(holder, dict) or not isinstance(holder.get("type"), str):
@@ -197,16 +197,22 @@ class PolicyGraph:
             parameter = holder.get("value") or holder.get("parameter")
             if kind == "user":
                 user = account_id(parameter)
-                if self.people.active(user):
+                if members and self.people.active(user):
                     values.add(user)
             elif kind == "group":
                 identity = holder.get("value") or self.resolve_group(holder.get("parameter"), True)
-                values.update(self.group(identity))
+                if members:
+                    values.update(self.group(identity))
+                elif holder.get("value"):
+                    self.resolve_group(identity)
             elif kind == "projectRole":
-                values.update(self.role(project, parameter))
+                if members:
+                    values.update(self.role(project, parameter))
+                else:
+                    number(parameter)
             elif kind == "projectLead":
                 lead = self.lead(project)
-                if lead and self.people.active(lead):
+                if members and lead and self.people.active(lead):
                     values.add(lead)
             elif kind == "applicationRole":
                 if parameter in ("", None):
@@ -252,7 +258,6 @@ class PolicyGraph:
         if not isinstance(grants, list) or not isinstance(security.get("levels"), list):
             raise ValueError("jira_policy_catalog_invalid")
         rules = [g["holder"] for g in grants if g.get("permission") == "BROWSE_PROJECTS"]
-        _check(rules, browse=True)
         levels: dict[int, list[dict[str, Any]]] = {
             number(item["id"]): [] for item in security["levels"]
         }
@@ -273,8 +278,6 @@ class PolicyGraph:
             if level not in levels:
                 raise ValueError("jira_security_level_mismatch")
             levels[level].append(item["holder"])
-        for holders in levels.values():
-            _check(holders)
         self.rules[project] = rules
         self.levels[project] = levels
         self.associations[project] = (scheme_id, security_id)
@@ -417,13 +420,24 @@ class PolicyGraph:
         return tuple(groups)
 
 
-def _check(holders, browse=False):
-    """The refusals `holders` makes before any member is read: a list of
-    typed holders, and no public Browse."""
-    if not isinstance(holders, list) or len(holders) > MAX_ENTRIES:
-        raise ValueError("jira_holders_invalid")
-    for holder in holders:
-        if not isinstance(holder, dict) or not isinstance(holder.get("type"), str):
-            raise ValueError("jira_holder_invalid")
-        if browse and holder["type"] in ("anyone", "public"):
-            raise ValueError("jira_public_browse_refused")
+def _applications(answer):
+    """Each application role's key and the IDs of its default groups, the way
+    `logged_in` uses them: None for a role whose groups Jira does not list.
+    Seat counts and the order of roles and groups are left out, so they
+    never read as a change."""
+    if not isinstance(answer, list) or not all(isinstance(app, dict) for app in answer):
+        raise ValueError("jira_application_roles_invalid")
+    roles: dict[str | None, frozenset | None] = {}
+    for app in answer:
+        key = app.get("key") if isinstance(app.get("key"), str) else None
+        groups = app.get("groupDetails")
+        ids = None
+        if isinstance(groups, list) and all(
+            isinstance(group, dict) and isinstance(group.get("groupId"), str) for group in groups
+        ):
+            ids = frozenset(group["groupId"] for group in groups)
+        if key in roles:
+            known = roles[key]
+            ids = None if known is None or ids is None else known | ids
+        roles[key] = ids
+    return roles
