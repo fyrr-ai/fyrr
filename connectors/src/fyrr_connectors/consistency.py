@@ -10,12 +10,16 @@ fact it then reuses. Two helpers keep such changes from being handed over:
   batch is handed over and fails it on any difference.
 
 Both raise `ValueError` with the code the connector names, as every
-connector failure does, so a failed run hands nothing over.
+connector failure does: the batch about to be handed over is not, while
+batches handed over before it may already be durable. What is compared is
+copied when it is read, so a source that refills one buffer, or a caller
+that changes a returned value, neither makes two reads agree nor differ.
 See docs/connectors/authoring.md#consistent-reads.
 """
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Hashable
 from typing import Any, TypeVar
 
@@ -35,7 +39,7 @@ def consistent_read(
     """The result of `read`, which reads a listing to its end, once two
     consecutive reads agree on `compare(result)` (the result itself when
     `compare` is None). Raises `ValueError(error)` when none of `attempts`
-    reads agrees with the one before it."""
+    reads agrees with the one before it. Errors from `read` propagate."""
     if attempts < 2:
         raise ValueError("consistent_read needs at least two reads")
     key = compare or (lambda value: value)
@@ -45,7 +49,7 @@ def consistent_read(
         current = key(result)
         if attempt and current == previous:
             return result
-        previous = current
+        previous = copy.deepcopy(current)
     raise ValueError(error)
 
 
@@ -54,11 +58,17 @@ class ConfirmedFacts:
 
     `get(key, read)` reads a fact the first time its key is asked for and
     returns the stored value afterwards; a read that raises stores nothing.
+    What each fact is compared on is copied at that first read.
+
     `confirm()` reads every stored fact again and raises `ValueError(error)`
-    when one differs (`held()` answers False instead); call it right
-    before handing over a batch built from the facts. `compare` maps a read
-    to what must stay the same (the read itself when None), so a counter or
-    an order that does not affect the result never reads as a change."""
+    when one differs; call it right before handing over a batch built from
+    the facts. It fails that batch, not one handed over before. `held()`
+    answers False instead of raising, and only for a fact that reads
+    differently: an error from a read propagates from both. A fact that
+    differed stays different, so call `forget()` before running a pass
+    again. `compare` maps a read to what must stay the same (the read itself
+    when None), so a counter or an order that does not affect the result
+    never reads as a change."""
 
     def __init__(
         self,
@@ -68,19 +78,20 @@ class ConfirmedFacts:
     ) -> None:
         self._error = error
         self._key = compare or (lambda value: value)
-        self._facts: dict[Hashable, tuple[Callable[[], Any], Any]] = {}
+        #: Each fact's read, its value, and a copy of what it is compared on.
+        self._facts: dict[Hashable, tuple[Callable[[], Any], Any, Any]] = {}
 
     def get(self, key: Hashable, read: Callable[[], T]) -> T:
         if key not in self._facts:
             value = read()
-            self._facts[key] = (read, value)
+            self._facts[key] = (read, value, copy.deepcopy(self._key(value)))
         return self._facts[key][1]
 
     def held(self) -> bool:
         """Whether every stored fact reads the same again, in the order they
         were first read; reading stops at the first that does not."""
         facts = list(self._facts.values())
-        return all(self._key(read()) == self._key(value) for read, value in facts)
+        return all(self._key(read()) == baseline for read, _, baseline in facts)
 
     def confirm(self) -> None:
         if not self.held():

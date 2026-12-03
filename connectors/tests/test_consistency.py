@@ -111,3 +111,32 @@ def test_held_answers_without_raising_and_stops_at_the_first_change():
     del asked[:]
     assert not facts.held()
     assert asked == ["a"]
+
+
+def test_a_reused_buffer_does_not_make_two_reads_agree():
+    """A source that refills one list: the second read changes the first."""
+    buffer: list[str] = []
+    answers = iter([["a", "b"], ["a"], ["a"]])
+
+    def read():
+        buffer[:] = next(answers)
+        return buffer
+
+    assert consistent_read(read) == ["a"]
+    assert next(answers, None) is None, "the second read did not agree with the first"
+
+
+def test_a_cached_list_changed_in_place_reads_as_a_change():
+    members = ["u1", "u2"]
+    facts = ConfirmedFacts()
+    facts.get("group", lambda: members)
+    members.remove("u2")
+    assert not facts.held()
+
+
+def test_a_caller_that_sorts_a_returned_value_changes_no_fact():
+    source = ["b", "a"]
+    facts = ConfirmedFacts(error="demo_changed")
+    facts.get("roles", lambda: list(source)).sort()
+    facts.confirm()
+    assert facts.held()

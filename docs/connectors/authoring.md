@@ -274,20 +274,24 @@ A source can change while a run reads it. A listing paged by offset shifts
 when an entry is added or removed between two pages, so one read can keep an
 entry that is gone and miss one that is there; a fact read once and reused
 (an ancestor, a role catalog, a group's ID for a name) can change before the
-batch built from it is handed over. The SDK (`fyrr-connectors>=0.1.4`) has one
-helper for each:
+batch built from it is handed over. The SDK has one helper for each. A
+provider that uses them depends on `fyrr-connectors>=0.1.4,<0.2` and passes
+`min_sdk_version="0.1.4"` to `provider_info`.
 
 ```python
+from functools import partial
+
 from fyrr_connectors import ConfirmedFacts, consistent_read
 
 # Reads every page, then again, until two consecutive reads agree; else
-# ValueError("example_members_unstable") and nothing of the run is handed over.
-members = consistent_read(lambda: read_all_member_pages(repo), attempts=4,
+# ValueError("example_members_unstable").
+members = consistent_read(partial(read_all_member_pages, repo), attempts=4,
                           error="example_members_unstable")
 
 facts = ConfirmedFacts(error="example_catalog_changed")
-roles = facts.get(("roles", project), lambda: read_role_catalog(project))
-...
+for project in projects:
+    roles = facts.get(("roles", project), partial(read_role_catalog, project))
+    ...
 facts.confirm()          # reads each stored fact again; any difference raises
 yield batch
 ```
@@ -304,9 +308,18 @@ A provider must use them:
   is handed over, and before a final cursor that moves past documents skipped
   on them.
 
-Either raises `ValueError` with the code the provider names; a failed run
-keeps its cursor, so the next run reads afresh. `held()` answers the same
-question without raising, for a pass that can simply run again. The GitHub
+Each read is a function the helper calls again, so bind its arguments with
+`functools.partial` (a `lambda` in a loop sees the loop's last value). What
+is compared is copied when it is read: a source that refills one buffer, or
+a caller that changes a returned value, makes no false agreement or change.
+
+Either helper raises `ValueError` with the code the provider names. That
+fails the batch about to be handed over, and the run keeps the cursor of the
+last batch handed over before it; earlier batches may already be durable, so
+confirm before every batch, not once at the end. `held()` answers the same
+question as `confirm()` without raising, and is False only when a fact reads
+differently; an error from a read propagates from both. A fact that differed
+stays different: call `forget()` before running a pass again. The GitHub
 provider reads its collaborator lists with `consistent_read`; the Jira
 provider keeps its projects and its group, role and application-role
 catalogs in `ConfirmedFacts`.
