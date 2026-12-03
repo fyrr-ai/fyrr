@@ -7,6 +7,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+## [0.2.0] - TBD
+
 ### Changed
 
 - A local-files source follows a change of its `paths`: adding, removing or reordering a path
@@ -1359,6 +1361,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   fixtures, and `scripts/ci`, which checks the reference documentation
   against the binaries.
 
-[Unreleased]: https://github.com/fyrr-ai/fyrr/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/fyrr-ai/fyrr/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/fyrr-ai/fyrr/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/fyrr-ai/fyrr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/fyrr-ai/fyrr/releases/tag/v0.1.0
