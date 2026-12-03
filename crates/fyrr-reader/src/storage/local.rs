@@ -411,8 +411,9 @@ impl LocalStore {
             ) {
                 Ok(()) => removed = Some(above),
                 Err(rustix::io::Errno::NOENT) => {}
-                Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => break,
-                Err(error) => return Err(error.into()),
+                // Not empty, or not removable (a mount point, a parent that is
+                // not writable): the delete has succeeded, the directory stays.
+                Err(_) => break,
             }
         }
         match removed {

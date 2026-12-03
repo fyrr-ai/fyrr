@@ -1816,3 +1816,25 @@ fn local_store_put_into_a_directory_removed_meanwhile_publishes() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Removing the emptied directories is best-effort: a directory the delete
+/// cannot remove, here below a parent that is not writable, stays, and the
+/// delete of the object succeeds.
+#[tokio::test]
+async fn local_store_delete_succeeds_when_an_emptied_directory_cannot_be_removed() {
+    let root = scratch("unremovable-directory");
+    let store = LocalStore::open(&root).unwrap();
+    let object = at(&store, "namespaces/ns/leases/source.json");
+    store.put(&object, b"{}".to_vec().into()).await.unwrap();
+    let parent = root.join("namespaces/ns");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let deleted = store.delete(&object).await;
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    deleted.unwrap();
+    assert!(!root.join("namespaces/ns/leases/source.json").exists());
+    // Root may remove it anyway; any other user cannot.
+    if !rustix::process::geteuid().is_root() {
+        assert!(root.join("namespaces/ns/leases").exists());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
