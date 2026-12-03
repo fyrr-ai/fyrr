@@ -1,0 +1,208 @@
+"""One read per project, catalog and unchanged issue: the requests a run
+makes, and the readers it hands over, which match the reference in
+`golden/readers.json` (written by the connector before these reads were
+shared)."""
+
+import json
+import os
+import re
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+from fyrr_connectors.arrow import rows_to_json
+
+GOLDEN = Path(__file__).parent / "golden/readers.json"
+
+
+def _workspace(jira, issues=100):
+    """Browse through a group, an application role, a project role, the lead
+    and the reporter; a security level; comments restricted by role and by
+    group name."""
+    jira.page_size = 100
+    for number in range(2, 6):
+        jira.user(f"U00{number}")
+    jira.group("g1", ["U001", "U002", "U003"])
+    jira.group("g2", ["U001", "U004"])
+    jira.applications = [{"key": "jira-software", "groupDetails": [{"groupId": "g1"}]}]
+    jira.schemes[1] = [
+        {"permission": "BROWSE_PROJECTS", "holder": holder}
+        for holder in (
+            {"type": "group", "value": "g1"},
+            {"type": "applicationRole", "parameter": "jira-software"},
+            {"type": "projectRole", "value": "10"},
+            {"type": "projectLead"},
+            {"type": "reporter"},
+        )
+    ]
+    jira.levels[1][20] = [
+        {"type": "group", "value": "g2"},
+        {"type": "applicationRole", "parameter": ""},
+    ]
+    for number in range(issues):
+        issue = 1000 + number
+        jira.issue(issue, security={"id": "20"} if number % 3 == 0 else None)
+        if number % 5 == 0:
+            jira.comment(
+                issue, 5000 + number, "By role.", visibility={"type": "role", "value": "Readers"}
+            )
+        if number % 7 == 0:
+            jira.comment(
+                issue, 6000 + number, "By group.", visibility={"type": "group", "value": "Group g2"}
+            )
+
+
+def _counts(jira):
+    return Counter(re.sub(r"\d+", "N", path) for _, path, _ in jira.requests)
+
+
+def _run(jira, jira_index, kind):
+    del jira.requests[:]
+    return list(jira_index.run(kind)), _counts(jira)
+
+
+def test_jira_readers_match_the_reference(jira, jira_index):
+    jira_index.mode = "sync"
+    _workspace(jira, issues=30)
+    content, _ = _run(jira, jira_index, "content")
+    permissions, _ = _run(jira, jira_index, "permissions")
+    members, _ = _run(jira, jira_index, "members")
+    listing, _ = _run(jira, jira_index, "reconcile")
+    found = {
+        "content": sorted(
+            [
+                row["root_id"],
+                row["source_revision"],
+                row["readers"],
+                [s.get("readers") for s in row["sections"]],
+            ]
+            for batch in content
+            for row in rows_to_json(batch.changes)
+        ),
+        "documents": sorted(
+            [d.root_id, d.permission_revision, list(d.readers), list(d.containers)]
+            for batch in permissions
+            for d in batch.documents
+        ),
+        "grants": sorted(
+            [g.container_id, g.permission_revision, list(g.readers)]
+            for batch in permissions
+            for g in batch.container_grants
+        ),
+        "groups": sorted([g.id, sorted(g.members)] for batch in members for g in batch.groups),
+        "users": sorted([u.id, u.active] for batch in members for u in batch.users),
+        "listed": sorted(root for batch in listing for root in batch.root_ids),
+    }
+    if os.environ.get("FYRR_UPDATE_GOLDEN"):
+        GOLDEN.write_text(json.dumps(found, indent=1) + "\n")
+    assert json.loads(GOLDEN.read_text()) == found
+
+
+def test_jira_a_run_reads_each_project_and_catalog_once(jira, jira_index):
+    """100 issues. Each project, application-role list, group name and role
+    catalog is read once and once more before anything is handed over; a
+    snapshot read is a page and its recheck. Content reads no directory and
+    no member list. The listing's second pass reads no unchanged issue."""
+    jira_index.mode = "sync"
+    _workspace(jira)
+    _, content = _run(jira, jira_index, "content")
+    assert content["/project/N"] == 2
+    assert content["/project/N/role"] == 2
+    assert content["/group/bulk"] == 4
+    assert not content["/users/search"] and not content["/group/member"]
+    assert not content["/applicationrole"]
+    for kind in ("permissions", "members"):
+        _, counts = _run(jira, jira_index, kind)
+        assert counts["/project/N"] == 2
+        assert counts["/applicationrole"] == 2
+        assert counts["/project/N/role"] == 2
+        assert counts["/group/bulk"] == 4
+    _, listing = _run(jira, jira_index, "reconcile")
+    assert listing["/issue/N"] == 100
+    assert listing["/project/N"] == 3
+
+
+def _two_projects(jira):
+    jira.project(2)
+    jira.issue(101)
+    jira.issue(201, project=2)
+    jira.issue(202, project=2)
+
+
+def _get(path):
+    return lambda method, request, params, body: method == "GET" and request == path
+
+
+@pytest.mark.parametrize("kind", ["content", "permissions"])
+def test_jira_a_project_archived_during_a_run_hands_over_nothing_read_under_it(
+    jira, jira_index, kind
+):
+    jira_index.mode = "sync"
+    jira_index.scope = {"projects": [1, 2]}
+    _two_projects(jira)
+    jira.after(_get("/issue/202"), lambda: jira.projects[2].update(archived=True))
+    run = jira_index.run(kind)
+    with pytest.raises(ValueError, match="jira_project_changed_during_read"):
+        next(run)
+
+
+@pytest.mark.parametrize("kind", ["content", "permissions"])
+def test_jira_a_group_name_that_moves_during_a_run_hands_over_nothing(jira, jira_index, kind):
+    jira_index.mode = "sync"
+    jira.group("g2", ["U001"])
+    jira.issue(101)
+    jira.comment(101, 201, "By group.", visibility={"type": "group", "value": "Group g2"})
+    jira.issue(102)
+    jira.comment(102, 202, "By group.", visibility={"type": "group", "value": "Group g2"})
+
+    def rename():
+        jira.groups["g2"]["name"] = "Retired"
+        jira.group("g3", ["U001"])
+        jira.groups["g3"]["name"] = "Group g2"
+
+    asked = []
+
+    def resolved(method, path, params, body):
+        # The first resolution is a page and its recheck; the name moves after it.
+        asked.extend([path] if path == "/group/bulk" else [])
+        return len(asked) == 2
+
+    jira.after(resolved, rename)
+    with pytest.raises(ValueError, match="jira_policy_catalog_changed"):
+        list(jira_index.run(kind))
+
+
+def test_jira_an_application_role_that_moves_during_a_run_hands_over_nothing(jira, jira_index):
+    jira_index.mode = "sync"
+    jira.group("g2", ["U001"])
+    jira.applications = [{"key": "jira-software", "groupDetails": [{"groupId": "g1"}]}]
+    jira.schemes[1] = [
+        {
+            "permission": "BROWSE_PROJECTS",
+            "holder": {"type": "applicationRole", "parameter": "jira-software"},
+        }
+    ]
+    jira.issue(101)
+    jira.after(
+        lambda method, path, params, body: path == "/applicationrole",
+        lambda: jira.applications[0].update(groupDetails=[{"groupId": "g2"}]),
+    )
+    with pytest.raises(ValueError, match="jira_policy_catalog_changed"):
+        list(jira_index.run("permissions"))
+
+
+def test_jira_a_listing_drops_a_project_archived_during_a_pass(jira, jira_index):
+    jira_index.scope = {"projects": [1, 2]}
+    _two_projects(jira)
+    jira.after(_get("/issue/201"), lambda: jira.projects[2].update(archived=True))
+    assert jira_index.listing() == {"jira:" + jira.cloud + ":issue:101"}
+
+
+def test_jira_a_listing_reads_again_an_issue_edited_between_its_passes(jira, jira_index):
+    for issue in (101, 102, 103):
+        jira.issue(issue)
+    jira.after(_get("/issue/103"), lambda: jira.edit(101, summary="Edited."))
+    assert len(jira_index.listing()) == 3
+    reads = Counter(path for _, path, _ in jira.requests if path.startswith("/issue/"))
+    assert reads == {"/issue/101": 2, "/issue/102": 1, "/issue/103": 1}

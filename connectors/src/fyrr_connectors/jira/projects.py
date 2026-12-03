@@ -15,8 +15,7 @@ class Project:
     simplified: bool
 
     @classmethod
-    def read(cls, client, identity):
-        body = client.call(f"/project/{identity}")
+    def parse(cls, body, identity):
         if not isinstance(body, dict) or number(body.get("id")) != identity:
             raise ValueError("jira_project_identity_mismatch")
         if (
@@ -36,3 +35,9 @@ class Project:
             body["projectTypeKey"],
             body.get("simplified", False),
         )
+
+
+def lead(body):
+    """The account ID of the project's lead; None when Jira names none."""
+    value = body.get("lead")
+    return value.get("accountId") if isinstance(value, dict) else None

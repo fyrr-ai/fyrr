@@ -116,6 +116,9 @@ key changes, project renames and moves keep their identity.
   the parent are caught by a rotation over published issues targeting 12
   hours. A project that leaves the scope, is archived or deleted loses its
   grants and its documents at the next complete listing.
+- A listing reads every issue its search finds, then searches again and
+  reads again only an issue whose `updated` time, project or security level
+  moved; it completes when two searches agree and no project moved.
 - An archived issue is deleted by the first complete listing whose searches no
   longer return it, also not one reconciled for its ID (`reconcileIssues`);
   Jira still answers a direct read of it. An issue that changes while it is
@@ -133,6 +136,13 @@ key changes, project renames and moves keep their identity.
 ## Permissions
 
 Permission snapshots are reused within a run; see [source revocation timing](../security.md#source-polling).
+A run reads each project, the application-role list, each group a holder or
+comment names and each project's role catalog once. Before it hands anything
+over it reads each of them again: one that moved fails the run
+(`jira_project_changed_during_read`, `jira_policy_catalog_changed`), and the
+next run reads them afresh. A content sync reads holder definitions only,
+never the user directory or a member list; an incomplete directory fails the
+permissions and members reads.
 
 Under `sync` the audience of an issue is the intersection of three layers:
 the project's static Browse holders, the issue's security level and each

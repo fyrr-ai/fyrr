@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -48,7 +49,10 @@ def policy_token(cloud, project, level=None, target=None):
 class PolicyGraph:
     client: Client
     settings: Settings
-    directory: Directory
+    #: None reads only the holders' definitions: no member list is read.
+    directory: Directory | None
+    #: The lead of a project, as the run read the project.
+    lead: Callable[[int], str | None] = lambda _project: None
     rules: dict = field(default_factory=dict)
     levels: dict = field(default_factory=dict)
     static: dict = field(default_factory=dict)
@@ -56,9 +60,37 @@ class PolicyGraph:
     groups: dict = field(default_factory=dict)
     roles: dict = field(default_factory=dict)
     associations: dict = field(default_factory=dict)
-    raw_projects: dict = field(default_factory=dict)
     audiences: dict = field(default_factory=dict)
+    #: Catalog answers read once per run; `confirm` reads each again.
+    lookups: dict = field(default_factory=dict)
     edges: int = 0
+
+    @property
+    def people(self) -> Directory:
+        """The directory; who a holder holds is read only with it."""
+        if self.directory is None:
+            raise ValueError("jira_directory_not_read")
+        return self.directory
+
+    def _read(self, key):
+        kind, *arguments = key
+        if kind == "applications":
+            return self.client.call("/applicationrole")
+        if kind == "groups":
+            return self.client.snapshot("/group/bulk", "values", params=dict(arguments))
+        return self.client.call(f"/project/{arguments[0]}/role")
+
+    def _lookup(self, *key):
+        if key not in self.lookups:
+            self.lookups[key] = self._read(key)
+        return self.lookups[key]
+
+    def confirm(self):
+        """Read each catalog answer the run reused again: one that moved
+        since fails the run, so nothing built on the old answer is handed over."""
+        for key, value in self.lookups.items():
+            if self._read(key) != value:
+                raise ValueError("jira_policy_catalog_changed")
 
     def group(self, identity):
         identity = account_id(identity)
@@ -74,12 +106,12 @@ class PolicyGraph:
                 if user in seen:
                     raise ValueError("jira_group_members_changed")
                 seen.add(user)
-                if user not in self.directory.accounts:
+                if user not in self.people.accounts:
                     raise ValueError("jira_group_directory_incomplete")
             self.edges += len(seen)
             if self.edges > MAX_ENTRIES:
                 raise ValueError("jira_permission_edge_limit")
-            self.groups[identity] = {u for u in seen if self.directory.active(u)}
+            self.groups[identity] = {u for u in seen if self.people.active(u)}
         return self.groups[identity]
 
     def resolve_group(self, value, name=False):
@@ -94,8 +126,7 @@ class PolicyGraph:
             identity = value
         else:
             identity = account_id(value)
-        args = {"groupName": identity} if name else {"groupId": identity}
-        items = self.client.snapshot("/group/bulk", "values", params=args)
+        items = self._lookup("groups", ("groupName" if name else "groupId", identity))
         matching = [
             item
             for item in items
@@ -119,9 +150,9 @@ class PolicyGraph:
             for actor in body["actors"]:
                 if actor.get("type") == "atlassian-user-role-actor":
                     user = account_id(actor.get("actorUser", {}).get("accountId"))
-                    if user not in self.directory.accounts:
+                    if user not in self.people.accounts:
                         raise ValueError("jira_role_directory_incomplete")
-                    if self.directory.active(user):
+                    if self.people.active(user):
                         members.add(user)
                 elif actor.get("type") == "atlassian-group-role-actor":
                     group = actor.get("actorGroup", {})
@@ -135,7 +166,7 @@ class PolicyGraph:
         return self.roles[key]
 
     def logged_in(self, application=None):
-        apps = self.client.call("/applicationrole")
+        apps = self._lookup("applications")
         if not isinstance(apps, list):
             raise ValueError("jira_application_roles_invalid")
         values = set()
@@ -166,7 +197,7 @@ class PolicyGraph:
             parameter = holder.get("value") or holder.get("parameter")
             if kind == "user":
                 user = account_id(parameter)
-                if self.directory.active(user):
+                if self.people.active(user):
                     values.add(user)
             elif kind == "group":
                 identity = holder.get("value") or self.resolve_group(holder.get("parameter"), True)
@@ -174,9 +205,9 @@ class PolicyGraph:
             elif kind == "projectRole":
                 values.update(self.role(project, parameter))
             elif kind == "projectLead":
-                user = self.raw_projects[project].get("lead", {}).get("accountId")
-                if user and self.directory.active(user):
-                    values.add(user)
+                lead = self.lead(project)
+                if lead and self.people.active(lead):
+                    values.add(lead)
             elif kind == "applicationRole":
                 if parameter in ("", None):
                     values.update(self.logged_in())
@@ -202,18 +233,15 @@ class PolicyGraph:
                         values.update(self.group(item.get("groupId")))
                     else:
                         user = account_id(item.get("accountId"))
-                        if self.directory.active(user):
+                        if self.people.active(user):
                             values.add(user)
             # Unsupported legitimate holder kinds contribute nobody.
         return values
 
-    def project(self, project):
+    def definitions(self, project):
+        """The project's Browse holders and security levels, read once per run."""
         if project in self.rules:
             return
-        raw = self.client.call(f"/project/{project}")
-        if number(raw.get("id")) != project:
-            raise ValueError("jira_project_identity_mismatch")
-        self.raw_projects[project] = raw
         scheme = self.client.call(
             f"/project/{project}/permissionscheme", params={"expand": "permissions"}
         )
@@ -224,8 +252,7 @@ class PolicyGraph:
         if not isinstance(grants, list) or not isinstance(security.get("levels"), list):
             raise ValueError("jira_policy_catalog_invalid")
         rules = [g["holder"] for g in grants if g.get("permission") == "BROWSE_PROJECTS"]
-        self.rules[project] = rules
-        self.static[project] = self.holders(project, rules)
+        _check(rules, browse=True)
         levels: dict[int, list[dict[str, Any]]] = {
             number(item["id"]): [] for item in security["levels"]
         }
@@ -246,10 +273,20 @@ class PolicyGraph:
             if level not in levels:
                 raise ValueError("jira_security_level_mismatch")
             levels[level].append(item["holder"])
+        for holders in levels.values():
+            _check(holders)
+        self.rules[project] = rules
         self.levels[project] = levels
-        for level, holders in levels.items():
-            self.level_static[(project, level)] = self.holders(project, holders)
         self.associations[project] = (scheme_id, security_id)
+
+    def project(self, project):
+        """The definitions and who each holds now."""
+        self.definitions(project)
+        if project in self.static:
+            return
+        self.static[project] = self.holders(project, self.rules[project])
+        for level, holders in self.levels[project].items():
+            self.level_static[(project, level)] = self.holders(project, holders)
 
     def target(self, project, visibility):
         if not isinstance(visibility, dict):
@@ -266,7 +303,7 @@ class PolicyGraph:
         if kind == "role":
             if identity:
                 return ("role", str(number(identity)))
-            catalog = self.client.call(f"/project/{project}/role")
+            catalog = self._lookup("roles", project)
             url = catalog.get(visibility.get("value")) if isinstance(catalog, dict) else None
             path = urlsplit(url or "").path
             match = re.fullmatch(r"/rest/api/3/project/" + str(project) + r"/role/(\d+)", path)
@@ -276,6 +313,9 @@ class PolicyGraph:
         return None
 
     def audience(self, project, level=None, target=None):
+        key = policy_id(self.settings.cloud_id, project, level, target)
+        if key in self.audiences:
+            return self.audiences[key]
         self.project(project)
         values = set(self.static[project])
         if level is not None:
@@ -285,7 +325,6 @@ class PolicyGraph:
             values.intersection_update(
                 self.group(identity) if kind == "group" else self.role(project, identity)
             )
-        key = policy_id(self.settings.cloud_id, project, level, target)
         self.audiences[key] = values
         return values
 
@@ -356,7 +395,9 @@ class PolicyGraph:
                 != set(self.levels[project])
             ):
                 raise ValueError("jira_policy_association_changed")
-        token_counts = {user: 1 for user in self.directory.accounts}
+        self.confirm()
+        # A subject in more groups than `identity.max_tokens_per_user` allows
+        # is refused by the reader alone; no limit is applied here.
         groups = []
         edges = 0
         for identity, values in sorted(self.audiences.items()):
@@ -365,10 +406,6 @@ class PolicyGraph:
             edges += len(values)
             if edges > MAX_ENTRIES:
                 raise ValueError("jira_policy_edge_limit")
-            for user in values:
-                token_counts[user] += 1
-                if token_counts[user] > 5000:
-                    raise ValueError("jira_subject_token_limit_5000")
             groups.append(
                 SourceGroup(
                     id=identity,
@@ -378,3 +415,15 @@ class PolicyGraph:
                 )
             )
         return tuple(groups)
+
+
+def _check(holders, browse=False):
+    """The refusals `holders` makes before any member is read: a list of
+    typed holders, and no public Browse."""
+    if not isinstance(holders, list) or len(holders) > MAX_ENTRIES:
+        raise ValueError("jira_holders_invalid")
+    for holder in holders:
+        if not isinstance(holder, dict) or not isinstance(holder.get("type"), str):
+            raise ValueError("jira_holder_invalid")
+        if browse and holder["type"] in ("anyone", "public"):
+            raise ValueError("jira_public_browse_refused")
