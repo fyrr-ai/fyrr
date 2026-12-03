@@ -25,6 +25,7 @@ from fyrr_connectors import (
     document_changes,
     provider_info,
 )
+from fyrr_connectors.host import MAX_LOOKUP_ROOTS
 
 from . import FixtureScope
 
@@ -147,7 +148,13 @@ class Incremental(Connector):
             if callback == "lookup":
                 self.context.lookup_revisions(["a"])
             elif callback == "lookup_many":
-                self.context.lookup_revisions([f"r{n}" for n in range(257)])
+                # One message over the worker's limit, which the SDK's
+                # `lookup_revisions` never sends (it splits a long lookup): sent
+                # through the callbacks' own channel, as a provider that bypasses
+                # the SDK would.
+                roots = [f"r{n}" for n in range(MAX_LOOKUP_ROOTS + 1)]
+                callbacks = self.context.lookup_revisions.__self__
+                callbacks._call({"t": "lookup_revisions", "roots": roots})
             else:
                 while self.context.next_revisions():
                     pass
