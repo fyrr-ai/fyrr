@@ -226,6 +226,9 @@ impl LeaseGuard {
 
     pub async fn acquire(config: &Config) -> Result<Arc<Self>> {
         let (store, path, expected, mut head) = free_head(config).await?;
+        // The local guard runs from the instant the stored expiry is counted
+        // from, not from the answer: it never outlives the lease it wrote.
+        let started = Instant::now();
         let now = fyrr_core::clock::now();
         let ttl = fyrr_reader::storage::lease_ttl();
         let lease = new_lease(
@@ -250,7 +253,7 @@ impl LeaseGuard {
             state: Mutex::new(HeldHead {
                 head,
                 expected: result,
-                renewed: Instant::now(),
+                renewed: started,
                 status: HeadStatus::Live,
             }),
         }))
@@ -379,6 +382,8 @@ impl LeaseGuard {
                     return false;
                 }
                 let mut head = state.head.clone();
+                // As at acquisition: counted from before the write.
+                let started = Instant::now();
                 if let Some(lease) = &mut head.lease {
                     lease.expires_at = fyrr_core::clock::now() + guard.ttl;
                 }
@@ -389,7 +394,7 @@ impl LeaseGuard {
                 {
                     return false;
                 }
-                state.renewed = Instant::now();
+                state.renewed = started;
                 true
             }
         })
