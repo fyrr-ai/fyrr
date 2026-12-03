@@ -18,7 +18,6 @@ from .. import _http
 
 API_VERSION = "2025-09-03"
 PAGE_SIZE = 100
-ATTEMPTS = 6
 MAX_WAIT_SECONDS = 60.0
 TIMEOUT_SECONDS = 60
 #: Notion allows an integration about three requests per second.
@@ -89,14 +88,7 @@ class Client:
         self.server_time = datetime.now(UTC)
 
     @_http.retry(
-        _http.RetryPolicy(
-            ATTEMPTS,
-            float("inf"),
-            MAX_WAIT_SECONDS,
-            jitter="wait",
-            budget=300,
-            retry_statuses=(409, 429),
-        ),
+        _http.RetryPolicy(wait_cap=MAX_WAIT_SECONDS, jitter=True, retry_statuses=(409, 429)),
         lambda: ApiError(0, "transport", transient=True),
     )
     def _request(

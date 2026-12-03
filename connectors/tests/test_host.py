@@ -84,6 +84,12 @@ class Asking(Connector):
         yield ContentBatch(changes=document_changes([]), cursor="1")
 
 
+class AskingMany(Connector):
+    def content(self, cursor):
+        SEEN["lookup"] = self.context.lookup_revisions([f"r{i}" for i in range(600)])
+        yield ContentBatch(changes=document_changes([]), cursor="1")
+
+
 class AskingBadly(Connector):
     def content(self, cursor):
         try:
@@ -196,6 +202,26 @@ def test_a_callback_error_raises_in_the_provider_without_a_value(
     served.send({"t": "error"})
     assert served.frame()[0] == b"B"
     assert SEEN == {"error": "host_callback_failed"}
+
+
+def test_a_lookup_is_asked_in_parts_the_worker_accepts(
+    served: Peer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The worker refuses a lookup of more than 256 roots.
+    SEEN.clear()
+    source = use(monkeypatch, AskingMany)
+    served.message()
+    start_run(served, source, revisions=True)
+    served.send({"t": "next"})
+    asked = []
+    for _ in range(3):
+        request = served.message()
+        assert request["t"] == "lookup_revisions"
+        asked.append(len(request["roots"]))
+        served.send({"t": "revisions", "map": {root: "v" + root for root in request["roots"]}})
+    assert served.frame()[0] == b"B"
+    assert asked == [256, 256, 88]
+    assert SEEN["lookup"] == {f"r{i}": f"vr{i}" for i in range(600)}
 
 
 def test_without_revisions_the_provider_has_no_callbacks(
@@ -333,3 +359,14 @@ def test_rows_leave_with_only_the_contract_metadata(
     assert set(schema.metadata) == {b"fyrr.contract", b"fyrr.schema_version"}
     # A batch the provider built without the contract's entries leaves without them.
     assert b"note" not in stream
+
+
+def test_an_empty_lookup_outside_a_batch_fails_as_any_other() -> None:
+    import threading
+    import types
+
+    from fyrr_connectors.host import _Callbacks
+
+    callbacks = _Callbacks(types.SimpleNamespace(lock=threading.Lock()))
+    with pytest.raises(RuntimeError, match="host_callback_failed"):
+        callbacks.lookup_revisions([])

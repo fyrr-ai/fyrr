@@ -346,3 +346,48 @@ def test_the_largest_marker_fits_the_bound_config_validation_reserves(tmp_path: 
     assert [section["text"] for section in change["sections"]] == ["\0"]
     size = batch.changes.get_total_buffer_size()
     assert size <= int(bound.replace("_", "")), size
+
+
+def test_each_file_is_built_and_checked_once(tmp_path: Path, monkeypatch) -> None:
+    from fyrr_connectors import arrow
+
+    for index in range(300):
+        (tmp_path / f"doc-{index:03}.md").write_text(f"Note {index}. " * 20)
+    counts = {"built": 0, "checked": 0}
+    build, check = arrow._row, arrow.check_document_changes_json
+
+    def built(change):
+        counts["built"] += 1
+        return build(change)
+
+    def checked(rows):
+        counts["checked"] += len(rows)
+        return check(rows)
+
+    monkeypatch.setattr(arrow, "_row", built)
+    monkeypatch.setattr(arrow, "check_document_changes_json", checked)
+    emitted = Writer().sync([tmp_path])
+    assert len(emitted) == 300
+    # The test's own `rows_to_json` reads the batches; it checks nothing.
+    assert counts == {"built": 300, "checked": 300}
+
+
+def test_the_revision_view_is_read_whole_within_a_limit() -> None:
+    pages = iter([[("a", "1"), ("b", "2")], [("c", "3")], []])
+    context = SourceContext(
+        source_id="files",
+        permissions="fixed",
+        readers=("grp:a",),
+        settings=NoConfig(),
+        scope=LocalFilesScope.parse({"paths": ["/"]}),
+        limits=LIMITS,
+        next_revisions=lambda: next(pages),
+    )
+    assert context.all_revisions(3, ValueError("view_limit")) == {"a": "1", "b": "2", "c": "3"}
+    pages = iter([[("a", "1"), ("b", "2")], [("c", "3")], []])
+    try:
+        context.all_revisions(2, ValueError("view_limit"))
+    except ValueError as error:
+        assert str(error) == "view_limit"
+    else:
+        raise AssertionError("a view over the limit was read")

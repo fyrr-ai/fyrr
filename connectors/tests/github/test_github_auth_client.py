@@ -3,8 +3,9 @@
 import pytest
 
 from fyrr_connectors import _http
+from fyrr_connectors._http import RetryPolicy
 from fyrr_connectors.github.auth import AppAuth
-from fyrr_connectors.github.client import ATTEMPTS, ApiError, Client
+from fyrr_connectors.github.client import ApiError, Client
 from fyrr_connectors.github.config import Settings
 
 
@@ -114,12 +115,12 @@ def test_a_retry_after_date_in_the_past_is_no_wait_and_retries_are_bounded(githu
     index.sync()
     assert github.sleeps == []
     github.requests.clear()
-    github.fail("/installation/repositories", status, headers=past, times=ATTEMPTS + 3)
+    github.fail("/installation/repositories", status, headers=past, times=RetryPolicy.attempts + 3)
     with pytest.raises(ApiError) as caught:
         index.sync()
     assert caught.value.status == status and caught.value.transient
     asked = [path for _, path, _ in github.requests if path == "/installation/repositories"]
-    assert len(asked) == ATTEMPTS  # the first call and five retries
+    assert len(asked) == RetryPolicy.attempts  # the first call and five retries
 
 
 @pytest.mark.parametrize("value", ["-1", "nan", "soon"])
@@ -131,7 +132,7 @@ def test_an_invalid_retry_after_is_refused_without_a_wait(github, index, value):
 
 
 def test_plain_permission_403_is_not_retried(github, index):
-    github.fail("/installation/repositories", 403, times=ATTEMPTS)
+    github.fail("/installation/repositories", 403, times=RetryPolicy.attempts)
     with pytest.raises(ApiError) as caught:
         index.sync()
     assert caught.value.status == 403 and not caught.value.transient

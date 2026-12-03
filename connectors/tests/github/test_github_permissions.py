@@ -4,7 +4,8 @@ from dataclasses import replace
 
 import pytest
 
-from fyrr_connectors.github.client import ATTEMPTS, ApiError
+from fyrr_connectors._http import RetryPolicy
+from fyrr_connectors.github.client import ApiError
 
 
 def grants(index):
@@ -133,7 +134,7 @@ def test_failed_acl_pass_publishes_no_partial_state(github, index, status, kind)
     github.repo(2)
     github.branch(2, {})
     index.scope["repositories"].append({"id": 2, "branch": "main"})
-    github.fail("/repos/synthetic/repo-2/collaborators", status, times=ATTEMPTS)
+    github.fail("/repos/synthetic/repo-2/collaborators", status, times=RetryPolicy.attempts)
     parts = []
     with pytest.raises((ApiError, ValueError)):
         for batch in index.run(kind):

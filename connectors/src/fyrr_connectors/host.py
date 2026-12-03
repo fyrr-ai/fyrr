@@ -77,6 +77,8 @@ _FRAME = struct.Struct(">cI")
 #: A worker reply is revisions the worker itself read from storage; this only
 #: guards the host against a corrupt length before it allocates.
 _MAX_INBOUND = 64 << 20
+#: Roots per `lookup_revisions` message; the worker refuses more.
+MAX_LOOKUP_ROOTS = 256
 _SMALL = 1 << 16
 #: Credentials the worker may set in the environment: how many, how long.
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,255}")
@@ -173,8 +175,15 @@ class _Callbacks:
         self.active = False
 
     def lookup_revisions(self, roots: list[str]) -> dict[str, str]:
-        reply = self._call({"t": "lookup_revisions", "roots": list(roots)})
-        return {str(root): str(revision) for root, revision in reply["map"].items()}
+        """The revisions of `roots`, asked at most `MAX_LOOKUP_ROOTS` at a time:
+        the worker refuses a longer lookup."""
+        roots, found = list(roots), dict[str, str]()
+        # An empty lookup is asked too: outside a batch it fails as any other.
+        for start in range(0, max(len(roots), 1), MAX_LOOKUP_ROOTS):
+            part = roots[start : start + MAX_LOOKUP_ROOTS]
+            reply = self._call({"t": "lookup_revisions", "roots": part})
+            found.update((str(root), str(revision)) for root, revision in reply["map"].items())
+        return found
 
     def next_revisions(self) -> list[tuple[str, str]]:
         reply = self._call({"t": "next_revisions"})

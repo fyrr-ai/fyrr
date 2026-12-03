@@ -27,7 +27,6 @@ DIRECTORY_SCOPES = (
 )
 DRIVE, DIRECTORY = "drive/v3/", "admin/directory/v1/"
 RATE_LIMIT_REASONS = frozenset({"userRateLimitExceeded", "rateLimitExceeded"})
-ATTEMPTS = 6
 MAX_WAIT_SECONDS = 60.0
 TIMEOUT_SECONDS = 120
 #: Drive caps an export at 10 MB; a larger body is refused instead of buffered.
@@ -107,7 +106,7 @@ class Client:
             self._local = threading.local()
 
     @_http.retry(
-        _http.RetryPolicy(ATTEMPTS, float("inf"), MAX_WAIT_SECONDS, jitter="wait", budget=300),
+        _http.RetryPolicy(wait_cap=MAX_WAIT_SECONDS, jitter=True),
         lambda: ApiError(0, "transport", transient=True),
     )
     def _request(

@@ -7,8 +7,6 @@ from .. import _http
 from .._http import session as session
 from .._http import time as time
 
-ATTEMPTS = 6
-
 
 class ApiError(_http.ApiError):
     def __init__(self, code="failure", status=0):
@@ -45,9 +43,7 @@ class Client:
         return self._call(method, url, params, body, public, _initial_wait=wait)
 
     @_http.retry(
-        _http.RetryPolicy(
-            ATTEMPTS, jitter="wait", budget=300, status_errors=((401, "auth_failure"),)
-        ),
+        _http.RetryPolicy(jitter=True, status_errors=((401, "auth_failure"),)),
         lambda: ApiError("transport_failure"),
         lambda: ApiError("rate_wait_budget"),
     )

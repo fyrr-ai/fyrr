@@ -7,7 +7,8 @@ from fake_notion import block, ident
 from notion_kit import text
 
 from fyrr_connectors import _http
-from fyrr_connectors.notion.client import ATTEMPTS, ApiError
+from fyrr_connectors._http import RetryPolicy
+from fyrr_connectors.notion.client import ApiError
 
 
 @pytest.mark.parametrize("status", [403, 404, 503])
@@ -17,7 +18,9 @@ def test_ancestor_denial_is_out_of_scope_but_outage_raises(notion, index, status
     index.sync()
     notion._clock += 600
     notion.page("leaf", blocks=[block("paragraph", "Two.")])
-    notion.fail(lambda path, _: path == f"/v1/pages/{ident('parent')}", status, times=ATTEMPTS)
+    notion.fail(
+        lambda path, _: path == f"/v1/pages/{ident('parent')}", status, times=RetryPolicy.attempts
+    )
     if status == 503:
         with pytest.raises(ApiError):
             index.sync()

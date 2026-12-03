@@ -9,7 +9,7 @@ fields, never values.
 from __future__ import annotations
 
 import json
-import unicodedata
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -26,7 +26,9 @@ MAX_CURSOR_BYTES = 16 * 1024
 MAX_REVISION_BYTES = 256
 MAX_READER_REF_BYTES = 600
 
-_ATTRIBUTE_KEY = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._-")
+_ATTRIBUTE_KEY = re.compile(r"[a-z0-9._-]+")
+#: Unicode category `Cc`: exactly U+0000-U+001F and U+007F-U+009F.
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class ContractViolation(ValueError):
@@ -42,7 +44,7 @@ def check_text(field: str, value: Any, max_bytes: int) -> None:
         raise ContractViolation(f"{field} exceeds {max_bytes} bytes")
     if value.strip() != value:
         raise ContractViolation(f"{field} has surrounding whitespace")
-    if any(unicodedata.category(character) == "Cc" for character in value):
+    if _CONTROL.search(value):
         raise ContractViolation(f"{field} contains control characters")
 
 
@@ -82,7 +84,7 @@ def check_attributes(values: Sequence[str]) -> None:
         key_ok = (
             bool(key)
             and len(key.encode()) <= MAX_ATTRIBUTE_KEY_BYTES
-            and all(character in _ATTRIBUTE_KEY for character in key)
+            and _ATTRIBUTE_KEY.fullmatch(key) is not None
         )
         if not key_ok or not rest:
             raise ContractViolation("attributes entries must be key=value with a [a-z0-9._-] key")

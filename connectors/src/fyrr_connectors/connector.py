@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import pyarrow as pa
 
+from .arrow import Delete, Upsert, batch_weight, document_changes, join_document_changes
 from .config import ConfigModel, NoConfig
 from .validate import MAX_READERS, ContractViolation
 
@@ -67,6 +68,17 @@ class SourceContext(Generic[SettingsT, ScopeT]):
     #: Bounded callbacks over the pinned publication and durable pending envelopes.
     lookup_revisions: Callable[[list[str]], dict[str, str]] | None = None
     next_revisions: Callable[[], list[tuple[str, str]]] | None = None
+
+    def all_revisions(self, limit: int, error: Exception) -> dict[str, str]:
+        """The whole revision view, root to revision, read from `next_revisions`
+        (empty without it); `error` once it holds more than `limit` roots."""
+        known: dict[str, str] = {}
+        if self.next_revisions:
+            while page := self.next_revisions():
+                known.update(page)
+                if len(known) > limit:
+                    raise error
+        return known
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -314,3 +326,82 @@ class Connector(Generic[SettingsT, ScopeT]):
             SyncKind.RECONCILE: self.listing,
         }
         return methods[SyncKind(kind)](cursor)
+
+
+@dataclass(frozen=True)
+class EncodedChange:
+    """One document change as `ContentBatcher.encode` built and checked it."""
+
+    change: Upsert | Delete
+    rows: pa.RecordBatch
+    #: Its `batch_weight`: what it adds, at most, to a batch with other changes.
+    weight: int
+
+    @property
+    def root(self) -> str:
+        """The root ID its row holds: what a batch may hold once."""
+        return self.rows.column("root_id")[0].as_py()
+
+
+class ContentBatcher:
+    """Packs document changes into content batches within `limits.max_rows`
+    rows (or the fewer `max_rows`) and `limits.max_bytes` bytes. A change is
+    encoded and checked once, by `encode`; a batch joins the encoded rows and
+    checks only their schema and nulls. A root appears once per batch: a
+    change of a root already pending starts the next batch, so every change
+    reaches fyrr in its order.
+
+    For each change: `encode` it; when it is `oversized` alone, encode the
+    connector's own quarantine marker instead; `take` the pending batch when
+    the change does not `fit` beside it; `add` it; `take` again when the
+    batcher is `full`; at the end, `take` what is left."""
+
+    def __init__(self, limits: Limits, *, max_rows: int | None = None) -> None:
+        self._max_bytes = limits.max_bytes
+        self._max_rows = min(limits.max_rows, max_rows or limits.max_rows)
+        self._pending: dict[str, EncodedChange] = {}
+        self._bytes = 0
+
+    @staticmethod
+    def encode(change: Upsert | Delete) -> EncodedChange:
+        """The change's row, built and checked against the contract."""
+        rows = document_changes([change])
+        return EncodedChange(change, rows, batch_weight(rows))
+
+    def oversized(self, encoded: EncodedChange) -> bool:
+        """Whether a change's row alone is over a batch's bytes."""
+        return encoded.rows.get_total_buffer_size() > self._max_bytes
+
+    def fits(self, encoded: EncodedChange) -> bool:
+        """Whether the change can join the pending ones: its root is not
+        pending, and the sum of their weights, which bounds the joined batch,
+        stays within the bytes. Alone, its own row is the batch."""
+        if not self._pending:
+            return True
+        if encoded.root in self._pending:
+            return False
+        return self._bytes + encoded.weight <= self._max_bytes
+
+    def add(self, encoded: EncodedChange) -> None:
+        """Adds the change to the pending ones."""
+        if self.oversized(encoded):
+            raise ContractViolation("a document change exceeds limits.max_bytes alone")
+        if encoded.root in self._pending:
+            raise ContractViolation("a root appears once per batch: take the pending batch first")
+        self._pending[encoded.root] = encoded
+        self._bytes += encoded.weight
+
+    @property
+    def full(self) -> bool:
+        """Whether the pending changes take every row of a batch."""
+        return len(self._pending) >= self._max_rows
+
+    def __len__(self) -> int:
+        return len(self._pending)
+
+    def take(self) -> tuple[list[Upsert | Delete], pa.RecordBatch]:
+        """The pending changes, in order, and their batch; none are left pending."""
+        pending = list(self._pending.values())
+        self._pending.clear()
+        self._bytes = 0
+        return [e.change for e in pending], join_document_changes([e.rows for e in pending])

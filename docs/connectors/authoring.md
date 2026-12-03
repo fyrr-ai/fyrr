@@ -16,7 +16,7 @@
 name = "fyrr-provider-markdown"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["fyrr-connectors>=0.1.2,<0.2"]   # the SDK series is the compatibility promise
+dependencies = ["fyrr-connectors>=0.1.3,<0.2"]   # the SDK series is the compatibility promise
 
 [project.entry-points."fyrr.connectors"]
 markdown-dir = "fyrr_provider_markdown:provider_info"   # the source `type`
@@ -35,7 +35,7 @@ def provider_info():
     return _provider_info(
         name="markdown-dir",                 # must equal the entry point name
         connector=MarkdownConnector,
-        min_sdk_version="0.1.0",             # oldest SDK the provider works with
+        min_sdk_version="0.1.3",             # oldest SDK the provider works with
         connection_types=("fixed",),         # "sync" and/or "fixed"
         description="Markdown files in a local directory",
     )
@@ -82,8 +82,9 @@ The connector receives a `SourceContext`: `source_id`, `permissions`
 `scope`, `limits` (`max_rows`, `max_bytes`, `document_max_bytes`, optional
 row limit and retention) and two optional callbacks:
 `lookup_revisions(root_ids)` returns the published or pending revision of
-each root (at most 256 per call) and `next_revisions()` pages every published and pending `(root_id, revision)`, so a resumed sync can
-skip what fyrr already has. They answer from the process that runs your
+each root (the SDK asks the worker 256 roots at a time) and `next_revisions()` pages every published and pending `(root_id, revision)`, so a resumed sync can
+skip what fyrr already has. `context.all_revisions(limit, error)` reads every
+page into one dict and raises `error` once it holds more than `limit` roots. They answer from the process that runs your
 connector, so call them while your `content` iterator is producing a batch
 (from any thread), not between batches; a failed call raises
 `RuntimeError`.
@@ -224,6 +225,29 @@ document. An upsert of a deleted `root_id` is a new document to its readers:
 it again on the Rust side (types, nullability at every depth, row rules,
 cursor chain, row and byte bounds).
 
+`ContentBatcher(context.limits, max_rows=...)` packs changes into batches
+within `limits.max_rows` rows and `limits.max_bytes` bytes, building and
+checking each change once:
+
+```python
+batcher = ContentBatcher(self.context.limits)
+for change in changes:
+    encoded = batcher.encode(change)
+    if batcher.oversized(encoded):  # its row alone is over a batch
+        encoded = batcher.encode(replace(change, sections=[Section(text="\0")]))
+    if not batcher.fits(encoded):
+        yield ContentBatch(changes=batcher.take()[1], cursor=cursor_so_far)
+    batcher.add(encoded)
+    if batcher.full:
+        yield ContentBatch(changes=batcher.take()[1], cursor=cursor_now)
+if batcher:
+    yield ContentBatch(changes=batcher.take()[1], cursor=cursor_now)
+```
+
+A root appears once per batch: a change of a root that is already pending
+does not `fit`, so the pending batch goes first. `take()` returns the pending
+changes and their batch.
+
 ## Permissions and identity
 
 Reader tokens are `usr:<source-scoped id>` and `grp:<source-scoped id>`;
@@ -297,7 +321,7 @@ whose minimum is in another series than the installed SDK, or newer than
 it, and refuses every provider when the installed `fyrr-connectors` is in
 another series than the one this build loads. `fyrr writer providers` names
 that series. Pin the dependency to one series
-(`fyrr-connectors>=0.1.2,<0.2`). Contract documents carry `major.minor` too:
+(`fyrr-connectors>=0.1.3,<0.2`). Contract documents carry `major.minor` too:
 a newer minor only adds optional fields.
 
 This fyrr needs the SDK wheel of its own release, installed from the release,
@@ -323,7 +347,7 @@ what a provider author can observe:
   towards its next `yield`; called from another thread that outlives that
   step, or after the generator has finished, they raise
   `RuntimeError("host_callback_failed")`. When the worker refuses a request
-  (more than 256 roots, a storage failure), catching the error and carrying
+  (a storage failure), catching the error and carrying
   on never lets the run count as a complete read.
 - **Credentials are in `os.environ` before the SDK imports your provider**,
   set by the host from the stored credentials the source references, and

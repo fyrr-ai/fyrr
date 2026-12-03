@@ -10,7 +10,8 @@ from fake_notion import FakeNotion, block, ident
 from notion_kit import READERS, SETTINGS, Index, text
 
 from fyrr_connectors import testkit
-from fyrr_connectors.notion.client import ATTEMPTS, ApiError
+from fyrr_connectors._http import RetryPolicy
+from fyrr_connectors.notion.client import ApiError
 
 GOLDEN = Path(__file__).parent / "golden"
 QUARANTINED = [{"text": "\0"}]
@@ -146,7 +147,7 @@ def test_a_rate_limit_or_an_outage_fails_the_sync_and_keeps_the_cursor(
     cursor = index.cursor
     notion.page("plan", blocks=[block("paragraph", "Changed.")])
     children = f"/v1/blocks/{ident('plan')}/children"
-    notion.fail(lambda path, _: path == children, 429, "rate_limited", times=ATTEMPTS)
+    notion.fail(lambda path, _: path == children, 429, "rate_limited", times=RetryPolicy.attempts)
     with pytest.raises(ApiError) as caught:
         index.sync()
     assert caught.value.transient and index.cursor == cursor

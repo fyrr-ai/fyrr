@@ -7,9 +7,9 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
-from .arrow import Delete, Metadata, Section, Upsert, document_changes
+from .arrow import Delete, Metadata, Section, Upsert
 from .config import ConfigModel, NoConfig, setting
-from .connector import Connector, ContentBatch, ListingBatch
+from .connector import Connector, ContentBatch, ContentBatcher, ListingBatch
 
 
 class LocalFilesScope(ConfigModel):
@@ -79,36 +79,32 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                 yield root, path
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
-        changes: list[Upsert | Delete] = []
         width = min(256, self.context.limits.max_rows)
-        batch_number = size = 0
+        batcher = ContentBatcher(self.context.limits, max_rows=width)
+        batch_number = 0
 
         def batch() -> ContentBatch:
-            nonlocal batch_number, size
+            nonlocal batch_number
             batch_number += 1
-            size = 0
+            changes, rows = batcher.take()
             fingerprint = hashlib.sha256()
             fingerprint.update((cursor or "").encode())
             fingerprint.update(str(batch_number).encode())
             for change in changes:
                 fingerprint.update(change.root_id.encode())
                 fingerprint.update((change.source_revision or "delete").encode())
-            result = ContentBatch(changes=document_changes(changes), cursor=fingerprint.hexdigest())
-            changes.clear()
-            return result
+            return ContentBatch(changes=rows, cursor=fingerprint.hexdigest())
 
         def hand(change: Upsert | Delete) -> Iterator[ContentBatch]:
-            nonlocal size
-            weight = document_changes([change]).get_total_buffer_size()
-            if weight > self.context.limits.max_bytes and isinstance(change, Upsert):
+            encoded = batcher.encode(change)
+            if batcher.oversized(encoded) and isinstance(change, Upsert):
                 # Its own row is over a batch: quarantined, as a file over the text limit is.
                 change = replace(change, sections=[Section(text="\0")])
-                weight = document_changes([change]).get_total_buffer_size()
-            if changes and size + weight > self.context.limits.max_bytes:
+                encoded = batcher.encode(change)
+            if not batcher.fits(encoded):
                 yield batch()
-            changes.append(change)
-            size += weight
-            if len(changes) >= width:
+            batcher.add(encoded)
+            if batcher.full:
                 yield batch()
 
         # The IDs this walk found. Every other ID the revision view holds is
@@ -186,14 +182,12 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                     continue
                 if self.context.lookup_revisions is None:
                     raise ValueError("local_files_revision_view_unavailable")
-                for start in range(0, len(missing), width):
-                    # A delete still pending in the view has no revision.
-                    roots = missing[start : start + width]
-                    live = self.context.lookup_revisions(roots)
-                    for root in roots:
-                        if live.get(root) is not None:
-                            yield from hand(Delete(root_id=root))
-        if changes:
+                # A delete still pending in the view has no revision.
+                live = self.context.lookup_revisions(missing)
+                for root in missing:
+                    if live.get(root) is not None:
+                        yield from hand(Delete(root_id=root))
+        if batcher:
             yield batch()
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
