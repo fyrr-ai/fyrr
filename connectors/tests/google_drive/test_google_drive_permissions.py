@@ -1,7 +1,6 @@
 """`permissions = "sync"`: the mapping, the permission stream and
 the membership snapshot (block B)."""
 
-import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -434,23 +433,42 @@ def test_shared_drive_grants_split_at_the_writer_row_bound(
     assert len(ends) == 1
 
 
+def shared_documents(drive: FakeDrive, documents: int, readers_each: int) -> dict[str, set[str]]:
+    """Documents owned by Alice, each shared with readers of its own; the
+    readers each document must carry, by root."""
+    expected = {}
+    for number in range(documents):
+        root = f"doc-{number:03}"
+        drive.put(root, b"Shared.", owner=ALICE, name=f"Doc {number}")
+        addresses = [
+            f"reader-{reader_number:02}-of-doc-{number:03}-long-team@example.com"
+            for reader_number in range(readers_each)
+        ]
+        for address in addresses:
+            drive.share(root, type="user", emailAddress=address)
+        expected[root] = {f"usr:{ALICE}", *(f"usr:{address}" for address in addresses)}
+    return expected
+
+
+def readers_by_root(result: testkit.SyncResult) -> dict[str, set[str]]:
+    """The readers each document was sent with; a document sent twice fails."""
+    entries = [entry for document in result.documents for entry in document["body"]["documents"]]
+    by_root = {entry["root_id"]: set(entry["readers"]) for entry in entries}
+    assert len(by_root) == len(entries)
+    return by_root
+
+
 # The documents of a permission read are cut at the negotiated header size as
 # well as at the writer's row bound: 160 documents of 25 readers each encode to
 # more than a 200 KiB frame, though each fits alone. Each part
-# carries whole documents and the read's cursor; a small read is one part.
+# carries whole documents with their own readers and the read's cursor; a small
+# read is one part.
 @pytest.mark.parametrize(("documents", "parts"), [(160, 2), (4, 1)])
 def test_document_permissions_split_at_the_negotiated_frame_size(
     drive: FakeDrive, documents: int, parts: int
 ) -> None:
     drive.page_size = 1000
-    for number in range(documents):
-        drive.put(f"doc-{number:03}", b"Shared.", owner=ALICE, name=f"Doc {number}")
-        for reader_number in range(25):
-            drive.share(
-                f"doc-{number:03}",
-                type="user",
-                emailAddress=f"reader-{reader_number:02}-of-a-long-team-name@example.com",
-            )
+    expected = shared_documents(drive, documents, 25)
     limits = replace(testkit.DEFAULT_LIMITS, max_bytes=204_800)
     result = testkit.run_sync(
         "google-drive",
@@ -460,15 +478,25 @@ def test_document_permissions_split_at_the_negotiated_frame_size(
         permissions="sync",
         limits=limits,
     )
-    bodies = [document["body"]["documents"] for document in result.documents]
-    sent = [part for part in bodies if part]
-    assert len(sent) == parts
-    roots = [entry["root_id"] for part in sent for entry in part]
-    assert sorted(roots) == [f"doc-{number:03}" for number in range(documents)]
-    assert all(len(entry["readers"]) == 26 for part in sent for entry in part)
+    # The test kit checks every part's header against `limits`.
+    assert (
+        len([document for document in result.documents if document["body"]["documents"]]) == parts
+    )
+    assert readers_by_root(result) == expected
     assert len({document["cursor"]["end"] for document in result.documents}) == 1
-    for document in result.documents:
-        assert len(json.dumps(document, separators=(",", ":")).encode()) <= limits.max_bytes
+
+
+# A read of several pages is sent in several flushes of at most 256 documents,
+# each with the cursor of the pages read so far: every document is sent once,
+# with its own readers, and the flushes carry at least three distinct cursors.
+def test_document_permissions_of_many_pages_are_sent_once_each(drive: FakeDrive) -> None:
+    drive.page_size = 100
+    expected = shared_documents(drive, 600, 3)
+    result = testkit.run_sync(
+        "google-drive", "permissions", settings=SETTINGS, scope={}, permissions="sync"
+    )
+    assert readers_by_root(result) == expected
+    assert len({document["cursor"]["end"] for document in result.documents}) >= 3
 
 
 def test_a_document_whose_permissions_exceed_a_frame_alone_fails_the_read(
