@@ -137,8 +137,8 @@ impl MirrorStore {
             return self.pass_through(location, options, &counters).await;
         };
         let file = self.directory.join(name);
-        // A fill that may not evict is answered without a request instead.
-        if crate::sync::lock(&self.oversized).contains(&file) && fill.is_none_or(|f| f.evict) {
+        // A fill is answered without a request instead.
+        if crate::sync::lock(&self.oversized).contains(&file) && fill.is_none() {
             return self.pass_through(location, options, &counters).await;
         }
         let size = self
@@ -223,15 +223,41 @@ impl MirrorStore {
             }
             drop(opened);
             self.discard_blob(&file)?;
+        } else if file.symlink_metadata().is_ok() {
+            // A complete copy that failed verification is replaced: its room is
+            // released before the download reserves its own. The download flock
+            // is ours, so no other process publishes this object meanwhile.
+            self.discard_blob(&file)?;
         }
-        // A fill that may not evict reserves its room here, checked and taken
-        // under the locks before any request, as the partial file's length. The
-        // download flock is ours, so a partial of this name is dead.
+        // An object of a known size, a fill's or a pinned file's, reserves its
+        // room here, checked and taken under the locks before any request, as
+        // the partial file's length; only a fill that may evict, or a read,
+        // evicts unpinned files for it. Without room a fill answers with the
+        // manifest's head and a read goes past the mirror: no request is made
+        // for a body nobody keeps. The download flock is ours, so a partial of
+        // this name is dead.
         let mut reserved = None;
-        if let Some(Fill { size, evict: false }) = fill {
+        if let Some(size) = expected {
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
-            if size > self.max_bytes || self.used_bytes()?.saturating_add(size) > self.max_bytes {
-                return Ok(Self::head_result(location, &file, size));
+            let evict = fill.is_none_or(|fill| fill.evict);
+            let room = if size > self.max_bytes {
+                Self::remember_oversized(&self.oversized, file.clone());
+                false
+            } else if evict {
+                // The complete file supersedes any pages of the same object;
+                // their room is released before the complete file reserves its own.
+                self.remove_pages(&file).map_err(|_| Self::failure())?;
+                self.make_room(size)?
+            } else {
+                self.used_bytes()?.saturating_add(size) <= self.max_bytes
+            };
+            if !room {
+                if fill.is_some() {
+                    return Ok(Self::head_result(location, &file, size));
+                }
+                drop(_host);
+                drop(_lock);
+                return self.pass_through(location, options, counters).await;
             }
             let output = std::fs::OpenOptions::new()
                 .write(true)
@@ -269,10 +295,7 @@ impl MirrorStore {
             if !self.make_room(metadata.size)? {
                 drop(_host);
                 drop(_lock);
-                self.record(counters, Io::Request, 1);
-                let result = self.target().get_opts(location, options).await?;
-                self.record(counters, Io::Bytes, result.range.end - result.range.start);
-                return Ok(result);
+                return self.pass_through(location, options, counters).await;
             }
             let output = std::fs::OpenOptions::new()
                 .write(true)

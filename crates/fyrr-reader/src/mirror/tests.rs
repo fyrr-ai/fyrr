@@ -1724,3 +1724,257 @@ async fn a_partial_left_by_a_failed_download_does_not_stop_pages() {
     f.read(0..10).await.unwrap();
     assert!(f.exists("sparse") && !f.exists("partial"));
 }
+
+/// A fill without room makes no request and counts no byte: the pinned size
+/// is checked against the room before the request, so no body is fetched to
+/// be dropped and no head stands in for it.
+#[tokio::test]
+async fn an_evicting_fill_without_room_makes_no_request() {
+    let directory = temporary_directory("fill-no-room");
+    let mirror = bound_mirror(&directory, 150_000);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 2, 100_000).await;
+    let _lease = mirror.pin(&files).await.unwrap();
+    // One file fits; the other cannot evict the first, which is pinned.
+    assert_eq!(
+        mirror.prewarm(source.clone(), &files).await,
+        Err(MirrorCapacityExhausted)
+    );
+    let totals = mirror.totals();
+    assert_eq!((totals.requests, totals.bytes), (1, 100_000));
+    assert_eq!(blob_bytes(&directory), 100_000);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A complete copy that fails verification is replaced by the next read even
+/// when the mirror's free room is less than its size: its own room is
+/// released first.
+#[tokio::test]
+async fn a_damaged_complete_file_on_a_tight_mirror_is_replaced() {
+    let f = PagedFixture::new("pages-damaged-tight", 150_000).await;
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&f.blob)
+        .unwrap()
+        .write_all(b"rot")
+        .unwrap();
+    let restarted = Arc::new({
+        let mut restarted = MirrorStore::new(f.directory.clone(), 150_000).unwrap();
+        restarted.whole_bytes = 0;
+        restarted.bind_dataset("s3://bucket/dataset.lance").unwrap();
+        restarted
+    });
+    let _lease = restarted.pin(&f.files).await.unwrap();
+    let store = restarted.wrap("s3$bucket", f.source.clone());
+    let expected = PagedFixture::bytes(0);
+    for range in [0..10_usize, 5_000..5_010, 90_000..90_100] {
+        assert_eq!(
+            store
+                .get_range(&f.path, range.start as u64..range.end as u64)
+                .await
+                .unwrap()
+                .to_vec(),
+            expected[range]
+        );
+    }
+    assert_eq!(
+        restarted.totals().requests,
+        1,
+        "one whole download heals it"
+    );
+    assert!(restarted.verified_file(&f.blob).await.unwrap());
+}
+
+/// `prewarm_if_room` goes on past a file without room: the later files that
+/// fit are copied whole.
+#[tokio::test]
+async fn prewarm_if_room_copies_the_files_after_one_without_room() {
+    let directory = temporary_directory("room-after");
+    let mirror = bound_mirror(&directory, 150_000);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let mut files = Vec::new();
+    for index in 0..20 {
+        let size = if index == 0 { 200_000 } else { 5_000 };
+        let path = format!("data/f{index:03}.lance");
+        source
+            .put(
+                &Path::from(format!("dataset.lance/{path}")),
+                vec![u8::try_from(index).unwrap(); size].into(),
+            )
+            .await
+            .unwrap();
+        files.push(fyrr_core::envelope::FileRef {
+            path,
+            size_bytes: size as u64,
+        });
+    }
+    let _lease = mirror.pin(&files).await.unwrap();
+    assert_eq!(
+        mirror.prewarm_if_room(source.clone(), &files).await,
+        Err(MirrorCapacityExhausted)
+    );
+    assert_eq!(blob_bytes(&directory), 19 * 5_000);
+    let totals = mirror.totals();
+    assert_eq!((totals.requests, totals.bytes), (19, 19 * 5_000));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// An object store whose bodies stop halfway until `release` is notified.
+#[derive(Debug)]
+struct StalledBodies {
+    inner: Arc<object_store::memory::InMemory>,
+    release: Arc<tokio::sync::Notify>,
+}
+impl std::fmt::Display for StalledBodies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StalledBodies")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for StalledBodies {
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let result = self.inner.get_opts(location, options).await?;
+        let bytes = result.bytes().await?;
+        let half = bytes.len() / 2;
+        let release = self.release.clone();
+        let (first, rest) = (bytes.slice(..half), bytes.slice(half..));
+        let body = futures::stream::iter([Ok(first)]).chain(futures::stream::once(async move {
+            release.notified().await;
+            Ok(rest)
+        }));
+        Ok(object_store::GetResult {
+            payload: object_store::GetResultPayload::Stream(Box::pin(body)),
+            ..self
+                .inner
+                .get_opts(
+                    location,
+                    object_store::GetOptions {
+                        head: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|head| object_store::GetResult {
+                    range: 0..head.meta.size,
+                    ..head
+                })?
+        })
+    }
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+/// A whole download cancelled halfway through its body keeps nothing and
+/// holds no room: the next read downloads the file again and serves it whole.
+#[tokio::test]
+async fn a_download_cancelled_mid_body_keeps_nothing() {
+    let (directory, mirror, _store, _lease, path) =
+        small_file("cancel-mid-body", 1 << 20, PagedFixture::bytes(3)).await;
+    let source = Arc::new(object_store::memory::InMemory::new());
+    source
+        .put(&path, PagedFixture::bytes(3).into())
+        .await
+        .unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let stalled = mirror.wrap(
+        "s3$bucket",
+        Arc::new(StalledBodies {
+            inner: source.clone(),
+            release: release.clone(),
+        }),
+    );
+    let cut = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        stalled.get_range(&path, 0..10),
+    )
+    .await;
+    assert!(cut.is_err(), "the body never finished");
+    let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    assert!(!blob.exists() && !blob.with_extension("checksum").exists());
+    let store = mirror.wrap("s3$bucket", source);
+    let before = mirror.totals().requests;
+    assert_eq!(
+        store
+            .get_range(&path, 0..PAGED_SIZE as u64)
+            .await
+            .unwrap()
+            .to_vec(),
+        PagedFixture::bytes(3)
+    );
+    assert_eq!(mirror.totals().requests - before, 1);
+    assert!(mirror.verified_file(&blob).await.unwrap());
+    assert_eq!(
+        blob_bytes(&directory),
+        PAGED_SIZE as u64,
+        "the cut partial holds no room"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Two readers of one file at once: one download, both answered with its bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_readers_of_one_file_download_it_once() {
+    let (directory, mirror, store, _lease, path) =
+        small_file("two-readers", 1 << 20, PagedFixture::bytes(5)).await;
+    let expected = PagedFixture::bytes(5);
+    let (a, b) = tokio::join!(
+        store.get_range(&path, 0..1_000),
+        store.get_range(&path, 50_000..PAGED_SIZE as u64)
+    );
+    assert_eq!(a.unwrap().to_vec(), expected[..1_000]);
+    assert_eq!(b.unwrap().to_vec(), expected[50_000..]);
+    assert_eq!(mirror.totals().requests, 1);
+    std::fs::remove_dir_all(directory).unwrap();
+}

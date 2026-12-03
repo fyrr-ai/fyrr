@@ -674,8 +674,9 @@ impl MirrorStore {
             return Err(std::io::Error::other("storage_unavailable"));
         }
         holder.lock()?;
+        // Read only while this process holds its lock; after a crash the lock
+        // is gone and the lease with it, so it needs no sync.
         serde_json::to_writer(&mut holder, &blobs)?;
-        holder.sync_all()?;
         crate::sync::lock(&self.manifest_sizes).extend(
             blobs
                 .iter()
@@ -1038,7 +1039,12 @@ impl MirrorStore {
         // Ordered by (capacity failure, manifest index); the smallest wins.
         let mut first: Option<((bool, usize), ReaderError)> = None;
         loop {
-            while first.is_none()
+            // A file without room stops warming, which evicts for later files
+            // in vain; a fill that only takes free room goes on to the files
+            // after it, which may fit.
+            while first
+                .as_ref()
+                .is_none_or(|((capacity, _), _)| !warming && *capacity)
                 && running.len() < Self::PREWARM_CONCURRENCY
                 && let Some((index, file)) = pending.next()
             {

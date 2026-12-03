@@ -33,6 +33,8 @@ use futures::TryStreamExt;
 use std::os::unix::fs::FileExt;
 
 const PAGE: u64 = 4096;
+/// `PAGE` as a length in memory.
+const PAGE_BYTES: usize = 4096;
 const ENTRY_BYTES: usize = 16;
 const ENTRY: u64 = ENTRY_BYTES as u64;
 const HEADER_BYTES: usize = 128;
@@ -94,7 +96,7 @@ struct Fetched {
     end: u64,
     /// The object size the response stated.
     size: u64,
-    bytes: Vec<u8>,
+    bytes: axum::body::Bytes,
 }
 
 impl MirrorStore {
@@ -145,9 +147,6 @@ impl MirrorStore {
     /// An offset or length within one response or page.
     fn local(value: u64) -> Result<usize> {
         usize::try_from(value).map_err(|_| Self::failure())
-    }
-    fn page_len(size: u64, page: u64) -> u64 {
-        PAGE.min(size - page * PAGE)
     }
     fn page_digest(bytes: &[u8]) -> [u8; ENTRY_BYTES] {
         let digest = Sha256::digest(bytes);
@@ -235,35 +234,58 @@ impl MirrorStore {
         header.get_mut(TAG..TAG + tag.len())?.copy_from_slice(tag);
         Some(header)
     }
-    /// The bytes of `page` when it is present and matches its entry. A page
-    /// verified once in this generation of the map is not hashed again.
-    fn read_page(
+    /// The pages `first..end` read with one `pread` of their span into
+    /// `span`, which starts at page `first`, and whether each is present and
+    /// matches its entry. A page verified once in this generation of the map is
+    /// not hashed again; the entries of the others are read with one `pread`.
+    fn read_span(
         &self,
         blob: &std::path::Path,
         pages: &Pages,
-        size: u64,
-        page: u64,
-    ) -> Option<Vec<u8>> {
-        let verified = crate::sync::lock(&self.verified_pages)
+        (first, end): (u64, u64),
+        span: &mut [u8],
+    ) -> Vec<bool> {
+        let count = usize::try_from(end - first).unwrap_or(0);
+        if pages.sparse.read_exact_at(span, first * PAGE).is_err() {
+            return vec![false; count];
+        }
+        let mut present = crate::sync::lock(&self.verified_pages)
             .get(blob)
-            .is_some_and(|v| v.generation == pages.generation && v.get(page));
-        let mut bytes = vec![0; usize::try_from(Self::page_len(size, page)).ok()?];
-        pages.sparse.read_exact_at(&mut bytes, page * PAGE).ok()?;
-        if verified {
-            return Some(bytes);
+            .filter(|v| v.generation == pages.generation)
+            .map_or_else(
+                || vec![false; count],
+                |v| (first..end).map(|page| v.get(page)).collect(),
+            );
+        if present.iter().all(|verified| *verified) {
+            return present;
         }
-        let mut entry = [0; ENTRY_BYTES];
-        pages
+        let mut entries = vec![0; count * ENTRY_BYTES];
+        if pages
             .map
-            .read_exact_at(&mut entry, HEADER + page * ENTRY)
-            .ok()?;
-        if entry == [0; ENTRY_BYTES] || Self::page_digest(&bytes) != entry {
-            return None;
+            .read_exact_at(&mut entries, HEADER + first * ENTRY)
+            .is_err()
+        {
+            return present;
         }
-        self.mark_verified(blob, pages.generation, page);
-        Some(bytes)
+        let mut checked = Vec::new();
+        for (index, (bytes, entry)) in span
+            .chunks(PAGE_BYTES)
+            .zip(entries.chunks(ENTRY_BYTES))
+            .enumerate()
+        {
+            if present[index] || entry == [0; ENTRY_BYTES] || Self::page_digest(bytes) != entry {
+                continue;
+            }
+            present[index] = true;
+            checked.push(first + index as u64);
+        }
+        self.mark_verified(blob, pages.generation, &checked);
+        present
     }
-    fn mark_verified(&self, blob: &std::path::Path, generation: [u8; 16], page: u64) {
+    fn mark_verified(&self, blob: &std::path::Path, generation: [u8; 16], pages: &[u64]) {
+        if pages.is_empty() {
+            return;
+        }
         let mut verified = crate::sync::lock(&self.verified_pages);
         let entry = verified.entry(blob.to_owned()).or_default();
         if entry.generation != generation {
@@ -272,7 +294,9 @@ impl MirrorStore {
                 bits: Vec::new(),
             };
         }
-        entry.set(page);
+        for page in pages {
+            entry.set(*page);
+        }
     }
     /// Missing pages grouped into requests: gaps up to `GAP_PAGES` are fetched
     /// with their neighbours, and no request exceeds `FETCH_PAGES`.
@@ -314,7 +338,7 @@ impl MirrorStore {
                 first,
                 end,
                 size: response.meta.size,
-                bytes: Vec::new(),
+                bytes: axum::body::Bytes::new(),
             };
             return Ok((fetched, Vec::new()));
         }
@@ -322,7 +346,7 @@ impl MirrorStore {
             return Err(Self::failure());
         }
         let tag = response.meta.e_tag.clone().unwrap_or_default().into_bytes();
-        let bytes = response.bytes().await?.to_vec();
+        let bytes = response.bytes().await?;
         self.record(counters, Io::Bytes, bytes.len() as u64);
         if bytes.len() as u64 != range.end - range.start {
             return Err(Self::failure());
@@ -348,25 +372,28 @@ impl MirrorStore {
         counters: &IoCounters,
     ) -> Result<GetResult> {
         let (first, end) = (range.start / PAGE, range.end.div_ceil(PAGE));
-        let (mut pages, mut held) = {
+        // The pages of the range, page-aligned: one buffer, read with one
+        // `pread`, completed from the fetched runs, and answered as a slice.
+        let start = first * PAGE;
+        let (mut pages, mut span, present) = {
             let mirror = self.clone();
             let blob = blob.to_owned();
+            let len = Self::local((end * PAGE).min(size) - start)?;
             tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut span = vec![0; len];
                 let Some(pages) = Self::open_pages(&blob, size).map_err(|_| Self::failure())?
                 else {
-                    return Ok((None, vec![None; Self::local(end - first)?]));
+                    return Ok((None, span, vec![false; Self::local(end - first)?]));
                 };
-                let held = (first..end)
-                    .map(|page| mirror.read_page(&blob, &pages, size, page))
-                    .collect::<Vec<_>>();
-                Ok((Some(Arc::new(pages)), held))
+                let present = mirror.read_span(&blob, &pages, (first, end), &mut span);
+                Ok((Some(Arc::new(pages)), span, present))
             })
             .await
             .map_err(|_| Self::failure())??
         };
         let missing: Vec<u64> = (first..end)
-            .zip(&held)
-            .filter(|(_, bytes)| bytes.is_none())
+            .zip(&present)
+            .filter(|(_, present)| !**present)
             .map(|(page, _)| page)
             .collect();
         if missing.is_empty() {
@@ -395,11 +422,16 @@ impl MirrorStore {
             }
             let fetched: Vec<Fetched> = responses.into_iter().map(|(f, _)| f).collect();
             for f in &fetched {
-                for page in f.first..f.end {
-                    let start = Self::local((page - f.first) * PAGE)?;
-                    let len = Self::local(Self::page_len(size, page))?;
-                    held[Self::local(page - first)?] = Some(f.bytes[start..start + len].to_vec());
+                // A run may reach past the range for the pages it groups.
+                let from = f.first.max(first);
+                let to = f.end.min(end);
+                if from >= to {
+                    continue;
                 }
+                let source = Self::local((from - f.first) * PAGE)?;
+                let target = Self::local((from - first) * PAGE)?;
+                let len = Self::local((to * PAGE).min(size) - from * PAGE)?;
+                span[target..target + len].copy_from_slice(&f.bytes[source..source + len]);
             }
             if pages.is_none() {
                 pages = self.create_pages(blob, size, &tag).await?.map(Arc::new);
@@ -407,24 +439,16 @@ impl MirrorStore {
             if let Some(pages) = pages.clone() {
                 let mirror = self.clone();
                 let blob = blob.to_owned();
-                tokio::task::spawn_blocking(move || {
-                    mirror.store_pages(&blob, &pages, size, &fetched)
-                })
-                .await
-                .map_err(|_| Self::failure())??;
+                tokio::task::spawn_blocking(move || mirror.store_pages(&blob, &pages, &fetched))
+                    .await
+                    .map_err(|_| Self::failure())??;
             }
         }
-        let mut out = Vec::with_capacity(Self::local(range.end - range.start)?);
-        for (page, bytes) in (first..end).zip(held) {
-            let bytes = bytes.ok_or_else(Self::failure)?;
-            let at = page * PAGE;
-            let from = Self::local(range.start.saturating_sub(at))?;
-            let to = Self::local(range.end.min(at + bytes.len() as u64) - at)?;
-            out.extend_from_slice(&bytes[from..to]);
-        }
+        let out = axum::body::Bytes::from(span)
+            .slice(Self::local(range.start - start)?..Self::local(range.end - start)?);
         Ok(GetResult {
             payload: GetResultPayload::Stream(
-                futures::stream::once(async move { Ok(out.into()) }).boxed(),
+                futures::stream::once(async move { Ok(out) }).boxed(),
             ),
             meta: Self::object_meta(location, blob, size),
             range,
@@ -437,23 +461,29 @@ impl MirrorStore {
         &self,
         blob: &std::path::Path,
         pages: &Pages,
-        size: u64,
         fetched: &[Fetched],
     ) -> Result<()> {
         for f in fetched {
-            for page in f.first..f.end {
-                let start = Self::local((page - f.first) * PAGE)?;
-                let bytes = &f.bytes[start..start + Self::local(Self::page_len(size, page))?];
-                pages
-                    .sparse
-                    .write_all_at(bytes, page * PAGE)
-                    .map_err(|_| Self::failure())?;
-                pages
-                    .map
-                    .write_all_at(&Self::page_digest(bytes), HEADER + page * ENTRY)
-                    .map_err(|_| Self::failure())?;
-                self.mark_verified(blob, pages.generation, page);
-            }
+            // The run's pages with one write, then their entries with one: no
+            // entry is written before its page.
+            pages
+                .sparse
+                .write_all_at(&f.bytes, f.first * PAGE)
+                .map_err(|_| Self::failure())?;
+            let entries: Vec<u8> = f
+                .bytes
+                .chunks(PAGE_BYTES)
+                .flat_map(Self::page_digest)
+                .collect();
+            pages
+                .map
+                .write_all_at(&entries, HEADER + f.first * ENTRY)
+                .map_err(|_| Self::failure())?;
+            self.mark_verified(
+                blob,
+                pages.generation,
+                &(f.first..f.end).collect::<Vec<_>>(),
+            );
         }
         Ok(())
     }
