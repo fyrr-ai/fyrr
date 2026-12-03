@@ -185,6 +185,9 @@ fn follow_supervisor() -> io::Result<()> {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?
     };
     std::thread::spawn(move || {
+        // A launcher that blocks `SIGTERM` passes its mask on to the worker:
+        // this thread takes the signal, or it would stay pending.
+        unblock_terminate();
         runtime.block_on(ended.recv());
         end();
     });
@@ -194,6 +197,22 @@ fn follow_supervisor() -> io::Result<()> {
         end();
     }
     Ok(())
+}
+
+/// Lets the calling thread take `SIGTERM`; other threads keep their mask. A
+/// signal that arrived while it was blocked is delivered now.
+#[allow(unsafe_code)]
+fn unblock_terminate() {
+    // SAFETY: `set` is initialized by `sigemptyset` before `sigaddset` and
+    // `pthread_sigmask` read it, and `pthread_sigmask` changes only this
+    // thread's mask. Each call fails only for an invalid signal or `how`,
+    // which these are not.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
 }
 
 /// A separate local result socket, never stdout/stderr. Linux abstract sockets

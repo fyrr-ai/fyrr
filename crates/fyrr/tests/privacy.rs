@@ -1191,6 +1191,66 @@ mod providers {
     /// group with it: the worker, its Python host and the provider's child.
     #[test]
     fn a_worker_group_ends_with_its_supervisor() {
+        worker_group_ends_with_its_supervisor(false);
+    }
+
+    /// The same when a launcher started the supervisor with `SIGTERM` blocked,
+    /// a mask its worker inherits: the worker's thread for the signal takes it.
+    #[test]
+    fn a_worker_group_ends_with_its_supervisor_with_sigterm_blocked() {
+        worker_group_ends_with_its_supervisor(true);
+    }
+
+    /// A worker whose supervisor died before the worker set its parent-death
+    /// signal ends at once: its parent is no longer the supervisor its result
+    /// socket names.
+    #[test]
+    fn a_worker_of_a_dead_supervisor_ends_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+        // A Python host that never answers: a worker that went on to start it
+        // would wait past the bound; only the worker's own check ends it sooner.
+        let sandbox = Sandbox::new("privacy-worker-dead-supervisor");
+        let python = sandbox.output().join("venv/bin/python");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let dead = gone.id();
+        gone.wait().unwrap();
+        let mut worker = common::fyrr()
+            .args(["writer", "__worker", "discover"])
+            .env("VIRTUAL_ENV", sandbox.output().join("venv"))
+            .env("FYRR_WORKER_RESULT", format!("fyrr-worker-{dead}-0"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = worker.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if status.is_none() {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{}", worker.id())])
+                .status();
+            let _ = worker.wait();
+        }
+        let status = status.expect("the worker outlived its dead supervisor by 2 s");
+        assert!(!status.success(), "{status:?}");
+    }
+
+    /// The supervisor started with `SIGTERM` blocked when `blocked`.
+    #[allow(unsafe_code)]
+    fn worker_group_ends_with_its_supervisor(blocked: bool) {
         use std::os::unix::process::CommandExt;
         use std::time::{Duration, Instant};
         let mut sentinels = Sentinels::new();
@@ -1209,7 +1269,8 @@ mod providers {
                 "mode = \"child-timeout\"",
             )),
         );
-        let mut supervisor = common::fyrr()
+        let mut supervisor = common::fyrr();
+        supervisor
             .args([
                 "--config",
                 config.to_str().unwrap(),
@@ -1221,9 +1282,24 @@ mod providers {
             ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+            .process_group(0);
+        if blocked {
+            // SAFETY: between fork and exec the closure only calls the
+            // async-signal-safe `sigemptyset`, `sigaddset` and `sigprocmask`
+            // on a set it owns; the mask survives `exec`.
+            unsafe {
+                supervisor.pre_exec(|| {
+                    let mut set = std::mem::zeroed::<libc::sigset_t>();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGTERM);
+                    if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut supervisor = supervisor.spawn().unwrap();
         let started = Instant::now();
         while !pid_file.exists() && started.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(20));

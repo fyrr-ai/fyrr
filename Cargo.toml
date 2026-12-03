@@ -53,6 +53,9 @@ regex = { version = "1.13", default-features = false, features = ["std"] }
 # Already in the graph through `regex`; parses a filter pattern to refuse flags.
 regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 sha2 = "0.11"
+# Already in the graph through Tokio; unblocks a worker's parent-death signal
+# on the thread that waits for it.
+libc = "0.2"
 # Safe Unix process-group signals and committed-memory limits for workers.
 rustix = { version = "1.1", features = ["process", "stdio", "fs", "rand"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

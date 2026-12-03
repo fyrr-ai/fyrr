@@ -35,6 +35,7 @@ lance-index.workspace = true
 lance.workspace = true
 tokio.workspace = true
 object_store.workspace = true
+libc.workspace = true
 chrono.workspace = true
 arrow-array.workspace = true
 futures.workspace = true
