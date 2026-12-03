@@ -326,6 +326,35 @@ pub fn worker_credentials(
 mod tests {
     use super::*;
 
+    /// A sealed object whose metadata is over its bound is refused from the
+    /// metadata alone: its body is never read.
+    #[tokio::test]
+    async fn a_sealed_object_over_its_bound_is_refused_without_reading_it() {
+        use futures::StreamExt;
+        let size = 40 * 1024 * 1024;
+        let body = futures::stream::poll_fn(|_| -> std::task::Poll<Option<_>> {
+            panic!("the body of an object over its bound was read")
+        })
+        .boxed();
+        let object = object_store::GetResult {
+            payload: object_store::GetResultPayload::Stream(body),
+            meta: object_store::ObjectMeta {
+                location: Path::from("members/large.json"),
+                last_modified: fyrr_core::clock::now(),
+                size,
+                e_tag: None,
+                version: None,
+            },
+            range: 0..size,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        };
+        assert!(matches!(
+            parse_sealed(object, SEAL_MAX).await,
+            Err(WriterError::EncryptedInputInvalid)
+        ));
+    }
+
     /// A sealed credential or membership batch larger than 16 MiB seals to is
     /// refused by its size, as before the directory bounds; the SCIM state and
     /// a snapshot are read up to the largest bound they may be set to.

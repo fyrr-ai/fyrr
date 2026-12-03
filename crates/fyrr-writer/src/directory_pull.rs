@@ -390,10 +390,29 @@ fn least_snapshot_bytes(
         crate::directory::subject_key(config, issuer, "a")?,
         hash_principal(config, "tok", "grp:a")?,
     );
-    // The instant it is published with: its digits are part of the size.
+    Ok(least_published(
+        config,
+        read_started,
+        &user,
+        &group,
+        users,
+        groups,
+    ))
+}
+
+/// The least size of the snapshot of a pull that started at `read_started`, as
+/// it is published: that instant is the one it carries, and its digits count.
+fn least_published(
+    config: &Config,
+    read_started: chrono::DateTime<chrono::Utc>,
+    user: &DirectoryUser,
+    group: &DirectoryGroup,
+    users: usize,
+    groups: usize,
+) -> u64 {
     let mut sample = base(config, "keycloak");
     sample.built_at = read_started;
-    Ok(least_size(sample, &user, &group, users, groups))
+    least_size(sample, user, group, users, groups)
 }
 
 /// The smallest user and group a pull writes, of these hashes.
@@ -505,19 +524,17 @@ mod tests {
             token: hash("tok"),
             members: Vec::new(),
         };
-        // A publication time of six digits; the sample is written with the same.
-        let read_started = chrono::Utc
-            .timestamp_opt(1_796_000_000, 123_456_000)
-            .unwrap();
+        // A pull that started on a whole second publishes no fractional digits;
+        // the clock of the estimate would have nine.
+        let read_started = chrono::Utc.timestamp_opt(1_796_000_000, 0).unwrap();
         for (users, groups) in [(5_000, 0), (5_000, 300), (0, 300)] {
-            let mut full = base(&config, "keycloak");
-            full.built_at = read_started;
-            full.users = vec![pulled.clone(); users];
-            full.groups = vec![empty.clone(); groups];
-            let size = fyrr_core::write_contract(&full).len() as u64;
-            let mut sample = base(&config, "keycloak");
-            sample.built_at = read_started;
-            let least = least_size(sample, &user, &group, users, groups);
+            // What `pull` publishes: the snapshot read, with the instant it started.
+            let mut published = base(&config, "keycloak");
+            published.users = vec![pulled.clone(); users];
+            published.groups = vec![empty.clone(); groups];
+            published.built_at = read_started;
+            let size = fyrr_core::write_contract(&published).len() as u64;
+            let least = least_published(&config, read_started, &user, &group, users, groups);
             // A directory that fits its bound exactly is not refused.
             assert!(least <= size, "{users}, {groups}: {least} over {size}");
             // Short only by what the first of each list adds.
