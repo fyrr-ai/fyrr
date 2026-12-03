@@ -366,6 +366,42 @@ async fn a_slow_renewal_within_the_ttl_keeps_the_lease_on_local_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A renewal whose write is answered late holds the lease no longer than the
+/// expiry it wrote: the local guard runs from when that expiry was computed,
+/// not from the answer, so it never outlives the stored lease. In paused time,
+/// where the wall clock barely moves and the local guard alone decides.
+#[tokio::test(start_paused = true)]
+async fn a_late_answered_renewal_holds_no_longer_than_the_expiry_it_wrote_on_local_storage() {
+    let (config, root) = local_config("late-renewal");
+    put_head(&config).await;
+    let mut lease = LeaseGuard::acquire(&config).await.unwrap();
+    let (store, entered, resume) = held_store(lease.store.clone(), true);
+    let slow = Arc::get_mut(&mut lease).unwrap();
+    let ttl = Duration::from_secs(60);
+    (slow.store, slow.ttl) = (store, ttl);
+    let renewal = lease.keepalive();
+    tokio::time::timeout(ttl, entered.notified())
+        .await
+        .expect("the renewal reached its write");
+    // Its expiry was computed as the write began; the answer comes 20 s later.
+    let written = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let stopping = renewal.stop();
+    resume.notify_one();
+    stopping.await.unwrap();
+    tokio::time::sleep_until(written + ttl - Duration::from_millis(1)).await;
+    assert!(
+        lease.head().await.is_ok(),
+        "live before the expiry it wrote"
+    );
+    tokio::time::sleep_until(written + ttl).await;
+    assert!(
+        matches!(lease.head().await, Err(WriterError::LeaseLost)),
+        "the lease outlived the expiry its renewal wrote"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real S3 conditional writes; scripts/ci"]
 async fn renewals_finish_before_release_on_real_s3() {

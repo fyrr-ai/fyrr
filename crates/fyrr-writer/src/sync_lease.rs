@@ -235,6 +235,9 @@ impl CursorLease {
             };
         let created = matches!(mode, PutMode::Create);
         state.schema_version = rewritten::<CursorState>(state.schema_version)?;
+        // The local guard runs from the instant the stored expiry is counted
+        // from, not from the answer: it never outlives the lease it wrote.
+        let started = Instant::now();
         let now = fyrr_core::clock::now();
         if state.lease.as_ref().is_some_and(|l| l.expires_at > now) {
             return Err(WriterError::SyncBusy);
@@ -262,7 +265,7 @@ impl CursorLease {
             observed: fyrr_reader::storage::observed_durability(config)?,
             store: store.clone(),
             path,
-            held: Mutex::new((state, result.clone(), Instant::now())),
+            held: Mutex::new((state, result.clone(), started)),
             ttl,
         });
         if let Err(error) = crate::commit::sources_allowed(config, store.as_ref(), &root).await {
@@ -301,6 +304,7 @@ impl CursorLease {
             return Err(WriterError::SyncLeaseLost);
         }
         state.lease = held.0.lease.clone();
+        let started = Instant::now();
         state
             .lease
             .as_mut()
@@ -314,7 +318,7 @@ impl CursorLease {
         )
         .await
         .map_err(|_| WriterError::SyncLeaseLost)?;
-        *held = (state, result, Instant::now());
+        *held = (state, result, started);
         Ok(())
     }
     pub async fn release(&self) -> Result<()> {
@@ -348,6 +352,7 @@ impl CursorLease {
                     return false;
                 }
                 let mut state = held.0.clone();
+                let started = Instant::now();
                 state
                     .lease
                     .as_mut()
@@ -361,7 +366,7 @@ impl CursorLease {
                 )
                 .await
                 {
-                    Ok(result) => *held = (state, result, Instant::now()),
+                    Ok(result) => *held = (state, result, started),
                     Err(_) => {
                         held.0
                             .lease
