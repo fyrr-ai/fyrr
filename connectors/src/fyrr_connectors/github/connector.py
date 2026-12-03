@@ -177,12 +177,16 @@ class GitHub(Connector[Settings, Scope]):
                 raise render.InvalidDocument
             parts.append(part)
 
-        for entries in self.client.pages(repo.path + f"/issues/{ref.number}/comments"):
+        for entries in self.client.pages(
+            repo.path + f"/issues/{ref.number}/comments", repository=repo.id
+        ):
             for entry in entries:
                 keep(self._part(repo, ref, entry, "comment"))
         if ref.kind == FeedKind.PR:
             submitted: set[int] = set()
-            for entries in self.client.pages(repo.path + f"/pulls/{ref.number}/reviews"):
+            for entries in self.client.pages(
+                repo.path + f"/pulls/{ref.number}/reviews", repository=repo.id
+            ):
                 for entry in entries:
                     review_id = object_id(entry)
                     if entry.get("state") == "PENDING":
@@ -200,7 +204,9 @@ class GitHub(Connector[Settings, Scope]):
                         raise ValueError("github_review_invalid")
                     submitted.add(review_id)
                     keep(self._part(repo, ref, entry, "review"))
-            for entries in self.client.pages(repo.path + f"/pulls/{ref.number}/comments"):
+            for entries in self.client.pages(
+                repo.path + f"/pulls/{ref.number}/comments", repository=repo.id
+            ):
                 for entry in entries:
                     object_id(entry)
                     comment_review_id = entry.get("pull_request_review_id")
@@ -383,7 +389,9 @@ class GitHub(Connector[Settings, Scope]):
                             raise render.InvalidDocument
                         body = self.tree.blob(repo, file)
                         commits = self.client.pages(
-                            repo.path + "/commits", {"sha": commit, "path": file.path}
+                            repo.path + "/commits",
+                            {"sha": commit, "path": file.path},
+                            repository=repo.id,
                         )
                         latest = next(commits, [])
                         rendered = render.file(

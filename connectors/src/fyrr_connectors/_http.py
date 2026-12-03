@@ -214,16 +214,18 @@ def read_body(response: requests.Response, limit: int, error: Exception) -> byte
     return bytes(data)
 
 
-def next_link(headers, origin, path, error):
+def next_link(headers, origin, path, error, alias=None):
+    """The one `next` link of a page: on `origin`, at `path` or at `alias`, the
+    other name the API gives the same resource."""
     links = requests.utils.parse_header_links(headers.get("Link", ""))
     following = [link.get("url", "") for link in links if link.get("rel") == "next"]
     if not following:
         return None
     target, source = urlsplit(following[0]), urlsplit(origin)
-    if len(following) != 1 or (target.scheme, target.netloc, target.path) != (
-        source.scheme,
-        source.netloc,
-        path,
+    if (
+        len(following) != 1
+        or (target.scheme, target.netloc) != (source.scheme, source.netloc)
+        or target.path not in (path, alias)
     ):
         raise error
     return target
