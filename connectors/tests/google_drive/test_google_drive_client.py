@@ -524,11 +524,9 @@ def test_cumulative_retry_wait_budget_exhaustion(monkeypatch):
     assert sleeps == [3] and now[0] == 3
 
 
-@pytest.mark.parametrize(
-    ("kind", "bobs_feed"), [("content", "/changes/startPageToken"), ("reconcile", "/files")]
-)
-def test_a_feeds_sessions_close_when_its_loop_ends(drive, index, monkeypatch, kind, bobs_feed):
-    """While Bob's feed is read (a content sync, or the listing), no session
+@pytest.mark.parametrize("kind", ["content", "permissions"])
+def test_a_feeds_sessions_close_when_its_loop_ends(drive, index, monkeypatch, kind):
+    """While Bob's feed is read (a content or permission sync), no session
     acting as Alice is still open, and every session is closed at the end."""
     sessions = []
 
@@ -553,10 +551,12 @@ def test_a_feeds_sessions_close_when_its_loop_ends(drive, index, monkeypatch, ki
     drive.put("bobs", b"Bob writes.", owner=BOB)
     open_as_alice = []
     drive.after(
-        lambda path, params: path.endswith(bobs_feed) and drive.requests[-1][0] == BOB,
+        lambda path, params: (
+            path.endswith("/changes/startPageToken") and drive.requests[-1][0] == BOB
+        ),
         lambda: open_as_alice.append([s for s in sessions if s.subject == ALICE and not s.closed]),
     )
-    list(index.run(kind))
+    list(index.run(kind, "sync" if kind == "permissions" else "fixed"))
     assert open_as_alice == [[]]
     assert sessions and all(session.closed for session in sessions)
 
@@ -567,7 +567,8 @@ def test_no_more_sessions_are_open_than_when_none_closed_and_all_close(
 ):
     """Kept to the end, every (thread, user) pair would hold a session: no
     more are open at once, fewer when a feed's exports ran on other
-    threads, and every one is closed."""
+    threads. The listing's sessions are closed before its first part is
+    handed over, every other one at the end."""
     owners = [f"user{number}@example.com" for number in range(6)]
     opened, closed = [], set()
 
@@ -597,8 +598,47 @@ def test_no_more_sessions_are_open_than_when_none_closed_and_all_close(
     for number, owner in enumerate(owners):
         drive.user(owner)
         drive.put(f"doc{number}", b"Text.", owner=owner)
-    list(index.run(kind, owners=owners))
+    batches = index.run(kind, owners=owners)
+    next(batches)
+    if kind == "reconcile":
+        assert {id(s) for s in opened} == closed
+    list(batches)
     assert 0 < most <= len(pairs)
     if kind == "content":
         assert most < len(pairs)
     assert {id(s) for s in opened} == closed
+
+
+#: Sessions a run of six users opens, each asking for one token: what the
+#: connector opened before it closed sessions early (#765).
+TOKENS_BEFORE = {"content": 12, "permissions": 9, "members": 1, "reconcile": 6}
+
+
+@pytest.mark.parametrize("kind", sorted(TOKENS_BEFORE))
+def test_a_run_asks_for_no_more_tokens_than_before(drive, index, monkeypatch, kind):
+    owners = [f"user{number}@example.com" for number in range(6)]
+    used = []
+
+    class Tracked:
+        def __init__(self, subject):
+            self.inner = drive.session(subject)
+
+        def get(self, *args, **kwargs):
+            # A session asks for its token with its first request.
+            if self not in used:
+                used.append(self)
+            return self.inner.get(*args, **kwargs)
+
+        def close(self):
+            self.inner.close()
+
+    monkeypatch.setattr(client, "authorized_session", lambda _c, subject, _a: Tracked(subject))
+    for number, owner in enumerate(owners):
+        drive.user(owner)
+        drive.put(f"doc{number}", b"Text.", owner=owner)
+    # Read as its first member, after that user's own feed.
+    drive.drive("drive-team", "Team", owners[:1])
+    drive.put("team", b"Team notes.", drive="drive-team")
+    mode = "sync" if kind in ("permissions", "members") else "fixed"
+    list(index.run(kind, mode, owners=owners))
+    assert len(used) <= TOKENS_BEFORE[kind]

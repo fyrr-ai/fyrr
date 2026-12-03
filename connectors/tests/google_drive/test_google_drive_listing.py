@@ -85,3 +85,44 @@ def test_a_listing_takes_files_up_to_its_bound(
     else:
         with pytest.raises(ValueError, match="google_drive_aggregate_limit"):
             list(index.run("reconcile"))
+
+
+CAROL = "carol@elsewhere.example"
+SHARED = {"shared_with_me": True}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda drive: drive.unshare("doc-250", f"p-{ALICE}"),
+        lambda drive: drive.touch("doc-250", trashed=True),
+    ],
+    ids=["access-removed", "trashed"],
+)
+def test_a_file_alice_loses_while_the_listing_runs_is_not_listed(
+    drive: FakeDrive, index: Index, change
+) -> None:
+    """250 files of another owner are shared with Alice. Right after the
+    first list page is read she loses the last one: a removed change seen
+    during the listing drops the file from that listing."""
+    drive.page_size = 1000
+    for number in range(1, 251):
+        drive.put(f"doc-{number:03}", b"Shared.", owner=CAROL, shared_with=(ALICE,))
+    drive.after(lambda path, _params: path.endswith("/files"), lambda: change(drive))
+    listed = index.listing(owners=[ALICE], **SHARED)
+    assert len(listed) == 249 and "doc-250" not in listed
+
+
+def test_a_file_one_user_loses_stays_listed_for_another(drive: FakeDrive, index: Index) -> None:
+    """Alice loses a file Bob still has, after her feed was listed. Only her
+    feed reports the change here: Bob's listing keeps the file listed."""
+    drive.put("shared", b"Shared.", owner=CAROL, shared_with=(ALICE, BOB))
+
+    def lose() -> None:
+        file = drive.files["shared"]
+        file["grants"] = [grant for grant in file["grants"] if grant["id"] != f"p-{ALICE}"]
+        file["version"] += 1
+        drive.logs[ALICE].append("shared")
+
+    drive.after(_user_feed_listed, lose)
+    assert index.listing(owners=[ALICE, BOB], **SHARED) == ["shared"]

@@ -1,8 +1,5 @@
-"""Per-user and per-group reads of access facts: a shared drive is read as
-the first user in address order whatever answers first, and one failed
-read fails the pass."""
-
-import threading
+"""Reads per user and per group: a shared drive is read as the first user,
+in address order, who lists it, and one failed read fails the pass."""
 
 import pytest
 from conftest import ALICE, BOB, Index
@@ -10,27 +7,12 @@ from fake_drive import FakeDrive
 
 from fyrr_connectors.google_drive.client import ApiError
 
-CAROL = "carol@example.com"
 
-
-def _slow_for(drive: FakeDrive, subject: str, seconds: float = 0.05) -> None:
-    """Answer `subject`'s requests late, so other users' reads finish first."""
-    real = drive.answer_request
-
-    def answer(who, request):
-        if who == subject:
-            threading.Event().wait(seconds)
-        return real(who, request)
-
-    drive.answer_request = answer
-
-
-def test_a_shared_drive_is_read_as_the_first_user_who_lists_it_whatever_finishes_first(
+def test_a_shared_drive_is_read_as_the_first_user_who_lists_it(
     drive: FakeDrive, index: Index
 ) -> None:
     drive.drive("drive-eng", "Engineering", [ALICE, BOB])
     drive.put("doc", b"Team notes.", drive="drive-eng")
-    _slow_for(drive, ALICE)
     index.sync()
     reads = {who for who, path, _ in drive.requests if path.endswith("/files/doc/export")}
     assert reads == {ALICE}

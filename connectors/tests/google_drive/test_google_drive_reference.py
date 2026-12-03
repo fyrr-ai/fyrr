@@ -1,7 +1,7 @@
 """What a source hands over across content, permissions, members and the
 listing, including changes made while a read runs, against
-`golden/reference.json`, which the connector wrote before its per-user
-reads ran in parallel (#765)."""
+`golden/reference.json`, which the connector wrote before the request
+changes of #765."""
 
 import json
 import os

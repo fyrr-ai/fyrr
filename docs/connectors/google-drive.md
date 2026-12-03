@@ -74,7 +74,9 @@ source that already synced needs `fyrr writer sync --full`.
 - Trashed files are deleted when seen. Hard deletes, files that left the
   scope and dropped feeds are removed at the next complete listing, which
   re-lists every feed and re-checks files that moved between feeds while
-  it ran.
+  it ran. A file a feed stops reporting while the listing runs (removed,
+  trashed, moved away) leaves that listing unless another feed still
+  reports it, so the listing hands its IDs over once that check is done.
 - Exports over Google's 10 MB limit, non-rate-limit 403 refusals, unreadable
   exports and text over `document_max_bytes` are quarantined. A 404 is left
   to the listing; other errors fail the sync.
@@ -124,7 +126,8 @@ exactly `scope.owners`.
   pool of eight requests per page. Access facts (each user's shared
   drives, drive and group members, folder restrictions) are read one at a
   time, in a fixed order, so a change made during a pass reaches the reads
-  after it. A user's sessions close when the feed read as that user ends.
+  after it. A user's sessions close when the last content or permission
+  feed read as that user ends, and when the full-ID listing's reads end.
 - The cursor is capped at 16 KiB; split sources with disjoint `owners`
   if their feed state exceeds that bound.
 - A suspended user's My Drive leaves the scope at the next listing; an

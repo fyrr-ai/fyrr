@@ -309,6 +309,8 @@ class GoogleDrive(Connector[Settings, Scope]):
             size, sent = 0, durable
             return batch
 
+        # A user's last feed: a shared drive is read as a user listed before it.
+        last = {feed.subject: feed for feed in feeds}
         for feed in feeds:
             for files, step in pages(self._client, feed, state, self._mime_types):
                 for candidates in self._candidates(feed, files):
@@ -347,90 +349,140 @@ class GoogleDrive(Connector[Settings, Scope]):
                             oversized.discard(change.root_id)
                 step()
                 durable = state.encode()
-            # Every read as the feed's user has ended: its sessions close.
-            self._client.release(feed.subject)
+            if last[feed.subject] is feed:
+                # Every read as the feed's user has ended: its sessions close.
+                self._client.release(feed.subject)
         if pending or durable != sent:
             yield flush()
 
     @_run
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
         feeds = self._open()
-        found: list[str] = []
         settled = False
         fields = LISTING_FIELDS
-        # Every listed ID: another owner's file can be listed by each user it
-        # is shared with, and the catch-up must know what is still missing.
-        seen: set[str] = set()
+        # Every listed ID, and the feed that reports it in scope. A file of
+        # another owner can be listed by each user it is shared with: those
+        # feeds are kept, unchecked against the folder scope until needed, so
+        # that one user losing access does not drop a file others still see.
+        held: dict[str, str] = {}
+        others: dict[str, dict[str, tuple[Feed, dict[str, Any]]]] = {}
         budget = Budget()
 
-        def take(feed: Feed, file: dict[str, Any]) -> bool:
-            if file["id"] in seen or not feed.owns(file) or not self._folders.contain(feed, file):
+        def hold(feed: Feed, file: dict[str, Any]) -> bool:
+            """Whether `file` is newly listed, as `feed` reports it."""
+            file_id = file["id"]
+            if not feed.owns(file):
                 return False
-            budget.add(file["id"])
-            seen.add(file["id"])
-            found.append(file["id"])
+            if file_id in held:
+                if held[file_id] != feed.key:
+                    others.setdefault(file_id, {})[feed.key] = (
+                        feed,
+                        {"id": file_id, "parents": file.get("parents")},
+                    )
+                return False
+            if not self._folders.contain(feed, file):
+                return False
+            budget.add(file_id)
+            held[file_id] = feed.key
             return True
 
-        def drain() -> Iterator[str]:
-            ids, found[:] = list(found), []
-            yield from ids
+        def release(feed: Feed, file_id: str) -> None:
+            """`feed` no longer reports the file: it leaves the listing unless
+            another feed still reports it in scope."""
+            if held.get(file_id) != feed.key:
+                if file_id in others:
+                    others[file_id].pop(feed.key, None)
+                    if not others[file_id]:
+                        del others[file_id]
+                return
+            candidates = others.pop(file_id, {})
+            while candidates:
+                key = next(iter(candidates))
+                other, file = candidates.pop(key)
+                if self._folders.contain(other, file):
+                    held[file_id] = key
+                    if candidates:
+                        others[file_id] = candidates
+                    return
+            del held[file_id]
 
         def roots() -> Iterator[str]:
             nonlocal settled
-            types = self._mime_types
-            # The feeds are listed one after another, so a file that moves from a
-            # feed not yet listed into one already listed is in neither listing.
-            # The changes of every feed since before the listing name such a file.
-            began = datetime.now(UTC) + CLOCK_SKEW
-            since = Cursor(feeds={feed.key: start_token(self._client, feed) for feed in feeds})
-            # Any failed page raises: no final part, so nothing is deleted.
-            for feed in feeds:
-                for files in listed(self._client, feed, types, fields):
-                    for file in files:
-                        take(feed, file)
-                    yield from drain()
-                self._client.release(feed.subject)
-            changed = f"{fields},mimeType,trashed,createdTime"
-            drives = {feed.drive_id for feed in feeds if feed.drive_id}
-            owners = {feed.subject for feed in feeds if feed.drive_id is None and feed.owned}
-
-            def elsewhere(file: dict[str, Any]) -> bool:
-                """Whether another feed of this listing reports the file."""
-                if file.get("driveId"):
-                    return file["driveId"] in drives
-                return any(
-                    str(owner.get("emailAddress", "")).lower() in owners
-                    for owner in file.get("owners", [])
-                )
-
-            for _ in range(CATCH_UP_PASSES):
-                # Files the listing missed: taken here, or seen in a feed they
-                # have left for another one, whose changes the next pass reads (a
-                # file that changed feed again while this pass ran). A file
-                # created since the listing began is listed too but asks for no
-                # further pass: it cannot have been missed by moving, and new
-                # files never stop arriving in a large domain.
-                missed = 0
+            try:
+                types = self._mime_types
+                # The feeds are listed one after another, so a file that moves from a
+                # feed not yet listed into one already listed is in neither listing.
+                # The changes of every feed since before the listing name such a file.
+                began = datetime.now(UTC) + CLOCK_SKEW
+                since = Cursor(feeds={feed.key: start_token(self._client, feed) for feed in feeds})
+                # Any failed page raises: no final part, so nothing is deleted.
                 for feed in feeds:
-                    for files, step in pages(
-                        self._client, feed, since, types, changed, recover_invalid=False
-                    ):
-                        for candidates in self._candidates(feed, files, changed, every_folder=True):
-                            for file in candidates:
-                                if file.get("mimeType") not in types or file.get("trashed"):
-                                    continue
-                                unlisted = file["id"] not in seen
-                                if take(feed, file) or (
-                                    unlisted and not feed.owns(file) and elsewhere(file)
-                                ):
-                                    created = _instant(file.get("createdTime"))
-                                    missed += created is None or created <= began
-                        step()
-                        yield from drain()
-                    self._client.release(feed.subject)
-                if not missed:
-                    settled = True
-                    break
+                    for files in listed(self._client, feed, types, fields):
+                        for file in files:
+                            hold(feed, file)
+                changed = f"{fields},mimeType,trashed,createdTime"
+                drives = {feed.drive_id for feed in feeds if feed.drive_id}
+                owners = {feed.subject for feed in feeds if feed.drive_id is None and feed.owned}
+
+                def elsewhere(file: dict[str, Any]) -> bool:
+                    """Whether another feed of this listing reports the file."""
+                    if file.get("driveId"):
+                        return file["driveId"] in drives
+                    return any(
+                        str(owner.get("emailAddress", "")).lower() in owners
+                        for owner in file.get("owners", [])
+                    )
+
+                for _ in range(CATCH_UP_PASSES):
+                    # Files the listing missed: taken here, or seen in a feed they
+                    # have left for another one, whose changes the next pass reads (a
+                    # file that changed feed again while this pass ran). A file
+                    # created since the listing began is listed too but asks for no
+                    # further pass: it cannot have been missed by moving, and new
+                    # files never stop arriving in a large domain. A file a feed
+                    # stopped reporting since the listing began (removed, trashed,
+                    # moved away) leaves the listing as that feed reports it.
+                    missed = 0
+                    for feed in feeds:
+                        for files, step in pages(
+                            self._client,
+                            feed,
+                            since,
+                            types,
+                            changed,
+                            recover_invalid=False,
+                            removed=partial(release, feed),
+                        ):
+                            for candidates in self._candidates(
+                                feed, files, changed, every_folder=True
+                            ):
+                                for file in candidates:
+                                    if file.get("mimeType") not in types or file.get("trashed"):
+                                        release(feed, file["id"])
+                                        continue
+                                    unlisted = file["id"] not in held
+                                    if hold(feed, file) or (
+                                        unlisted and not feed.owns(file) and elsewhere(file)
+                                    ):
+                                        created = _instant(file.get("createdTime"))
+                                        missed += created is None or created <= began
+                                    elif not feed.owns(file) or (
+                                        held.get(file["id"]) == feed.key
+                                        and not self._folders.contain(feed, file)
+                                    ):
+                                        release(feed, file["id"])
+                            step()
+                    if not missed:
+                        settled = True
+                        break
+            finally:
+                # Once every read has ended, or one failed: sessions of the
+                # feeds' users close.
+                for subject in sorted({feed.subject for feed in feeds}):
+                    self._client.release(subject)
+            # Held until every change since the listing began is read: one of
+            # them can remove a file listed early.
+            yield from held
 
         yield from self.listing_batches(cursor, roots(), lambda: settled)
 
@@ -537,6 +589,8 @@ class GoogleDrive(Connector[Settings, Scope]):
                 lambda rows, part, last: PermissionBatch(container_grants=rows, cursor=durable),
             )
             sent = durable
+        # A user's last feed: a shared drive is read as a user listed before it.
+        last = {feed.subject: feed for feed in feeds}
         for feed in feeds:
             for files, step in pages(
                 self._client, feed, state, self._mime_types, PERMISSION_FILE_FIELDS
@@ -560,8 +614,9 @@ class GoogleDrive(Connector[Settings, Scope]):
                             pending[document.root_id] = document
                 step()
                 durable = state.encode()
-            # Every read as the feed's user has ended: its sessions close.
-            self._client.release(feed.subject)
+            if last[feed.subject] is feed:
+                # Every read as the feed's user has ended: its sessions close.
+                self._client.release(feed.subject)
         if pending or durable != sent:
             yield from flush()
 

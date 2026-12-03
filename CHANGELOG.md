@@ -9,11 +9,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
-- Google Drive's full-ID listing asks for 1,000 files per page, Drive's maximum: 5,000
-  files take 5 list requests instead of 50. The documentation now states the listing's
-  bound of 200,000 files per source. Credentials are built once per API, and a feed's
-  sessions close when its read ends. Access facts are still read one at a time, in the
-  same order ([#765](https://github.com/fyrr-ai/fyrr/issues/765)).
+- Google Drive's full-ID listing asks for up to 1,000 files per list request, Drive's
+  maximum, instead of 100. A removed change seen during the listing drops the file from
+  that listing, so the listing holds its IDs until its catch-up has read every change.
+  The documentation now states the listing's bound of 200,000 files per source.
+  Credentials are built once per API; a user's sessions close after the last content or
+  permission feed read as that user, and the listing's once all its reads end. Access facts are still read
+  one at a time, in the same order ([#765](https://github.com/fyrr-ai/fyrr/issues/765)).
 
 - A Jira run reads each project, the application-role list, each group named by a holder or
   comment and each project's role catalog once, and once more before it hands anything over;
