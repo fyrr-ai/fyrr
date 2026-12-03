@@ -432,12 +432,18 @@ async fn no_claim_waits_for_a_dense_search(
         let mut worker = reader.worker().await.unwrap();
         worker.bind_subject(subject, true).await.unwrap();
         worker.search(&dense).await.unwrap();
+        // The search opened the roots and settled the claim, which stays warm.
+        assert!(
+            reader.preparation_reservation.warm() && !reader.preparation_reservation.unsettled()
+        );
         let settled = reader.preparation_reservation.bytes();
         worker.search(&batch(text)).await.unwrap();
         let claimed = worker.response_claim.take().unwrap().num_permits();
         // The claim reserves the vector index files once. The roots of this
         // 1,024-dimension index outgrow them by their per-thread buffers, so
-        // settling keeps the whole claim and returns nothing (#336).
+        // settling keeps the whole claim and returns nothing (#336). What it
+        // returns otherwise, `settling_returns_the_claim_beyond_the_roots`
+        // checks.
         assert!(settled <= reader.preparation_reservation.warm_bytes());
         measured.push((
             settled,
@@ -555,6 +561,7 @@ async fn no_claim_waits_for_a_dense_search(
         let call = ToolCall::Fetch(serde_json::from_value(fetch.clone()).unwrap());
         let reply = cache_test_enqueue(&service, call, subject.clone()).await;
         assert_ne!(reply.await.unwrap().is_error, Some(true));
+        assert!(!reservation.unsettled(), "mirror of {mirror} bytes");
         assert_eq!(reservation.bytes(), settled, "mirror of {mirror} bytes");
     }
     // One namespace answered a fetch and has warmed, a second is idle: a third
@@ -567,10 +574,11 @@ async fn no_claim_waits_for_a_dense_search(
     let reply = cache_test_enqueue(&service, call, subject.clone()).await;
     assert_ne!(reply.await.unwrap().is_error, Some(true));
     let deadline = Instant::now() + std::time::Duration::from_secs(60);
-    while first.bytes() != settled {
+    while first.unsettled() {
         assert!(Instant::now() < deadline, "warming settled nothing");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert_eq!(first.bytes(), settled);
     let open = || async {
         PreparedReader::open_in(&config, pool.clone(), 1024 * 1024, Some(directory.clone()))
             .await
@@ -672,7 +680,7 @@ async fn authorization_cache_budget_on_storage() {
     let config = fyrr_core::config::load(&config_path).unwrap().config;
     let mut reader = PreparedReader::open(&config).await.unwrap();
     // Workers clone the generation's opened version: creating one reads
-    // nothing, and a read on the empty mirror counts for its worker alone.
+    // nothing, and a read counts for its worker alone.
     // The first worker builds the stdio subject's admission into the cache
     // (`open` leaves it empty); the next ones bind the cached one.
     {
@@ -691,7 +699,10 @@ async fn authorization_cache_budget_on_storage() {
         let mut scan = first.dataset.scan();
         scan.project(&["root_id"]).unwrap();
         assert!(scan.try_into_batch().await.unwrap().num_rows() > 0);
-        assert!(first.mirror.counters().requests > 0, "a cold read");
+        // Counting the content rows read the data files already (#780), so the
+        // read may come from the mirror; either way it counts for this worker.
+        let read = first.mirror.counters();
+        assert!(read.requests + read.hits > 0, "a read of the first worker");
         assert_eq!(second.mirror.counters(), Default::default());
     }
     reader.prewarm().await.unwrap();

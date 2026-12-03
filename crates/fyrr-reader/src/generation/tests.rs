@@ -109,6 +109,50 @@ fn underestimated_roots_degrade_and_do_not_retry_the_bad_estimate() {
 
 /// A second subject's admission settles again after searches grew the roots'
 /// scratch (3,387,392 to 3,858,243 bytes at 3,000,000 rows): that must not
+/// Settling returns what the claim holds beyond the opened roots: of a vector
+/// index whose files outweigh its roots, the reservation keeps the row state,
+/// the roots and the per-thread scratch, and the pool gets the rest back.
+#[test]
+fn settling_returns_the_claim_beyond_the_roots() {
+    let config = fyrr_core::config::parse(
+        "[namespace]\nname='budget'\n[storage]\nuri='s3://budget'\n[embedding]\n\
+            endpoint='https://cache.invalid'\n",
+    )
+    .unwrap()
+    .config;
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    let uuid = manifest
+        .indexes
+        .iter()
+        .find(|index| index.name == "vector_idx")
+        .unwrap()
+        .uuid
+        .clone();
+    manifest.files.push(fyrr_core::envelope::FileRef {
+        path: format!("_indices/{uuid}/index.idx"),
+        size_bytes: 32 * 1024 * 1024,
+    });
+    let rows = 10_000;
+    let pages = |bytes: u64| bytes.div_ceil(PAGE_BYTES);
+    let total = 1024 * 1024;
+    let pool = Arc::new(tokio::sync::Semaphore::new(total));
+    let reservation =
+        PreparationReservation::acquire(&config, &manifest, rows, pool.clone()).unwrap();
+    let (warm, scratch) = PreparationReservation::warm_estimate(&config, &manifest, rows);
+    assert_eq!(reservation.bytes(), pages(warm) * PAGE_BYTES);
+    let cold = PreparationReservation::cold_bytes(&config, &manifest, rows);
+    let roots = 1024 * 1024;
+    assert!(reservation.settle(roots).unwrap());
+    assert!(reservation.warm() && !reservation.unsettled());
+    let kept = pages(cold + roots + scratch);
+    assert!(kept < pages(warm));
+    assert_eq!(reservation.bytes(), kept * PAGE_BYTES);
+    assert_eq!(pool.available_permits() as u64, total as u64 - kept);
+}
+
 /// turn the serving generation cold.
 #[test]
 fn only_the_first_settlement_decides() {
