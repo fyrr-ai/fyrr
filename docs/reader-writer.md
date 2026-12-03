@@ -32,18 +32,18 @@ The fixed default of eight supports eight simultaneous clients even on two-core
 hosts, where embedding and storage waits can overlap. Set `concurrency` explicitly
 (1–16) for your workload. Each request uses an independent prepared reader;
 shared native caches are not multiplied by concurrency. Its accounted private
-row-state cost is **64 bytes per physical Lance row per prepared reader**:
-20,000 rows cost 1,280,000 bytes (1.22 MiB). Documents can span many rows.
-The scheduler prepares `concurrency` workers, or twice that when
-`embedding.reader_live = true`, plus one template. At eight and 20,000 rows,
-that is 10.99 MiB (20.75 MiB with live embeddings), plus the shared 32 MiB
+row-state cost is **3 bytes per physical Lance row and 1 KiB per data file
+per prepared reader**: 20,000 rows in one file cost 61,024 bytes (0.06 MiB).
+Documents can span many rows. The scheduler prepares `concurrency` workers, or
+twice that when `embedding.reader_live = true`, plus one template. At eight and
+20,000 rows, that is 0.52 MiB (0.99 MiB with live embeddings), plus the shared 32 MiB
 base reservation. These are derived preparation allowances, not measured total
 RSS or a ceiling on per-request scan and response allocations. See
 [memory sizing](tuning.md#reader-search-and-memory) before raising concurrency.
 On the preserved 20,000-document index (20,020 physical rows), a measurement
 with fresh processes found about 0.33 MiB of additional idle RSS per prepared
-reader; the conservative row-state allowance is 1.22 MiB. Active requests and
-handover require additional space. See the measurement and 1M-row example in
+reader, which the 32 MiB base covers for sixteen of them. Active requests and
+handover require additional space. See the measurements in
 [memory sizing](tuning.md#reader-search-and-memory).
 Pin `concurrency = 2` to retain the previous request and queue limits.
 

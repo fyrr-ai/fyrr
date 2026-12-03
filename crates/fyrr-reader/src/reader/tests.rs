@@ -1204,3 +1204,134 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
         }
     }
 }
+
+/// A `contains` of an array attribute matches once per element: two rows of
+/// 300 matching elements give 600 matches. The scan claims for the matches it
+/// may hold, not for the two rows, and still selects both rows.
+#[tokio::test]
+async fn a_contains_of_many_matching_elements_claims_for_each_match() {
+    use arrow_array::{ListArray, RecordBatchIterator};
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::{DataType, Field, Schema};
+    use lance::index::DatasetIndexExt;
+    use lance_index::scalar::{
+        InvertedIndexParams,
+        inverted::DocumentGranularity,
+        inverted::query::{FtsQuery, MatchQuery, Operator},
+    };
+    let item = Arc::new(Field::new("item", DataType::Utf8, false));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "tags",
+        DataType::List(item.clone()),
+        false,
+    )]));
+    let elements = [vec!["alpha"; 300], vec!["alpha beta"; 300]];
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(ListArray::new(
+            item,
+            OffsetBuffer::from_lengths(elements.iter().map(Vec::len)),
+            Arc::new(StringArray::from(elements.concat())),
+            None,
+        ))],
+    )
+    .unwrap();
+    let root = crate::repo().join("target/lance-pin").join(format!(
+        "contains-elements-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        root.to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["tags"],
+            IndexType::Inverted,
+            Some("attrfts_tags_idx".into()),
+            &InvertedIndexParams::default()
+                .with_position(false)
+                .document_granularity(DocumentGranularity::ListElement),
+            false,
+        )
+        .await
+        .unwrap();
+    let query = FtsQuery::Match(
+        MatchQuery::new("alpha".into())
+            .with_column(Some("tags".into()))
+            .with_operator(Operator::And),
+    );
+    let selected = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1]));
+    let pool = |bytes: u64| crate::generation::MemoryPool {
+        cap: bytes,
+        permits: Arc::new(tokio::sync::Semaphore::new((bytes / 4096) as usize)),
+        spent: Default::default(),
+    };
+    // A scan claims 16 MiB and 160 bytes per match it may hold. Room for the
+    // 600 matches: bounds of 3, 12, 48, 192 and 768.
+    let (scan, per_match) = (16 * 1024 * 1024, 160);
+    let room = scan + per_match * 768;
+    let found = PreparedReader::contains_rows(&dataset, query.clone(), &selected, &pool(room))
+        .await
+        .unwrap();
+    assert_eq!(found.max_len(), Some(2));
+    // Room for 192 matches, which the rows alone would have claimed many times over.
+    let short = scan + per_match * 192;
+    assert_eq!(
+        PreparedReader::contains_rows(&dataset, query, &selected, &pool(short)).await,
+        Err(Busy)
+    );
+}
+
+/// A namespace of one-row fragments: each admission keeps a roaring bitmap per
+/// fragment in both of its masks, far above its bytes per row. The workers'
+/// row-state allowance covers what eight of them hold, built as a binding
+/// builds them (#336).
+#[test]
+fn admissions_of_a_fragmented_namespace_stay_within_the_row_state_allowance() {
+    use lance::dataset::scanner::RowAddrTreeMap;
+    let fragments = 131_072u64;
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.files = (0..fragments)
+        .map(|f| fyrr_core::envelope::FileRef {
+            path: format!("data/{f}.lance"),
+            size_bytes: 1,
+        })
+        .collect();
+    let config = fyrr_core::config::parse(
+        "[namespace]\nname='sizing'\n[storage]\nuri='s3://sizing'\n[embedding]\n\
+            endpoint='https://cache.invalid'\n",
+    )
+    .unwrap()
+    .config;
+    let workers = PreparationReservation::worker_count(&config) as u64;
+    let before = PreparationReservation::rss().unwrap();
+    let held = (0..workers)
+        .map(|_| {
+            let mut eligible = RowAddrTreeMap::new();
+            for fragment in 0..fragments {
+                eligible.insert(fragment << 32);
+            }
+            eligible.optimize();
+            let unindexed = PreparedReader::unindexed_rows(&eligible, |_| false).unwrap();
+            (eligible, unindexed)
+        })
+        .collect::<Vec<_>>();
+    let resident = PreparationReservation::rss()
+        .unwrap()
+        .saturating_sub(before);
+    let allowance =
+        PreparationReservation::cold_bytes(&config, &manifest, fragments) - 32 * 1024 * 1024;
+    assert!(
+        resident <= allowance,
+        "{workers} admissions hold {resident} bytes; the allowance is {allowance}"
+    );
+    drop(std::hint::black_box(held));
+}

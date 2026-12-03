@@ -294,6 +294,14 @@ pub fn filter_sql(filter: &Filter, attributes: &AttributeSchema) -> Result<Strin
     }
 }
 
+/// What a full-text scan of a `contains` or `phrase` condition holds: Lance
+/// keeps every match until the scan ends. Measured with 8 concurrent scans of
+/// 1,000,000 rows (#336), besides the index the native cache holds, a scan held
+/// 27 MiB for 100,000 matches, 60 MiB for 300,000 and 144 MiB for 1,000,000;
+/// 16 MiB and 160 bytes per match cover every measured count.
+const CONTAINS_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const CONTAINS_MATCH_BYTES: u64 = 160;
+
 impl PreparedReader {
     pub(crate) fn metadata(&self, telemetry: Telemetry) -> ResponseMetadata {
         ResponseMetadata {
@@ -425,27 +433,9 @@ impl PreparedReader {
         }
         let mut selected = self.selected_rows().clone();
         for query in queries {
-            let mut scan = self.dataset.scan();
-            scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
-            scan.prefilter(true)
-                .with_row_id_prefilter(selected.clone())
-                .with_row_id();
-            scan.full_text_search(FullTextSearchQuery::new_query(query))
-                .map_err(|_| IncompatibleIndex)?;
-            let mut stream = scan
-                .try_into_stream()
-                .await
-                .map_err(|_| StorageUnavailable)?;
-            let mut allowed = RowAddrTreeMap::new();
-            while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-                for id in ids(&batch)?.values() {
-                    if !selected.selected(*id) {
-                        return Err(AuthorizationUnavailable);
-                    }
-                    allowed.insert(*id);
-                }
-            }
-            selected = RowAddrMask::from_allowed(allowed);
+            selected =
+                Self::contains_rows(&self.dataset, query, &selected, &self.preparation_budget)
+                    .await?;
         }
         self.filter_selection = Some(FilterSelection {
             predicate: self
@@ -456,6 +446,64 @@ impl PreparedReader {
             masked: true,
         });
         Ok(())
+    }
+    /// The rows of `selected` that `query` matches. The scan returns a row once
+    /// for each matching element of an array, so the matches can outnumber the
+    /// rows: it is bounded by what it has claimed, at first one match per
+    /// selected row and one more, and a scan that reaches the bound runs again
+    /// with four times as much. `Busy` when the budget has no room for the claim.
+    pub(crate) async fn contains_rows(
+        dataset: &lance::Dataset,
+        query: FtsQuery,
+        selected: &RowAddrMask,
+        budget: &crate::generation::MemoryPool,
+    ) -> Result<RowAddrMask> {
+        let rows = selected.max_len().unwrap_or_else(|| {
+            dataset
+                .manifest()
+                .fragments
+                .iter()
+                .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
+                .sum()
+        });
+        // A string or a phrase matches a row at most once: one more than the
+        // rows is never reached.
+        let mut bound = rows.saturating_add(1);
+        loop {
+            let _claim = budget
+                .try_claim(
+                    CONTAINS_MATCH_BYTES
+                        .saturating_mul(bound)
+                        .saturating_add(CONTAINS_SCAN_BYTES),
+                )
+                .ok_or(Busy)?;
+            let mut scan = dataset.scan();
+            scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
+            scan.prefilter(true)
+                .with_row_id_prefilter(selected.clone())
+                .with_row_id();
+            let limit = i64::try_from(bound).map_err(|_| Busy)?;
+            scan.full_text_search(FullTextSearchQuery::new_query(query.clone()).limit(Some(limit)))
+                .map_err(|_| IncompatibleIndex)?;
+            let mut stream = scan
+                .try_into_stream()
+                .await
+                .map_err(|_| StorageUnavailable)?;
+            let (mut allowed, mut matches) = (RowAddrTreeMap::new(), 0u64);
+            while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
+                for id in ids(&batch)?.values() {
+                    if !selected.selected(*id) {
+                        return Err(AuthorizationUnavailable);
+                    }
+                    allowed.insert(*id);
+                    matches += 1;
+                }
+            }
+            if matches < bound {
+                return Ok(RowAddrMask::from_allowed(allowed));
+            }
+            bound = bound.saturating_mul(4);
+        }
     }
     /// Whether a query may read the full-text index of an attribute: the
     /// manifest records one.
