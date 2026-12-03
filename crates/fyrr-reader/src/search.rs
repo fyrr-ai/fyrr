@@ -501,7 +501,7 @@ pub struct PreparedReader {
     rows_admitted: bool,
     /// Whether this reader may route by the admission's partition maps.
     maps_enabled: bool,
-    indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
+    pub(crate) indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
     fallback_probes: usize,
     // Native v2 reconstruction allocates scratch per root. Subjects and workers
     // share these publication-bound roots; admissions are immutable and shared.

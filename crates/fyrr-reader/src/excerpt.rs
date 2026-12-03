@@ -49,6 +49,20 @@ pub fn analyzer_params(analyzer: &Analyzer) -> lance_core::Result<InvertedIndexP
     Ok(fts)
 }
 
+/// How many tokens an index built with `analyzer` cuts the search `text` into,
+/// each repeat counted: the terms a full-text search of it looks up.
+pub(crate) fn search_tokens(analyzer: &Analyzer, text: &str) -> Result<u64, String> {
+    let mut tokenizer = analyzer_params(analyzer)
+        .and_then(|params| params.build())
+        .map_err(|error| error.to_string())?;
+    let mut stream = tokenizer.token_stream_for_search(text);
+    let mut tokens = 0;
+    while stream.try_next()?.is_some() {
+        tokens += 1;
+    }
+    Ok(tokens)
+}
+
 /// The tokens of `query` as the index analyzer cuts and reduces them, sorted
 /// and without duplicates.
 fn query_terms(tokenizer: &mut dyn LanceTokenizer, query: &str) -> Result<Vec<String>, String> {
