@@ -132,7 +132,8 @@ fn stress(store: &LocalStore) {
                     log.push(format!("swapped {tag}"));
                     break;
                 }
-                Outcome::Precondition => {}
+                // Another contender's update went through: no holder is frozen.
+                Outcome::Precondition => busy = 0,
                 // On a loaded host a holder can keep the lock past `LOCK_WAIT`
                 // (the stopped contender, or one starved of CPU): the update
                 // fails closed before it renames anything, and is tried again
@@ -256,7 +257,32 @@ fn outcome(result: Result<PutResult>) -> Outcome {
     }
 }
 
-fn child(root: &std::path::Path, action: &str, extra: &[(&str, &std::ffi::OsStr)]) -> Child {
+/// A child process that is killed and reaped when dropped, so a failing
+/// assertion leaves none of a test's children running.
+struct Reaped(Child);
+
+impl std::ops::Deref for Reaped {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Reaped {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        // A child already reaped is not signalled again.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn child(root: &std::path::Path, action: &str, extra: &[(&str, &std::ffi::OsStr)]) -> Reaped {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -273,7 +299,7 @@ fn child(root: &std::path::Path, action: &str, extra: &[(&str, &std::ffi::OsStr)
     for (key, value) in extra {
         command.env(key, value);
     }
-    command.spawn().unwrap()
+    Reaped(command.spawn().unwrap())
 }
 
 /// One storage write in its own process, started by the race and crash tests.
@@ -1120,9 +1146,9 @@ async fn lance_commits_on_a_local_root_are_exclusive() {
     lance_append(&uri, -1, 1).await;
 
     let go = root.join("go-lance");
-    let mut children: Vec<Child> = (0..PROCESSES)
+    let mut children: Vec<Reaped> = (0..PROCESSES)
         .map(|writer| {
-            Command::new(std::env::current_exe().unwrap())
+            let process = Command::new(std::env::current_exe().unwrap())
                 .args([
                     LANCE_CHILD,
                     "--exact",
@@ -1136,7 +1162,8 @@ async fn lance_commits_on_a_local_root_are_exclusive() {
                 .env("FYRR_TEST_LANCE_APPENDS", APPENDS.to_string())
                 .stdout(std::process::Stdio::null())
                 .spawn()
-                .unwrap()
+                .unwrap();
+            Reaped(process)
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1377,6 +1404,9 @@ fn local_store_frozen_holder_bounds_lock_acquisition() {
     let bounded = receive.recv_timeout(Duration::from_secs(120));
     // A stopped writer's staging file is not abandoned: its lock is held.
     let kept = staged(&root).len();
+    // A holder that exited, say killed from outside, released its locks, and
+    // then the reaper rightly removed its file.
+    let held = holder.try_wait().unwrap().is_none();
     // Release the holder even when a regression blocks someone forever.
     holder.kill().unwrap();
     holder.wait().unwrap();
@@ -1385,6 +1415,10 @@ fn local_store_frozen_holder_bounds_lock_acquisition() {
     assert_eq!(read_at(&store, "namespaces/ns/other").0, b"swapped");
     assert_eq!(read_at(&store, "namespaces/ns/created").0, b"created");
     assert!(!root.join("namespaces/ns/retired").exists());
+    assert!(
+        held,
+        "the holder exited before its staging file was counted"
+    );
     assert_eq!(kept, 1, "the reaper left the stopped writer's staging file");
     let (replaced, removed) = bounded.expect("lock acquisition exceeded its bound");
     for error in [
@@ -1563,23 +1597,19 @@ fn local_store_processes_stress_the_same_and_different_objects() {
     let mut busy = 0;
     let mut finished = Vec::new();
     // Contenders give up after `STRESS_BUSY` failed-closed updates in a row;
-    // any still running past this is killed and reaped, never left behind.
+    // any still running past this is killed and reaped when `children` drops.
     let deadline = std::time::Instant::now() + Duration::from_secs(600);
-    for id in 0..PROCESSES {
+    for (id, (process, result)) in children.iter_mut().enumerate() {
         let status = loop {
-            if let Some(status) = children[id].0.try_wait().unwrap() {
+            if let Some(status) = process.try_wait().unwrap() {
                 break status;
             }
-            if std::time::Instant::now() > deadline {
-                for (process, _) in &mut children {
-                    let _ = process.kill();
-                    let _ = process.wait();
-                }
-                panic!("contender {id} still running after ten minutes");
-            }
+            assert!(
+                std::time::Instant::now() <= deadline,
+                "contender {id} still running after ten minutes"
+            );
             std::thread::sleep(Duration::from_millis(50));
         };
-        let result = &children[id].1;
         // The killed contender may have finished first on a fast disk.
         let Ok(log) = std::fs::read_to_string(result) else {
             assert!(id == KILLED && !status.success(), "contender {id}");
