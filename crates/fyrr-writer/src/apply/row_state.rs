@@ -154,7 +154,11 @@ pub fn container_token(config: &Config, source: &str, id: &str) -> Result<String
 }
 
 pub fn state_source(source: &str) -> String {
-    format!("__fyrr_state_{}", &digest(source.as_bytes())[7..39])
+    format!(
+        "{}{}",
+        fyrr_core::connector::STATE_SOURCE_PREFIX,
+        &digest(source.as_bytes())[7..39]
+    )
 }
 pub fn keys_filter(source: &str, roots: &[String]) -> String {
     format!(

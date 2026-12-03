@@ -584,3 +584,83 @@ async fn at_most_three_windows_of_near_words_are_set_aside() {
     assert_eq!(roots, [] as [String; 0]);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// The rows `term` finds at one edit among `eligible`, with their scores, and
+/// the searches that checked a full window of near words.
+async fn fuzzy_hits(
+    dataset: &Dataset,
+    eligible: &RowAddrMask,
+    grant: Option<&RowAddrMask>,
+    term: &str,
+) -> (Vec<(String, u64)>, usize) {
+    use super::lexical::FUZZY_HOLDS;
+    let text = TextMatch {
+        fuzzy: Some((Fuzziness::Edits(1), vec![Analyzer::default()])),
+        ..TextMatch::default()
+    };
+    let rights = grant.map(|rows| FuzzyRights {
+        rows,
+        predicate: None,
+        checks: std::sync::atomic::AtomicUsize::new(FUZZY_CHECKS),
+    });
+    FUZZY_HOLDS.with(|count| count.set(0));
+    let (rows, _, _) =
+        PreparedReader::lexical(dataset, eligible, None, term, &text, rights.as_ref(), LIMIT)
+            .await
+            .unwrap();
+    let hits = rows
+        .into_iter()
+        .map(|row| (row.root, row.score.to_bits()))
+        .collect();
+    (hits, FUZZY_HOLDS.with(std::cell::Cell::get))
+}
+
+/// A caller whose grant admits every live row that holds a document is given
+/// no rights to check near words against (`Admission::every_content_row`): it
+/// makes no check, and finds the rows and scores a check of its grant found,
+/// with deleted rows and a state marker in the table and under a request filter.
+#[tokio::test]
+async fn a_grant_of_every_document_finds_without_checks_what_its_checks_found() {
+    let mut words = one_edit("zebra", "zezra", 60);
+    words.push("zezra".into());
+    let (path, mut dataset) = words_dataset("fuzzy-every-document", &words).await;
+    // A state marker as the writer keeps one beside a deleted document: no
+    // reader, no text, a source no grant names.
+    let schema: Arc<Schema> = Arc::new(dataset.schema().into());
+    let marker = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec![format!(
+                "{}marker",
+                fyrr_core::connector::STATE_SOURCE_PREFIX
+            )])),
+            Arc::new(StringArray::from(vec!["deleted"])),
+            Arc::new(StringArray::from(vec!["state-deleted"])),
+            Arc::new(StringArray::from(vec![""])),
+        ],
+    )
+    .unwrap();
+    dataset
+        .append(RecordBatchIterator::new(vec![Ok(marker)], schema), None)
+        .await
+        .unwrap();
+    dataset
+        .delete(&format!("root_id = '{}'", words[0]))
+        .await
+        .unwrap();
+    // 61 rows of words, one deleted, and the marker.
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 61);
+    assert_eq!(super::authorization::content_rows(&dataset).await, Some(60));
+
+    let documents = mask(1..words.len());
+    let narrowed = mask(1..10);
+    for eligible in [&documents, &narrowed] {
+        let (checked, checks) = fuzzy_hits(&dataset, eligible, Some(&documents), "zebra").await;
+        let (unchecked, none) = fuzzy_hits(&dataset, eligible, None, "zebra").await;
+        assert!(checks > 0, "the grant's window was checked");
+        assert_eq!(none, 0, "no check without rights");
+        assert!(!checked.is_empty());
+        assert_eq!(unchecked, checked);
+    }
+    std::fs::remove_dir_all(path).unwrap();
+}
