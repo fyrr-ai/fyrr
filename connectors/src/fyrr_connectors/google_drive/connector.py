@@ -512,12 +512,19 @@ class GoogleDrive(Connector[Settings, Scope]):
         durable, sent = state.encode(), cursor
         pending: dict[str, DocumentPermission] = {}
 
-        def flush() -> PermissionBatch:
+        def flush() -> Iterator[PermissionBatch]:
+            # Whole documents, within the writer's rows and the negotiated
+            # header size; every part carries the cursor read so far.
             nonlocal sent
-            batch = PermissionBatch(documents=list(pending.values()), cursor=durable)
+            documents, end = list(pending.values()), durable
             pending.clear()
-            sent = durable
-            return batch
+            yield from self.split_batches(
+                SyncKind.PERMISSIONS,
+                sent,
+                documents,
+                lambda rows, part, last: PermissionBatch(documents=rows, cursor=end),
+            )
+            sent = end
 
         if grants:
             # Every part repeats the durable cursor: the writer holds a read whole.
@@ -547,12 +554,12 @@ class GoogleDrive(Connector[Settings, Scope]):
                     for document in read:
                         if document is not None:
                             if len(pending) >= LOOKUP_ROWS:
-                                yield flush()
+                                yield from flush()
                             pending[document.root_id] = document
                 step()
                 durable = state.encode()
         if pending or durable != sent:
-            yield flush()
+            yield from flush()
 
     @_run
     def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:

@@ -1,6 +1,7 @@
 """`permissions = "sync"`: the mapping, the permission stream and
 the membership snapshot (block B)."""
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from fake_drive import ADMIN, FOLDER, SLIDES, FakeDrive
 from fyrr_connectors import EmailVerification, SourceGroup, SourceUser, testkit
 from fyrr_connectors.google_drive.client import ApiError
 from fyrr_connectors.google_drive.permissions import principals, reader, readers, revision
+from fyrr_connectors.validate import ContractViolation
 
 GOLDEN = Path(__file__).parent / "golden"
 CAROL = "carol@example.com"
@@ -430,3 +432,58 @@ def test_shared_drive_grants_split_at_the_writer_row_bound(
         doc["cursor"]["end"] for doc, part in zip(result.documents, grants, strict=True) if part
     }
     assert len(ends) == 1
+
+
+# The documents of a permission read are cut at the negotiated header size as
+# well as at the writer's row bound: 160 documents of 25 readers each encode to
+# more than a 200 KiB frame, though each fits alone. Each part
+# carries whole documents and the read's cursor; a small read is one part.
+@pytest.mark.parametrize(("documents", "parts"), [(160, 2), (4, 1)])
+def test_document_permissions_split_at_the_negotiated_frame_size(
+    drive: FakeDrive, documents: int, parts: int
+) -> None:
+    drive.page_size = 1000
+    for number in range(documents):
+        drive.put(f"doc-{number:03}", b"Shared.", owner=ALICE, name=f"Doc {number}")
+        for reader_number in range(25):
+            drive.share(
+                f"doc-{number:03}",
+                type="user",
+                emailAddress=f"reader-{reader_number:02}-of-a-long-team-name@example.com",
+            )
+    limits = replace(testkit.DEFAULT_LIMITS, max_bytes=204_800)
+    result = testkit.run_sync(
+        "google-drive",
+        "permissions",
+        settings=SETTINGS,
+        scope={},
+        permissions="sync",
+        limits=limits,
+    )
+    bodies = [document["body"]["documents"] for document in result.documents]
+    sent = [part for part in bodies if part]
+    assert len(sent) == parts
+    roots = [entry["root_id"] for part in sent for entry in part]
+    assert sorted(roots) == [f"doc-{number:03}" for number in range(documents)]
+    assert all(len(entry["readers"]) == 26 for part in sent for entry in part)
+    assert len({document["cursor"]["end"] for document in result.documents}) == 1
+    for document in result.documents:
+        assert len(json.dumps(document, separators=(",", ":")).encode()) <= limits.max_bytes
+
+
+def test_a_document_whose_permissions_exceed_a_frame_alone_fails_the_read(
+    drive: FakeDrive,
+) -> None:
+    drive.put("doc-wide", b"Shared.", owner=ALICE, name="Wide")
+    for reader_number in range(100):
+        drive.share("doc-wide", type="user", emailAddress=f"reader-{reader_number:03}@example.com")
+    limits = replace(testkit.DEFAULT_LIMITS, max_bytes=2_048)
+    with pytest.raises(ContractViolation, match=r"exceeds limits\.max_bytes alone"):
+        testkit.run_sync(
+            "google-drive",
+            "permissions",
+            settings=SETTINGS,
+            scope={},
+            permissions="sync",
+            limits=limits,
+        )
