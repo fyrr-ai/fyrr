@@ -1706,3 +1706,99 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     drop(reader);
     drop(observer);
 }
+
+/// Near words follow the caller's grant through `rebuild_admission`: the
+/// reader's own test runs on two fixed sources, `docs` with `zezra` and
+/// `abfyrr-state-x` with sixty earlier words one edit from `zebra`, as a key
+/// granted both and as one granted `docs` alone.
+#[tokio::test]
+#[ignore = "real executable, reader libtest and local storage; scripts/ci"]
+async fn tools_fuzzy_checks_follow_the_grant_on_storage() {
+    const FULL_KEY: usize = 48;
+    const PARTIAL_KEY: usize = 49;
+    let (config, root) = setup();
+    let prefix = std::fs::read_to_string(&config)
+        .unwrap()
+        .split("[[sources]]")
+        .next()
+        .unwrap()
+        .to_owned();
+    let source = |id: &str, readers: &str, fixture: &Path| {
+        format!(
+            "[[sources]]\nid='{id}'\ntype='sentinel-docs'\npermissions='fixed'\nreaders=[{readers}]\n[sources.scope]\nfixture='{}'\n",
+            fixture.display()
+        )
+    };
+    let (docs, other) = (root.join("docs.json"), root.join("other.json"));
+    std::fs::write(
+        &config,
+        format!(
+            "{prefix}\n{}{}[[identity.api_keys]]\nname='full'\nkey={{env='FYRR_TEST_FULL_KEY'}}\nreaders=['grp:docs','grp:other']\n\
+             [[identity.api_keys]]\nname='partial'\nkey={{env='FYRR_TEST_PARTIAL_KEY'}}\nreaders=['grp:docs']\n",
+            source("docs", "'grp:docs'", &docs),
+            source("abfyrr-state-x", "'grp:other'", &other),
+        ),
+    )
+    .unwrap();
+    // Sixty words one edit from `zebra`, its first letter kept, that sort before `zezra`.
+    let mut words = Vec::new();
+    for position in 1..5 {
+        for letter in 'a'..='y' {
+            let mut word: Vec<char> = "zebra".chars().collect();
+            word[position] = letter;
+            let word: String = word.into_iter().collect();
+            if word != "zebra" && word.as_str() < "zezra" && !words.contains(&word) {
+                words.push(word);
+            }
+        }
+    }
+    words.truncate(60);
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("zebra", vector.clone());
+    for (path, grant, texts) in [
+        (&docs, "grp:docs", vec!["zezra".to_owned()]),
+        (&other, "grp:other", words),
+    ] {
+        let documents: Vec<Value> = texts
+            .iter()
+            .map(|text| {
+                root.embedding.insert_both(text, vector.clone());
+                json!({"id": text, "text": text, "title": text, "author": "Ada", "readers": [grant]})
+            })
+            .collect();
+        std::fs::write(
+            path,
+            serde_json::to_vec(&json!({"documents": documents, "cursor": "one"})).unwrap(),
+        )
+        .unwrap();
+    }
+    success(&config, &["writer", "namespace", "create"]);
+    sync_fixture(&config);
+    for command in ["keys", "commit"] {
+        let output = super::coordination::host_command(&config)
+            .args(["writer", command])
+            .env("FYRR_TEST_FULL_KEY", secret(FULL_KEY))
+            .env("FYRR_TEST_PARTIAL_KEY", secret(PARTIAL_KEY))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", report(&output));
+    }
+    let output = Command::new(std::env::var_os("FYRR_ROUTING_TEST_BINARY").unwrap())
+        .args([
+            "search::fts_partition_tests::fuzzy_checks_follow_the_grant_on_storage",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("FYRR_TEST_FUZZY_CONFIG", &config)
+        .env("FYRR_TEST_FUZZY_FULL", secret(FULL_KEY))
+        .env("FYRR_TEST_FUZZY_PARTIAL", secret(PARTIAL_KEY))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed; 0 failed"), "{stdout}");
+}

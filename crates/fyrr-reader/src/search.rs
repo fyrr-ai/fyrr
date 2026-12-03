@@ -323,9 +323,11 @@ impl CachedAdmission {
 #[derive(Debug)]
 pub(crate) struct AuthorizationCache {
     entries: std::collections::VecDeque<(AuthorizationCacheKey, Arc<CachedAdmission>)>,
-    /// The live rows of one content version that hold a document, not a state
-    /// marker; counted once per version (`content_rows`), unknown if that failed.
-    content_rows: Option<(u64, Option<u64>)>,
+    /// The live rows of one content version of one namespace incarnation that
+    /// hold a document, not a state marker; counted once per version
+    /// (`content_rows`), unknown if that failed. A namespace created again
+    /// restarts its versions, so the incarnation is part of the key.
+    content_rows: Option<(String, u64, Option<u64>)>,
     budget: Arc<tokio::sync::Semaphore>,
     max_bytes: usize,
 }
@@ -346,17 +348,22 @@ impl AuthorizationCache {
     pub(crate) fn retain_content(&mut self, version: u64) {
         self.entries.retain(|(key, _)| key.content == version);
         self.entries.shrink_to_fit();
-        if self.content_rows.is_some_and(|(kept, _)| kept != version) {
+        if self
+            .content_rows
+            .as_ref()
+            .is_some_and(|(_, kept, _)| *kept != version)
+        {
             self.content_rows = None;
         }
     }
-    /// The content rows counted for `version`, if they were.
-    pub(crate) fn content_rows(&self, version: u64) -> Option<Option<u64>> {
+    /// The content rows counted for `version` of `incarnation`, if they were.
+    pub(crate) fn content_rows(&self, incarnation: &str, version: u64) -> Option<Option<u64>> {
         self.content_rows
-            .and_then(|(kept, rows)| (kept == version).then_some(rows))
+            .as_ref()
+            .and_then(|(of, kept, rows)| (of == incarnation && *kept == version).then_some(*rows))
     }
-    pub(crate) fn keep_content_rows(&mut self, version: u64, rows: Option<u64>) {
-        self.content_rows = Some((version, rows));
+    pub(crate) fn keep_content_rows(&mut self, incarnation: &str, version: u64, rows: Option<u64>) {
+        self.content_rows = Some((incarnation.to_owned(), version, rows));
     }
     fn get(&mut self, key: &AuthorizationCacheKey) -> Option<Arc<CachedAdmission>> {
         let i = self.entries.iter().position(|(k, _)| k == key)?;

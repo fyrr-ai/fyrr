@@ -2540,7 +2540,11 @@ pub(crate) async fn purge_warnings(
         let rows = dataset
             .scan()
             .project(&["metadata_json", "source_revision"])?
-            .filter("empty(readers) AND source_id NOT LIKE '__fyrr_state_%'")?
+            // `starts_with`, not `LIKE`, whose `_` would match any character.
+            .filter(&format!(
+                "empty(readers) AND NOT starts_with(source_id, '{}')",
+                fyrr_core::connector::STATE_SOURCE_PREFIX
+            ))?
             .limit(Some(64), None)?
             .try_into_batch()
             .await?;

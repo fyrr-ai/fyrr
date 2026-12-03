@@ -250,18 +250,18 @@ impl PreparedReader {
     /// marker: counted once per version for every subject, `None` if a count
     /// failed (no grant is then taken to admit every document).
     async fn content_rows(&self) -> Option<u64> {
-        let version = self.manifest.lance_version;
+        let (incarnation, version) = (&self.manifest.incarnation, self.manifest.lance_version);
         let kept = self
             .admission_cache
             .lock()
             .ok()
-            .and_then(|cache| cache.content_rows(version));
+            .and_then(|cache| cache.content_rows(incarnation, version));
         if let Some(rows) = kept {
             return rows;
         }
         let rows = content_rows(&self.dataset).await;
         if let Ok(mut cache) = self.admission_cache.lock() {
-            cache.keep_content_rows(version, rows);
+            cache.keep_content_rows(incarnation, version, rows);
         }
         rows
     }
@@ -759,8 +759,10 @@ impl PreparedReader {
 pub(super) async fn content_rows(dataset: &lance::Dataset) -> Option<u64> {
     let live = dataset.count_rows(None).await.ok()?;
     let markers = dataset
+        // `starts_with`, not `LIKE`, whose `_` would match any character of a
+        // source id such as `abfyrr-state-x`.
         .count_rows(Some(format!(
-            "source_id LIKE '{}%'",
+            "starts_with(source_id, '{}')",
             fyrr_core::connector::STATE_SOURCE_PREFIX
         )))
         .await

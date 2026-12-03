@@ -625,18 +625,20 @@ async fn a_grant_of_every_document_finds_without_checks_what_its_checks_found() 
     words.push("zezra".into());
     let (path, mut dataset) = words_dataset("fuzzy-every-document", &words).await;
     // A state marker as the writer keeps one beside a deleted document: no
-    // reader, no text, a source no grant names.
+    // reader, no text, a source no grant names. And two rows of a source whose
+    // id `LIKE '__fyrr_state_%'` would take for one: `_` matches any character.
     let schema: Arc<Schema> = Arc::new(dataset.schema().into());
     let marker = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(StringArray::from(vec![format!(
-                "{}marker",
-                fyrr_core::connector::STATE_SOURCE_PREFIX
-            )])),
-            Arc::new(StringArray::from(vec!["deleted"])),
-            Arc::new(StringArray::from(vec!["state-deleted"])),
-            Arc::new(StringArray::from(vec![""])),
+            Arc::new(StringArray::from(vec![
+                format!("{}marker", fyrr_core::connector::STATE_SOURCE_PREFIX),
+                "abfyrr-state-x".into(),
+                "abfyrr-state-x".into(),
+            ])),
+            Arc::new(StringArray::from(vec!["deleted", "logs-1", "logs-2"])),
+            Arc::new(StringArray::from(vec!["state-deleted", "record", "record"])),
+            Arc::new(StringArray::from(vec!["", "filler", "filler"])),
         ],
     )
     .unwrap();
@@ -648,11 +650,11 @@ async fn a_grant_of_every_document_finds_without_checks_what_its_checks_found() 
         .delete(&format!("root_id = '{}'", words[0]))
         .await
         .unwrap();
-    // 61 rows of words, one deleted, and the marker.
-    assert_eq!(dataset.count_rows(None).await.unwrap(), 61);
-    assert_eq!(super::authorization::content_rows(&dataset).await, Some(60));
+    // 61 rows of words, one deleted, the marker and the two rows of logs.
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 63);
+    assert_eq!(super::authorization::content_rows(&dataset).await, Some(62));
 
-    let documents = mask(1..words.len());
+    let documents = mask((1..words.len()).chain([words.len() + 1, words.len() + 2]));
     let narrowed = mask(1..10);
     for eligible in [&documents, &narrowed] {
         let (checked, checks) = fuzzy_hits(&dataset, eligible, Some(&documents), "zebra").await;
@@ -663,4 +665,60 @@ async fn a_grant_of_every_document_finds_without_checks_what_its_checks_found() 
         assert_eq!(unchecked, checked);
     }
     std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The content rows kept for a version are those of one namespace incarnation:
+/// a namespace created again restarts its versions at 1.
+#[test]
+fn content_rows_are_kept_by_incarnation_and_version() {
+    let mut cache = AuthorizationCache::default();
+    cache.keep_content_rows("first", 1, Some(4));
+    assert_eq!(cache.content_rows("first", 1), Some(Some(4)));
+    assert_eq!(cache.content_rows("second", 1), None);
+    assert_eq!(cache.content_rows("first", 2), None);
+    cache.retain_content(2);
+    assert_eq!(cache.content_rows("first", 1), None);
+}
+
+/// On the production path, `rebuild_admission` decides whether a caller's near
+/// words are checked. Run by
+/// `dense_path::tools::tools_fuzzy_checks_follow_the_grant_on_storage` on a
+/// namespace of two fixed sources: `docs`, with `zezra`, and `abfyrr-state-x`,
+/// with sixty earlier words one edit from `zebra`, whose id `LIKE
+/// '__fyrr_state_%'` would take for a state marker. A caller granted both makes
+/// no check; one granted `docs` alone checks, and finds `zezra`.
+#[tokio::test]
+#[ignore = "real publication supplied by dense_path::tools"]
+async fn fuzzy_checks_follow_the_grant_on_storage() {
+    use super::lexical::FUZZY_HOLDS;
+    let path = std::env::var_os("FYRR_TEST_FUZZY_CONFIG").unwrap();
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let reader = PreparedReader::open(&config).await.unwrap();
+    let mut args: SearchInput = serde_json::from_value(
+        serde_json::json!({"query": "zebra", "limit": 20, "output": "metadata"}),
+    )
+    .unwrap();
+    args.members.query_fuzziness = Some(Fuzziness::Edits(1));
+    for (key, every) in [
+        ("FYRR_TEST_FUZZY_FULL", true),
+        ("FYRR_TEST_FUZZY_PARTIAL", false),
+    ] {
+        let mut subject = crate::auth::api_key(&config, &std::env::var(key).unwrap()).unwrap();
+        subject.identity = Some(reader.head.identity.clone());
+        let mut worker = reader.worker().await.unwrap();
+        worker.bind_subject(&subject, true).await.unwrap();
+        assert_eq!(worker.admission.every_content_row, every, "{key}");
+        FUZZY_HOLDS.with(|count| count.set(0));
+        let output = worker.search(&args).await.unwrap();
+        let checks = FUZZY_HOLDS.with(std::cell::Cell::get);
+        let roots: Vec<&str> = output.hits.iter().map(|hit| hit.root_id.as_str()).collect();
+        if every {
+            assert_eq!(checks, 0, "{key}: {roots:?}");
+        } else {
+            assert!(checks > 0, "{key}: {roots:?}");
+            assert_eq!(roots, ["zezra"], "{key}");
+        }
+    }
 }
