@@ -567,7 +567,7 @@ def test_no_more_sessions_are_open_than_when_none_closed_and_all_close(
 ):
     """Kept to the end, every (thread, user) pair would hold a session: no
     more are open at once, fewer when a feed's exports ran on other
-    threads. The listing's sessions are closed before its first part is
+    threads. The listing's sessions are closed before its last part is
     handed over, every other one at the end."""
     owners = [f"user{number}@example.com" for number in range(6)]
     opened, closed = [], set()
@@ -598,11 +598,9 @@ def test_no_more_sessions_are_open_than_when_none_closed_and_all_close(
     for number, owner in enumerate(owners):
         drive.user(owner)
         drive.put(f"doc{number}", b"Text.", owner=owner)
-    batches = index.run(kind, owners=owners)
-    next(batches)
-    if kind == "reconcile":
-        assert {id(s) for s in opened} == closed
-    list(batches)
+    for batch in index.run(kind, owners=owners):
+        if kind == "reconcile" and batch.last:
+            assert {id(s) for s in opened} == closed
     assert 0 < most <= len(pairs)
     if kind == "content":
         assert most < len(pairs)

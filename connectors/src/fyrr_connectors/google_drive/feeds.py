@@ -28,8 +28,6 @@ from .config import ALL_DRIVES, Scope
 
 FOLDER = "application/vnd.google-apps.folder"
 PAGE_SIZE = 100
-#: The full-ID listing asks for few fields: Drive's largest page.
-LISTING_PAGE_SIZE = 1000
 FILE_FIELDS = (
     "id,name,mimeType,trashed,parents,driveId,version,createdTime,modifiedTime,"
     "ownedByMe,owners(emailAddress),lastModifyingUser(emailAddress)"
@@ -170,16 +168,11 @@ def _query(feed: Feed, mime_types: Iterable[str], parent: str | None = None) -> 
 
 
 def _listing(
-    client: Client,
-    feed: Feed,
-    query: str,
-    fields: str,
-    page: str | None = None,
-    size: int = PAGE_SIZE,
+    client: Client, feed: Feed, query: str, fields: str, page: str | None = None
 ) -> Iterator[dict[str, Any]]:
     params = feed.corpus() | {
         "q": query,
-        "pageSize": size,
+        "pageSize": PAGE_SIZE,
         "fields": f"nextPageToken,files({fields})",
     }
     if page is not None:
@@ -196,8 +189,7 @@ def listed(
 ) -> Iterator[list[dict[str, Any]]]:
     """Every page of the feed's files of `mime_types`, or an error: never a
     short listing."""
-    query = _query(feed, mime_types)
-    for body in _listing(client, feed, query, fields, size=LISTING_PAGE_SIZE):
+    for body in _listing(client, feed, _query(feed, mime_types), fields):
         yield body.get("files", [])
 
 
@@ -264,16 +256,13 @@ def pages(
     fields: str = FILE_FIELDS,
     *,
     recover_invalid: bool = True,
-    removed: Callable[[str], None] | None = None,
 ) -> Iterator[tuple[list[dict[str, Any]], Callable[[], None]]]:
     """The feed's news since `cursor` as `(files, step)` per page: `files`
     are current file resources (in changes also folders and other types), and
     `step()` moves `cursor` past the page once its documents are handed over.
     A feed without a token is listed in full first. A bare `removed` entry is
     left to the full-ID listing: it cannot be told from one user losing
-    access or from a move between feeds. The listing passes `removed`, which
-    is called, before the page is yielded, with each file whose last change
-    in the page is a removal, with or without a file resource."""
+    access or from a move between feeds."""
     relisted = False
     while True:
         if feed.key not in cursor.feeds:
@@ -292,19 +281,11 @@ def pages(
                 **({"driveId": feed.drive_id} if feed.drive_id else {}),
             ):
                 following = body.get("nextPageToken")
-                changes = [
-                    change
+                files = [
+                    change["file"]
                     for change in body.get("changes", [])
-                    if change.get("changeType", "file") == "file"
+                    if change.get("changeType", "file") == "file" and "file" in change
                 ]
-                if removed is not None:
-                    # The last change of each file in the page is its state.
-                    last = {change.get("fileId"): change for change in changes}
-                    for file_id, change in last.items():
-                        if change.get("removed") and isinstance(file_id, str):
-                            removed(file_id)
-                    changes = [change for change in last.values() if not change.get("removed")]
-                files = [change["file"] for change in changes if "file" in change]
                 yield (
                     files,
                     partial(

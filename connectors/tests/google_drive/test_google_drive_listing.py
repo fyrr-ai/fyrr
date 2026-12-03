@@ -3,7 +3,7 @@ the whole time must be listed, whichever feed it is in when that feed is read.""
 
 import pytest
 from conftest import ALICE, BOB, Index
-from fake_drive import FakeDrive
+from fake_drive import FOLDER, FakeDrive
 
 from fyrr_connectors.google_drive.client import ApiError
 
@@ -53,76 +53,87 @@ def test_an_invalid_token_during_listing_catch_up_never_completes(
     assert "/drive/v3/changes" in drive.paths()
 
 
-def test_the_listing_asks_for_drives_largest_page(drive: FakeDrive, index: Index) -> None:
-    _world(drive)
-    index.listing()
-    sizes = {params["pageSize"] for path, params in _listings(drive)}
-    assert sizes == {"1000"}
-
-
-def _listings(drive: FakeDrive):
-    return [
-        (path, params)
-        for _, path, params in drive.requests
-        if (path.endswith("/files") and "'me' in owners" in params.get("q", ""))
-        or (path.endswith("/files") and params.get("corpora") == "drive")
-    ]
-
-
-@pytest.mark.parametrize(("files", "complete"), [(5, True), (6, False)])
-def test_a_listing_takes_files_up_to_its_bound(
-    drive: FakeDrive, index: Index, monkeypatch: pytest.MonkeyPatch, files: int, complete: bool
-) -> None:
-    """At most `bounds.MAX_ENTRIES` file IDs per source listing (200,000);
-    one more fails the listing, which then deletes nothing."""
-    from fyrr_connectors.google_drive import bounds
-
-    monkeypatch.setattr(bounds, "MAX_ENTRIES", 5)
-    for number in range(files):
-        drive.put(f"doc-{number}", b"Text.", owner=ALICE)
-    if complete:
-        assert len(index.listing()) == files
-    else:
-        with pytest.raises(ValueError, match="google_drive_aggregate_limit"):
-            list(index.run("reconcile"))
-
-
-CAROL = "carol@elsewhere.example"
-SHARED = {"shared_with_me": True}
+OTHER = "external@elsewhere.example"
+SHARED = {"owners": [ALICE], "shared_with_me": True}
+BOTH = {"owners": [ALICE, BOB], "shared_with_me": True}
 
 
 @pytest.mark.parametrize(
     "change",
     [
-        lambda drive: drive.unshare("doc-250", f"p-{ALICE}"),
-        lambda drive: drive.touch("doc-250", trashed=True),
+        lambda drive: drive.unshare("doc-249", f"p-{ALICE}"),
+        lambda drive: drive.touch("doc-249", trashed=True),
     ],
     ids=["access-removed", "trashed"],
 )
-def test_a_file_alice_loses_while_the_listing_runs_is_not_listed(
+def test_a_file_lost_after_the_first_list_page_is_not_listed(
     drive: FakeDrive, index: Index, change
-) -> None:
+):
     """250 files of another owner are shared with Alice. Right after the
-    first list page is read she loses the last one: a removed change seen
-    during the listing drops the file from that listing."""
+    first list page she loses the last one, which a later page would list."""
     drive.page_size = 1000
-    for number in range(1, 251):
-        drive.put(f"doc-{number:03}", b"Shared.", owner=CAROL, shared_with=(ALICE,))
+    for number in range(250):
+        drive.put(f"doc-{number:03}", b"Shared.", owner=OTHER, shared_with=(ALICE,))
     drive.after(lambda path, _params: path.endswith("/files"), lambda: change(drive))
-    listed = index.listing(owners=[ALICE], **SHARED)
-    assert len(listed) == 249 and "doc-250" not in listed
+    listed = index.listing(**SHARED)
+    assert len(listed) == 249 and "doc-249" not in listed
 
 
-def test_a_file_one_user_loses_stays_listed_for_another(drive: FakeDrive, index: Index) -> None:
-    """Alice loses a file Bob still has, after her feed was listed. Only her
-    feed reports the change here: Bob's listing keeps the file listed."""
-    drive.put("shared", b"Shared.", owner=CAROL, shared_with=(ALICE, BOB))
+@pytest.mark.parametrize("position", [0, 249])
+def test_a_file_seen_through_a_revoked_folder_leaves_by_the_next_listing(
+    drive: FakeDrive, index: Index, position: int
+) -> None:
+    """Alice sees `child` only through a shared folder, which is unshared
+    right after the first list page. Drive reports only the folder's change:
+    a file listed before it stays one listing longer, one listed after it is
+    left out at once."""
+    drive.page_size = 1000
+    drive.put("folder", owner=OTHER, mime=FOLDER, shared_with=(ALICE,))
+    for number in range(250):
+        if number == position:
+            drive.put("child", b"Inherited.", owner=OTHER, parent="folder")
+        else:
+            drive.put(f"d-{number:03}", owner=ALICE)
+    assert "child" in index.sync(**SHARED)
+    drive.after(
+        lambda path, _params: path.endswith("/files"),
+        lambda: drive.unshare("folder", f"p-{ALICE}"),
+    )
+    first = index.listing(**SHARED)
+    assert ("child" in first) == (position == 0)
+    assert "child" not in index.listing(**SHARED)
 
-    def lose() -> None:
-        file = drive.files["shared"]
-        file["grants"] = [grant for grant in file["grants"] if grant["id"] != f"p-{ALICE}"]
-        file["version"] += 1
-        drive.logs[ALICE].append("shared")
 
-    drive.after(_user_feed_listed, lose)
-    assert index.listing(owners=[ALICE, BOB], **SHARED) == ["shared"]
+@pytest.mark.parametrize("handoff", ["owner", "share", "shared-drive"])
+def test_a_file_handed_to_alice_after_her_changes_were_read_stays_listed(
+    drive: FakeDrive, index: Index, handoff: str
+) -> None:
+    if handoff == "owner":
+        drive.put("doc", b"Body.", owner=BOB)
+
+        def move() -> None:
+            drive.move("doc", owner=ALICE)
+    elif handoff == "share":
+        drive.put("doc", b"Body.", owner=OTHER, shared_with=(BOB,))
+
+        def move() -> None:
+            drive.share("doc", type="user", emailAddress=ALICE)
+            drive.unshare("doc", f"p-{BOB}")
+    else:
+        drive.drive("drive", "Team", [ALICE])
+        drive.put("doc", b"Body.", drive="drive")
+
+        def move() -> None:
+            drive.move("doc", owner=ALICE, drive=None, parent=f"root-{ALICE}")
+
+    assert "doc" in index.sync(**BOTH)
+    drive.after(
+        lambda path, params: (
+            path.endswith("/changes")
+            and drive.requests[-1][0] == ALICE
+            and not params.get("driveId")
+        ),
+        move,
+    )
+    assert index.listing(**BOTH) == ["doc"]
+    assert index.listing(**BOTH) == ["doc"]

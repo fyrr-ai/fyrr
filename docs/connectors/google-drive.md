@@ -74,9 +74,7 @@ source that already synced needs `fyrr writer sync --full`.
 - Trashed files are deleted when seen. Hard deletes, files that left the
   scope and dropped feeds are removed at the next complete listing, which
   re-lists every feed and re-checks files that moved between feeds while
-  it ran. A file a feed stops reporting while the listing runs (removed,
-  trashed, moved away) leaves that listing unless another feed still
-  reports it, so the listing hands its IDs over once that check is done.
+  it ran.
 - Exports over Google's 10 MB limit, non-rate-limit 403 refusals, unreadable
   exports and text over `document_max_bytes` are quarantined. A 404 is left
   to the listing; other errors fail the sync.
@@ -112,10 +110,7 @@ exactly `scope.owners`.
 - JSON success and error bodies are streamed with a 16 MiB limit. Each
   paginated list or changes read allows at most 10,000 pages as a backstop
   against a nonterminating upstream read. File listings request 100 files
-  per page and the full-ID listing 1,000, Drive's largest page. The full-ID
-  listing takes at most 200,000 files per source: a larger source fails it
-  (`google_drive_aggregate_limit`), so it never deletes; split it into
-  sources with disjoint `owners` or drives.
+  per page, allowing up to 1,000,000 files per feed when pages are full.
   Repeated or malformed page tokens fail the read. These limits refuse an
   incomplete read rather than reporting it as complete.
 - 429, rate-limit 403s, 5xx and transport errors back off with jitter and
