@@ -1972,6 +1972,17 @@ async fn rejected_authorization(kind: SyncKind) {
         .output()
         .unwrap();
     assert!(!failed.status.success(), "{kind:?}: failed attempt");
+    // Failed because the worker refused the lookup, not for any other reason.
+    assert_eq!(
+        std::fs::read_to_string(root.join("revision-callback")).unwrap(),
+        "caught",
+        "{kind:?}"
+    );
+    let report: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(
+        report["kinds"][0]["error"], "host_callback_failed",
+        "{kind:?}"
+    );
     initial(&root);
     let mut repaired: Value =
         serde_json::from_slice(&std::fs::read(root.join("input.json")).unwrap()).unwrap();
@@ -2294,7 +2305,11 @@ async fn incremental_provider_receives_stored_revisions_through_the_host_on_stor
         serde_json::from_str(&std::fs::read_to_string(root.join("revisions-seen.json")).unwrap())
             .unwrap()
     };
-    let asked = json!(["a", "b", "missing"]);
+    // More roots than one lookup message holds: the SDK splits the lookup, and
+    // each part must stay within what the worker takes.
+    let mut asked = vec![json!("a"), json!("b"), json!("missing")];
+    asked.extend((0..257).map(|n| json!(format!("missing-{n}"))));
+    let asked = Value::Array(asked);
     input(
         &root,
         json!({"epoch":1,"record_revisions":asked,"content":[[
