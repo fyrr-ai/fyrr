@@ -180,8 +180,13 @@ impl PreparationReservation {
         };
         (capacity(108), capacity(62).max(48 * 1024 * 1024))
     }
+    /// Private row state per prepared reader: the admission it serves and the
+    /// one it builds. A roaring bitmap holds at most one bit per row plus its
+    /// containers, and at 3,000,000 rows the subject cache accounted 0.33
+    /// bytes per row for a subject of every tenth row (#336). Two bytes per
+    /// row bound both admissions with room to spare.
     pub(crate) fn cold_bytes(config: &Config, rows: u64) -> u64 {
-        rows.saturating_mul(64)
+        rows.saturating_mul(2)
             .saturating_mul(Self::worker_count(config) as u64 + 1)
             .saturating_add(32 * 1024 * 1024)
     }
@@ -250,9 +255,11 @@ impl PreparationReservation {
         // and workers. The subject cache is charged once in the shared envelope.
         let cold = Self::cold_bytes(config, rows);
         // Native caches receive a separately owned claim after generation admission.
-        // Preparation additionally
-        // allows decoded index input and transient partition buffers; large
-        // rewrites deliberately choose cold rather than speculate about fit.
+        // Preparation additionally reads each vector index file once to open
+        // its roots and walk their partitions. At 3,000,000 x 128 (#336), 94 MiB
+        // of index files gave roots of 3.3 MiB (one segment) to 8.7 MiB (60
+        // segments), and opening and walking them raised the resident set by
+        // at most 18 MiB: the encoded bytes bound that input.
         let index_bytes = Self::vector_index_files(manifest)
             .fold(0u64, |sum, f| sum.saturating_add(f.size_bytes));
         // Lance's native RaBitQ root owns a scratch pool per compute thread,
@@ -271,10 +278,7 @@ impl PreparationReservation {
             .saturating_mul(128)
             .saturating_mul(cpus)
             .saturating_mul(roots);
-        let input_factor = 4.max(cpus.saturating_mul(48).div_ceil(dim));
-        let warm = cold
-            .saturating_add(index_bytes.saturating_mul(input_factor))
-            .saturating_add(scratch);
+        let warm = cold.saturating_add(index_bytes).saturating_add(scratch);
         (warm, scratch)
     }
     pub(crate) fn acquire(

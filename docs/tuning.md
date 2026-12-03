@@ -561,24 +561,30 @@ stored vectors a request scored, a page at a time, so it overstates a small
 read; the compressed codes of the index are cached in memory and are not in it.
 
 Memory sizing must include private prepared readers as well as shared caches.
-The preparation accounting allows 64 bytes per physical Lance row per prepared
-reader for admission bitmaps and worst-case unindexed row sets. For `R` rows and
+The preparation accounting allows 2 bytes per physical Lance row per prepared
+reader for the admission it serves and the one it builds: a roaring bitmap
+holds at most one bit per row plus its containers. For `R` rows and
 concurrency `C`, the cold-generation allowance is
-`32 MiB + 64 * R * (1 + C * (1 + reader_live))` bytes; `reader_live` is 0 or 1.
-At 20,000 rows, each prepared reader adds 1.22 MiB; the default `C = 8` needs
-10.99 MiB of row state, or 20.75 MiB with live embeddings, plus the 32 MiB base.
-At 1,000,000 physical rows, each prepared reader adds 64,000,000 bytes
-(61.04 MiB). Eight workers plus the template require 576,000,000 bytes
-(549.32 MiB) of row state; with live embeddings, sixteen workers plus the
-template require 1,088,000,000 bytes (1037.60 MiB), in addition to the 32 MiB
-base. Two warm generation claims at this scale can exceed the default budget
-once native caches and startup RSS are included, so raise the memory envelope
-or lower concurrency before serving that index.
+`32 MiB + 2 * R * (1 + C * (1 + reader_live))` bytes; `reader_live` is 0 or 1.
+At 20,000 rows, each prepared reader adds 40,000 bytes; the default `C = 8` needs
+0.34 MiB of row state, or 0.65 MiB with live embeddings, plus the 32 MiB base.
+At 1,000,000 physical rows, each prepared reader adds 2,000,000 bytes
+(1.91 MiB). Eight workers plus the template require 18,000,000 bytes
+(17.17 MiB) of row state; with live embeddings, sixteen workers plus the
+template require 34,000,000 bytes (32.42 MiB), in addition to the 32 MiB base.
 
 Native Lance sessions, vector roots, identity/policy artifacts and query-vector
 caches are shared within the serving generation. Their memory is additional,
-not eight copies. Warm preparation adds decoded vector-index inputs and scratch;
-a publication handover reserves two warm claims and native cache capacity.
+not eight copies. Warm preparation adds the bytes of the vector index files,
+which opening the roots reads once, and per-thread scratch; a publication
+handover reserves two warm claims and native cache capacity.
+
+Measured on 3,000,000 rows of 128 dimensions with eight workers (93.6 MiB of
+vector index files, 447 MiB of all index files), the warm claim is 177 MiB and
+the native caches 1,040 MiB. The vector roots hold 3.3 MiB, and opening and
+walking them raised the resident set by 12 MiB (18 MiB with 60 unmerged
+segments). The default budget opens the namespace, and 16 concurrent dense
+clients peaked at 329 MiB of resident memory.
 The shared authorization cache has a separate 128 MiB allowance, and startup RSS
 and the 128 MiB headroom are subtracted before allocating the preparation pool.
 
@@ -598,9 +604,8 @@ template plus 2 or 16 prepared workers. Median RSS was 102,830,080 / 108,007,424
 107,204,608 / 102,801,408 bytes: the mean difference divided by fourteen extra
 workers was about **342,162 bytes (0.33 MiB) per prepared reader**. This measures
 idle incremental RSS on that index, including private metadata; it is not a peak
-request or handover bound. The conservative row-state allowance there is
-**1,281,280 bytes (1.22 MiB) per prepared reader**. Use the allowance and peak-load
-measurements for sizing rather than extrapolating the smaller idle measurement.
+request or handover bound. It is a fixed cost per prepared reader, not one per
+row: the 32 MiB base covers it for sixteen of them.
 Raw RSS/PSS/private samples are retained under
 `target/investigation/prepared-reader-cost/`.
 
