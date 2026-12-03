@@ -655,3 +655,47 @@ async fn an_artifact_is_held_for_its_incarnation_and_digest_only() {
         StorageError::StorageUnavailable
     );
 }
+
+/// What one store holds is not served for another of the same names: a bucket
+/// with the same prefix reads its own.
+#[tokio::test]
+async fn an_artifact_held_of_one_store_is_not_served_for_another() {
+    use fyrr_core::publication::PolicyArtifact;
+    use object_store::ObjectStoreExt;
+    let held = object_store::memory::InMemory::new();
+    let other_root = std::env::temp_dir().join(format!(
+        "fyrr-other-store-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
+    std::fs::create_dir_all(&other_root).unwrap();
+    let other = object_store::local::LocalFileSystem::new_with_prefix(&other_root).unwrap();
+    let root = Path::from("namespaces/two-stores");
+    let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    let bytes = fyrr_core::write_contract(&policy);
+    let pointer = GenerationPointer {
+        generation: policy.generation,
+        object: format!("policy/{}-two-stores.json", policy.generation),
+        digest: digest(&bytes),
+    };
+    held.put(
+        &Path::from(format!("{root}/{}", pointer.object)),
+        bytes.into(),
+    )
+    .await
+    .unwrap();
+    artifact::<PolicyArtifact>(&held, &root, "same", &pointer)
+        .await
+        .unwrap();
+    // The other store has no such object.
+    assert_eq!(
+        artifact::<PolicyArtifact>(&other, &root, "same", &pointer)
+            .await
+            .unwrap_err(),
+        StorageError::StorageUnavailable
+    );
+    std::fs::remove_dir_all(other_root).unwrap();
+}

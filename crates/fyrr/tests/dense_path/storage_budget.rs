@@ -1799,7 +1799,7 @@ async fn an_idle_writer_service_with_a_directory_reads_no_identity_input() {
 /// served manifest (main: 14 heads and 10 policies).
 const NOT_DUE_REQUESTS: [(&str, usize); 4] = [
     ("GET cursors", 4),
-    ("GET head.json", 4),
+    ("GET head.json", 8),
     ("GET policy", 1),
     ("GET publications", 1),
 ];
@@ -1831,7 +1831,26 @@ async fn a_sync_with_nothing_due_reads_the_policy_once() {
     for kind in report["kinds"].as_array().unwrap() {
         assert_eq!(kind["skipped"], "interval_not_due", "{report}");
     }
-    let kinds = by_kind(&seen.all(0));
+    // Each kind reads its head after its cursor: a rejection published in
+    // between, which rewinds the cursor, is seen.
+    let requests = seen.all(0);
+    let mut after_cursor = false;
+    for request in &requests {
+        if request.starts_with("GET cursors/") {
+            assert!(
+                !after_cursor,
+                "a cursor without a head after it: {requests:?}"
+            );
+            after_cursor = true;
+        } else if request == "GET head.json" {
+            after_cursor = false;
+        }
+    }
+    assert!(
+        !after_cursor,
+        "a cursor without a head after it: {requests:?}"
+    );
+    let kinds = by_kind(&requests);
     assert_eq!(
         kinds.into_iter().collect::<Vec<_>>(),
         NOT_DUE_REQUESTS

@@ -379,10 +379,12 @@ mod tests {
             1,
             "only the mutable head is read again"
         );
+        // Another admission, with nothing of its own held, takes the identity
+        // this process read: the same `Arc`, without a request.
         let shared = Admission::new(
             test.admission.store.clone(),
             test.admission.root.clone(),
-            test.admission.cached_identity.clone(),
+            Default::default(),
             test.admission.heads.clone(),
             crate::storage::HeadCache::with_file(
                 std::time::Duration::from_secs(60),
@@ -413,7 +415,7 @@ mod tests {
         assert_eq!(
             test.mirror.totals().requests,
             before,
-            "shared generation adds no artifact GET"
+            "an identity this process read adds no artifact GET"
         );
     }
 

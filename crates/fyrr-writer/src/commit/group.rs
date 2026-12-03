@@ -583,9 +583,41 @@ async fn accept_envelopes(
 /// The identity and policy, by namespace incarnation, from which this process
 /// last built an identity that changed nothing. With no envelope that adds an
 /// input, a build from the same pointers gives the same identity again.
-type Unchanged = ((String, String), GenerationPointer, GenerationPointer);
+/// The namespace incarnation, the identity and policy pointers, and the digest of
+/// the configuration an identity build reads.
+type Unchanged = (
+    (String, String),
+    GenerationPointer,
+    GenerationPointer,
+    String,
+);
 static UNCHANGED: std::sync::Mutex<Vec<Unchanged>> = std::sync::Mutex::new(Vec::new());
 const UNCHANGED_MAX: usize = 16;
+
+/// What an identity build of `head` under `config` is remembered by: the
+/// pointers, and the configuration it reads, with the API keys' secrets: a
+/// changed reader grant or key builds again.
+fn unchanged_key(config: &Config, head: &ServingHead) -> Result<Unchanged> {
+    let secrets = config
+        .identity
+        .api_keys
+        .iter()
+        .map(|key| {
+            key.key
+                .resolve(&fyrr_core::config::ProcessEnvironment)
+                .map(|secret| digest(secret.expose().as_bytes()))
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    let read = serde_json::to_vec(&(&config.identity, &config.sources, secrets))
+        .map_err(|_| WriterError::ConfigurationInvalid)?;
+    Ok((
+        (dataset_uri(config), head.incarnation.clone()),
+        head.identity.clone(),
+        head.policy.clone(),
+        digest(&read),
+    ))
+}
 
 /// Whether `envelopes` leave the inputs of the identity as they are: no members
 /// snapshot and no container grants.
@@ -611,11 +643,7 @@ async fn next_identity(
 ) -> Result<(std::sync::Arc<IdentityArtifact>, bool)> {
     let current_identity: std::sync::Arc<IdentityArtifact> =
         fyrr_reader::storage::artifact(store, root, &head.incarnation, &head.identity).await?;
-    let built = (
-        (dataset_uri(config), head.incarnation.clone()),
-        head.identity.clone(),
-        head.policy.clone(),
-    );
+    let built = unchanged_key(config, head)?;
     let unchanged = || {
         UNCHANGED
             .lock()
@@ -1267,6 +1295,27 @@ mod tests {
 #[cfg(test)]
 mod fences_tests {
     use super::*;
+
+    /// An identity build is remembered with the configuration it read: a
+    /// reader grant taken from the configuration builds again.
+    #[test]
+    fn an_unchanged_identity_is_remembered_with_its_configuration() {
+        let (config, _) = crate::lease::tests::local_config("unchanged-key");
+        let path = crate::repo().join("fixtures/contracts/serving-head/head.json");
+        let head: ServingHead = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut granted = config.clone();
+        granted.identity.stdio_user = Some("me".into());
+        granted.identity.stdio_readers = vec!["usr:me".into()];
+        let key = unchanged_key(&granted, &head).unwrap();
+        assert_eq!(key, unchanged_key(&granted, &head).unwrap());
+        let mut revoked = granted.clone();
+        revoked.identity.stdio_readers.clear();
+        assert_ne!(key, unchanged_key(&revoked, &head).unwrap());
+        let mut sourced = granted.clone();
+        sourced.sources = config.sources.clone();
+        sourced.identity.stdio_readers = vec!["usr:me".into(), "grp:all".into()];
+        assert_ne!(key, unchanged_key(&sourced, &head).unwrap());
+    }
 
     fn envelope(kind: &str) -> PreparedEnvelope {
         let path = crate::repo().join(format!("fixtures/contracts/prepared-envelope/{kind}.json"));

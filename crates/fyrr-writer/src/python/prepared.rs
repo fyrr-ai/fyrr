@@ -98,8 +98,7 @@ pub(super) fn prepared_kind(
     }
     // A kind that is not due takes no lease and lists no envelopes: the head
     // and its cursor, which are read, show it. The lease decides the rest.
-    if due && let Some(next) = state::idle_until(&config, &source, kind, head.as_ref(), rt, cache)?
-    {
+    if due && let Some(next) = state::idle_until(&config, &source, kind, rt, cache)? {
         return Ok(scheduled(
             default_report(ReportDefaults::NotDue(kind)),
             Some(next),

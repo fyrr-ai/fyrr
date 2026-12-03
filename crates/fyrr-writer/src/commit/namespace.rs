@@ -241,12 +241,14 @@ pub(crate) async fn in_use(config: &Config) -> Result<bool> {
 }
 
 /// The policy of `head`, as this build writes the next generation of it.
+/// The policy `head` names, read from storage: what is changed and written back
+/// starts from what is stored, not from what this process holds.
 pub(crate) async fn rewritable_policy(
     store: &dyn ObjectStore,
     root: &Path,
     head: &ServingHead,
 ) -> Result<PolicyArtifact> {
-    let mut policy: PolicyArtifact = (*fyrr_reader::storage::artifact::<PolicyArtifact>(
+    let mut policy: PolicyArtifact = (*fyrr_reader::storage::artifact_fresh::<PolicyArtifact>(
         store,
         root,
         &head.incarnation,

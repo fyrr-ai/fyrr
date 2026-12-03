@@ -1024,18 +1024,33 @@ pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     incarnation: &str,
     pointer: &GenerationPointer,
 ) -> Result<Arc<T>, StorageError> {
-    let key = ArtifactKey {
-        kind: std::any::TypeId::of::<T>(),
-        root: root.to_string(),
-        incarnation: incarnation.to_owned(),
-        object: pointer.object.clone(),
-        digest: pointer.digest.clone(),
-    };
+    let key = ArtifactKey::of::<T>(store, root, incarnation, pointer);
     if let Some(held) = held_artifact(&key)?
         && let Ok(held) = held.downcast::<T>()
     {
         return Ok(held);
     }
+    read_artifact(store, root, pointer, key).await
+}
+
+/// [`artifact`] read from storage whatever this process holds, as a write that
+/// rewrites what it read does: an object damaged since it was held is found.
+pub async fn artifact_fresh<T: fyrr_core::Contract + Send + Sync + 'static>(
+    store: &dyn object_store::ObjectStore,
+    root: &Path,
+    incarnation: &str,
+    pointer: &GenerationPointer,
+) -> Result<Arc<T>, StorageError> {
+    let key = ArtifactKey::of::<T>(store, root, incarnation, pointer);
+    read_artifact(store, root, pointer, key).await
+}
+
+async fn read_artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
+    store: &dyn object_store::ObjectStore,
+    root: &Path,
+    pointer: &GenerationPointer,
+    key: ArtifactKey,
+) -> Result<Arc<T>, StorageError> {
     let bytes = store
         .get(&object_store::path::Path::from(format!(
             "{root}/{}",
@@ -1053,26 +1068,51 @@ pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
         &bytes,
         StorageError::AuthorizationUnavailable,
     )?);
-    hold_artifact(key, parsed.clone())?;
+    hold_artifact(key, bytes.len() as u64, parsed.clone())?;
     Ok(parsed)
 }
 
 #[derive(PartialEq)]
 struct ArtifactKey {
     kind: std::any::TypeId,
+    /// The store, as it names itself: an S3 store names its bucket.
+    store: String,
     root: String,
     incarnation: String,
     object: String,
     digest: String,
 }
-type HeldArtifact = (ArtifactKey, Arc<dyn std::any::Any + Send + Sync>);
+impl ArtifactKey {
+    fn of<T: 'static>(
+        store: &dyn object_store::ObjectStore,
+        root: &Path,
+        incarnation: &str,
+        pointer: &GenerationPointer,
+    ) -> Self {
+        Self {
+            kind: std::any::TypeId::of::<T>(),
+            store: store.to_string(),
+            root: root.to_string(),
+            incarnation: incarnation.to_owned(),
+            object: pointer.object.clone(),
+            digest: pointer.digest.clone(),
+        }
+    }
+}
+/// An artifact read, with the size of its stored bytes.
+type HeldArtifact = (ArtifactKey, u64, Arc<dyn std::any::Any + Send + Sync>);
 /// Artifacts read, least recently used first.
 static ARTIFACTS: std::sync::Mutex<Vec<HeldArtifact>> = std::sync::Mutex::new(Vec::new());
 /// Generations kept of one kind of one namespace: the served one and the one
-/// before it. An identity artifact can be large.
+/// before it.
 const ARTIFACT_GENERATIONS: usize = 2;
 /// Artifacts kept in all.
 const ARTIFACTS_MAX: usize = 256;
+/// Stored bytes of the artifacts kept in all, which their parsed form roughly
+/// follows. An identity artifact of 100,000 principals is about 16 MiB.
+const ARTIFACT_BYTES_MAX: u64 = 64 * 1024 * 1024;
+/// A larger artifact is read each time and never kept.
+const ARTIFACT_BYTES_KEPT: u64 = ARTIFACT_BYTES_MAX / 2;
 
 fn held_artifact(
     key: &ArtifactKey,
@@ -1080,35 +1120,43 @@ fn held_artifact(
     let mut held = ARTIFACTS
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
-    let Some(at) = held.iter().position(|(of, _)| of == key) else {
+    let Some(at) = held.iter().position(|(of, ..)| of == key) else {
         return Ok(None);
     };
     let entry = held.remove(at);
-    let found = entry.1.clone();
+    let found = entry.2.clone();
     held.push(entry);
     Ok(Some(found))
 }
 
 fn hold_artifact(
     key: ArtifactKey,
+    bytes: u64,
     value: Arc<dyn std::any::Any + Send + Sync>,
 ) -> Result<(), StorageError> {
     let mut held = ARTIFACTS
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
-    held.retain(|(of, _)| *of != key);
-    let same = |of: &ArtifactKey| of.kind == key.kind && of.root == key.root;
-    while held.iter().filter(|(of, _)| same(of)).count() >= ARTIFACT_GENERATIONS {
+    held.retain(|(of, ..)| *of != key);
+    if bytes > ARTIFACT_BYTES_KEPT {
+        return Ok(());
+    }
+    let same =
+        |of: &ArtifactKey| of.kind == key.kind && of.store == key.store && of.root == key.root;
+    while held.iter().filter(|(of, ..)| same(of)).count() >= ARTIFACT_GENERATIONS {
         let oldest = held
             .iter()
-            .position(|(of, _)| same(of))
+            .position(|(of, ..)| same(of))
             .unwrap_or_else(|| unreachable!("counted above"));
         held.remove(oldest);
     }
-    if held.len() >= ARTIFACTS_MAX {
+    while !held.is_empty()
+        && (held.len() >= ARTIFACTS_MAX
+            || held.iter().map(|(_, size, _)| size).sum::<u64>() + bytes > ARTIFACT_BYTES_MAX)
+    {
         held.remove(0);
     }
-    held.push((key, value));
+    held.push((key, bytes, value));
     Ok(())
 }
 

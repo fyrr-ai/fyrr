@@ -124,19 +124,21 @@ pub(super) fn idle_until(
     config: &fyrr_core::config::Config,
     source: &fyrr_core::config::SourceConfig,
     kind: SyncKind,
-    head: Option<&ServingHead>,
     rt: &tokio::runtime::Runtime,
     cache: &mut CommandCache,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-    let Some(head) = head else {
-        return Ok(None);
-    };
     let Some(state) = rt.block_on(crate::sync_lease::CursorLease::peek(
         config, &source.id, kind,
     ))?
     else {
         return Ok(None);
     };
+    // The head after the cursor: a rejection published since the cursor was
+    // read, which needs it rewound, is seen.
+    let Some(head) = rt.block_on(fyrr_reader::storage::optional_head(config))? else {
+        return Ok(None);
+    };
+    let head = &head;
     if recovering(kind, &state)
         || rewind(cache.published(config, rt, head)?, &source.id, kind, &state).is_some()
         || !within_interval(&state, interval(source, kind))

@@ -793,18 +793,23 @@ fn replaced(rejected: &ChainPosition, reads: &[&PreparedEnvelope]) -> bool {
 struct Held {
     namespace: (String, String),
     manifest: String,
-    served: Arc<ContentManifest>,
+    /// The manifest itself, unless it names more than `TAKEN_FILES_KEPT` files.
+    served: Option<Arc<ContentManifest>>,
     taken: Arc<Taken>,
 }
 static TAKEN: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
 const TAKEN_MAX: usize = 16;
+/// Files named by the manifests kept in all: a file is about 100 bytes held.
+const TAKEN_FILES_MAX: usize = 200_000;
+/// A manifest that names more files is read again for its receipt.
+const TAKEN_FILES_KEPT: usize = 50_000;
 
 /// The manifest the head serves and what it took, read once per publication.
 async fn served(
     config: &Config,
     head: &ServingHead,
     pointer: &ContentPointer,
-) -> Result<(Arc<ContentManifest>, Arc<Taken>)> {
+) -> Result<(Option<Arc<ContentManifest>>, Arc<Taken>)> {
     let namespace = (dataset_uri(config), head.incarnation.clone());
     let cache = || TAKEN.lock().map_err(|_| WriterError::RuntimeUnavailable);
     {
@@ -823,19 +828,31 @@ async fn served(
     let manifest =
         fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
     let taken = Arc::new(Taken::of(&manifest));
+    let files = manifest.files.len();
     let manifest = Arc::new(manifest);
+    let kept = (files <= TAKEN_FILES_KEPT).then(|| manifest.clone());
     let mut cache = cache()?;
     cache.retain(|held| held.namespace != namespace);
-    if cache.len() >= TAKEN_MAX {
+    let held_files = |cache: &Vec<Held>| {
+        cache
+            .iter()
+            .filter_map(|held| held.served.as_ref())
+            .map(|served| served.files.len())
+            .sum::<usize>()
+    };
+    while !cache.is_empty()
+        && (cache.len() >= TAKEN_MAX
+            || kept.is_some() && held_files(&cache) + files > TAKEN_FILES_MAX)
+    {
         cache.remove(0);
     }
     cache.push(Held {
         namespace,
         manifest: pointer.manifest.clone(),
-        served: manifest.clone(),
+        served: kept,
         taken: taken.clone(),
     });
-    Ok((manifest, taken))
+    Ok((Some(manifest), taken))
 }
 
 /// What the served head took: its manifest tells it of every older one.
@@ -921,7 +938,16 @@ pub async fn commit_until_stopped(
     // Every tick takes the namespace's current settings: a long-running service
     // must not judge batches by the settings of a namespace it served before.
     let (store, root) = namespace_store(config)?;
-    let policy = rewritable_policy(store.as_ref(), &root, &head).await?;
+    // An idle tick takes the policy this process holds; a commit reads it again.
+    let mut policy: PolicyArtifact = (*fyrr_reader::storage::artifact::<PolicyArtifact>(
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?)
+        .clone();
+    policy.schema_version = crate::lease::rewritten::<PolicyArtifact>(policy.schema_version)?;
     let config = &config
         .with_settings(&policy.settings)
         .ok_or(WriterError::ConfigurationInvalid)?;
@@ -953,7 +979,17 @@ pub async fn commit_until_stopped(
 /// built.
 async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitReceipt, Due)> {
     let manifest = match &head.content {
-        Some(pointer) => Some(served(config, head, pointer).await?.0),
+        Some(pointer) => match served(config, head, pointer).await?.0 {
+            Some(manifest) => Some(manifest),
+            // Too large to be kept: read again.
+            None => {
+                let (store, root) = namespace_store(config)?;
+                Some(Arc::new(
+                    fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest)
+                        .await?,
+                ))
+            }
+        },
         None => None,
     };
     let Some(manifest) = manifest else {
