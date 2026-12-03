@@ -92,9 +92,10 @@ expect() {
 }
 
 embedding_pid=""
-inspection=""
+# The temporary container this script created and has not removed yet.
+container=""
 cleanup() {
-  if [[ -n "$inspection" ]]; then docker rm "$inspection" >/dev/null 2>&1 || true; fi
+  if [[ -n "$container" ]]; then docker rm "$container" >/dev/null 2>&1 || true; fi
   if [[ -n "$embedding_pid" ]]; then
     kill "$embedding_pid" 2>/dev/null || true
     wait "$embedding_pid" 2>/dev/null || true
@@ -119,6 +120,7 @@ if [[ -n "$BINARIES" ]]; then
     container="$(docker create "$image")"
     docker cp --quiet "$container:/usr/local/bin/fyrr" "$OUT/packaged-$binary"
     docker rm "$container" >/dev/null
+    container=""
     cmp --silent "$BINARIES/$binary" "$OUT/packaged-$binary" || die "$image does not contain $BINARIES/$binary"
     rm -f "$OUT/packaged-$binary"
     echo "ok   $image packages the prebuilt $binary unchanged"
@@ -160,10 +162,10 @@ expect 69 'reader-only fyrr build.*no writer' "reader image: fyrr writer explain
 expect 0 'config OK' "reader image: config check" "${mounts[@]}" "$READER" --config /etc/fyrr/fyrr.toml config check
 [[ "$(docker image inspect -f '{{.Config.User}}' "$READER")" == 65532:65532 ]] || die "reader image does not run as non-root"
 echo "ok   reader image runs as uid 65532"
-inspection="$(docker create "$READER")"
-python_files="$(archive_python_files docker export "$inspection")" || die "cannot list the reader image file system"
-docker rm "$inspection" >/dev/null
-inspection=""
+container="$(docker create "$READER")"
+python_files="$(archive_python_files docker export "$container")" || die "cannot list the reader image file system"
+docker rm "$container" >/dev/null
+container=""
 [[ -z "$python_files" ]] || die "reader image contains Python: $python_files"
 echo "ok   reader image file system has no libpython or python executable"
 
