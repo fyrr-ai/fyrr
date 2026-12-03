@@ -294,6 +294,10 @@ pub fn filter_sql(filter: &Filter, attributes: &AttributeSchema) -> Result<Strin
     }
 }
 
+/// What a full-text scan of a `contains` or `phrase` condition holds per
+/// matching row, with room over the measured 144 bytes.
+const CONTAINS_MATCH_BYTES: u64 = 192;
+
 impl PreparedReader {
     pub(crate) fn metadata(&self, telemetry: Telemetry) -> ResponseMetadata {
         ResponseMetadata {
@@ -423,6 +427,22 @@ impl PreparedReader {
         if queries.is_empty() {
             return Ok(());
         }
+        // Lance's full-text search keeps every row it matches until its scan
+        // ends: 144 bytes per match, measured with 1 to 8 concurrent scans of
+        // 1,000,000 rows (#336). A scan matches at most the selection so far,
+        // and the scans run one after the other.
+        let rows = self.selected_rows().max_len().unwrap_or_else(|| {
+            self.dataset
+                .manifest()
+                .fragments
+                .iter()
+                .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
+                .sum()
+        });
+        let _matches = self
+            .preparation_budget
+            .try_claim(rows.saturating_mul(CONTAINS_MATCH_BYTES))
+            .ok_or(Busy)?;
         let mut selected = self.selected_rows().clone();
         for query in queries {
             let mut scan = self.dataset.scan();

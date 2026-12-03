@@ -561,17 +561,21 @@ stored vectors a request scored, a page at a time, so it overstates a small
 read; the compressed codes of the index are cached in memory and are not in it.
 
 Memory sizing must include private prepared readers as well as shared caches.
-The preparation accounting allows 2 bytes per physical Lance row per prepared
-reader for the admission it serves and the one it builds: a roaring bitmap
-holds at most one bit per row plus its containers. For `R` rows and
-concurrency `C`, the cold-generation allowance is
-`32 MiB + 2 * R * (1 + C * (1 + reader_live))` bytes; `reader_live` is 0 or 1.
-At 20,000 rows, each prepared reader adds 40,000 bytes; the default `C = 8` needs
-0.34 MiB of row state, or 0.65 MiB with live embeddings, plus the 32 MiB base.
-At 1,000,000 physical rows, each prepared reader adds 2,000,000 bytes
-(1.91 MiB). Eight workers plus the template require 18,000,000 bytes
-(17.17 MiB) of row state; with live embeddings, sixteen workers plus the
-template require 34,000,000 bytes (32.42 MiB), in addition to the 32 MiB base.
+The preparation accounting allows each prepared reader 3 bytes per physical
+Lance row and 1 KiB per data file for the admission it builds or holds. Its two
+masks keep a roaring bitmap per fragment: measured, up to 2.7 bytes per row
+(two rows of every three) and 405 to 724 bytes per fragment. For `R` rows, `F`
+data files and concurrency `C`, the cold-generation allowance is
+`32 MiB + (3 * R + 1024 * F) * (1 + C * (1 + reader_live))` bytes;
+`reader_live` is 0 or 1. At 20,000 rows in one file, each prepared reader adds
+61,024 bytes; the default `C = 8` needs 0.52 MiB of row state, or 0.99 MiB with
+live embeddings, plus the 32 MiB base. At 1,000,000 physical rows in one file,
+each prepared reader adds 3,001,024 bytes (2.86 MiB). Eight workers plus the
+template require 27,009,216 bytes (25.76 MiB) of row state; with live
+embeddings, sixteen workers plus the template require 51,017,408 bytes
+(48.65 MiB), in addition to the 32 MiB base. A namespace of many small data
+files costs more: 131,072 one-row files need 1.13 GiB for eight workers and
+the template.
 
 Native Lance sessions, vector roots, identity/policy artifacts and query-vector
 caches are shared within the serving generation. Their memory is additional,
@@ -580,11 +584,15 @@ which opening the roots reads once, and per-thread scratch; a publication
 handover reserves two warm claims and native cache capacity.
 
 Measured on 3,000,000 rows of 128 dimensions with eight workers (93.6 MiB of
-vector index files, 447 MiB of all index files), the warm claim is 177 MiB and
+vector index files, 447 MiB of all index files, 60 data files), the warm claim is 204 MiB and
 the native caches 1,040 MiB. The vector roots hold 3.3 MiB, and opening and
 walking them raised the resident set by 12 MiB (18 MiB with 60 unmerged
 segments). The default budget opens the namespace, and 16 concurrent dense
-clients peaked at 329 MiB of resident memory.
+clients peaked at 337 MiB of resident memory.
+
+A `contains` or `phrase` condition claims 192 bytes per row of the selection
+while its full-text scans run: Lance keeps every match until a scan ends,
+measured at 144 bytes each. Without room the request is answered `busy`.
 The shared authorization cache has a separate 128 MiB allowance, and startup RSS
 and the 128 MiB headroom are subtracted before allocating the preparation pool.
 

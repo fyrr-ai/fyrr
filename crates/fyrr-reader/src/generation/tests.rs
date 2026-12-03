@@ -31,7 +31,7 @@ fn handover_reclaims_session_cache_and_admits_a_larger_publication() {
     let mib = 1024 * 1024u64;
     let startup = (256 * mib / 4096) as usize;
     let pool = Arc::new(tokio::sync::Semaphore::new(startup));
-    let old = PreparationReservation::acquire(&config, &manifest, 4_194_304, pool.clone()).unwrap();
+    let old = PreparationReservation::acquire(&config, &manifest, 2_796_202, pool.clone()).unwrap();
     assert_eq!(old.bytes(), 56 * mib);
     let cache = NativeSession::acquire(
         crate::generation::MemoryPool {
@@ -48,13 +48,13 @@ fn handover_reclaims_session_cache_and_admits_a_larger_publication() {
     assert_eq!(cache.bytes(), 144 * mib);
     let weak = Arc::downgrade(&cache);
     assert_eq!(pool.available_permits() as u64 * 4096, 56 * mib);
-    assert!(PreparationReservation::acquire(&config, &manifest, 8_388_608, pool.clone()).is_err());
+    assert!(PreparationReservation::acquire(&config, &manifest, 5_592_405, pool.clone()).is_err());
     // No context owns a strong session reference across the drain.
     drop(old);
     drop(cache);
     assert!(weak.upgrade().is_none());
     assert_eq!(pool.available_permits(), startup);
-    let new = PreparationReservation::acquire(&config, &manifest, 8_388_608, pool.clone()).unwrap();
+    let new = PreparationReservation::acquire(&config, &manifest, 5_592_405, pool.clone()).unwrap();
     assert_eq!(new.bytes(), 80 * mib);
     let cache = NativeSession::acquire(
         crate::generation::MemoryPool {
@@ -160,10 +160,9 @@ fn reservation_falls_back_and_stays_owned_until_last_reference() {
         ),
         size_bytes: 32 * 1024 * 1024,
     });
-    let cold = usize::try_from(
-        (32 * 1024 * 1024 + 64 * (config.reader.concurrency as u64 + 1)).div_ceil(4096),
-    )
-    .unwrap();
+    let cold =
+        usize::try_from(PreparationReservation::cold_bytes(&config, &manifest, 1).div_ceil(4096))
+            .unwrap();
     let pool = Arc::new(tokio::sync::Semaphore::new(cold));
     let reservation = PreparationReservation::acquire(&config, &manifest, 1, pool.clone()).unwrap();
     assert!(!reservation.warm());
@@ -197,9 +196,11 @@ fn reservation_falls_back_and_stays_owned_until_last_reference() {
     assert_eq!(pool.available_permits(), cold + additional);
 }
 
-/// The 3,000,000 x 128 namespace measured in #336 (93.6 MiB of vector index
-/// files, 447 MiB of all index files) opens with the default budget; one ten
-/// times larger is still refused.
+/// The 3,000,000 x 128 namespace measured in #336 (60 fragments, 93.6 MiB
+/// of vector index files, 447 MiB of all index files) opens with the default
+/// budget. Each term of the reservation alone refuses what it does not fit:
+/// ten times the rows, the index bytes in the vector index, or the rows in
+/// 131,072 fragments, with the native caches unchanged.
 #[test]
 fn a_three_million_row_namespace_fits_the_default_budget() {
     let config = fyrr_core::config::parse(
@@ -213,7 +214,7 @@ fn a_three_million_row_namespace_fits_the_default_budget() {
     // Headroom, two subject caches (HTTP with API keys) and the startup RSS
     // of the measured reader (46 MiB), rounded up.
     let cap = 2304 * mib - 512 * mib;
-    let manifest = |scale: u64| -> ContentManifest {
+    let manifest = |vector: u64, fragments: u64| -> ContentManifest {
         let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../fixtures/contracts/content-manifest/manifest.json"
         ))
@@ -223,12 +224,17 @@ fn a_three_million_row_namespace_fits_the_default_budget() {
             {"name": "vector_idx", "uuid": "3f0c1d2e-5a6b-4c7d-8e9f-0a1b2c3d4e5f"},
             {"name": "fts_idx", "uuid": "11111111-2222-4333-8444-555555555555"},
         ]);
-        manifest["files"] = serde_json::json!([
-            {"path": "_indices/3f0c1d2e-5a6b-4c7d-8e9f-0a1b2c3d4e5f/index.idx",
-                "size_bytes": 98_189_892 * scale},
-            {"path": "_indices/11111111-2222-4333-8444-555555555555/index.idx",
-                "size_bytes": 370_697_825 * scale},
-        ]);
+        let mut files = vec![
+            serde_json::json!({"path": "_indices/3f0c1d2e-5a6b-4c7d-8e9f-0a1b2c3d4e5f/index.idx",
+                "size_bytes": vector}),
+            serde_json::json!({"path": "_indices/11111111-2222-4333-8444-555555555555/index.idx",
+                "size_bytes": 468_887_717 - vector}),
+        ];
+        files.extend(
+            (0..fragments)
+                .map(|f| serde_json::json!({"path": format!("data/{f}.lance"), "size_bytes": 1})),
+        );
+        manifest["files"] = files.into();
         serde_json::from_value(manifest).unwrap()
     };
     let minimum = |rows: u64, manifest: &ContentManifest| {
@@ -239,10 +245,21 @@ fn a_three_million_row_namespace_fits_the_default_budget() {
             PreparationReservation::cache_bytes(manifest),
         )
     };
-    let measured = minimum(3_000_000, &manifest(1));
-    assert!(measured <= cap, "{} MiB", measured / mib);
-    let larger = minimum(30_000_000, &manifest(10));
-    assert!(larger > cap, "{} MiB", larger / mib);
+    let measured = manifest(98_189_892, 60);
+    let fits = minimum(3_000_000, &measured);
+    assert!(fits <= cap, "{} MiB", fits / mib);
+    for (case, rows, manifest) in [
+        ("rows", 30_000_000, measured.clone()),
+        ("index", 3_000_000, manifest(468_887_717, 60)),
+        ("fragments", 3_000_000, manifest(98_189_892, 131_072)),
+    ] {
+        assert_eq!(
+            PreparationReservation::cache_bytes(&manifest),
+            PreparationReservation::cache_bytes(&measured)
+        );
+        let refused = minimum(rows, &manifest);
+        assert!(refused > cap, "{case}: {} MiB", refused / mib);
+    }
 }
 
 #[test]
@@ -250,19 +267,25 @@ fn default_workers_reserve_private_row_state_and_share_native_capacity() {
     let mut config = fyrr_core::config::parse(
         "[namespace]\nname='sizing'\n[storage]\nuri='s3://sizing'\n[embedding]\nendpoint='https://cache.invalid'\n",
     ).unwrap().config;
+    let manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
     assert_eq!(config.reader.concurrency, 8);
     let rows = 20_000;
+    // One data file: one fragment.
+    let slot = rows * 3 + 1024;
     let base = 32 * 1024 * 1024;
     assert_eq!(PreparationReservation::worker_count(&config), 8);
     assert_eq!(
-        PreparationReservation::cold_bytes(&config, rows),
-        base + 9 * rows * 2
+        PreparationReservation::cold_bytes(&config, &manifest, rows),
+        base + 9 * slot
     );
     config.embedding.reader_live = true;
     assert_eq!(PreparationReservation::worker_count(&config), 16);
     assert_eq!(
-        PreparationReservation::cold_bytes(&config, rows),
-        base + 17 * rows * 2
+        PreparationReservation::cold_bytes(&config, &manifest, rows),
+        base + 17 * slot
     );
 }
 

@@ -1204,3 +1204,52 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
         }
     }
 }
+
+/// A namespace of one-row fragments: each admission keeps a roaring bitmap per
+/// fragment in both of its masks, far above its bytes per row. The workers'
+/// row-state allowance covers what eight of them hold, built as a binding
+/// builds them (#336).
+#[test]
+fn admissions_of_a_fragmented_namespace_stay_within_the_row_state_allowance() {
+    use lance::dataset::scanner::RowAddrTreeMap;
+    let fragments = 131_072u64;
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.files = (0..fragments)
+        .map(|f| fyrr_core::envelope::FileRef {
+            path: format!("data/{f}.lance"),
+            size_bytes: 1,
+        })
+        .collect();
+    let config = fyrr_core::config::parse(
+        "[namespace]\nname='sizing'\n[storage]\nuri='s3://sizing'\n[embedding]\n\
+            endpoint='https://cache.invalid'\n",
+    )
+    .unwrap()
+    .config;
+    let workers = PreparationReservation::worker_count(&config) as u64;
+    let before = PreparationReservation::rss().unwrap();
+    let held = (0..workers)
+        .map(|_| {
+            let mut eligible = RowAddrTreeMap::new();
+            for fragment in 0..fragments {
+                eligible.insert(fragment << 32);
+            }
+            eligible.optimize();
+            let unindexed = PreparedReader::unindexed_rows(&eligible, |_| false).unwrap();
+            (eligible, unindexed)
+        })
+        .collect::<Vec<_>>();
+    let resident = PreparationReservation::rss()
+        .unwrap()
+        .saturating_sub(before);
+    let allowance =
+        PreparationReservation::cold_bytes(&config, &manifest, fragments) - 32 * 1024 * 1024;
+    assert!(
+        resident <= allowance,
+        "{workers} admissions hold {resident} bytes; the allowance is {allowance}"
+    );
+    drop(std::hint::black_box(held));
+}

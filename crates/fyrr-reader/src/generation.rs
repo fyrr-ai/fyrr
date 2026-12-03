@@ -180,13 +180,20 @@ impl PreparationReservation {
         };
         (capacity(108), capacity(62).max(48 * 1024 * 1024))
     }
-    /// Private row state per prepared reader: the admission it serves and the
-    /// one it builds. A roaring bitmap holds at most one bit per row plus its
-    /// containers, and at 3,000,000 rows the subject cache accounted 0.33
-    /// bytes per row for a subject of every tenth row (#336). Two bytes per
-    /// row bound both admissions with room to spare.
-    pub(crate) fn cold_bytes(config: &Config, rows: u64) -> u64 {
-        rows.saturating_mul(2)
+    /// Private row state per prepared reader: the admission it builds or
+    /// holds (a new binding drops the old one). Its two masks keep a roaring
+    /// bitmap per fragment. Measured resident (#336): up to 2.7 bytes per row
+    /// (two rows of every three in fragments of 512 to 6,144 rows) and up to
+    /// 724 bytes per fragment (405 for one-row fragments). Every data file
+    /// counts as a fragment, one at least.
+    pub(crate) fn cold_bytes(config: &Config, manifest: &ContentManifest, rows: u64) -> u64 {
+        let fragments = manifest
+            .files
+            .iter()
+            .filter(|f| f.path.starts_with("data/"))
+            .count() as u64;
+        rows.saturating_mul(3)
+            .saturating_add(fragments.saturating_mul(1024))
             .saturating_mul(Self::worker_count(config) as u64 + 1)
             .saturating_add(32 * 1024 * 1024)
     }
@@ -253,7 +260,7 @@ impl PreparationReservation {
     ) -> (u64, u64) {
         // Admission bitmaps and worst-case unindexed row sets for the template
         // and workers. The subject cache is charged once in the shared envelope.
-        let cold = Self::cold_bytes(config, rows);
+        let cold = Self::cold_bytes(config, manifest, rows);
         // Native caches receive a separately owned claim after generation admission.
         // Preparation additionally reads each vector index file once to open
         // its roots and walk their partitions. At 3,000,000 x 128 (#336), 94 MiB
@@ -287,7 +294,7 @@ impl PreparationReservation {
         rows: u64,
         pool: Arc<tokio::sync::Semaphore>,
     ) -> Result<Arc<Self>> {
-        let cold = Self::cold_bytes(config, rows);
+        let cold = Self::cold_bytes(config, manifest, rows);
         let (warm_bytes, scratch) = Self::warm_estimate(config, manifest, rows);
         for (bytes, warm) in [(warm_bytes, true), (cold, false)] {
             let Ok(permits) = u32::try_from(bytes.div_ceil(PAGE_BYTES)) else {
