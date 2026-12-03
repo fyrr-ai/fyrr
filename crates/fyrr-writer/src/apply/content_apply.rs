@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 
 /// Stage one bounded envelope against the actual currently published/locally rebased pin.
 /// Old fragments are not copied; native delete vectors and new fragments share one Update.
@@ -68,7 +69,19 @@ pub async fn content(
             .or_default()
             .push(row);
     }
-    let (previous, mut readers) = content_state(dataset, &envelope.source_id, &roots).await?;
+    // Only the rows a change writes again are compared with what they held: a
+    // delete narrows anyway, and a replacement without records writes nothing.
+    let rewritten: BTreeSet<&str> = documents
+        .iter()
+        .filter(|d| {
+            d.intent != DocumentIntent::Delete
+                && (d.intent != DocumentIntent::Replace || d.records > 0)
+        })
+        .map(|d| d.root_id.as_str())
+        .collect();
+    let (previous, mut readers) =
+        content_state(dataset, &envelope.source_id, &roots, &rewritten).await?;
+    let met = conditions_met(config, dataset, &envelope.source_id, &documents, &previous).await?;
     let fixed_readers = config
         .sources
         .iter()
@@ -100,7 +113,7 @@ pub async fn content(
         next: 0,
         page: BTreeMap::new(),
     };
-    for document in documents.iter() {
+    for (at, document) in documents.iter().enumerate() {
         let old = previous.get(&document.root_id);
         // A patch never creates a document: one that is not there is skipped.
         if document.intent == DocumentIntent::Patch
@@ -108,9 +121,8 @@ pub async fn content(
         {
             continue;
         }
-        if let Some(condition) = &document.condition {
-            let live = old.is_some_and(|old| !old.deleted && !old.content_purged);
-            match condition_met(config, dataset, envelope, document, condition, live).await? {
+        if document.condition.is_some() {
+            match met[&at] {
                 None => {
                     reject(config, envelope, "document_invalid", rejected).await?;
                     return Ok(refused);
@@ -235,7 +247,7 @@ pub async fn content(
                     document.root_id.clone(),
                     strings(&stored, "record_id")?.value(row).to_owned(),
                 )) {
-                    acl_changed |= before.iter().any(|token| !kept.contains(token));
+                    acl_changed |= any_dropped(&before, &kept);
                 }
                 output.push(with_patch(
                     &with_state(&stored.slice(row, 1), &next, &kept)?,
@@ -313,32 +325,74 @@ pub async fn content(
     Ok((changed, write_rows(config, output).await?, acl_changed))
 }
 
-/// Whether the stored document meets the condition of its change, tested
-/// against the document as the envelopes before this one left it: a document
-/// that is not there meets it for a replacement only. `None` when the condition
-/// does not hold for the namespace's schema.
-async fn condition_met(
+/// Whether each stored document meets the condition of its change, by the
+/// position of the change in `documents`, tested against the documents as the
+/// envelopes before this one left them (`previous`): a document that is not
+/// there meets it for a replacement only. `None` when the condition does not
+/// hold for the namespace's schema. One scan tests a page of conditions.
+async fn conditions_met(
     config: &Config,
     dataset: &Dataset,
-    envelope: &PreparedEnvelope,
-    document: &EnvelopeDocument,
-    condition: &fyrr_core::mcp::Filter,
-    live: bool,
-) -> Result<Option<bool>> {
-    if !live {
-        return Ok(Some(document.intent == DocumentIntent::Replace));
+    source: &str,
+    documents: &[EnvelopeDocument],
+    previous: &BTreeMap<String, DocumentState>,
+) -> Result<BTreeMap<usize, Option<bool>>> {
+    let mut met = BTreeMap::new();
+    // Each page names a root once: a match is told apart by its root.
+    let mut pages: Vec<BTreeMap<&str, (usize, String)>> = Vec::new();
+    for (at, document) in documents.iter().enumerate() {
+        let Some(condition) = &document.condition else {
+            continue;
+        };
+        let live = previous
+            .get(&document.root_id)
+            .is_some_and(|old| !old.deleted && !old.content_purged);
+        if !live {
+            met.insert(at, Some(document.intent == DocumentIntent::Replace));
+            continue;
+        }
+        let Ok(test) = fyrr_reader::filter_sql(condition, &config.namespace.settings.attributes)
+        else {
+            met.insert(at, None);
+            continue;
+        };
+        let root = document.root_id.as_str();
+        match pages.last_mut() {
+            Some(page) if page.len() < CONDITION_PAGE && !page.contains_key(root) => {
+                page.insert(root, (at, test));
+            }
+            _ => pages.push(BTreeMap::from([(root, (at, test))])),
+        }
     }
-    let Ok(sql) = fyrr_reader::filter_sql(condition, &config.namespace.settings.attributes) else {
-        return Ok(None);
-    };
-    let count = dataset
-        .count_rows(Some(format!(
-            "{} AND ({sql})",
-            rows_filter(&envelope.source_id, std::slice::from_ref(&document.root_id))
-        )))
-        .await?;
-    Ok(Some(count > 0))
+    for page in pages {
+        let roots: Vec<String> = page.keys().map(|root| (*root).to_owned()).collect();
+        let conditions = page
+            .iter()
+            .map(|(root, (_, condition))| format!("(root_id = {} AND ({condition}))", sql(root)))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut scan = dataset.scan();
+        scan.project(&["root_id"])
+            .map_err(|_| WriterError::ChangedRowsInvalid)?
+            .filter(&format!(
+                "{} AND ({conditions})",
+                rows_filter(source, &roots)
+            ))?;
+        let mut stream = scan.try_into_stream().await?;
+        let mut found = BTreeSet::new();
+        while let Some(batch) = stream.try_next().await? {
+            let matched = strings(&batch, "root_id")?;
+            found.extend(matched.iter().flatten().map(str::to_owned));
+        }
+        for (root, (at, _)) in page {
+            met.insert(at, Some(found.contains(root)));
+        }
+    }
+    Ok(met)
 }
+
+/// The changes whose conditions one scan tests.
+const CONDITION_PAGE: usize = 256;
 
 /// The documents of `payload` and those its filters match in `dataset`; `None`
 /// once the envelope is refused: a filter that matches more than
@@ -367,14 +421,20 @@ async fn with_filter_writes<'a>(
         .filter(|d| d.condition.is_some())
         .map(|d| d.root_id.clone())
         .collect();
-    let (previous, _) = content_state(dataset, &envelope.source_id, &roots).await?;
+    let (previous, _) =
+        content_state(dataset, &envelope.source_id, &roots, &BTreeSet::new()).await?;
+    let met = conditions_met(
+        config,
+        dataset,
+        &envelope.source_id,
+        &payload.documents,
+        &previous,
+    )
+    .await?;
     let mut documents = Vec::with_capacity(payload.documents.len());
-    for mut document in payload.documents.iter().cloned() {
-        if let Some(condition) = document.condition.take() {
-            let live = previous
-                .get(&document.root_id)
-                .is_some_and(|old| !old.deleted && !old.content_purged);
-            match condition_met(config, dataset, envelope, &document, &condition, live).await? {
+    for (at, mut document) in payload.documents.iter().cloned().enumerate() {
+        if document.condition.take().is_some() {
+            match met[&at] {
                 None => {
                     reject(config, envelope, "document_invalid", rejected).await?;
                     return Ok(None);
@@ -649,16 +709,24 @@ impl Patched<'_> {
 }
 
 type RecordReaders = BTreeMap<(String, String), Vec<String>>;
+/// The state of each document of `roots`, and the readers of each stored row
+/// of the documents `readers_of`.
 pub(super) async fn content_state(
     dataset: &Dataset,
     source: &str,
     roots: &[String],
+    readers_of: &BTreeSet<&str>,
 ) -> Result<(BTreeMap<String, DocumentState>, RecordReaders)> {
     let mut previous = BTreeMap::new();
     let mut previous_readers = BTreeMap::new();
+    let columns: &[&str] = if readers_of.is_empty() {
+        &["root_id", "metadata_json"]
+    } else {
+        &["root_id", "record_id", "readers", "metadata_json"]
+    };
     for page in roots.chunks(256) {
         let mut scan = dataset.scan();
-        scan.project(&["root_id", "record_id", "readers", "metadata_json"])
+        scan.project(columns)
             .map_err(|_| WriterError::ChangedRowsInvalid)?
             .filter(&keys_filter(source, page))
             .map_err(|_| WriterError::ChangedRowsInvalid)?;
@@ -674,19 +742,21 @@ pub(super) async fn content_state(
             .map_err(|_| WriterError::ChangedRowScanFailed)?
         {
             for row in 0..batch.num_rows() {
-                let root = strings(&batch, "root_id")?.value(row).to_owned();
+                let root = strings(&batch, "root_id")?.value(row);
                 let value = state(&batch, row)?;
-                if previous.get(&root).is_some_and(|old| old != &value) {
+                if previous.get(root).is_some_and(|old| old != &value) {
                     return Err(WriterError::DocumentStateInvalid);
                 }
-                previous.insert(root, value);
-                previous_readers.insert(
-                    (
-                        strings(&batch, "root_id")?.value(row).to_owned(),
-                        strings(&batch, "record_id")?.value(row).to_owned(),
-                    ),
-                    tokens(&batch, row)?,
-                );
+                if readers_of.contains(root) {
+                    previous_readers.insert(
+                        (
+                            root.to_owned(),
+                            strings(&batch, "record_id")?.value(row).to_owned(),
+                        ),
+                        tokens(&batch, row)?,
+                    );
+                }
+                previous.insert(root.to_owned(), value);
             }
         }
     }
@@ -729,11 +799,12 @@ fn stage_row(
         })
     });
     if let Some(statement) = statement {
-        let prior = current.readers.clone();
+        let stated: HashSet<&str> = statement.readers.iter().map(String::as_str).collect();
+        let prior = current.readers.len();
         current
             .readers
-            .retain(|token| statement.readers.contains(token));
-        if current.readers != prior {
+            .retain(|token| stated.contains(token.as_str()));
+        if current.readers.len() != prior {
             acl_changed = true;
             // The narrowed state is no longer what its permission
             // revision described: the next authoritative envelope
@@ -746,10 +817,16 @@ fn stage_row(
         document.root_id.clone(),
         strings(staged, "record_id")?.value(row).to_owned(),
     )) {
-        acl_changed |= old_readers.iter().any(|token| !tokens.contains(token));
+        acl_changed |= any_dropped(&old_readers, &tokens);
     }
     let batch = with_state(&row_batch, next, &tokens)?;
     Ok((batch, acl_changed))
+}
+
+/// Whether a reader of `before` is not among `after`.
+fn any_dropped(before: &[String], after: &[String]) -> bool {
+    let after: HashSet<&str> = after.iter().map(String::as_str).collect();
+    before.iter().any(|token| !after.contains(token.as_str()))
 }
 
 #[cfg(test)]
@@ -758,6 +835,94 @@ mod tests {
     use arrow_array::{RecordBatchIterator, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
+
+    /// The conditions of more changes than one scan tests, one root named twice
+    /// with two conditions, and a root that is not there: each change has the
+    /// answer of its own condition.
+    #[tokio::test]
+    async fn each_change_has_the_answer_of_its_own_condition_across_pages() {
+        let (mut config, storage) = crate::lease::tests::local_config("condition-pages");
+        config
+            .namespace
+            .settings
+            .attributes
+            .insert("version".into(), fyrr_core::attributes::AttributeType::Int);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, false),
+            Field::new("version", DataType::Int64, true),
+        ]));
+        let stored = 2 * CONDITION_PAGE + 1;
+        let roots: Vec<String> = (0..stored).map(|r| format!("r{r:03}")).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["s"; stored])),
+                Arc::new(StringArray::from(roots.clone())),
+                Arc::new(arrow_array::Int64Array::from_iter_values(0..stored as i64)),
+            ],
+        )
+        .unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            storage.join("rows.lance").to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let condition = |op: &str, value: i64| {
+            serde_json::from_value(
+                serde_json::json!({"field": "version", "op": op, "value": value}),
+            )
+            .unwrap()
+        };
+        let change = |root: &str, intent, condition| EnvelopeDocument {
+            root_id: root.into(),
+            intent,
+            source_revision: Some("r".into()),
+            revision_order: None,
+            expected_prior_revision: None,
+            permission_revision: None,
+            records: 1,
+            patch: None,
+            condition: Some(condition),
+        };
+        let mut documents: Vec<EnvelopeDocument> = roots
+            .iter()
+            .map(|root| change(root, DocumentIntent::Replace, condition("lt", 300)))
+            .collect();
+        // Named again: `r001` is not 2, `r002` is.
+        documents.push(change("r001", DocumentIntent::Replace, condition("eq", 2)));
+        documents.push(change("r002", DocumentIntent::Replace, condition("eq", 2)));
+        // Not stored: a replacement meets any condition, a patch none.
+        documents.push(change("gone", DocumentIntent::Replace, condition("eq", 9)));
+        documents.push(change("gone", DocumentIntent::Patch, condition("eq", 9)));
+        // Not of the schema: no answer.
+        let mut unknown = change("r003", DocumentIntent::Replace, condition("eq", 3));
+        unknown.condition = Some(
+            serde_json::from_value(serde_json::json!({"field": "colour", "op": "eq", "value": 1}))
+                .unwrap(),
+        );
+        documents.push(unknown);
+        let previous = roots
+            .iter()
+            .map(|root| (root.clone(), DocumentState::default()))
+            .collect();
+        let met = conditions_met(&config, &dataset, "s", &documents, &previous)
+            .await
+            .unwrap();
+        for (at, root) in roots.iter().enumerate() {
+            assert_eq!(met[&at], Some(at < 300), "{root}");
+        }
+        assert_eq!(
+            (stored..documents.len())
+                .map(|at| met[&at])
+                .collect::<Vec<_>>(),
+            [Some(false), Some(true), Some(true), Some(false), None]
+        );
+        std::fs::remove_dir_all(storage).ok();
+    }
 
     /// What a page held of roots that were skipped is let go before the next page
     /// is read: one page of stored rows at a time. Each root taken has its own rows.
