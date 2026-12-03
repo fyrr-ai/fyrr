@@ -1942,6 +1942,16 @@ async fn a_download_cancelled_mid_body_keeps_nothing() {
     .await;
     assert!(cut.is_err(), "the body never finished");
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    // The cancelled download's cleanup runs on its own task: its reservation,
+    // the partial file, is removed and holds no room.
+    let removed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while blob.with_extension("partial").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(removed.is_ok(), "the partial of the cut download stays");
+    assert_eq!(blob_bytes(&directory), 0, "the cut download holds room");
     assert!(!blob.exists() && !blob.with_extension("checksum").exists());
     let store = mirror.wrap("s3$bucket", source);
     let before = mirror.totals().requests;
@@ -1955,11 +1965,7 @@ async fn a_download_cancelled_mid_body_keeps_nothing() {
     );
     assert_eq!(mirror.totals().requests - before, 1);
     assert!(mirror.verified_file(&blob).await.unwrap());
-    assert_eq!(
-        blob_bytes(&directory),
-        PAGED_SIZE as u64,
-        "the cut partial holds no room"
-    );
+    assert_eq!(blob_bytes(&directory), PAGED_SIZE as u64);
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1977,4 +1983,54 @@ async fn two_readers_of_one_file_download_it_once() {
     assert_eq!(b.unwrap().to_vec(), expected[50_000..]);
     assert_eq!(mirror.totals().requests, 1);
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Reads of one paged file that share pages not stored yet: the whole-file
+/// read may read a page's hole while a one-byte read stores and verifies it.
+/// Each serves the stored bytes, never the hole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_sharing_a_page_being_stored_serve_its_bytes() {
+    const SIZE: usize = 16 << 20;
+    const SINGLES: usize = 64;
+    let bytes: Vec<u8> = (0..SIZE)
+        .map(|i| u8::try_from(i % 251 + 1).unwrap())
+        .collect();
+    // Without the fix the second trial already serves a hole.
+    for trial in 0..8 {
+        let directory = temporary_directory("shared-page");
+        let mirror = bound_mirror(&directory, 1 << 30);
+        let source = Arc::new(object_store::memory::InMemory::new());
+        let path = Path::from("dataset.lance/data/f.lance");
+        source.put(&path, bytes.clone().into()).await.unwrap();
+        let files = vec![fyrr_core::envelope::FileRef {
+            path: "data/f.lance".into(),
+            size_bytes: SIZE as u64,
+        }];
+        let _lease = mirror.pin(&files).await.unwrap();
+        let store = mirror.wrap("s3$bucket", source);
+        // The last page creates the page files, so the whole-file read below
+        // reads the holes the one-byte reads are storing.
+        store
+            .get_range(&path, SIZE as u64 - 1..SIZE as u64)
+            .await
+            .unwrap();
+        let singles: Vec<usize> = (0..SINGLES).map(|k| k * (SIZE / SINGLES) + 17).collect();
+        let (all, ones) = tokio::join!(
+            store.get_range(&path, 0..SIZE as u64),
+            futures::future::join_all(
+                singles
+                    .iter()
+                    .map(|&at| store.get_range(&path, at as u64..at as u64 + 1))
+            )
+        );
+        let all = all.unwrap();
+        if all != bytes {
+            let at = (0..SIZE).find(|&at| all[at] != bytes[at]).unwrap();
+            panic!("trial {trial}: byte {at} is {}, not {}", all[at], bytes[at]);
+        }
+        for (at, one) in singles.iter().zip(ones) {
+            assert_eq!(one.unwrap().to_vec(), bytes[*at..=*at], "{trial}");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

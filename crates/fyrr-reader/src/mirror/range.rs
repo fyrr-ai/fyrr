@@ -246,9 +246,9 @@ impl MirrorStore {
         span: &mut [u8],
     ) -> Vec<bool> {
         let count = usize::try_from(end - first).unwrap_or(0);
-        if pages.sparse.read_exact_at(span, first * PAGE).is_err() {
-            return vec![false; count];
-        }
+        // Which pages were verified, taken before the pages are read: a page
+        // another read stores and verifies meanwhile may be read here before
+        // its bytes landed, and is then checked against its entry.
         let mut present = crate::sync::lock(&self.verified_pages)
             .get(blob)
             .filter(|v| v.generation == pages.generation)
@@ -256,6 +256,9 @@ impl MirrorStore {
                 || vec![false; count],
                 |v| (first..end).map(|page| v.get(page)).collect(),
             );
+        if pages.sparse.read_exact_at(span, first * PAGE).is_err() {
+            return vec![false; count];
+        }
         if present.iter().all(|verified| *verified) {
             return present;
         }
