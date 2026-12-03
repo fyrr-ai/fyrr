@@ -397,9 +397,10 @@ fn served_memory(reader: &PreparedReader) -> (Arc<PreparationReservation>, Memor
     )
 }
 
-/// The claim for opening the vector index goes back to the pool when the index
-/// files are warm, and before a request that probes the index claims memory:
-/// both find the room that they found when a binding walked the index.
+/// What the claim for opening the vector index holds beyond the opened roots
+/// goes back to the pool when the index files are warm, and before a request
+/// that probes the index claims memory: both find the room that they found
+/// when a binding walked the index.
 async fn no_claim_waits_for_a_dense_search(
     config: &fyrr_core::config::Config,
     subject: &crate::auth::AuthenticatedSubject,
@@ -434,7 +435,10 @@ async fn no_claim_waits_for_a_dense_search(
         let settled = reader.preparation_reservation.bytes();
         worker.search(&batch(text)).await.unwrap();
         let claimed = worker.response_claim.take().unwrap().num_permits();
-        assert!(settled < reader.preparation_reservation.warm_bytes());
+        // The claim reserves the vector index files once. The roots of this
+        // 1,024-dimension index outgrow them by their per-thread buffers, so
+        // settling keeps the whole claim and returns nothing (#336).
+        assert!(settled <= reader.preparation_reservation.warm_bytes());
         measured.push((
             settled,
             claimed,
@@ -509,7 +513,6 @@ async fn no_claim_waits_for_a_dense_search(
         let service = service.unwrap();
         let (settled, claimed, _) = measured[usize::from(text)];
         let unsettled = pages(reservation.bytes() - settled);
-        assert_ne!(unsettled, 0, "case {case}");
         let held = pool.permits.available_permits() + unsettled - claimed;
         let held = pool
             .permits
@@ -548,7 +551,7 @@ async fn no_claim_waits_for_a_dense_search(
         hooks.cache_warming.enabled.store(true, Ordering::SeqCst);
         let (reservation, _) = served_memory(&reader);
         let service = crate::serve::start(reader).await.unwrap();
-        assert_ne!(reservation.bytes(), settled);
+        assert!(reservation.bytes() >= settled);
         let call = ToolCall::Fetch(serde_json::from_value(fetch.clone()).unwrap());
         let reply = cache_test_enqueue(&service, call, subject.clone()).await;
         assert_ne!(reply.await.unwrap().is_error, Some(true));
