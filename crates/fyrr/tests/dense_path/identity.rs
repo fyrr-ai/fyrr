@@ -154,6 +154,7 @@ pub(super) async fn stored(config: &Path, object: &str) -> DirectorySnapshot {
         &loaded.config,
         store.as_ref(),
         &object_store::path::Path::from(format!("{root}/{object}")),
+        fyrr_writer::secrets::DIRECTORY_READ_MAX,
     )
     .await
     .unwrap()

@@ -38,13 +38,12 @@ fn aad(config: &Config, path: &Path, version: fyrr_core::SchemaVersion) -> Strin
         path
     )
 }
-/// The most a sealed object holds unless its writer states its own bound, as
-/// the SCIM state and the directory snapshot do.
+/// The most a sealed credential or connector membership batch holds.
 pub const SEAL_MAX: u64 = 16 * 1024 * 1024;
-/// The most a stored sealed object may be: what the largest bound allows. A
-/// read never follows a lowered bound, so what was sealed under a higher one
-/// still opens.
-const STORED_MAX: u64 = ciphertext_max(fyrr_core::directory::MAX_DIRECTORY_BYTES);
+/// The most the SCIM state or a directory snapshot may hold when it is read:
+/// the largest bound they may be set to, so that a bound lowered under what is
+/// stored never makes it unreadable.
+pub const DIRECTORY_READ_MAX: u64 = fyrr_core::directory::MAX_DIRECTORY_BYTES;
 /// Seals `plaintext`, at most `max` bytes.
 pub fn seal(config: &Config, path: &Path, plaintext: &[u8], max: u64) -> Result<EncryptedSecret> {
     if plaintext.len() as u64 > max {
@@ -93,21 +92,34 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
     Ok(plaintext.to_vec())
 }
-async fn sealed(store: &dyn ObjectStore, path: &Path) -> Result<EncryptedSecret> {
-    parse_sealed(store.get(path).await?).await
+async fn sealed(store: &dyn ObjectStore, path: &Path, max: u64) -> Result<EncryptedSecret> {
+    parse_sealed(store.get(path).await?, max).await
 }
-async fn parse_sealed(object: object_store::GetResult) -> Result<EncryptedSecret> {
-    if object.meta.size > STORED_MAX {
+/// The envelope of a sealed object of at most `max` plaintext bytes: a larger
+/// one is refused by its size, before it is read.
+async fn parse_sealed(object: object_store::GetResult, max: u64) -> Result<EncryptedSecret> {
+    if object.meta.size > ciphertext_max(max) {
         return Err(WriterError::EncryptedInputInvalid);
     }
     parse_contract(&object.bytes().await?).map_err(|_| WriterError::EncryptedInputInvalid)
 }
-pub async fn read_bytes(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<Vec<u8>> {
-    open(config, path, &sealed(store, path).await?)
+/// The plaintext of a sealed object of at most `max` bytes.
+pub async fn read_bytes(
+    config: &Config,
+    store: &dyn ObjectStore,
+    path: &Path,
+    max: u64,
+) -> Result<Vec<u8>> {
+    open(config, path, &sealed(store, path, max).await?)
 }
 /// Decryption does not replace the existing version and semantic contract checks.
-pub async fn read<T: Contract>(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<T> {
-    parse_contract(&read_bytes(config, store, path).await?)
+pub async fn read<T: Contract>(
+    config: &Config,
+    store: &dyn ObjectStore,
+    path: &Path,
+    max: u64,
+) -> Result<T> {
+    parse_contract(&read_bytes(config, store, path, max).await?)
         .map_err(|_| WriterError::EncryptedInputInvalid)
 }
 /// Private SCIM resource state is JSON; published inputs use the contract reader.
@@ -115,8 +127,9 @@ pub(crate) async fn read_json<T: DeserializeOwned>(
     config: &Config,
     store: &dyn ObjectStore,
     path: &Path,
+    max: u64,
 ) -> Result<T> {
-    serde_json::from_slice(&read_bytes(config, store, path).await?)
+    serde_json::from_slice(&read_bytes(config, store, path, max).await?)
         .map_err(|_| WriterError::EncryptedInputInvalid)
 }
 /// Seals `value`, at most `max` bytes as JSON, and writes it once.
@@ -144,7 +157,7 @@ pub async fn put<T: Serialize>(
         Err(
             object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. },
         ) => {
-            if read_bytes(config, store, path).await? == plaintext {
+            if read_bytes(config, store, path, max).await? == plaintext {
                 Ok(())
             } else {
                 Err(WriterError::ImmutableObjectConflict)
@@ -172,7 +185,7 @@ async fn held(
     match store.get(path).await {
         Ok(object) => {
             let version = crate::lease::version_of(&object.meta);
-            let held = parse_sealed(object).await?;
+            let held = parse_sealed(object, SEAL_MAX).await?;
             crate::lease::rewritten::<EncryptedSecret>(held.schema_version)?;
             Ok(
                 match open(config, path, &held)? == secret.expose().as_bytes() {
@@ -248,8 +261,16 @@ pub async fn credential_put(config: &Config, name: &str, from: &str) -> Result<s
 pub async fn resolve(config: &Config, reference: &SecretRef) -> Result<String> {
     if let Some(name) = config.writer.credentials.get(&reference.env) {
         let (store, root) = fyrr_reader::storage::namespace_store(config)?;
-        String::from_utf8(read_bytes(config, store.as_ref(), &credential_path(&root, name)).await?)
-            .map_err(|_| WriterError::CredentialInvalid)
+        String::from_utf8(
+            read_bytes(
+                config,
+                store.as_ref(),
+                &credential_path(&root, name),
+                SEAL_MAX,
+            )
+            .await?,
+        )
+        .map_err(|_| WriterError::CredentialInvalid)
     } else {
         reference
             .resolve(&ProcessEnvironment)
@@ -299,4 +320,35 @@ pub fn worker_credentials(
         ));
     }
     Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sealed credential or membership batch larger than 16 MiB seals to is
+    /// refused by its size, as before the directory bounds; the SCIM state and
+    /// a snapshot are read up to the largest bound they may be set to.
+    #[tokio::test]
+    async fn a_sealed_object_is_refused_by_its_size_before_it_is_read() {
+        let store = object_store::memory::InMemory::new();
+        let path = Path::from("members/large.json");
+        let envelope = EncryptedSecret {
+            schema_version: EncryptedSecret::VERSION,
+            algorithm: "aes-256-gcm".into(),
+            key_id: "0".repeat(64),
+            nonce: "0".repeat(24),
+            ciphertext: "0".repeat(usize::try_from(ciphertext_max(SEAL_MAX) + 2).unwrap()),
+        };
+        store
+            .put(&path, write_contract(&envelope).into())
+            .await
+            .unwrap();
+        let read = async |max| parse_sealed(store.get(&path).await.unwrap(), max).await;
+        assert!(matches!(
+            read(SEAL_MAX).await,
+            Err(WriterError::EncryptedInputInvalid)
+        ));
+        assert_eq!(read(DIRECTORY_READ_MAX).await.unwrap(), envelope);
+    }
 }

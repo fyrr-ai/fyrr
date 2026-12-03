@@ -29,6 +29,7 @@ pub(crate) async fn current(
         config,
         store.as_ref(),
         &Path::from(format!("{root}/{}", input.object)),
+        crate::secrets::DIRECTORY_READ_MAX,
     )
     .await?;
     // Before the digest, which fields this build does not know change.
@@ -161,7 +162,12 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty() && s.len() <= 4096)
         .ok_or(WriterError::DirectoryPullFailed)
 }
-async fn keycloak(config: &Config) -> Result<DirectorySnapshot> {
+/// Reads the Keycloak directory; `read_started` is the instant its snapshot
+/// carries when it is published.
+async fn keycloak(
+    config: &Config,
+    read_started: chrono::DateTime<chrono::Utc>,
+) -> Result<DirectorySnapshot> {
     let settings = &config.identity.directory;
     let base_url = checked_url(
         settings
@@ -221,7 +227,7 @@ async fn keycloak(config: &Config) -> Result<DirectorySnapshot> {
     let user_count = api.count(&["users", "count"]).await?;
     let group_count = api.count(&["groups", "count"]).await?;
     // A directory whose snapshot cannot fit is not read page by page first.
-    if least_snapshot_bytes(config, &issuer, user_count, group_count)?
+    if least_snapshot_bytes(config, &issuer, read_started, user_count, group_count)?
         > config.identity.max_snapshot_bytes.as_u64()
     {
         return Err(WriterError::DirectoryPullLimit);
@@ -337,7 +343,7 @@ pub async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value
         let read_started = fyrr_core::clock::now();
         let read = async {
             match config.identity.directory.provider {
-                DirectoryProvider::Keycloak => keycloak(config).await,
+                DirectoryProvider::Keycloak => keycloak(config, read_started).await,
                 DirectoryProvider::Snapshot => read_snapshot(config).await,
                 _ => Err(WriterError::DirectoryPullUnsupported),
             }
@@ -371,20 +377,23 @@ pub(crate) fn corporate(config: &Config, email: &str) -> bool {
 /// The least a Keycloak snapshot of `users` users and `groups` groups takes, as
 /// it is written: each user enabled, with its one subject and no alias, each
 /// group without members. Keys, tokens and subjects are hashes of one length.
-fn least_snapshot_bytes(config: &Config, issuer: &str, users: usize, groups: usize) -> Result<u64> {
+fn least_snapshot_bytes(
+    config: &Config,
+    issuer: &str,
+    read_started: chrono::DateTime<chrono::Utc>,
+    users: usize,
+    groups: usize,
+) -> Result<u64> {
     let (user, group) = least_shapes(
         hash_principal(config, "key", "a@b")?,
         hash_principal(config, "tok", "usr:a@b")?,
         crate::directory::subject_key(config, issuer, "a")?,
         hash_principal(config, "tok", "grp:a")?,
     );
-    Ok(least_size(
-        base(config, "keycloak"),
-        &user,
-        &group,
-        users,
-        groups,
-    ))
+    // The instant it is published with: its digits are part of the size.
+    let mut sample = base(config, "keycloak");
+    sample.built_at = read_started;
+    Ok(least_size(sample, &user, &group, users, groups))
 }
 
 /// The smallest user and group a pull writes, of these hashes.
@@ -478,11 +487,13 @@ mod tests {
     /// over what it takes: one that fits exactly is not refused.
     #[test]
     fn the_least_size_of_a_directory_is_never_over_what_it_takes() {
+        use chrono::TimeZone;
         let (config, _) = crate::lease::tests::local_config("least-size");
         // Hashes of their fixed lengths.
         let hash = |prefix: &str| format!("{prefix}:{}", "0".repeat(64));
         let (user, group) = least_shapes(hash("key"), hash("tok"), hash("sub"), hash("tok"));
-        // As a pull writes them: enabled users with one subject, empty groups.
+        // As a pull writes them, built here apart from the sample: enabled users
+        // with one subject, groups without members.
         let pulled = DirectoryUser {
             key: hash("key"),
             token: hash("tok"),
@@ -490,15 +501,31 @@ mod tests {
             aliases: Vec::new(),
             subjects: vec![hash("sub")],
         };
-        let (users, groups) = (5_000, 300);
-        let mut full = base(&config, "keycloak");
-        full.users = vec![pulled; users];
-        full.groups = vec![group.clone(); groups];
-        let size = fyrr_core::write_contract(&full).len() as u64;
-        let least = least_size(base(&config, "keycloak"), &user, &group, users, groups);
-        assert!(least <= size, "{least} over {size}");
-        // Short only by what the first of each list adds.
-        assert!(size - least < 64, "{least} far under {size}");
+        let empty = DirectoryGroup {
+            token: hash("tok"),
+            members: Vec::new(),
+        };
+        // A publication time of six digits; the sample is written with the same.
+        let read_started = chrono::Utc
+            .timestamp_opt(1_796_000_000, 123_456_000)
+            .unwrap();
+        for (users, groups) in [(5_000, 0), (5_000, 300), (0, 300)] {
+            let mut full = base(&config, "keycloak");
+            full.built_at = read_started;
+            full.users = vec![pulled.clone(); users];
+            full.groups = vec![empty.clone(); groups];
+            let size = fyrr_core::write_contract(&full).len() as u64;
+            let mut sample = base(&config, "keycloak");
+            sample.built_at = read_started;
+            let least = least_size(sample, &user, &group, users, groups);
+            // A directory that fits its bound exactly is not refused.
+            assert!(least <= size, "{users}, {groups}: {least} over {size}");
+            // Short only by what the first of each list adds.
+            assert!(
+                size - least < 64,
+                "{users}, {groups}: {least} far under {size}"
+            );
+        }
     }
 
     #[tokio::test]

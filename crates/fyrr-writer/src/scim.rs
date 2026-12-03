@@ -376,6 +376,7 @@ impl ScimState {
             config,
             store.as_ref(),
             &Path::from(format!("{root}/{}", pointer.object)),
+            crate::secrets::DIRECTORY_READ_MAX,
         )
         .await?;
         if fyrr_reader::embedding::digest(

@@ -7479,6 +7479,7 @@ impl Run {
             &loaded.config,
             store.as_ref(),
             &object_store::path::Path::from(format!("{ns}/{}", input.object)),
+            fyrr_writer::secrets::SEAL_MAX,
         )
         .await
         .unwrap();
