@@ -232,3 +232,49 @@ def test_permission_and_member_contract_goldens(github, index, monkeypatch):
             info, kind, permissions="sync", settings=index.settings, scope=index.scope
         )
         testkit.assert_golden(result, Path(__file__).parent / f"golden/{kind}.json")
+
+
+def _after_first_page(github, change):
+    github.after(
+        lambda method, path, params: (
+            path.endswith("/collaborators") and str(params.get("page")) == "1"
+        ),
+        change,
+    )
+
+
+def test_a_collaborator_list_that_changes_while_paged_is_read_again(github, index):
+    # Pages of two. Removing 7 after the first page moves 9 onto it: a read of
+    # the shifted pages keeps 7 and never sees 9.
+    index.mode = "sync"
+    for user in (7, 8, 9, 10):
+        github.collaborator(1, user)
+
+    def remove():
+        github.acls[1][:] = [entry for entry in github.acls[1] if entry["id"] != 7]
+
+    _after_first_page(github, remove)
+    assert grants(index)["github:repo:1"].readers == (
+        "usr:github.com:8",
+        "usr:github.com:9",
+        "usr:github.com:10",
+    )
+
+
+def test_a_collaborator_list_that_never_holds_fails_the_read(github, index):
+    index.mode = "sync"
+    for user in (7, 8, 9):
+        github.collaborator(1, user)
+
+    def toggle():
+        ids = [entry["id"] for entry in github.acls[1]]
+        if 6 in ids:
+            github.acls[1][:] = [entry for entry in github.acls[1] if entry["id"] != 6]
+        else:
+            github.acls[1].insert(0, github.collaborator(1, 6))
+            github.acls[1].pop()  # `collaborator` appended it too
+        _after_first_page(github, toggle)
+
+    _after_first_page(github, toggle)
+    with pytest.raises(ValueError, match="github_acl_snapshot_unstable"):
+        grants(index)

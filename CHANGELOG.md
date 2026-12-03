@@ -1020,6 +1020,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A GitHub permission pass reads each repository's collaborator list as one consistent
+  snapshot: GitHub pages it by offset, so a change between two pages could shift it. The
+  list is read again until two reads agree; if none of four do, the pass fails with
+  `github_acl_snapshot_unstable` and the last good grants stay
+  ([GitHub](docs/connectors/github.md#permissions)).
 - A row of a multi-vector attribute counts as its vectors, not as one. A request of several
   queries reserves memory for the rows it may rescore at the longest list a row of the
   attribute has held, which each publication now records (`longest_lists`), where rows of

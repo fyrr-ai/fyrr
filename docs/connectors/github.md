@@ -117,6 +117,12 @@ collaborators with pull access are flattened to users:
 | Public or internal repository | refused under `sync`; use `fixed` |
 | Unknown visibility, unresolvable user, incomplete collaborator list | no grant; the permission pass fails ([failure handling](README.md#shared-configuration)) |
 
+GitHub pages the collaborator list by offset, so a change between two pages
+shifts it. The connector reads each list whole, again and again, and takes it
+once two reads in a row agree. If no two of four reads agree, the list kept
+changing and the permission pass fails with `github_acl_snapshot_unstable`;
+the grants of the last good pass stay.
+
 No `grp:` grants are emitted; teams are expanded to their effective
 members. The member snapshot lists every observed reader as
 `github.com:<numeric ID>` with no e-mail, so linking a GitHub user to a
