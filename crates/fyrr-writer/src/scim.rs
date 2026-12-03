@@ -530,6 +530,7 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
                 store.as_ref(),
                 &Path::from(format!("{root}/{object}")),
                 &state,
+                config.identity.max_state_bytes.as_u64(),
             )
             .await?;
             crate::directory::publish_held(config, &snapshot, &lease).await?;

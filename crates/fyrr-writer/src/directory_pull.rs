@@ -369,36 +369,69 @@ pub(crate) fn corporate(config: &Config, email: &str) -> bool {
 }
 
 /// The least a Keycloak snapshot of `users` users and `groups` groups takes, as
-/// it is written: each user with its one subject and no alias, each group
-/// without members. Keys, tokens and subjects are hashes of one length.
+/// it is written: each user enabled, with its one subject and no alias, each
+/// group without members. Keys, tokens and subjects are hashes of one length.
 fn least_snapshot_bytes(config: &Config, issuer: &str, users: usize, groups: usize) -> Result<u64> {
-    let mut sample = base(config, "keycloak");
-    let size = |sample: &DirectorySnapshot| fyrr_core::write_contract(sample).len() as u64;
-    let empty = size(&sample);
+    let (user, group) = least_shapes(
+        hash_principal(config, "key", "a@b")?,
+        hash_principal(config, "tok", "usr:a@b")?,
+        crate::directory::subject_key(config, issuer, "a")?,
+        hash_principal(config, "tok", "grp:a")?,
+    );
+    Ok(least_size(
+        base(config, "keycloak"),
+        &user,
+        &group,
+        users,
+        groups,
+    ))
+}
+
+/// The smallest user and group a pull writes, of these hashes.
+fn least_shapes(
+    key: String,
+    token: String,
+    subject: String,
+    group: String,
+) -> (DirectoryUser, DirectoryGroup) {
     let user = DirectoryUser {
-        key: hash_principal(config, "key", "a@b")?,
-        token: hash_principal(config, "tok", "usr:a@b")?,
-        active: false,
+        key,
+        token,
+        // `true` is the shorter of the two.
+        active: true,
         aliases: Vec::new(),
-        subjects: vec![crate::directory::subject_key(config, issuer, "a")?],
+        subjects: vec![subject],
     };
     let group = DirectoryGroup {
-        token: hash_principal(config, "tok", "grp:a")?,
+        token: group,
         members: Vec::new(),
     };
-    // What one more adds after the first: the first also opens its list.
+    (user, group)
+}
+
+/// What `sample` takes with `users` copies of `user` and `groups` of `group`,
+/// less what the first of each adds beyond the others by opening its list.
+fn least_size(
+    mut sample: DirectorySnapshot,
+    user: &DirectoryUser,
+    group: &DirectoryGroup,
+    users: usize,
+    groups: usize,
+) -> u64 {
+    let size = |sample: &DirectorySnapshot| fyrr_core::write_contract(sample).len() as u64;
+    let empty = size(&sample);
     sample.users = vec![user.clone()];
     let one = size(&sample);
-    sample.users.push(user);
+    sample.users.push(user.clone());
     let per_user = size(&sample) - one;
     sample.users.clear();
     sample.groups = vec![group.clone()];
     let one = size(&sample);
-    sample.groups.push(group);
+    sample.groups.push(group.clone());
     let per_group = size(&sample) - one;
-    Ok(empty
+    empty
         .saturating_add(per_user.saturating_mul(users as u64))
-        .saturating_add(per_group.saturating_mul(groups as u64)))
+        .saturating_add(per_group.saturating_mul(groups as u64))
 }
 
 fn keycloak_users(
@@ -440,6 +473,33 @@ fn keycloak_users(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The least size of a directory of enabled users and empty groups is not
+    /// over what it takes: one that fits exactly is not refused.
+    #[test]
+    fn the_least_size_of_a_directory_is_never_over_what_it_takes() {
+        let (config, _) = crate::lease::tests::local_config("least-size");
+        // Hashes of their fixed lengths.
+        let hash = |prefix: &str| format!("{prefix}:{}", "0".repeat(64));
+        let (user, group) = least_shapes(hash("key"), hash("tok"), hash("sub"), hash("tok"));
+        // As a pull writes them: enabled users with one subject, empty groups.
+        let pulled = DirectoryUser {
+            key: hash("key"),
+            token: hash("tok"),
+            active: true,
+            aliases: Vec::new(),
+            subjects: vec![hash("sub")],
+        };
+        let (users, groups) = (5_000, 300);
+        let mut full = base(&config, "keycloak");
+        full.users = vec![pulled; users];
+        full.groups = vec![group.clone(); groups];
+        let size = fyrr_core::write_contract(&full).len() as u64;
+        let least = least_size(base(&config, "keycloak"), &user, &group, users, groups);
+        assert!(least <= size, "{least} over {size}");
+        // Short only by what the first of each list adds.
+        assert!(size - least < 64, "{least} far under {size}");
+    }
 
     #[tokio::test]
     async fn collection_limit_allows_exact_capacity() {

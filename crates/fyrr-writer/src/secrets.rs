@@ -38,17 +38,16 @@ fn aad(config: &Config, path: &Path, version: fyrr_core::SchemaVersion) -> Strin
         path
     )
 }
-/// The most one sealed object holds: the SCIM state or a directory snapshot,
-/// the larger of their bounds.
-fn sealed_max(config: &Config) -> u64 {
-    config
-        .identity
-        .max_state_bytes
-        .as_u64()
-        .max(config.identity.max_snapshot_bytes.as_u64())
-}
-pub fn seal(config: &Config, path: &Path, plaintext: &[u8]) -> Result<EncryptedSecret> {
-    if plaintext.len() as u64 > sealed_max(config) {
+/// The most a sealed object holds unless its writer states its own bound, as
+/// the SCIM state and the directory snapshot do.
+pub const SEAL_MAX: u64 = 16 * 1024 * 1024;
+/// The most a stored sealed object may be: what the largest bound allows. A
+/// read never follows a lowered bound, so what was sealed under a higher one
+/// still opens.
+const STORED_MAX: u64 = ciphertext_max(fyrr_core::directory::MAX_DIRECTORY_BYTES);
+/// Seals `plaintext`, at most `max` bytes.
+pub fn seal(config: &Config, path: &Path, plaintext: &[u8], max: u64) -> Result<EncryptedSecret> {
+    if plaintext.len() as u64 > max {
         return Err(WriterError::SecretInputTooLarge);
     }
     let (key, key_id) = key(config)?;
@@ -75,9 +74,6 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
     envelope
         .validate()
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
-    if envelope.ciphertext.len() as u64 > ciphertext_max(sealed_max(config)) {
-        return Err(WriterError::EncryptedInputInvalid);
-    }
     let (key, id) = key(config)?;
     if envelope.key_id != id {
         return Err(WriterError::EncryptionKeyRotated);
@@ -97,17 +93,17 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
     Ok(plaintext.to_vec())
 }
-async fn sealed(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<EncryptedSecret> {
-    parse_sealed(config, store.get(path).await?).await
+async fn sealed(store: &dyn ObjectStore, path: &Path) -> Result<EncryptedSecret> {
+    parse_sealed(store.get(path).await?).await
 }
-async fn parse_sealed(config: &Config, object: object_store::GetResult) -> Result<EncryptedSecret> {
-    if object.meta.size > ciphertext_max(sealed_max(config)) {
+async fn parse_sealed(object: object_store::GetResult) -> Result<EncryptedSecret> {
+    if object.meta.size > STORED_MAX {
         return Err(WriterError::EncryptedInputInvalid);
     }
     parse_contract(&object.bytes().await?).map_err(|_| WriterError::EncryptedInputInvalid)
 }
 pub async fn read_bytes(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<Vec<u8>> {
-    open(config, path, &sealed(config, store, path).await?)
+    open(config, path, &sealed(store, path).await?)
 }
 /// Decryption does not replace the existing version and semantic contract checks.
 pub async fn read<T: Contract>(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<T> {
@@ -123,14 +119,16 @@ pub(crate) async fn read_json<T: DeserializeOwned>(
     serde_json::from_slice(&read_bytes(config, store, path).await?)
         .map_err(|_| WriterError::EncryptedInputInvalid)
 }
+/// Seals `value`, at most `max` bytes as JSON, and writes it once.
 pub async fn put<T: Serialize>(
     config: &Config,
     store: &dyn ObjectStore,
     path: &Path,
     value: &T,
+    max: u64,
 ) -> Result<()> {
     let plaintext = serde_json::to_vec(value).map_err(|_| WriterError::EncryptedInputInvalid)?;
-    let envelope = seal(config, path, &plaintext)?;
+    let envelope = seal(config, path, &plaintext, max)?;
     match store
         .put_opts(
             path,
@@ -174,7 +172,7 @@ async fn held(
     match store.get(path).await {
         Ok(object) => {
             let version = crate::lease::version_of(&object.meta);
-            let held = parse_sealed(config, object).await?;
+            let held = parse_sealed(object).await?;
             crate::lease::rewritten::<EncryptedSecret>(held.schema_version)?;
             Ok(
                 match open(config, path, &held)? == secret.expose().as_bytes() {
@@ -211,7 +209,7 @@ pub async fn credential_put(config: &Config, name: &str, from: &str) -> Result<s
                 Held::Other(version) => PutMode::Update(version),
                 Held::Missing => PutMode::Create,
             };
-            let envelope = seal(config, &path, secret.expose().as_bytes())?;
+            let envelope = seal(config, &path, secret.expose().as_bytes(), SEAL_MAX)?;
             // Each write is only over what was read. A refused one reads again: our
             // value is there when only the reply was lost, and a writer that the
             // stored head still names writes over what another, whose lease ran

@@ -1166,6 +1166,7 @@ pub async fn non_content(
                 store.as_ref(),
                 &object_store::path::Path::from(format!("{root}/{object}")),
                 batch,
+                crate::secrets::SEAL_MAX,
             )
             .await?;
             EnvelopePayload::Members(MembersPayload {

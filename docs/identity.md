@@ -155,7 +155,9 @@ Keycloak stops a pull whose counts cannot fit before it reads the users
 bound publishes nothing. SCIM answers `413 tooLarge`, which a provider does not
 retry. Every SCIM change seals and writes the whole state again, so a bound far
 above about 50 MiB makes each change slow and is not recommended. A SCIM
-directory needs both bounds: its snapshot grows with it.
+directory needs both bounds: its snapshot grows with it. A bound lowered under
+what is stored refuses further SCIM changes until it is raised again; what is
+stored still reads, and other identity publications go on.
 
 ### `[identity.oidc]`
 

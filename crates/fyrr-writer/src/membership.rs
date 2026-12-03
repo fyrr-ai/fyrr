@@ -266,6 +266,7 @@ async fn member_input(
         store,
         &object_store::path::Path::from(format!("{root}/{object}")),
         &batch,
+        crate::secrets::SEAL_MAX,
     )
     .await?;
     Ok(input(object, hash))

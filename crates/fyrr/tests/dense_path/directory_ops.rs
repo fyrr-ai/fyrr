@@ -190,6 +190,29 @@ async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
     }
     // 17 users of 0.95 MiB fit in 16 MiB, the 18th does not.
     assert_eq!(refused, Some(17));
+
+    // Bounds lowered under what is stored: it still opens, and identity
+    // publishes go on. Only SCIM changes wait until a bound is raised again.
+    drop(service);
+    for config in [&worker, &commit] {
+        let text = std::fs::read_to_string(config).unwrap();
+        assert_eq!(text.matches("[identity]\n").count(), 1);
+        let lowered = text.replace(
+            "[identity]\n",
+            "[identity]\nmax_state_bytes='1MiB'\nmax_snapshot_bytes='1MiB'\n",
+        );
+        std::fs::write(config, lowered).unwrap();
+    }
+    let before = state(&commit).await.identity;
+    super::incremental::input(
+        &root,
+        json!({"epoch": 9, "members": [
+            {"last": false, "users": [{"id": "u", "email": "fixture@example.test", "email_verification": "verified_corporate", "active": true}]},
+            {"last": true, "groups": [{"id": "group", "members": ["usr:u"]}]}]}),
+    );
+    super::coordination::worker_sync(&worker, &["incremental", "--kind", "members"]);
+    publish(&commit);
+    assert!(state(&commit).await.identity.generation > before.generation);
 }
 
 #[tokio::test]

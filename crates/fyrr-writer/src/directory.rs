@@ -200,6 +200,7 @@ pub async fn publish_held(
         store.as_ref(),
         &Path::from(format!("{root}/{object}")),
         snapshot,
+        config.identity.max_snapshot_bytes.as_u64(),
     )
     .await?;
     inputs.retain(|i| i.kind != IdentityInputKind::Directory);
