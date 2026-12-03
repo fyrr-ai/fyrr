@@ -1311,21 +1311,27 @@ async fn contains_scan(
     array: bool,
     terms: u64,
 ) -> crate::tools::ContainsScan {
+    let (segments, unindexed) = PreparedReader::index_segments(
+        dataset,
+        &dataset.load_indices().await.unwrap(),
+        "attrfts_tags_idx",
+        "tags",
+    )
+    .await
+    .unwrap();
     crate::tools::ContainsScan {
         query,
-        segments: PreparedReader::segment_rows(
-            &dataset.manifest().fragments,
-            &dataset.load_indices().await.unwrap(),
-            "attrfts_tags_idx",
-        ),
+        segments,
+        unindexed,
         array,
         terms,
+        positions: 0,
     }
 }
 
-/// Lance keeps up to the limit in each segment of an index: twelve segments
-/// of 64 rows of 1,024 matching elements each claim twelve times what one
-/// would, and more than one claim for all their matches.
+/// Lance keeps up to the limit in each segment of an index, and no more than
+/// a segment's documents: twelve segments of 64 rows of 1,024 matching
+/// elements each. The claim of each limit covers the heap measured for it.
 #[tokio::test]
 async fn a_contains_claims_for_each_segment_of_its_index() {
     use arrow_array::{ListArray, RecordBatchIterator};
@@ -1401,31 +1407,120 @@ async fn a_contains_claims_for_each_segment_of_its_index() {
     let scan = contains_scan(&dataset, query, true, 1).await;
     assert_eq!(
         scan.segments,
-        vec![rows as u64; usize::try_from(segments).unwrap()]
+        vec![(1, (rows * elements) as u64); usize::try_from(segments).unwrap()]
     );
+    // Heap of the scan at each limit, measured with a counting allocator (#336).
+    for (limit, held) in [
+        (769, 1_342_948),
+        (12_304, 22_474_991),
+        (49_216, 75_564_712),
+        (200_000, 90_994_981),
+    ] {
+        assert!(scan.claim(limit) >= held, "limit {limit}");
+    }
     let selected = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
         (0..segments).flat_map(|f| (0..rows as u64).map(move |r| (f << 32) + r)),
     ));
-    // 786,432 matches: the scan is complete at a bound of 769 x 4^5 = 787,456.
-    let (fixed, per_match, bound) = (16 * 1024 * 1024, 170, 787_456);
-    let one_claim = fixed + per_match * bound;
-    let refused = PreparedReader::contains_rows(
-        &dataset,
-        contains_scan(&dataset, scan.query.clone(), true, 1).await,
-        &selected,
-        &contains_pool(one_claim),
-    )
-    .await;
-    assert_eq!(refused, Err(Busy));
+    // The 786,432 matches complete at a limit of 769 x 4^5, which twelve
+    // segments of 65,536 documents cap.
     let found = PreparedReader::contains_rows(
         &dataset,
         scan,
         &selected,
-        &contains_pool(fixed + per_match * bound * segments),
+        &contains_pool(16 * 1024 * 1024 + 170 * 786_432),
     )
     .await
     .unwrap();
     assert_eq!(found.max_len(), Some(segments * rows as u64));
+}
+
+/// 300,000 rows of an array attribute in 64 segments: a `contains` of every
+/// row claims for the documents the segments hold, which a pool of 512 MiB
+/// grants, not for 64 times the limit.
+#[tokio::test]
+async fn a_contains_of_many_segments_claims_their_documents() {
+    use arrow_array::{ListArray, RecordBatchIterator};
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::{DataType, Field, Schema};
+    use lance::dataset::{WriteMode, WriteParams};
+    use lance::index::DatasetIndexExt;
+    use lance_index::optimize::OptimizeOptions;
+    use lance_index::scalar::{
+        InvertedIndexParams,
+        inverted::DocumentGranularity,
+        inverted::query::{FtsQuery, MatchQuery, Operator},
+    };
+    let (segments, rows) = (64u64, 4_688usize);
+    let item = Arc::new(Field::new("item", DataType::Utf8, false));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "tags",
+        DataType::List(item.clone()),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(ListArray::new(
+            item,
+            OffsetBuffer::from_lengths(vec![1; rows]),
+            Arc::new(StringArray::from(vec!["alpha"; rows])),
+            None,
+        ))],
+    )
+    .unwrap();
+    let root = crate::repo().join("target/lance-pin").join(format!(
+        "contains-many-segments-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
+    let write = async |mode: WriteMode| {
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
+            root.to_str().unwrap(),
+            Some(WriteParams {
+                mode,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    };
+    let mut dataset = write(WriteMode::Create).await;
+    dataset
+        .create_index(
+            &["tags"],
+            IndexType::Inverted,
+            Some("attrfts_tags_idx".into()),
+            &InvertedIndexParams::default()
+                .with_position(false)
+                .document_granularity(DocumentGranularity::ListElement),
+            false,
+        )
+        .await
+        .unwrap();
+    for _ in 1..segments {
+        dataset = write(WriteMode::Append).await;
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    let query = FtsQuery::Match(
+        MatchQuery::new("alpha".into())
+            .with_column(Some("tags".into()))
+            .with_operator(Operator::And),
+    );
+    let scan = contains_scan(&dataset, query, true, 1).await;
+    assert_eq!(scan.segments.len(), 64);
+    let all = segments * rows as u64;
+    let selected = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+        (0..segments).flat_map(|f| (0..rows as u64).map(move |r| (f << 32) + r)),
+    ));
+    // 300,032 documents: 16 MiB and 170 bytes each.
+    assert_eq!(scan.claim(all + 1), 16 * 1024 * 1024 + 170 * all);
+    let found = PreparedReader::contains_rows(&dataset, scan, &selected, &contains_pool(512 << 20))
+        .await
+        .unwrap();
+    assert_eq!(found.max_len(), Some(all));
 }
 
 /// Lance keeps a frequency of each term of the query for each match: 128 terms
@@ -1503,6 +1598,35 @@ async fn a_contains_claims_for_each_term_of_its_query() {
     .await
     .unwrap();
     assert_eq!(found.max_len(), Some(rows));
+}
+
+/// The frequency vector of a match has the capacity of the next power of two
+/// of the terms, and a phrase decodes the positions of each of its terms in
+/// the row being matched. The claims cover the heap measured for both (#336).
+#[test]
+fn a_contains_claims_the_frequency_capacity_and_phrase_positions() {
+    use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery, PhraseQuery};
+    let scan = |query, terms, positions| crate::tools::ContainsScan {
+        query,
+        segments: vec![(1, 98_304)],
+        unindexed: 0,
+        array: false,
+        terms,
+        positions,
+    };
+    let any = FtsQuery::Match(MatchQuery::new("t".into()));
+    // 98,304 rows, each matching every one of 65 terms: 115,151,279 bytes.
+    assert!(scan(any.clone(), 65, 0).claim(98_305) >= 115_151_279);
+    // 33 and 64 terms hold the same: 64,798,169 bytes.
+    assert_eq!(
+        scan(any.clone(), 33, 0).claim(98_305),
+        scan(any, 64, 0).claim(98_305)
+    );
+    // One row of 8,192 "a", a phrase of 1,024 "a": 36,703,161 bytes.
+    let phrase = FtsQuery::Phrase(PhraseQuery::new("a".into()));
+    let mut one_row = scan(phrase, 1_024, 8_192);
+    one_row.segments = vec![(1, 1)];
+    assert!(one_row.claim(2) >= 36_703_161);
 }
 
 /// A namespace of one-row fragments: each admission keeps a roaring bitmap per

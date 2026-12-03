@@ -295,27 +295,79 @@ pub fn filter_sql(filter: &Filter, attributes: &AttributeSchema) -> Result<Strin
 }
 
 /// What a full-text scan of a `contains` or `phrase` condition holds: Lance
-/// keeps every match until the scan ends, up to the limit in each index
-/// segment it searches, with a frequency for each term of the query. Measured
-/// with 8 concurrent scans of 1,000,000 rows (#336), besides the index the
-/// native cache holds, a scan held 27 MiB for 100,000 matches, 60 MiB for
-/// 300,000 and 144 MiB for 1,000,000. Its heap held 157 bytes per match and 7
-/// to 8 more per term (32,768 rows, 1 to 128 terms, matches or phrases), and
-/// 1 to 12 segments held 116 to 280 bytes per match they kept, the most for the
-/// fewest. A scan claims 16 MiB and, per match it may hold, 160 bytes and 10
-/// more per term.
+/// keeps every match until the scan ends, with a vector of the frequencies of
+/// the query's terms, and decodes the positions a phrase needs, one row at a
+/// time (#336). Measured on the heap: 157 bytes per match and about 8 per slot
+/// of the frequency vector, whose capacity is the next power of two of the
+/// terms (33 to 64 terms: 650 bytes, 65: 1,171); 4.4 bytes per position of a
+/// phrase term in the row being matched; besides the index the native cache
+/// holds, eight concurrent scans of 1,000,000 rows held at most 144 MiB each.
+/// A scan claims 16 MiB, per match it may hold 160 bytes and 10 per frequency
+/// slot, and per phrase term 5 bytes for each position a row can hold.
 const CONTAINS_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const CONTAINS_MATCH_BYTES: u64 = 160;
 const CONTAINS_TERM_BYTES: u64 = 10;
+const CONTAINS_POSITION_BYTES: u64 = 5;
 
-/// One `contains` or `phrase` condition: its query, the rows of each segment
-/// of its index and the rows no segment covers, whether a row can match once
-/// per element of an array, and the terms of the query.
+/// One `contains` or `phrase` condition: its query and what the scan of it may
+/// hold.
 pub(crate) struct ContainsScan {
     pub(crate) query: FtsQuery,
-    pub(crate) segments: Vec<u64>,
+    /// The partitions and documents of each segment of its index. Lance keeps
+    /// up to the limit in each partition; a document is a row, or an element
+    /// of an array.
+    pub(crate) segments: Vec<(u64, u64)>,
+    /// The rows no segment covers, which Lance searches flat.
+    pub(crate) unindexed: u64,
+    /// Whether a row can match once per element of an array.
     pub(crate) array: bool,
+    /// The terms of the query, each repeat counted.
     pub(crate) terms: u64,
+    /// The positions one term can have in one row, for a phrase; else 0.
+    pub(crate) positions: u64,
+}
+impl ContainsScan {
+    /// What the scan with a limit of `bound` matches may hold. A selected row
+    /// matches a string or a phrase once, so a scan of them holds at most the
+    /// bound, one more than the selection; an array's elements can match more,
+    /// up to the bound in each partition and the documents of each segment.
+    pub(crate) fn claim(&self, bound: u64) -> u64 {
+        let indexed = self
+            .segments
+            .iter()
+            .map(|&(partitions, documents)| partitions.saturating_mul(bound).min(documents))
+            .fold(0u64, u64::saturating_add);
+        let unindexed = if self.array && self.unindexed > 0 {
+            bound
+        } else {
+            bound.min(self.unindexed)
+        };
+        let mut matches = indexed.saturating_add(unindexed);
+        if !self.array {
+            matches = matches.min(bound);
+        }
+        let slots = self
+            .terms
+            .max(1)
+            .checked_next_power_of_two()
+            .unwrap_or(u64::MAX);
+        let per_match =
+            CONTAINS_MATCH_BYTES.saturating_add(CONTAINS_TERM_BYTES.saturating_mul(slots));
+        // Every partition, and the rows none covers, may match a row at once.
+        let searches = self
+            .segments
+            .iter()
+            .map(|&(partitions, _)| partitions)
+            .fold(u64::from(self.unindexed > 0), u64::saturating_add);
+        let positions = CONTAINS_POSITION_BYTES
+            .saturating_mul(self.positions)
+            .saturating_mul(self.terms)
+            .saturating_mul(searches);
+        per_match
+            .saturating_mul(matches)
+            .saturating_add(positions)
+            .saturating_add(CONTAINS_SCAN_BYTES)
+    }
 }
 
 impl PreparedReader {
@@ -439,10 +491,10 @@ impl PreparedReader {
     ) -> Result<()> {
         let mut queries = Vec::new();
         for condition in contains.unwrap_or_default() {
-            queries.push(self.contains_query(condition)?);
+            queries.push(self.contains_query(condition).await?);
         }
         if let Some(phrase) = phrase {
-            queries.push(self.phrase_query(phrase)?);
+            queries.push(self.phrase_query(phrase).await?);
         }
         if queries.is_empty() {
             return Ok(());
@@ -467,23 +519,13 @@ impl PreparedReader {
     /// row once for each matching element of an array, so the matches can
     /// outnumber the rows: it is bounded by what it has claimed, at first one
     /// match per selected row and one more, and a scan that reaches the bound
-    /// runs again with four times as much. Each segment of the index, and the
-    /// rows none covers, may hold up to the bound: as many as it has rows, or
-    /// the bound itself for an array. `Busy` when the budget has no room.
+    /// runs again with four times as much. `Busy` when the budget has no room.
     pub(crate) async fn contains_rows(
         dataset: &lance::Dataset,
         condition: ContainsScan,
         selected: &RowAddrMask,
         budget: &crate::generation::MemoryPool,
     ) -> Result<RowAddrMask> {
-        let ContainsScan {
-            query,
-            segments,
-            array,
-            terms,
-        } = condition;
-        let per_match =
-            CONTAINS_MATCH_BYTES.saturating_add(CONTAINS_TERM_BYTES.saturating_mul(terms));
         let rows = selected.max_len().unwrap_or_else(|| {
             dataset
                 .manifest()
@@ -496,25 +538,17 @@ impl PreparedReader {
         // rows is never reached.
         let mut bound = rows.saturating_add(1);
         loop {
-            let held = segments
-                .iter()
-                .map(|&rows| if array { bound } else { bound.min(rows) })
-                .fold(0u64, u64::saturating_add);
-            let _claim = budget
-                .try_claim(
-                    per_match
-                        .saturating_mul(held)
-                        .saturating_add(CONTAINS_SCAN_BYTES),
-                )
-                .ok_or(Busy)?;
+            let _claim = budget.try_claim(condition.claim(bound)).ok_or(Busy)?;
             let mut scan = dataset.scan();
             scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
             scan.prefilter(true)
                 .with_row_id_prefilter(selected.clone())
                 .with_row_id();
             let limit = i64::try_from(bound).map_err(|_| Busy)?;
-            scan.full_text_search(FullTextSearchQuery::new_query(query.clone()).limit(Some(limit)))
-                .map_err(|_| IncompatibleIndex)?;
+            scan.full_text_search(
+                FullTextSearchQuery::new_query(condition.query.clone()).limit(Some(limit)),
+            )
+            .map_err(|_| IncompatibleIndex)?;
             let mut stream = scan
                 .try_into_stream()
                 .await
@@ -535,54 +569,79 @@ impl PreparedReader {
             bound = bound.saturating_mul(4);
         }
     }
-    /// The rows each segment of the index `name` covers, then the rows no
-    /// segment covers (which Lance searches flat), if any.
-    pub(crate) fn segment_rows(
-        fragments: &[lance_table::format::Fragment],
+    /// The partitions and documents of each segment of the full-text index
+    /// `name` of `column`, and the rows no segment covers.
+    pub(crate) async fn index_segments(
+        dataset: &lance::Dataset,
         indexes: &[lance_table::format::IndexMetadata],
         name: &str,
-    ) -> Vec<u64> {
+        column: &str,
+    ) -> Result<(Vec<(u64, u64)>, u64)> {
+        use lance::index::DatasetIndexInternalExt;
+        use lance_index::metrics::NoOpMetricsCollector;
+        use lance_index::scalar::inverted::InvertedIndex;
         let segments: Vec<_> = indexes.iter().filter(|i| i.name == name).collect();
-        let covers = |segment: &lance_table::format::IndexMetadata, fragment: u64| {
+        let mut out = Vec::with_capacity(segments.len());
+        for segment in &segments {
+            let index = dataset
+                .open_generic_index(column, &segment.uuid, &NoOpMetricsCollector)
+                .await
+                .map_err(|_| IncompatibleIndex)?;
+            let inverted = index
+                .as_any()
+                .downcast_ref::<InvertedIndex>()
+                .ok_or(IncompatibleIndex)?;
+            let documents = index
+                .statistics()
+                .ok()
+                .and_then(|statistics| statistics["num_docs"].as_u64())
+                .ok_or(IncompatibleIndex)?;
+            out.push((inverted.partition_count() as u64, documents));
+        }
+        let covered = |fragment: u64| {
             u32::try_from(fragment).is_ok_and(|id| {
-                segment
-                    .fragment_bitmap
-                    .as_ref()
-                    .is_some_and(|bitmap| bitmap.contains(id))
+                segments.iter().any(|segment| {
+                    segment
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|bitmap| bitmap.contains(id))
+                })
             })
         };
-        let rows = |covered: &dyn Fn(u64) -> bool| {
-            fragments
-                .iter()
-                .filter(|fragment| covered(fragment.id))
-                .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
-                .fold(0u64, u64::saturating_add)
-        };
-        let mut out: Vec<u64> = segments
+        let unindexed = dataset
+            .manifest()
+            .fragments
             .iter()
-            .map(|segment| rows(&|id| covers(segment, id)))
-            .collect();
-        let tail = rows(&|id| !segments.iter().any(|segment| covers(segment, id)));
-        if tail > 0 {
-            out.push(tail);
-        }
-        out
+            .filter(|fragment| !covered(fragment.id))
+            .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
+            .fold(0u64, u64::saturating_add);
+        Ok((out, unindexed))
     }
     /// The scan of a condition on the full-text index `index` of `column`,
     /// whose analyzer cuts `text` into the terms the scan looks up.
-    fn contains_scan(
+    async fn contains_scan(
         &self,
         query: FtsQuery,
-        index: &str,
+        (index, column): (&str, &str),
         analyzer: &fyrr_core::attributes::analyzer::Analyzer,
         text: &str,
         array: bool,
     ) -> Result<ContainsScan> {
+        let (segments, unindexed) =
+            Self::index_segments(&self.dataset, &self.indexes, index, column).await?;
+        let positions = if matches!(query, FtsQuery::Phrase(_)) {
+            // A row is one unit of text; a term and a separator take two bytes.
+            u64::from(self.manifest.chunk_profile.max_unit_bytes).div_ceil(2)
+        } else {
+            0
+        };
         Ok(ContainsScan {
             query,
-            segments: Self::segment_rows(&self.dataset.manifest().fragments, &self.indexes, index),
+            segments,
+            unindexed,
             array,
             terms: crate::excerpt::search_tokens(analyzer, text).map_err(|_| IncompatibleIndex)?,
+            positions,
         })
     }
     /// Whether a query may read the full-text index of an attribute: the
@@ -599,7 +658,7 @@ impl PreparedReader {
     }
     /// The phrase query on the index of `searchable_text`, which needs the
     /// positions the namespace may not store.
-    fn phrase_query(&self, phrase: &Phrase) -> Result<ContainsScan> {
+    async fn phrase_query(&self, phrase: &Phrase) -> Result<ContainsScan> {
         let settings = &self.manifest.settings.namespace;
         if !settings.fts_positions {
             return Err(InvalidArgument);
@@ -611,15 +670,19 @@ impl PreparedReader {
         );
         self.contains_scan(
             query,
-            fyrr_core::layout::NamespaceLayout::FTS_INDEX,
+            (
+                fyrr_core::layout::NamespaceLayout::FTS_INDEX,
+                "searchable_text",
+            ),
             &settings.analyzer,
             &phrase.text,
             false,
         )
+        .await
     }
     /// The full-text query of one condition: a match query on the attribute's
     /// index, joined by AND or OR.
-    fn contains_query(&self, condition: &Contains) -> Result<ContainsScan> {
+    async fn contains_query(&self, condition: &Contains) -> Result<ContainsScan> {
         self.check_full_text(&condition.attribute)?;
         let (text, all) = condition.text().ok_or(InvalidArgument)?;
         let query = FtsQuery::Match(
@@ -641,14 +704,18 @@ impl PreparedReader {
         );
         self.contains_scan(
             query,
-            &fyrr_core::attributes::attribute_index_name(
+            (
+                &fyrr_core::attributes::attribute_index_name(
+                    &condition.attribute,
+                    fyrr_core::attributes::IndexOption::FullText,
+                ),
                 &condition.attribute,
-                fyrr_core::attributes::IndexOption::FullText,
             ),
             analyzer,
             text,
             array,
         )
+        .await
     }
     /// The permission predicate, and the request's filter beside it.
     fn filtered_predicate(&self, filter: Option<&Filter>) -> Result<String> {

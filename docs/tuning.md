@@ -591,20 +591,31 @@ segments). The default budget opens the namespace, and 16 concurrent dense
 clients peaked at 337 MiB of resident memory.
 
 A `contains` or `phrase` condition claims memory for each of its full-text
-scans, because Lance keeps every match until a scan ends. It keeps them up to
-the scan's limit in each segment of the index, and in the rows no segment
-covers, with a frequency for each term of the query. The claim is 16 MiB, plus
-160 bytes and 10 more per query term (as the index analyzer cuts the text) for
-each match the segments may hold. Measured on the heap of one scan of 32,768
-rows, a match held 157 bytes and 7 to 8 more per term (1 to 128 terms,
-`contains` and `phrase`). One to twelve segments of up to 65,536 matches held
-116 to 280 bytes per match they kept, the most for the fewest matches.
+scans, because Lance keeps every match until a scan ends. Each match carries a
+vector of the frequencies of the query's terms, as the index analyzer cuts the
+text, with each repeat counted. The vector's capacity is the next power of two
+of the term count. A phrase also decodes the positions of each of its terms in
+the row being matched. The claim is 16 MiB, plus 160 bytes and 10 per frequency
+slot for each match the scan may hold. A phrase adds 5 bytes per term for each
+position a row can hold: half the chunk profile's `max_unit_bytes`, 8,192 at the
+default 16,384. That amount is counted once per index partition the scan
+searches.
 
-The limit starts at one match per row of the selection, plus one, which covers
-a scan in which every row matches. A segment of a string attribute holds at most
-its rows. An array attribute matches once per element, so each of its segments
-may hold up to the limit, and a scan that reaches the limit runs again with four
-times the claim. Without room the request is answered `busy`.
+Measured on the heap of one scan:
+- A match held 157 bytes and about 8 per frequency slot: 650 bytes at 33 to 64
+  terms, 1,171 at 65.
+- A position held 4.4 bytes.
+- A phrase of 1,024 terms over one row of 8,192 terms held 35 MiB, and the
+  claim is 56 MiB.
+
+The limit starts at one match per row of the selection, plus one. A string or
+a phrase matches a selected row once, so its scan holds at most that limit,
+whatever the segments. An array attribute matches once per element. Each index
+partition keeps up to the limit, so a segment holds the lesser of its
+partitions times the limit and its elements. A scan that reaches the limit runs
+again with four times the claim. Without room the request is answered `busy`.
+For example, a `contains` of every row of 300,000 single-element array rows in
+64 segments claims 65 MiB.
 
 At 3,000,000 rows, one index segment and the default budget, a one-term
 condition with no narrowing filter claims 502 MiB, so one such query runs at a
