@@ -546,15 +546,48 @@ fn s3_namespace_store(
     ),
     StorageError,
 > {
+    let (built, root) = s3_store(config)?;
+    let (store, client) = (*built).clone();
+    Ok((store, root, client))
+}
+
+/// An S3 store with the client of its conditional deletes.
+type BuiltStore = Arc<(
+    object_store::aws::AmazonS3,
+    object_store::client::HttpClient,
+)>;
+
+fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
     let Some(StorageBackend::S3 { bucket, prefix }) = config.storage.backend() else {
         return Err(StorageError::StorageConfigurationInvalid);
     };
-    let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+    let root = Path::from(prefix)
+        .join("namespaces")
+        .join(config.namespace.name.as_str());
     let options = config
         .storage
         .object_store_options(&ProcessEnvironment)
-        .map_err(|_| StorageError::StorageConfigurationInvalid)?;
-    for (key, value) in options.into_map() {
+        .map_err(|_| StorageError::StorageConfigurationInvalid)?
+        .into_map();
+    // What `AmazonS3Builder::from_env` reads.
+    let mut env: Vec<_> = std::env::vars_os()
+        .filter(|(key, _)| key.to_str().is_some_and(|key| key.starts_with("AWS_")))
+        .collect();
+    env.sort();
+    let inputs = StoreInputs {
+        bucket: bucket.to_owned(),
+        options,
+        env,
+    };
+    let hold = HOLDING.get().is_some_and(|holding| {
+        tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
+    });
+    if hold && let Some(held) = held_store(&inputs)? {
+        return Ok((held, root));
+    }
+    let started = store_clock();
+    let mut builder = AmazonS3Builder::from_env().with_bucket_name(&inputs.bucket);
+    for (key, value) in &inputs.options {
         builder = builder.with_config(
             key.parse()
                 .map_err(|_| StorageError::StorageConfigurationInvalid)?,
@@ -572,13 +605,106 @@ fn s3_namespace_store(
     if instance_disabled {
         return Err(StorageError::StorageUnavailable);
     }
-    let root = Path::from(prefix)
-        .join("namespaces")
-        .join(config.namespace.name.as_str());
     let client = transport
         .client()
         .map_err(|_| StorageError::StorageConfigurationInvalid)?;
-    Ok((store, root, client))
+    let built = Arc::new((store, client));
+    if hold {
+        return Ok((hold_store(inputs, built, started)?, root));
+    }
+    Ok((built, root))
+}
+
+/// Everything an S3 store is built from: the bucket, the resolved options with
+/// their secrets, and the `AWS_` environment. A changed secret is another store.
+#[derive(PartialEq)]
+struct StoreInputs {
+    bucket: String,
+    options: std::collections::BTreeMap<String, String>,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+/// The S3 stores this process built on the runtime of [`hold_stores`], least
+/// recently used first, with when each build started; until it is called every
+/// call builds its own store.
+type HeldStore = (StoreInputs, BuiltStore, std::time::Instant);
+static STORES: std::sync::Mutex<Vec<HeldStore>> = std::sync::Mutex::new(Vec::new());
+const STORES_MAX: usize = 8;
+/// How long a held store serves. A client reads the trusted CA certificates
+/// when it is built, so a rotated bundle (a remounted secret, an updated
+/// `/etc/ssl/certs`) reaches the process within this time, without a restart.
+const STORE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+static HOLDING: std::sync::OnceLock<tokio::runtime::Id> = std::sync::OnceLock::new();
+
+/// Keeps each S3 store this process builds on `runtime`, with its connections
+/// and the credentials it fetched. A pooled connection is driven by the runtime
+/// of the request that opened it, and fails when that runtime ends, so a call
+/// on any other runtime builds its own store. Only a process that drives its
+/// requests from one runtime gains from it: the writer has one per process. The
+/// reader opens a namespace on its main runtime and serves it on the
+/// namespace's own (`serve/scheduler.rs`), so it never calls this.
+pub fn hold_stores(runtime: tokio::runtime::Id) {
+    let _ = HOLDING.set(runtime);
+}
+
+/// The time held stores are aged by; tests move it on.
+fn store_clock() -> std::time::Instant {
+    let now = std::time::Instant::now();
+    #[cfg(test)]
+    let now = now
+        + std::time::Duration::from_secs(
+            STORE_CLOCK_SKEW.load(std::sync::atomic::Ordering::Relaxed),
+        );
+    now
+}
+#[cfg(test)]
+static STORE_CLOCK_SKEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a store whose build started at `started` still serves.
+fn young(started: std::time::Instant) -> bool {
+    store_clock().saturating_duration_since(started) < STORE_MAX_AGE
+}
+
+/// The store held for `inputs`, unless it is older than [`STORE_MAX_AGE`]:
+/// then it is let go and built again.
+fn held_store(inputs: &StoreInputs) -> Result<Option<BuiltStore>, StorageError> {
+    let mut held = STORES
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    let Some(at) = held.iter().position(|(of, ..)| of == inputs) else {
+        return Ok(None);
+    };
+    let entry = held.remove(at);
+    if !young(entry.2) {
+        return Ok(None);
+    }
+    let found = entry.1.clone();
+    held.push(entry);
+    Ok(Some(found))
+}
+
+/// Holds `built`, whose build started at `started`, unless another call held a
+/// store for `inputs` meanwhile that still serves: that one is returned, and
+/// `built` let go. A slower build, maybe of an older trust, never replaces it.
+fn hold_store(
+    inputs: StoreInputs,
+    built: BuiltStore,
+    started: std::time::Instant,
+) -> Result<BuiltStore, StorageError> {
+    let mut held = STORES
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    if let Some(at) = held.iter().position(|(of, ..)| *of == inputs) {
+        if young(held[at].2) {
+            return Ok(held[at].1.clone());
+        }
+        held.remove(at);
+    }
+    if held.len() >= STORES_MAX {
+        held.remove(0);
+    }
+    held.push((inputs, built.clone(), started));
+    Ok(built)
 }
 
 /// Whether the namespace's store honors conditional deletion, checked without

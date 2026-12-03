@@ -15,31 +15,38 @@ pub(super) struct RevisionView<'a> {
 
 use crate::scratch::index::{Evidence, Index};
 
+/// The pending envelopes of one source, read once into a summary, with the
+/// store they are read from and the configuration the summary is built under.
 pub(super) struct PendingRevisions {
     paths: Arc<Vec<Path>>,
     source: String,
+    store: Arc<dyn ObjectStore>,
+    config: fyrr_core::config::Config,
     summary: tokio::sync::OnceCell<Index>,
 }
 impl PendingRevisions {
-    pub(super) fn new(paths: Arc<Vec<Path>>, source: String) -> Self {
+    pub(super) fn new(
+        paths: Arc<Vec<Path>>,
+        source: String,
+        store: Arc<dyn ObjectStore>,
+        config: fyrr_core::config::Config,
+    ) -> Self {
         Self {
             paths,
             source,
+            store,
+            config,
             summary: tokio::sync::OnceCell::new(),
         }
     }
 
-    async fn summary(
-        &self,
-        config: &fyrr_core::config::Config,
-        store: &dyn ObjectStore,
-    ) -> Result<&Index> {
+    async fn summary(&self) -> Result<&Index> {
         self.summary
             .get_or_try_init(|| async {
-                let index = Index::command(config)?;
+                let index = Index::command(&self.config)?;
                 for path in self.paths.iter() {
                     let envelope: PreparedEnvelope =
-                        fyrr_reader::storage::read_contract(store, path).await?;
+                        fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?;
                     if envelope.source_id != self.source {
                         continue;
                     }
@@ -137,17 +144,15 @@ pub(super) async fn published_revisions(
 
 /// Effective revisions from one published lookup and an exact disposable overlay.
 pub(super) async fn lookup_revisions(
-    config: &fyrr_core::config::Config,
     dataset: Option<&lance::Dataset>,
     pending: &PendingRevisions,
     roots: &[String],
 ) -> Result<BTreeMap<String, (String, u64)>> {
     let published = published_revisions(dataset, &pending.source, roots).await?;
-    overlay_revisions(config, pending, roots, published).await
+    overlay_revisions(pending, roots, published).await
 }
 
 pub(super) async fn revision_views(
-    config: &fyrr_core::config::Config,
     dataset: Option<&lance::Dataset>,
     pending: &PendingRevisions,
     roots: &[String],
@@ -156,12 +161,11 @@ pub(super) async fn revision_views(
     BTreeMap<String, (String, u64)>,
 )> {
     let published = published_revisions(dataset, &pending.source, roots).await?;
-    let effective = overlay_revisions(config, pending, roots, published.clone()).await?;
+    let effective = overlay_revisions(pending, roots, published.clone()).await?;
     Ok((published, effective))
 }
 
 async fn overlay_revisions(
-    config: &fyrr_core::config::Config,
     pending: &PendingRevisions,
     roots: &[String],
     mut result: BTreeMap<String, (String, u64)>,
@@ -169,8 +173,7 @@ async fn overlay_revisions(
     if pending.paths.is_empty() {
         return Ok(result);
     }
-    let (store, _) = fyrr_reader::storage::namespace_store(config)?;
-    let index = pending.summary(config, store.as_ref()).await?;
+    let index = pending.summary().await?;
     for root in roots {
         if let Some((sequence, revision)) =
             index.get::<(u64, Option<String>)>(Evidence::PendingRevision, root)?
@@ -214,7 +217,6 @@ impl Preparation<'_> {
         &self,
         dataset: &Option<Arc<lance::Dataset>>,
         pending: &Arc<PendingRevisions>,
-        store: &Arc<dyn ObjectStore>,
     ) -> Result<RevisionStream> {
         let revision_paths = &pending.paths;
         let mut revision_batches: RevisionStream = if let Some(dataset) = dataset.clone() {
@@ -239,14 +241,11 @@ impl Preparation<'_> {
         } else {
             futures::stream::empty().boxed()
         };
-        let config_pending = self.config.clone();
         let source_pending = self.source.id.clone();
         let dataset_pending = dataset.clone();
-        let overlay_config = self.config.clone();
         let overlay_pending = pending.clone();
         revision_batches = revision_batches
             .then(move |page| {
-                let config = overlay_config.clone();
                 let pending = overlay_pending.clone();
                 async move {
                     let page = page?;
@@ -259,7 +258,7 @@ impl Preparation<'_> {
                         .filter(|(_, revision)| !revision.is_empty())
                         .map(|(root, revision)| (root, (revision, 0)))
                         .collect();
-                    Ok(overlay_revisions(&config, &pending, &roots, published)
+                    Ok(overlay_revisions(&pending, &roots, published)
                         .await?
                         .into_iter()
                         .map(|(root, (revision, _))| (root, revision))
@@ -268,19 +267,16 @@ impl Preparation<'_> {
             })
             .boxed();
         let effective_pending = pending.clone();
-        let store_pending = store.clone();
         let pending_stream = futures::stream::iter(
             revision_paths.iter().cloned().collect::<Vec<_>>(),
         )
         .then(move |path| {
-            let config = config_pending.clone();
             let source = source_pending.clone();
             let dataset = dataset_pending.clone();
             let pending = effective_pending.clone();
-            let store = store_pending.clone();
             async move {
                 let envelope: PreparedEnvelope =
-                    fyrr_reader::storage::read_contract(store.as_ref(), &path).await?;
+                    fyrr_reader::storage::read_contract(pending.store.as_ref(), &path).await?;
                 if envelope.source_id != source {
                     return Ok(Vec::new());
                 }
@@ -293,7 +289,7 @@ impl Preparation<'_> {
                     .map(|d| d.root_id.clone())
                     .collect();
                 let (published, effective) =
-                    revision_views(&config, dataset.as_deref(), &pending, &roots).await?;
+                    revision_views(dataset.as_deref(), &pending, &roots).await?;
                 Ok(payload
                     .documents
                     .into_iter()
@@ -390,12 +386,15 @@ mod tests {
         seed.push((path.clone(), fyrr_core::write_contract(&tail)));
         paths.push(path);
         fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
-        let pending = PendingRevisions::new(Arc::new(paths.clone()), tail.source_id);
+        let pending = PendingRevisions::new(
+            Arc::new(paths.clone()),
+            tail.source_id,
+            store.clone(),
+            config,
+        );
         let roots: Vec<_> = (0..256).map(|row| format!("root-{row:05}")).collect();
         for _ in 0..20 {
-            let view = lookup_revisions(&config, None, &pending, &roots)
-                .await
-                .unwrap();
+            let view = lookup_revisions(None, &pending, &roots).await.unwrap();
             assert!(!view.contains_key("root-00000"));
             assert_eq!(view["root-00001"], ("newest".into(), u64::MAX));
             assert_eq!(view["root-00002"].0, "r".repeat(160));
@@ -405,9 +404,7 @@ mod tests {
         for path in paths {
             store.delete(&path).await.unwrap();
         }
-        let view = lookup_revisions(&config, None, &pending, &roots)
-            .await
-            .unwrap();
+        let view = lookup_revisions(None, &pending, &roots).await.unwrap();
         assert!(!view.contains_key("root-00000"));
         assert_eq!(view["root-00001"], ("newest".into(), u64::MAX));
         drop(pending);

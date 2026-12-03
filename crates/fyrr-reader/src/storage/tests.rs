@@ -493,3 +493,92 @@ fn the_configuration_accepts_an_s3_prefix_both_parsers_read_alike() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A call on a runtime other than the one `hold_stores` names keeps no S3
+/// store, as no call of the reader does, which opens a namespace on one
+/// runtime and serves it on another: each builds its own, so no connection
+/// outlives the runtime that drives it.
+#[tokio::test]
+async fn a_process_that_does_not_hold_stores_keeps_none() {
+    let config = fyrr_core::config::parse(concat!(
+        "[namespace]\nname='unheld'\n",
+        "[storage]\nuri='s3://unheld'\nendpoint='http://127.0.0.1:9'\nallow_http=true\n",
+        "[embedding]\nendpoint='https://embed.invalid'\n",
+    ))
+    .unwrap()
+    .config;
+    for _ in 0..2 {
+        namespace_store(&config).unwrap();
+    }
+    assert!(
+        !STORES
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(inputs, ..)| inputs.bucket == "unheld")
+    );
+}
+
+/// A held store serves the runtime that `hold_stores` names, for the same
+/// inputs, until it is older than its age limit; any other runtime builds its
+/// own; and a slower build held after it does not replace it. One test: a
+/// process names one runtime.
+#[test]
+fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
+    use std::sync::atomic::Ordering;
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    };
+    let (holding, other) = (runtime(), runtime());
+    hold_stores(holding.handle().id());
+    let config = fyrr_core::config::parse(
+        "[namespace]\nname='held'\n[storage]\nuri='s3://held'\n\
+         endpoint='http://127.0.0.1:9'\nallow_http=true\n\
+         [embedding]\nendpoint='https://embed.invalid'\n",
+    )
+    .unwrap()
+    .config;
+    let store = |on: &tokio::runtime::Runtime| on.block_on(async { s3_store(&config).unwrap().0 });
+    let first = store(&holding);
+    assert!(
+        Arc::ptr_eq(&first, &store(&holding)),
+        "reused on its runtime"
+    );
+    assert!(
+        !Arc::ptr_eq(&first, &store(&other)),
+        "another runtime builds its own"
+    );
+
+    // A build that started before the held one, held after it, is let go.
+    let held = STORES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(inputs, ..)| inputs.bucket == "held")
+        .map(|(inputs, ..)| StoreInputs {
+            bucket: inputs.bucket.clone(),
+            options: inputs.options.clone(),
+            env: inputs.env.clone(),
+        })
+        .unwrap();
+    let slower = Arc::new((*first).clone());
+    let kept = hold_store(held, slower, store_clock()).unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &kept),
+        "a slower build replaced a held store"
+    );
+
+    // At its age limit the store is built again, and the new one is held.
+    STORE_CLOCK_SKEW.store(STORE_MAX_AGE.as_secs(), Ordering::Relaxed);
+    let renewed = store(&holding);
+    STORE_CLOCK_SKEW.store(0, Ordering::Relaxed);
+    assert!(!Arc::ptr_eq(&first, &renewed), "an expired store served");
+    STORE_CLOCK_SKEW.store(STORE_MAX_AGE.as_secs(), Ordering::Relaxed);
+    assert!(
+        Arc::ptr_eq(&renewed, &store(&holding)),
+        "the new store is held"
+    );
+    STORE_CLOCK_SKEW.store(0, Ordering::Relaxed);
+}

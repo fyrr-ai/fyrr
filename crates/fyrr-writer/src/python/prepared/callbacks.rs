@@ -11,7 +11,6 @@ const MAX_ROOTS: usize = 256;
 /// provider may catch the error and finish, and the read still cannot be
 /// treated as complete afterwards.
 pub(super) struct RevisionCallbacks<'a> {
-    config: &'a fyrr_core::config::Config,
     rt: &'a Arc<tokio::runtime::Runtime>,
     dataset: Option<Arc<lance::Dataset>>,
     pending: Arc<PendingRevisions>,
@@ -20,13 +19,8 @@ pub(super) struct RevisionCallbacks<'a> {
 }
 
 impl<'a> RevisionCallbacks<'a> {
-    pub(super) fn new(
-        config: &'a fyrr_core::config::Config,
-        rt: &'a Arc<tokio::runtime::Runtime>,
-        view: RevisionView<'a>,
-    ) -> Self {
+    pub(super) fn new(rt: &'a Arc<tokio::runtime::Runtime>, view: RevisionView<'a>) -> Self {
         Self {
-            config,
             rt,
             dataset: view.dataset.clone(),
             pending: view.pending,
@@ -43,7 +37,6 @@ impl Revisions for RevisionCallbacks<'_> {
             return None;
         }
         match self.rt.block_on(lookup_revisions(
-            self.config,
             self.dataset.as_deref(),
             &self.pending,
             roots,
