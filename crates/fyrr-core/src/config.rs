@@ -1701,6 +1701,20 @@ default_from_serde!(
 );
 
 /// Operator-pinned service URLs share one transport boundary rule.
+/// The URL of `path` below an embedding endpoint, as every embedding call
+/// builds it: `http://` (to any host) or `https://`, without a user, a
+/// password, a query or a fragment. `None` for an endpoint no call can use;
+/// the configuration is checked with this at load.
+pub fn embedding_url(endpoint: &str, path: &str) -> Option<url::Url> {
+    let url = url::Url::parse(&format!("{}/{path}", endpoint.trim_end_matches('/'))).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
 pub fn secure_url(value: &str) -> Option<url::Url> {
     let url = url::Url::parse(value).ok()?;
     let loopback = match url.host()? {

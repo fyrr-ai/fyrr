@@ -22,6 +22,7 @@ impl LoadedConfig {
         storage(config, &mut error);
         storage::validate(config, &self.raw, &mut error);
         embedding_endpoint(config, &mut error);
+        write_api_keys(&self.raw, &mut error);
         reader(config, &mut error);
         writer_bounds(config, &mut error);
         positive_intervals(config, &mut error);
@@ -464,13 +465,33 @@ fn storage(config: &Config, error: &mut impl FnMut(&str, String)) {
 
 fn embedding_endpoint(config: &Config, error: &mut impl FnMut(&str, String)) {
     let endpoint = &config.embedding.endpoint;
-    if !endpoint.is_empty()
-        && !(endpoint.starts_with("https://") || endpoint.starts_with("http://"))
-    {
+    if !endpoint.is_empty() && embedding_url(endpoint, "").is_none() {
         error(
             "embedding.endpoint",
-            "must be an http:// or https:// URL".into(),
+            "must be an http:// or https:// URL without credentials, query or fragment".into(),
         );
+    }
+}
+
+/// `[namespace.write_api]` names only the keys this build declares. Its
+/// persisted type takes the fields a newer minor version adds, so the file is
+/// checked against the declared keys, as the HTTP route checks a request.
+fn write_api_keys(raw: &toml::Table, error: &mut impl FnMut(&str, String)) {
+    let Some(table) = raw
+        .get("namespace")
+        .and_then(|namespace| namespace.get("write_api"))
+        .and_then(toml::Value::as_table)
+    else {
+        return;
+    };
+    for (key, value) in table {
+        let request = serde_json::json!({ "write_api": { key: value } });
+        if !crate::publication::NamespaceSettings::names_only_settings(&request) {
+            error(
+                &format!("namespace.write_api.{key}"),
+                format!("unknown field `{key}`"),
+            );
+        }
     }
 }
 

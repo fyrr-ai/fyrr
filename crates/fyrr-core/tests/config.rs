@@ -314,6 +314,65 @@ fn unknown_fields_are_rejected() {
     assert!(issue.message.contains("unknown field `bucket`"), "{issue}");
 }
 
+/// The keys of `[namespace.write_api]` are fixed for the life of a namespace:
+/// a mistyped one is refused, not dropped for its default. The declared ones pass.
+#[test]
+fn unknown_write_api_keys_are_rejected() {
+    let file = |keys: &str| parse(&format!("{MINIMAL}\n[namespace.write_api]\n{keys}")).unwrap();
+    for (keys, key) in [
+        ("text_atribute = \"body\"", "text_atribute"),
+        ("opn = true", "opn"),
+        ("open = true\nextra = { nested = 1 }", "extra"),
+    ] {
+        let issues = errors(&file(keys));
+        assert!(
+            issues.iter().any(
+                |issue| issue.contains(&format!("namespace.write_api.{key}"))
+                    && issue.contains(&format!("unknown field `{key}`"))
+            ),
+            "{keys}: {issues:?}"
+        );
+    }
+    let declared = file("text_attribute = \"body\"\nopen = true");
+    assert_eq!(errors(&declared), Vec::<String>::new());
+    let settings = declared.config.namespace.settings.write_api.unwrap();
+    assert_eq!(
+        (settings.text_attribute.as_str(), settings.open),
+        ("body", true)
+    );
+}
+
+/// An embedding endpoint every call would refuse is refused at load.
+#[test]
+fn embedding_endpoints_that_calls_refuse_are_rejected() {
+    for endpoint in [
+        "https://embed.example/v1?api-version=1",
+        "https://embed.example/v1#models",
+        "https://user@embed.example/v1",
+        "https://user:pass@embed.example/v1",
+        "ftp://embed.example/v1",
+        "https://",
+    ] {
+        let text = MINIMAL.replace("https://embeddings.example/v1", endpoint);
+        let issues = errors(&parse(&text).unwrap());
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("embedding.endpoint")),
+            "{endpoint}: {issues:?}"
+        );
+    }
+    // Plain HTTP to another host stays allowed, as the calls allow it.
+    for endpoint in ["http://embed.internal:8080/v1", "https://embed.example/v1/"] {
+        let text = MINIMAL.replace("https://embeddings.example/v1", endpoint);
+        assert_eq!(
+            errors(&parse(&text).unwrap()),
+            Vec::<String>::new(),
+            "{endpoint}"
+        );
+    }
+}
+
 #[test]
 fn secrets_in_the_file_are_refused_without_echo() {
     for literal in [
