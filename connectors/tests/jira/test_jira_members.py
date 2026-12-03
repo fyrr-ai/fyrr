@@ -171,13 +171,23 @@ def test_jira_member_snapshot_is_cut_at_the_negotiated_frame_size(
             "groups": sorted((g.id, tuple(sorted(g.members))) for b in batches for g in b.groups),
         }
 
+    # The reference: every entry in one part, which no cut can change.
+    jira_index.limits = replace(jira_index.limits, max_rows=1803, max_bytes=1 << 22)
     batches = list(jira_index.run("members"))
+    assert len(batches) == 1 and batches[0].last
+    reference = batches[0]
     whole = snapshot()
+    cloud = jira_index.settings["cloud_id"]
+    assert [user for user, _ in whole["users"]] == sorted(
+        f"atlassian.net:{cloud}:{name}" for name in ["U001", *names]
+    )
     assert len(whole["groups"]) == 2
     assert sorted(len(members) for _, members in whole["groups"]) == [1700, 1801]
     jira_index.limits = replace(jira_index.limits, max_rows=max_rows, max_bytes=max_bytes)
     batches = list(jira_index.run("members"))
     assert snapshot() == whole
+    assert batches[-1].snapshot_id == reference.snapshot_id
+    assert batches[-1].cursor == reference.cursor
     groups = [g.id for b in batches for g in b.groups]
     assert len(groups) == len(set(groups))
     assert [b.part for b in batches] == list(range(len(batches)))
@@ -188,4 +198,6 @@ def test_jira_member_snapshot_is_cut_at_the_negotiated_frame_size(
         assert len(batch.users) + len(batch.groups) <= max_rows
         assert header_bytes("jira", SyncKind.MEMBERS, cursor, batch) <= max_bytes
         cursor = batch.cursor
+    # Every part but the last carries the read's start; the last its new state
+    # (the reference's above).
     assert len({b.cursor for b in batches[:-1]}) <= 1
