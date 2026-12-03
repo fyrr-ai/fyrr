@@ -1,7 +1,7 @@
 //! AES-256-GCM writer storage, bound to namespace and object path. No plaintext fallback.
 use crate::{Result, WriterError};
 use fyrr_core::config::{Config, ProcessEnvironment, SecretRef};
-use fyrr_core::secret::EncryptedSecret;
+use fyrr_core::secret::{EncryptedSecret, ciphertext_max};
 use fyrr_core::{Contract, parse_contract, write_contract};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
@@ -38,8 +38,17 @@ fn aad(config: &Config, path: &Path, version: fyrr_core::SchemaVersion) -> Strin
         path
     )
 }
+/// The most one sealed object holds: the SCIM state or a directory snapshot,
+/// the larger of their bounds.
+fn sealed_max(config: &Config) -> u64 {
+    config
+        .identity
+        .max_state_bytes
+        .as_u64()
+        .max(config.identity.max_snapshot_bytes.as_u64())
+}
 pub fn seal(config: &Config, path: &Path, plaintext: &[u8]) -> Result<EncryptedSecret> {
-    if plaintext.len() > 16 * 1024 * 1024 {
+    if plaintext.len() as u64 > sealed_max(config) {
         return Err(WriterError::SecretInputTooLarge);
     }
     let (key, key_id) = key(config)?;
@@ -66,6 +75,9 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
     envelope
         .validate()
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
+    if envelope.ciphertext.len() as u64 > ciphertext_max(sealed_max(config)) {
+        return Err(WriterError::EncryptedInputInvalid);
+    }
     let (key, id) = key(config)?;
     if envelope.key_id != id {
         return Err(WriterError::EncryptionKeyRotated);
@@ -85,17 +97,17 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
     Ok(plaintext.to_vec())
 }
-async fn sealed(store: &dyn ObjectStore, path: &Path) -> Result<EncryptedSecret> {
-    parse_sealed(store.get(path).await?).await
+async fn sealed(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<EncryptedSecret> {
+    parse_sealed(config, store.get(path).await?).await
 }
-async fn parse_sealed(object: object_store::GetResult) -> Result<EncryptedSecret> {
-    if object.meta.size > 34 * 1024 * 1024 {
+async fn parse_sealed(config: &Config, object: object_store::GetResult) -> Result<EncryptedSecret> {
+    if object.meta.size > ciphertext_max(sealed_max(config)) {
         return Err(WriterError::EncryptedInputInvalid);
     }
     parse_contract(&object.bytes().await?).map_err(|_| WriterError::EncryptedInputInvalid)
 }
 pub async fn read_bytes(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<Vec<u8>> {
-    open(config, path, &sealed(store, path).await?)
+    open(config, path, &sealed(config, store, path).await?)
 }
 /// Decryption does not replace the existing version and semantic contract checks.
 pub async fn read<T: Contract>(config: &Config, store: &dyn ObjectStore, path: &Path) -> Result<T> {
@@ -162,7 +174,7 @@ async fn held(
     match store.get(path).await {
         Ok(object) => {
             let version = crate::lease::version_of(&object.meta);
-            let held = parse_sealed(object).await?;
+            let held = parse_sealed(config, object).await?;
             crate::lease::rewritten::<EncryptedSecret>(held.schema_version)?;
             Ok(
                 match open(config, path, &held)? == secret.expose().as_bytes() {

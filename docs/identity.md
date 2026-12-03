@@ -24,6 +24,8 @@ in the [security model](security.md).
 | `hashing_key` | required | Namespace HMAC key, `{ env = "VAR" }`; the same value on every writer and reader. Only hashed reader tokens and [principal](architecture.md#terms) keys enter the published artifacts and rows. |
 | `encryption_key` | absent | 32 random bytes as 64 hexadecimal characters, `{ env = "VAR" }`; a separate secret from `hashing_key`. Encrypts persisted identity inputs (directory snapshots, membership, SCIM state, stored credentials). `config check` requires it with a `permissions = "sync"` source, a `snapshot` or `keycloak` directory, or writer administration. |
 | `max_tokens_per_user` | `5000` | 1–8192. A subject with more reader tokens gets `authorization_unavailable`; other subjects are unaffected. |
+| `max_state_bytes` | `16MiB` | 1 MiB to 256 MiB. The most the encrypted SCIM state may hold, as JSON; see [directory sizes](#directory-sizes). |
+| `max_snapshot_bytes` | `16MiB` | 1 MiB to 256 MiB. The most a directory snapshot may hold, as it is written; see [directory sizes](#directory-sizes). |
 | `oidc` | absent | OIDC settings for HTTP MCP, see below. |
 | `api_keys` | `[]` | `[[identity.api_keys]]` tables: bearer keys for HTTP MCP, see below. |
 | `directory` | see below | Canonical directory. |
@@ -99,9 +101,11 @@ pull that started before the published read, by its host's clock, is refused as
 stale (`directory_snapshot_stale`).
 
 Keycloak directory snapshots are bounded to 100,000 users, 100,000 groups
-and 1,000,000 combined user/group membership edges. Each user needs two
-membership count checks and a paged membership read, plus directory and
-group scans. The whole pull uses `--timeout` (default `10m`).
+and 1,000,000 combined user/group membership edges, and to
+`identity.max_snapshot_bytes`, which binds first at the default (see
+[directory sizes](#directory-sizes)). Each user needs two membership count
+checks and a paged membership read, plus directory and group scans. The whole
+pull uses `--timeout` (default `10m`).
 
 Keycloak membership reads can miss changes during a pull; see [source revocation timing](security.md#source-polling).
 
@@ -131,6 +135,27 @@ pulls publish no directory snapshot.
   when it reads it, without SCIM state. A file of another `namespace` or
   `hashing`, or one that breaks the schema, is refused
   (`directory_snapshot_invalid`).
+
+### Directory sizes
+
+Two byte bounds hold a directory, besides the counts above:
+
+- `identity.max_snapshot_bytes` bounds the directory snapshot. 16 MiB holds
+  about 50,000 Keycloak users without groups, or about 22,800 with five
+  group memberships each: about 335 bytes a user and 80 a membership. 100,000
+  users and 1,000,000 memberships take about 108 MiB.
+- `identity.max_state_bytes` bounds the encrypted SCIM state. 16 MiB holds
+  about 53,000 users with a user name and one e-mail address, or about 23,500
+  that also have a name, an external ID and one subject: about 320 and 710
+  bytes a user.
+
+These sizes are computed from what is stored, not measured on a directory.
+Keycloak stops a pull whose counts cannot fit before it reads the users
+(`directory_pull_limit`), and a pull, a snapshot file or a SCIM change over a
+bound publishes nothing. SCIM answers `413 tooLarge`, which a provider does not
+retry. Every SCIM change seals and writes the whole state again, so a bound far
+above about 50 MiB makes each change slow and is not recommended. A SCIM
+directory needs both bounds: its snapshot grows with it.
 
 ### `[identity.oidc]`
 

@@ -180,8 +180,8 @@ pub async fn publish_held(
         }
     }
     let bytes = write_contract(snapshot);
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err(WriterError::DirectorySnapshotInvalid);
+    if bytes.len() as u64 > config.identity.max_snapshot_bytes.as_u64() {
+        return Err(WriterError::DirectoryPullLimit);
     }
     let hash = digest(&bytes);
     let mut inputs = crate::membership::inputs(&current)?.to_vec();

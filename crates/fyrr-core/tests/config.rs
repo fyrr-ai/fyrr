@@ -475,6 +475,24 @@ fn cross_field_rules_are_enforced() {
     );
     assert!(errors_with("[reader]\nmemory_max_bytes = \"129MiB\"").is_empty());
     assert_error("[writer]\npurge_window = \"1h\"", "writer.purge_window");
+    // The directory bounds are 1 MiB to 256 MiB.
+    for key in ["max_state_bytes", "max_snapshot_bytes"] {
+        for (value, valid) in [
+            ("1MiB", true),
+            ("256MiB", true),
+            ("1023KiB", false),
+            ("257MiB", false),
+        ] {
+            let errors = errors(&parse(&with_identity(&format!("{key} = \"{value}\""))).unwrap());
+            assert_eq!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(&format!("identity.{key}"))),
+                !valid,
+                "{key} = {value}: {errors:#?}"
+            );
+        }
+    }
     assert_error(
         "[writer]\ndocument_max_bytes = \"256MiB\"",
         "writer.document_max_bytes",

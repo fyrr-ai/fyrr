@@ -414,6 +414,18 @@ fn ranges(config: &Config, error: &mut impl FnMut(&str, String)) {
             1,
             MAX_TOKENS_PER_USER_MAX,
         ),
+        (
+            "identity.max_state_bytes".to_owned(),
+            config.identity.max_state_bytes.as_u64(),
+            crate::directory::MIN_DIRECTORY_BYTES,
+            crate::directory::MAX_DIRECTORY_BYTES,
+        ),
+        (
+            "identity.max_snapshot_bytes".to_owned(),
+            config.identity.max_snapshot_bytes.as_u64(),
+            crate::directory::MIN_DIRECTORY_BYTES,
+            crate::directory::MAX_DIRECTORY_BYTES,
+        ),
     ];
     for (index, source) in config.sources.iter().enumerate() {
         if let Some(days) = source.retention_days {

@@ -220,6 +220,12 @@ async fn keycloak(config: &Config) -> Result<DirectorySnapshot> {
     };
     let user_count = api.count(&["users", "count"]).await?;
     let group_count = api.count(&["groups", "count"]).await?;
+    // A directory whose snapshot cannot fit is not read page by page first.
+    if least_snapshot_bytes(config, &issuer, user_count, group_count)?
+        > config.identity.max_snapshot_bytes.as_u64()
+    {
+        return Err(WriterError::DirectoryPullLimit);
+    }
     let users = api.pages(&["users"]).await?;
     if users.len() != user_count {
         return Err(WriterError::DirectoryPullIncomplete);
@@ -300,19 +306,20 @@ async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
         .as_ref()
         .ok_or(WriterError::DirectorySnapshotUnavailable)?;
     let path = path.clone();
+    let limit = config.identity.max_snapshot_bytes.as_u64();
     let bytes = tokio::task::spawn_blocking(move || {
         let mut bytes = Vec::new();
         std::fs::File::open(path)
             .map_err(|_| WriterError::DirectorySnapshotUnavailable)?
-            .take(16 * 1024 * 1024 + 1)
+            .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|_| WriterError::DirectorySnapshotUnavailable)?;
         Ok::<_, WriterError>(bytes)
     })
     .await
     .map_err(|_| WriterError::DirectorySnapshotUnavailable)??;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err(WriterError::DirectorySnapshotInvalid);
+    if bytes.len() as u64 > limit {
+        return Err(WriterError::DirectoryPullLimit);
     }
     let mut snapshot: DirectorySnapshot =
         fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::DirectorySnapshotInvalid)?;
@@ -359,6 +366,39 @@ pub(crate) fn corporate(config: &Config, email: &str) -> bool {
             .iter()
             .any(|v| v.eq_ignore_ascii_case(domain))
     })
+}
+
+/// The least a Keycloak snapshot of `users` users and `groups` groups takes, as
+/// it is written: each user with its one subject and no alias, each group
+/// without members. Keys, tokens and subjects are hashes of one length.
+fn least_snapshot_bytes(config: &Config, issuer: &str, users: usize, groups: usize) -> Result<u64> {
+    let mut sample = base(config, "keycloak");
+    let size = |sample: &DirectorySnapshot| fyrr_core::write_contract(sample).len() as u64;
+    let empty = size(&sample);
+    let user = DirectoryUser {
+        key: hash_principal(config, "key", "a@b")?,
+        token: hash_principal(config, "tok", "usr:a@b")?,
+        active: false,
+        aliases: Vec::new(),
+        subjects: vec![crate::directory::subject_key(config, issuer, "a")?],
+    };
+    let group = DirectoryGroup {
+        token: hash_principal(config, "tok", "grp:a")?,
+        members: Vec::new(),
+    };
+    // What one more adds after the first: the first also opens its list.
+    sample.users = vec![user.clone()];
+    let one = size(&sample);
+    sample.users.push(user);
+    let per_user = size(&sample) - one;
+    sample.users.clear();
+    sample.groups = vec![group.clone()];
+    let one = size(&sample);
+    sample.groups.push(group);
+    let per_group = size(&sample) - one;
+    Ok(empty
+        .saturating_add(per_user.saturating_mul(users as u64))
+        .saturating_add(per_group.saturating_mul(groups as u64)))
 }
 
 fn keycloak_users(

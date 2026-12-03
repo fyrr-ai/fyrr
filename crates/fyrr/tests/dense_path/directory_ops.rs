@@ -147,6 +147,51 @@ async fn scim_state(config: &Path) -> fyrr_core::directory::DirectoryStatePointe
     super::identity::published(config).await.state.unwrap()
 }
 
+/// A change that would take the sealed SCIM state over `identity.max_state_bytes`
+/// (16 MiB by default) is refused with a 413, which a provider does
+/// not retry, before anything is sealed: what is published stays as it was.
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let service = Service::start(&commit, &root).await;
+    // About 0.95 MiB a user: e-mail entries with a long display each.
+    let large = |n: usize| {
+        let mut user = user(&format!("user{n}@example.test"));
+        let emails = user["emails"].as_array_mut().unwrap();
+        for at in 1..64 {
+            emails.push(
+                json!({"value": format!("u{n}-{at}@example.test"), "display": "x".repeat(15_000)}),
+            );
+        }
+        user
+    };
+    let mut refused = None;
+    for n in 0..30 {
+        let before = state(&commit).await.identity;
+        let response = service
+            .client
+            .post(format!("{}/scim/v2/Users", service.endpoint))
+            .bearer_auth(SCIM_TOKEN)
+            .json(&large(n))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body: Value = response.json().await.unwrap();
+        if status != 201 {
+            // `tooLarge` is no SCIM error type: the status says it.
+            assert_eq!((status, &body["status"]), (413, &json!("413")), "{body}");
+            assert_eq!(state(&commit).await.identity, before);
+            refused = Some(n);
+            break;
+        }
+    }
+    // 17 users of 0.95 MiB fit in 16 MiB, the 18th does not.
+    assert_eq!(refused, Some(17));
+}
+
 #[tokio::test]
 #[ignore = "owned Keycloak, writer HTTP/MCP and RustFS; scripts/ci"]
 async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_storage() {

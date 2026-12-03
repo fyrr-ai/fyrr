@@ -7,6 +7,16 @@ use std::collections::BTreeSet;
 use crate::identity::{HashingScheme, KEY_PREFIX, TOKEN_PREFIX, is_hashed};
 use crate::{Contract, SchemaVersion};
 
+/// The default bound of the sealed SCIM state, as JSON; `identity.max_state_bytes`
+/// sets it. Every SCIM change writes the whole state again.
+pub const DEFAULT_MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+/// The default bound of a directory snapshot, as it is written;
+/// `identity.max_snapshot_bytes` sets it.
+pub const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+/// The range either bound may be set to.
+pub const MIN_DIRECTORY_BYTES: u64 = 1024 * 1024;
+pub const MAX_DIRECTORY_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Full canonical input, independently versioned from the serving artifact.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DirectorySnapshot {

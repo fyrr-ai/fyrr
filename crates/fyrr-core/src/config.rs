@@ -483,6 +483,14 @@ pub struct IdentityConfig {
     #[serde(default = "default_max_tokens_per_user")]
     #[schemars(range(min = 1, max = MAX_TOKENS_PER_USER_MAX))]
     pub max_tokens_per_user: u32,
+    /// The most the sealed SCIM state may hold, as JSON. A change that would
+    /// take it over gets a 413 `tooLarge`.
+    #[serde(default = "default_max_state_bytes")]
+    pub max_state_bytes: ByteSize,
+    /// The most a directory snapshot may hold, as it is written. A pull or a
+    /// SCIM change that would take it over is refused.
+    #[serde(default = "default_max_snapshot_bytes")]
+    pub max_snapshot_bytes: ByteSize,
     /// The subject of the stdio transport (one process identity).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdio_user: Option<String>,
@@ -1645,6 +1653,12 @@ fn default_embedding_timeout() -> ConfigDuration {
 }
 fn default_max_tokens_per_user() -> u32 {
     5000
+}
+fn default_max_state_bytes() -> ByteSize {
+    ByteSize::bytes(crate::directory::DEFAULT_MAX_STATE_BYTES)
+}
+fn default_max_snapshot_bytes() -> ByteSize {
+    ByteSize::bytes(crate::directory::DEFAULT_MAX_SNAPSHOT_BYTES)
 }
 fn default_directory_interval() -> ConfigDuration {
     ConfigDuration::from_mins(15)

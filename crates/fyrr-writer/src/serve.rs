@@ -225,8 +225,8 @@ pub async fn run(
         tokio::select! {
             _ = &mut shutdown => break,
             _ = directory_timer.tick(), if matches!(loaded.config.identity.directory.provider, DirectoryProvider::Keycloak|DirectoryProvider::Snapshot) => {
-                if crate::directory_pull::pull(&loaded.config, timeout).await.is_err() {
-                    eprintln!("writer_service event=directory_pull_failed");
+                if let Err(error) = crate::directory_pull::pull(&loaded.config, timeout).await {
+                    eprintln!("writer_service event=directory_pull_failed code={}", error.as_str());
                 }
             },
             // One at a time, so that the timer and the writes pass between two of them. One that
