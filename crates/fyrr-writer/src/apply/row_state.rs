@@ -106,11 +106,14 @@ pub(crate) fn own_readers(batch: &RecordBatch, row: usize) -> Result<Option<Vec<
 pub(crate) fn effective_readers(own: Option<&[String]>, document: &[String]) -> Vec<String> {
     match own {
         None => document.to_vec(),
-        Some(own) => own
-            .iter()
-            .filter(|token| document.contains(token))
-            .cloned()
-            .collect(),
+        Some(own) => {
+            let document: std::collections::HashSet<&str> =
+                document.iter().map(String::as_str).collect();
+            own.iter()
+                .filter(|token| document.contains(token.as_str()))
+                .cloned()
+                .collect()
+        }
     }
 }
 

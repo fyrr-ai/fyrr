@@ -686,17 +686,17 @@ pub async fn reconcile(
             let spared = |delivered: &BTreeSet<String>| {
                 delivered.contains(root) || delivered.contains(&digest(root.as_bytes()))
             };
+            // A listed or delivered root, nearly every one, is kept without
+            // reading its state.
+            if present.contains(root) || spared(&delivered) || selected.contains_key(root) {
+                continue;
+            }
             let mut current = state(&batch, row)?;
             if !current.deleted
                 && (current.content_purged
                     || strings(&batch, "source_id")?.value(row) == envelope.source_id)
                 && current.publication_sequence <= listing.watermark
-                && !present.contains(root)
-                && !spared(&delivered)
             {
-                if selected.contains_key(root) {
-                    continue;
-                }
                 // Read only once there is a document to delete.
                 if !std::mem::replace(&mut taken_read, true) {
                     let taken = crate::commit::delivered_since_read(config, head, envelope).await?;
@@ -707,15 +707,14 @@ pub async fn reconcile(
                 }
                 // Without the rights it ends, whatever the document held.
                 current.delete(None, sequence);
-                let estimate = marker_row(
+                let marker = marker_row(
                     config.embedding.dimensions,
                     config.namespace.settings.dense_element,
                     &envelope.source_id,
                     root,
                     &current,
-                )?
-                .get_array_memory_size() as u64
-                    + 4096;
+                )?;
+                let estimate = marker.get_array_memory_size() as u64 + 4096;
                 if bytes.saturating_add(estimate) > config.writer.commit.group_max_bytes.as_u64() {
                     if selected.is_empty() {
                         return Err(WriterError::EnvelopeBoundsInvalid);
@@ -724,7 +723,7 @@ pub async fn reconcile(
                     break;
                 }
                 bytes += estimate;
-                selected.insert(root.to_owned(), current);
+                selected.insert(root.to_owned(), marker);
                 if selected.len() as u64 >= fyrr_reader::storage::group_max_rows() {
                     break;
                 }
@@ -739,18 +738,12 @@ pub async fn reconcile(
     }
     let mut changed = Vec::new();
     let mut rows = Vec::new();
-    for (root, current) in selected {
+    for (root, marker) in selected {
         changed.push(keys_filter(
             &envelope.source_id,
             std::slice::from_ref(&root),
         ));
-        rows.push(marker_row(
-            config.embedding.dimensions,
-            config.namespace.settings.dense_element,
-            &envelope.source_id,
-            &root,
-            &current,
-        )?);
+        rows.push(marker);
     }
     Ok(Some((changed, write_rows(config, rows).await?, false)))
 }
@@ -1264,7 +1257,7 @@ mod tests {
             let dataset = Dataset::write(rows(states), directory.to_str().unwrap(), None)
                 .await
                 .unwrap();
-            content_apply::content_state(&dataset, "one", &["root".into()]).await
+            content_apply::content_state(&dataset, "one", &["root".into()], &["root"].into()).await
         };
         let mut states = vec![&state; 2 * STEP_ROWS + 1];
         let (found, readers) = read(&states).await.unwrap();
