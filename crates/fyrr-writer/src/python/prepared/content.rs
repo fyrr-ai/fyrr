@@ -96,12 +96,8 @@ impl Preparation<'_> {
             .iter()
             .map(|c| c.root_id.clone())
             .collect::<Vec<_>>();
-        let (published, known) = rt.block_on(revision_views(
-            config,
-            dataset.as_deref(),
-            revisions,
-            &roots,
-        ))?;
+        let (published, known) =
+            rt.block_on(revision_views(dataset.as_deref(), revisions, &roots))?;
         for change in &mut changes {
             if change.op == fyrr_core::connector::ChangeOp::Upsert
                 && source.retention_days.is_some_and(|days| {

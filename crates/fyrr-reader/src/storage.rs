@@ -549,12 +549,34 @@ fn s3_namespace_store(
     let Some(StorageBackend::S3 { bucket, prefix }) = config.storage.backend() else {
         return Err(StorageError::StorageConfigurationInvalid);
     };
-    let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+    let root = Path::from(prefix)
+        .join("namespaces")
+        .join(config.namespace.name.as_str());
     let options = config
         .storage
         .object_store_options(&ProcessEnvironment)
-        .map_err(|_| StorageError::StorageConfigurationInvalid)?;
-    for (key, value) in options.into_map() {
+        .map_err(|_| StorageError::StorageConfigurationInvalid)?
+        .into_map();
+    // What `AmazonS3Builder::from_env` reads.
+    let mut env: Vec<_> = std::env::vars_os()
+        .filter(|(key, _)| key.to_str().is_some_and(|key| key.starts_with("AWS_")))
+        .collect();
+    env.sort();
+    let inputs = StoreInputs {
+        bucket: bucket.to_owned(),
+        options,
+        env,
+    };
+    let runtime = tokio::runtime::Handle::try_current()
+        .ok()
+        .map(|runtime| runtime.id());
+    if let Some(runtime) = runtime
+        && let Some((store, client)) = held_store(runtime, &inputs)?
+    {
+        return Ok((store, root, client));
+    }
+    let mut builder = AmazonS3Builder::from_env().with_bucket_name(&inputs.bucket);
+    for (key, value) in &inputs.options {
         builder = builder.with_config(
             key.parse()
                 .map_err(|_| StorageError::StorageConfigurationInvalid)?,
@@ -572,13 +594,79 @@ fn s3_namespace_store(
     if instance_disabled {
         return Err(StorageError::StorageUnavailable);
     }
-    let root = Path::from(prefix)
-        .join("namespaces")
-        .join(config.namespace.name.as_str());
     let client = transport
         .client()
         .map_err(|_| StorageError::StorageConfigurationInvalid)?;
+    if let Some(runtime) = runtime {
+        hold_store(runtime, inputs, &store, &client)?;
+    }
     Ok((store, root, client))
+}
+
+/// Everything an S3 store is built from: the bucket, the resolved options with
+/// their secrets, and the `AWS_` environment. A changed secret is another store.
+#[derive(PartialEq)]
+struct StoreInputs {
+    bucket: String,
+    options: std::collections::BTreeMap<String, String>,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+/// The S3 stores this process built, least recently used first, each with the
+/// Tokio runtime it was built on. A store keeps its connections, which the
+/// runtime that opened them drives, and the credentials it fetched, so a store
+/// serves only its own runtime: a writer process has one runtime, and the
+/// reader one per open namespace (`serve/scheduler.rs`), which ends while the
+/// process lives. Outside a runtime every call builds its own store.
+type HeldStore = (
+    tokio::runtime::Id,
+    StoreInputs,
+    object_store::aws::AmazonS3,
+    object_store::client::HttpClient,
+);
+static STORES: std::sync::Mutex<Vec<HeldStore>> = std::sync::Mutex::new(Vec::new());
+const STORES_MAX: usize = 8;
+
+fn held_store(
+    runtime: tokio::runtime::Id,
+    inputs: &StoreInputs,
+) -> Result<
+    Option<(
+        object_store::aws::AmazonS3,
+        object_store::client::HttpClient,
+    )>,
+    StorageError,
+> {
+    let mut held = STORES
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    let Some(at) = held
+        .iter()
+        .position(|(of, built, ..)| *of == runtime && built == inputs)
+    else {
+        return Ok(None);
+    };
+    let entry = held.remove(at);
+    let found = (entry.2.clone(), entry.3.clone());
+    held.push(entry);
+    Ok(Some(found))
+}
+
+fn hold_store(
+    runtime: tokio::runtime::Id,
+    inputs: StoreInputs,
+    store: &object_store::aws::AmazonS3,
+    client: &object_store::client::HttpClient,
+) -> Result<(), StorageError> {
+    let mut held = STORES
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    held.retain(|(of, built, ..)| !(*of == runtime && *built == inputs));
+    if held.len() >= STORES_MAX {
+        held.remove(0);
+    }
+    held.push((runtime, inputs, store.clone(), client.clone()));
+    Ok(())
 }
 
 /// Whether the namespace's store honors conditional deletion, checked without

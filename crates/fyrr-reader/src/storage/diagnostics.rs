@@ -435,11 +435,15 @@ pub(super) fn native_wrapper(
     if Sink::current().is_none() {
         return mirror;
     }
-    let mut wrappers: Vec<Arc<dyn lance_io::object_store::WrappingObjectStore>> =
-        vec![Arc::new(Native)];
-    wrappers.extend(mirror);
+    // Lance keys the stores it builds by the wrapper's address: one shared
+    // wrapper lets it reuse them.
+    let Some(mirror) = mirror else {
+        static NATIVE: OnceLock<Arc<dyn lance_io::object_store::WrappingObjectStore>> =
+            OnceLock::new();
+        return Some(NATIVE.get_or_init(|| Arc::new(Native)).clone());
+    };
     Some(Arc::new(
-        lance_io::object_store::ChainedWrappingObjectStore::new(wrappers),
+        lance_io::object_store::ChainedWrappingObjectStore::new(vec![Arc::new(Native), mirror]),
     ))
 }
 

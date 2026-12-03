@@ -140,8 +140,13 @@ pub(super) fn prepared_kind(
         } else {
             std::mem::take(&mut pending.content_paths)
         });
-        let revisions = Arc::new(PendingRevisions::new(revision_paths, source.id.clone()));
-        let revision_batches = preparation.revision_stream(&dataset, &revisions, &pending.store)?;
+        let revisions = Arc::new(PendingRevisions::new(
+            revision_paths,
+            source.id.clone(),
+            pending.store.clone(),
+            config.clone(),
+        ));
+        let revision_batches = preparation.revision_stream(&dataset, &revisions)?;
         let callback_failure = Arc::new(Mutex::new(None));
         let stats = preparation.read(
             &mut state,
@@ -232,7 +237,7 @@ impl Preparation<'_> {
         let outcome = (|| -> Result<KindStats> {
             let mut host =
                 Host::start(self.credentials).map_err(|_| WriterError::ProviderFailure)?;
-            let mut callbacks = RevisionCallbacks::new(self.config, self.rt, view);
+            let mut callbacks = RevisionCallbacks::new(self.rt, view);
             let limits = crate::batch::Limits::for_source(self.config, self.source);
             let source_json = crate::sync::source_json(self.source, limits);
             // shortcut: a members snapshot is held whole until the provider read
