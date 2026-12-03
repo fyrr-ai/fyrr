@@ -6,19 +6,12 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from .._http import MAX_ENTRIES
-from ..arrow import (
-    Delete,
-    Metadata,
-    Section,
-    Upsert,
-    batch_bytes,
-    batch_weight,
-    document_changes,
-)
+from ..arrow import Delete, Metadata, Section, Upsert, document_changes
 from ..connector import (
     Connector,
     ContainerGrant,
     ContentBatch,
+    ContentBatcher,
     DocumentPermission,
     PermissionBatch,
     PrincipalBatch,
@@ -26,7 +19,6 @@ from ..connector import (
     SourceUser,
     SyncKind,
 )
-from ..runtime import header_bytes
 from ..validate import ContractViolation
 from . import render
 from .adf import ADFError
@@ -37,7 +29,16 @@ from .config import Scope, Settings
 from .feeds import Cursor, IssueBinding, fingerprint, rotation, stamp
 from .members import Directory, account_id, user_id
 from .permissions import DYNAMIC, PolicyGraph, container, digest, field_id, policy_token
-from .projects import Project
+from .projects import Project, lead
+
+#: Issue IDs one search reconciles (`reconcileIssues` takes at most 50).
+RECONCILE_IDS = 50
+
+
+def _mark(hint):
+    """What a search answer says of an issue that its binding depends on."""
+    fields = hint["fields"]
+    return fields["updated"], number(fields["project"]["id"]), render.number_level(fields)
 
 
 class Jira(Connector[Settings, Scope]):
@@ -61,6 +62,8 @@ class Jira(Connector[Settings, Scope]):
         self.client = Client(self.settings)
         self.identity = Identity.read(self.client, self.settings)
         self.known: dict[str, str] = {}
+        #: Each project as the run read it, archived ones too, with its lead; read once.
+        self.read_projects: dict[int, tuple[Project, str | None]] = {}
         self.projects = {}
         self.gone = set()
         self.graph = None
@@ -94,13 +97,15 @@ class Jira(Connector[Settings, Scope]):
         return None
 
     def _project(self, identity, known=False):
-        try:
-            project = Project.read(self.client, identity)
-        except ApiError as error:
-            if not error.gone or not known:
-                raise
-            self.gone.add(identity)
-            return None
+        if identity not in self.read_projects:
+            try:
+                self.read_projects[identity] = self._read_project(identity)
+            except ApiError as error:
+                if not error.gone or not known:
+                    raise
+                self.gone.add(identity)
+                return None
+        project = self.read_projects[identity][0]
         if project.archived:
             self.gone.add(identity)
             return None
@@ -110,6 +115,36 @@ class Jira(Connector[Settings, Scope]):
             raise ValueError("jira_sync_company_managed_only")
         self.projects[identity] = project
         return project
+
+    def _read_project(self, identity):
+        body = self.client.call(f"/project/{identity}")
+        return Project.parse(body, identity), lead(body)
+
+    def _projects_held(self):
+        """Read every project the run read again. When one moved since, the
+        run forgets them all and the caller must not hand over what it
+        built from them."""
+        for identity, read in self.read_projects.items():
+            try:
+                held = self._read_project(identity) == read
+            except ApiError as error:
+                if not error.gone:
+                    raise
+                held = False
+            if not held:
+                self.read_projects.clear()
+                self.projects.clear()
+                self.gone.clear()
+                return False
+        return True
+
+    def _confirm(self):
+        """Before anything built in this run is handed over: the projects and
+        the catalog answers it reused are unchanged."""
+        if not self._projects_held():
+            raise ValueError("jira_project_changed_during_read")
+        if self.graph is not None:
+            self.graph.confirm()
 
     def _fetch(self, identity, queued_project=None):
         try:
@@ -221,7 +256,7 @@ class Jira(Connector[Settings, Scope]):
                 attributes=("jira.key=" + issue["key"],),
                 readers=self.context.readers if self.context.permissions == "fixed" else (),
             )
-            encoded = document_changes([change])
+            encoded = ContentBatcher.encode(change)
         except (ADFError, ContractViolation):
             revision = IssueBinding(
                 project.id,
@@ -242,8 +277,8 @@ class Jira(Connector[Settings, Scope]):
                 sections=sections,
                 readers=self.context.readers if self.context.permissions == "fixed" else (),
             )
-            encoded = document_changes([change])
-        if encoded.get_total_buffer_size() > self.context.limits.max_bytes:
+            encoded = ContentBatcher.encode(change)
+        if encoded.rows.get_total_buffer_size() > self.context.limits.max_bytes:
             change = replace(
                 change,
                 source_revision=IssueBinding(project.id).revision(
@@ -252,9 +287,10 @@ class Jira(Connector[Settings, Scope]):
                 sections=(Section(text="\0"),),
                 metadata=Metadata(source_uri=self.identity.site, source_type="jira-issue"),
             )
-        if document_changes([change]).get_total_buffer_size() > self.context.limits.max_bytes:
+            encoded = ContentBatcher.encode(change)
+        if encoded.rows.get_total_buffer_size() > self.context.limits.max_bytes:
             raise ValueError("jira_batch_limit")
-        return change
+        return encoded
 
     def content(self, cursor):
         self._open(cursor)
@@ -270,6 +306,7 @@ class Jira(Connector[Settings, Scope]):
             candidates.setdefault(identity, None)
         observed = {}
         width = min(100, self.context.limits.max_rows)
+        batcher = ContentBatcher(self.context.limits, max_rows=width)
         for _ in range(3):
             identities = sorted(candidates)
             for offset in range(0, len(identities), width):
@@ -300,30 +337,28 @@ class Jira(Connector[Settings, Scope]):
                         break
                 else:
                     raise ValueError("jira_discovery_did_not_converge")
-                pending: list[Upsert | Delete] = []
-                # The sum of the pending changes' `batch_weight`s bounds the batch's bytes.
-                bound = 0
-                for identity, (issue, comments) in readings.items():
-                    change = (
-                        self._change(issue, comments)
-                        if issue
-                        else Delete(root_id=self._root(identity), source_revision="out_of_scope")
+                changes = [
+                    self._change(issue, comments)
+                    if issue
+                    else ContentBatcher.encode(
+                        Delete(root_id=self._root(identity), source_revision="out_of_scope")
                     )
+                    for identity, (issue, comments) in readings.items()
+                ]
+                for encoded in changes:
+                    change = encoded.change
                     if (
                         isinstance(change, Upsert)
                         and self.known.get(change.root_id) == change.source_revision
                     ):
                         continue
-                    candidate = [*pending, change]
-                    weight = batch_weight(document_changes([change]))
-                    limit = self.context.limits.max_bytes
-                    if pending and batch_bytes(candidate, bound + weight, limit) > limit:
-                        yield ContentBatch(changes=document_changes(pending), cursor=durable)
-                        pending, bound = [], 0
-                    pending.append(change)
-                    bound += weight
-                if pending:
-                    yield ContentBatch(changes=document_changes(pending), cursor=durable)
+                    if not batcher.fits(encoded):
+                        self._confirm()
+                        yield ContentBatch(changes=batcher.take()[1], cursor=durable)
+                    batcher.add(encoded)
+                if batcher:
+                    self._confirm()
+                    yield ContentBatch(changes=batcher.take()[1], cursor=durable)
             catchup = self._candidates(lower, self.client.now)
             candidates = {
                 identity: item
@@ -343,16 +378,36 @@ class Jira(Connector[Settings, Scope]):
             self.state.start = self.client.now
         elif not self.state.start:
             self.state.start = upper
+        # Unchanged issues were passed over on the cached reads too.
+        self._confirm()
         yield ContentBatch(changes=document_changes([]), cursor=self.state.encode())
 
     def listing(self, cursor):
         self._open()
         previous = None
+        # What the pass before read for each issue, by the search hint it read it for.
+        before: dict[int, tuple[tuple, tuple]] = {}
         roots = set()
         for _ in range(3):
             census = self._candidates(upper=self.client.now)
             bindings = {}
+            hints = {identity: _mark(hint) for identity, hint in census.items()}
+            # Search can lag. An issue whose hint did not move since the pass
+            # before read it is taken as it was only when a search reconciled
+            # for its ID shows it unchanged too.
+            same = [i for i, mark in hints.items() if i in before and before[i][0] == mark]
+            unchanged = set()
+            for offset in range(0, len(same), RECONCILE_IDS):
+                ids = same[offset : offset + RECONCILE_IDS]
+                query = self._query(extra="id in (" + ",".join(map(str, ids)) + ")")
+                for item in self.client.search(query, reconcile=ids):
+                    identity = number(item["id"])
+                    if identity in before and before[identity][0] == _mark(item):
+                        unchanged.add(identity)
             for identity, hint in census.items():
+                if identity in unchanged:
+                    bindings[identity] = before[identity][1]
+                    continue
                 issue = self._fetch(identity, number(hint["fields"]["project"]["id"]))
                 if issue:
                     bindings[identity] = (
@@ -378,10 +433,13 @@ class Jira(Connector[Settings, Scope]):
                     # did not change around the negative answer.
                     elif self._fetch(identity) != issue:
                         raise ValueError("jira_listing_membership_unproven")
-            if bindings == previous:
+            # A project that moved during the pass leaves nothing of it to reuse.
+            held = self._projects_held()
+            if held and bindings == previous:
                 roots = {self._root(identity) for identity in bindings}
                 break
-            previous = bindings
+            previous = bindings if held else None
+            before = {i: (hints[i], b) for i, b in bindings.items() if i in hints} if held else {}
         else:
             raise ValueError("jira_listing_did_not_converge")
         yield from self.listing_batches(
@@ -390,7 +448,12 @@ class Jira(Connector[Settings, Scope]):
 
     def _graph(self):
         if self.graph is None:
-            self.graph = PolicyGraph(self.client, self.settings, Directory.read(self.client))
+            self.graph = PolicyGraph(
+                self.client,
+                self.settings,
+                Directory.read(self.client),
+                lambda project: self.read_projects[project][1],
+            )
         return self.graph
 
     def _content_binding(self, issue, comments):
@@ -588,6 +651,8 @@ class Jira(Connector[Settings, Scope]):
                     readers=(),
                     containers=(),
                 )
+        if not self._projects_held():
+            raise ValueError("jira_project_changed_during_read")
         groups = graph.finish()
         grants = []
         for project in sorted(projects | set(graph.rules)):
@@ -616,33 +681,27 @@ class Jira(Connector[Settings, Scope]):
             graph.directory.users(self.settings),
         )
 
-    def _preflight(self, kind, cursor, batches):
-        for batch in batches:
-            if header_bytes(self.context.source_id, kind, cursor, batch) > (
-                self.context.limits.max_bytes
-            ):
-                raise ValueError("jira_snapshot_envelope_limit")
-            cursor = batch.cursor
-
     def permissions(self, cursor):
         if self.context.permissions == "fixed":
             return
         documents, grants, _, _ = self._access(cursor)
-        safe = cursor or Cursor(self.state.scope).encode()
-        doc_width = min(100, self.context.limits.max_rows)
-        grant_width = min(64, self.context.limits.max_rows)
-        batches = [
-            PermissionBatch(documents=documents[i : i + doc_width], cursor=safe)
-            for i in range(0, len(documents), doc_width)
-        ]
-        batches += [
-            PermissionBatch(container_grants=grants[i : i + grant_width], cursor=safe)
-            for i in range(0, len(grants), grant_width)
-        ]
-        if not batches:
-            batches = [PermissionBatch(cursor=safe)]
-        batches[-1] = replace(batches[-1], cursor=self.state.encode())
-        self._preflight(SyncKind.PERMISSIONS, cursor, batches)
+        safe, end = cursor or Cursor(self.state.scope).encode(), self.state.encode()
+
+        def part(entries, number, last):
+            return PermissionBatch(
+                documents=[e for e in entries if isinstance(e, DocumentPermission)],
+                container_grants=[e for e in entries if isinstance(e, ContainerGrant)],
+                cursor=end if last else safe,
+            )
+
+        # Whole documents and grants, within the writer's rows and the
+        # negotiated header size, all cut before the first part is handed off.
+        try:
+            batches = list(
+                self.split_batches(SyncKind.PERMISSIONS, cursor, [*documents, *grants], part)
+            )
+        except ContractViolation as error:
+            raise ValueError("jira_snapshot_envelope_limit") from error
         yield from batches
 
     def members(self, cursor):

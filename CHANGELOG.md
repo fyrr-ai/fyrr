@@ -9,6 +9,18 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A Jira run reads each project, the application-role list, each group named by a holder or
+  comment and each project's role catalog once, and once more before it hands anything over;
+  one that moved fails the run. A content sync packs its changes with the SDK's
+  `ContentBatcher`. A listing's second pass checks an unchanged issue with a reconciled
+  search instead of reading it again.
+  Permissions are cut with `split_batches`, so a large read is split where it failed with
+  `jira_snapshot_envelope_limit`. On the fake with 100 issues: 671 requests per content sync
+  before, 432 after; 808 per permissions or members read before, 429 after; 405 per listing
+  before, 109 after. A subject in more than 5,000 policy groups no longer fails the whole
+  permissions read: the reader refuses that subject alone, by `identity.max_tokens_per_user`
+  ([#762](https://github.com/fyrr-ai/fyrr/issues/762)).
+
 - A Notion content sync packs its changes with the SDK's `ContentBatcher`, which builds and
   checks each change once. A second change of a document already in a batch starts the next
   batch, and near `max_bytes` a batch may end one change earlier; a delete the same as the

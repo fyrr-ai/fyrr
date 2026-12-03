@@ -104,13 +104,21 @@ def test_jira_fixed_all_kinds_make_no_acl_reads(jira, jira_index):
     )
 
 
-def test_jira_token_ceiling_fails_explicitly_instead_of_truncating(jira, jira_index):
+def test_jira_a_subject_in_many_policy_groups_is_left_to_the_reader(jira, jira_index):
+    """The reader refuses a subject over `identity.max_tokens_per_user` alone,
+    so every policy group keeps that subject and no other subject is refused."""
+    jira.user("U002")
     graph = PolicyGraph(
         None, type("Settings", (), {"cloud_id": jira.cloud})(), Directory(jira.users)
     )
-    graph.audiences = {f"policy-{i}": {"U001"} for i in range(5000)}
-    with pytest.raises(ValueError, match="subject_token_limit_5000"):
-        graph.finish()
+    graph.audiences = {f"policy-{i}": {"U001"} for i in range(5001)}
+    graph.audiences["policy-shared"] = {"U001", "U002"}
+    groups = graph.finish()
+    assert len(groups) == 5002
+    member = "usr:atlassian.net:" + jira.cloud + ":U001"
+    assert all(member in group.members for group in groups)
+    shared = next(group for group in groups if group.id == "policy-shared")
+    assert shared.members == (member, "usr:atlassian.net:" + jira.cloud + ":U002")
 
 
 def test_jira_permission_reader_identity_cannot_come_from_another_project(jira, jira_index):

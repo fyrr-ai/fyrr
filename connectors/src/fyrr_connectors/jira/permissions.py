@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -49,6 +50,8 @@ class PolicyGraph:
     client: Client
     settings: Settings
     directory: Directory
+    #: The lead of a project, as the run read the project.
+    lead: Callable[[int], str | None] = lambda _project: None
     rules: dict = field(default_factory=dict)
     levels: dict = field(default_factory=dict)
     static: dict = field(default_factory=dict)
@@ -56,9 +59,30 @@ class PolicyGraph:
     groups: dict = field(default_factory=dict)
     roles: dict = field(default_factory=dict)
     associations: dict = field(default_factory=dict)
-    raw_projects: dict = field(default_factory=dict)
     audiences: dict = field(default_factory=dict)
+    #: Catalog answers read once per run; `confirm` reads each again.
+    lookups: dict = field(default_factory=dict)
     edges: int = 0
+
+    def _read(self, key):
+        kind, *arguments = key
+        if kind == "applications":
+            return _applications(self.client.call("/applicationrole"))
+        if kind == "groups":
+            return self.client.snapshot("/group/bulk", "values", params=dict(arguments))
+        return self.client.call(f"/project/{arguments[0]}/role")
+
+    def _lookup(self, *key):
+        if key not in self.lookups:
+            self.lookups[key] = self._read(key)
+        return self.lookups[key]
+
+    def confirm(self):
+        """Read each catalog answer the run reused again: one that moved
+        since fails the run, so nothing built on the old answer is handed over."""
+        for key, value in self.lookups.items():
+            if self._read(key) != value:
+                raise ValueError("jira_policy_catalog_changed")
 
     def group(self, identity):
         identity = account_id(identity)
@@ -94,8 +118,7 @@ class PolicyGraph:
             identity = value
         else:
             identity = account_id(value)
-        args = {"groupName": identity} if name else {"groupId": identity}
-        items = self.client.snapshot("/group/bulk", "values", params=args)
+        items = self._lookup("groups", ("groupName" if name else "groupId", identity))
         matching = [
             item
             for item in items
@@ -135,22 +158,15 @@ class PolicyGraph:
         return self.roles[key]
 
     def logged_in(self, application=None):
-        apps = self.client.call("/applicationrole")
-        if not isinstance(apps, list):
-            raise ValueError("jira_application_roles_invalid")
-        values = set()
-        found = application is None
-        for app in apps:
-            if application and app.get("key") != application:
-                continue
-            found = True
-            groups = app.get("groupDetails")
-            if not isinstance(groups, list):
-                raise ValueError("jira_application_groups_unproven")
-            for group in groups:
-                values.update(self.group(group.get("groupId")))
-        if not found:
+        roles = self._lookup("applications")
+        if application and application not in roles:
             raise ValueError("jira_application_identity_unproven")
+        values = set()
+        for groups in roles.values() if not application else [roles[application]]:
+            if groups is None:
+                raise ValueError("jira_application_groups_unproven")
+            for group in sorted(groups):
+                values.update(self.group(group))
         if application is None:
             self.audiences["atlassian.net:" + self.settings.cloud_id + ":licensed"] = set(values)
         return values
@@ -174,9 +190,9 @@ class PolicyGraph:
             elif kind == "projectRole":
                 values.update(self.role(project, parameter))
             elif kind == "projectLead":
-                user = self.raw_projects[project].get("lead", {}).get("accountId")
-                if user and self.directory.active(user):
-                    values.add(user)
+                lead = self.lead(project)
+                if lead and self.directory.active(lead):
+                    values.add(lead)
             elif kind == "applicationRole":
                 if parameter in ("", None):
                     values.update(self.logged_in())
@@ -210,10 +226,6 @@ class PolicyGraph:
     def project(self, project):
         if project in self.rules:
             return
-        raw = self.client.call(f"/project/{project}")
-        if number(raw.get("id")) != project:
-            raise ValueError("jira_project_identity_mismatch")
-        self.raw_projects[project] = raw
         scheme = self.client.call(
             f"/project/{project}/permissionscheme", params={"expand": "permissions"}
         )
@@ -266,7 +278,7 @@ class PolicyGraph:
         if kind == "role":
             if identity:
                 return ("role", str(number(identity)))
-            catalog = self.client.call(f"/project/{project}/role")
+            catalog = self._lookup("roles", project)
             url = catalog.get(visibility.get("value")) if isinstance(catalog, dict) else None
             path = urlsplit(url or "").path
             match = re.fullmatch(r"/rest/api/3/project/" + str(project) + r"/role/(\d+)", path)
@@ -276,6 +288,9 @@ class PolicyGraph:
         return None
 
     def audience(self, project, level=None, target=None):
+        key = policy_id(self.settings.cloud_id, project, level, target)
+        if key in self.audiences:
+            return self.audiences[key]
         self.project(project)
         values = set(self.static[project])
         if level is not None:
@@ -285,7 +300,6 @@ class PolicyGraph:
             values.intersection_update(
                 self.group(identity) if kind == "group" else self.role(project, identity)
             )
-        key = policy_id(self.settings.cloud_id, project, level, target)
         self.audiences[key] = values
         return values
 
@@ -356,7 +370,9 @@ class PolicyGraph:
                 != set(self.levels[project])
             ):
                 raise ValueError("jira_policy_association_changed")
-        token_counts = {user: 1 for user in self.directory.accounts}
+        self.confirm()
+        # A subject in more groups than `identity.max_tokens_per_user` allows
+        # is refused by the reader alone; no limit is applied here.
         groups = []
         edges = 0
         for identity, values in sorted(self.audiences.items()):
@@ -365,10 +381,6 @@ class PolicyGraph:
             edges += len(values)
             if edges > MAX_ENTRIES:
                 raise ValueError("jira_policy_edge_limit")
-            for user in values:
-                token_counts[user] += 1
-                if token_counts[user] > 5000:
-                    raise ValueError("jira_subject_token_limit_5000")
             groups.append(
                 SourceGroup(
                     id=identity,
@@ -378,3 +390,26 @@ class PolicyGraph:
                 )
             )
         return tuple(groups)
+
+
+def _applications(answer):
+    """Each application role's key and the IDs of its default groups, the way
+    `logged_in` uses them: None for a role whose groups Jira does not list.
+    Seat counts and the order of roles and groups are left out, so they
+    never read as a change."""
+    if not isinstance(answer, list) or not all(isinstance(app, dict) for app in answer):
+        raise ValueError("jira_application_roles_invalid")
+    roles: dict[str | None, frozenset | None] = {}
+    for app in answer:
+        key = app.get("key") if isinstance(app.get("key"), str) else None
+        groups = app.get("groupDetails")
+        ids = None
+        if isinstance(groups, list) and all(
+            isinstance(group, dict) and isinstance(group.get("groupId"), str) for group in groups
+        ):
+            ids = frozenset(group["groupId"] for group in groups)
+        if key in roles:
+            known = roles[key]
+            ids = None if known is None or ids is None else known | ids
+        roles[key] = ids
+    return roles
