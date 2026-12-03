@@ -337,6 +337,11 @@ class EncodedChange:
     #: Its `batch_weight`: what it adds, at most, to a batch with other changes.
     weight: int
 
+    @property
+    def root(self) -> str:
+        """The root ID its row holds: what a batch may hold once."""
+        return self.rows.column("root_id")[0].as_py()
+
 
 class ContentBatcher:
     """Packs document changes into content batches within `limits.max_rows`
@@ -373,7 +378,7 @@ class ContentBatcher:
         stays within the bytes. Alone, its own row is the batch."""
         if not self._pending:
             return True
-        if encoded.change.root_id in self._pending:
+        if encoded.root in self._pending:
             return False
         return self._bytes + encoded.weight <= self._max_bytes
 
@@ -381,9 +386,9 @@ class ContentBatcher:
         """Adds the change to the pending ones."""
         if self.oversized(encoded):
             raise ContractViolation("a document change exceeds limits.max_bytes alone")
-        if encoded.change.root_id in self._pending:
+        if encoded.root in self._pending:
             raise ContractViolation("a root appears once per batch: take the pending batch first")
-        self._pending[encoded.change.root_id] = encoded
+        self._pending[encoded.root] = encoded
         self._bytes += encoded.weight
 
     @property

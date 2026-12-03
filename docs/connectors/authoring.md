@@ -16,7 +16,7 @@
 name = "fyrr-provider-markdown"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["fyrr-connectors>=0.1.2,<0.2"]   # the SDK series is the compatibility promise
+dependencies = ["fyrr-connectors>=0.1.3,<0.2"]   # the SDK series is the compatibility promise
 
 [project.entry-points."fyrr.connectors"]
 markdown-dir = "fyrr_provider_markdown:provider_info"   # the source `type`
@@ -321,7 +321,7 @@ whose minimum is in another series than the installed SDK, or newer than
 it, and refuses every provider when the installed `fyrr-connectors` is in
 another series than the one this build loads. `fyrr writer providers` names
 that series. Pin the dependency to one series
-(`fyrr-connectors>=0.1.2,<0.2`). Contract documents carry `major.minor` too:
+(`fyrr-connectors>=0.1.3,<0.2`). Contract documents carry `major.minor` too:
 a newer minor only adds optional fields.
 
 This fyrr needs the SDK wheel of its own release, installed from the release,

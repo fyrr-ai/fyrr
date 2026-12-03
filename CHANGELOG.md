@@ -467,7 +467,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `limits.max_bytes` now ends where the bound of each row with its bitmaps says, which
   may be one file earlier than before ([#761](https://github.com/fyrr-ai/fyrr/issues/761)).
   `lookup_revisions` asks the worker 256 roots at a time, and `context.all_revisions`
-  reads the whole revision view under a limit.
+  reads the whole revision view under a limit. The SDK is 0.1.3; a provider that uses
+  `ContentBatcher` needs `fyrr-connectors>=0.1.3`, as the example provider now does.
 - `POST /v1/namespaces/{namespace}/prewarm` opens a namespace and copies it to the mirror
   in the background, ahead of its first query. It needs the `read` role and answers
   `202` at once ([prewarm](docs/http-api.md#prewarm)).

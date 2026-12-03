@@ -335,3 +335,12 @@ def test_a_join_that_is_not_one_batch_is_refused(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(arrow.pa, "Table", SplitTable)
     with pytest.raises(ContractViolation, match="not one batch"):
         arrow.join_document_changes([row])
+
+
+def test_a_root_is_held_once_by_the_id_its_row_holds() -> None:
+    from fyrr_connectors import ContentBatcher, Limits
+
+    # `b"a"` and `"a"` both become the row's root ID `a`.
+    batcher = ContentBatcher(Limits(max_rows=256, max_bytes=1 << 20, document_max_bytes=1 << 20))
+    first, second = Delete(root_id="a"), Delete(root_id=b"a")  # type: ignore[arg-type]
+    assert _pack(batcher, [first, second]) == [[("a", "Delete")], [(b"a", "Delete")]]
