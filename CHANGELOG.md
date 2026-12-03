@@ -16,12 +16,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   read builds its policy groups from the projects and the published bindings, reads its
   candidate issues only to refuse a stale published visibility, and resolves no comment
   target; a comment restriction or level no published issue carries yet gets its group one
-  members read later. After a membership change, permissions re-reads a level's issues only
-  when it or the Browse rule has a reporter, assignee or picker holder, and otherwise only
-  those the search places elsewhere than their binding. On the fake with 100 issues: a
-  content sync 432 → 329 requests, permissions 429 → 327, members 429 → 323, permissions
-  after a membership change without such holders 173 → 34
-  ([#762](https://github.com/fyrr-ai/fyrr/issues/762)).
+  members read later. On the fake with 100 issues: a content sync 432 → 329 requests,
+  permissions 429 → 327, members 429 → 323, permissions after a membership change
+  173 → 135 ([#762](https://github.com/fyrr-ai/fyrr/issues/762)).
 
 - A Jira run reads each project, the application-role list, each group named by a holder or
   comment and each project's role catalog once, and once more before it hands anything over;

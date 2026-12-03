@@ -153,16 +153,12 @@ over it reads each of them again: one that moved fails the run
 next run reads them afresh.
 
 A permissions read re-reads the issues that changed and the rotation's
-share. After a membership change it searches every security level again;
-it re-reads each issue of a level whose level or Browse rule has a
-reporter, assignee or picker holder, since only their own readers depend on
-group and role members, and, at a level with static holders only, each
-issue the search places elsewhere than its published binding. The members
-read builds the policy groups of each project and of every published
-issue's binding. It reads its candidate issues, as the permissions read
-does after a membership change, only to refuse a published visibility that
-is out of date (`jira_published_visibility_stale`) before any group grows.
-A comment restriction or security level that no published issue carries
+share, and after a membership change every issue of every security level.
+The members read builds the policy groups of each project and of every
+published issue's binding. It reads the same candidate issues as the
+permissions read, only to refuse a published visibility that is out of date
+(`jira_published_visibility_stale`) before any group grows. A comment
+restriction or security level that no published issue carries
 yet gets its group on the members read after the content sync that
 publishes it; until then nobody reads through it.
 

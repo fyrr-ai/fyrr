@@ -209,8 +209,7 @@ def test_jira_unknown_security_and_comment_visibility_are_denied(jira, jira_inde
 
 def test_jira_failed_secured_enumeration_yields_no_permission_heartbeat(jira, jira_index):
     jira_index.mode = "sync"
-    # A dynamic holder: a membership change searches the level's issues again.
-    jira.levels[1][20] = [{"type": "group", "value": "g1"}, {"type": "reporter"}]
+    jira.levels[1][20] = [{"type": "group", "value": "g1"}]
     for identity in range(101, 105):
         jira.issue(identity, security={"id": "20"})
     jira_index.sync()
@@ -363,35 +362,3 @@ def test_jira_a_membership_change_revokes_a_dynamic_reader_in_the_same_pass(
     assert {r: (d.readers, d.containers) for r, d in applied.items()} == {
         r: (d.readers, d.containers) for r, d in recomputed.items()
     }
-
-
-def test_jira_a_membership_change_without_a_dynamic_holder_reads_no_issue_again(jira, jira_index):
-    """Static holders only: an issue's readers are policy groups, which the
-    members read rewrites. The permissions read searches the level but reads
-    no issue that the search places where its binding does."""
-    jira_index.mode = "sync"
-    for name in ("U002", "U004"):
-        jira.user(name)
-    jira.group("g1", ["U001", "U004"])
-    jira.group("g2", ["U001", "U004"])
-    jira.levels[1][20] = [{"type": "group", "value": "g2"}]
-    for identity in range(101, 121):
-        jira.issue(identity, security={"id": "20"})
-    jira.clock += 1000
-    jira_index.sync()
-    first, cursor = readers(jira_index)
-    jira.clock += 1000
-    jira.groups["g2"]["members"] = ["U001"]
-    del jira.requests[:]
-    latest, _ = readers(jira_index, cursor)
-    assert any(b and "level = 20" in b.get("jql", "") for _, _, b in jira.requests)
-    issues = {p for _, p, _ in jira.requests if p.startswith("/issue/") and p.count("/") == 2}
-    assert len(issues) <= 1, "the rotation's issue only"
-    recomputed, _ = readers(jira_index)
-    applied = {**first, **latest}
-    assert {r: (d.readers, d.containers) for r, d in applied.items()} == {
-        r: (d.readers, d.containers) for r, d in recomputed.items()
-    }
-    groups = tokens(jira_index)
-    level = next(g for g in groups if g.endswith(":policy:1:20:none"))
-    assert groups[level] == {"usr:atlassian.net:" + jira.cloud + ":U001"}

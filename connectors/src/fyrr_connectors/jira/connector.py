@@ -36,11 +36,6 @@ from .projects import Project, lead
 RECONCILE_IDS = 50
 
 
-def _dynamic(holders):
-    """Whether `holders` grant per issue: a reporter, assignee or picker field."""
-    return any(holder.get("type") in DYNAMIC for holder in holders)
-
-
 def _mark(hint):
     """What a search answer says of an issue that its binding depends on."""
     fields = hint["fields"]
@@ -586,19 +581,8 @@ class Jira(Connector[Settings, Scope]):
                     if b and b.project == project and b.level is not None
                 }
                 for level in levels:
-                    found = self._candidates(extra=f"project = {project} AND level = {level}")
-                    if (
-                        members
-                        or _dynamic(graph.rules[project])
-                        or _dynamic(graph.levels[project].get(level, []))
-                    ):
-                        candidates.update(found)
-                        continue
-                    # Static holders only: an issue's readers are policy
-                    # groups, which the members read rewrites. Read again an
-                    # issue the search places elsewhere than its binding.
                     candidates.update(
-                        {i: hint for i, hint in found.items() if not self._bound(i, hint)}
+                        self._candidates(extra=f"project = {project} AND level = {level}")
                     )
                 # Previously dynamic bindings also need a record when their holder disappears.
                 old = [
