@@ -912,7 +912,18 @@ async fn a_prewarm_is_refused_as_a_query_and_gets_a_namespace_ready() {
 
     // Nothing above opened `cold`: its first query reads from storage, and one
     // that asks for nothing more does not.
-    let (status, body) = path_query(&reader, &both.secret, &cold).await;
+    // It prepares the namespace: a loaded host gets the time to.
+    let response = reader
+        .client
+        .post(format!("{}/v1/namespaces/{cold}/query", reader.base))
+        .bearer_auth(&both.secret)
+        .json(&json!({"query":"fixture query","sources":["incremental"],"limit":5,"deadline_ms":120_000}))
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
     assert_eq!(status, 200, "{body}");
     assert_eq!(hits_of(&body), [deployment.doc(1)]);
     let telemetry = &body["metadata"]["telemetry"];

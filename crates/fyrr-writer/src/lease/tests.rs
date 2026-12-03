@@ -272,33 +272,89 @@ async fn namespace_renewal_finishes_before_release_on_local_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A renewal that takes longer than its interval is followed at once by the
+/// next, not an interval later: with a TTL of three intervals, one an interval
+/// later would come after the expiry the slow one wrote. In paused time, so the
+/// schedule is exact whatever the host does.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_that_outlasts_its_interval_is_followed_at_once() {
+    let begun = tokio::time::Instant::now();
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let renewal = Renewal::spawn(Duration::from_secs(1), {
+        let starts = starts.clone();
+        move || {
+            let starts = starts.clone();
+            async move {
+                let count = {
+                    let mut starts = starts.lock().unwrap();
+                    starts.push(begun.elapsed());
+                    starts.len()
+                };
+                if count == 1 {
+                    tokio::time::sleep(Duration::from_millis(2100)).await;
+                }
+                count < 3
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    renewal.stop().await.unwrap();
+    let ms = |ms| Duration::from_millis(ms);
+    assert_eq!(*starts.lock().unwrap(), [ms(1000), ms(3100), ms(4100)]);
+}
+
 /// A renewal whose write takes longer than the renewal interval, but less than
-/// the TTL, as on a busy disk, keeps the lease: the next renewal starts as soon
-/// as it ends, not an interval later, past the expiry it wrote.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// the TTL, as on a busy disk, keeps the lease: before the expiry it wrote, a
+/// newer renewal is stored, with an expiry a TTL ahead, and the renewals go on.
+/// In paused time with a TTL of a minute, so a loaded host stretches neither the
+/// hold nor, in wall time, the expiries written.
+#[tokio::test(start_paused = true)]
 async fn a_slow_renewal_within_the_ttl_keeps_the_lease_on_local_storage() {
     let (config, root) = local_config("slow-renewal");
     put_head(&config).await;
     let mut lease = LeaseGuard::acquire(&config).await.unwrap();
-    // The held renewal is written at once; only its answer waits, so a slow
-    // disk adds nothing to the hold unless the write outlasts it.
+    let (inner, path) = (lease.store.clone(), lease.path.clone());
+    // What the stored head is: its version, and the expiry of its lease.
+    let stored = async || {
+        let version = inner.head(&path).await.unwrap().e_tag;
+        let head: ServingHead = fyrr_reader::storage::read_contract(inner.as_ref(), &path)
+            .await
+            .unwrap();
+        (version, head.lease.unwrap().expires_at)
+    };
+    // The held renewal is written at once; only its answer waits.
     let (store, entered, resume) = held_store(lease.store.clone(), true);
     let slow = Arc::get_mut(&mut lease).unwrap();
-    (slow.store, slow.ttl) = (store, SHORT_TTL);
-    // TTL 3 s: renewals every 1 s. The first one starts at about 1 s, writes
-    // an expiry of about 4 s and is answered 2.1 s later. The next renewal
-    // starts then; one an interval later would come after the expiry.
+    let ttl = Duration::from_secs(60);
+    (slow.store, slow.ttl) = (store, ttl);
+    // Renewals every 20 s. The first one starts at 20 s, writes an expiry a TTL
+    // later and is answered 42 s later, past the next one's time.
     let renewal = lease.keepalive();
-    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+    tokio::time::timeout(ttl, entered.notified())
         .await
         .expect("the first renewal reached its write");
     let held = tokio::time::Instant::now();
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+    tokio::time::sleep(Duration::from_secs(42)).await;
+    let (slow_version, slow_expires) = stored().await;
     resume.notify_one();
-    // Past the expiry the slow renewal wrote, the lease is live again once the
-    // next renewal's write is answered; a lost lease never is.
-    tokio::time::sleep_until(held + Duration::from_millis(3300)).await;
-    let renewed = tokio::time::timeout(Duration::from_secs(10), async {
+    // Just before the expiry the slow renewal wrote, a newer one is stored, and
+    // its expiry is a TTL after it (wall time barely moves in paused time).
+    tokio::time::sleep_until(held + ttl - Duration::from_millis(1)).await;
+    let (version, expires) = stored().await;
+    assert_ne!(
+        version, slow_version,
+        "no renewal before the expiry the slow one wrote"
+    );
+    assert!(expires > slow_expires, "the renewal moved the expiry");
+    let ahead = (expires - fyrr_core::clock::now()).to_std().unwrap();
+    assert!(
+        ahead > ttl * 3 / 4,
+        "the renewal wrote an expiry {ahead:?} ahead"
+    );
+    // A TTL after the slow renewal was answered, the lease is live only if the
+    // renewals went on after it; a lost lease never is again.
+    tokio::time::sleep_until(held + Duration::from_secs(42) + ttl + Duration::from_secs(10)).await;
+    let renewed = tokio::time::timeout(ttl, async {
         while lease.head().await.is_err() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
