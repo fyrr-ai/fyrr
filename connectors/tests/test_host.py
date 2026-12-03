@@ -359,3 +359,14 @@ def test_rows_leave_with_only_the_contract_metadata(
     assert set(schema.metadata) == {b"fyrr.contract", b"fyrr.schema_version"}
     # A batch the provider built without the contract's entries leaves without them.
     assert b"note" not in stream
+
+
+def test_an_empty_lookup_outside_a_batch_fails_as_any_other() -> None:
+    import threading
+    import types
+
+    from fyrr_connectors.host import _Callbacks
+
+    callbacks = _Callbacks(types.SimpleNamespace(lock=threading.Lock()))
+    with pytest.raises(RuntimeError, match="host_callback_failed"):
+        callbacks.lookup_revisions([])

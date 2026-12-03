@@ -236,7 +236,9 @@ def join_document_changes(batches: Sequence[pa.RecordBatch]) -> pa.RecordBatch:
     only, its rows having been checked already."""
     table = pa.Table.from_batches(batches, schema=DOCUMENT_CHANGES_SCHEMA).combine_chunks()
     joined = table.to_batches()
-    batch = joined[0] if len(joined) == 1 else document_changes([])
+    if len(joined) > 1:
+        raise ContractViolation("joined document changes are not one batch")
+    batch = joined[0] if joined else document_changes([])
     _check_structure(batch)
     return batch
 

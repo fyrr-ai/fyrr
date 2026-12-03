@@ -178,7 +178,8 @@ class _Callbacks:
         """The revisions of `roots`, asked at most `MAX_LOOKUP_ROOTS` at a time:
         the worker refuses a longer lookup."""
         roots, found = list(roots), dict[str, str]()
-        for start in range(0, len(roots), MAX_LOOKUP_ROOTS):
+        # An empty lookup is asked too: outside a batch it fails as any other.
+        for start in range(0, max(len(roots), 1), MAX_LOOKUP_ROOTS):
             part = roots[start : start + MAX_LOOKUP_ROOTS]
             reply = self._call({"t": "lookup_revisions", "roots": part})
             found.update((str(root), str(revision)) for root, revision in reply["map"].items())

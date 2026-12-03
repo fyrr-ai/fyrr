@@ -367,12 +367,17 @@ class ContentBatcher:
         return encoded.rows.get_total_buffer_size() > self._max_bytes
 
     def fits(self, encoded: EncodedChange) -> bool:
-        """Whether the change can join the pending ones within the bytes: the
+        """Whether the change can join the pending ones: within the bytes, the
         sum of their weights, which bounds the joined batch, without the change
-        of the same root it would replace."""
-        if not self._pending:
-            return True
+        of the same root it would replace. A change that states the revision it
+        expects before it never replaces a pending change of its root, which may
+        be what makes that revision: the pending one goes first."""
         replaced = self._pending.get(encoded.change.root_id)
+        if replaced and encoded.change.expected_prior_revision is not None:
+            return False
+        if len(self._pending) - (1 if replaced else 0) == 0:
+            # Alone in its batch: its own row is the batch.
+            return True
         held = self._bytes - (replaced.weight if replaced else 0)
         return held + encoded.weight <= self._max_bytes
 
@@ -381,6 +386,8 @@ class ContentBatcher:
         if self.oversized(encoded):
             raise ContractViolation("a document change exceeds limits.max_bytes alone")
         replaced = self._pending.get(encoded.change.root_id)
+        if replaced and encoded.change.expected_prior_revision is not None:
+            raise ContractViolation("a conditional change cannot replace a pending one: take first")
         if replaced:
             self._bytes -= replaced.weight
         self._pending[encoded.change.root_id] = encoded
