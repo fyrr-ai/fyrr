@@ -137,9 +137,11 @@ impl Authenticator {
             (None, refresh)
         };
         let mut trust = self.trust.lock().await;
-        if trust
-            .attempted
-            .is_some_and(|at| at.within(JWKS_REFRESH_INTERVAL))
+        // A waiter that resumes late finds the keys a fetch it waited for stored.
+        if (stale && trust.fresh())
+            || trust
+                .attempted
+                .is_some_and(|at| at.within(JWKS_REFRESH_INTERVAL))
         {
             return;
         }
@@ -569,11 +571,10 @@ mod refresh_tests {
         soon(auth.authenticate(&good)).await.unwrap();
 
         age(&auth, JWKS_VALIDITY).await;
-        let waiters: Vec<_> = (0..MAX_REFRESH_WAITERS)
-            .map(|_| spawn(&auth, &good))
-            .collect();
+        // The documented number, not the constant: a change of it fails here.
+        let waiters: Vec<_> = (0..16).map(|_| spawn(&auth, &good)).collect();
         issuer.received(2).await;
-        waiting(&auth, MAX_REFRESH_WAITERS).await;
+        waiting(&auth, 16).await;
         assert_eq!(
             soon(auth.authenticate(&good)).await.err(),
             Some(AuthorizationUnavailable)
@@ -584,6 +585,7 @@ mod refresh_tests {
             joined(waiter).await.unwrap();
         }
         assert_eq!(issuer.requests(), 2);
+        assert_eq!(auth.waiters.available_permits(), MAX_REFRESH_WAITERS);
     }
 
     #[tokio::test]
@@ -606,6 +608,7 @@ mod refresh_tests {
         joined(waiter).await.unwrap();
         soon(auth.authenticate(&good)).await.unwrap();
         assert_eq!(issuer.requests(), 2);
+        assert_eq!(auth.waiters.available_permits(), MAX_REFRESH_WAITERS);
     }
 
     #[tokio::test]
@@ -621,6 +624,7 @@ mod refresh_tests {
         let first = spawn(&auth, &good);
         issuer.received(2).await;
         let waiter = spawn(&auth, &good);
+        waiting(&auth, 2).await;
         issuer.gate.add_permits(1);
         assert_eq!(joined(first).await.err(), Some(AuthorizationUnavailable));
         assert_eq!(joined(waiter).await.err(), Some(AuthorizationUnavailable));
