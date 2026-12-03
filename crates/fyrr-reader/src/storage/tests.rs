@@ -494,9 +494,10 @@ fn the_configuration_accepts_an_s3_prefix_both_parsers_read_alike() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A process that never calls `hold_stores`, such as the reader, which opens a
-/// namespace on one runtime and serves it on another, keeps no S3 store: each
-/// call builds its own, so no connection outlives the runtime that drives it.
+/// A call on a runtime other than the one `hold_stores` names keeps no S3
+/// store, as no call of the reader does, which opens a namespace on one
+/// runtime and serves it on another: each builds its own, so no connection
+/// outlives the runtime that drives it.
 #[tokio::test]
 async fn a_process_that_does_not_hold_stores_keeps_none() {
     let config = fyrr_core::config::parse(concat!(
@@ -516,4 +517,74 @@ async fn a_process_that_does_not_hold_stores_keeps_none() {
             .iter()
             .any(|(inputs, ..)| inputs.bucket == "unheld")
     );
+}
+
+fn s3_config(bucket: &str) -> Config {
+    fyrr_core::config::parse(&format!(
+        "[namespace]\nname='held'\n[storage]\nuri='s3://{bucket}'\n\
+         endpoint='http://127.0.0.1:9'\nallow_http=true\n\
+         [embedding]\nendpoint='https://embed.invalid'\n"
+    ))
+    .unwrap()
+    .config
+}
+
+fn held_buckets() -> Vec<String> {
+    STORES
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(inputs, ..)| inputs.bucket.clone())
+        .collect()
+}
+
+/// Stores are kept for the runtime that `hold_stores` names, and only for it.
+#[test]
+fn stores_are_held_only_on_the_runtime_that_holds_them() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    };
+    let (holding, other) = (runtime(), runtime());
+    hold_stores(holding.handle().id());
+    holding.block_on(async {
+        namespace_store(&s3_config("held-here")).unwrap();
+    });
+    other.block_on(async {
+        namespace_store(&s3_config("held-elsewhere")).unwrap();
+    });
+    let held = held_buckets();
+    assert!(held.contains(&"held-here".to_owned()), "{held:?}");
+    assert!(!held.contains(&"held-elsewhere".to_owned()), "{held:?}");
+}
+
+/// A held store older than its age limit is built again: a client takes the
+/// trusted certificates of when it was built.
+#[test]
+fn a_held_store_past_its_age_is_built_again() {
+    use object_store::client::{ClientOptions, HttpConnector, ReqwestConnector};
+    let inputs = || StoreInputs {
+        bucket: "aged".into(),
+        options: Default::default(),
+        env: Vec::new(),
+    };
+    let store = AmazonS3Builder::new()
+        .with_bucket_name("aged")
+        .build()
+        .unwrap();
+    let client = ReqwestConnector::default()
+        .connect(&ClientOptions::default())
+        .unwrap();
+    let built = std::time::Instant::now();
+    hold_store(inputs(), &store, &client, built).unwrap();
+    let young = built + STORE_MAX_AGE - std::time::Duration::from_secs(1);
+    assert!(held_store(&inputs(), young).unwrap().is_some());
+    assert!(
+        held_store(&inputs(), built + STORE_MAX_AGE)
+            .unwrap()
+            .is_none()
+    );
+    // The old store was let go: nothing is held until a new one is built.
+    assert!(held_store(&inputs(), built).unwrap().is_none());
 }

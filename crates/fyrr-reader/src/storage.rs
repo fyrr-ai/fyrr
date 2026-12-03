@@ -567,8 +567,11 @@ fn s3_namespace_store(
         options,
         env,
     };
-    let hold = HOLD_STORES.load(std::sync::atomic::Ordering::Relaxed);
-    if hold && let Some((store, client)) = held_store(&inputs)? {
+    let hold = HOLDING.get().is_some_and(|holding| {
+        tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
+    });
+    let now = std::time::Instant::now();
+    if hold && let Some((store, client)) = held_store(&inputs, now)? {
         return Ok((store, root, client));
     }
     let mut builder = AmazonS3Builder::from_env().with_bucket_name(&inputs.bucket);
@@ -594,7 +597,7 @@ fn s3_namespace_store(
         .client()
         .map_err(|_| StorageError::StorageConfigurationInvalid)?;
     if hold {
-        hold_store(inputs, &store, &client)?;
+        hold_store(inputs, &store, &client, now)?;
     }
     Ok((store, root, client))
 }
@@ -608,30 +611,39 @@ struct StoreInputs {
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
-/// The S3 stores this process built, least recently used first, once
-/// [`hold_stores`] was called; until then every call builds its own store.
+/// The S3 stores this process built on the runtime of [`hold_stores`], least
+/// recently used first, with when each was built; until it is called every
+/// call builds its own store.
 type HeldStore = (
     StoreInputs,
     object_store::aws::AmazonS3,
     object_store::client::HttpClient,
+    std::time::Instant,
 );
 static STORES: std::sync::Mutex<Vec<HeldStore>> = std::sync::Mutex::new(Vec::new());
 const STORES_MAX: usize = 8;
-static HOLD_STORES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long a held store serves. A client reads the trusted CA certificates
+/// when it is built, so a rotated bundle (a remounted secret, an updated
+/// `/etc/ssl/certs`) reaches the process within this time, without a restart.
+const STORE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+static HOLDING: std::sync::OnceLock<tokio::runtime::Id> = std::sync::OnceLock::new();
 
-/// Keeps each S3 store this process builds, with its connections and the
-/// credentials it fetched. Only a process that drives every request from one
-/// Tokio runtime may call it: a pooled connection is driven by the runtime of
-/// the request that opened it, and fails when that runtime ends. The writer
-/// has one runtime per process; the reader opens a namespace on its main
-/// runtime and serves it on the namespace's own (`serve/scheduler.rs`), so it
-/// never calls this.
-pub fn hold_stores() {
-    HOLD_STORES.store(true, std::sync::atomic::Ordering::Relaxed);
+/// Keeps each S3 store this process builds on `runtime`, with its connections
+/// and the credentials it fetched. A pooled connection is driven by the runtime
+/// of the request that opened it, and fails when that runtime ends, so a call
+/// on any other runtime builds its own store. Only a process that drives its
+/// requests from one runtime gains from it: the writer has one per process. The
+/// reader opens a namespace on its main runtime and serves it on the
+/// namespace's own (`serve/scheduler.rs`), so it never calls this.
+pub fn hold_stores(runtime: tokio::runtime::Id) {
+    let _ = HOLDING.set(runtime);
 }
 
+/// The store held for `inputs`, unless it is older than [`STORE_MAX_AGE`] at
+/// `now`: then it is let go and built again.
 fn held_store(
     inputs: &StoreInputs,
+    now: std::time::Instant,
 ) -> Result<
     Option<(
         object_store::aws::AmazonS3,
@@ -646,6 +658,9 @@ fn held_store(
         return Ok(None);
     };
     let entry = held.remove(at);
+    if now.saturating_duration_since(entry.3) >= STORE_MAX_AGE {
+        return Ok(None);
+    }
     let found = (entry.1.clone(), entry.2.clone());
     held.push(entry);
     Ok(Some(found))
@@ -655,15 +670,16 @@ fn hold_store(
     inputs: StoreInputs,
     store: &object_store::aws::AmazonS3,
     client: &object_store::client::HttpClient,
+    built: std::time::Instant,
 ) -> Result<(), StorageError> {
     let mut held = STORES
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
-    held.retain(|(built, ..)| *built != inputs);
+    held.retain(|(of, ..)| *of != inputs);
     if held.len() >= STORES_MAX {
         held.remove(0);
     }
-    held.push((inputs, store.clone(), client.clone()));
+    held.push((inputs, store.clone(), client.clone(), built));
     Ok(())
 }
 
