@@ -806,10 +806,15 @@ async fn incremental_read_only_namespace_refuses_syncs_and_commits_what_was_prep
     let (head, _) = publication(&worker).await;
     let loaded = fyrr_core::config::load(&worker).unwrap();
     let (store, namespace_root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let policy: fyrr_core::publication::PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &namespace_root, &head.policy)
-            .await
-            .unwrap();
+    let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
+        fyrr_reader::storage::artifact(
+            store.as_ref(),
+            &namespace_root,
+            &head.incarnation,
+            &head.policy,
+        )
+        .await
+        .unwrap();
     assert!(policy.read_only);
     assert_eq!(policy.schema_version.to_string(), "5.0");
 
@@ -3766,8 +3771,8 @@ async fn incremental_bounded_member_groups_reach_the_newest_snapshot_before_firs
             .await
             .unwrap()
             .unwrap();
-        let identity: fyrr_core::identity::IdentityArtifact =
-            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.identity)
+        let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
+            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.incarnation, &head.identity)
                 .await
                 .unwrap();
         let input = identity
@@ -4046,8 +4051,8 @@ async fn incremental_empty_content_and_permissions_keep_no_members_snapshot_back
             .await
             .unwrap()
             .unwrap();
-        let identity: fyrr_core::identity::IdentityArtifact =
-            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.identity)
+        let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
+            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.incarnation, &head.identity)
                 .await
                 .unwrap();
         served.push(
@@ -5406,8 +5411,8 @@ async fn assert_prefixes(config: &Path) {
         *open.entry((at.source_id, at.kind)).or_insert(0) += 1;
     }
     assert!(open.values().all(|count| *count <= 2), "{open:?}");
-    let policy: fyrr_core::publication::PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.policy)
+    let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
+        fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.incarnation, &head.policy)
             .await
             .unwrap();
     let cursors: Vec<_> = store
@@ -7466,8 +7471,8 @@ impl Run {
             .await
             .unwrap()
             .unwrap();
-        let identity: fyrr_core::identity::IdentityArtifact =
-            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.identity)
+        let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
+            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.incarnation, &head.identity)
                 .await
                 .unwrap();
         let input = identity

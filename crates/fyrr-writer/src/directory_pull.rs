@@ -18,8 +18,9 @@ pub(crate) async fn current(
     head: &fyrr_core::publication::ServingHead,
 ) -> Result<Option<DirectorySnapshot>> {
     let (store, root) = namespace_store(config)?;
-    let identity: IdentityArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.identity).await?;
+    let identity: std::sync::Arc<IdentityArtifact> =
+        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.incarnation, &head.identity)
+            .await?;
     let Some(input) = crate::membership::inputs(&identity)?
         .iter()
         .find(|i| i.kind == IdentityInputKind::Directory)

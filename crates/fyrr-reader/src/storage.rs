@@ -1013,11 +1013,29 @@ pub(crate) async fn read_through(
     Ok(dataset.with_object_store(store, Some(params)))
 }
 
-pub async fn artifact<T: fyrr_core::Contract>(
+/// The artifact `pointer` names, read and checked against its digest once: a
+/// pointer names one immutable object, so this process keeps the newest
+/// `ARTIFACT_GENERATIONS` of each kind of each namespace incarnation it read,
+/// and serves those again without a request. An artifact of another
+/// incarnation, object or digest is read anew.
+pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     store: &dyn object_store::ObjectStore,
     root: &Path,
+    incarnation: &str,
     pointer: &GenerationPointer,
-) -> Result<T, StorageError> {
+) -> Result<Arc<T>, StorageError> {
+    let key = ArtifactKey {
+        kind: std::any::TypeId::of::<T>(),
+        root: root.to_string(),
+        incarnation: incarnation.to_owned(),
+        object: pointer.object.clone(),
+        digest: pointer.digest.clone(),
+    };
+    if let Some(held) = held_artifact(&key)?
+        && let Ok(held) = held.downcast::<T>()
+    {
+        return Ok(held);
+    }
     let bytes = store
         .get(&object_store::path::Path::from(format!(
             "{root}/{}",
@@ -1031,7 +1049,67 @@ pub async fn artifact<T: fyrr_core::Contract>(
     if digest(&bytes) != pointer.digest {
         return Err(StorageError::AuthorizationUnavailable);
     }
-    parse_stored(&bytes, StorageError::AuthorizationUnavailable)
+    let parsed: Arc<T> = Arc::new(parse_stored(
+        &bytes,
+        StorageError::AuthorizationUnavailable,
+    )?);
+    hold_artifact(key, parsed.clone())?;
+    Ok(parsed)
+}
+
+#[derive(PartialEq)]
+struct ArtifactKey {
+    kind: std::any::TypeId,
+    root: String,
+    incarnation: String,
+    object: String,
+    digest: String,
+}
+type HeldArtifact = (ArtifactKey, Arc<dyn std::any::Any + Send + Sync>);
+/// Artifacts read, least recently used first.
+static ARTIFACTS: std::sync::Mutex<Vec<HeldArtifact>> = std::sync::Mutex::new(Vec::new());
+/// Generations kept of one kind of one namespace: the served one and the one
+/// before it. An identity artifact can be large.
+const ARTIFACT_GENERATIONS: usize = 2;
+/// Artifacts kept in all.
+const ARTIFACTS_MAX: usize = 256;
+
+fn held_artifact(
+    key: &ArtifactKey,
+) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, StorageError> {
+    let mut held = ARTIFACTS
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    let Some(at) = held.iter().position(|(of, _)| of == key) else {
+        return Ok(None);
+    };
+    let entry = held.remove(at);
+    let found = entry.1.clone();
+    held.push(entry);
+    Ok(Some(found))
+}
+
+fn hold_artifact(
+    key: ArtifactKey,
+    value: Arc<dyn std::any::Any + Send + Sync>,
+) -> Result<(), StorageError> {
+    let mut held = ARTIFACTS
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    held.retain(|(of, _)| *of != key);
+    let same = |of: &ArtifactKey| of.kind == key.kind && of.root == key.root;
+    while held.iter().filter(|(of, _)| same(of)).count() >= ARTIFACT_GENERATIONS {
+        let oldest = held
+            .iter()
+            .position(|(of, _)| same(of))
+            .unwrap_or_else(|| unreachable!("counted above"));
+        held.remove(oldest);
+    }
+    if held.len() >= ARTIFACTS_MAX {
+        held.remove(0);
+    }
+    held.push((key, value));
+    Ok(())
 }
 
 /// Parses a stored contract. One written by an earlier fyrr is refused with
@@ -1055,8 +1133,8 @@ pub async fn with_namespace_settings(config: &Config) -> Result<Option<Config>, 
         return Ok(Some(config.clone()));
     };
     let (store, root) = namespace_store(config)?;
-    let policy: fyrr_core::publication::PolicyArtifact =
-        artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy: Arc<fyrr_core::publication::PolicyArtifact> =
+        artifact(store.as_ref(), &root, &head.incarnation, &head.policy).await?;
     Ok(config.with_settings(&policy.settings))
 }
 

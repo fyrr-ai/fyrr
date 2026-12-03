@@ -152,9 +152,15 @@ impl ParkedEmbedding {
         let pin = reader.mirror_pin.clone();
         let head = reader.head.clone();
         let (store, root) = crate::storage::namespace_store(&config).unwrap();
-        let policy = crate::storage::artifact(store.as_ref(), &root, &head.policy)
-            .await
-            .unwrap();
+        let policy = (*crate::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
+            store.as_ref(),
+            &root,
+            &head.incarnation,
+            &head.policy,
+        )
+        .await
+        .unwrap())
+        .clone();
         let service = start(reader).await.unwrap();
         let baseline_memory = memory.available_permits();
         let wire = EmbeddingWire::open(service.clone()).await;
@@ -726,9 +732,15 @@ async fn publish_policy(
     use object_store::ObjectStoreExt;
 
     let (store, root) = crate::storage::namespace_store(config).unwrap();
-    let mut policy: PolicyArtifact = crate::storage::artifact(store.as_ref(), &root, &head.policy)
-        .await
-        .unwrap();
+    let mut policy: PolicyArtifact = (*crate::storage::artifact::<PolicyArtifact>(
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await
+    .unwrap())
+    .clone();
     policy.generation += 1;
     change(&mut policy);
     let bytes = fyrr_core::write_contract(&policy);

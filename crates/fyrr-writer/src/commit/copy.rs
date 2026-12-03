@@ -81,8 +81,13 @@ pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
     // retired or a directory published since must stay in force. The copy is
     // writable whether or not the source is frozen.
     let policy = rewritable_policy(source_store.as_ref(), &source_root, &head).await?;
-    let identity: IdentityArtifact =
-        fyrr_reader::storage::artifact(source_store.as_ref(), &source_root, &head.identity).await?;
+    let identity: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
+        source_store.as_ref(),
+        &source_root,
+        &head.incarnation,
+        &head.identity,
+    )
+    .await?;
     // The snapshots an identity is built from are sealed for the namespace's
     // storage and path, so the next generation of a copy could not read them.
     if !crate::membership::inputs(&identity)?.is_empty() {
@@ -163,7 +168,7 @@ pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
     let new_identity = IdentityArtifact {
         schema_version: IDENTITY_CONTRACT_VERSION,
         generation: 1,
-        ..identity
+        ..(*identity).clone()
     };
     let mut created = new_head(
         &destination,

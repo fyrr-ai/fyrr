@@ -279,7 +279,13 @@ pub(crate) async fn confirmed(
         Some(policy) => policy,
         None => {
             let (store, root) = namespace_store(config)?;
-            read = fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+            read = fyrr_reader::storage::artifact(
+                store.as_ref(),
+                &root,
+                &head.incarnation,
+                &head.policy,
+            )
+            .await?;
             &read
         }
     };
@@ -787,27 +793,29 @@ fn replaced(rejected: &ChainPosition, reads: &[&PreparedEnvelope]) -> bool {
 struct Held {
     namespace: (String, String),
     manifest: String,
+    served: Arc<ContentManifest>,
     taken: Arc<Taken>,
 }
 static TAKEN: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
 const TAKEN_MAX: usize = 16;
 
-/// What the served head took: its manifest tells it of every older one.
-pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
-    let Some(pointer) = &head.content else {
-        return Ok(Arc::new(Taken::of_head(head)));
-    };
+/// The manifest the head serves and what it took, read once per publication.
+async fn served(
+    config: &Config,
+    head: &ServingHead,
+    pointer: &ContentPointer,
+) -> Result<(Arc<ContentManifest>, Arc<Taken>)> {
     let namespace = (dataset_uri(config), head.incarnation.clone());
     let cache = || TAKEN.lock().map_err(|_| WriterError::RuntimeUnavailable);
     {
         let mut cache = cache()?;
         if let Some(at) = cache.iter().position(|held| held.namespace == namespace) {
             let held = cache.remove(at);
-            let taken = held.taken.clone();
-            let served = held.manifest == pointer.manifest;
+            let found = (held.served.clone(), held.taken.clone());
+            let current = held.manifest == pointer.manifest;
             cache.push(held);
-            if served {
-                return Ok(taken);
+            if current {
+                return Ok(found);
             }
         }
     }
@@ -815,6 +823,7 @@ pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
     let manifest =
         fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
     let taken = Arc::new(Taken::of(&manifest));
+    let manifest = Arc::new(manifest);
     let mut cache = cache()?;
     cache.retain(|held| held.namespace != namespace);
     if cache.len() >= TAKEN_MAX {
@@ -823,9 +832,18 @@ pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
     cache.push(Held {
         namespace,
         manifest: pointer.manifest.clone(),
+        served: manifest.clone(),
         taken: taken.clone(),
     });
-    Ok(taken)
+    Ok((manifest, taken))
+}
+
+/// What the served head took: its manifest tells it of every older one.
+pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
+    let Some(pointer) = &head.content else {
+        return Ok(Arc::new(Taken::of_head(head)));
+    };
+    Ok(served(config, head, pointer).await?.1)
 }
 
 /// A receipt is a projection of a published manifest, never a stored artifact.
@@ -934,8 +952,10 @@ pub async fn commit_until_stopped(
 /// when the configuration no longer matches the namespace that publication
 /// built.
 async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitReceipt, Due)> {
-    let (store, root) = namespace_store(config)?;
-    let manifest = publication::rewritable_manifest(store.as_ref(), &root, head).await?;
+    let manifest = match &head.content {
+        Some(pointer) => Some(served(config, head, pointer).await?.0),
+        None => None,
+    };
     let Some(manifest) = manifest else {
         let receipt = CommitReceipt {
             lance_version: 0,
@@ -944,11 +964,15 @@ async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitRe
         };
         return Ok((receipt, Due::default()));
     };
+    if manifest.chunk_profile != chunk_identity() {
+        return Err(WriterError::ChunkProfileMismatch);
+    }
+    crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
     let due = crate::maintenance::due(config, &manifest);
     let receipt = CommitReceipt {
         lance_version: manifest.lance_version,
-        publication_id: Some(manifest.publication_id),
-        envelope_ids: manifest.envelope_ids,
+        publication_id: Some(manifest.publication_id.clone()),
+        envelope_ids: manifest.envelope_ids.clone(),
     };
     Ok((receipt, due))
 }

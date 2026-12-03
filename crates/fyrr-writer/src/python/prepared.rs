@@ -47,12 +47,28 @@ pub(super) fn prepared_kind(
     credentials: &Credentials,
     rt: &Arc<tokio::runtime::Runtime>,
 ) -> Result<serde_json::Value> {
-    // The namespace's own settings, not this file's, define what is prepared.
-    let config = rt
-        .block_on(fyrr_reader::storage::with_namespace_settings(
-            &loaded.config,
-        ))?
-        .ok_or(WriterError::ConfigurationInvalid)?;
+    // One head and its policy give the namespace's own settings, not this
+    // file's, which define what is prepared, a retirement and the read-only
+    // switch.
+    let head = rt.block_on(fyrr_reader::storage::optional_head(&loaded.config))?;
+    let policy = match &head {
+        Some(head) => {
+            let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config)?;
+            Some(rt.block_on(fyrr_reader::storage::artifact::<
+                fyrr_core::publication::PolicyArtifact,
+            >(
+                store.as_ref(), &root, &head.incarnation, &head.policy
+            ))?)
+        }
+        None => None,
+    };
+    let config = match &policy {
+        Some(policy) => loaded
+            .config
+            .with_settings(&policy.settings)
+            .ok_or(WriterError::ConfigurationInvalid)?,
+        None => loaded.config.clone(),
+    };
     if config.namespace.settings.write_api.is_some() {
         return Err(WriterError::ApiNamespaceHasSources);
     }
@@ -64,16 +80,26 @@ pub(super) fn prepared_kind(
         .clone();
     // A retired source takes no cursor lease and prepares nothing;
     // the committer rejects what a worker that raced the retirement wrote.
-    if rt.block_on(crate::source::retired(&config, &source.id))? {
+    if policy
+        .as_ref()
+        .is_some_and(|policy| policy.retired_sources.contains_key(&source.id))
+    {
         return Err(WriterError::SourceRetired);
     }
     // A frozen namespace takes no content or listing: nothing is fetched or
     // embedded for it. Permissions and members pass. Each envelope is checked
     // again under the cursor lease, as it is written.
-    rt.block_on(crate::commit::ensure_writable(&config, kind))?;
+    if !kind.is_authorization() {
+        match &policy {
+            None => return Err(WriterError::NamespaceUnavailable),
+            Some(policy) if policy.read_only => return Err(WriterError::NamespaceReadOnly),
+            Some(_) => {}
+        }
+    }
     // A kind that is not due takes no lease and lists no envelopes: the head
     // and its cursor, which are read, show it. The lease decides the rest.
-    if due && let Some(next) = state::idle_until(&config, &source, kind, rt, cache)? {
+    if due && let Some(next) = state::idle_until(&config, &source, kind, head.as_ref(), rt, cache)?
+    {
         return Ok(scheduled(
             default_report(ReportDefaults::NotDue(kind)),
             Some(next),

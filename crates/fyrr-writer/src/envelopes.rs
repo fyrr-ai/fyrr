@@ -174,8 +174,9 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
             }
         }
     }
-    let policy: fyrr_core::publication::PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
+        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.incarnation, &head.policy)
+            .await?;
     // The chains the committer walks: the pending count follows them.
     let walked: BTreeSet<_> = unresolved
         .values()
@@ -241,8 +242,9 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     if !retired_configured.is_empty() {
         warnings.push("retired_source_configured");
     }
-    let identity: fyrr_core::identity::IdentityArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.identity).await?;
+    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
+        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.incarnation, &head.identity)
+            .await?;
     let directory = serde_json::json!({"provider":config.identity.directory.provider,"identity_generation":head.identity.generation,"principals":identity.principals.len(),"tokens":identity.tokens.len(),"sync_interval_ms":config.identity.directory.sync_interval.as_millis(),"encrypted_inputs":config.identity.encryption_key.is_some()});
     // The shape of the served version: the data files of its rows and the
     // segments of each index, which the cost of a read and of a commit follows.
@@ -365,8 +367,9 @@ pub(crate) async fn cleanup_held(
     let taken = crate::commit::taken(config, &head).await?;
     let (envelopes, unreadable) = crate::commit::read_envelopes(config, &paths).await?;
     let mut members = BTreeSet::new();
-    let policy: fyrr_core::publication::PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
+        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.incarnation, &head.policy)
+            .await?;
     // The chains are walked as the committer walks them: what is on
     // a chain stays, and so does what the committer waits on. An envelope that
     // is dead goes after `MAX_ENVELOPE_AGE`.

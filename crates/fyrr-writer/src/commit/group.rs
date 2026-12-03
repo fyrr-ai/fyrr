@@ -580,6 +580,23 @@ async fn accept_envelopes(
     Ok(rewinding)
 }
 
+/// The identity and policy, by namespace incarnation, from which this process
+/// last built an identity that changed nothing. With no envelope that adds an
+/// input, a build from the same pointers gives the same identity again.
+type Unchanged = ((String, String), GenerationPointer, GenerationPointer);
+static UNCHANGED: std::sync::Mutex<Vec<Unchanged>> = std::sync::Mutex::new(Vec::new());
+const UNCHANGED_MAX: usize = 16;
+
+/// Whether `envelopes` leave the inputs of the identity as they are: no members
+/// snapshot and no container grants.
+fn keeps_inputs(envelopes: &[PreparedEnvelope]) -> bool {
+    envelopes.iter().all(|envelope| match &envelope.payload {
+        EnvelopePayload::Members(_) => false,
+        EnvelopePayload::Permissions(p) => p.container_grants.is_empty(),
+        _ => true,
+    })
+}
+
 /// The identity the configuration and the inputs give, and whether the head
 /// must point at a new generation of it. `epoch` is that of the lease under which
 /// the objects of `envelopes` are written.
@@ -591,9 +608,22 @@ async fn next_identity(
     policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
     epoch: u64,
-) -> Result<(IdentityArtifact, bool)> {
-    let current_identity: IdentityArtifact =
-        fyrr_reader::storage::artifact(store, root, &head.identity).await?;
+) -> Result<(std::sync::Arc<IdentityArtifact>, bool)> {
+    let current_identity: std::sync::Arc<IdentityArtifact> =
+        fyrr_reader::storage::artifact(store, root, &head.incarnation, &head.identity).await?;
+    let built = (
+        (dataset_uri(config), head.incarnation.clone()),
+        head.identity.clone(),
+        head.policy.clone(),
+    );
+    let unchanged = || {
+        UNCHANGED
+            .lock()
+            .map_err(|_| WriterError::RuntimeUnavailable)
+    };
+    if keeps_inputs(envelopes) && unchanged()?.contains(&built) {
+        return Ok((current_identity, false));
+    }
     let identity_generation = head
         .identity
         .generation
@@ -616,7 +646,15 @@ async fn next_identity(
         next_identity.generation = head.identity.generation;
     }
     let pointer_changed = identity_changed || next_identity.inputs != current_identity.inputs;
-    Ok((next_identity, pointer_changed))
+    if !pointer_changed && keeps_inputs(envelopes) {
+        let mut unchanged = unchanged()?;
+        unchanged.retain(|held| held.0 != built.0);
+        if unchanged.len() >= UNCHANGED_MAX {
+            unchanged.remove(0);
+        }
+        unchanged.push(built);
+    }
+    Ok((std::sync::Arc::new(next_identity), pointer_changed))
 }
 
 async fn refresh_identity(
@@ -644,7 +682,7 @@ async fn refresh_identity(
             root,
             "identity",
             next_identity.generation,
-            &next_identity,
+            next_identity.as_ref(),
         )
         .await?;
     }

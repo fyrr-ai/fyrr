@@ -13,6 +13,7 @@ struct Publication {
     manifest: ContentManifest,
 }
 async fn publication() -> Publication {
+    static INCARNATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let store = Arc::new(object_store::memory::InMemory::new());
     let manifest_text =
         include_str!("../../../../../fixtures/contracts/content-manifest/manifest.json");
@@ -23,6 +24,11 @@ async fn publication() -> Publication {
         "../../../../../fixtures/contracts/serving-head/head.json"
     ))
     .unwrap();
+    // A namespace of its own: what another fixture read is never held for it.
+    head.incarnation = format!(
+        "fixture-{}",
+        INCARNATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
     head.policy.digest = digest(policy.as_bytes());
     head.identity.digest = digest(identity.as_bytes());
     let pointer = head.content.clone().unwrap();

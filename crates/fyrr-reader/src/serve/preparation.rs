@@ -148,8 +148,14 @@ pub(super) fn prepare_version(
                     && crate::storage::test_store::version_check()
                         == Some(crate::storage::test_store::VersionCheck::Held)
                 {
-                    let policy: fyrr_core::publication::PolicyArtifact =
-                        crate::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+                    let policy: Arc<fyrr_core::publication::PolicyArtifact> =
+                        crate::storage::artifact(
+                            store.as_ref(),
+                            &root,
+                            &head.incarnation,
+                            &head.policy,
+                        )
+                        .await?;
                     let horizon = config
                         .writer
                         .purge_window

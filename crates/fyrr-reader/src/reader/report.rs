@@ -26,11 +26,12 @@ impl PreparedReader {
                 let policy = artifact(
                     self.control_store.as_ref(),
                     &self.control_root,
+                    &current.incarnation,
                     &current.policy,
                 )
                 .await
                 .map_err(|_| StorageUnavailable)?;
-                *cached = Some((current.policy.clone(), Arc::new(policy)));
+                *cached = Some((current.policy.clone(), policy));
             }
             cached.as_ref().is_some_and(|(_, policy)| policy.read_only)
         };

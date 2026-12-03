@@ -608,3 +608,50 @@ fn an_api_key_is_hashed_in_the_namespace_it_acts_in() {
         elsewhere
     );
 }
+
+/// An artifact is read once per namespace incarnation, object and digest: the
+/// same names in a namespace deleted and created again are read anew.
+#[tokio::test]
+async fn an_artifact_is_held_for_its_incarnation_and_digest_only() {
+    use fyrr_core::publication::PolicyArtifact;
+    use object_store::ObjectStoreExt;
+    let store = object_store::memory::InMemory::new();
+    let root = Path::from("namespaces/held-artifact");
+    let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    let bytes = fyrr_core::write_contract(&policy);
+    let pointer = GenerationPointer {
+        generation: policy.generation,
+        object: format!("policy/{}-held.json", policy.generation),
+        digest: digest(&bytes),
+    };
+    let path = Path::from(format!("{root}/{}", pointer.object));
+    store.put(&path, bytes.into()).await.unwrap();
+    let first = artifact::<PolicyArtifact>(&store, &root, "first", &pointer)
+        .await
+        .unwrap();
+    store.delete(&path).await.unwrap();
+    // Held: no read of the object, which is gone.
+    let again = artifact::<PolicyArtifact>(&store, &root, "first", &pointer)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    // The same names, another incarnation: read, and gone.
+    assert_eq!(
+        artifact::<PolicyArtifact>(&store, &root, "second", &pointer)
+            .await
+            .unwrap_err(),
+        StorageError::StorageUnavailable
+    );
+    // Another digest of the same object is read too.
+    let mut other = pointer.clone();
+    other.digest = digest(b"another");
+    assert_eq!(
+        artifact::<PolicyArtifact>(&store, &root, "first", &other)
+            .await
+            .unwrap_err(),
+        StorageError::StorageUnavailable
+    );
+}

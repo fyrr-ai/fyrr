@@ -1486,6 +1486,7 @@ async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_publ
         fyrr_reader::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
             store.as_ref(),
             &namespace_root,
+            &head.incarnation,
             &head.policy,
         )
         .await
@@ -1594,7 +1595,7 @@ async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() 
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_answers_a_damaged_head_as_a_server_error_on_storage() {
-    let (config, _root, writer) = started("open = true").await;
+    let (config, root, mut writer) = started("open = true").await;
     let rows = json!({"upserts": [{"id": "a", "text": "a", "vector": vector(0, 1024)}]});
     let name = "dense-fixture";
     assert_eq!(writer.post(WRITE_KEY, name, &rows).await.0, 200);
@@ -1608,6 +1609,13 @@ async fn identity_write_api_answers_a_damaged_head_as_a_server_error_on_storage(
     for damaged in [&head, &policy] {
         let stored = std::fs::read(damaged).unwrap();
         std::fs::write(damaged, "{}").unwrap();
+        if damaged == &policy {
+            // A writer keeps the policy it read and checked by its digest: a
+            // process that has not read it yet finds it damaged.
+            let address = writer.base.trim_start_matches("http://").parse().unwrap();
+            drop(writer);
+            writer = Writer::start(&config, &root, address).await;
+        }
         let mut answers = vec![
             writer.post(WRITE_KEY, name, &rows).await,
             writer.post(WRITE_KEY, name, &schema).await,

@@ -26,7 +26,8 @@ pub async fn retired(config: &Config, source: &str) -> Result<bool> {
         return Ok(false);
     };
     let (store, root) = namespace_store(config)?;
-    let policy: PolicyArtifact = artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy: std::sync::Arc<PolicyArtifact> =
+        artifact(store.as_ref(), &root, &head.incarnation, &head.policy).await?;
     Ok(policy.retired_sources.contains_key(source))
 }
 

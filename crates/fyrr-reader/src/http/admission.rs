@@ -60,6 +60,7 @@ impl Admission {
     pub(super) async fn identity(
         &self,
         config: &Config,
+        incarnation: &str,
         pointer: &GenerationPointer,
         read: &mut bool,
     ) -> Result<Arc<IdentityArtifact>, ReaderError> {
@@ -75,13 +76,12 @@ impl Admission {
             return Ok(identity.clone());
         }
         *read = true;
-        let identity: IdentityArtifact =
-            crate::storage::artifact(self.store.as_ref(), &self.root, pointer).await?;
+        let identity: Arc<IdentityArtifact> =
+            crate::storage::artifact(self.store.as_ref(), &self.root, incarnation, pointer).await?;
         if identity.namespace != config.namespace.name || identity.generation != pointer.generation
         {
             return Err(AuthorizationUnavailable);
         }
-        let identity = Arc::new(identity);
         *cached = Some((pointer.clone(), identity.clone()));
         Ok(identity)
     }
@@ -173,7 +173,9 @@ impl Admission {
         if !live && subject.api_key.is_none() {
             return Err(AuthorizationUnavailable);
         }
-        let identity = self.identity(config, &head.identity, &mut read).await?;
+        let identity = self
+            .identity(config, &head.incarnation, &head.identity, &mut read)
+            .await?;
         let live = live && crate::storage::directory_published(config, &identity);
         let principal =
             identity
@@ -389,12 +391,22 @@ mod tests {
         );
         let before = test.mirror.totals().requests;
         let identity = shared
-            .identity(&test.config, &test.head.identity, &mut false)
+            .identity(
+                &test.config,
+                &test.head.incarnation,
+                &test.head.identity,
+                &mut false,
+            )
             .await
             .unwrap();
         let cached = test
             .admission
-            .identity(&test.config, &test.head.identity, &mut false)
+            .identity(
+                &test.config,
+                &test.head.incarnation,
+                &test.head.identity,
+                &mut false,
+            )
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&identity, &cached));

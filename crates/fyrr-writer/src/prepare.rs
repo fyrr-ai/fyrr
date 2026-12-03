@@ -1766,11 +1766,11 @@ mod tests {
         let pointer = put_generation(&store, &root, "policy", policy.generation, &policy)
             .await
             .unwrap();
-        let read: fyrr_core::publication::PolicyArtifact =
-            fyrr_reader::storage::artifact(&store, &root, &pointer)
+        let read: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
+            fyrr_reader::storage::artifact(&store, &root, "incarnation", &pointer)
                 .await
                 .unwrap();
-        assert_eq!(read, policy);
+        assert_eq!(*read, policy);
         store
             .put(
                 &Path::from(format!("{root}/{}", pointer.object)),
@@ -1780,7 +1780,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             fyrr_reader::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
-                &store, &root, &pointer
+                &store,
+                &root,
+                "another incarnation",
+                &pointer
             )
             .await
             .unwrap_err(),

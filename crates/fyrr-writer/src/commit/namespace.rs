@@ -72,7 +72,8 @@ async fn repeat_create(
     head: &ServingHead,
     settings: &NamespaceSettings,
 ) -> Result<()> {
-    let policy: PolicyArtifact = fyrr_reader::storage::artifact(store, root, &head.policy).await?;
+    let policy: std::sync::Arc<PolicyArtifact> =
+        fyrr_reader::storage::artifact(store, root, &head.incarnation, &head.policy).await?;
     if policy.settings == *settings {
         Ok(())
     } else {
@@ -245,8 +246,14 @@ pub(crate) async fn rewritable_policy(
     root: &Path,
     head: &ServingHead,
 ) -> Result<PolicyArtifact> {
-    let mut policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store, root, &head.policy).await?;
+    let mut policy: PolicyArtifact = (*fyrr_reader::storage::artifact::<PolicyArtifact>(
+        store,
+        root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?)
+        .clone();
     policy.schema_version = rewritten::<PolicyArtifact>(policy.schema_version)?;
     Ok(policy)
 }
@@ -314,8 +321,9 @@ pub(crate) async fn ensure_writable(config: &Config, kind: SyncKind) -> Result<(
     let head = fyrr_reader::storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
-    let policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy: std::sync::Arc<PolicyArtifact> =
+        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.incarnation, &head.policy)
+            .await?;
     if policy.read_only {
         return Err(WriterError::NamespaceReadOnly);
     }
