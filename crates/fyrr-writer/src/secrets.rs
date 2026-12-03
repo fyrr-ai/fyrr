@@ -253,7 +253,11 @@ pub type Credentials = Vec<(String, String)>;
 /// The stored credentials that `source` references, for its provider process's
 /// environment. Invoked only inside the already isolated worker, before any
 /// provider runs.
-pub fn worker_credentials(config: &Config, source: &str) -> Result<Credentials> {
+pub fn worker_credentials(
+    config: &Config,
+    source: &str,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<Credentials> {
     if config.writer.credentials.is_empty() {
         return Ok(Vec::new());
     }
@@ -272,7 +276,6 @@ pub fn worker_credentials(config: &Config, source: &str) -> Result<Credentials> 
     }
     let referenced: std::collections::BTreeSet<_> =
         found.into_iter().map(|(_, name)| name).collect();
-    let runtime = tokio::runtime::Runtime::new().map_err(|_| WriterError::CredentialUnavailable)?;
     let mut values = Vec::new();
     for env in config
         .writer

@@ -112,6 +112,7 @@ pub fn prepared_sync(
     full: bool,
     due: bool,
     credentials: &Credentials,
+    runtime: &std::sync::Arc<tokio::runtime::Runtime>,
 ) -> std::process::ExitCode {
     use fyrr_core::connector::SyncKind;
     let result = (|| -> Result<serde_json::Value> {
@@ -161,6 +162,7 @@ pub fn prepared_sync(
                 permission_stream,
                 &mut cache,
                 credentials,
+                runtime,
             ) {
                 Ok(value) => {
                     failed |= value.get("error").is_some();
