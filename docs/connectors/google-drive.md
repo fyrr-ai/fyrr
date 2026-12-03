@@ -118,7 +118,11 @@ exactly `scope.owners`.
   failing stalls its feed rather than being skipped. Other 403 and 404
   responses are authoritative.
 - Sheets are read up to 20 million cells per workbook. Export runs on a
-  pool of eight requests per page.
+  pool of eight requests per page. Access facts (each user's shared
+  drives, drive and group members, folder restrictions) are read one at a
+  time, in a fixed order, so a change made during a pass reaches the reads
+  after it. A user's sessions close when the last content or permission
+  feed read as that user ends, and when the full-ID listing's reads end.
 - The cursor is capped at 16 KiB; split sources with disjoint `owners`
   if their feed state exceeds that bound.
 - A suspended user's My Drive leaves the scope at the next listing; an

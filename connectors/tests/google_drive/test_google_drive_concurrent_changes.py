@@ -1,0 +1,166 @@
+"""Access facts that change while a pass reads them: each pass reads them in
+main's order and freshness, so a removal is not delayed, no member becomes a
+direct reader, a late refusal still fails the pass, and an acquisition
+bound stops a read where it is reached."""
+
+import threading
+
+import pytest
+from conftest import ALICE, BOB
+from fake_drive import FOLDER
+
+from fyrr_connectors.google_drive.client import ApiError
+
+
+def test_an_empty_domain_reconciles(drive, index):
+    drive.user(ALICE, suspended=True)
+    drive.user(BOB, suspended=True)
+    assert index.listing(permissions="sync", owners=[]) == []
+
+
+def test_a_folder_limited_after_the_scope_was_read_refuses_the_container(drive, index):
+    drive.drive("d", "Drive", [ALICE])
+    drive.join("d", type="user", emailAddress=BOB)
+    drive.put("top", drive="d", mime=FOLDER)
+    drive.put("box", drive="d", parent="top", mime=FOLDER)
+    drive.put("doc", b"Body", drive="d", parent="box")
+    scope = dict(owners=[ALICE], folders=["top"])
+    index.permissions(**scope)
+    drive.touch("doc")
+    drive.after(
+        lambda path, _: path.endswith("/files/doc/permissions"),
+        lambda: drive.touch("box", limited=True),
+    )
+    docs, _ = index.permissions(**scope)
+    assert list(docs["doc"].containers) == []
+
+
+def test_a_member_who_joins_after_a_refresh_is_no_direct_reader(drive, index):
+    drive.page_size = 1
+    drive.drive("d", "Drive", [ALICE])
+    drive.join("d", type="user", emailAddress=BOB)
+    drive.put("box", drive="d", mime=FOLDER)
+    drive.touch("box", limited=True)
+    drive.put("restricted", b"Restricted", drive="d", parent="box")
+    drive.put("open", b"Open", drive="d")
+    scope = dict(owners=[ALICE])
+    index.permissions(**scope)
+    drive.touch("restricted")
+    drive.touch("open")
+    real = drive.handle
+    switched = False
+
+    def handle(subject, path, params):
+        nonlocal switched
+        if not switched and path.endswith("/files/open/permissions"):
+            drive.leave("d", f"p-{BOB}")
+            drive.join("d", type="user", emailAddress="carol@example.com")
+            switched = True
+        return real(subject, path, params)
+
+    drive.handle = handle
+    docs, _ = index.permissions(**scope)
+    assert "usr:carol@example.com" not in docs["open"].readers
+
+
+def _delay_first_until_second(drive, first, second, revoke):
+    """Hold the read of `first` until `second` was read (or briefly), then
+    revoke: in main's order the revoke reaches the later read."""
+    second_read = threading.Event()
+    real = drive.handle
+
+    def handle(subject, path, params):
+        if path.endswith(first):
+            second_read.wait(0.7)
+            revoke()
+        result = real(subject, path, params)
+        if path.endswith(second):
+            second_read.set()
+        return result
+
+    drive.handle = handle
+
+
+def test_a_drive_member_removed_during_the_read_is_gone_from_its_grant(drive, index):
+    drive.drive("a", "A", [ALICE])
+    drive.drive("b", "B", [ALICE])
+    drive.join("b", type="user", emailAddress=BOB)
+    index.permissions()
+    _delay_first_until_second(
+        drive, "/files/a/permissions", "/files/b/permissions", lambda: drive.leave("b", f"p-{BOB}")
+    )
+    _, grants = index.permissions()
+    assert "b" in grants and f"usr:{BOB}" not in grants["b"].readers
+
+
+def test_a_group_member_removed_during_the_read_is_gone_from_the_group(drive, index):
+    drive.group("a@example.com", (ALICE, "USER"))
+    drive.group("b@example.com", (BOB, "USER"))
+    _delay_first_until_second(
+        drive,
+        "/groups/a@example.com/members",
+        "/groups/b@example.com/members",
+        lambda: drive.group("b@example.com"),
+    )
+    groups = {g.id: g for batch in index.run("members", "sync") for g in batch.groups}
+    assert f"usr:{BOB}" not in groups["b@example.com"].members
+
+
+def test_a_revocation_while_drives_are_discovered_is_not_skipped(drive, index):
+    carol, other = "carol@example.com", "other@example.com"
+    drive.user(carol)
+    drive.drive("d", "Drive", [carol])
+    drive.put("doc", b"Body", drive="d")
+    drive.share("doc", type="user", emailAddress=other)
+    scope = dict(owners=[], shared_drives=["d"], my_drive=False)
+    first, _ = index.permissions(**scope)
+    assert f"usr:{other}" in first["doc"].readers
+    drive.leave("d", f"p-{carol}")
+    drive.unshare("doc", f"p-{other}")
+    bob_read = threading.Event()
+    real = drive.handle
+
+    def handle(subject, path, params):
+        if subject == ALICE and path.endswith("/drives"):
+            bob_read.wait(0.7)
+            drive.join("d", role="organizer", type="user", emailAddress=BOB)
+        result = real(subject, path, params)
+        if subject == BOB and path.endswith("/drives"):
+            bob_read.set()
+        return result
+
+    drive.handle = handle
+    docs, _ = index.permissions(**scope)
+    assert "doc" in docs and f"usr:{other}" not in docs["doc"].readers
+
+
+def test_a_large_group_stops_at_the_acquisition_bound(drive, index, monkeypatch):
+    from fyrr_connectors.google_drive import bounds
+
+    monkeypatch.setattr(bounds, "MAX_EDGES", 2)
+    drive.page_size = 1
+    drive.group("g@example.com", *((f"u{i}@example.com", "USER") for i in range(10)))
+    with pytest.raises(ValueError, match="google_drive_aggregate_limit"):
+        list(index.run("members", "sync"))
+    assert sum(path.endswith("/members") for _, path, _ in drive.requests) == 3
+
+
+def test_a_later_users_refused_drive_list_fails_named_drive_discovery(drive, index):
+    owners = [f"u{i}@example.com" for i in range(9)]
+    for owner in owners:
+        drive.user(owner)
+    drive.drive("d", "Drive", owners[:1])
+    drive.put("doc", b"Body", drive="d")
+    scope = dict(owners=owners, shared_drives=["d"], my_drive=False)
+    index.permissions(**scope)
+    drive.share("doc", type="user", emailAddress=BOB)
+    real = drive.handle
+
+    def handle(subject, path, params):
+        if subject == owners[-1] and path.endswith("/drives"):
+            return 403, {"error": {"errors": [{"reason": "forbidden"}]}}, None
+        return real(subject, path, params)
+
+    drive.handle = handle
+    with pytest.raises(ApiError):
+        index.permissions(**scope)

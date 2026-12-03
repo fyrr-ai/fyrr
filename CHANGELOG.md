@@ -9,6 +9,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Google Drive builds its service-account credentials once per API and derives them per
+  user. A user's sessions close after the last content or permission feed read as that
+  user, and the full-ID listing's once all its reads end; no run asks for more tokens
+  than before. Access facts and the listing are read as before
+  ([#765](https://github.com/fyrr-ai/fyrr/issues/765)).
+
 - A Jira run reads each project, the application-role list, each group named by a holder or
   comment and each project's role catalog once, and once more before it hands anything over;
   one that moved fails the run. A content sync packs its changes with the SDK's

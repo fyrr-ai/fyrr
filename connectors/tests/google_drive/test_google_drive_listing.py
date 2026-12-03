@@ -3,7 +3,7 @@ the whole time must be listed, whichever feed it is in when that feed is read.""
 
 import pytest
 from conftest import ALICE, BOB, Index
-from fake_drive import FakeDrive
+from fake_drive import FOLDER, FakeDrive
 
 from fyrr_connectors.google_drive.client import ApiError
 
@@ -51,3 +51,89 @@ def test_an_invalid_token_during_listing_catch_up_never_completes(
         assert error.status == 400
     assert not any(part.last and part.complete for part in parts)
     assert "/drive/v3/changes" in drive.paths()
+
+
+OTHER = "external@elsewhere.example"
+SHARED = {"owners": [ALICE], "shared_with_me": True}
+BOTH = {"owners": [ALICE, BOB], "shared_with_me": True}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda drive: drive.unshare("doc-249", f"p-{ALICE}"),
+        lambda drive: drive.touch("doc-249", trashed=True),
+    ],
+    ids=["access-removed", "trashed"],
+)
+def test_a_file_lost_after_the_first_list_page_is_not_listed(
+    drive: FakeDrive, index: Index, change
+):
+    """250 files of another owner are shared with Alice. Right after the
+    first list page she loses the last one, which a later page would list."""
+    drive.page_size = 1000
+    for number in range(250):
+        drive.put(f"doc-{number:03}", b"Shared.", owner=OTHER, shared_with=(ALICE,))
+    drive.after(lambda path, _params: path.endswith("/files"), lambda: change(drive))
+    listed = index.listing(**SHARED)
+    assert len(listed) == 249 and "doc-249" not in listed
+
+
+@pytest.mark.parametrize("position", [0, 249])
+def test_a_file_seen_through_a_revoked_folder_leaves_by_the_next_listing(
+    drive: FakeDrive, index: Index, position: int
+) -> None:
+    """Alice sees `child` only through a shared folder, which is unshared
+    right after the first list page. Drive reports only the folder's change:
+    a file listed before it stays one listing longer, one listed after it is
+    left out at once."""
+    drive.page_size = 1000
+    drive.put("folder", owner=OTHER, mime=FOLDER, shared_with=(ALICE,))
+    for number in range(250):
+        if number == position:
+            drive.put("child", b"Inherited.", owner=OTHER, parent="folder")
+        else:
+            drive.put(f"d-{number:03}", owner=ALICE)
+    assert "child" in index.sync(**SHARED)
+    drive.after(
+        lambda path, _params: path.endswith("/files"),
+        lambda: drive.unshare("folder", f"p-{ALICE}"),
+    )
+    first = index.listing(**SHARED)
+    assert ("child" in first) == (position == 0)
+    assert "child" not in index.listing(**SHARED)
+
+
+@pytest.mark.parametrize("handoff", ["owner", "share", "shared-drive"])
+def test_a_file_handed_to_alice_after_her_changes_were_read_stays_listed(
+    drive: FakeDrive, index: Index, handoff: str
+) -> None:
+    if handoff == "owner":
+        drive.put("doc", b"Body.", owner=BOB)
+
+        def move() -> None:
+            drive.move("doc", owner=ALICE)
+    elif handoff == "share":
+        drive.put("doc", b"Body.", owner=OTHER, shared_with=(BOB,))
+
+        def move() -> None:
+            drive.share("doc", type="user", emailAddress=ALICE)
+            drive.unshare("doc", f"p-{BOB}")
+    else:
+        drive.drive("drive", "Team", [ALICE])
+        drive.put("doc", b"Body.", drive="drive")
+
+        def move() -> None:
+            drive.move("doc", owner=ALICE, drive=None, parent=f"root-{ALICE}")
+
+    assert "doc" in index.sync(**BOTH)
+    drive.after(
+        lambda path, params: (
+            path.endswith("/changes")
+            and drive.requests[-1][0] == ALICE
+            and not params.get("driveId")
+        ),
+        move,
+    )
+    assert index.listing(**BOTH) == ["doc"]
+    assert index.listing(**BOTH) == ["doc"]

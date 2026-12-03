@@ -72,7 +72,9 @@ def test_a_user_who_cannot_sign_in_fails_the_sync(server: FakeServer, index: Ind
 
 
 def test_a_call_without_its_scope_or_token_is_refused(server: FakeServer) -> None:
-    session = client.authorized_session(json.loads(server.service_account), ADMIN, client.DRIVE)
+    session = client.authorized_session(
+        client.Credentials(json.loads(server.service_account)), ADMIN, client.DRIVE
+    )
     users = f"{server.endpoint}/admin/directory/v1/users"
     assert session.get(users, timeout=10).json()["error"]["errors"][0]["reason"] == (
         "insufficientPermissions"
