@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """The full-tier `scripts/ci` rows a change's paths select.
 
-Reads changed paths, one per line (`git diff --name-only` output), and prints
-the step name of each selected row, one per line, for `scripts/ci --step=...`.
+Reads changed paths, one per line (`git diff --name-only` output), or with
+`-z` separated by NUL (`git diff --name-only -z`, which leaves paths that are
+not ASCII unquoted), and prints the step name of each selected row, one per
+line, for `scripts/ci --step=...`.
 A path that no pattern names selects nothing, so a change to the docs or the
 connectors selects no row.
 
 The map is short on purpose: it names the code whose breakage only full-tier
 rows have caught. The test modules each of those rows runs cases from, as
 `scripts/ci-cases.json` names them (`dense_path::<module>::`), select that row
-too. A row it selects runs whole, quick cases included. Patterns use
-`fnmatch`, where `*` also matches `/`.
+too, and the shared harness `crates/fyrr/tests/dense_path.rs` selects every
+row that runs cases from it. A row it selects runs whole, quick cases
+included. Patterns use `fnmatch`, where `*` also matches `/`.
 """
 
 import fnmatch
@@ -24,6 +27,7 @@ IDENTITY = ("local: identity",)
 MAINTENANCE = ("local: maintenance",)
 INCREMENTAL = ("local: incremental",)
 TESTS = "crates/fyrr/tests/dense_path/"
+HARNESS = "crates/fyrr/tests/dense_path.rs"
 
 SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/*", READER),
@@ -44,7 +48,8 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 def test_modules(manifest: dict, titles: set[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """For each row titled in `titles`, its test modules under `TESTS`: those
-    its owned prefixes and listed cases name."""
+    its owned prefixes and listed cases name; and the harness that holds
+    those modules, for every such row."""
     rows: dict[str, list[str]] = {}
     for spec in manifest.values():
         if spec.get("title") not in titles:
@@ -52,7 +57,8 @@ def test_modules(manifest: dict, titles: set[str]) -> tuple[tuple[str, tuple[str
         keys = [*spec.get("owns", {}), *spec.get("cases", {})]
         for module in sorted({m for key in keys for m in re.findall(r"dense_path::(\w+)::", key)}):
             rows.setdefault(module, []).append(spec["title"])
-    return tuple(
+    harness = tuple(dict.fromkeys(row for module in sorted(rows) for row in rows[module]))
+    return (HARNESS, harness), *(
         (TESTS + module + suffix, tuple(rows[module]))
         for module in sorted(rows)
         for suffix in (".rs", "/*")
@@ -76,9 +82,16 @@ def select(paths: list[str]) -> list[str]:
     return sorted(chosen, key=order.index)
 
 
+def read(data: bytes, nul: bool) -> list[str]:
+    """The paths in `data`: separated by NUL with `nul`, else one per line."""
+    parts = data.split(b"\0") if nul else data.splitlines()
+    return [part.decode("utf-8", "surrogateescape").strip() for part in parts if part.strip()]
+
+
 def main() -> None:
-    paths = [line.strip() for line in sys.stdin if line.strip()]
-    for row in select(paths):
+    if sys.argv[1:] not in ([], ["-z"]):
+        sys.exit("usage: scripts/ci-rows-for-paths [-z] < paths")
+    for row in select(read(sys.stdin.buffer.read(), sys.argv[1:] == ["-z"])):
         print(row)
 
 

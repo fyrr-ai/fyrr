@@ -44,6 +44,16 @@ loader.exec_module(rows)
         ),
         (["crates/fyrr/tests/dense_path/incremental/chunks.rs"], ["local: incremental"]),
         (["crates/fyrr/tests/dense_path/jira.rs"], []),
+        (
+            ["crates/fyrr/tests/dense_path.rs"],
+            [
+                "local: retrieval-publication",
+                "local: tools",
+                "local: identity",
+                "local: maintenance",
+                "local: incremental",
+            ],
+        ),
         (["docs/connectors/jira.md", "CHANGELOG.md", "site/index.html"], []),
         (["connectors/src/fyrr_connectors/jira/connector.py"], []),
         (["crates/fyrr-writer/src/sync.rs", "crates/fyrr-core/src/config.rs"], []),
@@ -61,6 +71,7 @@ loader.exec_module(rows)
         "embedding-tests",
         "incremental-tests",
         "unmapped-tests",
+        "harness",
         "docs",
         "connector",
         "other",
@@ -88,3 +99,15 @@ def test_the_script_reads_paths_and_prints_one_row_per_line():
         text=True,
     )
     assert answer.stdout == "local: incremental\n"
+
+
+def test_paths_separated_by_nul_may_hold_any_character():
+    """`git diff --name-only` quotes a path that is not ASCII; with `-z` it
+    does not, and the path selects its rows."""
+    answer = subprocess.run(
+        [str(SCRIPT), "-z"],
+        input="docs/a b.md\0crates/fyrr-reader/src/reader/žluťoučký.rs\0".encode(),
+        check=True,
+        capture_output=True,
+    )
+    assert answer.stdout.decode() == "local: retrieval-publication\nlocal: tools\n"
