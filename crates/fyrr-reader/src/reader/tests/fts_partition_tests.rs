@@ -654,7 +654,32 @@ async fn a_grant_of_every_document_finds_without_checks_what_its_checks_found() 
     assert_eq!(dataset.count_rows(None).await.unwrap(), 63);
     assert_eq!(super::authorization::content_rows(&dataset).await, Some(62));
 
-    let documents = mask((1..words.len()).chain([words.len() + 1, words.len() + 2]));
+    use arrow_array::cast::AsArray;
+    use futures::TryStreamExt;
+    // The grant of every document as `rebuild_admission` builds it: the row ids
+    // of the live rows that are no state marker.
+    let mut scan = dataset.scan();
+    scan.project(&[] as &[&str]).unwrap();
+    scan.filter(&format!(
+        "NOT starts_with(source_id, '{}')",
+        fyrr_core::connector::STATE_SOURCE_PREFIX
+    ))
+    .unwrap()
+    .with_row_id();
+    let mut rows = RowAddrTreeMap::new();
+    let mut admitted = 0u64;
+    let mut stream = scan.try_into_stream().await.unwrap();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        let ids = batch["_rowid"].as_primitive::<arrow_array::types::UInt64Type>();
+        for id in ids.values() {
+            admitted += u64::from(rows.insert(*id));
+        }
+    }
+    assert_eq!(
+        Some(admitted),
+        super::authorization::content_rows(&dataset).await
+    );
+    let documents = RowAddrMask::from_allowed(rows);
     let narrowed = mask(1..10);
     for eligible in [&documents, &narrowed] {
         let (checked, checks) = fuzzy_hits(&dataset, eligible, Some(&documents), "zebra").await;
@@ -701,6 +726,11 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
     )
     .unwrap();
     args.members.query_fuzziness = Some(Fuzziness::Edits(1));
+    // The lexical score tells a hit of the text lane from one of the vector lane.
+    args.members.fields = Some(fyrr_core::mcp::ReturnFields {
+        scores: true,
+        ..Default::default()
+    });
     for (key, every) in [
         ("FYRR_TEST_FUZZY_FULL", true),
         ("FYRR_TEST_FUZZY_PARTIAL", false),
@@ -719,6 +749,7 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         } else {
             assert!(checks > 0, "{key}: {roots:?}");
             assert_eq!(roots, ["zezra"], "{key}");
+            assert!(output.hits[0].lexical_score.is_some(), "{key}: text lane");
         }
     }
 }
