@@ -640,11 +640,24 @@ pub async fn reconcile(
     // The documents delivered since the read, by the digest of their ID, as
     // a quarantined one is: a root named like another's digest spares only itself.
     let mut delivered = BTreeSet::new();
+    // The waiting deletes with an order, which spare only a document stored with one.
+    let mut ordered = BTreeSet::new();
     for item in waiting {
         if item.source_id == envelope.source_id
             && let EnvelopePayload::Content(p) = item.payload
         {
-            delivered.extend(p.documents.iter().map(|d| digest(d.root_id.as_bytes())));
+            // An ordered delete of a document stored with an order is no delivery:
+            // apply skips a stale one without a word. Any other delete states the
+            // revision it deletes, so the listing must leave the document to it,
+            // or it is refused.
+            for document in &p.documents {
+                let root = digest(document.root_id.as_bytes());
+                if document.intent == DocumentIntent::Delete && document.revision_order.is_some() {
+                    ordered.insert(root);
+                } else {
+                    delivered.insert(root);
+                }
+            }
             delivered.extend(p.quarantined.into_iter().map(|q| q.root_digest));
         }
     }
@@ -693,6 +706,11 @@ pub async fn reconcile(
                 continue;
             }
             let mut current = state(&batch, row)?;
+            // Apply compares orders only when the stored document has one; without it
+            // the delete states its revision, like an unordered one.
+            if current.revision_order.is_none() && ordered.contains(&digest(root.as_bytes())) {
+                continue;
+            }
             if !current.deleted
                 && (current.content_purged
                     || strings(&batch, "source_id")?.value(row) == envelope.source_id)
