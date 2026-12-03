@@ -342,7 +342,8 @@ example_provider() {
 # The example wheel, built outside the workspace, installed into its own
 # directory and used by the already-built full binary: provider listed and
 # the Markdown source synced (dry run), then 257 files with `batch_size = 1000`
-# and a listing of 16,385 files, which must fit the writer's 256 rows a batch.
+# and a listing of 16,385 files, which must fit the writer's 256 rows a batch,
+# and a file whose row alone is over a batch before one that fits: both sync.
 example_wheels() {
   local wheels="$ROOT/target/example-wheels" site="$ROOT/target/example-site" config output spec kind count expected
   rm -rf "$wheels" "$site"
@@ -376,6 +377,10 @@ for count in (257, 16_385):
         path = site / f"docs-{count}" / f"d{index // 1000:02}" / f"doc-{index:05}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"# {index}\n\nbody {index}\n")
+rich = site / "docs-rich"
+rich.mkdir()
+(rich / "a-rich.md").write_text("".join(f"## Heading {i}\n\nline {i}\n\n" for i in range(5000)))
+(rich / "b-after.md").write_text("# After\n\nhealthy text\n")
 PY
   for spec in content:257:upserts=257 reconcile:16385:root_ids=16385; do
     IFS=: read -r kind count expected <<<"$spec"
@@ -386,6 +391,15 @@ PY
     grep -q "$expected" <<<"$output" &&
       grep -q 'dry run: 1 source(s) passed, 0 failed' <<<"$output" || return 1
   done
+  # 138 KB of text, under the writer's text limit, in a row over the 200 KiB
+  # batch: quarantined, and the file after it still syncs.
+  sed -e "s|^root = .*|root = \"$site/docs-rich\"|" \
+    -e 's|^\[\[sources\]\]|[writer]\ndocument_max_bytes = "192KiB"\n[writer.commit]\ngroup_max_bytes = "200KiB"\n&|' \
+    "$config" >"$site/fyrr-rich.toml"
+  output="$(run_fyrr --config "$site/fyrr-rich.toml" writer sync --dry-run --kind content)"
+  printf '%s\n' "$output"
+  grep -q 'upserts=2' <<<"$output" &&
+    grep -q 'dry run: 1 source(s) passed, 0 failed' <<<"$output"
 }
 
 # A check this run did not perform: listed as n/e (not evaluated), never as

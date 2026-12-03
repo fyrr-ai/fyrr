@@ -216,6 +216,66 @@ def test_content_batches_stay_within_the_byte_limit(tmp_path: Path) -> None:
     assert _roots(result) == names
 
 
+def test_a_document_over_a_batch_alone_is_quarantined(tmp_path: Path) -> None:
+    # Many short sections: the file is under a batch's bytes, its row is over them.
+    rich = "".join(f"## Heading {index}\n\nline {index}\n\n" for index in range(500))
+    limits = Limits(max_rows=256, max_bytes=16 << 10, document_max_bytes=8 << 20)
+    assert len(rich.encode()) < limits.max_bytes
+    _files(tmp_path, ["before.md", "rich.md", "after.md"])
+    rich_file = tmp_path / "rich.md"
+    stamp = rich_file.stat().st_mtime_ns
+    rich_file.write_text(rich, encoding="utf-8")
+    os.utime(rich_file, ns=(stamp, stamp))
+    scope = {"root": str(tmp_path)}
+    result = testkit.run_sync("markdown-dir", "content", scope=scope, limits=limits)
+    # The test kit checks every batch against `limits`. The others keep their text
+    # and their order; the cursor ends after the last.
+    assert _changes(result) == [
+        ("upsert", "before.md", ["body 0"]),
+        ("upsert", "rich.md", ["\0"]),
+        ("upsert", "after.md", ["body 2"]),
+    ]
+    end = result.documents[-1]["cursor"]["end"]
+    assert end == "1759225002000000000:after.md"
+
+    # A smaller edit sends the document again, with its text.
+    rich_file.write_text("## Heading\n\nline\n", encoding="utf-8")
+    os.utime(rich_file, (1_759_226_000, 1_759_226_000))
+    edited = testkit.run_sync("markdown-dir", "content", scope=scope, cursor=end, limits=limits)
+    assert _changes(edited) == [("upsert", "rich.md", ["line"])]
+
+
+def test_a_quarantined_document_and_its_neighbor_are_weighed_as_one_batch(
+    tmp_path: Path,
+) -> None:
+    # The marker's one section has no location and every section of the neighbor
+    # has one: a batch of both needs validity bitmaps that neither row has alone.
+    def headings(count: int) -> str:
+        return "".join(f"## Heading {index}\n\nline {index}\n\n" for index in range(count))
+
+    _files(tmp_path, ["a-rich.md", "b-neighbor.md", "c-after.md"])
+    for name, count in (("a-rich.md", 20_000), ("b-neighbor.md", 3_000)):
+        path = tmp_path / name
+        stamp = path.stat().st_mtime_ns
+        path.write_text(headings(count), encoding="utf-8")
+        os.utime(path, ns=(stamp, stamp))
+    scope = {"root": str(tmp_path)}
+    alone = testkit.run_sync(
+        "markdown-dir",
+        "content",
+        scope=scope,
+        settings={"batch_size": 1},
+        limits=Limits(max_rows=256, max_bytes=400 << 10, document_max_bytes=8 << 20),
+    )
+    assert _changes(alone)[0] == ("upsert", "a-rich.md", ["\0"])
+    marker, neighbor, _ = (batch.get_total_buffer_size() for batch in alone.record_batches)
+    # At a limit of exactly their two rows the test kit, which checks every batch
+    # against `limits`, sees whether they were joined.
+    limits = Limits(max_rows=256, max_bytes=marker + neighbor, document_max_bytes=8 << 20)
+    result = testkit.run_sync("markdown-dir", "content", scope=scope, limits=limits)
+    assert [root for _, root, _ in _changes(result)] == ["a-rich.md", "b-neighbor.md", "c-after.md"]
+
+
 def _parts(result: testkit.SyncResult) -> list[dict]:
     return [doc["body"] for doc in result.documents]
 
