@@ -310,16 +310,20 @@ A provider must use them:
 
 Each read is a function the helper calls again, so bind its arguments with
 `functools.partial` (a `lambda` in a loop sees the loop's last value). What
-is compared is copied when it is read: a source that refills one buffer, or
-a caller that changes a returned value, makes no false agreement or change.
+is compared is deep-copied when it is read: a source that refills one buffer,
+or a caller that changes a returned value, makes no false agreement or
+change. It must equal its copy: pass `compare=frozenset` for a dict's key
+view, which cannot be copied, and `compare=id` for a sentinel object that
+persists, which never equals a copy.
 
 Either helper raises `ValueError` with the code the provider names. That
-fails the batch about to be handed over, and the run keeps the cursor of the
-last batch handed over before it; earlier batches may already be durable, so
-confirm before every batch, not once at the end. `held()` answers the same
+fails the batch about to be handed over, and a retry starts from the last
+durable cursor; earlier batches may already be durable, so confirm before
+every batch, not once at the end. `held()` answers the same
 question as `confirm()` without raising, and is False only when a fact reads
-differently; an error from a read propagates from both. A fact that differed
-stays different: call `forget()` before running a pass again. The GitHub
+differently; an error from a read propagates from both, unchanged. Each
+fact's baseline is its first read and remains until `forget()` (reads A, B,
+A answer False and then True): call `forget()` before running a pass again. The GitHub
 provider reads its collaborator lists with `consistent_read`; the Jira
 provider keeps its projects and its group, role and application-role
 catalogs in `ConfirmedFacts`.

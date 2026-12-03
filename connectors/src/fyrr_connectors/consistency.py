@@ -13,7 +13,10 @@ Both raise `ValueError` with the code the connector names, as every
 connector failure does: the batch about to be handed over is not, while
 batches handed over before it may already be durable. What is compared is
 copied when it is read, so a source that refills one buffer, or a caller
-that changes a returned value, neither makes two reads agree nor differ.
+that changes a returned value, neither makes two reads agree nor differ. It
+must stay equal to its copy: pass `compare=frozenset` for a dict's key view
+(which cannot be copied) and `compare=id` for a sentinel object that persists
+(which never equals a copy).
 See docs/connectors/authoring.md#consistent-reads.
 """
 
@@ -39,7 +42,9 @@ def consistent_read(
     """The result of `read`, which reads a listing to its end, once two
     consecutive reads agree on `compare(result)` (the result itself when
     `compare` is None). Raises `ValueError(error)` when none of `attempts`
-    reads agrees with the one before it. Errors from `read` propagate."""
+    reads agrees with the one before it. Errors from `read` propagate. What
+    is compared is deep-copied and must equal its copy: `compare=frozenset`
+    for a key view, `compare=id` for a sentinel object that persists."""
     if attempts < 2:
         raise ValueError("consistent_read needs at least two reads")
     key = compare or (lambda value: value)
@@ -58,15 +63,18 @@ class ConfirmedFacts:
 
     `get(key, read)` reads a fact the first time its key is asked for and
     returns the stored value afterwards; a read that raises stores nothing.
-    What each fact is compared on is copied at that first read.
+    What each fact is compared on is deep-copied at that first read, and must
+    equal its copy: `compare=frozenset` for a key view, `compare=id` for a
+    sentinel object that persists.
 
     `confirm()` reads every stored fact again and raises `ValueError(error)`
     when one differs; call it right before handing over a batch built from
     the facts. It fails that batch, not one handed over before. `held()`
     answers False instead of raising, and only for a fact that reads
-    differently: an error from a read propagates from both. A fact that
-    differed stays different, so call `forget()` before running a pass
-    again. `compare` maps a read to what must stay the same (the read itself
+    differently: an error from a read propagates from both, unchanged. The
+    baseline of each fact is its first read and remains until `forget()`:
+    reads A, B, A answer False and then True, so call `forget()` before
+    running a pass again. `compare` maps a read to what must stay the same (the read itself
     when None), so a counter or an order that does not affect the result
     never reads as a change."""
 
@@ -90,8 +98,12 @@ class ConfirmedFacts:
     def held(self) -> bool:
         """Whether every stored fact reads the same again, in the order they
         were first read; reading stops at the first that does not."""
-        facts = list(self._facts.values())
-        return all(self._key(read()) == baseline for read, _, baseline in facts)
+        # A loop, not a generator: a `StopIteration` from a read propagates
+        # as itself instead of turning into `RuntimeError`.
+        for read, _, baseline in list(self._facts.values()):
+            if self._key(read()) != baseline:
+                return False
+        return True
 
     def confirm(self) -> None:
         if not self.held():

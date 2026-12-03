@@ -140,3 +140,33 @@ def test_a_caller_that_sorts_a_returned_value_changes_no_fact():
     facts.get("roles", lambda: list(source)).sort()
     facts.confirm()
     assert facts.held()
+
+
+def test_a_key_view_is_compared_as_a_frozenset():
+    answers = iter([{"a": 1, "b": 2}, {"b": 3, "a": 4}])
+    assert set(consistent_read(lambda: next(answers).keys(), compare=frozenset)) == {"a", "b"}
+
+
+def test_a_persistent_sentinel_is_compared_by_identity():
+    sentinel = object()
+    facts = ConfirmedFacts(compare=id)
+    facts.get("marker", lambda: sentinel)
+    assert facts.held()
+
+
+def test_a_read_that_raises_stop_iteration_propagates_it():
+    answers = iter([["a"]])
+    facts = ConfirmedFacts()
+    facts.get("list", lambda: next(answers))
+    with pytest.raises(StopIteration):
+        facts.held()
+
+
+def test_the_baseline_is_the_first_read_until_forget():
+    answers = iter(["a", "b", "a", "c"])
+    facts = ConfirmedFacts()
+    facts.get("fact", lambda: next(answers))
+    assert not facts.held()
+    assert facts.held()
+    facts.forget()
+    assert facts.get("fact", lambda: next(answers)) == "c"
