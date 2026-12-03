@@ -19,6 +19,7 @@ from ..connector import (
     SourceUser,
     SyncKind,
 )
+from ..consistency import ConfirmedFacts
 from ..validate import ContractViolation
 from . import render
 from .adf import ADFError
@@ -63,7 +64,7 @@ class Jira(Connector[Settings, Scope]):
         self.identity = Identity.read(self.client, self.settings)
         self.known: dict[str, str] = {}
         #: Each project as the run read it, archived ones too, with its lead; read once.
-        self.read_projects: dict[int, tuple[Project, str | None]] = {}
+        self.read_projects = ConfirmedFacts(error="jira_project_changed_during_read")
         self.projects = {}
         self.gone = set()
         self.graph = None
@@ -97,15 +98,13 @@ class Jira(Connector[Settings, Scope]):
         return None
 
     def _project(self, identity, known=False):
-        if identity not in self.read_projects:
-            try:
-                self.read_projects[identity] = self._read_project(identity)
-            except ApiError as error:
-                if not error.gone or not known:
-                    raise
-                self.gone.add(identity)
-                return None
-        project = self.read_projects[identity][0]
+        try:
+            project = self._read_projects(identity)[0]
+        except ApiError as error:
+            if not error.gone or not known:
+                raise
+            self.gone.add(identity)
+            return None
         if project.archived:
             self.gone.add(identity)
             return None
@@ -120,23 +119,25 @@ class Jira(Connector[Settings, Scope]):
         body = self.client.call(f"/project/{identity}")
         return Project.parse(body, identity), lead(body)
 
+    def _read_projects(self, identity) -> tuple[Project, str | None]:
+        """The project and its lead as the run first read them."""
+        return self.read_projects.get(identity, lambda: self._read_project(identity))
+
     def _projects_held(self):
         """Read every project the run read again. When one moved since, the
         run forgets them all and the caller must not hand over what it
         built from them."""
-        for identity, read in self.read_projects.items():
-            try:
-                held = self._read_project(identity) == read
-            except ApiError as error:
-                if not error.gone:
-                    raise
-                held = False
-            if not held:
-                self.read_projects.clear()
-                self.projects.clear()
-                self.gone.clear()
-                return False
-        return True
+        try:
+            held = self.read_projects.held()
+        except ApiError as error:
+            if not error.gone:
+                raise
+            held = False
+        if not held:
+            self.read_projects.forget()
+            self.projects.clear()
+            self.gone.clear()
+        return held
 
     def _confirm(self):
         """Before anything built in this run is handed over: the projects and
@@ -452,7 +453,7 @@ class Jira(Connector[Settings, Scope]):
                 self.client,
                 self.settings,
                 Directory.read(self.client),
-                lambda project: self.read_projects[project][1],
+                lambda project: self._read_projects(project)[1],
             )
         return self.graph
 

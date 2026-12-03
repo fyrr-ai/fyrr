@@ -268,6 +268,66 @@ or e-mail addresses, and scope them to the tenant
   directory snapshot.
 - Public, link-only, anonymous or unknown holders grant nobody.
 
+## Consistent reads
+
+A source can change while a run reads it. A listing paged by offset shifts
+when an entry is added or removed between two pages, so one read can keep an
+entry that is gone and miss one that is there; a fact read once and reused
+(an ancestor, a role catalog, a group's ID for a name) can change before the
+batch built from it is handed over. The SDK has one helper for each. A
+provider that uses them depends on `fyrr-connectors>=0.1.4,<0.2` and passes
+`min_sdk_version="0.1.4"` to `provider_info`.
+
+```python
+from functools import partial
+
+from fyrr_connectors import ConfirmedFacts, consistent_read
+
+# Reads every page, then again, until two consecutive reads agree; else
+# ValueError("example_members_unstable").
+members = consistent_read(partial(read_all_member_pages, repo), attempts=4,
+                          error="example_members_unstable")
+
+facts = ConfirmedFacts(error="example_catalog_changed")
+for project in projects:
+    roles = facts.get(("roles", project), partial(read_role_catalog, project))
+    ...
+facts.confirm()          # reads each stored fact again; any difference raises
+yield batch
+```
+
+A provider must use them:
+
+- `consistent_read` for every listing of access read over more than one page
+  (collaborators, members, ACL entries), unless the source offers one
+  consistent snapshot. Compare what decides readers, with `compare=`, so a
+  counter or an order that does not affect them is not a change.
+- `ConfirmedFacts` for every fact it reads once and reuses when the fact
+  decides who reads a document: ancestors, catalogs, group or role
+  resolutions. Call `confirm()` right before each batch built from the facts
+  is handed over, and before a final cursor that moves past documents skipped
+  on them.
+
+Each read is a function the helper calls again, so bind its arguments with
+`functools.partial` (a `lambda` in a loop sees the loop's last value). What
+is compared is deep-copied when it is read: a source that refills one buffer,
+or a caller that changes a returned value, makes no false agreement or
+change. It must equal its copy: pass `compare=frozenset` for a dict's key
+view, which cannot be copied, and `compare=id` for a sentinel object that
+persists, which never equals a copy.
+
+Either helper raises `ValueError` with the code the provider names. That
+fails the batch about to be handed over, and a retry starts from the last
+durable cursor; earlier batches may already be durable, so confirm before
+every batch, not once at the end. `held()` answers the same
+question as `confirm()` without raising, and is False only when a fact reads
+differently; an error from a read propagates from both, unchanged. Each
+fact's baseline is its first read and remains until `forget()` (reads A, B,
+A answer False and then True): call `forget()` before running a pass again. The GitHub
+provider reads its collaborator lists with `consistent_read`; the Jira
+provider keeps its projects and its group, role and application-role
+catalogs in `ConfirmedFacts`.
+
 ## Cursors
 
 Cursors are opaque strings of at most 16 KiB. Put only positions in them
