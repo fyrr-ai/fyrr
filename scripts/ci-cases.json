@@ -209,10 +209,17 @@
       "full:fyrr:test:integration/dense_path::embedding::tools_policy_change_before_a_cancellation_on_storage": {"tier": "quick", "seconds": 2.858},
       "full:fyrr:test:integration/dense_path::rerank::tools_rerank_revoke_before_body_emission_sends_no_text_on_storage": {"tier": "quick", "seconds": 13.604},
       "full:fyrr:test:integration/dense_path::tools::tools_every_admitted_result_and_error_rechecks_identity_on_storage": {"tier": "quick", "seconds": 16.049},
+      "full:fyrr:test:integration/dense_path::tools::tools_fuzzy_checks_follow_the_grant_on_storage": {"tier": "quick", "seconds": 15},
       "full:fyrr:test:integration/dense_path::write_api_query::identity_write_api_highlights_the_tokens_an_excerpt_matches_on_storage": {"tier": "full", "seconds": 40},
       "full:fyrr:test:integration/dense_path::write_api_query::identity_write_api_text_follows_the_namespace_analyzer_on_storage": {"tier": "full", "seconds": 40}
     },
     "children": {
+      "full:fyrr-reader:lib:fyrr_reader/search::fts_partition_tests::fuzzy_checks_follow_the_grant_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::tools::tools_fuzzy_checks_follow_the_grant_on_storage"
+        ]
+      },
       "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage": {
         "tier": "quick",
         "parents": [

@@ -27,6 +27,9 @@ use std::sync::Arc;
 /// The source ID of the documents of a namespace written through the HTTP API.
 /// A configured source ID starts with a letter or digit, so none can be this.
 pub const API_SOURCE_ID: &str = "_api";
+/// The start of the `source_id` of a document's state marker: a live row with no
+/// readers and no text that the writer keeps beside a deleted document.
+pub const STATE_SOURCE_PREFIX: &str = "__fyrr_state_";
 
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use chrono::{DateTime, Utc};

@@ -55,6 +55,7 @@ impl PreparedReader {
             self.settle_once().await;
             return Ok(());
         }
+        let mut admitted = 0u64;
         let mut eligible = {
             let predicate = Self::predicate(
                 &self.config,
@@ -82,7 +83,7 @@ impl PreparedReader {
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
                 if !by_source {
                     for id in ids(&batch)?.values() {
-                        eligible.insert(*id);
+                        admitted += u64::from(eligible.insert(*id));
                     }
                     continue;
                 }
@@ -91,7 +92,7 @@ impl PreparedReader {
                     let source = sources.value(row);
                     // A retired source is denied for good.
                     if !self.policy.retired_sources.contains_key(source) {
-                        eligible.insert(*id);
+                        admitted += u64::from(eligible.insert(*id));
                     }
                 }
             }
@@ -110,10 +111,14 @@ impl PreparedReader {
                 })
         })?;
         let eligible = RowAddrMask::from_allowed(eligible);
+        // No predicate admits a state marker, so a grant of every document
+        // admits exactly the live rows less the markers.
+        let every_content_row = self.content_rows().await == Some(admitted);
         self.keep(
             key,
             Admission {
                 eligible,
+                every_content_row,
                 unindexed,
                 maps: None,
                 fallback_probes: self.fallback_probes,
@@ -153,6 +158,7 @@ impl PreparedReader {
             key,
             Admission {
                 eligible: admission.eligible.clone(),
+                every_content_row: admission.every_content_row,
                 unindexed: admission.unindexed.clone(),
                 maps: Some(maps),
                 fallback_probes: self.fallback_probes,
@@ -238,6 +244,26 @@ impl PreparedReader {
             policy_generation: self.head.policy.generation,
             content: self.manifest.lance_version,
         })
+    }
+
+    /// The live rows of this content version that hold a document, not a state
+    /// marker: counted once per version for every subject, `None` if a count
+    /// failed (no grant is then taken to admit every document).
+    async fn content_rows(&self) -> Option<u64> {
+        let (incarnation, version) = (&self.manifest.incarnation, self.manifest.lance_version);
+        let kept = self
+            .admission_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.content_rows(incarnation, version));
+        if let Some(rows) = kept {
+            return rows;
+        }
+        let rows = content_rows(&self.dataset).await;
+        if let Ok(mut cache) = self.admission_cache.lock() {
+            cache.keep_content_rows(incarnation, version, rows);
+        }
+        rows
     }
 
     fn cached(&self, key: &AuthorizationCacheKey) -> Result<Option<Arc<Admission>>> {
@@ -726,4 +752,20 @@ impl PreparedReader {
         }
         Ok(changed)
     }
+}
+
+/// The live rows of `dataset` that hold a document: all live rows less the
+/// state markers the writer keeps beside deleted documents.
+pub(super) async fn content_rows(dataset: &lance::Dataset) -> Option<u64> {
+    let live = dataset.count_rows(None).await.ok()?;
+    let markers = dataset
+        // `starts_with`, not `LIKE`, whose `_` would match any character of a
+        // source id such as `abfyrr-state-x`.
+        .count_rows(Some(format!(
+            "starts_with(source_id, '{}')",
+            fyrr_core::connector::STATE_SOURCE_PREFIX
+        )))
+        .await
+        .ok()?;
+    u64::try_from(live.checked_sub(markers)?).ok()
 }

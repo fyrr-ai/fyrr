@@ -188,6 +188,8 @@ fn spelling(tokenizer: &mut dyn LanceTokenizer, word: &str) -> Result<Option<Str
 thread_local! {
     /// The native searches of near words this thread made.
     pub(super) static FUZZY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The searches that check a full window of near words (`holds`).
+    pub(super) static FUZZY_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// For each time a term of `text` that takes edits occurs in it, the words of the index
@@ -310,6 +312,8 @@ async fn holds(
     attribute: &str,
     words: &[(String, String)],
 ) -> Result<bool> {
+    #[cfg(test)]
+    FUZZY_HOLDS.with(|count| count.set(count.get() + 1));
     let text = words
         .iter()
         .map(|(_, spelling)| spelling.as_str())

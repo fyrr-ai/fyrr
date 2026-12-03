@@ -853,6 +853,7 @@ fn cache_hits_share_one_immutable_admission() {
     rows.insert(7);
     let admission = Arc::new(Admission {
         eligible: RowAddrMask::from_allowed(rows),
+        every_content_row: false,
         ..Admission::nothing()
     });
     let claim = cache
@@ -883,6 +884,7 @@ fn broad_admission_beyond_the_old_row_floor_is_charged_by_size_and_cached() {
     rows.optimize();
     let admission = Arc::new(Admission {
         eligible: RowAddrMask::from_allowed(rows),
+        every_content_row: false,
         ..Admission::nothing()
     });
     let allowed = usize::try_from(admission.eligible.max_len().unwrap()).unwrap();
@@ -917,6 +919,7 @@ fn sparse_admission_is_charged_for_every_container() {
     let admission = Admission {
         unindexed: rows.clone(),
         eligible: RowAddrMask::from_allowed(rows),
+        every_content_row: false,
         ..Admission::nothing()
     };
     assert_eq!(admission.bitmap_containers(), 8_000);
