@@ -174,20 +174,8 @@ impl EmbeddingClient {
         stats: &mut ProviderStats,
         deadline: Instant,
     ) -> Result<(u16, Vec<u8>, Option<Duration>)> {
-        let url = reqwest::Url::parse(&format!(
-            "{}/{}",
-            self.config.endpoint.trim_end_matches('/'),
-            path
-        ))
-        .map_err(|_| EmbeddingConfigurationInvalid)?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(EmbeddingConfigurationInvalid);
-        }
+        let url = fyrr_core::config::embedding_url(&self.config.endpoint, path)
+            .ok_or(EmbeddingConfigurationInvalid)?;
         let mut request = if let Some(body) = body {
             self.http.post(url).json(body)
         } else {
