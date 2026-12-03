@@ -118,11 +118,13 @@ class Client:
             seen_tokens.add(token)
         raise ApiError("page_limit")
 
-    def snapshot(self, path, key, *, params=None, order=None):
+    def snapshot(self, path, key, *, params=None, order=None, membership=False):
         # Jira supplies offset-only catalogs. Read a complete ephemeral snapshot,
         # recheck its first boundary/total, and retry exactly once on movement.
         # A catalog that states its total and fits one page is one answer: no
-        # page boundary can move, so it is not read again.
+        # page boundary can move, so it is not read again. A `membership` list
+        # is read again all the same: a member removed while it was read is
+        # then gone in this pass, not the next.
         arguments = {**(params or {}), "maxResults": 100}
         if order:
             arguments["orderBy"] = order
@@ -169,7 +171,7 @@ class Client:
                 offset += len(entries)
             else:
                 raise ApiError("page_limit")
-            if offset == 0 and first is not None and first[0] == len(values):
+            if not membership and offset == 0 and first is not None and first[0] == len(values):
                 return values
             again = self.call(path, params={**arguments, "startAt": 0})
             start = (

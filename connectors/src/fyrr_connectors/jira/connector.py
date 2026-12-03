@@ -498,17 +498,29 @@ class Jira(Connector[Settings, Scope]):
                 targets.append((comment.id, *target))
         return tuple(targets), dynamic, tuple(sorted(groups))
 
+    def _bound(self, identity, hint):
+        """Whether the search places the issue where its published binding
+        does: the same project and security level."""
+        revision = self.ids.get(identity)
+        binding = IssueBinding.from_revision(revision) if revision else None
+        return binding is not None and (binding.project, binding.level) == (
+            number(hint["fields"]["project"]["id"]),
+            render.number_level(hint["fields"]),
+        )
+
     def _rescanned(self, candidates):
-        """What a rescan reads: a known issue whose hint predates the window
-        of the last pass is left to the rotation, which reads every known
-        issue within 12 hours."""
+        """What a content rescan reads: a known issue whose hint predates the
+        window of the last pass and places it where its published binding
+        does is left to the rotation, which reads every known issue within
+        12 hours. The window starts at the minute the incremental search
+        starts at."""
         if not self.state.updated:
             return candidates
-        window = self.state.updated - 120
+        window = (self.state.updated - 120) // 60 * 60
         return {
             identity: hint
             for identity, hint in candidates.items()
-            if identity not in self.ids or stamp(hint["fields"]["updated"]) >= window
+            if stamp(hint["fields"]["updated"]) >= window or not self._bound(identity, hint)
         }
 
     def _warm(self, cursor):
@@ -543,15 +555,19 @@ class Jira(Connector[Settings, Scope]):
                 graph.audience(binding.project, binding.level, target)
         return graph, descriptors, projects
 
-    def _access(self, cursor):
+    def _access(self, cursor, members=False):
+        """The permissions of every candidate issue, or with `members` only
+        the check that no published visibility is stale: members publishes
+        the groups of the projects and published bindings, and must not
+        widen one while a published copy is out of date."""
         graph, descriptors, projects = self._warm(cursor)
         before_hash = graph.membership_hash()
         holder_types = graph.holder_type_hash()
         upper = self.client.now
         lower = 0 if not self.state.full or upper - self.state.full >= 43200 else self.state.updated
+        # The permission side has no view of the binding its last grant
+        # applied, so its rescan reads every issue.
         candidates = self._candidates(lower, upper)
-        if lower == 0:
-            candidates = self._rescanned(candidates)
         rotated, marker, complete = rotation(
             self.ids, self.state.marker, upper - self.state.step if self.state.step else 900
         )
@@ -570,15 +586,19 @@ class Jira(Connector[Settings, Scope]):
                     if b and b.project == project and b.level is not None
                 }
                 for level in levels:
-                    # Without a dynamic holder in the Browse rule or the level,
-                    # an issue's readers are policy groups only: the members
-                    # read carries the change, and no issue reads differently.
-                    if not _dynamic(graph.rules[project]) and not _dynamic(
-                        graph.levels[project].get(level, [])
+                    found = self._candidates(extra=f"project = {project} AND level = {level}")
+                    if (
+                        members
+                        or _dynamic(graph.rules[project])
+                        or _dynamic(graph.levels[project].get(level, []))
                     ):
+                        candidates.update(found)
                         continue
+                    # Static holders only: an issue's readers are policy
+                    # groups, which the members read rewrites. Read again an
+                    # issue the search places elsewhere than its binding.
                     candidates.update(
-                        self._candidates(extra=f"project = {project} AND level = {level}")
+                        {i: hint for i, hint in found.items() if not self._bound(i, hint)}
                     )
                 # Previously dynamic bindings also need a record when their holder disappears.
                 old = [
@@ -634,6 +654,10 @@ class Jira(Connector[Settings, Scope]):
                         )
                     ):
                         raise ValueError("jira_published_visibility_stale")
+                    if members:
+                        stamp(issue["fields"]["updated"])
+                        observed[identity] = issue["fields"]["updated"]
+                        continue
                     targets, dynamic, groups = self._content_binding(issue, comments)
                     project = number(issue["fields"]["project"]["id"])
                     level = render.number_level(issue["fields"])
@@ -671,8 +695,6 @@ class Jira(Connector[Settings, Scope]):
                         stamp(hint["fields"]["updated"])
                         observed[identity] = hint["fields"]["updated"]
             catchup = self._candidates(lower, self.client.now)
-            if lower == 0:
-                catchup = self._rescanned(catchup)
             late = {
                 identity: item
                 for identity, item in catchup.items()
@@ -748,11 +770,9 @@ class Jira(Connector[Settings, Scope]):
         if self.context.permissions == "fixed":
             return
         # The audiences of every project and published binding. A comment
-        # target no published issue carries yet gets its members next run.
-        graph, _, _ = self._warm(cursor)
-        if not self._projects_held():
-            raise ValueError("jira_project_changed_during_read")
-        groups, users = graph.finish(), graph.directory.users(self.settings)
+        # target or level no published issue carries yet gets its members on
+        # the members read after content publishes it.
+        _, _, groups, users = self._access(cursor, members=True)
         snapshot = digest(
             [self.state.encode(), [g.__dict__ for g in groups], [u.__dict__ for u in users]]
         )

@@ -76,9 +76,10 @@ def test_jira_readers_match_the_reference(jira, jira_index):
     permissions, _ = _run(jira, jira_index, "permissions")
     members, _ = _run(jira, jira_index, "members")
     listing, _ = _run(jira, jira_index, "reconcile")
-    # A member leaves the level's group; the next permissions and members reads.
+    # U003, who reads through the Browse group, leaves it; the next
+    # permissions and members reads.
     jira.clock += 1000
-    jira.group("g2", ["U001"])
+    jira.group("g1", ["U001", "U002"])
     changed = list(jira_index.run("permissions", permissions[-1].cursor))
     regrouped = list(jira_index.run("members"))
     found = {
@@ -124,9 +125,10 @@ def test_jira_a_run_reads_each_project_and_catalog_once(jira, jira_index):
     catalog is read once and once more before anything is handed over:
     content reads it again before its batch and before its final cursor. A
     catalog that fits one page is read once; each comment list here does.
-    Members reads the audiences of the projects and published bindings, and
-    no issue. The listing's second pass reads no unchanged issue: one search
-    reconciled for their IDs stands in."""
+    Members builds its groups from the projects and published bindings: it
+    reads its candidate issues only to check their published visibility, and
+    resolves no group name and no role catalog. The listing's second pass
+    reads no unchanged issue: one search reconciled for their IDs stands in."""
     jira_index.mode = "sync"
     _workspace(jira)
     content, counts = _run(jira, jira_index, "content")
@@ -145,7 +147,7 @@ def test_jira_a_run_reads_each_project_and_catalog_once(jira, jira_index):
     _, counts = _run(jira, jira_index, "members")
     assert counts["/project/N"] == 2
     assert counts["/applicationrole"] == 2
-    assert not counts["/issue/N"] and not counts["/project/N/role"]
+    assert not counts["/group/bulk"] and not counts["/project/N/role"]
     _, listing = _run(jira, jira_index, "reconcile")
     assert listing["/issue/N"] == 100
     assert listing["/project/N"] == 3
@@ -458,19 +460,21 @@ def _passes(jira_index, kind, cursor):
     return batches, batches[-1].cursor
 
 
-@pytest.mark.parametrize(("mode", "kind"), [("fixed", "content"), ("sync", "permissions")])
+@pytest.mark.parametrize(("mode", "kind"), [("fixed", "content"), ("sync", "content")])
 def test_jira_the_rescan_leaves_known_unchanged_issues_to_the_rotation(
     jira, jira_index, mode, kind
 ):
-    """Passes run every few minutes; the one 12 hours after the last rescan
-    rescans. It reads an issue the index does not know and one edited since,
-    and of the known unchanged issues only the one its rotation reads."""
+    """Content passes run every few minutes; the one 12 hours after the last
+    rescan rescans. It reads an issue the index does not know and one edited
+    since, and of the known unchanged issues only the one its rotation reads.
+    (The permissions rescan reads every issue: it cannot see the binding its
+    last grant applied.)"""
     jira_index.mode = mode
     for identity in range(101, 121):
         jira.issue(identity)
     jira.clock += 1000
     jira_index.sync()
-    _, cursor = _passes(jira_index, kind, None if kind == "permissions" else jira_index.cursor)
+    _, cursor = _passes(jira_index, kind, jira_index.cursor)
     jira.clock += 43_000
     _, cursor = _passes(jira_index, kind, cursor)
     jira.clock += 300
@@ -487,30 +491,76 @@ def test_jira_the_rescan_leaves_known_unchanged_issues_to_the_rotation(
         assert missed in handed
 
 
-def test_jira_members_reads_no_issue(jira, jira_index):
+def test_jira_members_reads_issues_only_to_check_their_visibility(jira, jira_index):
+    """Members reads its candidate issues and their comments to refuse a
+    stale published visibility, but resolves no comment target and reads no
+    role catalog: its groups come from the projects and published bindings."""
     jira_index.mode = "sync"
     _workspace(jira, issues=10)
     for batch in jira_index.run():
         jira_index.apply(batch)
     _, counts = _run(jira, jira_index, "members")
-    assert not counts["/issue/N"] and not counts["/search/jql"]
+    assert counts["/issue/N"] == 20
+    assert not counts["/group/bulk"] and not counts["/project/N/role"]
 
 
-def test_jira_a_comment_target_no_published_issue_carries_gets_members_next_run(jira, jira_index):
-    """Members reads the audiences of the projects and the published
-    bindings. A target that only an unpublished comment restriction names has
-    no members until content publishes it and members runs again."""
+def test_jira_a_new_comment_target_waits_for_content_and_members(jira, jira_index):
+    """A comment restricted after its issue was published makes members
+    refuse, as a stale visibility. Once content publishes it, the next
+    members read has the target's group."""
     jira_index.mode = "sync"
     jira.group("g2", ["U001"])
     jira.issue(101)
     jira_index.sync()
     jira.comment(101, 201, "By group.", visibility={"type": "group", "identifier": "g2"})
-
-    def targets():
-        return {g.id for b in jira_index.run("members") for g in b.groups if g.id.count(":") == 5}
-
-    before = targets()
-    assert not any(not g.endswith(":none") for g in before)
+    with pytest.raises(ValueError, match="jira_published_visibility_stale"):
+        list(jira_index.run("members"))
     jira_index.sync()
-    after = targets()
-    assert any(not g.endswith(":none") for g in after)
+    groups = {g.id for b in jira_index.run("members") for g in b.groups}
+    assert any(":policy:1:none:" in g and not g.endswith(":none") for g in groups)
+
+
+def test_jira_a_level_no_published_issue_carries_waits_for_content(jira, jira_index):
+    """Members builds the groups of the published bindings: a level that only
+    an unpublished issue carries has no group until content publishes it."""
+    jira_index.mode = "sync"
+    jira.levels[1][20] = [{"type": "group", "value": "g1"}]
+    jira.issue(101)
+    jira_index.sync()
+    jira.issue(102, security={"id": "20"})
+
+    def levels():
+        return {
+            g.id for b in jira_index.run("members") for g in b.groups if ":policy:1:20:" in g.id
+        }
+
+    assert not levels()
+    jira_index.sync()
+    assert levels()
+
+
+@pytest.mark.parametrize("change", ["level", "project"])
+def test_jira_the_rescan_reads_an_issue_moved_without_its_time_moving(jira, jira_index, change):
+    """Issue 110 moves to another level or project and its `updated` stays:
+    the content rescan reads it because the search no longer places it where
+    its published binding does."""
+    jira.project(2)
+    jira_index.scope = {"projects": [1, 2]}
+    jira.levels[1][20] = [{"type": "group", "value": "g1"}]
+    jira.levels[1][21] = [{"type": "group", "value": "g1"}]
+    for identity in range(101, 121):
+        jira.issue(identity, security={"id": "20"})
+    jira.clock += 1000
+    jira_index.sync()
+    jira.clock += 43_000
+    jira_index.sync()
+    if change == "level":
+        jira.issues[110]["fields"]["security"] = {"id": "21"}
+    else:
+        jira.issues[110]["fields"].update(project={"id": "2"}, security=None)
+        jira.issues[110]["key"] = "P2-110"
+    jira.clock += 300
+    del jira.requests[:]
+    changes = jira_index.sync()
+    assert any(p == "/issue/110" for _, p, _ in jira.requests)
+    assert f"jira:{jira.cloud}:issue:110" in changes

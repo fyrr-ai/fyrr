@@ -90,6 +90,7 @@ class PolicyGraph:
                 "/group/member",
                 "values",
                 params={"groupId": identity, "includeInactiveUsers": "true"},
+                membership=True,
             )
             seen = set()
             for item in items:
@@ -246,6 +247,7 @@ class PolicyGraph:
                 "/issuesecurityschemes/level/member",
                 "values",
                 params={"schemeId": security_id, "expand": "holder"},
+                membership=True,
             )
             if levels
             else []

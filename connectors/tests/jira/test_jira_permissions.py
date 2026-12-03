@@ -246,7 +246,7 @@ def test_jira_member_envelope_is_checked_before_first_yield(jira, jira_index):
         next(jira_index.run("members"))
 
 
-@pytest.mark.parametrize("kind", ["permissions"])
+@pytest.mark.parametrize("kind", ["permissions", "members"])
 @pytest.mark.parametrize("existing_target", [False, True])
 def test_jira_changed_comment_visibility_cannot_refresh_stale_content(
     jira, jira_index, kind, existing_target
@@ -357,13 +357,18 @@ def test_jira_a_membership_change_revokes_a_dynamic_reader_in_the_same_pass(
     jira.groups[emptied]["members"] = ["U001"]
     latest, _ = readers(jira_index, cursor)
     assert root in latest and reader not in latest[root].readers
+    # The grants after the pass are the earlier ones with its changes applied.
     recomputed, _ = readers(jira_index)
-    assert latest[root].readers == recomputed[root].readers
+    applied = {**first, **latest}
+    assert {r: (d.readers, d.containers) for r, d in applied.items()} == {
+        r: (d.readers, d.containers) for r, d in recomputed.items()
+    }
 
 
 def test_jira_a_membership_change_without_a_dynamic_holder_reads_no_issue_again(jira, jira_index):
     """Static holders only: an issue's readers are policy groups, which the
-    members read rewrites; the permissions read searches no level."""
+    members read rewrites. The permissions read searches the level but reads
+    no issue that the search places where its binding does."""
     jira_index.mode = "sync"
     for name in ("U002", "U004"):
         jira.user(name)
@@ -374,14 +379,19 @@ def test_jira_a_membership_change_without_a_dynamic_holder_reads_no_issue_again(
         jira.issue(identity, security={"id": "20"})
     jira.clock += 1000
     jira_index.sync()
-    _, cursor = readers(jira_index)
+    first, cursor = readers(jira_index)
     jira.clock += 1000
     jira.groups["g2"]["members"] = ["U001"]
     del jira.requests[:]
     latest, _ = readers(jira_index, cursor)
-    assert not any(b and "level = 20" in b.get("jql", "") for _, _, b in jira.requests)
+    assert any(b and "level = 20" in b.get("jql", "") for _, _, b in jira.requests)
+    issues = {p for _, p, _ in jira.requests if p.startswith("/issue/") and p.count("/") == 2}
+    assert len(issues) <= 1, "the rotation's issue only"
     recomputed, _ = readers(jira_index)
-    assert {r: d.readers for r, d in latest.items()} == {r: recomputed[r].readers for r in latest}
+    applied = {**first, **latest}
+    assert {r: (d.readers, d.containers) for r, d in applied.items()} == {
+        r: (d.readers, d.containers) for r, d in recomputed.items()
+    }
     groups = tokens(jira_index)
     level = next(g for g in groups if g.endswith(":policy:1:20:none"))
     assert groups[level] == {"usr:atlassian.net:" + jira.cloud + ":U001"}

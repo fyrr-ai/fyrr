@@ -10,14 +10,18 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 ### Changed
 
 - Jira reads less per pass, with the same readers. A catalog that states its total and fits
-  one page (most comment lists) is read once. The 12-hourly rescan leaves a known issue
-  updated before the last pass to the rotation. The members read builds its policy groups
-  from the projects and the published bindings and reads no issue; a comment restriction
-  no published issue carries yet gets its group one members read later. After a membership
-  change, permissions searches a security level again only when it or the Browse rule has a
-  reporter, assignee or picker holder. On the fake with 100 issues: a content sync 432 → 326
-  requests, permissions 429 → 324, members 429 → 17, permissions after a membership change
-  without such holders 173 → 30 ([#762](https://github.com/fyrr-ai/fyrr/issues/762)).
+  one page (most comment lists) is read once; a group's or level's member list is still read
+  again. The 12-hourly content rescan leaves a known issue to the rotation when it was
+  updated before the last pass and the search places it where its binding does. The members
+  read builds its policy groups from the projects and the published bindings, reads its
+  candidate issues only to refuse a stale published visibility, and resolves no comment
+  target; a comment restriction or level no published issue carries yet gets its group one
+  members read later. After a membership change, permissions re-reads a level's issues only
+  when it or the Browse rule has a reporter, assignee or picker holder, and otherwise only
+  those the search places elsewhere than their binding. On the fake with 100 issues: a
+  content sync 432 → 329 requests, permissions 429 → 327, members 429 → 323, permissions
+  after a membership change without such holders 173 → 34
+  ([#762](https://github.com/fyrr-ai/fyrr/issues/762)).
 
 - A Jira run reads each project, the application-role list, each group named by a holder or
   comment and each project's role catalog once, and once more before it hands anything over;
