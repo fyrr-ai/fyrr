@@ -1,0 +1,70 @@
+"""The full-tier rows a pull request's changed paths select."""
+
+import importlib.machinery
+import importlib.util
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).parents[2]
+SCRIPT = ROOT / "scripts/ci-rows-for-paths"
+loader = importlib.machinery.SourceFileLoader("ci_rows_for_paths", str(SCRIPT))
+rows = importlib.util.module_from_spec(importlib.util.spec_from_loader("ci_rows_for_paths", loader))
+loader.exec_module(rows)
+
+
+@pytest.mark.parametrize(
+    ("paths", "selected"),
+    [
+        (
+            [
+                "crates/fyrr-reader/src/generation.rs",
+                "crates/fyrr-reader/src/reader/tests/authorization_cache_tests.rs",
+                "docs/reader-writer.md",
+            ],
+            ["local: retrieval-publication", "local: tools", "local: identity"],
+        ),
+        (
+            ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
+            ["local: maintenance", "local: incremental"],
+        ),
+        (["crates/fyrr/tests/dense_path/maintenance/staging.rs"], ["local: maintenance"]),
+        (["crates/fyrr/tests/dense_path/tools.rs"], ["local: tools"]),
+        (["docs/connectors/jira.md", "CHANGELOG.md", "site/index.html"], []),
+        (["connectors/src/fyrr_connectors/jira/connector.py"], []),
+        (["crates/fyrr-writer/src/sync.rs", "crates/fyrr-core/src/config.rs"], []),
+        ([], []),
+    ],
+    ids=[
+        "reader",
+        "writer",
+        "maintenance-tests",
+        "tools-tests",
+        "docs",
+        "connector",
+        "other",
+        "none",
+    ],
+)
+def test_changed_paths_select_their_rows(paths, selected):
+    assert rows.select(paths) == selected
+
+
+def test_every_selected_row_is_a_ci_row():
+    metadata = subprocess.run(
+        [str(ROOT / "scripts/ci-cases"), "metadata"], check=True, capture_output=True, text=True
+    ).stdout
+    titles = {line.split("\t")[2] for line in metadata.splitlines()}
+    assert {row for _, selected in rows.MAP for row in selected} <= titles
+
+
+def test_the_script_reads_paths_and_prints_one_row_per_line():
+    answer = subprocess.run(
+        [str(SCRIPT)],
+        input="crates/fyrr-writer/src/apply.rs\n\ndocs/a.md\n",
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert answer.stdout == "local: incremental\n"

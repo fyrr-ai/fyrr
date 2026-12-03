@@ -180,3 +180,97 @@ jobs:
             target/ci-measurements/
           if-no-files-found: error
           retention-days: 7
+
+  # The full-tier rows a pull request's changed paths select
+  # (scripts/ci-rows-for-paths), beside the quick tier. A pull request whose
+  # paths select no row reads its diff and stops; one that selects rows builds
+  # the test executables and runs those rows whole. The job's wall time is a
+  # notice on the pull request's checks and in the run summary.
+  rows:
+    name: full-tier rows for changed paths
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # The checkout is the merge of the pull request into its base: its
+      # first parent is the base, so the diff is what the pull request changes.
+      - name: Select the rows the changed paths name
+        id: select
+        run: |
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+          git diff --name-only HEAD^1 HEAD | scripts/ci-rows-for-paths > "$RUNNER_TEMP/rows"
+          echo "count=$(wc -l < "$RUNNER_TEMP/rows")" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Full-tier rows for changed paths"
+            if [[ -s "$RUNNER_TEMP/rows" ]]; then sed 's/^/- /' "$RUNNER_TEMP/rows"; else echo "No row selected."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Add swap
+        if: steps.select.outputs.count != '0'
+        run: |
+          sudo fallocate -l 12G /fyrr-swapfile
+          sudo chmod 600 /fyrr-swapfile
+          sudo mkswap /fyrr-swapfile >/dev/null
+          sudo swapon /fyrr-swapfile
+
+      - name: Install the pinned Rust toolchain
+        if: steps.select.outputs.count != '0'
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+          rustup default "$channel"
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: steps.select.outputs.count != '0'
+
+      - name: Read the mbx pin (mise.toml)
+        id: mbx
+        if: steps.select.outputs.count != '0'
+        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Shared Cargo compilation cache
+        if: steps.select.outputs.count != '0'
+        uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1
+        with:
+          version: ${{ steps.mbx.outputs.version }}
+          backend: github
+
+      - name: scripts/ci (selected rows)
+        if: steps.select.outputs.count != '0'
+        env:
+          FYRR_CI_REVISION: ${{ github.sha }}
+          CI_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          args=()
+          while IFS= read -r row; do args+=("--step=$row"); done < "$RUNNER_TEMP/rows"
+          if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
+          scripts/ci "${args[@]}"
+
+      - name: Report the wall time
+        if: ${{ !cancelled() }}
+        env:
+          STARTED: ${{ steps.select.outputs.started }}
+          COUNT: ${{ steps.select.outputs.count }}
+        run: |
+          elapsed=$(( $(date +%s) - STARTED ))
+          message="$COUNT row(s) in $((elapsed / 60)) min $((elapsed % 60)) s"
+          echo "::notice title=Full-tier rows for changed paths::$message"
+          echo "Wall time: $message" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Show the summary
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/summary.txt') != '' }}
+        run: cat target/ci-logs/*/summary.txt
+
+      - name: Upload the logs
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/ci.log') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-rows-logs-${{ github.sha }}
+          path: target/ci-logs/
+          if-no-files-found: error
+          retention-days: 7

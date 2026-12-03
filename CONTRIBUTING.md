@@ -142,7 +142,14 @@ Keycloak and long maintenance/history campaigns. Cases excluded by the tier
 are `n/e` in `case-plan.json` and row results; wholly excluded rows are `n/e`
 in `summary.txt`. A mixed row counts only its selected cases as passed.
 
-PRs and pushes to main run `--quick`. Changes confined to
+PRs and pushes to main run `--quick`. Beside it, a PR runs the full-tier rows
+its changed paths select: `scripts/ci-rows-for-paths` maps reader sources to
+`local: retrieval-publication`, `local: tools` and `local: identity`, writer
+maintenance to `local: maintenance`, writer apply/listing code to
+`local: incremental`, and each row's own test module to that row. A path the
+map does not name selects nothing, so docs and connector changes run no row.
+The job's wall time is a notice on the PR's checks. When a selected set takes
+longer than the quick tier, narrow the map. Changes confined to
 `examples/quickstart/` run the local quickstart row when successful CI has
 cached a binary for their exact base commit on main. A cache miss runs the
 usual quick tier. The `v*` tags run the full tier and then build the release

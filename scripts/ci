@@ -310,8 +310,8 @@ python_checks() {
     unset PYTHONPATH &&
     uv sync --locked --all-extras &&
     uv run --locked --all-extras mypy &&
-    uv run --locked --all-extras ruff check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/check-docs &&
-    uv run --locked --all-extras ruff format --check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/check-docs &&
+    uv run --locked --all-extras ruff check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/ci-rows-for-paths ../scripts/check-docs &&
+    uv run --locked --all-extras ruff format --check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/ci-rows-for-paths ../scripts/check-docs &&
     "$ROOT/scripts/ci-cases" run python-sdk)
 }
 

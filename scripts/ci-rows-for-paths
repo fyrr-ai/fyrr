@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""The full-tier `scripts/ci` rows a change's paths select.
+
+Reads changed paths, one per line (`git diff --name-only` output), and prints
+the step name of each selected row, one per line, for `scripts/ci --step=...`.
+A path that no pattern names selects nothing, so a change to the docs or the
+connectors selects no row.
+
+The map is short on purpose: it names the code whose breakage only full-tier
+rows have caught, and the test modules of those rows. A row it selects runs
+whole, quick cases included. Patterns use `fnmatch`, where `*` also matches `/`.
+"""
+
+import fnmatch
+import sys
+
+READER = ("local: retrieval-publication", "local: tools", "local: identity")
+MAINTENANCE = ("local: maintenance",)
+INCREMENTAL = ("local: incremental",)
+TESTS = "crates/fyrr/tests/dense_path/"
+
+MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("crates/fyrr-reader/src/*", READER),
+    (TESTS + "retrieval.rs", ("local: retrieval-publication",)),
+    (TESTS + "tools.rs", ("local: tools",)),
+    (TESTS + "identity.rs", ("local: identity",)),
+    ("crates/fyrr-writer/src/maintenance.rs", MAINTENANCE),
+    ("crates/fyrr-writer/src/maintenance/*", MAINTENANCE),
+    (TESTS + "maintenance.rs", MAINTENANCE),
+    (TESTS + "maintenance/*", MAINTENANCE),
+    # Applying content and listing batches.
+    ("crates/fyrr-writer/src/apply.rs", INCREMENTAL),
+    ("crates/fyrr-writer/src/apply/*", INCREMENTAL),
+    (TESTS + "incremental.rs", INCREMENTAL),
+    (TESTS + "incremental/*", INCREMENTAL),
+)
+
+
+def select(paths: list[str]) -> list[str]:
+    """The rows `paths` select, each once, in the order the map names them."""
+    chosen = {
+        row
+        for path in paths
+        for pattern, rows in MAP
+        if fnmatch.fnmatchcase(path, pattern)
+        for row in rows
+    }
+    order = [row for _, rows in MAP for row in rows]
+    return sorted(chosen, key=order.index)
+
+
+def main() -> None:
+    paths = [line.strip() for line in sys.stdin if line.strip()]
+    for row in select(paths):
+        print(row)
+
+
+if __name__ == "__main__":
+    main()
