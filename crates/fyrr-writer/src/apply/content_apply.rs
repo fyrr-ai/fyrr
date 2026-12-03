@@ -618,13 +618,18 @@ impl Patched<'_> {
         for (root, pieces) in page {
             let rows = arrow_select::concat::concat_batches(&schema, &pieces)
                 .map_err(|_| WriterError::ChangedRowsInvalid)?;
-            let (_, bytes) = row_size(std::slice::from_ref(&rows))?;
-            joined = joined.saturating_add(bytes.saturating_sub(crate::apply::ROW_OVERHEAD_BYTES));
-            if joined.saturating_add(crate::apply::ROW_OVERHEAD_BYTES) > room.1 {
-                return Ok(roots
-                    .iter()
-                    .map(|root| (root.clone(), Held::Alone))
-                    .collect());
+            // A root without stored rows, a patch of a missing document, is
+            // skipped before its rows are taken: it holds nothing.
+            if !pieces.is_empty() {
+                let (_, bytes) = row_size(std::slice::from_ref(&rows))?;
+                joined =
+                    joined.saturating_add(bytes.saturating_sub(crate::apply::ROW_OVERHEAD_BYTES));
+                if joined.saturating_add(crate::apply::ROW_OVERHEAD_BYTES) > room.1 {
+                    return Ok(roots
+                        .iter()
+                        .map(|root| (root.clone(), Held::Alone))
+                        .collect());
+                }
             }
             held_page.insert(root, Held::Read(rows));
         }
@@ -875,8 +880,10 @@ mod tests {
     /// a piece without nulls has no validity, which joining it to a piece with
     /// nulls adds. With 256 rows without nulls in one fragment and one row of
     /// nulls in another, in 128 nullable columns, the joined rows take about
-    /// 4 KB more than the pieces; at a bound one byte under them the root is
-    /// read alone (#399, N88).
+    /// 4 KB more than the pieces. A root without stored rows, a patch of a
+    /// missing document, is charged nothing. At a bound of exactly the joined
+    /// rows the page is read; one byte under them its roots are read alone
+    /// (#399, N88).
     #[tokio::test]
     async fn a_page_of_patched_roots_is_charged_its_joined_rows() {
         let (mut config, storage) = crate::lease::tests::local_config("patch-page-validity");
@@ -912,7 +919,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let roots = vec!["r".to_owned()];
+        let roots = vec!["r".to_owned(), "missing".to_owned()];
         let patched = || Patched {
             dataset: &dataset,
             source: "s",
@@ -925,6 +932,12 @@ mod tests {
         let held = crate::apply::row_size(std::slice::from_ref(&rows))
             .unwrap()
             .1;
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(held);
+        let page = patched().read(&config, (0, 0), &roots).await.unwrap();
+        assert!(
+            page.values().all(|held| matches!(held, Held::Read(_))),
+            "a page of {held} bytes was not read at a bound of {held}"
+        );
         config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(held - 1);
         let page = patched().read(&config, (0, 0), &roots).await.unwrap();
         assert!(
