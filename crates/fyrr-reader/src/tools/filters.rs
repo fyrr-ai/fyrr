@@ -839,9 +839,9 @@ impl PreparedReader {
         .await
     }
     /// Scans once the documents the caller may read and `filter` selects, and
-    /// calls `visit` with the first row of each, which holds `columns`. A
-    /// document has several rows; the document key is `source_id` and
-    /// `root_id`. Counts are of documents, and the scan stops at
+    /// calls `visit` with each batch and the rows in it that are the first row
+    /// of a document, which hold `columns`. A document has several rows; the
+    /// document key is `source_id` and `root_id`. Counts are of documents, and the scan stops at
     /// `scan_limit_exceeded` when more than `reader.filter_count_max_rows` readable
     /// rows match. The permission predicate alone bounds the scan, so `visit`
     /// never sees a hidden row and the caller's row mask is not built.
@@ -849,7 +849,7 @@ impl PreparedReader {
         &mut self,
         filter: Option<&Filter>,
         columns: &[&str],
-        mut visit: impl FnMut(&RecordBatch, usize) -> Result<()>,
+        mut visit: impl FnMut(&RecordBatch, &[usize]) -> Result<()>,
     ) -> Result<ResponseMetadata> {
         let (start, before, mut telemetry, _pin) = self.request_prologue(false).await?;
         let outcome = async {
@@ -875,14 +875,18 @@ impl PreparedReader {
                 .try_into_stream()
                 .await
                 .map_err(|_| StorageUnavailable)?;
-            let mut seen = BTreeSet::new();
+            let mut seen = Documents::default();
+            let mut rows = Vec::new();
             let mut cost = 0;
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
                 cost += batch.num_rows();
                 if cost > self.config.reader.filter_count_max_rows {
                     return Err(ScanLimitExceeded);
                 }
-                visit_new_documents(&batch, &mut seen, &mut visit)?;
+                new_documents(&batch, &mut seen, &mut rows)?;
+                if !rows.is_empty() {
+                    visit(&batch, &rows)?;
+                }
             }
             telemetry.filter_rows_scanned = cost as u64;
             self.stage(&mut telemetry, "filter_counts", stage, counters);
@@ -909,11 +913,21 @@ impl PreparedReader {
         let mut counts: [BTreeMap<String, u64>; 3] = Default::default();
         let columns = ["project", "source_type", "author"];
         let metadata = self
-            .scan_documents(None, &columns, |batch, row| {
+            .scan_documents(None, &columns, |batch, rows| {
                 for (map, column) in counts.iter_mut().zip(columns) {
                     let values = strings(batch, column)?;
-                    if !values.is_null(row) && map.len() <= LIST_FILTERS_MAX_VALUES {
-                        *map.entry(values.value(row).into()).or_default() += 1;
+                    for row in rows {
+                        if values.is_null(*row) || map.len() > LIST_FILTERS_MAX_VALUES {
+                            continue;
+                        }
+                        // A value counted before is not copied again.
+                        let value = values.value(*row);
+                        match map.get_mut(value) {
+                            Some(count) => *count += 1,
+                            None => {
+                                map.insert(value.to_owned(), 1);
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -945,23 +959,39 @@ impl PreparedReader {
     }
 }
 
-/// Calls `visit` for each row of `batch` whose document (`source_id`,
-/// `root_id`) `seen` does not hold yet, and adds it to `seen`. The records of a
+/// The documents a scan has visited, one allocation each: the bytes of their
+/// `source_id`, prefixed by its length so that no two documents share a key,
+/// and of their `root_id`.
+#[derive(Default)]
+struct Documents {
+    seen: std::collections::HashSet<Box<[u8]>>,
+    key: Vec<u8>,
+}
+impl Documents {
+    /// Adds the document of `source` and `root`; whether it is new.
+    fn insert(&mut self, source: &str, root: &str) -> bool {
+        self.key.clear();
+        self.key.extend_from_slice(&source.len().to_le_bytes());
+        self.key.extend_from_slice(source.as_bytes());
+        self.key.extend_from_slice(root.as_bytes());
+        !self.seen.contains(self.key.as_slice()) && self.seen.insert(self.key.as_slice().into())
+    }
+}
+
+/// Sets `rows` to the rows of `batch` whose document (`source_id`, `root_id`)
+/// `seen` does not hold yet, and adds them to `seen`. The records of a
 /// document mostly follow one another: a row of the same document as the row
-/// before it is seen, and is skipped without allocating.
-fn visit_new_documents(
-    batch: &RecordBatch,
-    seen: &mut BTreeSet<(String, String)>,
-    mut visit: impl FnMut(&RecordBatch, usize) -> Result<()>,
-) -> Result<()> {
+/// before it is seen, and is skipped without a lookup.
+fn new_documents(batch: &RecordBatch, seen: &mut Documents, rows: &mut Vec<usize>) -> Result<()> {
+    rows.clear();
     let (sources, roots) = (strings(batch, "source_id")?, strings(batch, "root_id")?);
     for row in 0..batch.num_rows() {
         let key = (sources.value(row), roots.value(row));
         if row > 0 && key == (sources.value(row - 1), roots.value(row - 1)) {
             continue;
         }
-        if seen.insert((key.0.to_owned(), key.1.to_owned())) {
-            visit(batch, row)?;
+        if seen.insert(key.0, key.1) {
+            rows.push(row);
         }
     }
     Ok(())
