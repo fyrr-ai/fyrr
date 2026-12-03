@@ -706,16 +706,20 @@ async fn a_grant_of_every_document_finds_without_checks_what_its_checks_found() 
 #[test]
 fn content_rows_are_kept_by_incarnation_and_version() {
     let mut cache = AuthorizationCache::default();
-    cache.keep_content_rows("first", 1, Some(4));
-    assert_eq!(cache.content_rows("first", 1), Some(Some(4)));
-    assert_eq!(cache.content_rows("second", 1), None);
-    assert_eq!(cache.content_rows("first", 2), None);
+    let first = cache.content_rows("first", 1);
+    first.set(Some(4)).unwrap();
+    assert!(Arc::ptr_eq(&cache.content_rows("first", 1), &first));
+    assert_eq!(cache.content_rows("first", 1).get(), Some(&Some(4)));
     cache.retain_content(2);
-    assert_eq!(cache.content_rows("first", 1), None);
+    assert_eq!(cache.content_rows("first", 1).get(), None);
+    cache.content_rows("first", 1).set(Some(4)).unwrap();
+    assert_eq!(cache.content_rows("second", 1).get(), None);
+    assert_eq!(cache.content_rows("first", 2).get(), None);
 }
 
-/// On the production path, `rebuild_admission` decides whether a caller's near
-/// words are checked. Run by
+/// On the production path, the first fuzzy query of a content version counts its
+/// content rows, once for every worker, and a caller whose admission admits them
+/// all makes no check of its near words. Run by
 /// `dense_path::tools::tools_fuzzy_checks_follow_the_grant_on_storage` on a
 /// namespace of two fixed sources: `docs`, with `zezra`, and `abfyrr-state-x`,
 /// with sixty earlier words one edit from `zebra`, whose id `LIKE
@@ -724,6 +728,7 @@ fn content_rows_are_kept_by_incarnation_and_version() {
 #[tokio::test]
 #[ignore = "real publication supplied by dense_path::tools"]
 async fn fuzzy_checks_follow_the_grant_on_storage() {
+    use super::authorization::CONTENT_COUNTS;
     use super::lexical::FUZZY_HOLDS;
     let path = std::env::var_os("FYRR_TEST_FUZZY_CONFIG").unwrap();
     let config = fyrr_core::config::load(std::path::Path::new(&path))
@@ -740,25 +745,54 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         scores: true,
         ..Default::default()
     });
+    let subject = |key: &str| {
+        let mut subject = crate::auth::api_key(&config, &std::env::var(key).unwrap()).unwrap();
+        subject.identity = Some(reader.head.identity.clone());
+        subject
+    };
+    let counted = || {
+        let mut cache = reader.admission_cache.lock().unwrap();
+        let rows = cache.content_rows(&reader.manifest.incarnation, reader.manifest.lance_version);
+        rows.get().copied()
+    };
+    // Two workers of a full grant, bound one after the other: binding counts
+    // no content rows, and their first fuzzy queries at once count them once.
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let mut worker = reader.worker().await.unwrap();
+        worker
+            .bind_subject(&subject("FYRR_TEST_FUZZY_FULL"), true)
+            .await
+            .unwrap();
+        workers.push(worker);
+    }
+    assert_eq!(counted(), None, "binding counts no content rows");
+    CONTENT_COUNTS.with(|count| count.set(0));
+    FUZZY_HOLDS.with(|count| count.set(0));
+    let [first, second] = &mut workers[..] else {
+        unreachable!("two workers")
+    };
+    let (first, second) = tokio::join!(first.search(&args), second.search(&args));
+    let roots = |output: &SearchOutput| {
+        output
+            .hits
+            .iter()
+            .map(|hit| hit.root_id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(roots(&first.unwrap()), roots(&second.unwrap()));
+    assert_eq!(CONTENT_COUNTS.with(std::cell::Cell::get), 1, "one count");
+    assert_eq!(FUZZY_HOLDS.with(std::cell::Cell::get), 0);
+    assert!(matches!(counted(), Some(Some(_))));
     for (key, every) in [
         ("FYRR_TEST_FUZZY_FULL", true),
         ("FYRR_TEST_FUZZY_PARTIAL", false),
     ] {
-        let mut subject = crate::auth::api_key(&config, &std::env::var(key).unwrap()).unwrap();
-        subject.identity = Some(reader.head.identity.clone());
         let mut worker = reader.worker().await.unwrap();
-        worker.bind_subject(&subject, true).await.unwrap();
-        // Binding counts no content rows: the first fuzzy query does, once
-        // for the version.
-        let counted = || {
-            let cache = reader.admission_cache.lock().unwrap();
-            cache.content_rows(&reader.manifest.incarnation, reader.manifest.lance_version)
-        };
-        assert_eq!(counted().is_some(), !every, "{key}");
+        worker.bind_subject(&subject(key), true).await.unwrap();
         FUZZY_HOLDS.with(|count| count.set(0));
         let output = worker.search(&args).await.unwrap();
         let checks = FUZZY_HOLDS.with(std::cell::Cell::get);
-        assert!(matches!(counted(), Some(Some(_))), "{key}");
         assert_eq!(worker.every_content_row().await, every, "{key}");
         let roots: Vec<&str> = output.hits.iter().map(|hit| hit.root_id.as_str()).collect();
         if every {
@@ -769,4 +803,6 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
             assert!(output.hits[0].lexical_score.is_some(), "{key}: text lane");
         }
     }
+    // The version's count served every later query.
+    assert_eq!(CONTENT_COUNTS.with(std::cell::Cell::get), 1);
 }

@@ -257,23 +257,20 @@ impl PreparedReader {
     }
 
     /// The live rows of this content version that hold a document, not a state
-    /// marker: counted once per version for every subject, `None` if a count
-    /// failed (no grant is then taken to admit every document).
+    /// marker: counted once per version for every subject and worker, `None` if
+    /// the count failed (no grant is then taken to admit every document).
+    /// Queries that need it at once await the one count.
     async fn content_rows(&self) -> Option<u64> {
         let (incarnation, version) = (&self.manifest.incarnation, self.manifest.lance_version);
         let kept = self
             .admission_cache
             .lock()
             .ok()
-            .and_then(|cache| cache.content_rows(incarnation, version));
-        if let Some(rows) = kept {
-            return rows;
+            .map(|mut cache| cache.content_rows(incarnation, version));
+        match kept {
+            Some(rows) => *rows.get_or_init(|| content_rows(&self.dataset)).await,
+            None => content_rows(&self.dataset).await,
         }
-        let rows = content_rows(&self.dataset).await;
-        if let Ok(mut cache) = self.admission_cache.lock() {
-            cache.keep_content_rows(incarnation, version, rows);
-        }
-        rows
     }
 
     fn cached(&self, key: &AuthorizationCacheKey) -> Result<Option<Arc<Admission>>> {
@@ -764,9 +761,17 @@ impl PreparedReader {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The content-row counts this thread made.
+    pub(super) static CONTENT_COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The live rows of `dataset` that hold a document: all live rows less the
 /// state markers the writer keeps beside deleted documents.
 pub(super) async fn content_rows(dataset: &lance::Dataset) -> Option<u64> {
+    #[cfg(test)]
+    CONTENT_COUNTS.with(|count| count.set(count.get() + 1));
     let live = dataset.count_rows(None).await.ok()?;
     let markers = dataset
         // `starts_with`, not `LIKE`, whose `_` would match any character of a
