@@ -1404,6 +1404,9 @@ fn local_store_frozen_holder_bounds_lock_acquisition() {
     let bounded = receive.recv_timeout(Duration::from_secs(120));
     // A stopped writer's staging file is not abandoned: its lock is held.
     let kept = staged(&root).len();
+    // A holder that exited, say killed from outside, released its locks, and
+    // then the reaper rightly removed its file.
+    let held = holder.try_wait().unwrap().is_none();
     // Release the holder even when a regression blocks someone forever.
     holder.kill().unwrap();
     holder.wait().unwrap();
@@ -1412,6 +1415,10 @@ fn local_store_frozen_holder_bounds_lock_acquisition() {
     assert_eq!(read_at(&store, "namespaces/ns/other").0, b"swapped");
     assert_eq!(read_at(&store, "namespaces/ns/created").0, b"created");
     assert!(!root.join("namespaces/ns/retired").exists());
+    assert!(
+        held,
+        "the holder exited before its staging file was counted"
+    );
     assert_eq!(kept, 1, "the reaper left the stopped writer's staging file");
     let (replaced, removed) = bounded.expect("lock acquisition exceeded its bound");
     for error in [
@@ -1592,9 +1599,9 @@ fn local_store_processes_stress_the_same_and_different_objects() {
     // Contenders give up after `STRESS_BUSY` failed-closed updates in a row;
     // any still running past this is killed and reaped when `children` drops.
     let deadline = std::time::Instant::now() + Duration::from_secs(600);
-    for id in 0..PROCESSES {
+    for (id, (process, result)) in children.iter_mut().enumerate() {
         let status = loop {
-            if let Some(status) = children[id].0.try_wait().unwrap() {
+            if let Some(status) = process.try_wait().unwrap() {
                 break status;
             }
             assert!(
@@ -1603,7 +1610,6 @@ fn local_store_processes_stress_the_same_and_different_objects() {
             );
             std::thread::sleep(Duration::from_millis(50));
         };
-        let result = &children[id].1;
         // The killed contender may have finished first on a fast disk.
         let Ok(log) = std::fs::read_to_string(result) else {
             assert!(id == KILLED && !status.success(), "contender {id}");
