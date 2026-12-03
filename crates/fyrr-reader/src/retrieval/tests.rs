@@ -523,3 +523,49 @@ fn the_final_pass_keeps_one_row_per_record_and_refuses_a_nonfinite_score() {
         );
     }
 }
+
+/// A record in both lanes is one hit: the row and row id of the dense lane, the
+/// weighted sum of both lanes' scores plus its bonus, and both raw scores.
+/// Ties at zero, a negative zero among them, keep the order by key.
+#[test]
+fn a_record_of_both_lanes_is_the_dense_row_with_the_sum_of_their_scores() {
+    let with_id = |id: u64, row: Candidate| Candidate { row_id: id, ..row };
+    let dense = vec![
+        with_id(1, row("a", "x", "1", -0.5)),
+        with_id(2, row("a", "y", "1", -0.0)),
+        with_id(3, row("b", "z", "1", 0.0)),
+    ];
+    let lexical = vec![
+        with_id(7, row("a", "x", "1", 2.0)),
+        with_id(8, row("b", "w", "1", 0.0)),
+    ];
+    let bonus = Bonus::from([(1, 0.25), (8, 0.0)]);
+    let fused = compose(
+        dense,
+        lexical,
+        10,
+        &RetrievalConfig::default(),
+        &bonus,
+        &Selection::default(),
+    )
+    .unwrap();
+    let observed: Vec<_> = fused
+        .iter()
+        .map(|r| (r.row_id, r.root.as_str(), r.score, r.lexical, r.distance))
+        .collect();
+    // The lanes as `compose` normalizes them, best first.
+    let mut dense = vec![
+        row("b", "z", "1", 0.0),
+        row("a", "y", "1", -0.0),
+        row("a", "x", "1", -0.5),
+    ];
+    let mut lexical = vec![row("a", "x", "1", 2.0), row("b", "w", "1", 0.0)];
+    normalize(&mut dense);
+    normalize(&mut lexical);
+    let x = 0.0 + dense[2].score * 0.5 + lexical[0].score * 0.5 + 0.25;
+    assert_eq!(observed[0], (1, "x", x, Some(2.0), Some(0.5)));
+    assert_eq!(
+        observed[1..].iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(),
+        [(2, "y"), (3, "z"), (8, "w")]
+    );
+}

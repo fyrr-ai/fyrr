@@ -506,6 +506,8 @@ pub struct PreparedReader {
     // Native v2 reconstruction allocates scratch per root. Subjects and workers
     // share these publication-bound roots; admissions are immutable and shared.
     pub(crate) vector_roots: Arc<tokio::sync::OnceCell<Vec<Arc<dyn VectorIndex>>>>,
+    /// The tokenizers of the publication's analyzers, shared by its workers.
+    pub(crate) tokenizers: Arc<crate::excerpt::Tokenizers>,
     pub(crate) mirror: Arc<MirrorStore>,
     pub(crate) mirror_pin: Arc<MirrorLease>,
     pub(crate) generation_state: GenerationState,

@@ -1539,7 +1539,10 @@ async fn a_contains_claims_for_each_term_of_its_query() {
         .map(|i| format!("token{i}"))
         .collect::<Vec<_>>()
         .join(" ");
-    let terms = crate::excerpt::search_tokens(&Default::default(), &text).unwrap();
+    let tokenizer = crate::excerpt::Tokenizers::default()
+        .get(&Default::default())
+        .unwrap();
+    let terms = crate::excerpt::search_tokens(&*tokenizer, &text).unwrap();
     assert_eq!(terms, 128);
     let schema = Arc::new(Schema::new(vec![Field::new("tags", DataType::Utf8, false)]));
     let batch = RecordBatch::try_new(

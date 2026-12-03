@@ -51,12 +51,12 @@ impl FuzzyRights<'_> {
 /// What the text lane of a query matches and scores: whether a document needs
 /// every term, the full-text attributes it scores with their weights, and the
 /// edits it allows. No attribute named: `searchable_text`.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct TextMatch {
     pub(crate) all_terms: bool,
     pub(crate) attributes: Vec<(String, f32)>,
-    /// The edits, and the analyzer of the index of each attribute, in their order.
-    pub(crate) fuzzy: Option<(Fuzziness, Vec<Analyzer>)>,
+    /// The edits, and the tokenizer of the index of each attribute, in their order.
+    pub(crate) fuzzy: Option<(Fuzziness, Vec<Arc<dyn LanceTokenizer>>)>,
 }
 
 impl TextMatch {
@@ -92,9 +92,16 @@ impl TextMatch {
         let mut attributes = Vec::new();
         for (n, (attribute, weight)) in self.scored().into_iter().enumerate() {
             let mut text = text.to_owned();
-            if let Some((fuzziness, analyzers)) = &self.fuzzy {
-                for word in
-                    near_words(dataset, rights, attribute, *fuzziness, &analyzers[n], &text).await?
+            if let Some((fuzziness, tokenizers)) = &self.fuzzy {
+                for word in near_words(
+                    dataset,
+                    rights,
+                    attribute,
+                    *fuzziness,
+                    &*tokenizers[n],
+                    &text,
+                )
+                .await?
                 {
                     text.push(' ');
                     text.push_str(&word);
@@ -157,12 +164,6 @@ fn fuzzy_terms(
     Ok(terms)
 }
 
-fn tokenizer(analyzer: &Analyzer) -> Result<Box<dyn LanceTokenizer>> {
-    crate::analyzer_params(analyzer)
-        .and_then(|params| params.build())
-        .map_err(|_| ConfigurationInvalid)
-}
-
 /// A text that the analyzer of the index reduces to `word`, a term of the index: the
 /// word itself, or, where lowercasing made `İ` (the one letter it makes two characters
 /// of) an `i` and a combining dot, the word with the `İ` back. None for a stem that its
@@ -209,7 +210,7 @@ pub(super) async fn near_words(
     rights: Option<&FuzzyRights<'_>>,
     attribute: &str,
     fuzziness: Fuzziness,
-    analyzer: &Analyzer,
+    tokenizer: &dyn LanceTokenizer,
     text: &str,
 ) -> Result<Vec<String>> {
     let name = TextMatch::index(attribute);
@@ -229,7 +230,7 @@ pub(super) async fn near_words(
             .ok_or(IncompatibleIndex)?;
         segments.push(Arc::new(opened.clone()));
     }
-    let mut tokenizer = tokenizer(analyzer)?;
+    let mut tokenizer = tokenizer.box_clone();
     let mut of_term: HashMap<String, Vec<String>> = HashMap::new();
     let mut near = Vec::new();
     for (term, most) in fuzzy_terms(fuzziness, tokenizer.as_mut(), text)? {
@@ -374,13 +375,19 @@ impl PreparedReader {
         // `0` is refused where another value is, as `query_match: "any"` is.
         if let Some(fuzziness) = args.members.query_fuzziness {
             let analyzers = self.fuzzy_analyzers(&text)?;
-            text.fuzzy = (fuzziness != Fuzziness::Edits(0)).then_some((fuzziness, analyzers));
+            if fuzziness != Fuzziness::Edits(0) {
+                let tokenizers = analyzers
+                    .iter()
+                    .map(|analyzer| self.tokenizers.get(analyzer));
+                let tokenizers = tokenizers.collect::<lance_core::Result<_>>();
+                text.fuzzy = Some((fuzziness, tokenizers.map_err(|_| ConfigurationInvalid)?));
+            }
         }
-        if let Some((fuzziness, analyzers)) = &text.fuzzy {
+        if let Some((fuzziness, tokenizers)) = &text.fuzzy {
             for query in queries {
                 let mut edited = 0;
-                for analyzer in analyzers {
-                    let mut tokenizer = tokenizer(analyzer)?;
+                for tokenizer in tokenizers {
+                    let mut tokenizer = tokenizer.box_clone();
                     let terms = fuzzy_terms(*fuzziness, tokenizer.as_mut(), query)?;
                     edited += terms.iter().filter(|(_, edits)| *edits > 0).count();
                 }

@@ -20,6 +20,14 @@ use lance_index::scalar::{
 };
 use std::fmt::Write as _;
 
+/// The tokenizer of the default analyzer.
+fn default_tokenizer()
+-> Arc<dyn lance_index::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer> {
+    crate::excerpt::Tokenizers::default()
+        .get(&Analyzer::default())
+        .unwrap()
+}
+
 const ROWS: usize = 360;
 /// Rows `0..BASE_ROWS` are the first write; the rest are appended as a delta.
 const BASE_ROWS: usize = 300;
@@ -179,7 +187,7 @@ async fn report(dataset: &Dataset, delta: bool) -> String {
     // The index stems "needle" to "needl". "u42x7" has more words within two edits
     // than one term expands to.
     let fuzzy = TextMatch {
-        fuzzy: Some((Fuzziness::Edits(2), vec![Analyzer::default()])),
+        fuzzy: Some((Fuzziness::Edits(2), vec![default_tokenizer()])),
         ..TextMatch::default()
     };
     let mut out = String::new();
@@ -202,11 +210,11 @@ async fn report(dataset: &Dataset, delta: bool) -> String {
                         .map(|c| (c.root, c.score.to_bits()))
                         .collect::<Vec<_>>()
                 }
-                None if text == exact => unmasked(dataset, &query).await,
+                None if text.fuzzy.is_none() => unmasked(dataset, &query).await,
                 None => continue,
             };
             assert!(
-                text == exact || *name == "narrow" || !candidates.is_empty(),
+                text.fuzzy.is_none() || *name == "narrow" || !candidates.is_empty(),
                 "{query}"
             );
             writeln!(out, "{query:?} {name} {candidates:?}").unwrap();
@@ -327,7 +335,7 @@ async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
         .await
         .unwrap();
     let text = TextMatch {
-        fuzzy: Some((Fuzziness::Edits(1), vec![Analyzer::default()])),
+        fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()])),
         ..TextMatch::default()
     };
     let everyone = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
@@ -400,7 +408,7 @@ async fn a_full_first_pass_of_near_words_ends_the_search() {
                 None,
                 "searchable_text",
                 Fuzziness::Edits(edits),
-                &Analyzer::default(),
+                &*default_tokenizer(),
                 term,
             )
             .await
@@ -491,7 +499,7 @@ async fn fuzzy_roots(
     term: &str,
 ) -> Vec<String> {
     let text = TextMatch {
-        fuzzy: Some((Fuzziness::Edits(1), vec![Analyzer::default()])),
+        fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()])),
         ..TextMatch::default()
     };
     let rights = grant.map(|(rows, checks)| FuzzyRights {
@@ -543,7 +551,7 @@ async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
         None,
         "searchable_text",
         Fuzziness::Edits(1),
-        &Analyzer::default(),
+        &*default_tokenizer(),
         "zebra",
     )
     .await
@@ -595,7 +603,7 @@ async fn fuzzy_hits(
 ) -> (Vec<(String, u64)>, usize) {
     use super::lexical::FUZZY_HOLDS;
     let text = TextMatch {
-        fuzzy: Some((Fuzziness::Edits(1), vec![Analyzer::default()])),
+        fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()])),
         ..TextMatch::default()
     };
     let rights = grant.map(|rows| FuzzyRights {
