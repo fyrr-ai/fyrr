@@ -461,8 +461,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 ### Added
 
 - The connector SDK packs content batches with `ContentBatcher`: it builds and checks
-  each change once, joins the built rows into a batch, keeps a later change of a root in
-  place of the pending one, and tells the connector when a change alone is over a batch.
+  each change once, joins the built rows into a batch, starts a new batch for a root that
+  is already pending, and tells the connector when a change alone is over a batch.
   Local files and the example provider use it. A local-files batch near
   `limits.max_bytes` now ends where the bound of each row with its bitmaps says, which
   may be one file earlier than before ([#761](https://github.com/fyrr-ai/fyrr/issues/761)).

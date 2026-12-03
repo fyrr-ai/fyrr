@@ -196,7 +196,7 @@ def test_a_batcher_builds_and_checks_each_change_once(monkeypatch: pytest.Monkey
     assert rows_to_json(rows) == expected
 
 
-def test_a_batcher_keeps_rows_and_bytes_and_replaces_a_root_in_place() -> None:
+def test_a_batcher_keeps_rows_and_bytes() -> None:
     from fyrr_connectors import ContentBatcher, Limits
 
     def upsert(root: str, text: str) -> Upsert:
@@ -212,16 +212,16 @@ def test_a_batcher_keeps_rows_and_bytes_and_replaces_a_root_in_place() -> None:
     batcher = ContentBatcher(limits)
     for root in "ab":
         batcher.add(ContentBatcher.encode(upsert(root, "x" * 1000)))
-    # A later change of `a` replaces it in place and frees its bytes.
-    again = ContentBatcher.encode(upsert("a", "y" * 1000))
-    assert batcher.fits(again)
-    batcher.add(again)
-    assert len(batcher) == 2 and not batcher.full
     third = ContentBatcher.encode(upsert("c", "z" * 1000))
     assert not batcher.fits(third)
+    # A root appears once per batch.
+    again = ContentBatcher.encode(upsert("a", "y" * 1000))
+    assert not batcher.fits(again)
+    with pytest.raises(ContractViolation, match="once per batch"):
+        batcher.add(again)
     changes, rows = batcher.take()
     assert [change.root_id for change in changes] == ["a", "b"]
-    assert rows.column("source_revision").to_pylist() == ["y" * 8, "x" * 8]
+    assert rows.column("source_revision").to_pylist() == ["x" * 8, "x" * 8]
     assert rows.get_total_buffer_size() <= limits.max_bytes
     batcher.add(third)
     big = ContentBatcher.encode(upsert("d", "w" * limits.max_bytes))
@@ -287,34 +287,51 @@ def _document(root: str, revision: str, text: str = "Body.") -> Upsert:
     )
 
 
-def test_a_conditional_change_never_replaces_the_change_it_expects() -> None:
+def test_every_change_of_a_repeated_root_reaches_fyrr_in_its_order() -> None:
+    from dataclasses import replace
+
     from fyrr_connectors import ContentBatcher, Limits
 
-    limits = Limits(max_rows=256, max_bytes=1 << 20, document_max_bytes=1 << 20)
-    # The delete expects `v2`, which only the pending upsert makes.
-    batches = _pack(
-        ContentBatcher(limits),
-        [_document("a", "v2"), Delete(root_id="a", expected_prior_revision="v2")],
-    )
-    assert batches == [[("a", "Upsert")], [("a", "Delete")]]
-    batcher = ContentBatcher(limits)
-    batcher.add(batcher.encode(_document("a", "v2")))
-    conditional = batcher.encode(Delete(root_id="a", expected_prior_revision="v2"))
-    with pytest.raises(ContractViolation, match="take first"):
-        batcher.add(conditional)
-    # Without a condition a later change still takes the earlier one's place.
-    assert _pack(ContentBatcher(limits), [_document("a", "v2"), Delete(root_id="a")]) == [
-        [("a", "Delete")]
+    def pack(changes, max_bytes):
+        limits = Limits(max_rows=256, max_bytes=max_bytes, document_max_bytes=1 << 20)
+        return _pack(ContentBatcher(limits), changes)
+
+    # A delete of `a`, another root, then `a` again: the delete is not dropped
+    # or overtaken, and `a` starts the next batch.
+    a = _document("a", "v2", "x" * 1000)
+    exact = ContentBatcher.encode(a).rows.get_total_buffer_size()
+    assert pack([Delete(root_id="a"), _document("b", "v1"), a], exact) == [
+        [("a", "Delete"), ("b", "Upsert")],
+        [("a", "Upsert")],
+    ]
+    # A newer upsert then a stale delete: both reach fyrr, which orders them.
+    newer = replace(_document("a", "v2"), revision_order=2)
+    stale = Delete(root_id="a", source_revision="v1", revision_order=1)
+    assert pack([newer, stale], 1 << 20) == [[("a", "Upsert")], [("a", "Delete")]]
+    # A conditional delete follows the upsert that makes its expected revision.
+    conditional = Delete(root_id="a", expected_prior_revision="v2")
+    assert pack([_document("a", "v2"), conditional], 1 << 20) == [
+        [("a", "Upsert")],
+        [("a", "Delete")],
     ]
 
 
-def test_a_change_that_replaces_the_only_pending_one_is_weighed_alone() -> None:
-    from fyrr_connectors import ContentBatcher, Limits
+def test_a_join_that_is_not_one_batch_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fyrr_connectors import arrow
 
-    upsert = _document("a", "v2", "x" * 1000)
-    encoded = ContentBatcher.encode(upsert)
-    exact = encoded.rows.get_total_buffer_size()
-    assert encoded.weight > exact  # its weight counts bitmaps a joined batch may need
-    limits = Limits(max_rows=256, max_bytes=exact, document_max_bytes=1 << 20)
-    # The upsert replaces the pending delete and fits alone: one batch, not two.
-    assert _pack(ContentBatcher(limits), [Delete(root_id="a"), upsert]) == [[("a", "Upsert")]]
+    row = document_changes([_document("a", "v2")])
+
+    class SplitTable:
+        @staticmethod
+        def from_batches(batches, schema):
+            return SplitTable()
+
+        def combine_chunks(self):
+            return self
+
+        def to_batches(self):
+            return [row, row]
+
+    monkeypatch.setattr(arrow.pa, "Table", SplitTable)
+    with pytest.raises(ContractViolation, match="not one batch"):
+        arrow.join_document_changes([row])
