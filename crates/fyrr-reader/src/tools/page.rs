@@ -361,7 +361,8 @@ impl PreparedReader {
         let common: Option<DocumentMetadata> =
             serde_json::from_str(strings(batch, "metadata_json")?.value(row))
                 .map_err(|_| StorageUnavailable)?;
-        let common = self.with_connector_columns(batch, row, common.ok_or(StorageUnavailable)?)?;
+        let mut common = common.ok_or(StorageUnavailable)?;
+        self.connector_arrays(batch)?.apply(row, &mut common)?;
         if result
             .documents
             .last()

@@ -51,10 +51,20 @@ fn sorted(mut rows: Vec<Candidate>) -> Result<Vec<Candidate>> {
 /// A lane's rows `sorted`, with the best row of each record: a lane may hold a
 /// record more than once. Rows that are already one per record need `sorted` only.
 fn ranked(rows: Vec<Candidate>) -> Result<Vec<Candidate>> {
-    let mut rows = sorted(rows)?;
+    Ok(first_of_each(sorted(rows)?, Candidate::key))
+}
+/// The first row of each `unit`, in the order of `rows`.
+fn first_of_each(
+    mut rows: Vec<Candidate>,
+    unit: impl Fn(&Candidate) -> (&str, &str, &str),
+) -> Vec<Candidate> {
     let mut seen = BTreeSet::new();
-    rows.retain(|r| seen.insert((r.source.clone(), r.root.clone(), r.record.clone())));
-    Ok(rows)
+    // The units borrow the rows: mark the rows to keep first, then keep them.
+    let keep: Vec<bool> = rows.iter().map(|row| seen.insert(unit(row))).collect();
+    drop(seen);
+    let mut keep = keep.into_iter();
+    rows.retain(|_| keep.next().unwrap_or(false));
+    rows
 }
 fn normalize(rows: &mut [Candidate]) {
     if rows.is_empty() {
@@ -90,15 +100,11 @@ pub(crate) struct ValueCap {
 }
 impl Selection {
     /// What counts as one hit: a document, or with `records` a record.
-    fn unit(&self, row: &Candidate) -> (String, String, String) {
+    fn unit<'a>(&self, row: &'a Candidate) -> (&'a str, &'a str, &'a str) {
         (
-            row.source.clone(),
-            row.root.clone(),
-            if self.records {
-                row.record.clone()
-            } else {
-                String::new()
-            },
+            &row.source,
+            &row.root,
+            if self.records { &row.record } else { "" },
         )
     }
     /// The best row of each document, or with `records` every row, in the order of `rows`.
@@ -108,10 +114,7 @@ impl Selection {
             // and the union holds each record once.
             return rows;
         }
-        let mut seen = BTreeSet::new();
-        rows.into_iter()
-            .filter(|row| seen.insert(self.unit(row)))
-            .collect()
+        first_of_each(rows, |row| self.unit(row))
     }
 }
 /// How many hits each value of each capped attribute has among those selected.
@@ -199,60 +202,83 @@ pub(crate) fn compose(
     }
     normalize(&mut dense);
     normalize(&mut lexical);
-    let mut union: BTreeMap<(String, String, String), Candidate> = BTreeMap::new();
-    for (lane, weight) in [
+    // Each record once: the lane and place of its first row, its fused score
+    // and the raw scores of its lanes. The keys borrow the lanes, and the rows
+    // move out of them after.
+    let mut union = BTreeMap::new();
+    for (lane, (rows, weight)) in [
         (&dense, retrieval.dense_weight),
         (&lexical, 1.0 - retrieval.dense_weight),
-    ] {
-        for row in lane {
-            let key = (row.source.clone(), row.root.clone(), row.record.clone());
-            let entry = union.entry(key).or_insert_with(|| Candidate {
-                score: 0.0,
-                ..row.clone()
-            });
-            entry.score += row.score * weight;
-            entry.lexical = entry.lexical.or(row.lexical);
-            entry.distance = entry.distance.or(row.distance);
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (place, row) in rows.iter().enumerate() {
+            let (_, _, score, lexical, distance) = union
+                .entry(row.key())
+                .or_insert((lane, place, 0.0, None, None));
+            *score += row.score * weight;
+            *lexical = lexical.or(row.lexical);
+            *distance = distance.or(row.distance);
         }
     }
-    // The boosts weigh in the fused score, before the hits are picked.
-    for row in union.values_mut() {
-        row.score += bonus.get(&row.row_id).copied().unwrap_or(0.0);
-    }
+    let union: Vec<_> = union.into_values().collect();
+    let mut lanes = [dense, lexical];
+    let union = union
+        .into_iter()
+        .map(|(lane, place, score, lexical, distance)| {
+            let row = &mut lanes[lane][place];
+            Candidate {
+                row_id: row.row_id,
+                source: std::mem::take(&mut row.source),
+                root: std::mem::take(&mut row.root),
+                record: std::mem::take(&mut row.record),
+                // The boosts weigh in the fused score, before the hits are picked.
+                score: score + bonus.get(&row.row_id).copied().unwrap_or(0.0),
+                lexical,
+                distance,
+            }
+        })
+        .collect();
+    // The union holds one row per record.
+    let rows = selection.group(sorted(union)?);
     let mut selected = Vec::new();
     let mut skipped = Vec::new();
     let mut tally = Tally::new(selection);
-    let mut sources = BTreeMap::<String, usize>::new();
-    // The union holds one row per record.
-    for row in selection.group(sorted(union.into_values().collect())?) {
+    let mut sources = BTreeMap::<&str, usize>::new();
+    for (index, row) in rows.iter().enumerate() {
         if selected.len() == limit {
             break;
         }
-        if tally.full(&row) {
+        if tally.full(row) {
             continue;
         }
-        let of_source = sources.entry(row.source.clone()).or_default();
+        let of_source = sources.entry(&row.source).or_default();
         if retrieval.source_cap != 0 && *of_source == retrieval.source_cap {
-            skipped.push(row);
+            skipped.push(index);
             continue;
         }
         *of_source += 1;
-        tally.take(&row);
-        selected.push(row);
+        tally.take(row);
+        selected.push(index);
     }
     // The source cap spreads the head of the answer; it never shortens the answer.
     // A cap on a value does: a row over it is no hit.
-    for row in skipped {
+    for index in skipped {
         if selected.len() == limit {
             break;
         }
-        if tally.full(&row) {
+        if tally.full(&rows[index]) {
             continue;
         }
-        tally.take(&row);
-        selected.push(row);
+        tally.take(&rows[index]);
+        selected.push(index);
     }
-    Ok(selected)
+    let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
+    Ok(selected
+        .into_iter()
+        .filter_map(|index| rows[index].take())
+        .collect())
 }
 
 /// Reciprocal rank fusion of ranked lists of documents, one per sub-query: a

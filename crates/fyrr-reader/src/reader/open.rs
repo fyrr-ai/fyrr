@@ -200,6 +200,7 @@ impl PreparedReader {
             indexes,
             fallback_probes: config.reader.nprobes.saturating_mul(2),
             vector_roots: Arc::default(),
+            tokenizers: Arc::default(),
             mirror,
             mirror_pin,
             generation_state,
@@ -428,6 +429,7 @@ impl PreparedReader {
         let admission_cache = self.admission_cache.clone();
         let indexes = self.indexes.clone();
         let vector_roots = self.vector_roots.clone();
+        let tokenizers = self.tokenizers.clone();
         let mirror_pin = self.mirror_pin.clone();
         let generation_id = self.generation_id.clone();
         let native_session = self.native_session.clone();
@@ -479,6 +481,7 @@ impl PreparedReader {
                 indexes: indexes.clone(),
                 fallback_probes,
                 vector_roots: vector_roots.clone(),
+                tokenizers,
                 mirror,
                 mirror_pin: mirror_pin.clone(),
                 generation_state,

@@ -7,6 +7,7 @@ use fyrr_core::limits::mcp::MAX_HIGHLIGHTS;
 use fyrr_core::mcp::Excerpt;
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
+use std::sync::Arc;
 
 /// The analyzer of the full-text index of `searchable_text`, which the writer
 /// builds the index with and highlights and excerpts match with: the `analyzer`
@@ -49,12 +50,33 @@ pub fn analyzer_params(analyzer: &Analyzer) -> lance_core::Result<InvertedIndexP
     Ok(fts)
 }
 
-/// How many tokens an index built with `analyzer` cuts the search `text` into,
-/// each repeat counted: the terms a full-text search of it looks up.
-pub(crate) fn search_tokens(analyzer: &Analyzer, text: &str) -> Result<u64, String> {
-    let mut tokenizer = analyzer_params(analyzer)
-        .and_then(|params| params.build())
-        .map_err(|error| error.to_string())?;
+/// The tokenizers of a generation's analyzers, each built at its first use and
+/// cloned after it: an analyzer is fixed for a publication, building one with a
+/// language allocates its stop words (the `unicode` tokenizer those of every
+/// language), and a clone shares them.
+#[derive(Debug, Default)]
+pub(crate) struct Tokenizers(std::sync::Mutex<Vec<(Analyzer, Arc<dyn LanceTokenizer>)>>);
+impl Tokenizers {
+    /// The tokenizer of `analyzer`, as the index cuts and reduces its terms;
+    /// `box_clone` it to tokenize.
+    pub(crate) fn get(&self, analyzer: &Analyzer) -> lance_core::Result<Arc<dyn LanceTokenizer>> {
+        let mut built = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, tokenizer)) = built.iter().find(|(known, _)| known == analyzer) {
+            return Ok(tokenizer.clone());
+        }
+        let tokenizer: Arc<dyn LanceTokenizer> = analyzer_params(analyzer)?.build()?.into();
+        built.push((analyzer.clone(), tokenizer.clone()));
+        Ok(tokenizer)
+    }
+}
+
+/// How many tokens `tokenizer`, the tokenizer of an index, cuts the search
+/// `text` into, each repeat counted: the terms a full-text search of it looks up.
+pub(crate) fn search_tokens(tokenizer: &dyn LanceTokenizer, text: &str) -> Result<u64, String> {
+    let mut tokenizer = tokenizer.box_clone();
     let mut stream = tokenizer.token_stream_for_search(text);
     let mut tokens = 0;
     while stream.try_next()?.is_some() {
@@ -186,15 +208,23 @@ impl Terms {
 
 fn select(matcher: &mut AnalyzedMatcher<'_>, text: &str, cap: u32) -> Result<Excerpt, String> {
     let cap = cap as usize;
+    // A query without terms matches nothing: the head of the text, as the
+    // fallback would find it, without tokenizing the text.
+    if matcher.terms() == 0 {
+        return Ok(head(text, cap));
+    }
     let spans = sentence_spans(text);
     let words = matcher.terms().div_ceil(64);
     let mut matches = vec![0u64; words * spans.len()];
+    let mut skipped = false;
     for (index, span) in spans.iter().enumerate() {
         if span.end_cp - span.start_cp <= cap {
             matcher.fill(
                 &text[span.start..span.end],
                 &mut matches[index * words..(index + 1) * words],
             )?;
+        } else {
+            skipped = true;
         }
     }
     let mut covered = vec![0u64; words];
@@ -259,7 +289,32 @@ fn select(matcher: &mut AnalyzedMatcher<'_>, text: &str, cap: u32) -> Result<Exc
             spans[right].end_cp,
         ));
     }
+    // Every sentence was tokenized and none holds a term. Where only ASCII
+    // white space lies between the sentences, every tokenizer ends a token at
+    // each edge and starts over after it, so the tokens of the whole text are
+    // those of its sentences and the fallback would find nothing either. Other
+    // white space, such as a no-break space after a full stop, may be inside a
+    // `whitespace` or `unicode` token that crosses the edge.
+    let starts = spans.iter().map(|span| span.start).chain([text.len()]);
+    let ends = std::iter::once(0).chain(spans.iter().map(|span| span.end));
+    let space = |gap: &str| gap.bytes().all(|byte| byte.is_ascii_whitespace());
+    if !skipped
+        && starts
+            .zip(ends)
+            .all(|(start, end)| space(&text[end..start]))
+    {
+        return Ok(head(text, cap));
+    }
     matcher.fallback(text, cap, &mut covered)
+}
+
+/// The first `cap` codepoints of `text`.
+fn head(text: &str, cap: usize) -> Excerpt {
+    let end = text
+        .char_indices()
+        .nth(cap)
+        .map_or(text.len(), |(at, _)| at);
+    passage(text, 0, end, 0, text[..end].chars().count())
 }
 
 struct AnalyzedMatcher<'a> {
@@ -305,16 +360,14 @@ impl AnalyzedMatcher<'_> {
         };
         // The codepoint range and the term of every matching token, in order.
         let mut found = Vec::new();
-        if !self.terms.is_empty() {
-            let mut stream = self.tokenizer.token_stream_for_doc(text);
-            while let Some(token) = stream.try_next()? {
-                if let Ok(term) = self.terms.binary_search(&token.text) {
-                    found.push((
-                        codepoint(token.offset_from),
-                        codepoint(token.offset_to),
-                        term,
-                    ));
-                }
+        let mut stream = self.tokenizer.token_stream_for_doc(text);
+        while let Some(token) = stream.try_next()? {
+            if let Ok(term) = self.terms.binary_search(&token.text) {
+                found.push((
+                    codepoint(token.offset_from),
+                    codepoint(token.offset_to),
+                    term,
+                ));
             }
         }
         found.sort_unstable();

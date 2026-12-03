@@ -538,3 +538,106 @@ fn highlights_of_every_passage_are_the_tokens_of_the_whole_record() {
         }
     }
 }
+
+/// Where no sentence within the cap holds a term, the passage is the one the
+/// fallback finds by tokenizing the whole record: the head of the record when
+/// the query has no terms, or when the sentences tile the record with ASCII
+/// white space between them, and a window around a token that crosses a
+/// sentence edge otherwise. In every analyzer, with a no-break space after a
+/// full stop, `İ`, CJK, terms at sentence and window edges, and records longer
+/// than the cap.
+#[test]
+fn a_passage_without_a_sentence_window_is_the_one_of_the_fallback() {
+    let analyzers = [
+        serde_json::json!({}),
+        serde_json::json!({"analyzer": {"tokenizer": "whitespace"}}),
+        serde_json::json!({"analyzer": {"tokenizer": "unicode"}}),
+        serde_json::json!({"analyzer": {"language": "english"}}),
+        serde_json::json!({"analyzer": {"tokenizer": "unicode", "language": "german"}}),
+        serde_json::json!({"analyzer": {"tokenizer": "whitespace", "ascii_folding": true}}),
+    ];
+    let long = format!("{} cat {}. Dog.", "x ".repeat(30), "y ".repeat(30));
+    let records = [
+        "cat.\u{a0}Dog ran. A cat.",
+        "Dog ran.\u{a0}cat. End.",
+        "cat.\u{a0}dog",
+        "\u{a0}cat. Dog.",
+        "Dog. cat \u{a0}",
+        "Dog. Cat.\u{b}dog. End.",
+        "Dog.\n\u{a0}\ncat. End.",
+        "Dog.\n\n\u{2028}cat",
+        "İstanbul. Dog. İSTANBUL ist.",
+        "東京。大阪. 世界こんにちは. cat 世界.",
+        "Ok. 研究生命起源. End.",
+        "Dog ran. Cat sat.\u{3000}Mice.",
+        "cat\u{202f}dog. 10\u{202f}000.",
+        &long,
+        "",
+        "   ",
+        "\u{a0}",
+    ];
+    let queries = [
+        "",
+        "zebra",
+        "cat",
+        "cat.\u{a0}dog",
+        "\u{a0}",
+        "istanbul İstanbul",
+        "世界 起源",
+        "dog. cat",
+        "\u{a0}cat",
+    ];
+    for extra in analyzers {
+        let namespace = namespace(extra);
+        for record in records {
+            let length = u32::try_from(record.chars().count()).unwrap();
+            let spans = sentence_spans(record);
+            for query in queries {
+                let terms = terms(&namespace, query);
+                let sentence_holds_term = |cap: usize| {
+                    spans
+                        .iter()
+                        .filter(|span| span.end_cp - span.start_cp <= cap)
+                        .any(|span| {
+                            let mut bits = vec![0u64; terms.terms.len().div_ceil(64)];
+                            AnalyzedMatcher {
+                                terms: &terms.terms,
+                                tokenizer: terms.tokenizer.box_clone(),
+                            }
+                            .fill(&record[span.start..span.end], &mut bits)
+                            .unwrap();
+                            bits.iter().any(|word| *word != 0)
+                        })
+                };
+                for cap in (1..=length + 1).chain([7, 64, 1200]) {
+                    if sentence_holds_term(cap as usize) {
+                        continue;
+                    }
+                    let mut covered = vec![0u64; terms.terms.len().div_ceil(64)];
+                    let fallback = AnalyzedMatcher {
+                        terms: &terms.terms,
+                        tokenizer: terms.tokenizer.box_clone(),
+                    }
+                    .fallback(record, cap as usize, &mut covered)
+                    .unwrap();
+                    assert_eq!(
+                        terms.select(record, cap).unwrap(),
+                        fallback,
+                        "{namespace:?} {record:?} {query:?} cap {cap}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A token that crosses a sentence edge at a no-break space is found by the
+/// fallback, although every sentence is within the cap and holds no term.
+#[test]
+fn a_token_across_a_sentence_edge_is_found() {
+    let record = "Ab. Cd. Ef. Gh. Ij. Kl. Dog.\u{a0}cat end.";
+    let whitespace = serde_json::json!({"analyzer": {"tokenizer": "whitespace"}});
+    let excerpt = select_in(whitespace, record, "dog.\u{a0}cat", 20);
+    assert!(excerpt.text.contains("Dog.\u{a0}cat"), "{excerpt:?}");
+    assert_ne!(excerpt.start, 0);
+}

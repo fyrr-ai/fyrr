@@ -31,12 +31,80 @@ struct RenderedHits {
     selection_us: u64,
 }
 
+/// A row's stored metadata as a hit reads it, in one pass: the record revision
+/// and text length, and the common metadata but the connector's map, which only
+/// `fetch` returns. The writer's private state is skipped unread.
 #[derive(serde::Deserialize)]
-struct StoredText {
+struct StoredRow {
     #[serde(rename = "_fyrr_record_revision")]
     revision: String,
     #[serde(rename = "_fyrr_text_utf8_bytes")]
     bytes: u64,
+    source_uri: String,
+    source_type: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    team: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The typed connector columns of a batch, looked up once: none in a namespace
+/// written through the API.
+pub(crate) struct ConnectorColumns<'a>(Option<ConnectorArrays<'a>>);
+struct ConnectorArrays<'a> {
+    title: &'a StringArray,
+    team: &'a StringArray,
+    status: &'a StringArray,
+    labels: &'a ListArray,
+    created_at: &'a TimestampMicrosecondArray,
+}
+impl ConnectorColumns<'_> {
+    /// Sets the fields of `metadata` that its namespace stores as columns to
+    /// their values in `row`; a missing value is none.
+    pub(crate) fn apply(
+        &self,
+        row: usize,
+        metadata: &mut fyrr_core::connector::DocumentMetadata,
+    ) -> Result<()> {
+        let Some(columns) = &self.0 else {
+            return Ok(());
+        };
+        let text = |array: &StringArray| (!array.is_null(row)).then(|| array.value(row).to_owned());
+        metadata.title = text(columns.title);
+        metadata.team = text(columns.team);
+        metadata.status = text(columns.status);
+        metadata.labels = if columns.labels.is_null(row) {
+            Vec::new()
+        } else {
+            let items = columns.labels.value(row);
+            let items = items
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or(PublicationRowsInvalid)?;
+            (0..items.len())
+                .map(|item| items.value(item).to_owned())
+                .collect()
+        };
+        metadata.created_at = if columns.created_at.is_null(row) {
+            None
+        } else {
+            let micros = columns.created_at.value(row);
+            Some(chrono::DateTime::from_timestamp_micros(micros).ok_or(PublicationRowsInvalid)?)
+        };
+        Ok(())
+    }
 }
 
 impl PreparedReader {
@@ -118,33 +186,21 @@ impl PreparedReader {
         CONNECTOR_COLUMNS.iter().map(|(name, _)| *name).collect()
     }
 
-    /// `metadata` with the fields that its namespace stores as typed columns
-    /// taken from `row` of `batch`, which holds [`Self::connector_columns`].
-    pub(crate) fn with_connector_columns(
+    /// The typed connector columns of `batch`, which holds [`Self::connector_columns`].
+    pub(crate) fn connector_arrays<'a>(
         &self,
-        batch: &RecordBatch,
-        row: usize,
-        mut metadata: fyrr_core::connector::DocumentMetadata,
-    ) -> Result<fyrr_core::connector::DocumentMetadata> {
-        let names: Vec<String> = self
-            .connector_columns()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        if names.is_empty() {
-            return Ok(metadata);
+        batch: &'a RecordBatch,
+    ) -> Result<ConnectorColumns<'a>> {
+        if self.connector_columns().is_empty() {
+            return Ok(ConnectorColumns(None));
         }
-        let mut values = self.row_attributes(batch, row, &names)?;
-        let mut take = |name: &str| values.remove(name).unwrap_or(Value::Null);
-        let invalid = |_| PublicationRowsInvalid;
-        metadata.title = serde_json::from_value(take("title")).map_err(invalid)?;
-        metadata.team = serde_json::from_value(take("team")).map_err(invalid)?;
-        metadata.status = serde_json::from_value(take("status")).map_err(invalid)?;
-        metadata.labels = serde_json::from_value::<Option<_>>(take("labels"))
-            .map_err(invalid)?
-            .unwrap_or_default();
-        metadata.created_at = serde_json::from_value(take("created_at")).map_err(invalid)?;
-        Ok(metadata)
+        Ok(ConnectorColumns(Some(ConnectorArrays {
+            title: strings(batch, "title")?,
+            team: strings(batch, "team")?,
+            status: strings(batch, "status")?,
+            labels: column(batch, "labels", PublicationRowsInvalid)?,
+            created_at: column(batch, "created_at", PublicationRowsInvalid)?,
+        })))
     }
 
     /// One row's values of the returned columns; a missing value is `null`.
@@ -255,9 +311,11 @@ impl PreparedReader {
                 rendered.selection_us += micros(selection_start.elapsed());
             }
             if fields.is_some_and(|fields| fields.highlights) {
-                let mut tokenizer = crate::fts_params(&self.config.namespace)
-                    .and_then(|params| params.build())
-                    .map_err(|_| ConfigurationInvalid)?;
+                let mut tokenizer = self
+                    .tokenizers
+                    .get(&self.config.namespace.settings.analyzer)
+                    .map_err(|_| ConfigurationInvalid)?
+                    .box_clone();
                 for (hit, (query, row_id)) in rendered.hits.iter_mut().zip(queries) {
                     // A hit of another output has no text to read.
                     if let Some(excerpt) = &mut hit.excerpt {
@@ -340,23 +398,30 @@ impl PreparedReader {
             .map(|(row, id)| (*id, row))
             .collect();
         let texts = strings(&batch, "metadata_json")?;
+        let connector = self.connector_arrays(&batch)?;
         // A row that several sub-queries select is read once: what is read here
         // depends on the row alone, and the excerpts stay per hit.
         for row_id in &row_ids {
             let row = *rows.get(row_id).ok_or(StorageUnavailable)?;
-            let raw = texts.value(row);
-
-            // Typed parsing skips potentially large private permission state.
-            let stored: StoredText =
-                serde_json::from_str(raw).map_err(|_| PublicationRowsInvalid)?;
+            let stored: StoredRow =
+                serde_json::from_str(texts.value(row)).map_err(|_| PublicationRowsInvalid)?;
             fyrr_core::limits::check_digest("record_revision", &stored.revision)
                 .map_err(|_| PublicationRowsInvalid)?;
-            let private = (stored.revision, stored.bytes);
-            let common: Option<fyrr_core::connector::DocumentMetadata> =
-                serde_json::from_str(raw).map_err(|_| PublicationRowsInvalid)?;
-            let common =
-                self.with_connector_columns(&batch, row, common.ok_or(PublicationRowsInvalid)?)?;
-            metadata.insert(*row_id, (common, private));
+            let mut common = fyrr_core::connector::DocumentMetadata {
+                source_uri: stored.source_uri,
+                source_type: stored.source_type,
+                title: stored.title,
+                author: stored.author,
+                team: stored.team,
+                project: stored.project,
+                status: stored.status,
+                labels: stored.labels,
+                created_at: stored.created_at,
+                updated_at: stored.updated_at,
+                connector_map: None,
+            };
+            connector.apply(row, &mut common)?;
+            metadata.insert(*row_id, (common, (stored.revision, stored.bytes)));
             if !returned.is_empty() {
                 attributes.insert(*row_id, self.row_attributes(&batch, row, returned)?);
             }
@@ -454,8 +519,8 @@ impl PreparedReader {
         // Excerpts are selected with the tokens of the index analyzer, as highlights match.
         let tokenizer = (excerpts > 0)
             .then(|| {
-                crate::fts_params(&self.config.namespace)
-                    .and_then(|params| params.build())
+                self.tokenizers
+                    .get(&self.config.namespace.settings.analyzer)
                     .map_err(|_| ConfigurationInvalid)
             })
             .transpose()?;

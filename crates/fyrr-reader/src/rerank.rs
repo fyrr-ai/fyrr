@@ -131,44 +131,96 @@ impl Reranker {
     }
 }
 
-/// Lowercase alphanumeric terms, excluding underscores, shorter than 40 bytes.
-fn terms(text: &str) -> std::collections::BTreeSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
+/// Lowercase alphanumeric terms, excluding underscores, shorter than 40 bytes,
+/// sorted and without duplicates.
+fn terms(text: &str) -> Vec<String> {
+    let terms: std::collections::BTreeSet<_> = text
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|term| !term.is_empty() && term.len() < 40)
         .map(str::to_lowercase)
-        .collect()
+        .collect();
+    terms.into_iter().collect()
 }
 
-/// With a bound, the `chars`-character window holding the most distinct query
-/// terms, stepping by a third of the bound; the earliest window wins ties.
-/// Records within the bound, or without one, are sent whole.
-fn window<'a>(text: &'a str, query: &str, chars: Option<usize>) -> &'a str {
+/// The place of `piece` in `wanted`, the [`terms`] of a query, if it is one of them.
+fn term_of(piece: &str, wanted: &[String]) -> Option<usize> {
+    if piece.len() >= 40 {
+        return None;
+    }
+    if piece.is_ascii() {
+        let lower = piece.bytes().map(|byte| byte.to_ascii_lowercase());
+        return wanted
+            .binary_search_by(|term| term.bytes().cmp(lower.clone()))
+            .ok();
+    }
+    wanted.binary_search(&piece.to_lowercase()).ok()
+}
+
+/// With a bound, the `chars`-character window holding the most distinct terms
+/// of `wanted`, stepping by a third of the bound; the earliest window wins
+/// ties. A window holds the [`terms`] of its own text, so a word it cuts counts
+/// by the part inside it. Records within the bound, or without one, are sent
+/// whole.
+fn window<'a>(text: &'a str, wanted: &[String], chars: Option<usize>) -> &'a str {
     let Some(chars) = chars else {
         return text;
     };
-    let bounds: Vec<usize> = text
-        .char_indices()
-        .map(|(offset, _)| offset)
-        .chain(std::iter::once(text.len()))
-        .collect();
-    let count = bounds.len() - 1;
+    // ASCII text needs no codepoint-to-byte map.
+    let ascii = text.is_ascii();
+    let bounds: Vec<usize> = if ascii {
+        Vec::new()
+    } else {
+        text.char_indices()
+            .map(|(offset, _)| offset)
+            .chain(std::iter::once(text.len()))
+            .collect()
+    };
+    let count = if ascii { text.len() } else { bounds.len() - 1 };
     if count <= chars {
         return text;
     }
-    let wanted = terms(query);
+    let byte = |cp: usize| if ascii { cp } else { bounds[cp] };
+    // Each word of the text, in codepoints, with the term it is whole.
+    let mut words = Vec::new();
+    let mut start = None;
+    for (at, c) in text.chars().chain(std::iter::once(' ')).enumerate() {
+        match (start, c.is_alphanumeric()) {
+            (None, true) => start = Some(at),
+            (Some(from), false) => {
+                words.push((from, at, term_of(&text[byte(from)..byte(at)], wanted)));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    let mut found = vec![false; wanted.len()];
     let mut best = (0, 0);
     for start in (0..count - chars)
         .step_by((chars / 3).max(1))
         .chain(std::iter::once(count - chars))
     {
-        let found = terms(&text[bounds[start]..bounds[start + chars]])
-            .intersection(&wanted)
-            .count();
+        let end = start + chars;
+        found.fill(false);
+        let first = words.partition_point(|(_, to, _)| *to <= start);
+        for (from, to, term) in words[first..].iter().take_while(|(from, _, _)| *from < end) {
+            let term = if *from >= start && *to <= end {
+                *term
+            } else {
+                term_of(
+                    &text[byte((*from).max(start))..byte((*to).min(end))],
+                    wanted,
+                )
+            };
+            if let Some(term) = term {
+                found[term] = true;
+            }
+        }
+        let found = found.iter().filter(|found| **found).count();
         if found > best.0 {
             best = (found, start);
         }
     }
-    &text[bounds[best.1]..bounds[best.1 + chars]]
+    &text[byte(best.1)..byte(best.1 + chars)]
 }
 
 #[derive(Deserialize)]
@@ -495,6 +547,7 @@ async fn prepare_rerank_documents(
         let ids = ids(&batch)?;
         let text = strings(&batch, column)?;
         let mut texts = Vec::new();
+        let wanted = terms(queries[documents.len()]);
         let mut bytes = queries[documents.len()].len();
         let mut oversized = false;
         for row in head {
@@ -516,7 +569,7 @@ async fn prepare_rerank_documents(
                 } else {
                     text.value(index)
                 },
-                queries[documents.len()],
+                &wanted,
                 config.settings.text_chars,
             );
             bytes += body.len();

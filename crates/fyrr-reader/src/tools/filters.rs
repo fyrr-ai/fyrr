@@ -635,12 +635,17 @@ impl PreparedReader {
         } else {
             0
         };
+        let tokenizer = self
+            .tokenizers
+            .get(analyzer)
+            .map_err(|_| IncompatibleIndex)?;
         Ok(ContainsScan {
             query,
             segments,
             unindexed,
             array,
-            terms: crate::excerpt::search_tokens(analyzer, text).map_err(|_| IncompatibleIndex)?,
+            terms: crate::excerpt::search_tokens(&*tokenizer, text)
+                .map_err(|_| IncompatibleIndex)?,
             positions,
         })
     }
