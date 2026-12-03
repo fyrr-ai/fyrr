@@ -3,6 +3,7 @@
 use crate::{Result, WriterError};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Subcommand;
 use fyrr_core::config::{self, LoadedConfig};
@@ -240,7 +241,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             | WriterCommand::Serve { .. }
             | WriterCommand::Keys
     );
-    with_config(path, existing, |loaded| {
+    with_config(path, existing, |loaded, runtime| {
         let config = &loaded.config;
         match command {
             WriterCommand::Providers | WriterCommand::Worker(_) => {
@@ -257,10 +258,10 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 directory,
             } => {
                 if *directory {
-                    return runtime_command(crate::directory_pull::pull(
-                        config,
-                        timeout.as_duration(),
-                    ));
+                    return runtime_command(
+                        runtime,
+                        crate::directory_pull::pull(config, timeout.as_duration()),
+                    );
                 }
                 let options = SyncOptions {
                     config_path: path,
@@ -276,14 +277,15 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     sync::prepared(loaded, &options, *full, *due)
                 }
             }
-            WriterCommand::Keys => runtime_command(crate::keys::publish(config)),
-            WriterCommand::Credential { name, from_env } => {
-                runtime_command(crate::secrets::credential_put(config, name, from_env))
-            }
+            WriterCommand::Keys => runtime_command(runtime, crate::keys::publish(config)),
+            WriterCommand::Credential { name, from_env } => runtime_command(
+                runtime,
+                crate::secrets::credential_put(config, name, from_env),
+            ),
             WriterCommand::Commit {
                 stage_timings,
                 receipt,
-            } => runtime_command(async {
+            } => runtime_command(runtime, async {
                 let result = if let Some(id) = receipt {
                     crate::commit::receipt(config, id).await
                 } else {
@@ -295,14 +297,14 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             }),
             WriterCommand::Namespace {
                 action: NamespaceAction::Create,
-            } => runtime_command(async {
+            } => runtime_command(runtime, async {
                 crate::commit::create(config)
                     .await
                     .map(|()| serde_json::json!({"created":true}))
             }),
             WriterCommand::Namespace {
                 action: NamespaceAction::ReadOnly { enabled },
-            } => runtime_command(async {
+            } => runtime_command(runtime, async {
                 crate::commit::set_read_only(config, *enabled)
                     .await
                     .map(|changed| serde_json::json!({"read_only":enabled,"changed":changed}))
@@ -313,11 +315,10 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                         export,
                         delete_data,
                     },
-            } => runtime_command(crate::commit::delete(
-                config,
-                export.as_deref(),
-                delete_data.as_deref(),
-            )),
+            } => runtime_command(
+                runtime,
+                crate::commit::delete(config, export.as_deref(), delete_data.as_deref()),
+            ),
             WriterCommand::Namespace {
                 action: NamespaceAction::Copy { to_config },
             } => {
@@ -337,11 +338,11 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                         return ExitCode::from(exit::CONFIG);
                     }
                 };
-                runtime_command(crate::commit::copy(config, &to))
+                runtime_command(runtime, crate::commit::copy(config, &to))
             }
             WriterCommand::Namespace {
                 action: NamespaceAction::List { prefix },
-            } => runtime_command(async {
+            } => runtime_command(runtime, async {
                 let (store, root) = fyrr_reader::storage::namespace_store(config)?;
                 let root = fyrr_reader::storage::deployment_root(&root);
                 let prefixes: Vec<&str> = prefix.as_deref().into_iter().collect();
@@ -350,7 +351,9 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     .map(|namespaces| serde_json::json!({"namespaces":namespaces}))
                     .map_err(Into::into)
             }),
-            WriterCommand::Maintain => runtime_command(crate::maintenance::maintain(config)),
+            WriterCommand::Maintain => {
+                runtime_command(runtime, crate::maintenance::maintain(config))
+            }
             WriterCommand::Serve { jobs, timeout } => {
                 // Source jobs need the providers' Python: say so once, up
                 // front, from an inventory worker (this process runs none).
@@ -361,24 +364,22 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     eprintln!("error: {error}");
                     return ExitCode::from(exit::FAILURE);
                 }
-                runtime_command(crate::serve::run(
-                    loaded,
-                    path,
-                    usize::from(*jobs),
-                    timeout.as_duration(),
-                ))
+                runtime_command(
+                    runtime,
+                    crate::serve::run(loaded, path, usize::from(*jobs), timeout.as_duration()),
+                )
             }
-            WriterCommand::Status => runtime_command(crate::envelopes::status(config)),
+            WriterCommand::Status => runtime_command(runtime, crate::envelopes::status(config)),
             WriterCommand::Restore { publication } => {
-                runtime_command(crate::maintenance::restore(config, publication))
+                runtime_command(runtime, crate::maintenance::restore(config, publication))
             }
             WriterCommand::Source {
                 action: SourceAction::Retire { source },
-            } => runtime_command(crate::source::retire(config, source)),
+            } => runtime_command(runtime, crate::source::retire(config, source)),
             WriterCommand::Source {
                 action: SourceAction::Purge { source, confirm },
-            } => runtime_command(crate::source::purge(config, source, *confirm)),
-            WriterCommand::Verify => runtime_command(crate::maintenance::verify(config)),
+            } => runtime_command(runtime, crate::source::purge(config, source, *confirm)),
+            WriterCommand::Verify => runtime_command(runtime, crate::maintenance::verify(config)),
         }
     })
 }
@@ -394,11 +395,9 @@ fn report_error(error: &WriterError) {
 
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 fn runtime_command(
+    runtime: &tokio::runtime::Runtime,
     future: impl std::future::Future<Output = Result<serde_json::Value>>,
 ) -> ExitCode {
-    let Ok(runtime) = tokio::runtime::Runtime::new() else {
-        return ExitCode::from(exit::FAILURE);
-    };
     match runtime.block_on(future) {
         Ok(report) => {
             println!("{report}");
@@ -417,12 +416,13 @@ fn runtime_command(
 
 /// Loads and validates the configuration. With `existing`, the settings the
 /// namespace was created with replace the file's: the file supplies them only
-/// when a namespace is created.
+/// when a namespace is created. `body` gets the process's one Tokio runtime: a
+/// pooled object-store connection is driven by the runtime that opened it.
 #[allow(clippy::print_stderr)]
 fn with_config(
     path: &Path,
     existing: bool,
-    body: impl FnOnce(&LoadedConfig) -> ExitCode,
+    body: impl FnOnce(&LoadedConfig, &Arc<tokio::runtime::Runtime>) -> ExitCode,
 ) -> ExitCode {
     match config::load(path) {
         Ok(mut loaded) => {
@@ -435,11 +435,16 @@ fn with_config(
             } else {
                 // No runtime, Lance call or worker thread exists yet.
                 crate::threads::apply(&loaded.config.writer);
-                if existing && let Err(error) = take_namespace_settings(&mut loaded) {
+                let Ok(runtime) = tokio::runtime::Runtime::new() else {
+                    report_error(&WriterError::RuntimeUnavailable);
+                    return ExitCode::from(exit::FAILURE);
+                };
+                let runtime = Arc::new(runtime);
+                if existing && let Err(error) = take_namespace_settings(&mut loaded, &runtime) {
                     report_error(&error);
                     return ExitCode::from(exit::FAILURE);
                 }
-                body(&loaded)
+                body(&loaded, &runtime)
             }
         }
         Err(issue) => {
@@ -449,8 +454,10 @@ fn with_config(
     }
 }
 
-fn take_namespace_settings(loaded: &mut LoadedConfig) -> Result<()> {
-    let runtime = tokio::runtime::Runtime::new().map_err(|_| WriterError::RuntimeUnavailable)?;
+fn take_namespace_settings(
+    loaded: &mut LoadedConfig,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<()> {
     loaded.config = runtime
         .block_on(fyrr_reader::storage::with_namespace_settings(
             &loaded.config,
@@ -510,12 +517,22 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
             prepare,
             full,
             due,
-        } => with_config(config, false, |loaded| {
-            let Ok(credentials) = crate::secrets::worker_credentials(&loaded.config, source) else {
+        } => with_config(config, false, |loaded, runtime| {
+            let Ok(credentials) =
+                crate::secrets::worker_credentials(&loaded.config, source, runtime)
+            else {
                 return ExitCode::from(exit::FAILURE);
             };
             if *prepare {
-                crate::python::prepared_sync(loaded, source, kinds, *full, *due, &credentials)
+                crate::python::prepared_sync(
+                    loaded,
+                    source,
+                    kinds,
+                    *full,
+                    *due,
+                    &credentials,
+                    runtime,
+                )
             } else {
                 sync::worker_sync(loaded, source, kinds, &credentials)
             }

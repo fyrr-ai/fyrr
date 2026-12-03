@@ -45,8 +45,8 @@ pub(super) fn prepared_kind(
     permission_stream: bool,
     cache: &mut CommandCache,
     credentials: &Credentials,
+    rt: &Arc<tokio::runtime::Runtime>,
 ) -> Result<serde_json::Value> {
-    let rt = Arc::new(tokio::runtime::Runtime::new().map_err(|_| WriterError::RuntimeUnavailable)?);
     // The namespace's own settings, not this file's, define what is prepared.
     let config = rt
         .block_on(fyrr_reader::storage::with_namespace_settings(
@@ -73,7 +73,7 @@ pub(super) fn prepared_kind(
     rt.block_on(crate::commit::ensure_writable(&config, kind))?;
     // A kind that is not due takes no lease and lists no envelopes: the head
     // and its cursor, which are read, show it. The lease decides the rest.
-    if due && let Some(next) = state::idle_until(&config, &source, kind, &rt, cache)? {
+    if due && let Some(next) = state::idle_until(&config, &source, kind, rt, cache)? {
         return Ok(scheduled(
             default_report(ReportDefaults::NotDue(kind)),
             Some(next),
@@ -81,12 +81,12 @@ pub(super) fn prepared_kind(
     }
     let mut embedding = None;
     let mut next_due = None;
-    let result = crate::sync_lease::CursorLease::with(&rt, &config, &source.id, kind, |lease| {
+    let result = crate::sync_lease::CursorLease::with(rt, &config, &source.id, kind, |lease| {
         let preparation = Preparation {
             config: &config,
             source: &source,
             kind,
-            rt: &rt,
+            rt,
             lease,
             credentials,
         };
