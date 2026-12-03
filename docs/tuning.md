@@ -590,9 +590,21 @@ walking them raised the resident set by 12 MiB (18 MiB with 60 unmerged
 segments). The default budget opens the namespace, and 16 concurrent dense
 clients peaked at 337 MiB of resident memory.
 
-A `contains` or `phrase` condition claims 192 bytes per row of the selection
-while its full-text scans run: Lance keeps every match until a scan ends,
-measured at 144 bytes each. Without room the request is answered `busy`.
+A `contains` or `phrase` condition claims memory for each of its full-text
+scans, because Lance keeps every match until a scan ends. The claim is 16 MiB
+plus 160 bytes per match. That covers every count measured with eight concurrent
+scans of 1,000,000 rows, besides the index the native cache holds: a scan held
+27 MiB for 100,000 matches, 60 MiB for 300,000 and 144 MiB for 1,000,000. A scan may
+hold one match per row of the selection, plus one, which covers a scan in which
+every row matches. An array attribute matches once per element, so its scan
+can find more: such a scan runs again with four times the claim. Without room
+the request is answered `busy`.
+
+At 3,000,000 rows and the default budget, a condition with no narrowing filter
+claims 474 MiB, so one such query runs at a time. With HTTP API keys the pool
+is 128 MiB smaller, and such a query is answered `busy` while a publication
+handover holds the next generation's claim.
+
 The shared authorization cache has a separate 128 MiB allowance, and startup RSS
 and the 128 MiB headroom are subtracted before allocating the preparation pool.
 
