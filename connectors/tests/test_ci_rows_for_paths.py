@@ -23,6 +23,10 @@ loader.exec_module(rows)
                 "crates/fyrr-reader/src/reader/tests/authorization_cache_tests.rs",
                 "docs/reader-writer.md",
             ],
+            ["local: retrieval-publication", "local: tools"],
+        ),
+        (
+            ["crates/fyrr-reader/src/http/mcp.rs"],
             ["local: retrieval-publication", "local: tools", "local: identity"],
         ),
         (
@@ -38,6 +42,7 @@ loader.exec_module(rows)
     ],
     ids=[
         "reader",
+        "reader-http",
         "writer",
         "maintenance-tests",
         "tools-tests",

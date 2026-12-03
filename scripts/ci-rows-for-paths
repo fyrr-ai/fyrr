@@ -14,16 +14,24 @@ whole, quick cases included. Patterns use `fnmatch`, where `*` also matches `/`.
 import fnmatch
 import sys
 
-READER = ("local: retrieval-publication", "local: tools", "local: identity")
+READER = ("local: retrieval-publication", "local: tools")
+IDENTITY = ("local: identity",)
 MAINTENANCE = ("local: maintenance",)
 INCREMENTAL = ("local: incremental",)
 TESTS = "crates/fyrr/tests/dense_path/"
 
 MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/*", READER),
+    # `local: identity` alone takes longer than the quick tier: only the
+    # reader's authentication, HTTP and serving code select it.
+    ("crates/fyrr-reader/src/auth.rs", IDENTITY),
+    ("crates/fyrr-reader/src/http.rs", IDENTITY),
+    ("crates/fyrr-reader/src/http/*", IDENTITY),
+    ("crates/fyrr-reader/src/serve.rs", IDENTITY),
+    ("crates/fyrr-reader/src/serve/*", IDENTITY),
     (TESTS + "retrieval.rs", ("local: retrieval-publication",)),
     (TESTS + "tools.rs", ("local: tools",)),
-    (TESTS + "identity.rs", ("local: identity",)),
+    (TESTS + "identity.rs", IDENTITY),
     ("crates/fyrr-writer/src/maintenance.rs", MAINTENANCE),
     ("crates/fyrr-writer/src/maintenance/*", MAINTENANCE),
     (TESTS + "maintenance.rs", MAINTENANCE),

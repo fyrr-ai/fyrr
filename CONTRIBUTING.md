@@ -144,7 +144,8 @@ in `summary.txt`. A mixed row counts only its selected cases as passed.
 
 PRs and pushes to main run `--quick`. Beside it, a PR runs the full-tier rows
 its changed paths select: `scripts/ci-rows-for-paths` maps reader sources to
-`local: retrieval-publication`, `local: tools` and `local: identity`, writer
+`local: retrieval-publication` and `local: tools`, the reader's
+authentication, HTTP and serving code also to `local: identity`, writer
 maintenance to `local: maintenance`, writer apply/listing code to
 `local: incremental`, and each row's own test module to that row. A path the
 map does not name selects nothing, so docs and connector changes run no row.
