@@ -111,19 +111,28 @@ impl Authenticator {
     pub(crate) async fn ready(&self) -> bool {
         let fresh = self.trust.lock().await.fresh();
         if !fresh {
-            let _ = self.refresh().await;
+            let _ = self.refresh(true).await;
         }
         self.trust.lock().await.fresh()
     }
-    async fn refresh(&self) -> Result<()> {
-        // Unknown keys cannot queue refreshes or block verification of current keys.
-        let Ok(_refresh) = self.refresh.try_lock() else {
-            return Ok(());
+    /// Fetches the keys at most once per `JWKS_REFRESH_INTERVAL`. With `stale`
+    /// keys the caller has nothing to verify with, so it waits for a fetch in
+    /// flight and shares its result; otherwise it never waits.
+    async fn refresh(&self, stale: bool) -> Result<()> {
+        let _refresh = if stale {
+            self.refresh.lock().await
+        } else {
+            // Unknown keys cannot queue refreshes or block verification of current keys.
+            let Ok(refresh) = self.refresh.try_lock() else {
+                return Ok(());
+            };
+            refresh
         };
         let mut trust = self.trust.lock().await;
-        if trust
-            .attempted
-            .is_some_and(|at| at.within(JWKS_REFRESH_INTERVAL))
+        if (stale && trust.fresh())
+            || trust
+                .attempted
+                .is_some_and(|at| at.within(JWKS_REFRESH_INTERVAL))
         {
             return Ok(());
         }
@@ -178,7 +187,7 @@ impl Authenticator {
         });
         drop(trust);
         if !fresh || !known {
-            let _ = self.refresh().await;
+            let _ = self.refresh(!fresh).await;
         }
         let mut trust = self.trust.lock().await;
         if !trust.fresh() {
@@ -332,5 +341,219 @@ mod time_tests {
             assert!(!trust.fresh());
             assert!(trust.fetched.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use base64::Engine;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+
+    /// A key endpoint that answers each request only once the test adds a
+    /// permit, with the status and key set of `answer`.
+    struct Issuer {
+        url: String,
+        der: Vec<u8>,
+        jwks: serde_json::Value,
+        answer: Arc<std::sync::Mutex<(u16, serde_json::Value)>>,
+        gate: Arc<Semaphore>,
+        requests: Arc<AtomicUsize>,
+    }
+    impl Issuer {
+        async fn start() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "fyrr-auth-{}-{}",
+                std::process::id(),
+                fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("key.pem");
+            let generated = Command::new("openssl")
+                .args(["genpkey", "-algorithm", "RSA", "-pkeyopt"])
+                .args(["rsa_keygen_bits:2048", "-out"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(generated.status.success());
+            let modulus = Command::new("openssl")
+                .args(["rsa", "-noout", "-modulus", "-in"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            // `EncodingKey` reads the PKCS #1 form.
+            let der = Command::new("openssl")
+                .args(["rsa", "-outform", "DER", "-traditional", "-in"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(der.status.success());
+            std::fs::remove_dir_all(&dir).unwrap();
+            let hex = String::from_utf8(modulus.stdout).unwrap();
+            let n = hex::decode(hex.trim().strip_prefix("Modulus=").unwrap()).unwrap();
+            let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(n);
+            let jwks = serde_json::json!({"keys":[{"kty":"RSA","kid":"good","use":"sig",
+                "key_ops":["verify"],"alg":"RS256","n":n,"e":"AQAB"}]});
+            let answer = Arc::new(std::sync::Mutex::new((200, jwks.clone())));
+            let gate = Arc::new(Semaphore::new(0));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let (served, opened, counted) = (answer.clone(), gate.clone(), requests.clone());
+            let router = axum::Router::new().route(
+                "/jwks",
+                axum::routing::get(move || {
+                    let (served, opened, counted) =
+                        (served.clone(), opened.clone(), counted.clone());
+                    async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        opened.acquire().await.unwrap().forget();
+                        let (status, body) = served.lock().unwrap().clone();
+                        (
+                            axum::http::StatusCode::from_u16(status).unwrap(),
+                            axum::Json(body),
+                        )
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            Self {
+                url,
+                der: der.stdout,
+                jwks,
+                answer,
+                gate,
+                requests,
+            }
+        }
+        fn authenticator(&self) -> Authenticator {
+            // The subject hash needs some hashing key; every process has PATH.
+            let config = fyrr_core::config::parse(&format!(
+                "[namespace]\nname='auth'\n[storage]\nuri='s3://auth'\n\
+                 [embedding]\nendpoint='https://embed.invalid'\n\
+                 [identity]\nhashing_key={{env='PATH'}}\n\
+                 [identity.oidc]\nissuer='{0}'\naudience='fyrr'\njwks_url='{0}/jwks'\n",
+                self.url
+            ))
+            .unwrap()
+            .config;
+            Authenticator::new(&config).unwrap()
+        }
+        fn token(&self, kid: &str) -> String {
+            let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+            header.typ = Some("at+jwt".into());
+            header.kid = Some(kid.into());
+            let now = fyrr_core::clock::now().timestamp();
+            let claims = serde_json::json!({"iss":self.url,"aud":"fyrr","sub":"subject",
+                "scope":"fyrr:read","nbf":now - 1,"exp":now + 3600});
+            let key = jsonwebtoken::EncodingKey::from_rsa_der(&self.der);
+            jsonwebtoken::encode(&header, &claims, &key).unwrap()
+        }
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+        /// Until the endpoint has received `count` requests in all.
+        async fn received(&self, count: usize) {
+            let received = async {
+                while self.requests() < count {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), received)
+                .await
+                .expect("the key endpoint is asked");
+        }
+    }
+    /// Keys fetched, and a fetch attempted, `age` ago.
+    async fn age(auth: &Authenticator, age: Duration) {
+        let old = Moment(
+            Instant::now(),
+            fyrr_core::clock::now() - chrono::TimeDelta::from_std(age).unwrap(),
+        );
+        let mut trust = auth.trust.lock().await;
+        trust.fetched = Some(old);
+        trust.attempted = Some(old);
+    }
+
+    #[tokio::test]
+    async fn requests_wait_for_the_refresh_of_expired_keys() {
+        let issuer = Issuer::start().await;
+        let auth = issuer.authenticator();
+        let good = issuer.token("good");
+        issuer.gate.add_permits(1);
+        auth.authenticate(&good).await.unwrap();
+        assert_eq!(issuer.requests(), 1);
+
+        // While current keys are trusted, a fetch for an unknown key ID holds
+        // no one with a known key.
+        age(&auth, JWKS_REFRESH_INTERVAL).await;
+        let unknown = tokio::spawn({
+            let (auth, token) = (auth.clone(), issuer.token("unknown"));
+            async move { auth.authenticate(&token).await }
+        });
+        issuer.received(2).await;
+        auth.authenticate(&good).await.unwrap();
+        issuer.gate.add_permits(1);
+        assert_eq!(unknown.await.unwrap().err(), Some(Unauthorized));
+
+        // With expired keys, the requests that arrive during the fetch wait
+        // for it and share it.
+        age(&auth, JWKS_VALIDITY).await;
+        let first = tokio::spawn({
+            let (auth, token) = (auth.clone(), good.clone());
+            async move { auth.authenticate(&token).await }
+        });
+        issuer.received(3).await;
+        let waiting: Vec<_> = (0..3)
+            .map(|_| {
+                let (auth, token) = (auth.clone(), good.clone());
+                tokio::spawn(async move { auth.authenticate(&token).await })
+            })
+            .collect();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        issuer.gate.add_permits(1);
+        first.await.unwrap().unwrap();
+        for waiter in waiting {
+            waiter.await.unwrap().unwrap();
+        }
+        assert_eq!(issuer.requests(), 3, "one fetch for all of them");
+        assert!(auth.ready().await);
+    }
+
+    #[tokio::test]
+    async fn expired_keys_fail_closed_when_their_refresh_fails() {
+        let issuer = Issuer::start().await;
+        let auth = issuer.authenticator();
+        let good = issuer.token("good");
+        issuer.gate.add_permits(1);
+        auth.authenticate(&good).await.unwrap();
+
+        age(&auth, JWKS_VALIDITY).await;
+        *issuer.answer.lock().unwrap() = (503, serde_json::json!({}));
+        let first = tokio::spawn({
+            let (auth, token) = (auth.clone(), good.clone());
+            async move { auth.authenticate(&token).await }
+        });
+        issuer.received(2).await;
+        let waiter = tokio::spawn({
+            let (auth, token) = (auth.clone(), good.clone());
+            async move { auth.authenticate(&token).await }
+        });
+        issuer.gate.add_permits(1);
+        assert_eq!(first.await.unwrap().err(), Some(AuthorizationUnavailable));
+        assert_eq!(waiter.await.unwrap().err(), Some(AuthorizationUnavailable));
+        // No further fetch within the refresh interval, and readiness agrees.
+        *issuer.answer.lock().unwrap() = (200, issuer.jwks.clone());
+        issuer.gate.add_permits(1);
+        assert_eq!(
+            auth.authenticate(&good).await.err(),
+            Some(AuthorizationUnavailable)
+        );
+        assert!(!auth.ready().await);
+        assert_eq!(issuer.requests(), 2);
     }
 }
