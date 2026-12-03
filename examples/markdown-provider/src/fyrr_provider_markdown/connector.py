@@ -7,7 +7,11 @@ resumes after it. A file without text (empty or headings only) is sent as a
 delete; one whose row alone is over a batch's bytes is sent as an invalid
 document (a single `"\\0"` section), which fyrr quarantines. Front-matter
 values and headings are cut to the metadata limits (1,024 bytes, 32 labels),
-control characters becoming spaces. Removed files
+control characters becoming spaces; lines end only at `\\n`, `\\r\\n` and
+`\\r`. A file without a title or heading takes its stem, then its root ID. A
+directory over the attribute limit, or with surrounding whitespace, gets no
+`markdown.directory` attribute; a file whose URI is over 4,096 bytes is sent
+as an invalid document. Removed files
 are not seen by content syncs; the full-ID listing (reconcile) lists every
 file in scope, in parts within the writer's limits, and is complete, so fyrr
 derives them.
@@ -20,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import unicodedata
 from collections.abc import Iterator
@@ -27,6 +32,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePath
+from urllib.parse import quote
 
 from fyrr_connectors import (
     ConfigModel,
@@ -44,9 +50,11 @@ from fyrr_connectors import (
 )
 from fyrr_connectors.arrow import batch_weight
 from fyrr_connectors.validate import (
+    MAX_ATTRIBUTE_BYTES,
     MAX_ID_BYTES,
     MAX_LABELS,
     MAX_METADATA_VALUE_BYTES,
+    MAX_URI_BYTES,
     check_text,
 )
 
@@ -108,6 +116,12 @@ def _fit(value: str) -> str | None:
     return spaced.encode()[:MAX_METADATA_VALUE_BYTES].decode("utf-8", "ignore").strip() or None
 
 
+def _lines(text: str) -> list[str]:
+    """Lines split at Markdown line endings only; `str.splitlines` also splits
+    at form feeds, vertical tabs and other separators inside a line."""
+    return re.split(r"\r\n|\r|\n", text)
+
+
 def _front_matter(text: str) -> tuple[dict[str, str], str]:
     if not text.startswith("---\n"):
         return {}, text
@@ -115,7 +129,7 @@ def _front_matter(text: str) -> tuple[dict[str, str], str]:
     if not separator:
         return {}, text
     fields = {}
-    for line in head.splitlines():
+    for line in _lines(head):
         key, _, value = line.partition(":")
         if key.strip() and value.strip():
             fields[key.strip().lower()] = value.strip()
@@ -134,7 +148,7 @@ def _sections(body: str) -> list[Section]:
             location = Location(kind="heading", label=label) if label else None
             sections.append(Section(text=text, location=location))
 
-    for line in body.splitlines():
+    for line in _lines(body):
         if line.startswith("#"):
             flush()
             heading = line.lstrip("#").strip() or None
@@ -194,20 +208,33 @@ class MarkdownConnector(Connector[Settings, Scope]):
         title = _fit(fields.get("title", ""))
         if title is None and sections[0].location is not None:
             title = sections[0].location.label
+        # A stem such as "notes " is not a title as it stands; the root ID is one.
+        title = title or _fit(path.stem) or relative
         labels = [label for part in fields.get("labels", "").split(",") if (label := _fit(part))]
         modified = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+        # A directory that is no attribute value as it stands has none: a cut
+        # value would name another directory in a filter.
+        directory = f"markdown.directory={Path(relative).parent.as_posix()}"
+        fits = len(directory.encode()) <= MAX_ATTRIBUTE_BYTES and directory == directory.strip()
+        uri = path.resolve().as_uri()
+        if len(uri.encode()) > MAX_URI_BYTES:
+            # A file below a root too deep for a URI cannot be linked to: it is sent
+            # as an invalid document, which fyrr quarantines, under a URI of its
+            # root ID (at most 512 bytes, three when quoted), so later files sync.
+            uri = "markdown-dir:" + quote(relative)
+            sections = [Section(text="\0")]
         return Upsert(
             root_id=relative,
             source_revision="sha256:" + hashlib.sha256(raw).hexdigest(),
             metadata=Metadata(
-                source_uri=path.resolve().as_uri(),
+                source_uri=uri,
                 source_type="markdown.file",
-                title=title or path.stem,
+                title=title,
                 author=_fit(fields.get("author", "")),
                 labels=labels[:MAX_LABELS],
                 updated_at=modified,
             ),
-            attributes=[f"markdown.directory={Path(relative).parent.as_posix()}"],
+            attributes=[directory] if fits else [],
             sections=sections,
         )
 

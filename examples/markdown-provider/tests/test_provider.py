@@ -253,7 +253,7 @@ def test_front_matter_over_the_metadata_limits_is_cut_to_them(tmp_path: Path) ->
     stamp = wide.stat().st_mtime_ns
     labels = ", ".join(f"label-{index}" for index in range(40))
     wide.write_text(
-        f"---\ntitle: {'ž' * 512}x\nauthor: Ada\tLovelace\nlabels: {labels}\n---\n"
+        f"---\ntitle: x{'ž' * 512}\nauthor: Ada\tLovelace\nlabels: {labels}\n---\n"
         f"# {'h' * 1025}\n\nline\n",
         encoding="utf-8",
     )
@@ -265,10 +265,65 @@ def test_front_matter_over_the_metadata_limits_is_cut_to_them(tmp_path: Path) ->
         ("upsert", "after.md", ["body 2"]),
     ]
     change = result.documents[0]["body"]["changes"][1]
-    assert change["metadata"]["title"] == "ž" * 512
+    # Cut inside a two-byte character, which is dropped.
+    assert change["metadata"]["title"] == "x" + "ž" * 511
     assert change["metadata"]["author"] == "Ada Lovelace"
     assert change["metadata"]["labels"] == [f"label-{index}" for index in range(32)]
     assert change["sections"][0]["location"]["label"] == "h" * 1024
+
+
+def _write(path: Path, text: str, stamp: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="")
+    os.utime(path, (stamp, stamp))
+
+
+def test_values_derived_from_the_path_stay_within_the_contract(tmp_path: Path) -> None:
+    # Without a title or heading the title is the file's stem, then its root ID.
+    # A directory that ends in whitespace, or one too long for an attribute, has
+    # no `markdown.directory` attribute: a cut value would name another directory.
+    deep = "d" * 250 + "/" + "d" * 250
+    for index, name in enumerate(["notes .md", "dir/ .md", "foo /a.md", f"{deep}/b.md", "c.md"]):
+        _write(tmp_path / name, "plain text\n", 1_759_225_000 + index)
+    result = testkit.run_sync("markdown-dir", "content", scope={"root": str(tmp_path)})
+    changes = [change for doc in result.documents for change in doc["body"]["changes"]]
+    assert [
+        (change["root_id"], change["metadata"]["title"], change["attributes"]) for change in changes
+    ] == [
+        ("notes .md", "notes", ["markdown.directory=."]),
+        ("dir/ .md", "dir/ .md", ["markdown.directory=dir"]),
+        ("foo /a.md", "a", []),
+        (f"{deep}/b.md", "b", []),
+        ("c.md", "c", ["markdown.directory=."]),
+    ]
+
+
+def test_only_markdown_line_endings_split_lines(tmp_path: Path) -> None:
+    # Other separators of `str.splitlines` stay in their line, as spaces where
+    # a metadata value cannot hold them.
+    _write(
+        tmp_path / "a.md",
+        "---\nlabels: red\x0bblue, green\n---\n# One\x85Two\rtext\r\n",
+        1_759_225_000,
+    )
+    result = testkit.run_sync("markdown-dir", "content", scope={"root": str(tmp_path)})
+    (change,) = result.documents[0]["body"]["changes"]
+    assert change["metadata"]["labels"] == ["red blue", "green"]
+    assert change["sections"] == [
+        {"text": "text", "location": {"kind": "heading", "label": "One Two"}}
+    ]
+
+
+def test_a_document_whose_uri_is_over_the_limit_is_quarantined(tmp_path: Path) -> None:
+    # Each "ž" is six bytes of the file URI: this root alone is over its 4,096.
+    root = tmp_path.joinpath(*["ž" * 120] * 6)
+    _write(root / "a.md", "# A\n\ntext a\n", 1_759_225_000)
+    _write(root / "x.md", "# X\n\ntext x\n", 1_759_225_001)
+    assert len((root / "x.md").resolve().as_uri().encode()) > 4096
+    result = testkit.run_sync("markdown-dir", "content", scope={"root": str(root)})
+    assert _changes(result) == [("upsert", "a.md", ["\0"]), ("upsert", "x.md", ["\0"])]
+    change = result.documents[0]["body"]["changes"][1]
+    assert change["metadata"]["source_uri"] == "markdown-dir:x.md"
 
 
 def test_a_quarantined_document_and_its_neighbor_are_weighed_as_one_batch(
