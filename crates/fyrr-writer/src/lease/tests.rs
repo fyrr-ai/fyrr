@@ -97,7 +97,7 @@ pub(crate) fn delayed_store(
     held_store(inner, false)
 }
 
-fn held_store(
+pub(crate) fn held_store(
     inner: Arc<dyn ObjectStore>,
     written_first: bool,
 ) -> (Arc<dyn ObjectStore>, Arc<Notify>, Arc<Notify>) {
@@ -208,6 +208,23 @@ async fn slow_observed_flush_does_not_block_renewal_on_local_storage() {
 
 /// Of a lease whose renewals a test waits for: one every second.
 pub(crate) const SHORT_TTL: Duration = Duration::from_secs(3);
+
+tokio::task_local! {
+    /// How late `cas_put` answers a write made in this task's scope.
+    static ANSWER_LATE: Duration;
+}
+
+pub(super) async fn answer_late() {
+    if let Ok(late) = ANSWER_LATE.try_with(|late| *late) {
+        tokio::time::sleep(late).await;
+    }
+}
+
+/// Runs `operation` with each conditional write it makes in its own task
+/// answered `late`, in the runtime's time.
+pub(crate) async fn answered_late<T>(late: Duration, operation: impl Future<Output = T>) -> T {
+    ANSWER_LATE.scope(late, operation).await
+}
 
 pub(crate) fn local_config(name: &str) -> (Config, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!(
@@ -398,6 +415,32 @@ async fn a_late_answered_renewal_holds_no_longer_than_the_expiry_it_wrote_on_loc
     assert!(
         matches!(lease.head().await, Err(WriterError::LeaseLost)),
         "the lease outlived the expiry its renewal wrote"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// An acquisition whose write is answered late holds the lease no longer than
+/// the expiry it wrote, as a renewal does (#399, N94).
+#[tokio::test(start_paused = true)]
+async fn a_late_answered_acquisition_holds_no_longer_than_the_expiry_it_wrote_on_local_storage() {
+    let (config, root) = local_config("late-acquisition");
+    put_head(&config).await;
+    let late = Duration::from_secs(20);
+    let written = tokio::time::Instant::now();
+    let lease = answered_late(late, LeaseGuard::acquire(&config))
+        .await
+        .unwrap();
+    // Only the late answer took time: the expiry was counted from `written`.
+    assert_eq!(written.elapsed(), late);
+    tokio::time::sleep_until(written + lease.ttl - Duration::from_millis(1)).await;
+    assert!(
+        lease.head().await.is_ok(),
+        "live before the expiry it wrote"
+    );
+    tokio::time::sleep_until(written + lease.ttl).await;
+    assert!(
+        matches!(lease.head().await, Err(WriterError::LeaseLost)),
+        "the lease outlived the expiry its acquisition wrote"
     );
     std::fs::remove_dir_all(root).unwrap();
 }
