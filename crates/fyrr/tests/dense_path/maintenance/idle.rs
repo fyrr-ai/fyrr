@@ -755,8 +755,14 @@ async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
         stop.store(true, Ordering::SeqCst);
     };
     tokio::join!(changes, watch);
-    lease.release().await.unwrap();
+    // The clock moves on while the lease this test holds keeps every turn out: moved under a
+    // turn, it would end that turn's lease, and the run with it until the next look. The
+    // service may take the lease the moved clock let run out before it is given back.
     advance(HOUR);
+    match lease.release().await {
+        Ok(()) | Err(fyrr_writer::WriterError::LeaseLost) => {}
+        Err(error) => panic!("{error:?}"),
+    }
     for (name, at) in before {
         deployment.completed(name, at).await;
     }
