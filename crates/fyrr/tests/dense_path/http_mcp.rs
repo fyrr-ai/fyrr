@@ -646,23 +646,30 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     assert_eq!(busy["structuredContent"]["code"], "busy");
     assert_eq!(running.await.unwrap()["isError"], false);
     assert_eq!(queued.await.unwrap()["isError"], false);
-    arm(3).await;
-    let expiring = issuer.token(
-        "subject-0",
-        json!({"exp":fyrr_core::clock::now().timestamp()+2}),
-        json!({}),
-    );
-    let expired = reader.search_task(&expiring, 8, 10000);
-    blocked(&entered).await;
-    assert_eq!(
-        expired.await.unwrap()["structuredContent"]["code"],
-        "authorization_unavailable"
-    );
     let hold_publication = || {
         let (gate, hook) = super::corrections::RequestGate::new(|_, _, _| true);
         *publication_hook.lock().unwrap() = Some(hook);
         gate
     };
+    // A token that expires while its request is held: the clock passes its
+    // expiry only then, however long signing and admission took.
+    let expiring = issuer.token(
+        "subject-0",
+        json!({"exp":fyrr_core::clock::now().timestamp()+60}),
+        json!({}),
+    );
+    let held = hold_publication();
+    arm(3).await;
+    let expired = reader.search_task(&expiring, 8, 10000);
+    blocked(&entered).await;
+    held.entered();
+    advance(Duration::from_secs(61));
+    held.release();
+    *publication_hook.lock().unwrap() = None;
+    assert_eq!(
+        expired.await.unwrap()["structuredContent"]["code"],
+        "authorization_unavailable"
+    );
     // Hold the old admitted head response, publish a revoke, then release it.
     let previous_identity = super::coordination::publication(&commit).await.0.identity;
     let held = hold_publication();
@@ -1266,26 +1273,21 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         1,
         "single-flight refresh"
     );
-    // A slow unknown-kid refresh must not block a still-trusted key.
+    // A slow unknown-kid refresh must not block a still-trusted key. The refresh
+    // fails and waits, holding the refresh lock, before it stores its result.
     advance(JWKS_REFRESH_INTERVAL);
-    *issuer.state.lock().unwrap() = (408, issuer.jwks.clone());
+    *issuer.state.lock().unwrap() = (503, issuer.jwks.clone());
+    let good = issuer.token("subject-0", json!({}), json!({}));
     let before = issuer.requests.load(Ordering::SeqCst);
+    fyrr_core::clock::park("jwks").unwrap();
     let refresh = reader.rpc(&unknown, 900, "tools/list", json!({}));
     let current = async {
-        while issuer.requests.load(Ordering::SeqCst) == before {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        let started = std::time::Instant::now();
-        let good = issuer.token("subject-0", json!({}), json!({}));
-        assert_eq!(
-            reader
-                .rpc(&good, 901, "tools/list", json!({}))
-                .await
-                .status(),
-            200
-        );
-        assert!(started.elapsed() < Duration::from_millis(500));
+        crate::common::park("jwks").await;
+        let answer =
+            tokio::time::timeout(WATCHDOG, reader.rpc(&good, 901, "tools/list", json!({})));
+        assert_eq!(answer.await.expect("blocked by the refresh").status(), 200);
         advance(JWKS_VALIDITY);
+        crate::common::resume("jwks");
     };
     let (miss, ()) = tokio::join!(refresh, current);
     // The initiating request outlives the trust validity.

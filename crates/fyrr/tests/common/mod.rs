@@ -325,3 +325,23 @@ pub fn provider_fixture(sentinels: &mut Sentinels) -> String {
     })
     .to_string()
 }
+
+/// Parks the background loop `name` of this fixture's processes at its next
+/// turn boundary, and waits until one has: the test may move the clock then,
+/// with no turn under way. [`resume`] lets it go on.
+pub async fn park(name: &str) {
+    fyrr_core::clock::park(name).unwrap();
+    let began = std::time::Instant::now();
+    while !fyrr_core::clock::parked(name) {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(120),
+            "the loop {name} did not park"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Lets the loop `name` go on from where [`park`] held it.
+pub fn resume(name: &str) {
+    fyrr_core::clock::resume(name).unwrap();
+}

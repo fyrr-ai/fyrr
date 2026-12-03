@@ -19,7 +19,22 @@ pub fn now() -> DateTime<Utc> {
 }
 
 #[cfg(feature = "test-clock")]
-pub use test_clock::advance;
+pub use test_clock::{advance, park, parked, resume};
+
+/// Whether a test parks the background loop `name` at this turn boundary: the
+/// caller waits here, between two turns, while it is `true`. Only instrumented
+/// test builds have it ([`park`]); elsewhere it is `false` and compiles away.
+#[cfg(feature = "test-clock")]
+pub fn park_wanted(name: &str) -> bool {
+    test_clock::park_wanted(name)
+}
+
+/// Whether a test parks the background loop `name` at this turn boundary.
+#[cfg(not(feature = "test-clock"))]
+#[inline(always)]
+pub const fn park_wanted(_name: &str) -> bool {
+    false
+}
 
 #[cfg(any(test, feature = "test-clock"))]
 mod test_clock {
@@ -75,6 +90,57 @@ mod test_clock {
         let path = std::env::var_os("FYRR_TEST_CLOCK_FILE")
             .ok_or_else(|| io::Error::other("test clock requires scripts/ci"))?;
         advance_file(Path::new(&path), &OFFSET, duration)
+    }
+
+    /// The file beside this fixture's clock that `what` names for the loop `name`.
+    #[cfg(feature = "test-clock")]
+    fn park_file(what: &str, name: &str) -> Option<std::path::PathBuf> {
+        let clock = std::env::var_os("FYRR_TEST_CLOCK_FILE")?;
+        let mut path = clock;
+        path.push(format!(".{what}-{name}"));
+        Some(path.into())
+    }
+
+    /// Asks the loop `name` of every process of this fixture to park at its
+    /// next turn boundary; [`parked`] says when one has.
+    #[cfg(feature = "test-clock")]
+    pub fn park(name: &str) -> io::Result<()> {
+        let path = park_file("park", name).ok_or_else(|| io::Error::other("no test clock"))?;
+        std::fs::write(path, b"")
+    }
+
+    /// Whether the loop `name` waits at its turn boundary.
+    #[cfg(feature = "test-clock")]
+    pub fn parked(name: &str) -> bool {
+        park_file("parked", name).is_some_and(|path| path.exists())
+    }
+
+    /// Lets the loop `name` go on from its turn boundary.
+    #[cfg(feature = "test-clock")]
+    pub fn resume(name: &str) -> io::Result<()> {
+        let path = park_file("park", name).ok_or_else(|| io::Error::other("no test clock"))?;
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// The loop's side of [`park`]: while asked, it says it is parked.
+    #[cfg(feature = "test-clock")]
+    pub(super) fn park_wanted(name: &str) -> bool {
+        let (Some(asked), Some(parked)) = (park_file("park", name), park_file("parked", name))
+        else {
+            return false;
+        };
+        if asked.exists() {
+            if !parked.exists() {
+                std::fs::write(&parked, std::process::id().to_string())
+                    .unwrap_or_else(|_| panic!("cannot mark the loop parked"));
+            }
+            return true;
+        }
+        let _ = std::fs::remove_file(parked);
+        false
     }
 
     #[cfg(test)]

@@ -222,6 +222,11 @@ pub async fn run(
     directory_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut runs = Runs::new();
     'serving: loop {
+        // Between two rounds no turn or commit holds a lease: a test moves the
+        // clock only here (`fyrr_core::clock::park`, test builds only).
+        while fyrr_core::clock::park_wanted("maintenance") {
+            tokio::time::sleep(crate::worker::POLL).await;
+        }
         tokio::select! {
             _ = &mut shutdown => break,
             _ = directory_timer.tick(), if matches!(loaded.config.identity.directory.provider, DirectoryProvider::Keycloak|DirectoryProvider::Snapshot) => {

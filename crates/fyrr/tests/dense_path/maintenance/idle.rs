@@ -756,7 +756,10 @@ async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
     };
     tokio::join!(changes, watch);
     lease.release().await.unwrap();
+    // Between two turns: a turn under way would lose its lease to the moved clock halfway.
+    crate::common::park("maintenance").await;
     advance(HOUR);
+    crate::common::resume("maintenance");
     for (name, at) in before {
         deployment.completed(name, at).await;
     }
