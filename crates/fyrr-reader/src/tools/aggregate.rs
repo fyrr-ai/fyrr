@@ -455,28 +455,58 @@ mod tests {
     }
 
     /// A key read from a batch orders against a kept key as the kept keys
-    /// order among themselves, so the groups stay in key order.
+    /// order among themselves, so the groups stay in key order. Each column
+    /// alone decides an order, so every kind is compared; keys of several
+    /// columns start with a text column that repeats, so the later ones decide
+    /// too.
     #[test]
     fn a_borrowed_key_orders_as_a_kept_one() {
-        let texts = ["", "a", "ab", "b", "é", "Z", "a\u{0}"];
+        use arrow_array::{FixedSizeBinaryArray, TimestampMicrosecondArray, UInt64Array};
+        let texts = ["a", "a", "b", "é", "", "a\u{0}", "b"];
         let floats = [
             -0.0,
             0.0,
             -1.5,
-            2.0,
             f64::NAN,
             f64::INFINITY,
             f64::NEG_INFINITY,
+            2.0,
         ];
+        let ints = [3, -1, 0, i64::MIN, 7, 3, i64::MAX];
+        let uints = [3, 0, u64::MAX, 7, 1 << 63, 3, 1];
+        let bools = [true, false, true, false, false, true, true];
+        let times = [0, -1, i64::MAX, 1_700_000_000_000_000, -5, 0, 42];
+        let uuids: Vec<[u8; 16]> = [0u8, 255, 1, 128, 0, 7, 255]
+            .iter()
+            .enumerate()
+            .map(|(row, first)| {
+                let mut uuid = [u8::try_from(row).unwrap(); 16];
+                uuid[0] = *first;
+                uuid
+            })
+            .collect();
         let batch = RecordBatch::try_from_iter([
             ("t", Arc::new(StringArray::from(texts.to_vec())) as ArrayRef),
             (
                 "f",
                 Arc::new(Float64Array::from(floats.to_vec())) as ArrayRef,
             ),
+            ("i", Arc::new(Int64Array::from(ints.to_vec())) as ArrayRef),
+            ("u", Arc::new(UInt64Array::from(uints.to_vec())) as ArrayRef),
             (
-                "i",
-                Arc::new(Int64Array::from(vec![3, -1, 0, i64::MIN, 7, 3, i64::MAX])) as ArrayRef,
+                "b",
+                Arc::new(BooleanArray::from(bools.to_vec())) as ArrayRef,
+            ),
+            (
+                "d",
+                Arc::new(TimestampMicrosecondArray::from(times.to_vec())) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_iter(uuids.iter().map(|uuid| uuid.as_slice()))
+                        .unwrap(),
+                ) as ArrayRef,
             ),
         ])
         .unwrap();
@@ -484,22 +514,29 @@ mod tests {
             Column::of(&batch, "t", AttributeType::String).unwrap(),
             Column::of(&batch, "f", AttributeType::Float).unwrap(),
             Column::of(&batch, "i", AttributeType::Int).unwrap(),
+            Column::of(&batch, "u", AttributeType::Uint).unwrap(),
+            Column::of(&batch, "b", AttributeType::Bool).unwrap(),
+            Column::of(&batch, "d", AttributeType::Datetime).unwrap(),
+            Column::of(&batch, "x", AttributeType::Uuid).unwrap(),
         ];
-        let key = |row: usize, width: usize| -> Vec<Scalar<'_>> {
-            columns[..width]
-                .iter()
-                .map(|column| column.get(row).unwrap().unwrap())
+        let key = |row: usize, of: &[usize]| -> Vec<Scalar<'_>> {
+            of.iter()
+                .map(|column| columns[*column].get(row).unwrap().unwrap())
                 .collect()
         };
-        for width in 1..=3 {
+        let keys: Vec<Vec<usize>> = (0..columns.len())
+            .map(|column| vec![column])
+            .chain((2..=columns.len()).map(|width| (0..width).collect()))
+            .collect();
+        for of in &keys {
             for a in 0..texts.len() {
                 for b in 0..texts.len() {
-                    let kept: Vec<Cell> = key(a, width).into_iter().map(Scalar::owned).collect();
-                    let other: Vec<Cell> = key(b, width).into_iter().map(Scalar::owned).collect();
+                    let kept: Vec<Cell> = key(a, of).into_iter().map(Scalar::owned).collect();
+                    let other: Vec<Cell> = key(b, of).into_iter().map(Scalar::owned).collect();
                     assert_eq!(
-                        compare(&kept, &key(b, width)),
+                        compare(&kept, &key(b, of)),
                         kept.cmp(&other),
-                        "{a} {b} {width}"
+                        "{a} {b} {of:?}"
                     );
                 }
             }
