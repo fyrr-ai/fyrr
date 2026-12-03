@@ -591,19 +591,25 @@ segments). The default budget opens the namespace, and 16 concurrent dense
 clients peaked at 337 MiB of resident memory.
 
 A `contains` or `phrase` condition claims memory for each of its full-text
-scans, because Lance keeps every match until a scan ends. The claim is 16 MiB
-plus 160 bytes per match. That covers every count measured with eight concurrent
-scans of 1,000,000 rows, besides the index the native cache holds: a scan held
-27 MiB for 100,000 matches, 60 MiB for 300,000 and 144 MiB for 1,000,000. A scan may
-hold one match per row of the selection, plus one, which covers a scan in which
-every row matches. An array attribute matches once per element, so its scan
-can find more: such a scan runs again with four times the claim. Without room
-the request is answered `busy`.
+scans, because Lance keeps every match until a scan ends. It keeps them up to
+the scan's limit in each segment of the index, and in the rows no segment
+covers, with a frequency for each term of the query. The claim is 16 MiB, plus
+160 bytes and 10 more per query term (as the index analyzer cuts the text) for
+each match the segments may hold. Measured on the heap of one scan of 32,768
+rows, a match held 157 bytes and 7 to 8 more per term (1 to 128 terms,
+`contains` and `phrase`). One to twelve segments of up to 65,536 matches held
+116 to 280 bytes per match they kept, the most for the fewest matches.
 
-At 3,000,000 rows and the default budget, a condition with no narrowing filter
-claims 474 MiB, so one such query runs at a time. With HTTP API keys the pool
-is 128 MiB smaller, and such a query is answered `busy` while a publication
-handover holds the next generation's claim.
+The limit starts at one match per row of the selection, plus one, which covers
+a scan in which every row matches. A segment of a string attribute holds at most
+its rows. An array attribute matches once per element, so each of its segments
+may hold up to the limit, and a scan that reaches the limit runs again with four
+times the claim. Without room the request is answered `busy`.
+
+At 3,000,000 rows, one index segment and the default budget, a one-term
+condition with no narrowing filter claims 502 MiB, so one such query runs at a
+time. With HTTP API keys the pool is 128 MiB smaller, and such a query is
+answered `busy` while a publication handover holds the next generation's claim.
 
 The shared authorization cache has a separate 128 MiB allowance, and startup RSS
 and the 128 MiB headroom are subtracted before allocating the preparation pool.

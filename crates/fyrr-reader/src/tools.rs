@@ -170,6 +170,8 @@ fn clip(text: &str, max: usize) -> &str {
 mod aggregate;
 mod fetch;
 mod filters;
+#[cfg(test)]
+pub(crate) use filters::ContainsScan;
 pub use filters::filter_sql;
 mod page;
 
