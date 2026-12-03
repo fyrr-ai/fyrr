@@ -216,6 +216,17 @@ class Cursor:
         return text
 
 
+@dataclass(frozen=True)
+class Hint:
+    """A conversation a feed names by its number. `id` is None for a pull
+    request no earlier read named: the issue listing carries the issue's ID,
+    and the canonical read of `/pulls/N` gives the pull request's."""
+
+    kind: FeedKind
+    number: int
+    id: int | None
+
+
 def conversations(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
     bound = instant(since)
     overlap = (bound - timedelta(hours=1)).isoformat() if bound else None
@@ -227,17 +238,21 @@ def conversations(client: Client, repo: Repository, scope: RepositoryScope, sinc
             repo.verify(client)
             for entry in entries:
                 if "pull_request" not in entry and scope.issues:
-                    yield ConversationRef(
-                        repo.id, FeedKind.ISSUE, object_id(entry), number(entry.get("number"))
-                    )
+                    yield Hint(FeedKind.ISSUE, number(entry.get("number")), object_id(entry))
                 elif "pull_request" in entry and scope.pull_requests:
-                    ordinal = number(entry.get("number"))
-                    parent = client.get(repo.path + f"/pulls/{ordinal}")
-                    repo.verify(client)
-                    yield ConversationRef(repo.id, FeedKind.PR, object_id(parent), ordinal)
+                    yield Hint(FeedKind.PR, number(entry.get("number")), None)
 
 
-def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
+def comment_hints(
+    client: Client,
+    repo: Repository,
+    scope: RepositoryScope,
+    since: str | None,
+    known: dict[int, Hint],
+):
+    """The conversations whose comments changed since `since`. A number in
+    `known` needs no read; any other comment on an issue or a pull request
+    reads its parent to learn which of the two it is."""
     if since is None:
         return
     start = instant(since)
@@ -265,15 +280,17 @@ def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, sinc
                 if match is None:
                     raise ValueError("github_response_invalid")
                 kind, ordinal = match.groups()
-                parent = client.get(repo.path + f"/{kind}/{ordinal}")
-                is_pr = kind == "pulls" or "pull_request" in parent
-                if is_pr and scope.pull_requests:
-                    if kind != "pulls":
-                        parent = client.get(repo.path + f"/pulls/{ordinal}")
-                    yield ConversationRef(
-                        repo.id, FeedKind.PR, object_id(parent), number(int(ordinal))
+                hint = known.get(int(ordinal))
+                if hint is None and kind == "pulls":
+                    hint = Hint(FeedKind.PR, number(int(ordinal)), None)
+                elif hint is None:
+                    parent = client.get(repo.path + f"/issues/{ordinal}")
+                    hint = (
+                        Hint(FeedKind.PR, number(int(ordinal)), None)
+                        if "pull_request" in parent
+                        else Hint(FeedKind.ISSUE, number(int(ordinal)), object_id(parent))
                     )
-                elif not is_pr and scope.issues:
-                    yield ConversationRef(
-                        repo.id, FeedKind.ISSUE, object_id(parent), number(int(ordinal))
-                    )
+                if (hint.kind == FeedKind.PR and scope.pull_requests) or (
+                    hint.kind == FeedKind.ISSUE and scope.issues
+                ):
+                    yield hint

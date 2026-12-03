@@ -69,7 +69,8 @@ listing.
 
 - **Conversations**: one document per issue or pull request with the title,
   body, issue comments, submitted review bodies and inline review comments,
-  in source creation order. The title is the first line of the first
+  in source creation order; a review, which has no creation time, takes its
+  place by the time it was submitted. The title is the first line of the first
   section, above the body, so a word that occurs only in a title is
   searchable and the title is part of the first chunk's embedding. It counts
   toward `document_max_bytes`. Pending reviews and their draft comments are
@@ -100,7 +101,12 @@ Issue and pull-request feeds are read by `updated` timestamp with an
 overlap. Deleted comments do not update their parent, so the connector also
 rotates through published conversations with a target of 12 hours; on large
 repositories or under rate limits a deleted comment can stay searchable
-longer. Files are enumerated each pass and reread when the branch head, blob,
+longer. A run reads each conversation once, after the issue and comment feeds
+are paged; a change after that is named by the next run's overlap. A comment,
+review or inline-comment list on one page is read once; a longer list is read
+until two reads agree, as its pages can shift between requests. Once a
+repository is read, every later batch of the run carries a cursor past it, so
+a run cut short does not read it again. Files are enumerated each pass and reread when the branch head, blob,
 repository name, visibility or archived flag changes; file URLs pin the commit.
 
 ## Permissions

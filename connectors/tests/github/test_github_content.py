@@ -388,3 +388,103 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(gith
         batch.changes.get_total_buffer_size() for batch in tight.run() if batch.changes.num_rows
     ]
     assert len(sizes) == 2 and max(sizes) <= limit
+
+
+REPO = "/repos/synthetic/repo-1"
+
+
+def reads(github, start, path):
+    """GETs of `path` since request `start`."""
+    return sum(seen == path for _, seen, _ in github.requests[start:])
+
+
+def test_a_conversation_is_read_once_per_run(github, index):
+    """Thirty new comments name the issue thirty times in the comment feed,
+    the listing names it once more and the rotation is due to refresh it: it
+    is read once, its comments in one page."""
+    github.page_size = 100
+    github.topic(number=1)
+    github.topic(number=2)
+    index.sync()
+    github._tick += 15
+    for n in range(30):
+        github.comment(number=1, body=f"New {n}.")
+    github.topic(number=1)
+    start = len(github.requests)
+    assert list(index.sync()) == [ISSUE.format(101, 1)]
+    assert reads(github, start, REPO + "/issues/1/comments") == 1
+    # The canonical read, and the one after the comments.
+    assert reads(github, start, REPO + "/issues/1") == 2
+
+
+def test_a_known_conversation_needs_no_read_to_resolve_a_comment(github, index):
+    # Comments over two pages are read twice: the issue is read before, and
+    # after each read of its comments.
+    github.topic(number=1)
+    for n in range(3):
+        github.comment(number=1, body=f"Old {n}.")
+    index.sync()
+    github._tick += 180
+    github.comment(number=1, body="New.")
+    start = len(github.requests)
+    assert list(index.sync()) == [ISSUE.format(101, 1)]
+    assert reads(github, start, REPO + "/issues/1") == 3
+
+
+def test_a_child_list_on_one_page_is_read_once(github, index):
+    github.topic(number=1)
+    github.comment(number=1, body="One page.")
+    github.topic(number=2)
+    for n in range(3):
+        github.comment(number=2, body=f"Two pages {n}.")
+    start = len(github.requests)
+    assert len(index.sync()) == 2
+    assert reads(github, start, REPO + "/issues/1/comments") == 1
+    assert reads(github, start, REPO + "/issues/1") == 2
+    # Pages can shift between two requests: a longer list is read until two
+    # reads agree.
+    assert reads(github, start, REPO + "/issues/2/comments") == 4
+    assert reads(github, start, REPO + "/issues/2") == 3
+
+
+def test_a_listed_pull_request_is_not_read_for_its_id(github, index):
+    github.topic(kind="pr", number=1)
+    for n in range(3):
+        github.comment(kind="pr", number=1, body=f"Two pages {n}.")
+    start = len(github.requests)
+    assert list(index.sync()) == ["github:repo:1:pr:1001:1"]
+    # The canonical read gives the ID; it is read again after each read of
+    # the comments.
+    assert reads(github, start, REPO + "/pulls/1") == 3
+
+
+def test_a_finished_repository_advances_the_cursor_of_later_batches(github, index):
+    github.repo(2)
+    github.branch(2, {})
+    index.scope = {"repositories": [{"id": 1, "branch": "main"}, {"id": 2, "branch": "main"}]}
+    github.topic(repo_id=1, number=1)
+    github.topic(repo_id=2, number=1)
+    index.limits = replace(index.limits, max_rows=1)
+    batches = [batch for batch in index.run() if batch.changes.num_rows]
+    assert [rows_to_json(batch.changes)[0]["root_id"] for batch in batches] == [
+        "github:repo:1:issue:101:1",
+        "github:repo:2:issue:101:1",
+    ]
+    # Repository 1's issue is handed over when repository 2's arrives, after
+    # repository 1 was read: its batch starts past repository 1.
+    repos = [json.loads(batch.cursor)["repos"] for batch in batches]
+    assert list(repos[0]) == ["1"]
+    assert sorted(repos[1]) == ["1", "2"]
+
+
+def test_a_review_takes_its_place_by_submission(github, index):
+    github.topic(kind="pr", number=1, body="PR.")
+    github.comment(kind="pr", number=1, body="Before.")
+    github.comment(kind="pr", number=1, body="Review.", state="COMMENTED")
+    github.comment(kind="pr", number=1, body="After.")
+    sections = next(iter(index.sync().values()))["sections"]
+    assert [section["text"].split("\n")[-1] for section in sections[1:]] == [
+        "Before.",
+        "Review.",
+        "After.",
+    ]

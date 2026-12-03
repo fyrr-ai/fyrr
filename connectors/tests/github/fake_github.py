@@ -133,7 +133,11 @@ class FakeGitHub:
             **fields,
         }
         if state is not None:
-            entry.update(state=state, submitted_at=None if state == "PENDING" else self.stamp())
+            # A review carries only `submitted_at`, absent while it is pending.
+            del entry["created_at"], entry["updated_at"]
+            if state != "PENDING":
+                entry["submitted_at"] = self.stamp()
+            entry.update(state=state)
         if review_id is not None:
             entry.update(pull_request_review_id=review_id, path="sample.py", line=3)
         target.append(entry)

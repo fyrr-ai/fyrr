@@ -97,8 +97,14 @@ def conversation(
     ]
     size = len(sections[0].text.encode())
     stamps = [instant(parent.get("updated_at"))]
+    # A review has no `created_at`: it is placed when it was submitted.
     for part in sorted(
-        parts, key=lambda item: (item.get("created_at") or "", item["kind"], item["id"])
+        parts,
+        key=lambda item: (
+            item.get("created_at") or item.get("submitted_at") or "",
+            item["kind"],
+            item["id"],
+        ),
     ):
         body = text(part.get("body"), limit)
         body = f"{byline(part)}\n{body}" if body else byline(part)

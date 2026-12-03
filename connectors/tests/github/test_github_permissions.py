@@ -279,3 +279,31 @@ def test_a_collaborator_list_that_never_holds_fails_the_read(github, index):
     _after_first_page(github, toggle)
     with pytest.raises(ValueError, match="github_acl_snapshot_unstable"):
         grants(index)
+
+
+def test_a_removed_collaborator_is_gone_from_the_next_run_read_as_before(github, index):
+    """The permission feed reads what it read before content reads were cut
+    (#764), in the same order: the requests of both runs are pinned from
+    that code. Rewrite with FYRR_UPDATE_GOLDEN=1 only for a reviewed change."""
+    import json
+    import os
+    from pathlib import Path
+
+    github.topic(number=1)
+    github.comment(number=1)
+    github.topic(kind="pr", number=2)
+    github.comment(kind="pr", number=2)
+    index.sync()
+    index.mode = "sync"
+    github.collaborator(1, 7)
+    github.collaborator(1, 8)
+    runs = []
+    for readers in (("usr:github.com:7", "usr:github.com:8"), ("usr:github.com:7",)):
+        start = len(github.requests)
+        assert grants(index)["github:repo:1"].readers == readers
+        runs.append([[method, path, params] for method, path, params in github.requests[start:]])
+        github.acls[1][:] = [entry for entry in github.acls[1] if entry["id"] != 8]
+    pinned = Path(__file__).parent / "golden/permission_requests.json"
+    if os.environ.get("FYRR_UPDATE_GOLDEN"):
+        pinned.write_text(json.dumps(runs, indent=1) + "\n")
+    assert runs == json.loads(pinned.read_text())

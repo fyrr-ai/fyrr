@@ -1,12 +1,10 @@
-"""Revision callbacks of the content entry point: a root the effective view
-does not hold is asked for once, until the run changes it."""
+"""Revision callbacks of the content entry point: the effective view, drained
+when the run opens, answers every root; no root is asked for alone."""
 
 from dataclasses import replace
 
-import pytest
 
-
-def counted(index, *, lookup_only=False):
+def counted(index):
     """The roots of each `lookup_revisions` call the next runs make."""
     calls: list[list[str]] = []
     original = index.connector
@@ -17,7 +15,6 @@ def counted(index, *, lookup_only=False):
         made.context = replace(
             made.context,
             lookup_revisions=lambda roots: (calls.append(list(roots)), lookup(roots))[1],
-            next_revisions=None if lookup_only else made.context.next_revisions,
         )
         return made
 
@@ -25,46 +22,40 @@ def counted(index, *, lookup_only=False):
     return calls
 
 
-@pytest.mark.parametrize("lookup_only", [False, True])
-def test_a_new_file_is_looked_up_once(github, index, lookup_only):
-    calls = counted(index, lookup_only=lookup_only)
+def blobs(github, start):
+    return sum("/git/blobs/" in path for _, path, _ in github.requests[start:])
+
+
+def test_the_view_answers_every_root(github, index):
+    calls = counted(index)
     files = {f"docs/note{n:02}.md": f"# Note {n}\n\nBody {n}." for n in range(16)}
     github.branch(1, files)
+    start = len(github.requests)
     changes = index.sync()
-    roots = [root for call in calls for root in call]
-    assert len(changes) == 16
-    assert sorted(roots) == sorted(changes) and len(set(roots)) == len(roots)
+    assert len(changes) == 16 and blobs(github, start) == 16
+    assert calls == []
 
-    # Unchanged: the published revisions answer, from the view or one lookup each.
-    calls.clear()
+    # Unchanged: the published revisions answer and no file is read.
+    start = len(github.requests)
     assert index.sync() == {}
-    assert len(calls) == (16 if lookup_only else 0)
+    assert calls == [] and blobs(github, start) == 0
 
-    # Ten files go and four come: each new one is asked for once. The six kept
-    # files are published again, their latest commit having changed.
-    calls.clear()
+    # Ten files go and four come. The six kept files are read and published
+    # again, their latest commit having changed.
     moved = {k: v for k, v in files.items() if not k.startswith("docs/note0")}
     github.branch(1, moved | {f"docs/extra{n}.md": f"# Extra {n}" for n in range(4)})
+    start = len(github.requests)
     changes = index.sync()
     ops = sorted(change["op"] for change in changes.values())
-    # Only the view lists the files that went.
-    assert ops == ["delete"] * (0 if lookup_only else 10) + ["upsert"] * 10
-    new = sorted(
-        root
-        for root, change in changes.items()
-        if change["op"] == "upsert" and change["metadata"]["title"].startswith("docs/extra")
-    )
-    asked = [root for call in calls for root in call]
-    assert len(set(asked)) == len(asked) and set(new) <= set(asked)
-    # Without the view the six kept files are asked for too.
-    assert len(asked) == (10 if lookup_only else 4)
+    assert ops == ["delete"] * 10 + ["upsert"] * 10
+    assert calls == [] and blobs(github, start) == 10
 
 
 def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
-    """A one-shot 404 queues a delete; a later read in the same run that finds
-    the issue unchanged publishes it again. The delete would stand otherwise:
-    the issue is then no longer refreshed, nor listed once its update is older
-    than the listing's overlap. An issue that stays 404 is deleted."""
+    """A run reads a conversation once, so a one-shot 404 is asked again
+    before it deletes. A delete would stand: the issue is then no longer
+    refreshed, nor listed once its update is older than the listing's
+    overlap. An issue that stays 404 is deleted."""
     github.topic(body="Issue body.")
     github.comment(body="A comment.")
     github.topic(number=2, body="Other issue.")
