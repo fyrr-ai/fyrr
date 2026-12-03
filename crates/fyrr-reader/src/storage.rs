@@ -567,12 +567,8 @@ fn s3_namespace_store(
         options,
         env,
     };
-    let runtime = tokio::runtime::Handle::try_current()
-        .ok()
-        .map(|runtime| runtime.id());
-    if let Some(runtime) = runtime
-        && let Some((store, client)) = held_store(runtime, &inputs)?
-    {
+    let hold = HOLD_STORES.load(std::sync::atomic::Ordering::Relaxed);
+    if hold && let Some((store, client)) = held_store(&inputs)? {
         return Ok((store, root, client));
     }
     let mut builder = AmazonS3Builder::from_env().with_bucket_name(&inputs.bucket);
@@ -597,8 +593,8 @@ fn s3_namespace_store(
     let client = transport
         .client()
         .map_err(|_| StorageError::StorageConfigurationInvalid)?;
-    if let Some(runtime) = runtime {
-        hold_store(runtime, inputs, &store, &client)?;
+    if hold {
+        hold_store(inputs, &store, &client)?;
     }
     Ok((store, root, client))
 }
@@ -612,23 +608,29 @@ struct StoreInputs {
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
-/// The S3 stores this process built, least recently used first, each with the
-/// Tokio runtime it was built on. A store keeps its connections, which the
-/// runtime that opened them drives, and the credentials it fetched, so a store
-/// serves only its own runtime: a writer process has one runtime, and the
-/// reader one per open namespace (`serve/scheduler.rs`), which ends while the
-/// process lives. Outside a runtime every call builds its own store.
+/// The S3 stores this process built, least recently used first, once
+/// [`hold_stores`] was called; until then every call builds its own store.
 type HeldStore = (
-    tokio::runtime::Id,
     StoreInputs,
     object_store::aws::AmazonS3,
     object_store::client::HttpClient,
 );
 static STORES: std::sync::Mutex<Vec<HeldStore>> = std::sync::Mutex::new(Vec::new());
 const STORES_MAX: usize = 8;
+static HOLD_STORES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps each S3 store this process builds, with its connections and the
+/// credentials it fetched. Only a process that drives every request from one
+/// Tokio runtime may call it: a pooled connection is driven by the runtime of
+/// the request that opened it, and fails when that runtime ends. The writer
+/// has one runtime per process; the reader opens a namespace on its main
+/// runtime and serves it on the namespace's own (`serve/scheduler.rs`), so it
+/// never calls this.
+pub fn hold_stores() {
+    HOLD_STORES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn held_store(
-    runtime: tokio::runtime::Id,
     inputs: &StoreInputs,
 ) -> Result<
     Option<(
@@ -640,20 +642,16 @@ fn held_store(
     let mut held = STORES
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
-    let Some(at) = held
-        .iter()
-        .position(|(of, built, ..)| *of == runtime && built == inputs)
-    else {
+    let Some(at) = held.iter().position(|(built, ..)| built == inputs) else {
         return Ok(None);
     };
     let entry = held.remove(at);
-    let found = (entry.2.clone(), entry.3.clone());
+    let found = (entry.1.clone(), entry.2.clone());
     held.push(entry);
     Ok(Some(found))
 }
 
 fn hold_store(
-    runtime: tokio::runtime::Id,
     inputs: StoreInputs,
     store: &object_store::aws::AmazonS3,
     client: &object_store::client::HttpClient,
@@ -661,11 +659,11 @@ fn hold_store(
     let mut held = STORES
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
-    held.retain(|(of, built, ..)| !(*of == runtime && *built == inputs));
+    held.retain(|(built, ..)| *built != inputs);
     if held.len() >= STORES_MAX {
         held.remove(0);
     }
-    held.push((runtime, inputs, store.clone(), client.clone()));
+    held.push((inputs, store.clone(), client.clone()));
     Ok(())
 }
 

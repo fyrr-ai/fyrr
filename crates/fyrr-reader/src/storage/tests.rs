@@ -493,3 +493,27 @@ fn the_configuration_accepts_an_s3_prefix_both_parsers_read_alike() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A process that never calls `hold_stores`, such as the reader, which opens a
+/// namespace on one runtime and serves it on another, keeps no S3 store: each
+/// call builds its own, so no connection outlives the runtime that drives it.
+#[tokio::test]
+async fn a_process_that_does_not_hold_stores_keeps_none() {
+    let config = fyrr_core::config::parse(concat!(
+        "[namespace]\nname='unheld'\n",
+        "[storage]\nuri='s3://unheld'\nendpoint='http://127.0.0.1:9'\nallow_http=true\n",
+        "[embedding]\nendpoint='https://embed.invalid'\n",
+    ))
+    .unwrap()
+    .config;
+    for _ in 0..2 {
+        namespace_store(&config).unwrap();
+    }
+    assert!(
+        !STORES
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(inputs, ..)| inputs.bucket == "unheld")
+    );
+}

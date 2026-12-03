@@ -440,6 +440,8 @@ fn with_config(
                     return ExitCode::from(exit::FAILURE);
                 };
                 let runtime = Arc::new(runtime);
+                // Every request of this process runs on that one runtime.
+                fyrr_reader::storage::hold_stores();
                 if existing && let Err(error) = take_namespace_settings(&mut loaded, &runtime) {
                     report_error(&error);
                     return ExitCode::from(exit::FAILURE);
