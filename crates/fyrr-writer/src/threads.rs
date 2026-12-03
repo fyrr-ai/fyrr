@@ -44,9 +44,11 @@ pub(crate) fn apply(writer: &fyrr_core::config::WriterConfig) {
         return;
     };
     for (name, value) in pools(threads).env {
-        // SAFETY: the process is still single-threaded here (the callers run
-        // before any runtime or worker thread starts), so no other thread
-        // can read the environment concurrently.
+        // SAFETY: no other thread reads or writes the environment now. The
+        // callers run before any runtime, Lance call or pool thread starts. In
+        // a worker, `worker::initialize` has started one thread before: it
+        // only waits for `SIGTERM` on a runtime built before it, then kills
+        // its group and exits, and reads no environment.
         unsafe { std::env::set_var(name, value) };
     }
 }

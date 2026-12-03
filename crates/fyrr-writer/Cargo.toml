@@ -20,6 +20,7 @@ clap.workspace = true
 fyrr-core.workspace = true
 jsonschema.workspace = true
 regex.workspace = true
+libc.workspace = true
 rustix.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
