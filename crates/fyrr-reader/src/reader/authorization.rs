@@ -111,14 +111,11 @@ impl PreparedReader {
                 })
         })?;
         let eligible = RowAddrMask::from_allowed(eligible);
-        // No predicate admits a state marker, so a grant of every document
-        // admits exactly the live rows less the markers.
-        let every_content_row = self.content_rows().await == Some(admitted);
         self.keep(
             key,
             Admission {
                 eligible,
-                every_content_row,
+                admitted: Some(admitted),
                 unindexed,
                 maps: None,
                 fallback_probes: self.fallback_probes,
@@ -158,7 +155,7 @@ impl PreparedReader {
             key,
             Admission {
                 eligible: admission.eligible.clone(),
-                every_content_row: admission.every_content_row,
+                admitted: admission.admitted,
                 unindexed: admission.unindexed.clone(),
                 maps: Some(maps),
                 fallback_probes: self.fallback_probes,
@@ -246,24 +243,34 @@ impl PreparedReader {
         })
     }
 
+    /// Whether the certified grant admits every live row that holds a document:
+    /// a check of near words against it can set none aside (`FuzzyRights`). No
+    /// predicate admits a state marker, so such a grant admits exactly the live
+    /// rows less the markers. The rows are counted on the first fuzzy query of a
+    /// content version, not when a subject binds; a count that failed admits no
+    /// grant as every document.
+    pub(super) async fn every_content_row(&self) -> bool {
+        match self.admission.admitted {
+            Some(admitted) => self.content_rows().await == Some(admitted),
+            None => false,
+        }
+    }
+
     /// The live rows of this content version that hold a document, not a state
-    /// marker: counted once per version for every subject, `None` if a count
-    /// failed (no grant is then taken to admit every document).
+    /// marker: counted once per version for every subject and worker, `None` if
+    /// the count failed (no grant is then taken to admit every document).
+    /// Queries that need it at once await the one count.
     async fn content_rows(&self) -> Option<u64> {
         let (incarnation, version) = (&self.manifest.incarnation, self.manifest.lance_version);
         let kept = self
             .admission_cache
             .lock()
             .ok()
-            .and_then(|cache| cache.content_rows(incarnation, version));
-        if let Some(rows) = kept {
-            return rows;
+            .map(|mut cache| cache.content_rows(incarnation, version));
+        match kept {
+            Some(rows) => *rows.get_or_init(|| content_rows(&self.dataset)).await,
+            None => content_rows(&self.dataset).await,
         }
-        let rows = content_rows(&self.dataset).await;
-        if let Ok(mut cache) = self.admission_cache.lock() {
-            cache.keep_content_rows(incarnation, version, rows);
-        }
-        rows
     }
 
     fn cached(&self, key: &AuthorizationCacheKey) -> Result<Option<Arc<Admission>>> {
@@ -754,9 +761,17 @@ impl PreparedReader {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The content-row counts this thread made.
+    pub(super) static CONTENT_COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The live rows of `dataset` that hold a document: all live rows less the
 /// state markers the writer keeps beside deleted documents.
 pub(super) async fn content_rows(dataset: &lance::Dataset) -> Option<u64> {
+    #[cfg(test)]
+    CONTENT_COUNTS.with(|count| count.set(count.get() + 1));
     let live = dataset.count_rows(None).await.ok()?;
     let markers = dataset
         // `starts_with`, not `LIKE`, whose `_` would match any character of a

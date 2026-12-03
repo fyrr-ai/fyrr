@@ -567,13 +567,14 @@ impl PreparedReader {
         // What full windows of near words are checked against, over all the
         // queries of the request: the grant's rows, and its SQL where the text
         // lane needs SQL.
-        // A grant of every document has no window of near words to check.
-        let rights =
-            (text.fuzzy.is_some() && !self.admission.every_content_row).then(|| FuzzyRights {
-                rows: &self.admission.eligible,
-                predicate: lexical_predicates.map(|(_, grant)| grant),
-                checks: std::sync::atomic::AtomicUsize::new(FUZZY_CHECKS),
-            });
+        // A grant of every document has no window of near words to check, and
+        // a request without text has no lexical lane to check them for.
+        let fuzzy = text.fuzzy.is_some() && args.has_text();
+        let rights = (fuzzy && !self.every_content_row().await).then(|| FuzzyRights {
+            rows: &self.admission.eligible,
+            predicate: lexical_predicates.map(|(_, grant)| grant),
+            checks: std::sync::atomic::AtomicUsize::new(FUZZY_CHECKS),
+        });
         let mut results = Vec::with_capacity(queries.len());
         let mut elapsed = 0;
         for query in queries {

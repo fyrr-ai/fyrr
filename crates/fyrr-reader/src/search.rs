@@ -246,9 +246,10 @@ impl AuthorizationCacheKey {
 #[derive(Debug)]
 pub(crate) struct Admission {
     pub(crate) eligible: RowAddrMask,
-    /// The grant admits every live row that holds a document: a check of near
-    /// words against it can set none aside (`FuzzyRights`).
-    pub(crate) every_content_row: bool,
+    /// The rows the certified grant admits; none for a listing's page and
+    /// before a binding. Equal to the live rows that hold a document, the grant
+    /// admits every document (`PreparedReader::every_content_row`).
+    pub(crate) admitted: Option<u64>,
     /// Eligible rows of fragments outside the vector index coverage.
     unindexed: RowAddrTreeMap,
     maps: Option<Vec<PartitionMap>>,
@@ -262,7 +263,7 @@ impl Admission {
     pub(crate) fn nothing() -> Self {
         Self {
             eligible: RowAddrMask::allow_nothing(),
-            every_content_row: false,
+            admitted: None,
             unindexed: RowAddrTreeMap::new(),
             maps: None,
             fallback_probes: 0,
@@ -320,14 +321,18 @@ impl CachedAdmission {
     }
 }
 
+/// The content-row count of one content version, set by its first count.
+pub(crate) type ContentRows = Arc<tokio::sync::OnceCell<Option<u64>>>;
+
 #[derive(Debug)]
 pub(crate) struct AuthorizationCache {
     entries: std::collections::VecDeque<(AuthorizationCacheKey, Arc<CachedAdmission>)>,
     /// The live rows of one content version of one namespace incarnation that
     /// hold a document, not a state marker; counted once per version
-    /// (`content_rows`), unknown if that failed. A namespace created again
-    /// restarts its versions, so the incarnation is part of the key.
-    content_rows: Option<(String, u64, Option<u64>)>,
+    /// (`content_rows`), unknown if that failed. Every worker shares the cell,
+    /// so queries that need the count at once await one count. A namespace
+    /// created again restarts its versions, so the incarnation is part of the key.
+    content_rows: Option<(String, u64, ContentRows)>,
     budget: Arc<tokio::sync::Semaphore>,
     max_bytes: usize,
 }
@@ -356,14 +361,17 @@ impl AuthorizationCache {
             self.content_rows = None;
         }
     }
-    /// The content rows counted for `version` of `incarnation`, if they were.
-    pub(crate) fn content_rows(&self, incarnation: &str, version: u64) -> Option<Option<u64>> {
-        self.content_rows
-            .as_ref()
-            .and_then(|(of, kept, rows)| (of == incarnation && *kept == version).then_some(*rows))
-    }
-    pub(crate) fn keep_content_rows(&mut self, incarnation: &str, version: u64, rows: Option<u64>) {
-        self.content_rows = Some((incarnation.to_owned(), version, rows));
+    /// The cell of the content rows of `version` of `incarnation`: the one kept
+    /// for them, or a new empty one that replaces the cell of another version.
+    pub(crate) fn content_rows(&mut self, incarnation: &str, version: u64) -> ContentRows {
+        match &self.content_rows {
+            Some((of, kept, rows)) if of == incarnation && *kept == version => rows.clone(),
+            _ => {
+                let rows = ContentRows::default();
+                self.content_rows = Some((incarnation.to_owned(), version, rows.clone()));
+                rows
+            }
+        }
     }
     fn get(&mut self, key: &AuthorizationCacheKey) -> Option<Arc<CachedAdmission>> {
         let i = self.entries.iter().position(|(k, _)| k == key)?;
