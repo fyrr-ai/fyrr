@@ -11,12 +11,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - A Jira run reads each project, the application-role list, each group named by a holder or
   comment and each project's role catalog once, and once more before it hands anything over;
-  one that moved fails the run. A content sync resolves the holders but reads no directory or
-  member list, and packs its changes with the SDK's `ContentBatcher`. A listing's second pass
+  one that moved fails the run. A content sync resolves every group, role and application role
+  the holders and comment restrictions name from those catalogs, failing as the permissions
+  read does, but reads no directory or member list, and packs its changes with the SDK's
+  `ContentBatcher`. A listing's second pass
   checks an unchanged issue with a reconciled search instead of reading it again.
   Permissions are cut with `split_batches`, so a large read is split where it failed with
   `jira_snapshot_envelope_limit`. On the fake with 100 issues: 671 requests per content sync
-  before, 427 after; 808 per permissions or members read before, 429 after; 405 per listing
+  before, 436 after; 808 per permissions or members read before, 429 after; 405 per listing
   before, 109 after. A subject in more than 5,000 policy groups no longer fails the whole
   permissions read: the reader refuses that subject alone, by `identity.max_tokens_per_user`
   ([#762](https://github.com/fyrr-ai/fyrr/issues/762)).

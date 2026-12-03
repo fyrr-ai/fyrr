@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from fyrr_connectors.arrow import rows_to_json
+from fyrr_connectors.jira.client import ApiError
 
 GOLDEN = Path(__file__).parent / "golden/readers.json"
 
@@ -103,18 +104,19 @@ def test_jira_readers_match_the_reference(jira, jira_index):
 
 def test_jira_a_run_reads_each_project_and_catalog_once(jira, jira_index):
     """100 issues. Each project, application-role list, group and role
-    catalog is read once and once more before anything is handed over; a
+    catalog is read once and once more before anything is handed over:
+    content reads it again before its batch and before its final cursor. A
     snapshot read is a page and its recheck. Content resolves the holders'
-    groups (two by ID, one by name) and application roles but reads no
-    directory and no member list. The listing's second pass reads no
-    unchanged issue: one search reconciled for their IDs stands in."""
+    groups (two by ID, one by name) and application roles from the catalogs
+    but reads no directory and no member list. The listing's second pass
+    reads no unchanged issue: one search reconciled for their IDs stands in."""
     jira_index.mode = "sync"
     _workspace(jira)
     _, content = _run(jira, jira_index, "content")
-    assert content["/project/N"] == 2
-    assert content["/project/N/role"] == 2
-    assert content["/group/bulk"] == 12
-    assert content["/applicationrole"] == 2
+    assert content["/project/N"] == 3
+    assert content["/project/N/role"] == 3
+    assert content["/group/bulk"] == 18
+    assert content["/applicationrole"] == 3
     assert not content["/users/search"] and not content["/group/member"]
     for kind in ("permissions", "members"):
         _, counts = _run(jira, jira_index, kind)
@@ -244,14 +246,29 @@ def test_jira_seat_counts_and_role_order_are_no_change_of_application_roles(jira
             "jira_application_identity_unproven",
         ),
         ({"type": "projectRole"}, "jira_id_invalid"),
+        # Jira has no role 99, no group "gone": reading them answers 404.
+        ({"type": "projectRole", "value": "99"}, "jira_http_failure"),
+        ({"type": "group", "value": "gone"}, "jira_http_failure"),
+        ({"type": "applicationRole", "parameter": "jira-gone"}, "jira_http_failure"),
+        ({"type": "groupCF", "value": "customfield_10050"}, "jira_http_failure"),
     ],
 )
 def test_jira_content_refuses_a_holder_that_permissions_refuse(jira, jira_index, holder, refusal):
     jira_index.mode = "sync"
+    jira.applications = [{"key": "jira-gone", "groupDetails": [{"groupId": "gone"}]}]
     jira.schemes[1] = [{"permission": "BROWSE_PROJECTS", "holder": holder}]
-    jira.issue(101)
+    jira.issue(101, customfield_10050={"groupId": "gone"})
     for kind in ("content", "permissions"):
-        with pytest.raises(ValueError, match=refusal):
+        with pytest.raises((ValueError, ApiError), match=refusal):
+            next(jira_index.run(kind))
+
+
+def test_jira_a_comment_role_jira_does_not_have_is_refused_by_content(jira, jira_index):
+    jira_index.mode = "sync"
+    jira.issue(101)
+    jira.comment(101, 201, "By role.", visibility={"type": "role", "identifier": "99"})
+    for kind in ("content", "permissions"):
+        with pytest.raises(ApiError, match="jira_http_failure"):
             next(jira_index.run(kind))
 
 
@@ -260,12 +277,13 @@ def test_jira_a_group_renamed_between_content_batches_stops_the_next(jira, jira_
 
     jira_index.mode = "sync"
     jira.group("g2", ["U001"])
-    for issue in (101, 102):
+    for issue in (101, 102, 103):
         jira.issue(issue, summary="x" * 6000)
         jira.comment(
             issue, issue + 100, "By group.", visibility={"type": "group", "value": "Group g2"}
         )
-    # One issue per batch, both in one chunk.
+    # One issue per batch, all in one chunk: the second batch is cut before
+    # the third issue, not at the end of the chunk.
     jira_index.limits = Limits(max_rows=100, max_bytes=12_000, document_max_bytes=65536)
     run = jira_index.run()
     first = next(run)
@@ -277,27 +295,57 @@ def test_jira_a_group_renamed_between_content_batches_stops_the_next(jira, jira_
         next(run)
 
 
+def _lagging(jira):
+    """A search index that still shows issue 101 as it is now, unless a
+    search reconciles 101."""
+    stale = json.loads(json.dumps(jira.issues[101]))
+    search = jira.search
+
+    def answer(body):
+        found = search(body)
+        if 101 in body.get("reconcileIssues", []):
+            return found
+        jql = body["jql"]
+        one = re.findall(r"\bid\s*=\s*(\d+)", jql)
+        some = re.findall(r"\bid\s+in\s*\(([^)]*)\)", jql)
+        if (one and int(one[-1]) != 101) or (some and 101 not in map(int, some[-1].split(","))):
+            return found
+        issues = [issue for issue in found["issues"] if int(issue["id"]) != 101]
+        found["issues"] = sorted([*issues, stale], key=lambda issue: int(issue["id"]))
+        return found
+
+    jira.search = answer
+
+
 def test_jira_a_listing_does_not_take_a_lagging_search_hint(jira, jira_index):
     jira.project(2)
     for issue in (101, 102):
         jira.issue(issue)
-    stale = json.loads(json.dumps(jira.issues[101]))
-    search = jira.search
-
-    def lagging(body):
-        # The index still shows 101 in project 1; a reconciled search does not.
-        answer = search(body)
-        census = "id in" not in body["jql"] and "id =" not in body["jql"]
-        if "reconcileIssues" not in body and census:
-            ids = {int(issue["id"]) for issue in answer["issues"]}
-            if 101 not in ids:
-                answer["issues"] = sorted([*answer["issues"], stale], key=lambda i: int(i["id"]))
-        return answer
-
-    jira.search = lagging
+    _lagging(jira)
     jira.after(_get("/issue/102"), lambda: jira.edit(101, project={"id": "2"}))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="jira_issue_project_changed"):
         jira_index.listing()
+
+
+def test_jira_a_listing_reads_again_an_issue_a_reconciled_search_shows_edited(jira, jira_index):
+    for issue in (101, 102):
+        jira.issue(issue)
+    _lagging(jira)
+    jira.after(_get("/issue/102"), lambda: jira.edit(101, summary="Edited."))
+    assert len(jira_index.listing()) == 2
+    reads = Counter(path for _, path, _ in jira.requests if path.startswith("/issue/"))
+    assert reads == {"/issue/101": 2, "/issue/102": 1}
+
+
+def test_jira_a_project_archived_while_unchanged_issues_are_read_fails_the_sync(jira, jira_index):
+    """Its issues were passed over as unchanged on the cached project read;
+    the final cursor must not move past the archive."""
+    jira_index.scope = {"projects": [1, 2]}
+    _two_projects(jira)
+    jira_index.sync()
+    jira.after(_get("/issue/101"), lambda: jira.projects[2].update(archived=True))
+    with pytest.raises(ValueError, match="jira_project_changed_during_read"):
+        jira_index.sync()
 
 
 def test_jira_a_listing_whose_project_is_archived_after_its_second_search_does_not_complete(

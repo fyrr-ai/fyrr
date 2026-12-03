@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from .._http import MAX_ENTRIES
 from ..connector import SourceGroup
-from .client import Client, number
+from .client import ApiError, Client, number
 from .config import Settings
 from .members import Directory, account_id, user_id
 
@@ -136,6 +136,28 @@ class PolicyGraph:
             raise ValueError("jira_group_identity_unproven")
         return account_id(matching[0].get("groupId"))
 
+    def known_group(self, identity):
+        """Without the directory, that the group exists, from the group
+        catalog: a missing one fails as reading its members does."""
+        identity = account_id(identity)
+        items = self._lookup("groups", ("groupId", identity))
+        if not any(item.get("groupId") == identity for item in items):
+            raise ApiError("http_failure", 404)
+        return identity
+
+    def known_role(self, project, identity):
+        """Without the directory, that the project has the role, from its
+        role catalog: a missing one fails as reading the role does."""
+        identity = number(identity)
+        catalog = self._lookup("roles", project)
+        urls = catalog.values() if isinstance(catalog, dict) else ()
+        paths = (urlsplit(url).path for url in urls if isinstance(url, str))
+        pattern = re.compile(r"/rest/api/3/project/" + str(project) + r"/role/(\d+)")
+        roles = {int(match.group(1)) for path in paths if (match := pattern.fullmatch(path))}
+        if identity not in roles:
+            raise ApiError("http_failure", 404)
+        return identity
+
     def role(self, project, identity):
         identity = number(identity)
         key = (project, identity)
@@ -175,7 +197,7 @@ class PolicyGraph:
                 raise ValueError("jira_application_groups_unproven")
             for group in sorted(groups):
                 if self.directory is None:
-                    account_id(group)
+                    self.known_group(group)
                 else:
                     values.update(self.group(group))
         if application is None:
@@ -204,12 +226,12 @@ class PolicyGraph:
                 if members:
                     values.update(self.group(identity))
                 elif holder.get("value"):
-                    self.resolve_group(identity)
+                    self.known_group(identity)
             elif kind == "projectRole":
                 if members:
                     values.update(self.role(project, parameter))
                 else:
-                    number(parameter)
+                    self.known_role(project, parameter)
             elif kind == "projectLead":
                 lead = self.lead(project)
                 if members and lead and self.people.active(lead):
@@ -305,6 +327,8 @@ class PolicyGraph:
             )
         if kind == "role":
             if identity:
+                if self.directory is None:
+                    self.known_role(project, identity)
                 return ("role", str(number(identity)))
             catalog = self._lookup("roles", project)
             url = catalog.get(visibility.get("value")) if isinstance(catalog, dict) else None

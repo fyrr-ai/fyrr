@@ -142,13 +142,14 @@ A run reads each project, the application-role list, each group a holder or
 comment names and each project's role catalog once. Before it hands anything
 over it reads each of them again: one that moved fails the run
 (`jira_project_changed_during_read`, `jira_policy_catalog_changed`), and the
-next run reads them afresh. A content sync checks and resolves the Browse and
-security-level holders (group names and IDs, application-role keys, role IDs)
-and fails as the permissions read does when one does not resolve, but never
-reads the user directory or a member list. A user directory missing a member,
-or a role actor Jira does not describe, fails only the permissions and members
-reads: content synced meanwhile keeps the readers of the last successful
-permissions read until the next one succeeds.
+next run reads them afresh. A content sync resolves every group, role and
+application role the Browse and security-level holders, group-picker fields
+and comment restrictions name, from the group, role and application-role
+catalogs, and fails as the permissions read does when one does not resolve.
+It never reads the user directory or a member list, so two cases fail only
+the permissions and members reads: a member missing from the user directory,
+and a role actor Jira does not describe. Content synced meanwhile keeps the
+readers of the last successful permissions read until the next one succeeds.
 
 Under `sync` the audience of an issue is the intersection of three layers:
 the project's static Browse holders, the issue's security level and each

@@ -378,6 +378,8 @@ class Jira(Connector[Settings, Scope]):
             self.state.start = self.client.now
         elif not self.state.start:
             self.state.start = upper
+        # Unchanged issues were passed over on the cached reads too.
+        self._confirm()
         yield ContentBatch(changes=document_changes([]), cursor=self.state.encode())
 
     def listing(self, cursor):
@@ -480,6 +482,8 @@ class Jira(Connector[Settings, Scope]):
                     group = account_id(entry.get("groupId") if isinstance(entry, dict) else None)
                     if members:
                         graph.group(group)
+                    else:
+                        graph.known_group(group)
                     groups.add(group)
         targets = []
         for comment in comments:
