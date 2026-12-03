@@ -23,9 +23,10 @@ const FUZZY_EXPANSIONS: usize = 50;
 /// The most windows of [`FUZZY_EXPANSIONS`] near words of one term that are set
 /// aside because no row the caller may read holds any of them.
 const FUZZY_UNREADABLE_WINDOWS: usize = 3;
-/// The most searches of one request that check whether its caller may read a
-/// row of a full window of near words. Once they are spent, a full window is
-/// kept as it is.
+/// The most checks of one request of whether its caller may read a row of a
+/// full window of near words. A check is one search of the rows the caller's
+/// grant admits, and, when that finds none, one more of every live row. Once
+/// they are spent, a full window is kept as it is.
 pub(super) const FUZZY_CHECKS: usize = 8;
 
 /// The rights a caller's full windows of near words are checked against: the
