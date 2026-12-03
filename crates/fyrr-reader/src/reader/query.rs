@@ -569,7 +569,7 @@ impl PreparedReader {
         // lane needs SQL.
         // A grant of every document has no window of near words to check.
         let rights =
-            (text.fuzzy.is_some() && !self.admission.every_content_row).then(|| FuzzyRights {
+            (text.fuzzy.is_some() && !self.every_content_row().await).then(|| FuzzyRights {
                 rows: &self.admission.eligible,
                 predicate: lexical_predicates.map(|(_, grant)| grant),
                 checks: std::sync::atomic::AtomicUsize::new(FUZZY_CHECKS),

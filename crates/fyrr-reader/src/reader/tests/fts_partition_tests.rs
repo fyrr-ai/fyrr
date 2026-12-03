@@ -624,7 +624,7 @@ async fn fuzzy_hits(
 }
 
 /// A caller whose grant admits every live row that holds a document is given
-/// no rights to check near words against (`Admission::every_content_row`): it
+/// no rights to check near words against (`PreparedReader::every_content_row`): it
 /// makes no check, and finds the rows and scores a check of its grant found,
 /// with deleted rows and a state marker in the table and under a request filter.
 #[tokio::test]
@@ -748,10 +748,18 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         subject.identity = Some(reader.head.identity.clone());
         let mut worker = reader.worker().await.unwrap();
         worker.bind_subject(&subject, true).await.unwrap();
-        assert_eq!(worker.admission.every_content_row, every, "{key}");
+        // Binding counts no content rows: the first fuzzy query does, once
+        // for the version.
+        let counted = || {
+            let cache = reader.admission_cache.lock().unwrap();
+            cache.content_rows(&reader.manifest.incarnation, reader.manifest.lance_version)
+        };
+        assert_eq!(counted().is_some(), !every, "{key}");
         FUZZY_HOLDS.with(|count| count.set(0));
         let output = worker.search(&args).await.unwrap();
         let checks = FUZZY_HOLDS.with(std::cell::Cell::get);
+        assert!(matches!(counted(), Some(Some(_))), "{key}");
+        assert_eq!(worker.every_content_row().await, every, "{key}");
         let roots: Vec<&str> = output.hits.iter().map(|hit| hit.root_id.as_str()).collect();
         if every {
             assert_eq!(checks, 0, "{key}: {roots:?}");

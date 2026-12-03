@@ -246,9 +246,10 @@ impl AuthorizationCacheKey {
 #[derive(Debug)]
 pub(crate) struct Admission {
     pub(crate) eligible: RowAddrMask,
-    /// The grant admits every live row that holds a document: a check of near
-    /// words against it can set none aside (`FuzzyRights`).
-    pub(crate) every_content_row: bool,
+    /// The rows the certified grant admits; none for a listing's page and
+    /// before a binding. Equal to the live rows that hold a document, the grant
+    /// admits every document (`PreparedReader::every_content_row`).
+    pub(crate) admitted: Option<u64>,
     /// Eligible rows of fragments outside the vector index coverage.
     unindexed: RowAddrTreeMap,
     maps: Option<Vec<PartitionMap>>,
@@ -262,7 +263,7 @@ impl Admission {
     pub(crate) fn nothing() -> Self {
         Self {
             eligible: RowAddrMask::allow_nothing(),
-            every_content_row: false,
+            admitted: None,
             unindexed: RowAddrTreeMap::new(),
             maps: None,
             fallback_probes: 0,

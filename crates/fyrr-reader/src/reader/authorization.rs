@@ -111,14 +111,11 @@ impl PreparedReader {
                 })
         })?;
         let eligible = RowAddrMask::from_allowed(eligible);
-        // No predicate admits a state marker, so a grant of every document
-        // admits exactly the live rows less the markers.
-        let every_content_row = self.content_rows().await == Some(admitted);
         self.keep(
             key,
             Admission {
                 eligible,
-                every_content_row,
+                admitted: Some(admitted),
                 unindexed,
                 maps: None,
                 fallback_probes: self.fallback_probes,
@@ -158,7 +155,7 @@ impl PreparedReader {
             key,
             Admission {
                 eligible: admission.eligible.clone(),
-                every_content_row: admission.every_content_row,
+                admitted: admission.admitted,
                 unindexed: admission.unindexed.clone(),
                 maps: Some(maps),
                 fallback_probes: self.fallback_probes,
@@ -244,6 +241,19 @@ impl PreparedReader {
             policy_generation: self.head.policy.generation,
             content: self.manifest.lance_version,
         })
+    }
+
+    /// Whether the certified grant admits every live row that holds a document:
+    /// a check of near words against it can set none aside (`FuzzyRights`). No
+    /// predicate admits a state marker, so such a grant admits exactly the live
+    /// rows less the markers. The rows are counted on the first fuzzy query of a
+    /// content version, not when a subject binds; a count that failed admits no
+    /// grant as every document.
+    pub(super) async fn every_content_row(&self) -> bool {
+        match self.admission.admitted {
+            Some(admitted) => self.content_rows().await == Some(admitted),
+            None => false,
+        }
     }
 
     /// The live rows of this content version that hold a document, not a state
