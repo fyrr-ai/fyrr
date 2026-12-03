@@ -19,12 +19,30 @@ thread_local! {
     static BUDGET_SERIALIZED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How an answer is sent, which decides what the response budget counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// An MCP tool result: the structured JSON and its text copy, an escaped
+    /// JSON string of the same answer.
+    Mcp,
+    /// The JSON body of an HTTP route: the structured JSON alone.
+    Json,
+}
+
 /// Size of the MCP tool result, including its text and structured JSON copies.
 fn response_len(output: &SearchOutput) -> Result<usize> {
     let value = serde_json::to_value(output).map_err(|_| StorageUnavailable)?;
     let mut result = rmcp::model::CallToolResult::structured(value);
     result.result_type = None;
     serialized_len(&result)
+}
+
+/// Size of the answer as `sent` sends it.
+fn answer_len(output: &SearchOutput, sent: Sent) -> Result<usize> {
+    match sent {
+        Sent::Mcp => response_len(output),
+        Sent::Json => serialized_len(output),
+    }
 }
 
 /// Counts the bytes written to it and keeps none.
@@ -39,53 +57,84 @@ impl std::io::Write for Counted {
     }
 }
 
-/// A hit appears as JSON and inside a JSON string in the MCP text copy. The
-/// escaped string is counted, not kept.
-fn hit_wire_len(hit: &SearchHit) -> Result<usize> {
+/// The bytes of a hit: its JSON, which `omitted_bytes` counts when it is
+/// dropped, and what it adds to the answer as sent.
+#[derive(Clone, Copy, Debug)]
+struct HitSize {
+    json: usize,
+    sent: usize,
+}
+
+/// A hit appears as JSON, and in an MCP tool result also inside a JSON string
+/// in the text copy. The escaped string is counted, not kept.
+fn hit_size(hit: &SearchHit, sent: Sent) -> Result<HitSize> {
     let json = serialized_json(hit)?;
+    if sent == Sent::Json {
+        return Ok(HitSize {
+            json: json.len(),
+            sent: json.len(),
+        });
+    }
     let text = std::str::from_utf8(&json).map_err(|_| StorageUnavailable)?;
     let mut escaped = Counted(0);
     serde_json::to_writer(&mut escaped, text).map_err(|_| StorageUnavailable)?;
-    Ok(json.len() + escaped.0 - 2)
+    Ok(HitSize {
+        json: json.len(),
+        sent: json.len() + escaped.0 - 2,
+    })
 }
 
-fn sized_response_len(output: &SearchOutput, hit_bytes: usize) -> Result<usize> {
+/// The answer without its hits: the envelope with its counters.
+fn envelope_len(output: &SearchOutput, sent: Sent) -> Result<usize> {
     let empty = SearchOutput {
         hits: Vec::new(),
         truncated: output.truncated.clone(),
         metadata: output.metadata.clone(),
     };
-    // Each separating comma appears once in each copy. Rechecking the small
-    // envelope accounts for counter digit changes without rereading hit text.
-    Ok(response_len(&empty)? + hit_bytes + 2 * output.hits.len().saturating_sub(1))
+    answer_len(&empty, sent)
+}
+
+/// The answer's size from its envelope and the sent bytes of its `hits` hits.
+/// Each separating comma appears once in each copy of the answer.
+fn sized_response_len(envelope: usize, hit_bytes: usize, hits: usize, sent: Sent) -> usize {
+    let copies = match sent {
+        Sent::Mcp => 2,
+        Sent::Json => 1,
+    };
+    envelope + hit_bytes + copies * hits.saturating_sub(1)
 }
 
 /// Trim authorized, ranked hits after telemetry is finalized. Each query keeps
 /// four hits while another still has a tail; text goes next, then the floor yields.
-/// Every size check includes the counters and the complete MCP tool result.
-/// Hit contributions are cached so trimming does not repeatedly serialize text.
-pub(crate) fn fit_response(output: &mut SearchOutput, max: usize) -> Result<()> {
+/// Every size check includes the counters and the whole answer as `sent` sends
+/// it. Hit sizes are kept so trimming does not serialize a hit again, and the
+/// envelope is sized again only after its counters changed.
+pub(crate) fn fit_response(output: &mut SearchOutput, max: usize, sent: Sent) -> Result<()> {
     use fyrr_core::limits::mcp::RESPONSE_MIN_HITS_PER_QUERY;
     let mut sizes: Vec<_> = output
         .hits
         .iter()
-        .map(hit_wire_len)
+        .map(|hit| hit_size(hit, sent))
         .collect::<Result<_, _>>()?;
     let had_hits = !output.hits.is_empty();
-    let mut hit_bytes: usize = sizes.iter().sum();
-    if sized_response_len(output, hit_bytes)? <= max {
+    let mut hit_bytes: usize = sizes.iter().map(|size| size.sent).sum();
+    let mut envelope = envelope_len(output, sent)?;
+    let fits =
+        |envelope, hit_bytes, hits| sized_response_len(envelope, hit_bytes, hits, sent) <= max;
+    if fits(envelope, hit_bytes, output.hits.len()) {
         return Ok(());
     }
     output.truncated = Some(Truncation {
         text_dropped: 0,
         hits_dropped: 0,
     });
+    envelope = envelope_len(output, sent)?;
     let mut remaining = BTreeMap::<Option<u32>, usize>::new();
     for hit in &output.hits {
         *remaining.entry(hit.query_index).or_default() += 1;
     }
     for index in (0..output.hits.len()).rev() {
-        if sized_response_len(output, hit_bytes)? <= max {
+        if fits(envelope, hit_bytes, output.hits.len()) {
             return Ok(());
         }
         let left = remaining.entry(output.hits[index].query_index).or_default();
@@ -93,11 +142,13 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize) -> Result<()> 
             continue;
         }
         *left -= 1;
-        drop_hit(output, index)?;
-        hit_bytes -= sizes.remove(index);
+        let size = sizes.remove(index);
+        drop_hit(output, index, size.json)?;
+        hit_bytes -= size.sent;
+        envelope = envelope_len(output, sent)?;
     }
     for index in (0..output.hits.len()).rev() {
-        if sized_response_len(output, hit_bytes)? <= max {
+        if fits(envelope, hit_bytes, output.hits.len()) {
             return Ok(());
         }
         let hit = &mut output.hits[index];
@@ -113,16 +164,19 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize) -> Result<()> 
             .ok_or(StorageUnavailable)?
             .text_dropped;
         *count = count.saturating_add(1);
-        let size = hit_wire_len(&output.hits[index])?;
-        hit_bytes -= sizes[index] - size;
+        let size = hit_size(&output.hits[index], sent)?;
+        hit_bytes -= sizes[index].sent - size.sent;
         sizes[index] = size;
+        envelope = envelope_len(output, sent)?;
     }
-    while sized_response_len(output, hit_bytes)? > max {
+    while !fits(envelope, hit_bytes, output.hits.len()) {
         let Some(index) = output.hits.len().checked_sub(1) else {
             return Err(Busy);
         };
-        drop_hit(output, index)?;
-        hit_bytes -= sizes.remove(index);
+        let size = sizes.remove(index);
+        drop_hit(output, index, size.json)?;
+        hit_bytes -= size.sent;
+        envelope = envelope_len(output, sent)?;
     }
     // A page that loses every hit is an error: an empty result reads as the end
     // of a listing, and as no match for a search.
@@ -132,8 +186,8 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize) -> Result<()> 
     Ok(())
 }
 
-fn drop_hit(output: &mut SearchOutput, index: usize) -> Result<()> {
-    let bytes = serialized_len(&output.hits[index])?;
+/// Drops the hit at `index`, of `bytes` bytes of JSON.
+fn drop_hit(output: &mut SearchOutput, index: usize, bytes: usize) -> Result<()> {
     output.hits.remove(index);
     output.metadata.omitted_bytes = output.metadata.omitted_bytes.saturating_add(bytes as u64);
     let count = &mut output

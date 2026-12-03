@@ -71,11 +71,19 @@ fn wire_size_accounting_matches_serde_with_escaped_text_and_counters() {
                 hits_dropped: dropped,
             });
             out.metadata.omitted_bytes = u64::from(dropped);
-            let bytes: usize = out.hits.iter().map(|hit| hit_wire_len(hit).unwrap()).sum();
-            assert_eq!(
-                sized_response_len(&out, bytes).unwrap(),
-                response_len(&out).unwrap()
-            );
+            for sent in [Sent::Mcp, Sent::Json] {
+                let bytes: usize = out
+                    .hits
+                    .iter()
+                    .map(|hit| hit_size(hit, sent).unwrap().sent)
+                    .sum();
+                let envelope = envelope_len(&out, sent).unwrap();
+                assert_eq!(
+                    sized_response_len(envelope, bytes, out.hits.len(), sent),
+                    answer_len(&out, sent).unwrap(),
+                    "{sent:?}"
+                );
+            }
         }
         // At, one below and one above the budget: the trimmed answer fits,
         // keeps the order of what it holds, and one that fits is untouched.
@@ -84,7 +92,7 @@ fn wire_size_accounting_matches_serde_with_escaped_text_and_counters() {
         let size = response_len(&out).unwrap();
         for max in [size - 1, size, size + 1] {
             let mut cut = out.clone();
-            let fitted = fit_response(&mut cut, max);
+            let fitted = fit_response(&mut cut, max, Sent::Mcp);
             if fitted == Err(ReaderError::Busy) {
                 assert!(out.hits.is_empty() && max < size, "{count} {max}");
                 continue;
@@ -108,7 +116,7 @@ fn wire_size_accounting_matches_serde_with_escaped_text_and_counters() {
     // A hit's text copy is counted, not serialized into a second buffer.
     let hit = &output(&[1], 1).hits[0];
     BUDGET_SERIALIZED_BYTES.with(|count| count.set(0));
-    hit_wire_len(hit).unwrap();
+    hit_size(hit, Sent::Mcp).unwrap();
     let buffered = BUDGET_SERIALIZED_BYTES.with(|count| count.get());
     assert_eq!(buffered, serde_json::to_vec(hit).unwrap().len());
 }
@@ -118,7 +126,7 @@ fn counters_include_hits_removed_when_their_digits_grow() {
     let full = output(&[20, 20], 4);
     for max in [4096, 8192, 12000, 16000, response_len(&full).unwrap() - 1] {
         let mut cut = full.clone();
-        fit_response(&mut cut, max).unwrap();
+        fit_response(&mut cut, max, Sent::Mcp).unwrap();
         let removed: u64 = full
             .hits
             .iter()
@@ -176,7 +184,7 @@ fn response_budget_cases() {
         let mut cut = full.clone();
         let input_bytes = serde_json::to_vec(&full).unwrap().len();
         BUDGET_SERIALIZED_BYTES.with(|count| count.set(0));
-        let result = fit_response(&mut cut, max);
+        let result = fit_response(&mut cut, max, Sent::Mcp);
         let serialized = BUDGET_SERIALIZED_BYTES.with(|count| count.get());
         if matches!(case, Case::MaximumBatch) {
             assert!(serialized > 0, "the serialization observer must run");
@@ -237,7 +245,10 @@ fn response_budget_cases() {
                 assert!(cut.hits.len() < 3 * FLOOR && !cut.hits.is_empty());
                 assert_eq!(cut.hits[0].root_id, "q0r0");
                 let mut none = full;
-                assert_eq!(fit_response(&mut none, 10), Err(ReaderError::Busy));
+                assert_eq!(
+                    fit_response(&mut none, 10, Sent::Mcp),
+                    Err(ReaderError::Busy)
+                );
                 assert!(none.hits.is_empty());
                 // A budget that holds the envelope but not one hit is an error,
                 // not an empty page.
@@ -251,10 +262,46 @@ fn response_budget_cases() {
                     metadata: one.metadata.clone(),
                 };
                 let max = response_len(&envelope).unwrap();
-                assert_eq!(fit_response(&mut one, max), Err(ReaderError::Busy));
+                assert_eq!(
+                    fit_response(&mut one, max, Sent::Mcp),
+                    Err(ReaderError::Busy)
+                );
             }
             Case::MaximumBatch => {}
             Case::Impossible => unreachable!(),
         }
+    }
+}
+
+/// The JSON body of an HTTP route is the structured answer alone: the budget
+/// counts it and no text copy, so an answer over half the budget but within it
+/// is sent whole, and a trimmed one fits what is sent.
+#[test]
+fn a_json_answer_is_sized_by_its_body() {
+    let body =
+        |out: &SearchOutput| serde_json::to_vec(&serde_json::to_value(out).unwrap()).unwrap();
+    let out = output(&[8, 8], 8);
+    let size = body(&out).len();
+    assert_eq!(answer_len(&out, Sent::Json).unwrap(), size);
+    // Over half of the budget: the MCP tool result does not fit it, the body does.
+    let max = size * 3 / 2;
+    assert!(response_len(&out).unwrap() > max);
+    let mut whole = out.clone();
+    fit_response(&mut whole, max, Sent::Json).unwrap();
+    assert_eq!(whole, out);
+    let mut mcp = out.clone();
+    fit_response(&mut mcp, max, Sent::Mcp).unwrap();
+    assert!(mcp.truncated.is_some());
+    // At, one below and one above the body's size.
+    for max in [size - 1, size, size + 1, size / 2] {
+        let mut cut = out.clone();
+        fit_response(&mut cut, max, Sent::Json).unwrap();
+        assert_eq!(
+            body(&cut).len(),
+            answer_len(&cut, Sent::Json).unwrap(),
+            "{max}"
+        );
+        assert!(body(&cut).len() <= max, "{max}");
+        assert_eq!(cut.truncated.is_none(), max >= size, "{max}");
     }
 }

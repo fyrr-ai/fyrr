@@ -357,7 +357,7 @@ impl Scheduler {
                     None
                 };
                 if let Some(code) = code {
-                    let _ = job.reply.send(tool_error(code));
+                    let _ = job.reply.send(Err(code));
                 } else {
                     retained.push_back(job);
                 }
@@ -537,7 +537,7 @@ impl Scheduler {
                                 unreachable!("a refused binding cannot settle successfully");
                             };
                             reader.execution_slot.take();
-                            let _ = job.reply.send(tool_error(code));
+                            let _ = job.reply.send(Err(code));
                             return (reader, None);
                         }
                     }
@@ -664,12 +664,12 @@ impl Scheduler {
                     });
                 self.pending = kept;
                 for job in failed {
-                    let _ = job.reply.send(tool_error(StorageUnavailable));
+                    let _ = job.reply.send(Err(StorageUnavailable));
                 }
                 if self.dormant {
                     // Nothing older may answer what waited for this check.
                     for job in self.pending.drain(..) {
-                        let _ = job.reply.send(tool_error(StorageUnavailable));
+                        let _ = job.reply.send(Err(StorageUnavailable));
                     }
                     self.prewarm = None;
                 }

@@ -205,11 +205,7 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
         .await
         .unwrap()
         .unwrap();
-    let stopped = serde_json::to_value(&stopped).unwrap();
-    assert_eq!(
-        stopped["structuredContent"]["code"], "deadline_exceeded",
-        "{stopped}"
-    );
+    assert_eq!(stopped, Err(DeadlineExceeded));
     let next = service.call_json(
         search(None),
         Some(subject),
@@ -217,11 +213,8 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
         Arc::default(),
         false,
     );
-    let next = serde_json::to_value(
-        tokio::time::timeout(Duration::from_secs(30), next)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_ne!(next["isError"], true, "{next}");
+    let next = tokio::time::timeout(Duration::from_secs(30), next)
+        .await
+        .unwrap();
+    assert!(next.is_ok(), "{next:?}");
 }

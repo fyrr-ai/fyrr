@@ -401,3 +401,70 @@ async fn identity_http_json_query_returns_every_record_and_caps_the_hits_per_aut
         every
     );
 }
+
+/// `reader.max_response_bytes` bounds what is sent: the JSON body of a query
+/// route, which holds no text copy of the answer, and the MCP tool result,
+/// which does. A JSON answer over half of the budget but within it keeps every
+/// hit; the same search over MCP is trimmed as before.
+#[tokio::test]
+#[ignore = "real HTTP reader executable, pinned JWKS and local storage; scripts/ci"]
+async fn identity_http_json_query_is_budgeted_by_its_body_on_storage() {
+    let (_, issuer_root) = setup();
+    let issuer = Issuer::new(&issuer_root).await;
+    let text = "alpha budget \"quoted\" line\n".repeat(80);
+    let documents: Vec<_> = (0..8)
+        .map(|n| {
+            let mut document = super::incremental::doc(&format!("budget-{n}"), "r1", "");
+            document["texts"] = json!([text]);
+            document["readers"] = json!(["usr:u0"]);
+            document
+        })
+        .collect();
+    let (worker, _, root, _) =
+        fixture_with_documents(&issuer.url, Backend::selected(), documents).await;
+    let namespace = fyrr_core::config::load(&worker)
+        .unwrap()
+        .config
+        .namespace
+        .name;
+    let token = issuer.token("subject-0", json!({}), json!({}));
+    let query = format!("/v1/namespaces/{namespace}/query");
+    let search = json!({"query": "alpha budget", "sources": ["incremental"], "limit": 8,
+                        "output": "content"});
+    let answer = async |reader: &Reader| -> Value {
+        let response = post(reader, &token, &query, &search).await;
+        assert_eq!(response.status(), 200);
+        response.json().await.unwrap()
+    };
+
+    // The unbudgeted answer and the size of its body.
+    let mut reader = Reader::start(&worker, &root, &issuer, 1000, 1000).await;
+    let whole = answer(&reader).await;
+    let hits = whole["hits"].as_array().unwrap().clone();
+    assert_eq!(hits.len(), 8, "{whole}");
+    let size = whole.to_string().len();
+    reader.stop().await;
+
+    // A budget of one and a half bodies: the JSON body fits it, the MCP tool
+    // result, about two bodies, does not.
+    let budgeted = root.join("budgeted.toml");
+    let config = std::fs::read_to_string(&worker).unwrap();
+    assert!(config.contains("[reader]\n"));
+    let config = config.replace(
+        "[reader]\n",
+        &format!("[reader]\nmax_response_bytes={}\n", size * 3 / 2),
+    );
+    std::fs::write(&budgeted, config).unwrap();
+    let reader = Reader::start(&budgeted, &root, &issuer, 1000, 1000).await;
+    let json_answer = answer(&reader).await;
+    assert!(json_answer.get("truncated").is_none(), "{json_answer}");
+    assert_eq!(json_answer["hits"], json!(hits));
+    let mcp = reader.call(&token, 1, "search", search.clone()).await;
+    let structured = &mcp["structuredContent"];
+    assert!(structured["truncated"].is_object(), "{mcp}");
+    assert!(
+        mcp.to_string().len() <= size * 3 / 2,
+        "{}",
+        mcp.to_string().len()
+    );
+}

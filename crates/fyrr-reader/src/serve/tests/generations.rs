@@ -16,6 +16,7 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
                     .unwrap(),
                 ),
                 reply,
+                sent: crate::response_budget::Sent::Mcp,
                 subject: None,
                 response_claims: Arc::default(),
                 recall_query_index: 0,
@@ -30,7 +31,7 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
             })
             .await
             .unwrap();
-        response
+        tool_results(response)
     }
 
     use object_store::ObjectStoreExt;
