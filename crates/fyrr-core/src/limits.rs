@@ -218,13 +218,25 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
-/// Exact record-text revision, independent of document revisions and siblings.
+/// Exact record-text revision, independent of document revisions and siblings:
+/// the digest of the compact JSON array `[source, root, record, text]`, written
+/// straight into the hash, with no copy of the text.
 pub fn record_revision(source: &str, root: &str, record: &str, text: &str) -> String {
-    digest(
-        serde_json::json!([source, root, record, text])
-            .to_string()
-            .as_bytes(),
-    )
+    use sha2::{Digest, Sha256};
+    struct Hashing(Sha256);
+    impl std::io::Write for Hashing {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hash = Hashing(Sha256::new());
+    serde_json::to_writer(&mut hash, &[source, root, record, text])
+        .unwrap_or_else(|error| unreachable!("strings serialize to JSON: {error}"));
+    format!("sha256:{}", hex::encode(hash.0.finalize()))
 }
 
 /// Validates the canonical digest representation used by every contract.
@@ -276,6 +288,136 @@ mod tests {
         ] {
             assert_eq!(super::ascii_hex(value, digits), ascii, "{value}");
             assert_eq!(super::lowercase_hex(value, digits), lowercase, "{value}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    /// The revision as it was computed when it was stored: an owned JSON tree.
+    fn stored(source: &str, root: &str, record: &str, text: &str) -> String {
+        digest(
+            serde_json::json!([source, root, record, text])
+                .to_string()
+                .as_bytes(),
+        )
+    }
+
+    /// Stored revisions stay valid: each case gives the digest the owned-tree
+    /// implementation gave, empty strings, NUL, controls, escapes, line
+    /// separators, multibyte and astral text and 256 KiB of them included.
+    #[test]
+    fn record_revisions_are_byte_identical_to_the_stored_ones() {
+        let big: String = "a\"\\\n\u{1}é中😀".repeat(256 * 1024 / 16);
+        let cases: [(&str, &str, &str, &str, &str); 7] = [
+            (
+                "",
+                "",
+                "",
+                "",
+                "695e6e3a76cac61b0f75de2833be51173e4a6aec9dff8d19d10612772bd16b32",
+            ),
+            (
+                "src",
+                "root",
+                "rec#0",
+                "plain text",
+                "1ae450673680251a78fa238ea7a745316c90329f427c707a75afcef7b5fd453f",
+            ),
+            (
+                "s",
+                "r",
+                "c",
+                "\0nul and \u{1}\u{1f} controls\u{7f}",
+                "cd4236c572c369ea3bf4e94d7bb8091840b77573d598c754fa2a82d34c75c6a3",
+            ),
+            (
+                "s",
+                "r",
+                "c",
+                "\"quotes\" \\backslash\\ /slash/ \n\r\t\u{8}\u{c}",
+                "6c0e3a70e9784d4cd584d3e6783badb32dac8adc709c9407274a752ad0b25728",
+            ),
+            (
+                "s",
+                "r",
+                "c",
+                "line\u{2028}sep\u{2029}para é ü 中文 😀 \u{10ffff}",
+                "fb441a79699bf153892ccf8b20792f637499a2cf4c6402f7125c0daf9e479d1e",
+            ),
+            (
+                "zdroj ž",
+                "kořen/ä",
+                "zá#1",
+                "",
+                "9f455f95a9393733d5d624f97dd743fe53a62989cd74cb5dcc703500c8400239",
+            ),
+            (
+                "s",
+                "r",
+                "c",
+                big.as_str(),
+                "62f9751be5b69131da5830fc49c85f39635138b42bfc54cf792708ca58d2e0b9",
+            ),
+        ];
+        for (source, root, record, text, expected) in cases {
+            assert_eq!(
+                record_revision(source, root, record, text),
+                format!("sha256:{expected}")
+            );
+        }
+        // A generated corpus of every class of character, at every length up
+        // to a few thousand: the same digest as the stored implementation.
+        let alphabet = [
+            "a",
+            "Z",
+            "0",
+            " ",
+            "\0",
+            "\u{1}",
+            "\u{1f}",
+            "\u{7f}",
+            "\"",
+            "\\",
+            "/",
+            "\n",
+            "\r",
+            "\t",
+            "\u{8}",
+            "\u{c}",
+            "é",
+            "ß",
+            "中",
+            "😀",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{feff}",
+            "\u{10ffff}",
+            "\u{80}",
+            "\u{9f}",
+        ];
+        let mut seed: u64 = 610;
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for _ in 0..4_000 {
+            let mut text = || -> String {
+                let length = [0, 1, 2, 17, 255, 4_096][next(6)];
+                (0..next(length + 1))
+                    .map(|_| alphabet[next(alphabet.len())])
+                    .collect()
+            };
+            let (source, root, record, body) = (text(), text(), text(), text());
+            assert_eq!(
+                record_revision(&source, &root, &record, &body),
+                stored(&source, &root, &record, &body),
+                "{source:?} {root:?} {record:?} {body:?}"
+            );
         }
     }
 }
