@@ -58,3 +58,39 @@ def test_file_reads_recheck_repository_identity_before_yield(github, index):
     github.after(lambda method, path, params: "/branches/" in path, rename)
     with pytest.raises(ValueError, match="repository_changed"):
         next(index.run())
+
+
+def test_a_next_link_by_repository_id_or_by_name_is_followed(github, index):
+    # GitHub names the repository by its ID in a `next` link; the requested
+    # path itself is the same resource too.
+    for number in range(1, 6):
+        github.topic(number=number)
+    index.sync()
+    assert len(index.published) == 5
+    name = github.repos[1]["full_name"]
+    github.next_url = lambda url: url.replace("/repositories/1/", f"/repos/{name}/")
+    github.topic(number=6)
+    index.sync()
+    assert len(index.published) == 6
+
+
+@pytest.mark.parametrize(
+    "rewrite",
+    [
+        lambda url: url.replace("/repositories/1/", "/repositories/2/"),
+        lambda url: url.replace("/repositories/1/issues?", "/repositories/1/pulls?"),
+        lambda url: url.replace("/repositories/1/issues?", "/repositories/1/issues/1?"),
+        lambda url: url.replace("/repositories/1/", "/repos/synthetic/other/"),
+        lambda url: url.replace("https://api.github.com", "https://api.github.com:8443"),
+        lambda url: url.replace("https://", "http://"),
+        lambda url: url.replace("api.github.com", "example.com"),
+    ],
+    ids=["repository", "resource", "subresource", "name", "port", "scheme", "host"],
+)
+def test_a_next_link_elsewhere_is_refused(github, index, rewrite):
+    github.repo(2)
+    for number in range(1, 6):
+        github.topic(number=number)
+    github.next_url = rewrite
+    with pytest.raises(ValueError, match="github_paging_invalid"):
+        index.sync()

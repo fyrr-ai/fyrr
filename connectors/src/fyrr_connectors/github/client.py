@@ -58,6 +58,15 @@ def instant(value: object) -> datetime | None:
     return result if result is not None and result.tzinfo is not None else None
 
 
+def by_id(path: str, repository: int | None) -> str | None:
+    """`path` of a repository's resource as GitHub's links name it: the
+    repository by its ID, `/repositories/<id>/<rest>` for `/repos/<owner>/<name>/<rest>`."""
+    found = re.fullmatch(r"/repos/[^/]+/[^/]+(/.*)", path)
+    if repository is None or found is None:
+        return None
+    return f"/repositories/{repository}{found.group(1)}"
+
+
 def delay(headers: Mapping[str, str], status: int, attempt: int) -> float:
     retry = headers.get("Retry-After")
     if retry is not None:
@@ -172,7 +181,9 @@ class Client:
             raise ValueError("github_response_invalid")
         return result
 
-    def updated(self, path: str, params) -> Iterator[list[dict[str, Any]]]:
+    def updated(
+        self, path: str, params, *, repository: int | None = None
+    ) -> Iterator[list[dict[str, Any]]]:
         """Seek by timestamp, replaying the boundary; never offset a mutable feed."""
         arguments = {**params, "per_page": 100, "page": 1}
         boundary = None
@@ -201,7 +212,13 @@ class Client:
                     raise ValueError("github_listing_limit")
             yield fresh
             if (
-                _http.next_link(headers, self.origin, path, ValueError("github_paging_invalid"))
+                _http.next_link(
+                    headers,
+                    self.origin,
+                    path,
+                    ValueError("github_paging_invalid"),
+                    by_id(path, repository),
+                )
                 is None
             ):
                 return
@@ -214,7 +231,7 @@ class Client:
         raise ValueError("github_paging_limit")
 
     def pages(
-        self, path: str, params=None, *, key: str | None = None
+        self, path: str, params=None, *, key: str | None = None, repository: int | None = None
     ) -> Iterator[list[dict[str, Any]]]:
         arguments = {**(params or {}), "per_page": 100}
         current = 1
@@ -232,7 +249,11 @@ class Client:
                 raise ValueError("github_response_invalid")
             yield entries
             target = _http.next_link(
-                headers, self.origin, path, ValueError("github_paging_invalid")
+                headers,
+                self.origin,
+                path,
+                ValueError("github_paging_invalid"),
+                by_id(path, repository),
             )
             if target is None:
                 if key == "repositories" and count != result["total_count"]:

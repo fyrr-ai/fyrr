@@ -29,7 +29,9 @@ class AccessSnapshot:
             if repo.visibility != "private":
                 raise ValueError("github_sync_private_only")
             effective: dict[int, bool] = {}
-            for entries in client.pages(repo.path + "/collaborators", {"affiliation": "all"}):
+            for entries in client.pages(
+                repo.path + "/collaborators", {"affiliation": "all"}, repository=repo.id
+            ):
                 for entry in entries:
                     count += 1
                     if count > MAX_ENTRIES:

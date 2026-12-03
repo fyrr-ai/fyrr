@@ -223,7 +223,7 @@ def conversations(client: Client, repo: Repository, scope: RepositoryScope, sinc
         params: dict[str, Any] = {"state": "all", "sort": "updated", "direction": "asc"}
         if overlap:
             params["since"] = overlap
-        for entries in client.updated(repo.path + "/issues", params):
+        for entries in client.updated(repo.path + "/issues", params, repository=repo.id):
             repo.verify(client)
             for entry in entries:
                 if "pull_request" not in entry and scope.issues:
@@ -252,7 +252,7 @@ def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, sinc
     if scope.pull_requests:
         feeds.append("/pulls/comments")
     for endpoint in feeds:
-        for entries in client.updated(repo.path + endpoint, params):
+        for entries in client.updated(repo.path + endpoint, params, repository=repo.id):
             repo.verify(client)
             for entry in entries:
                 link = entry.get("issue_url") or entry.get("pull_request_url")

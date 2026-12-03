@@ -34,6 +34,8 @@ class FakeGitHub:
         self.token = "synthetic-installation-token"
         self.origin = "https://api.github.com"
         self.page_size = 2
+        # Rewrites the `next` link of a page, as a test asks.
+        self.next_url: Callable[[str], str] | None = None
         self.repos: dict[int, dict] = {}
         self.topics: dict[tuple[int, str, int], dict] = {}
         self.comments: dict[tuple[int, str, int], list[dict]] = {}
@@ -220,7 +222,15 @@ class FakeGitHub:
         result = entries[start : start + self.page_size]
         headers = {}
         if start + self.page_size < len(entries):
+            # GitHub names a repository by its ID in the links it returns.
+            segments = path.split("/")
+            if len(segments) > 4 and segments[1] == "repos":
+                name = "/".join(segments[2:4])
+                repo_id = next(key for key, repo in self.repos.items() if repo["full_name"] == name)
+                path = "/".join(["", "repositories", str(repo_id), *segments[4:]])
             next_url = self.origin + path + "?" + urlencode({**params, "page": page + 1})
+            if self.next_url is not None:
+                next_url = self.next_url(next_url)
             headers["Link"] = f'<{next_url}>; rel="next"'
         return result, headers
 
