@@ -23,15 +23,16 @@ pub(super) fn pause(stage: &str) {
     }
 }
 
-/// Callbacks a delimited listing runs before it checks a common prefix, by the
-/// prefix's directory: each runs once, and only the test that set it sees it.
+/// Callbacks by directory: a delimited listing runs one before it checks a
+/// common prefix, a put before it stages an object in the directory. Each runs
+/// once, and only the test that set it sees it.
 #[allow(clippy::type_complexity)]
-static BEFORE_PREFIX_CHECK: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> =
+static DIRECTORY_HOOKS: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> =
     std::sync::Mutex::new(Vec::new());
 
-pub(super) fn before_prefix_check(directory: &std::path::Path) {
+pub(super) fn directory_hook(directory: &std::path::Path) {
     let hook = {
-        let mut hooks = BEFORE_PREFIX_CHECK.lock().expect("prefix hooks");
+        let mut hooks = DIRECTORY_HOOKS.lock().expect("directory hooks");
         hooks
             .iter()
             .position(|(path, _)| path == directory)
@@ -321,6 +322,25 @@ fn local_store_child_process() {
             .unwrap();
         pause("native");
         put(&store, b"new-reference", PutMode::Overwrite).unwrap();
+        return;
+    }
+    if std::env::var("FYRR_TEST_LOCAL_ACTION").as_deref() == Ok("cleanup-limit") {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        let store = store.cleanup_batch();
+        // Room for the descriptors a batch holds, the chain of one delete and a
+        // few more; not for a second chain opened while all of them are held.
+        let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = Some(open + CLEANUP_DIRECTORIES as u64 + 9);
+        setrlimit(Resource::Nofile, limit).unwrap();
+        for n in 0..CLEANUP_DIRECTORIES + 44 {
+            let file = format!("namespaces/ns/dataset.lance/_indices/{n}/part.idx");
+            store.delete_blocking(&at(&store, &file)).unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(store.finish_cleanup()).unwrap();
         return;
     }
     if std::env::var("FYRR_TEST_LOCAL_ACTION").as_deref() == Ok("cleanup") {
@@ -1694,7 +1714,7 @@ async fn local_store_delimited_listing_drops_a_prefix_that_vanished() {
         .inner
         .path_to_filesystem(&at(&store, "namespaces/gone"))
         .unwrap();
-    BEFORE_PREFIX_CHECK.lock().unwrap().push((
+    DIRECTORY_HOOKS.lock().unwrap().push((
         directory,
         Box::new(move || std::fs::remove_dir_all(&gone).unwrap()),
     ));
@@ -1703,5 +1723,158 @@ async fn local_store_delimited_listing_drops_a_prefix_that_vanished() {
         .await
         .unwrap();
     assert_eq!(listed.common_prefixes, [at(&store, "namespaces/kept")]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A cleanup batch holds a bounded number of directory descriptors however
+/// many directories it deletes in, and a directory emptied by the batch, as
+/// that of a retired index segment, is gone once the batch finishes.
+#[tokio::test]
+async fn cleanup_batch_holds_few_directories_and_removes_the_emptied_ones() {
+    let root = scratch("cleanup-directories");
+    let store = LocalStore::open(&root).unwrap().cleanup_batch();
+    let dataset = root.join("namespaces/ns/dataset.lance");
+    std::fs::create_dir_all(dataset.join("_versions")).unwrap();
+    std::fs::write(dataset.join("_versions/1.manifest"), b"kept").unwrap();
+    let segments: Vec<_> = (0..2000).map(|n| format!("_indices/{n}")).collect();
+    for segment in &segments {
+        std::fs::create_dir_all(dataset.join(segment)).unwrap();
+        std::fs::write(dataset.join(segment).join("part.idx"), b"retired").unwrap();
+    }
+    let descriptors = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = descriptors();
+    for segment in &segments {
+        let file = at(
+            &store,
+            &format!("namespaces/ns/dataset.lance/{segment}/part.idx"),
+        );
+        store.delete_blocking(&file).unwrap();
+    }
+    // Other tests of this process open descriptors too; on main this grew by 2,000.
+    let held = descriptors().saturating_sub(before);
+    assert!(held < 1000, "{held} descriptors held");
+    store.finish_cleanup().await.unwrap();
+    for segment in &segments {
+        assert!(!dataset.join(segment).exists(), "{segment}");
+    }
+    assert!(!dataset.join("_indices").exists());
+    assert_eq!(
+        std::fs::read(dataset.join("_versions/1.manifest")).unwrap(),
+        b"kept"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Deleting the last object of a namespace removes its empty directories, so
+/// the name is no longer listed; another namespace keeps its own.
+#[tokio::test]
+async fn local_store_delete_removes_emptied_directories_up_to_the_namespace() {
+    let root = scratch("emptied-namespace");
+    let store = LocalStore::open(&root).unwrap();
+    for name in [
+        "namespaces/kept/head.json",
+        "namespaces/gone/head.json",
+        "namespaces/gone/leases/sync/source.json",
+    ] {
+        store
+            .put(&at(&store, name), b"{}".to_vec().into())
+            .await
+            .unwrap();
+    }
+    store
+        .delete(&at(&store, "namespaces/gone/leases/sync/source.json"))
+        .await
+        .unwrap();
+    assert!(!root.join("namespaces/gone/leases").exists());
+    assert!(root.join("namespaces/gone").exists());
+    store
+        .delete(&at(&store, "namespaces/gone/head.json"))
+        .await
+        .unwrap();
+    assert!(!root.join("namespaces/gone").exists());
+    let listed = store
+        .list_with_delimiter(Some(&at(&store, "namespaces")))
+        .await
+        .unwrap();
+    assert_eq!(listed.common_prefixes, [at(&store, "namespaces/kept")]);
+    assert!(root.join("namespaces").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A put whose directory a delete removed after the put opened it, as the
+/// delete of that directory's last object does, opens its directories again
+/// and publishes the object.
+#[test]
+fn local_store_put_into_a_directory_removed_meanwhile_publishes() {
+    let root = scratch("removed-directory");
+    let store = LocalStore::open(&root).unwrap();
+    put_at(&store, "namespaces/ns/head.json", b"{}", PutMode::Create).unwrap();
+    let directory = root.join("namespaces/ns/leases");
+    let removed = directory.clone();
+    DIRECTORY_HOOKS.lock().unwrap().push((
+        directory.clone(),
+        Box::new(move || std::fs::remove_dir(&removed).unwrap()),
+    ));
+    put_at(
+        &store,
+        "namespaces/ns/leases/source.json",
+        b"lease",
+        PutMode::Create,
+    )
+    .unwrap();
+    assert!(
+        DIRECTORY_HOOKS
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _)| *path != directory)
+    );
+    assert_eq!(
+        read_at(&store, "namespaces/ns/leases/source.json").0,
+        b"lease"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Removing the emptied directories is best-effort: a directory the delete
+/// cannot remove, here below a parent that is not writable, stays, and the
+/// delete of the object succeeds.
+#[tokio::test]
+async fn local_store_delete_succeeds_when_an_emptied_directory_cannot_be_removed() {
+    let root = scratch("unremovable-directory");
+    let store = LocalStore::open(&root).unwrap();
+    let object = at(&store, "namespaces/ns/leases/source.json");
+    store.put(&object, b"{}".to_vec().into()).await.unwrap();
+    let parent = root.join("namespaces/ns");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let deleted = store.delete(&object).await;
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    deleted.unwrap();
+    assert!(!root.join("namespaces/ns/leases/source.json").exists());
+    // Root may remove it anyway; any other user cannot.
+    if !rustix::process::geteuid().is_root() {
+        assert!(root.join("namespaces/ns/leases").exists());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A cleanup batch prunes emptied directories only after it let go of the
+/// descriptors it held: under a descriptor limit that leaves room for the batch
+/// and one chain, it deletes in more directories than a flush holds and finishes.
+#[test]
+fn cleanup_batch_prunes_after_it_lets_its_descriptors_go() {
+    let root = scratch("cleanup-limit");
+    LocalStore::open(&root).unwrap();
+    let dataset = root.join("namespaces/ns/dataset.lance");
+    std::fs::create_dir_all(dataset.join("_versions")).unwrap();
+    std::fs::write(dataset.join("_versions/1.manifest"), b"kept").unwrap();
+    for n in 0..CLEANUP_DIRECTORIES + 44 {
+        std::fs::create_dir_all(dataset.join(format!("_indices/{n}"))).unwrap();
+        std::fs::write(dataset.join(format!("_indices/{n}/part.idx")), b"retired").unwrap();
+    }
+    let status = child(&root, "cleanup-limit", &[]).wait().unwrap();
+    assert!(status.success(), "{status}");
+    assert!(!dataset.join("_indices").exists());
+    assert!(dataset.join("_versions/1.manifest").exists());
     std::fs::remove_dir_all(root).unwrap();
 }

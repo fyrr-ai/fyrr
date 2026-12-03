@@ -103,6 +103,9 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Each new start means another writer got through, so this only ends a
 /// writer that could otherwise lose to others indefinitely.
 const ATTEMPTS: usize = 64;
+/// How many directories a cleanup batch holds open before it flushes them,
+/// so a batch over many directories stays within the descriptor limit.
+const CLEANUP_DIRECTORIES: usize = 256;
 /// `statfs` types of network and remote file systems, whose `flock`, rename
 /// and timestamps do not give single-host guarantees: NFS, SMB, CIFS, SMB2,
 /// AFS, Ceph and 9p.
@@ -214,6 +217,8 @@ impl Directory {
 #[derive(Debug)]
 struct Place {
     chain: Vec<Directory>,
+    /// The names of `chain` below the root.
+    names: Vec<String>,
     name: String,
     path: PathBuf,
 }
@@ -345,11 +350,7 @@ impl LocalStore {
     pub(super) async fn finish_cleanup(&self) -> Result<()> {
         self.blocking(|store| {
             let directories = store.cleanup_directories.as_ref().expect("cleanup batch");
-            let mut directories = directories.lock().expect("cleanup directories lock");
-            for (path, directory) in directories.iter() {
-                sync_file(directory, path).map_err(|error| failure(path, error))?;
-            }
-            directories.clear();
+            store.flush_cleanup(&mut directories.lock().expect("cleanup directories lock"))?;
             let root = store
                 .root_directory()
                 .map_err(|error| failure(&store.root_path, error))?;
@@ -362,6 +363,63 @@ impl LocalStore {
             Ok(())
         })
         .await
+    }
+
+    /// Flushes the directories a cleanup batch deleted in and lets their
+    /// descriptors go, then removes the ones it left empty. Once the unlinks
+    /// are durable the removal is best-effort: a directory whose chain does not
+    /// open again (removed with one below it, or no descriptor left) stays.
+    fn flush_cleanup(
+        &self,
+        directories: &mut std::collections::BTreeMap<PathBuf, File>,
+    ) -> Result<()> {
+        for (path, directory) in directories.iter() {
+            sync_file(directory, path).map_err(|error| failure(path, error))?;
+        }
+        // Every descriptor goes before any chain opens again.
+        let paths: Vec<PathBuf> = std::mem::take(directories).into_keys().collect();
+        for path in paths {
+            let Ok(relative) = path.strip_prefix(&self.root_path) else {
+                continue;
+            };
+            let names: Vec<String> = relative
+                .iter()
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect();
+            if let Ok(chain) = self.chain(&names, false) {
+                self.remove_empty(&chain, &names);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the empty directories of `chain` from the bottom up, below the
+    /// root and its first level (`namespaces`): an object store has no empty
+    /// prefix, and a listing must not show one. A put that opened one of them
+    /// meanwhile opens its directories again ([`Self::put_blocking`]). The
+    /// directory above the highest one removed is flushed; the removals below
+    /// it are inside what that removal took away. Best-effort, after the
+    /// caller made its unlink durable: a removal that fails or is lost in a
+    /// crash leaves an empty directory, and the delete has still succeeded.
+    fn remove_empty(&self, chain: &[Directory], names: &[String]) {
+        let mut removed = None;
+        for at in (2..chain.len()).rev() {
+            let above = &chain[at - 1];
+            match rustix::fs::unlinkat(
+                &above.file,
+                names[at - 1].as_str(),
+                rustix::fs::AtFlags::REMOVEDIR,
+            ) {
+                Ok(()) => removed = Some(above),
+                Err(rustix::io::Errno::NOENT) => {}
+                // Not empty, or not removable (a mount point, a parent that is
+                // not writable): the delete has succeeded, the directory stays.
+                Err(_) => break,
+            }
+        }
+        if let Some(directory) = removed {
+            let _ = directory.sync();
+        }
     }
 
     /// The object path of the storage root.
@@ -461,7 +519,12 @@ impl LocalStore {
         let chain = self
             .chain(&names, create)
             .map_err(|error| failure(&path, error))?;
-        Ok(Place { chain, name, path })
+        Ok(Place {
+            chain,
+            names,
+            name,
+            path,
+        })
     }
 
     fn put_blocking(
@@ -477,23 +540,47 @@ impl LocalStore {
         let root = self
             .root_directory()
             .map_err(|error| failure(&self.root_path, error))?;
-        let place = self.place(location, true)?;
-        let io = |error| failure(&place.path, error);
-        if !self.reaped.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            self.reap(&root).map_err(io)?;
+        // A delete removes a directory it leaves empty, which may be one this
+        // write opened or created: then the write opens its directories again.
+        let mut attempts = 0..ATTEMPTS;
+        loop {
+            let place = match self.place(location, true) {
+                Err(Error::NotFound { .. }) if attempts.next().is_some() => continue,
+                place => place?,
+            };
+            #[cfg(test)]
+            tests::directory_hook(&place.parent().path);
+            let io = |error| failure(&place.path, error);
+            if !self.reaped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.reap(&root).map_err(io)?;
+            }
+            // A write that cannot succeed is refused before it stages anything.
+            self.admit(&place, &mode, None)?;
+            let stage = self.stage(&root).map_err(io)?;
+            let result = self.publish(&place, &stage, &payload, &mode);
+            if result.is_err() {
+                let _ = stage.directory.unlink(&stage.name);
+            }
+            let removed = || {
+                place.chain.iter().any(|directory| {
+                    directory
+                        .file
+                        .metadata()
+                        .is_ok_and(|metadata| metadata.nlink() == 0)
+                })
+            };
+            if matches!(result, Err(Error::NotFound { .. })) && removed() {
+                if attempts.next().is_some() {
+                    continue;
+                }
+                return Err(io(contended()));
+            }
+            #[cfg(feature = "test-store")]
+            if result.is_ok() {
+                super::test_store::sync::acknowledged("put", &place.path).map_err(io)?;
+            }
+            return result;
         }
-        // A write that cannot succeed is refused before it stages anything.
-        self.admit(&place, &mode, None)?;
-        let stage = self.stage(&root).map_err(io)?;
-        let result = self.publish(&place, &stage, &payload, &mode);
-        if result.is_err() {
-            let _ = stage.directory.unlink(&stage.name);
-        }
-        #[cfg(feature = "test-store")]
-        if result.is_ok() {
-            super::test_store::sync::acknowledged("put", &place.path).map_err(io)?;
-        }
-        result
     }
 
     /// Whether `mode` can apply to the object as it is now. `locked` is the
@@ -1009,6 +1096,7 @@ impl LocalStore {
             #[cfg(feature = "test-store")]
             super::test_store::sync::unlinked(&place.path).map_err(io)?;
             parent.sync().map_err(io)?;
+            store.remove_empty(&place.chain, &place.names);
             #[cfg(feature = "test-store")]
             super::test_store::sync::acknowledged("delete", &place.path).map_err(io)?;
             Ok(())
@@ -1056,6 +1144,11 @@ impl LocalStore {
             }
         };
         if !removed {
+            // A delete run again after a crash between the unlink and the
+            // removal of the emptied directories finishes the removal.
+            if self.cleanup_directories.is_none() {
+                self.remove_empty(&place.chain, &place.names);
+            }
             return Ok(());
         }
         #[cfg(test)]
@@ -1063,18 +1156,20 @@ impl LocalStore {
         #[cfg(feature = "test-store")]
         super::test_store::sync::unlinked(&place.path).map_err(io)?;
         if let Some(directories) = &self.cleanup_directories {
+            let mut directories = directories.lock().expect("cleanup directories lock");
+            if !directories.contains_key(&parent.path) && directories.len() >= CLEANUP_DIRECTORIES {
+                self.flush_cleanup(&mut directories)?;
+            }
             let directory = parent.file.try_clone().map_err(io)?;
-            directories
-                .lock()
-                .expect("cleanup directories lock")
-                .entry(parent.path.clone())
-                .or_insert(directory);
+            directories.entry(parent.path.clone()).or_insert(directory);
+            drop(directories);
             #[cfg(test)]
             tests::pause("unlinked");
             #[cfg(feature = "test-store")]
             super::test_store::sync::acknowledged("deferred", &place.path).map_err(io)?;
         } else {
             parent.sync().map_err(io)?;
+            self.remove_empty(&place.chain, &place.names);
             #[cfg(feature = "test-store")]
             super::test_store::sync::acknowledged("delete", &place.path).map_err(io)?;
         }
@@ -1327,7 +1422,7 @@ impl ObjectStore for LocalStore {
             let mut kept = Vec::with_capacity(result.common_prefixes.len());
             for prefix in std::mem::take(&mut result.common_prefixes) {
                 #[cfg(test)]
-                tests::before_prefix_check(&store.inner.path_to_filesystem(&prefix)?);
+                tests::directory_hook(&store.inner.path_to_filesystem(&prefix)?);
                 let names = store.names(&prefix)?;
                 match store.chain(&names, false) {
                     Ok(_) => kept.push(prefix),
