@@ -89,7 +89,6 @@ pub async fn content(
             .collect(),
         next: 0,
         page: BTreeMap::new(),
-        schema: None,
     };
     for document in documents.iter() {
         let old = previous.get(&document.root_id);
@@ -487,8 +486,8 @@ const PATCH_PAGE: usize = 32;
 
 /// The stored rows of a root of the page held.
 enum Held {
-    /// Read with the page.
-    Read(Vec<RecordBatch>),
+    /// Read with the page, in one batch.
+    Read(RecordBatch),
     /// The page had more rows than the envelope can still hold: each of its roots
     /// is read alone.
     Alone,
@@ -505,7 +504,6 @@ struct Patched<'a> {
     next: usize,
     /// The roots of the page held that were not taken yet.
     page: BTreeMap<String, Held>,
-    schema: Option<arrow_schema::SchemaRef>,
 }
 
 impl Patched<'_> {
@@ -524,10 +522,8 @@ impl Patched<'_> {
             self.page = self.read(config, held, &roots).await?;
             self.next = end;
         }
-        let schema = self.schema.clone().ok_or(WriterError::ChangedRowsInvalid)?;
         match self.page.remove(root) {
-            Some(Held::Read(batches)) => arrow_select::concat::concat_batches(&schema, &batches)
-                .map_err(|_| WriterError::ChangedRowsInvalid),
+            Some(Held::Read(rows)) => Ok(rows),
             Some(Held::Alone) => self
                 .dataset
                 .scan()
@@ -552,11 +548,10 @@ impl Patched<'_> {
         let mut scan = self.dataset.scan();
         scan.filter(&rows_filter(self.source, roots))
             .map_err(|_| WriterError::ChangedRowsInvalid)?;
-        self.schema = Some(
-            scan.schema()
-                .await
-                .map_err(|_| WriterError::ChangedRowsInvalid)?,
-        );
+        let schema = scan
+            .schema()
+            .await
+            .map_err(|_| WriterError::ChangedRowsInvalid)?;
         let mut stream = in_steps(&mut scan)
             .try_into_stream()
             .await
@@ -615,10 +610,30 @@ impl Patched<'_> {
                     .push(rows);
             }
         }
-        Ok(page
-            .into_iter()
-            .map(|(root, batches)| (root, Held::Read(batches)))
-            .collect())
+        // The page holds each root's rows in one batch, charged again as such:
+        // joining pieces can add validity that none of them had, such as when
+        // one has nulls in a column and the others none.
+        let mut held_page = BTreeMap::new();
+        let mut joined = 0u64;
+        for (root, pieces) in page {
+            let rows = arrow_select::concat::concat_batches(&schema, &pieces)
+                .map_err(|_| WriterError::ChangedRowsInvalid)?;
+            // A root without stored rows, a patch of a missing document, is
+            // skipped before its rows are taken: it holds nothing.
+            if !pieces.is_empty() {
+                let (_, bytes) = row_size(std::slice::from_ref(&rows))?;
+                joined =
+                    joined.saturating_add(bytes.saturating_sub(crate::apply::ROW_OVERHEAD_BYTES));
+                if joined.saturating_add(crate::apply::ROW_OVERHEAD_BYTES) > room.1 {
+                    return Ok(roots
+                        .iter()
+                        .map(|root| (root.clone(), Held::Alone))
+                        .collect());
+                }
+            }
+            held_page.insert(root, Held::Read(rows));
+        }
+        Ok(held_page)
     }
 }
 
@@ -770,7 +785,6 @@ mod tests {
             roots: roots.clone(),
             next: 0,
             page: BTreeMap::new(),
-            schema: None,
         };
         // The first root of each page is taken; the others are skipped.
         for root in [&roots[0], &roots[PATCH_PAGE]] {
@@ -836,7 +850,7 @@ mod tests {
             let batches: Vec<RecordBatch> = page
                 .values()
                 .flat_map(|held| match held {
-                    Held::Read(batches) => batches.clone(),
+                    Held::Read(rows) => vec![rows.clone()],
                     Held::Alone => Vec::new(),
                 })
                 .collect();
@@ -848,7 +862,6 @@ mod tests {
             roots: roots.clone(),
             next: 0,
             page: BTreeMap::new(),
-            schema: None,
         };
         let page = patched.read(&config, (0, 0), &roots).await.unwrap();
         assert!(page.values().all(|held| matches!(held, Held::Read(_))));
@@ -859,6 +872,78 @@ mod tests {
         assert!(
             alone || held_bytes(&page) < held,
             "a page held {held} bytes over its bound"
+        );
+        std::fs::remove_dir_all(storage).unwrap();
+    }
+
+    /// A page is charged each root's rows as it holds them, joined in one batch:
+    /// a piece without nulls has no validity, which joining it to a piece with
+    /// nulls adds. With 256 rows without nulls in one fragment and one row of
+    /// nulls in another, in 128 nullable columns, the joined rows take about
+    /// 4 KB more than the pieces. A root without stored rows, a patch of a
+    /// missing document, is charged nothing. At a bound of exactly the joined
+    /// rows the page is read; one byte under them its roots are read alone
+    /// (#399, N88).
+    #[tokio::test]
+    async fn a_page_of_patched_roots_is_charged_its_joined_rows() {
+        let (mut config, storage) = crate::lease::tests::local_config("patch-page-validity");
+        let mut fields = vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, false),
+        ];
+        fields.extend((0..128).map(|c| Field::new(format!("a{c:03}"), DataType::Int64, true)));
+        let schema = Arc::new(Schema::new(fields));
+        let fragment = |rows: usize, value: Option<i64>| {
+            let mut columns: Vec<arrow_array::ArrayRef> = vec![
+                Arc::new(StringArray::from(vec!["s"; rows])),
+                Arc::new(StringArray::from(vec!["r"; rows])),
+            ];
+            columns.extend((0..128).map(|_| {
+                Arc::new(arrow_array::Int64Array::from(vec![value; rows])) as arrow_array::ArrayRef
+            }));
+            RecordBatch::try_new(schema.clone(), columns).unwrap()
+        };
+        std::fs::create_dir_all(&storage).unwrap();
+        let uri = storage.join("rows.lance");
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(fragment(256, Some(1)))], schema.clone()),
+            uri.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(fragment(1, None))], schema.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        let roots = vec!["r".to_owned(), "missing".to_owned()];
+        let patched = || Patched {
+            dataset: &dataset,
+            source: "s",
+            roots: roots.clone(),
+            next: 0,
+            page: BTreeMap::new(),
+        };
+        let rows = patched().rows(&config, (0, 0), "r").await.unwrap();
+        assert_eq!(rows.num_rows(), 257);
+        let held = crate::apply::row_size(std::slice::from_ref(&rows))
+            .unwrap()
+            .1;
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(held);
+        let page = patched().read(&config, (0, 0), &roots).await.unwrap();
+        assert!(
+            page.values().all(|held| matches!(held, Held::Read(_))),
+            "a page of {held} bytes was not read at a bound of {held}"
+        );
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(held - 1);
+        let page = patched().read(&config, (0, 0), &roots).await.unwrap();
+        assert!(
+            page.values().all(|held| matches!(held, Held::Alone)),
+            "a page held {held} bytes over a bound of {}",
+            held - 1
         );
         std::fs::remove_dir_all(storage).unwrap();
     }
