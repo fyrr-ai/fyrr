@@ -1419,6 +1419,21 @@ async fn incremental_a_listing_that_cannot_see_the_deliveries_deletes_on_storage
     }
 }
 
+/// A delivery spares only the document it delivers: one whose ID is the digest
+/// of another document's ID does not spare that other document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_delivery_spares_only_its_own_document_on_storage() {
+    let named = fyrr_core::limits::digest(b"a");
+    let (worker, commit, root) = published_with(&["c"]);
+    listing(&root, 3, complete(&["b", "c"]));
+    read_ok(&worker);
+    send(&worker, &root, 4, &[named.as_str()]);
+    publish(&commit);
+    assert_eq!(documents(&worker).await, ["b", "c", named.as_str()]);
+    settled(&commit, json!([]));
+}
+
 /// Of what came after its read, a listing spares a document whose new revision was
 /// quarantined, taken or waiting, and not one whose delete apply skipped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

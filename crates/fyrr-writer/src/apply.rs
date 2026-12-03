@@ -637,12 +637,14 @@ pub async fn reconcile(
     let EnvelopePayload::Reconcile(listing) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
+    // The documents delivered since the read, by the digest of their ID, as
+    // a quarantined one is: a root named like another's digest spares only itself.
     let mut delivered = BTreeSet::new();
     for item in waiting {
         if item.source_id == envelope.source_id
             && let EnvelopePayload::Content(p) = item.payload
         {
-            delivered.extend(p.documents.into_iter().map(|d| d.root_id));
+            delivered.extend(p.documents.iter().map(|d| digest(d.root_id.as_bytes())));
             delivered.extend(p.quarantined.into_iter().map(|q| q.root_digest));
         }
     }
@@ -683,9 +685,8 @@ pub async fn reconcile(
     {
         for row in 0..batch.num_rows() {
             let root = strings(&batch, "root_id")?.value(row);
-            let spared = |delivered: &BTreeSet<String>| {
-                delivered.contains(root) || delivered.contains(&digest(root.as_bytes()))
-            };
+            let spared =
+                |delivered: &BTreeSet<String>| delivered.contains(&digest(root.as_bytes()));
             // A listed or delivered root, nearly every one, is kept without
             // reading its state.
             if present.contains(root) || spared(&delivered) || selected.contains_key(root) {

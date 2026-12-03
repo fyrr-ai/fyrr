@@ -532,8 +532,8 @@ async fn walk<L: Link>(
 }
 
 /// The documents that the content of its source delivered to the publications since
-/// the read of `listing`, the quarantined ones by the digest of their ID: nothing when
-/// its base manifest or a link of the chain is gone.
+/// the read of `listing`, by the digest of their ID: nothing when its base manifest or
+/// a link of the chain is gone.
 pub(crate) async fn delivered_since_read(
     config: &Config,
     head: &ServingHead,
@@ -573,7 +573,7 @@ pub(crate) async fn delivered_since_read(
             // A delete is no delivery, also one that apply skipped.
             let content = p.documents.into_iter();
             let content = content.filter(|d| d.intent != DocumentIntent::Delete);
-            delivered.extend(content.map(|d| d.root_id));
+            delivered.extend(content.map(|d| digest(d.root_id.as_bytes())));
             delivered.extend(p.quarantined.into_iter().map(|q| q.root_digest));
         }
     }
