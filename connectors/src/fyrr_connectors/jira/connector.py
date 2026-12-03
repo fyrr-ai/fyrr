@@ -446,22 +446,18 @@ class Jira(Connector[Settings, Scope]):
             cursor, sorted(roots), lambda: self.context.next_revisions is not None
         )
 
-    def _graph(self, members=True):
+    def _graph(self):
         if self.graph is None:
             self.graph = PolicyGraph(
                 self.client,
                 self.settings,
-                Directory.read(self.client) if members else None,
+                Directory.read(self.client),
                 lambda project: self.read_projects[project][1],
             )
         return self.graph
 
     def _content_binding(self, issue, comments):
-        # Content checks and resolves the holders but reads no member list;
-        # `_access` builds the graph with the directory first and reads who
-        # each holds.
-        graph = self._graph(members=False)
-        members = graph.directory is not None
+        graph = self._graph()
         project = number(issue["fields"]["project"]["id"])
         graph.project(project)
         level = render.number_level(issue["fields"])
@@ -480,10 +476,7 @@ class Jira(Connector[Settings, Scope]):
                 entries = body if isinstance(body, list) else [body]
                 for entry in entries:
                     group = account_id(entry.get("groupId") if isinstance(entry, dict) else None)
-                    if members:
-                        graph.group(group)
-                    else:
-                        graph.known_group(group)
+                    graph.group(group)
                     groups.add(group)
         targets = []
         for comment in comments:
@@ -491,8 +484,7 @@ class Jira(Connector[Settings, Scope]):
                 continue
             target = graph.target(project, comment.body["visibility"])
             if target:
-                if members:
-                    graph.audience(project, level, target)
+                graph.audience(project, level, target)
                 targets.append((comment.id, *target))
         return tuple(targets), dynamic, tuple(sorted(groups))
 

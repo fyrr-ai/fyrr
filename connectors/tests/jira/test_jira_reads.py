@@ -103,21 +103,18 @@ def test_jira_readers_match_the_reference(jira, jira_index):
 
 
 def test_jira_a_run_reads_each_project_and_catalog_once(jira, jira_index):
-    """100 issues. Each project, application-role list, group and role
+    """100 issues. Each project, application-role list, group name and role
     catalog is read once and once more before anything is handed over:
     content reads it again before its batch and before its final cursor. A
-    snapshot read is a page and its recheck. Content resolves the holders'
-    groups (two by ID, one by name) and application roles from the catalogs
-    but reads no directory and no member list. The listing's second pass
-    reads no unchanged issue: one search reconciled for their IDs stands in."""
+    snapshot read is a page and its recheck. The listing's second pass reads
+    no unchanged issue: one search reconciled for their IDs stands in."""
     jira_index.mode = "sync"
     _workspace(jira)
     _, content = _run(jira, jira_index, "content")
     assert content["/project/N"] == 3
     assert content["/project/N/role"] == 3
-    assert content["/group/bulk"] == 18
+    assert content["/group/bulk"] == 6
     assert content["/applicationrole"] == 3
-    assert not content["/users/search"] and not content["/group/member"]
     for kind in ("permissions", "members"):
         _, counts = _run(jira, jira_index, kind)
         assert counts["/project/N"] == 2
@@ -362,3 +359,52 @@ def test_jira_a_listing_whose_project_is_archived_after_its_second_search_does_n
     jira.after(second, lambda: jira.projects[1].update(archived=True))
     with pytest.raises(ValueError, match="jira_listing_did_not_converge"):
         jira_index.listing()
+
+
+def test_jira_role_catalog_urls_may_name_the_project_by_key(jira, jira_index):
+    """Jira may answer the role catalog with `/project/P1/role/10`; a role
+    holder and a comment restricted by role ID read the role itself."""
+    jira_index.mode = "sync"
+    jira.schemes[1] = [
+        {"permission": "BROWSE_PROJECTS", "holder": {"type": "projectRole", "value": "10"}}
+    ]
+    jira.issue(101)
+    jira.comment(101, 201, "By role.", visibility={"type": "role", "identifier": "10"})
+    answer = jira.answer
+
+    def by_key(path, params, body):
+        found = answer(path, params, body)
+        if path == "/project/1/role":
+            found = {
+                name: url.replace("/project/1/", "/project/P1/") for name, url in found.items()
+            }
+        return found
+
+    jira.answer = by_key
+    for kind in ("content", "permissions"):
+        assert list(jira_index.run(kind))
+
+
+@pytest.mark.parametrize(
+    ("change", "refusal"),
+    [
+        (lambda jira: jira.roles[1][10].update(id=20), "jira_role_identity_mismatch"),
+        (
+            lambda jira: jira.roles[1][10]["actors"].append(
+                {"type": "atlassian-group-role-actor", "actorGroup": {"name": "Deleted"}}
+            ),
+            "jira_group_identity_unproven",
+        ),
+    ],
+    ids=["role-id-mismatch", "deleted-group-actor"],
+)
+def test_jira_content_refuses_a_browse_role_permissions_refuse(jira, jira_index, change, refusal):
+    jira_index.mode = "sync"
+    jira.schemes[1] = [
+        {"permission": "BROWSE_PROJECTS", "holder": {"type": "projectRole", "value": "10"}}
+    ]
+    jira.issue(101)
+    change(jira)
+    for kind in ("content", "permissions"):
+        with pytest.raises(ValueError, match=refusal):
+            next(jira_index.run(kind))
