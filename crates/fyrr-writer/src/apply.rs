@@ -644,9 +644,12 @@ pub async fn reconcile(
         if item.source_id == envelope.source_id
             && let EnvelopePayload::Content(p) = item.payload
         {
-            // A delete is no delivery, also one that apply skips.
+            // An ordered delete is no delivery: apply skips a stale one without a
+            // word. A delete without an order states the revision it deletes, so
+            // the listing must leave the document to it, or it is refused.
             let content = p.documents.iter();
-            let content = content.filter(|d| d.intent != DocumentIntent::Delete);
+            let content = content
+                .filter(|d| d.intent != DocumentIntent::Delete || d.revision_order.is_none());
             delivered.extend(content.map(|d| digest(d.root_id.as_bytes())));
             delivered.extend(p.quarantined.into_iter().map(|q| q.root_digest));
         }

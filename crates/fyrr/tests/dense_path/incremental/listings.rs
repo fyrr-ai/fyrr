@@ -1436,17 +1436,20 @@ async fn incremental_a_delivery_spares_only_its_own_document_on_storage() {
 
 /// Of what came after its read, a listing spares a document whose new revision was
 /// quarantined, taken or waiting, and not one whose delete apply skipped, taken
-/// or waiting.
+/// or waiting. A waiting delete without an order, which states the revision it
+/// deletes, spares it: the listing goes first and must leave it to the delete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_delete_on_storage() {
     let ordered =
         json!({"id":"b","revision":"r2","texts":["fixture document 2"],"revision_order":7});
     let delete = json!({"id":"b","delete":true,"revision_order":7});
+    let unordered = json!({"id":"b","delete":true,"expected_prior_revision":"r2"});
     let oversized = doc("b", "r3", &"x".repeat(2000));
     for (change, taken, served) in [
         (delete.clone(), true, &["a"][..]),
         (delete, false, &["a"]),
+        (unordered, false, &["a"]),
         (oversized.clone(), true, &["a", "b"]),
         (oversized, false, &["a", "b"]),
     ] {
@@ -1467,8 +1470,16 @@ async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_dele
         })
         .await;
         publish(&commit);
-        assert_eq!(documents(&worker).await, served, "{taken}");
+        assert_eq!(documents(&worker).await, served, "{change}: {taken}");
         settled(&commit, json!([]));
+        // No envelope was rejected, which `writer status` does not show.
+        let loaded = fyrr_core::config::load(&worker).unwrap();
+        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let rejected: Vec<_> =
+            futures::TryStreamExt::try_collect(store.list(Some(&ns.join("rejections"))))
+                .await
+                .unwrap();
+        assert!(rejected.is_empty(), "{change}: {rejected:?}");
     }
 }
 
