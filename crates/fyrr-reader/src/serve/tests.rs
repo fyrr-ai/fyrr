@@ -347,3 +347,36 @@ async fn warming_waits_for_a_pin_that_outlives_its_request() {
         .unwrap();
     let _ = std::fs::remove_dir_all(mirror);
 }
+
+/// A request whose provider answers while its lexical lane still runs keeps
+/// its native slot and never parks: it needs no lexical answer of its own. One
+/// still waiting when the lane ends gives the slot up, and stays parked if the
+/// provider then fails and the slot is taken.
+#[tokio::test]
+async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let slot = || ExecutionSlot::new(pool.clone(), pool.clone().try_acquire_owned().unwrap());
+    let early = slot();
+    assert!(!early.provider_answered(), "nothing answered yet");
+    early.begin_provider_wait();
+    assert!(!early.provider_answered());
+    early.resume().await.unwrap();
+    assert!(early.provider_answered());
+    early.lexical_finished();
+    assert!(early.held());
+    drop(early);
+
+    let late = slot();
+    late.begin_provider_wait();
+    late.lexical_finished();
+    assert!(!late.held());
+    let taken = pool.clone().try_acquire_owned().unwrap();
+    assert!(!late.try_resume());
+    assert!(
+        !late.provider_answered(),
+        "parked: the lexical answer is sent"
+    );
+    drop(taken);
+    assert!(late.try_resume());
+    assert!(late.provider_answered());
+}

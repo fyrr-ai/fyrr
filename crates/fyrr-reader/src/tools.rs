@@ -173,6 +173,7 @@ mod filters;
 #[cfg(test)]
 pub(crate) use filters::ContainsScan;
 pub use filters::filter_sql;
+pub(crate) use filters::selection_filter;
 mod page;
 
 #[cfg(test)]

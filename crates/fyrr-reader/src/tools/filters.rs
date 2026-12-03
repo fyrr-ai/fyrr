@@ -273,6 +273,19 @@ fn literal(kind: AttributeType, value: &Value) -> Result<String> {
     }
 }
 
+/// The SQL a selection narrows the admitted rows by: the compiled filter tree
+/// `sql`, and, for a lane that reads one, the vector attribute `present` a row
+/// holds. None narrows nothing.
+pub(crate) fn selection_filter(sql: Option<String>, present: Option<&str>) -> Option<String> {
+    // Backticks make the name a column whatever it spells (`null`, `order`).
+    Some(match (sql, present) {
+        (None, None) => return None,
+        (Some(sql), None) => sql,
+        (None, Some(name)) => format!("`{name}` IS NOT NULL"),
+        (Some(sql), Some(name)) => format!("({sql}) AND `{name}` IS NOT NULL"),
+    })
+}
+
 /// The SQL of a filter tree. Every comparison names a built-in field or an
 /// attribute of the namespace and holds values of that field's type, or the
 /// request is `invalid_argument`. A comparison with a missing (null) value
@@ -457,16 +470,17 @@ impl PreparedReader {
         tree: Option<&Filter>,
         present: Option<&str>,
     ) -> Result<()> {
-        // Backticks make the name a column whatever it spells (`null`, `order`).
-        let filter = match (tree, present) {
-            (None, None) => return Ok(()),
-            (Some(tree), None) => filter_sql(tree, &self.manifest.settings.namespace.attributes)?,
-            (None, Some(name)) => format!("`{name}` IS NOT NULL"),
-            (Some(tree), Some(name)) => format!(
-                "({}) AND `{name}` IS NOT NULL",
-                filter_sql(tree, &self.manifest.settings.namespace.attributes)?
-            ),
-        };
+        let sql = tree
+            .map(|tree| filter_sql(tree, &self.manifest.settings.namespace.attributes))
+            .transpose()?;
+        match selection_filter(sql, present) {
+            Some(filter) => self.apply_filter_sql(filter).await,
+            None => Ok(()),
+        }
+    }
+    /// Narrows the selection to the admitted rows that `filter`, the SQL of a
+    /// filter tree and of a present vector ([`selection_filter`]), selects.
+    pub(crate) async fn apply_filter_sql(&mut self, filter: String) -> Result<()> {
         let predicate = format!("({}) AND ({filter})", self.admission_predicate()?);
         #[cfg(test)]
         self.test_hooks.filter_scan.wait_once().await;
