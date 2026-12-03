@@ -2,7 +2,8 @@
 
 import pytest
 
-from fyrr_connectors.github.client import ATTEMPTS, ApiError
+from fyrr_connectors._http import RetryPolicy
+from fyrr_connectors.github.client import ApiError
 
 
 def test_narrowing_and_branch_switch_remove_old_roots(github, index):
@@ -21,7 +22,7 @@ def test_narrowing_and_branch_switch_remove_old_roots(github, index):
 @pytest.mark.parametrize("status", [401, 403, 404, 429, 503])
 def test_failed_page_never_completes(github, index, status):
     github.topic()
-    github.fail("/repos/synthetic/repo-1/issues", status, times=ATTEMPTS)
+    github.fail("/repos/synthetic/repo-1/issues", status, times=RetryPolicy.attempts)
     parts = []
     with pytest.raises((ApiError, ValueError)):
         for part in index.run("reconcile"):

@@ -460,6 +460,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- The connector SDK packs content batches with `ContentBatcher`: it builds and checks
+  each change once, joins the built rows into a batch, keeps a later change of a root in
+  place of the pending one, and tells the connector when a change alone is over a batch.
+  Local files and the example provider use it. A local-files batch near
+  `limits.max_bytes` now ends where the bound of each row with its bitmaps says, which
+  may be one file earlier than before ([#761](https://github.com/fyrr-ai/fyrr/issues/761)).
+  `lookup_revisions` asks the worker 256 roots at a time, and `context.all_revisions`
+  reads the whole revision view under a limit.
 - `POST /v1/namespaces/{namespace}/prewarm` opens a namespace and copies it to the mirror
   in the background, ahead of its first query. It needs the `read` role and answers
   `202` at once ([prewarm](docs/http-api.md#prewarm)).

@@ -11,8 +11,9 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fake_drive import FakeDrive
 
 from fyrr_connectors import _http, bundled, runtime
+from fyrr_connectors._http import RetryPolicy
 from fyrr_connectors.google_drive import client
-from fyrr_connectors.google_drive.client import ATTEMPTS, ApiError, Client
+from fyrr_connectors.google_drive.client import ApiError, Client
 
 
 def _client() -> Client:
@@ -56,7 +57,7 @@ def test_exhausted_retries_are_transient_failures(drive: FakeDrive) -> None:
     with pytest.raises(ApiError) as caught:
         _client().get(ALICE, "files", corpora="user")
     assert caught.value.transient and caught.value.status == 500
-    assert len(drive.requests) == ATTEMPTS
+    assert len(drive.requests) == RetryPolicy.attempts
 
 
 def test_transport_errors_are_retried(drive: FakeDrive, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -330,7 +331,7 @@ def test_jitter_never_carries_a_wait_past_the_cap(monkeypatch):
     monkeypatch.setattr(_http.time, "sleep", sleeps.append)
     monkeypatch.setattr(_http.random, "uniform", lambda low, high: high)
     retries = _http.Retries(
-        _http.RetryPolicy(wait_cap=60, jitter="wait", budget=300), ValueError("budget")
+        _http.RetryPolicy(wait_cap=60, jitter=True, budget=300), ValueError("budget")
     )
     attempts = iter(retries)
     next(attempts)
@@ -347,7 +348,7 @@ def test_the_budget_is_read_against_one_clock_reading_per_attempt(monkeypatch):
     monkeypatch.setattr(_http.time, "sleep", sleeps.append)
     monkeypatch.setattr(_http.time, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(_http.random, "uniform", lambda low, high: high)
-    retries = _http.Retries(_http.RetryPolicy(jitter="wait", budget=300), ValueError("budget"))
+    retries = _http.Retries(_http.RetryPolicy(jitter=True, budget=300), ValueError("budget"))
     attempts = iter(retries)
     next(attempts)
     retries.wait = 299

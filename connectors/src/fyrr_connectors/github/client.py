@@ -16,8 +16,8 @@ import requests
 
 from .. import _http
 
-ATTEMPTS = 6
-WAIT_BUDGET = 300
+#: Seconds a rate limit may ask the client to wait, as `RetryPolicy`'s budget.
+WAIT_BUDGET = _http.RetryPolicy.budget
 API_VERSION = "2026-03-10"
 
 
@@ -115,7 +115,7 @@ class Client:
         )
 
     @_http.retry(
-        _http.RetryPolicy(ATTEMPTS, budget=WAIT_BUDGET),
+        _http.RetryPolicy(),
         lambda: ApiError(0, transient=True),
         lambda: ValueError("github_rate_wait_budget"),
     )
@@ -160,7 +160,7 @@ class Client:
             if limited or _retry.policy.retryable(status):
                 wait = (
                     delay(response_headers, status, _retry.attempt)
-                    if _retry.attempt + 1 < ATTEMPTS
+                    if _retry.attempt + 1 < _retry.policy.attempts
                     else None
                 )
                 return _http.Retry(ApiError(status, transient=True), wait, refusal=limited)

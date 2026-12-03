@@ -65,13 +65,15 @@ def retry_after(value: str) -> float | None:
         return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class RetryPolicy:
     attempts: int = 6
-    backoff_cap: float = 30
+    #: The longest wait a response may ask for; longer ones fail at once.
     wait_cap: float = math.inf
-    jitter: str = "none"
-    budget: float = math.inf
+    #: Up to a second of random wait before each repeat.
+    jitter: bool = False
+    #: Seconds of waiting, in all, before the operation fails.
+    budget: float = 300
     retry_statuses: tuple[int, ...] = (429,)
     server_error: str = "transient_failure"
     status_errors: tuple[tuple[int, str], ...] = ()
@@ -93,7 +95,7 @@ class Retries:
             wait, elapsed = self.wait, time.monotonic() - began
             if wait > self.policy.wait_cap:
                 raise self.error
-            if attempt and self.policy.jitter == "wait":
+            if attempt and self.policy.jitter:
                 # The jitter never carries a wait past the cap or the budget.
                 room = min(self.policy.wait_cap, self.policy.budget - elapsed)
                 wait += max(0.0, min(random.uniform(0, 1), room - wait))
@@ -101,7 +103,7 @@ class Retries:
                 if wait + elapsed > self.policy.budget:
                     raise self.error
                 time.sleep(wait)
-            self.wait = min(2**attempt, self.policy.backoff_cap)
+            self.wait = 2**attempt
             self.attempt = attempt
             yield attempt
 

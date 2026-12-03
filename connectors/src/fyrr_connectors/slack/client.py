@@ -7,8 +7,6 @@ from .. import _http
 from .._http import session as session
 from .._http import time as time
 
-ATTEMPTS = 6
-WAIT_BUDGET = 300
 GONE = frozenset({"channel_not_found", "not_in_channel"})
 
 
@@ -41,7 +39,7 @@ class Client:
         return self._get(method, params)
 
     @_http.retry(
-        _http.RetryPolicy(ATTEMPTS, budget=WAIT_BUDGET, jitter="wait", server_error="http_failure"),
+        _http.RetryPolicy(jitter=True, server_error="http_failure"),
         lambda: ApiError("transport_failure"),
         lambda: ApiError("rate_wait_budget"),
     )

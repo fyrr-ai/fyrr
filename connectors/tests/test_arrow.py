@@ -149,3 +149,115 @@ def test_semantic_violations_are_refused_without_values(change, message: str) ->
 def test_a_document_appears_once_per_batch() -> None:
     with pytest.raises(ContractViolation, match="appears twice"):
         document_changes([Delete(root_id="a"), Delete(root_id="a")])
+
+
+def _golden_changes() -> list[Upsert | Delete]:
+    document = json.loads(
+        (REPO / "fixtures/contracts/connector-batch/document-changes.json").read_text()
+    )
+    return [_from_fixture(change) for change in document["body"]["changes"]]
+
+
+def _counting(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    """Counts the rows `document_changes` builds and the rows it checks."""
+    from fyrr_connectors import arrow
+
+    counts = {"built": 0, "checked": 0}
+    build, check = arrow._row, arrow.check_document_changes_json
+
+    def built(change):
+        counts["built"] += 1
+        return build(change)
+
+    def checked(rows):
+        counts["checked"] += len(rows)
+        return check(rows)
+
+    monkeypatch.setattr(arrow, "_row", built)
+    monkeypatch.setattr(arrow, "check_document_changes_json", checked)
+    return counts
+
+
+def test_a_batcher_builds_and_checks_each_change_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fyrr_connectors import ContentBatcher, Limits
+
+    changes = _golden_changes()
+    expected = rows_to_json(document_changes(changes))
+    counts = _counting(monkeypatch)
+    batcher = ContentBatcher(Limits(max_rows=256, max_bytes=1 << 20, document_max_bytes=1 << 16))
+    for change in changes:
+        encoded = batcher.encode(change)
+        assert batcher.fits(encoded)
+        batcher.add(encoded)
+    taken, rows = batcher.take()
+    assert counts == {"built": len(changes), "checked": len(changes)}
+    assert taken == changes and not batcher
+    assert rows.schema.equals(DOCUMENT_CHANGES_SCHEMA, check_metadata=True)
+    assert rows_to_json(rows) == expected
+
+
+def test_a_batcher_keeps_rows_and_bytes_and_replaces_a_root_in_place() -> None:
+    from fyrr_connectors import ContentBatcher, Limits
+
+    def upsert(root: str, text: str) -> Upsert:
+        return Upsert(
+            root_id=root,
+            source_revision=text[:8],
+            metadata=Metadata(source_uri=f"file:///{root}", source_type="test"),
+            sections=[Section(text=text)],
+        )
+
+    one = ContentBatcher.encode(upsert("a", "x" * 1000))
+    limits = Limits(max_rows=3, max_bytes=one.weight * 2 + 10, document_max_bytes=1 << 20)
+    batcher = ContentBatcher(limits)
+    for root in "ab":
+        batcher.add(ContentBatcher.encode(upsert(root, "x" * 1000)))
+    # A later change of `a` replaces it in place and frees its bytes.
+    again = ContentBatcher.encode(upsert("a", "y" * 1000))
+    assert batcher.fits(again)
+    batcher.add(again)
+    assert len(batcher) == 2 and not batcher.full
+    third = ContentBatcher.encode(upsert("c", "z" * 1000))
+    assert not batcher.fits(third)
+    changes, rows = batcher.take()
+    assert [change.root_id for change in changes] == ["a", "b"]
+    assert rows.column("source_revision").to_pylist() == ["y" * 8, "x" * 8]
+    assert rows.get_total_buffer_size() <= limits.max_bytes
+    batcher.add(third)
+    big = ContentBatcher.encode(upsert("d", "w" * limits.max_bytes))
+    assert batcher.oversized(big)
+    with pytest.raises(ContractViolation, match=r"exceeds limits\.max_bytes alone"):
+        batcher.add(big)
+    small = ContentBatcher(Limits(max_rows=1, max_bytes=1 << 20, document_max_bytes=1 << 20))
+    small.add(third)
+    assert small.full
+
+
+def test_text_checks_refuse_exactly_the_control_characters() -> None:
+    import sys
+    import unicodedata
+
+    from fyrr_connectors.validate import check_attributes, check_text
+
+    for code in range(sys.maxunicode + 1):
+        if 0xD800 <= code <= 0xDFFF:
+            continue
+        character = chr(code)
+        control = unicodedata.category(character) == "Cc"
+        try:
+            check_text("field", f"a{character}b", 64)
+        except ContractViolation as violation:
+            assert control or str(violation) != "field contains control characters", hex(code)
+        else:
+            assert not control, hex(code)
+    for code in range(0x300):
+        if chr(code) == "=":
+            continue  # the separator: `k==v` is the key `k`
+        key = f"k{chr(code)}"
+        allowed = chr(code) in "abcdefghijklmnopqrstuvwxyz0123456789._-"
+        try:
+            check_attributes([f"{key}=v"])
+        except ContractViolation:
+            assert not allowed, hex(code)
+        else:
+            assert allowed, hex(code)

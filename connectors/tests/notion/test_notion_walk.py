@@ -7,8 +7,9 @@ import pytest
 from fake_notion import FakeNotion, block, ident
 from notion_kit import Index, text
 
+from fyrr_connectors._http import RetryPolicy
 from fyrr_connectors.notion import tree
-from fyrr_connectors.notion.client import ATTEMPTS, ApiError, Client
+from fyrr_connectors.notion.client import ApiError, Client
 
 
 def _note(words: str) -> list[dict]:
@@ -103,7 +104,7 @@ def test_a_failed_read_anywhere_in_the_walk_leaves_no_complete_listing(
     for failing in requests:
         del notion.requests[:]
         same = lambda path, sent, failing=failing: (path, sent) == failing[1:]  # noqa: E731
-        notion.fail(same, 500, times=ATTEMPTS)
+        notion.fail(same, 500, times=RetryPolicy.attempts)
         parts = []
         with pytest.raises(ApiError):
             for part in index.run("reconcile"):

@@ -230,17 +230,35 @@ def batch_bytes(changes: Iterable[Upsert | Delete], bound: int, limit: int) -> i
     return document_changes(changes).get_total_buffer_size()
 
 
+def join_document_changes(batches: Sequence[pa.RecordBatch]) -> pa.RecordBatch:
+    """One batch of the rows of `batches`, each built and checked by
+    `document_changes`: the joined batch is checked for its schema and nulls
+    only, its rows having been checked already."""
+    table = pa.Table.from_batches(batches, schema=DOCUMENT_CHANGES_SCHEMA).combine_chunks()
+    joined = table.to_batches()
+    batch = joined[0] if len(joined) == 1 else document_changes([])
+    _check_structure(batch)
+    return batch
+
+
 def check_document_changes(batch: pa.RecordBatch) -> None:
     """Check a batch against this SDK's contract: exact schema, no nulls in
     non-nullable fields at any depth, and every row's semantic rules."""
+    _check_structure(batch)
+    check_document_changes_json(rows_to_json(batch))
+
+
+def _check_structure(batch: pa.RecordBatch) -> None:
     if not isinstance(batch, pa.RecordBatch):
         raise ContractViolation("content batches are pyarrow.RecordBatch values")
-    differences = schema_differences(DOCUMENT_CHANGES_SCHEMA, batch.schema)
-    if differences:
-        raise ContractViolation("Arrow schema differs from the contract: " + "; ".join(differences))
+    if not batch.schema.equals(DOCUMENT_CHANGES_SCHEMA, check_metadata=True):
+        differences = schema_differences(DOCUMENT_CHANGES_SCHEMA, batch.schema)
+        if differences:
+            raise ContractViolation(
+                "Arrow schema differs from the contract: " + "; ".join(differences)
+            )
     for field, column in zip(batch.schema, batch.columns, strict=True):
         _check_nulls(column, field, field.name)
-    check_document_changes_json(rows_to_json(batch))
 
 
 def schema_differences(expected: pa.Schema, found: pa.Schema) -> list[str]:

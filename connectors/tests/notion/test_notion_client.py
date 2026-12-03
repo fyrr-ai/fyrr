@@ -8,8 +8,9 @@ import requests
 from fake_notion import TOKEN, VERSION, FakeNotion, ident
 from requests.adapters import BaseAdapter
 
+from fyrr_connectors._http import RetryPolicy
 from fyrr_connectors.notion import client
-from fyrr_connectors.notion.client import ATTEMPTS, ApiError, Client
+from fyrr_connectors.notion.client import ApiError, Client
 
 ROOT = f"pages/{ident('root')}"
 
@@ -80,7 +81,7 @@ def test_exhausted_retries_are_transient_failures(notion: FakeNotion) -> None:
         _client().get(ROOT)
     assert caught.value.transient and caught.value.status == 502
     assert not caught.value.missing and not caught.value.refused
-    assert len(notion.requests) == ATTEMPTS
+    assert len(notion.requests) == RetryPolicy.attempts
 
 
 def test_transport_errors_are_retried(notion: FakeNotion, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -185,7 +186,7 @@ def test_an_answer_that_is_not_json_is_retried(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(client.time, "sleep", lambda _seconds: None)
     _scripted(monkeypatch, b"<html>busy</html>", b"[]", b'{"object": "page"}')
     assert _client().get("pages/x") == {"object": "page"}
-    _scripted(monkeypatch, *[b"<html>busy</html>"] * ATTEMPTS)
+    _scripted(monkeypatch, *[b"<html>busy</html>"] * RetryPolicy.attempts)
     with pytest.raises(ApiError) as caught:
         _client().get("pages/x")
     assert caught.value.transient and str(caught.value) == "notion_api_200_body"
