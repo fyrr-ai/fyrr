@@ -34,6 +34,15 @@ impl Drop for Service {
 }
 impl Service {
     async fn start(config: &Path, root: &Path) -> Self {
+        let text = std::fs::read_to_string(config).unwrap();
+        // Started again: as configured the first time.
+        let address = match text.split_once("[writer.serve.admin]\nlisten='") {
+            Some((_, rest)) => rest.split('\'').next().unwrap().to_owned(),
+            None => Self::configure(config),
+        };
+        Self::spawn(config, root, &address).await
+    }
+    fn configure(config: &Path) -> String {
         let address = free_address();
         // The case advances the clock by days: a worker that this made due would write
         // envelopes, which the maintenance beside it publishes instead of going on
@@ -50,6 +59,9 @@ impl Service {
             );
         assert_eq!(text.matches("content='90d'").count(), 3);
         std::fs::write(config, format!("{text}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={{env='SCIM_TOKEN'}}\nsync_interval='5m'\n[writer.commit]\ncoalescing_timer='10m'\n[writer.serve.admin]\nlisten='{address}'\noperator_token={{env='OP_TOKEN'}}\n")).unwrap();
+        address.to_string()
+    }
+    async fn spawn(config: &Path, root: &Path, address: &str) -> Self {
         let child = super::coordination::worker_command(config)
             .args(["writer", "serve", "--jobs", "1"])
             .env("SCIM_TOKEN", SCIM_TOKEN)
@@ -203,11 +215,34 @@ async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
         );
         std::fs::write(config, lowered).unwrap();
     }
+    // The state, over both bounds now, is read; a change waits for a raise.
+    let service = Service::start(&commit, &root).await;
+    let listed = service
+        .request(
+            Method::GET,
+            "/scim/v2/Users?count=1",
+            Value::Null,
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(listed["totalResults"], 17);
+    service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("late@example.test"),
+            None,
+            413,
+        )
+        .await;
+    drop(service);
+    // A source group of a directory user changes what the identity grants.
     let before = state(&commit).await.identity;
     super::incremental::input(
         &root,
         json!({"epoch": 9, "members": [
-            {"last": false, "users": [{"id": "u", "email": "fixture@example.test", "email_verification": "verified_corporate", "active": true}]},
+            {"last": false, "users": [{"id": "u", "email": "user0@example.test", "email_verification": "verified_corporate", "active": true}]},
             {"last": true, "groups": [{"id": "group", "members": ["usr:u"]}]}]}),
     );
     super::coordination::worker_sync(&worker, &["incremental", "--kind", "members"]);
