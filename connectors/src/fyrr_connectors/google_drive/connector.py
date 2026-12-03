@@ -107,7 +107,6 @@ def _run(operation):
             with ThreadPoolExecutor(EXPORT_WORKERS) as pool:
                 self._pool = pool
                 self._drives_lock = threading.Lock()
-                self._reread = set()
                 yield from operation(self, *args, **kwargs)
         finally:
             if hasattr(self, "_client"):
@@ -119,8 +118,6 @@ def _run(operation):
 class GoogleDrive(Connector[Settings, Scope]):
     _pool: ThreadPoolExecutor
     _drives_lock: threading.Lock
-    #: The shared drives whose members this run read again.
-    _reread: set[str]
     Settings = Settings
     Scope = Scope
 
@@ -175,7 +172,7 @@ class GoogleDrive(Connector[Settings, Scope]):
                 if not (user.get("suspended") or user.get("archived"))
             ]
             users = [user for user in active if not users or user in users]
-        return discover(self._client, scope, users, self._pool.map)
+        return discover(self._client, scope, users)
 
     def _published(self, roots: list[str]) -> dict[str, str] | None:
         """Published and pending revisions of `roots`; None without the worker."""
@@ -385,16 +382,14 @@ class GoogleDrive(Connector[Settings, Scope]):
             # feed not yet listed into one already listed is in neither listing.
             # The changes of every feed since before the listing name such a file.
             began = datetime.now(UTC) + CLOCK_SKEW
-            tokens = self._pool.map(partial(start_token, self._client), feeds)
-            since = Cursor(
-                feeds={feed.key: token for feed, token in zip(feeds, tokens, strict=True)}
-            )
+            since = Cursor(feeds={feed.key: start_token(self._client, feed) for feed in feeds})
             # Any failed page raises: no final part, so nothing is deleted.
             for feed in feeds:
                 for files in listed(self._client, feed, types, fields):
                     for file in files:
                         take(feed, file)
                     yield from drain()
+                self._client.release(feed.subject)
             changed = f"{fields},mimeType,trashed,createdTime"
             drives = {feed.drive_id for feed in feeds if feed.drive_id}
             owners = {feed.subject for feed in feeds if feed.drive_id is None and feed.owned}
@@ -432,6 +427,7 @@ class GoogleDrive(Connector[Settings, Scope]):
                                     missed += created is None or created <= began
                         step()
                         yield from drain()
+                    self._client.release(feed.subject)
                 if not missed:
                     settled = True
                     break
@@ -475,11 +471,8 @@ class GoogleDrive(Connector[Settings, Scope]):
         with self._drives_lock:
             drive = drives.get(feed.drive_id or "")
             tokens, inherits = readers(listed, drive, feed.drive_id)
-            if drive is not None and not inherits and feed.drive_id not in self._reread:
-                # A member left since the drive was read, or a limited-access
-                # folder. Read once per run: a file that still does not show
-                # every member as inherited gets no container, only its own grants.
-                self._reread.add(feed.drive_id or "")
+            if drive is not None and not inherits:
+                # A member left since the drive was read, or a limited-access folder.
                 drive = drives[feed.drive_id or ""] = frozenset(
                     permission["id"] for permission in self._drive_permissions(feed.drive_id or "")
                 )
@@ -503,24 +496,21 @@ class GoogleDrive(Connector[Settings, Scope]):
         # once, so a revoke waits for the read to complete.
         drives: dict[str, frozenset[str]] = {}
         grants = []
-        # Read in parallel, taken in feed order: the first drive whose read
-        # fails fails the read.
-        ids = [feed.drive_id for feed in feeds if feed.drive_id is not None]
-        for drive_id, members in zip(
-            ids, self._pool.map(self._drive_permissions, ids), strict=True
-        ):
-            drives[drive_id] = frozenset(member["id"] for member in members)
-            tokens, _ = readers(members)
-            if state.grants.get(drive_id) != revision(tokens):
-                state.grants[drive_id] = revision(tokens)
-                grants.append(
-                    ContainerGrant(
-                        container_id=drive_id,
-                        container_kind="drive",
-                        permission_revision=revision(tokens),
-                        readers=tokens,
+        for feed in feeds:
+            if feed.drive_id is not None:
+                members = self._drive_permissions(feed.drive_id)
+                drives[feed.drive_id] = frozenset(member["id"] for member in members)
+                tokens, _ = readers(members)
+                if state.grants.get(feed.drive_id) != revision(tokens):
+                    state.grants[feed.drive_id] = revision(tokens)
+                    grants.append(
+                        ContainerGrant(
+                            container_id=feed.drive_id,
+                            container_kind="drive",
+                            permission_revision=revision(tokens),
+                            readers=tokens,
+                        )
                     )
-                )
         durable, sent = state.encode(), cursor
         pending: dict[str, DocumentPermission] = {}
 
@@ -585,29 +575,23 @@ class GoogleDrive(Connector[Settings, Scope]):
                 budget.add(value, edges=int(edges), entries=int(not edges))
                 yield value
 
-        def members_of(email: str) -> list[dict[str, Any]]:
-            return list(
-                self._directory(
-                    f"groups/{quote(email, safe='@')}/members",
-                    "members",
-                    maxResults=200,
-                    fields="email,type",
+        groups = {
+            group["email"]: list(
+                bounded(
+                    self._directory(
+                        f"groups/{quote(group['email'], safe='@')}/members",
+                        "members",
+                        maxResults=200,
+                        fields="email,type",
+                    ),
+                    edges=True,
                 )
             )
-
-        emails = [
-            group["email"]
             for group in bounded(
                 self._directory(
                     "groups", "groups", customer="my_customer", maxResults=200, fields="email"
                 )
             )
-        ]
-        # Read in parallel, taken in Directory order; the budget is charged
-        # here, and the first group whose read fails fails the snapshot.
-        groups = {
-            email: list(bounded(members, edges=True))
-            for email, members in zip(emails, self._pool.map(members_of, emails), strict=True)
         }
         users, found = principals(self._directory_users(), groups)
         snapshot_id = hashlib.sha256(f"{cursor}:{time.time_ns()}".encode()).hexdigest()

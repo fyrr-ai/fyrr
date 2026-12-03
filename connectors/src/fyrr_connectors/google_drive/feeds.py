@@ -36,8 +36,6 @@ FILE_FIELDS = (
 )
 #: A parent chain longer than this is treated as out of scope.
 MAX_DEPTH = 100
-#: Users whose shared drives are read at once when only named drives are wanted.
-DISCOVER_WAVE = 8
 
 
 @dataclass(frozen=True)
@@ -122,17 +120,9 @@ class Cursor:
         self.grants = {key: value for key, value in self.grants.items() if f"d:{key}" in keys}
 
 
-def discover(
-    client: Client,
-    scope: Scope,
-    users: Sequence[str],
-    run: Callable[[Callable[[str], Any], Sequence[str]], Iterable[Any]] = map,
-) -> list[Feed]:
+def discover(client: Client, scope: Scope, users: Sequence[str]) -> list[Feed]:
     """The feeds of the scope, in a stable order. A shared drive is read
-    through the first user, in address order, who lists it. `run` maps a
-    read over users (a thread pool's `map`); its results are taken in that
-    order, so which user lists a drive first does not depend on timing, and
-    the first user whose read fails fails discovery."""
+    through the first user who lists it."""
     users = sorted({user.strip().lower() for user in users})
     # The stored cursor holds feed keys: a digest keeps addresses out of it.
     feeds = [
@@ -148,19 +138,12 @@ def discover(
     ]
     wanted = set(scope.shared_drives)
     drives: dict[str, Feed] = {}
-
-    def listed_by(user: str) -> list[dict[str, Any]]:
+    for user in users if wanted else ():
         pages = client.pages(
             user, "drives", pageSize=PAGE_SIZE, fields="nextPageToken,drives(id,name)"
         )
-        return [drive for page in pages for drive in page.get("drives", [])]
-
-    # Every user with `*`; with named drives, users in waves until each is found.
-    wave = len(users) if ALL_DRIVES in wanted else DISCOVER_WAVE
-    for start in range(0, len(users) if wanted else 0, wave):
-        part = users[start : start + wave]
-        for user, found in zip(part, run(listed_by, part), strict=True):
-            for drive in found:
+        for page in pages:
+            for drive in page.get("drives", []):
                 if ALL_DRIVES in wanted or drive["id"] in wanted:
                     drives.setdefault(
                         drive["id"],
@@ -171,8 +154,6 @@ def discover(
                             name=drive.get("name"),
                         ),
                     )
-        if ALL_DRIVES not in wanted and wanted <= set(drives):
-            break
     return feeds + [drives[drive_id] for drive_id in sorted(drives)]
 
 
@@ -332,120 +313,93 @@ def pages(
 class Folders:
     """The `scope.folders` rule: a file is in scope when one of its ancestors
     is a configured folder. Parents are looked up once per run and user; an
-    ancestor the user cannot read ends the walk out of scope.
-
-    A lookup reads a folder's parent and whether it disables inherited
-    permissions together, and holds no lock while it reads. A folder learned
-    from a newer resource while a lookup ran is not overwritten by it."""
+    ancestor the user cannot read ends the walk out of scope."""
 
     def __init__(self, client: Client, folders: Sequence[str]) -> None:
         self._client = client
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._budget = Budget()
         self._folders = frozenset(folders)
         self._parents: dict[tuple[str, str], str | None] = {}
-        #: Whether the folder disables inherited permissions; an unreadable
-        #: folder counts as one that does. Absent: not known yet.
-        self._limits: dict[tuple[str, str], bool] = {}
-        #: Bumped whenever a folder is learned from a resource.
-        self._generations: dict[tuple[str, str], int] = {}
-        #: Lookups in flight: another thread waits for one instead of repeating it.
-        self._reading: dict[tuple[str, str], threading.Event] = {}
+        #: Whether the folder disables inherited permissions; None: unreadable.
+        self._limits: dict[tuple[str, str], bool | None] = {}
 
     def __bool__(self) -> bool:
         return bool(self._folders)
 
-    def _remember(self, key: tuple[str, str], parent: str | None, limited: bool | None) -> None:
+    def _remember(
+        self, key: tuple[str, str], parent: str | None, limits: tuple[bool | None, ...]
+    ) -> None:
         previous = None
         if key in self._parents:
-            old = [self._limits[key]] if key in self._limits else []
-            previous = [key, self._parents[key], old]
-        now = [] if limited is None else [limited]
-        self._budget.add([key, parent, now], entries=int(previous is None), previous=previous)
+            old_limits = (self._limits[key],) if key in self._limits else ()
+            previous = [key, self._parents[key], old_limits]
+        self._budget.add([key, parent, limits], entries=int(previous is None), previous=previous)
         self._parents[key] = parent
-        if limited is None:
-            self._limits.pop(key, None)
+        if limits:
+            self._limits[key] = limits[0]
         else:
-            self._limits[key] = limited
+            self._limits.pop(key, None)
 
-    def _lookup(self, feed: Feed, folder: str, limits: bool = False) -> tuple[str | None, bool]:
-        """The folder's parent and whether it limits inheritance (True when
-        not known and `limits` is not asked for)."""
-        key = (feed.subject, folder)
-        while True:
-            with self._lock:
-                if key in self._parents and (not limits or key in self._limits):
-                    return self._parents[key], self._limits.get(key, True)
-                reading = self._reading.get(key)
-                if reading is None:
-                    done = self._reading[key] = threading.Event()
-                generation = self._generations.get(key, 0)
-            if reading is not None:
-                reading.wait()
-                continue
-            try:
-                self._read(feed, folder, key, generation)
-            finally:
-                with self._lock:
-                    del self._reading[key]
-                done.set()
-
-    def _read(self, feed: Feed, folder: str, key: tuple[str, str], generation: int) -> None:
-        """Read the folder's parent and flag; store them unless a newer
-        resource was learned while the read ran."""
-        try:
-            body = self._client.get(
-                feed.subject,
-                f"files/{folder}",
-                fields="parents,inheritedPermissionsDisabled",
-                supportsAllDrives="true",
-            )
-            limited = bool(body.get("inheritedPermissionsDisabled"))
-        except ApiError as error:
-            if error.transient or error.status not in (403, 404):
-                raise
-            body, limited = {}, True
+    def _parent(self, feed: Feed, folder: str, limits: bool = False) -> str | None:
+        """Read a missing parent and, when requested, its inheritance flag."""
         with self._lock:
-            # A resource learned meanwhile is newer: look again instead.
-            if self._generations.get(key, 0) == generation:
-                self._remember(key, (body.get("parents") or [None])[0], limited)
+            key = (feed.subject, folder)
+            if key not in self._parents or (limits and key not in self._limits):
+                fields = "parents,inheritedPermissionsDisabled" if limits else "parents"
+                flags: tuple[bool | None, ...] = ()
+                try:
+                    body = self._client.get(
+                        feed.subject, f"files/{folder}", fields=fields, supportsAllDrives="true"
+                    )
+                    if limits:
+                        flags = (bool(body.get("inheritedPermissionsDisabled")),)
+                except ApiError as error:
+                    if error.transient or error.status not in (403, 404):
+                        raise
+                    body = {}
+                    flags = (None,)
+                self._remember(key, (body.get("parents") or [None])[0], flags)
+            return self._parents[key]
 
     def learn(self, feed: Feed, folder: dict[str, Any]) -> None:
         """Replace retained evidence, without charging discarded resource fields."""
-        key = (feed.subject, folder["id"])
-        limited = folder.get("inheritedPermissionsDisabled")
         with self._lock:
-            self._generations[key] = self._generations.get(key, 0) + 1
+            flags = (
+                (bool(folder["inheritedPermissionsDisabled"]),)
+                if "inheritedPermissionsDisabled" in folder
+                else ()
+            )
             self._remember(
-                key,
-                (folder.get("parents") or [None])[0],
-                bool(limited) if limited is not None else None,
+                (feed.subject, folder["id"]), (folder.get("parents") or [None])[0], flags
             )
 
     def limited(self, feed: Feed, file: dict[str, Any]) -> bool:
-        """Whether a folder above the file disables inherited permissions (a
-        limited-access folder), or cannot be read: the drive's members are
-        then not known to reach the file."""
-        parent = (file.get("parents") or [None])[0]
-        for _ in range(MAX_DEPTH):
-            if parent is None or parent == feed.drive_id:
-                return False
-            above, limited = self._lookup(feed, parent, limits=True)
-            if limited:
-                return True
-            parent = above
-        return True
+        with self._lock:
+            """Whether a folder above the file disables inherited permissions (a
+            limited-access folder), or cannot be read: the drive's members are
+            then not known to reach the file."""
+            parent = (file.get("parents") or [None])[0]
+            for _ in range(MAX_DEPTH):
+                if parent is None or parent == feed.drive_id:
+                    return False
+                above = self._parent(feed, parent, limits=True)
+                if self._limits[feed.subject, parent] is not False:
+                    return True
+                parent = above
+            return True
 
     def contain(self, feed: Feed, file: dict[str, Any]) -> bool:
-        if not self._folders:
-            return True
-        if file.get("mimeType") == FOLDER and file["id"] in self._folders:
-            return True
-        parent = (file.get("parents") or [None])[0]
-        for _ in range(MAX_DEPTH):
-            if parent is None:
-                return False
-            if parent in self._folders:
+        with self._lock:
+            if not self._folders:
                 return True
-            parent, _ = self._lookup(feed, parent)
-        return False
+            if file.get("mimeType") == FOLDER and file["id"] in self._folders:
+                return True
+            parent = (file.get("parents") or [None])[0]
+            for _ in range(MAX_DEPTH):
+                if parent is None:
+                    return False
+                if parent in self._folders:
+                    return True
+                parent = self._parent(feed, parent)
+            return False

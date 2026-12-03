@@ -10,6 +10,8 @@ from pathlib import Path
 from conftest import ALICE, BOB, Index
 from fake_drive import FOLDER, FakeDrive
 
+from fyrr_connectors.arrow import rows_to_json
+
 GOLDEN = Path(__file__).parent / "golden" / "reference.json"
 CAROL, DAVE = "carol@example.com", "dave@example.com"
 
@@ -40,23 +42,50 @@ def _world(drive: FakeDrive) -> None:
     drive.put("p1", b"Ops.", drive="d2")
 
 
-def _permissions(index: Index) -> dict:
-    documents, grants = index.permissions(owners=[])
-    return {
-        "documents": sorted(
-            [d.root_id, d.permission_revision, list(d.readers), list(d.containers)]
-            for d in documents.values()
-        ),
-        "grants": sorted([g.container_id, list(g.readers)] for g in grants.values()),
-        "cursor": index.permission_cursor,
-    }
+def _content(index: Index) -> list:
+    """Each content batch in order: its rows in order, and its cursor."""
+    stream = []
+    for batch in index.run(permissions="sync", cursor=index.cursor, owners=[]):
+        rows = rows_to_json(batch.changes)
+        for row in rows:
+            if row["op"] == "delete":
+                index.revisions.pop(row["root_id"], None)
+            else:
+                index.revisions[row["root_id"]] = row["source_revision"]
+        index.cursor = batch.cursor
+        stream.append(
+            [[[r["op"], r["root_id"], r.get("source_revision")] for r in rows], batch.cursor]
+        )
+    return stream
+
+
+def _permissions(index: Index) -> list:
+    """Each permission batch in order: documents and grants in order, cursor."""
+    stream = []
+    for batch in index.run("permissions", "sync", index.permission_cursor, owners=[]):
+        index.permission_cursor = batch.cursor
+        stream.append(
+            [
+                [
+                    [d.root_id, d.permission_revision, list(d.readers), list(d.containers)]
+                    for d in batch.documents
+                ],
+                [[g.container_id, list(g.readers)] for g in batch.container_grants],
+                batch.cursor,
+            ]
+        )
+    return stream
 
 
 def test_a_source_hands_over_what_the_reference_holds(drive: FakeDrive, index: Index) -> None:
     _world(drive)
-    found: dict = {}
-    changes = index.sync(permissions="sync", owners=[])
-    found["content"] = sorted([r, c["source_revision"]] for r, c in changes.items())
+
+    def as_(subject):
+        return lambda path, params: drive.requests[-1][0] == subject and path.endswith("/files")
+
+    # While content runs: Bob edits a file once Alice's feed was listed.
+    drive.after(as_(ALICE), lambda: drive.put("b2", b"Bob 2, edited."))
+    found: dict = {"content": _content(index)}
     # While the permissions read runs: Bob leaves the drive and Alice shares
     # a file with Dave, right after the drive's members were read.
     drive.after(
@@ -67,22 +96,35 @@ def test_a_source_hands_over_what_the_reference_holds(drive: FakeDrive, index: I
         ),
     )
     found["permissions"] = _permissions(index)
-    found["members"] = sorted(
-        [g.id, list(g.members)]
-        for batch in index.run("members", "sync", owners=[])
-        for g in batch.groups
+    # While members runs: Carol leaves a group once the groups were listed.
+    drive.after(
+        lambda path, params: path.endswith("/directory/v1/groups"),
+        lambda: drive.group("ops@example.com", ("eng@example.com", "GROUP")),
     )
-    parts = list(index.run("reconcile", "sync", owners=[]))
-    assert parts[-1].complete
-    found["listing"] = sorted(root for part in parts for root in part.root_ids)
+    # Members in order, part by part; the snapshot ID and cursor hold a time.
+    found["members"] = [
+        [
+            [[u.id, u.active] for u in part.users],
+            [[g.id, list(g.members)] for g in part.groups],
+            part.part,
+            part.last,
+        ]
+        for part in index.run("members", "sync", owners=[])
+    ]
+    # While the listing runs: a file moves from Alice to Bob once Alice's
+    # feed was listed.
+    drive.after(as_(ALICE), lambda: drive.move("a5", owner=BOB, parent=f"root-{BOB}"))
+    # Listing parts in order; their cursor holds a time.
+    found["listing"] = [
+        [list(part.root_ids), part.last, part.complete]
+        for part in index.run("reconcile", "sync", owners=[])
+    ]
     # Between passes: a share is withdrawn, a member joins, a file is edited.
     drive.unshare("a1", f"p-{CAROL}")
     drive.join("d2", type="user", emailAddress=DAVE)
     drive.put("o2", b"Open 2, edited.")
     found["permissions_after"] = _permissions(index)
-    changes = index.sync(permissions="sync", owners=[])
-    found["content_after"] = sorted([r, c["source_revision"]] for r, c in changes.items())
-    found["content_cursor"] = index.cursor
+    found["content_after"] = _content(index)
     if os.environ.get("FYRR_UPDATE_GOLDEN"):
         GOLDEN.write_text(json.dumps(found, indent=1) + "\n")
     assert json.loads(GOLDEN.read_text()) == found

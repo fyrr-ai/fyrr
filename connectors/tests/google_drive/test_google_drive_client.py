@@ -2,6 +2,7 @@
 
 import json
 import sys
+import threading
 
 import pytest
 import requests
@@ -523,9 +524,12 @@ def test_cumulative_retry_wait_budget_exhaustion(monkeypatch):
     assert sleeps == [3] and now[0] == 3
 
 
-def test_a_feeds_sessions_close_when_its_loop_ends(drive, index, monkeypatch):
-    """While Bob's feed is read, no session acting as Alice is still open,
-    and every session is closed when the run ends."""
+@pytest.mark.parametrize(
+    ("kind", "bobs_feed"), [("content", "/changes/startPageToken"), ("reconcile", "/files")]
+)
+def test_a_feeds_sessions_close_when_its_loop_ends(drive, index, monkeypatch, kind, bobs_feed):
+    """While Bob's feed is read (a content sync, or the listing), no session
+    acting as Alice is still open, and every session is closed at the end."""
     sessions = []
 
     class Tracked:
@@ -549,11 +553,52 @@ def test_a_feeds_sessions_close_when_its_loop_ends(drive, index, monkeypatch):
     drive.put("bobs", b"Bob writes.", owner=BOB)
     open_as_alice = []
     drive.after(
-        lambda path, params: (
-            path.endswith("/changes/startPageToken") and drive.requests[-1][0] == BOB
-        ),
+        lambda path, params: path.endswith(bobs_feed) and drive.requests[-1][0] == BOB,
         lambda: open_as_alice.append([s for s in sessions if s.subject == ALICE and not s.closed]),
     )
-    index.sync()
+    list(index.run(kind))
     assert open_as_alice == [[]]
     assert sessions and all(session.closed for session in sessions)
+
+
+@pytest.mark.parametrize("kind", ["content", "reconcile"])
+def test_no_more_sessions_are_open_than_when_none_closed_and_all_close(
+    drive, index, monkeypatch, kind
+):
+    """Kept to the end, every (thread, user) pair would hold a session: no
+    more are open at once, fewer when a feed's exports ran on other
+    threads, and every one is closed."""
+    owners = [f"user{number}@example.com" for number in range(6)]
+    opened, closed = [], set()
+
+    class Tracked:
+        def __init__(self, subject):
+            self.subject, self.inner = subject, drive.session(subject)
+
+        def get(self, *args, **kwargs):
+            return self.inner.get(*args, **kwargs)
+
+        def close(self):
+            closed.add(id(self))
+            self.inner.close()
+
+    most = 0
+
+    pairs = set()
+
+    def factory(_credentials, subject, _api):
+        nonlocal most
+        pairs.add((threading.get_ident(), subject))
+        opened.append(Tracked(subject))
+        most = max(most, sum(id(s) not in closed for s in opened))
+        return opened[-1]
+
+    monkeypatch.setattr(client, "authorized_session", factory)
+    for number, owner in enumerate(owners):
+        drive.user(owner)
+        drive.put(f"doc{number}", b"Text.", owner=owner)
+    list(index.run(kind, owners=owners))
+    assert 0 < most <= len(pairs)
+    if kind == "content":
+        assert most < len(pairs)
+    assert {id(s) for s in opened} == closed

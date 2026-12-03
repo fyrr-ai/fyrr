@@ -121,17 +121,10 @@ exactly `scope.owners`.
   failing stalls its feed rather than being skipped. Other 403 and 404
   responses are authoritative.
 - Sheets are read up to 20 million cells per workbook. Export runs on a
-  pool of eight requests per page. The same pool reads each user's shared
-  drives, each feed's start token, each shared drive's members and each
-  group's members; results are taken in the order a serial read would take
-  them, and the first failed read fails the pass. With named
-  `shared_drives`, users are asked eight at a time until every named drive
-  has a reader. A user's sessions close when the feed read as that user
-  ends.
-- A shared drive's members are read once per pass, and at most once more
-  when a file does not show every member as inherited; a file that still
-  does not gets no container, only its own grants. A folder's parent and
-  its limited-access flag are read together, once per pass and user.
+  pool of eight requests per page. Access facts (each user's shared
+  drives, drive and group members, folder restrictions) are read one at a
+  time, in a fixed order, so a change made during a pass reaches the reads
+  after it. A user's sessions close when the feed read as that user ends.
 - The cursor is capped at 16 KiB; split sources with disjoint `owners`
   if their feed state exceeds that bound.
 - A suspended user's My Drive leaves the scope at the next listing; an
