@@ -412,7 +412,7 @@ fn ranges(config: &Config, error: &mut impl FnMut(&str, String)) {
             "identity.max_tokens_per_user".to_owned(),
             u64::from(config.identity.max_tokens_per_user),
             1,
-            u64::MAX,
+            MAX_TOKENS_PER_USER_MAX,
         ),
     ];
     for (index, source) in config.sources.iter().enumerate() {

@@ -74,6 +74,9 @@ pub const DIMENSIONS_MAX: u64 = 8192;
 /// of this (`vector dimension must be divisible by 8 for IVF_RQ`).
 pub const DIMENSIONS_MULTIPLE: u64 = 8;
 pub const BATCH_SIZE_MAX: u64 = 2048;
+/// The HTTP reader tracks the request counts of at most 32,768 users and
+/// groups at once; one subject must fit well within that.
+pub const MAX_TOKENS_PER_USER_MAX: u64 = 8192;
 /// Reranked documents and documents per source: one MCP search page.
 const RESULT_SLOTS_MAX: u64 = crate::limits::mcp::MAX_SEARCH_LIMIT as u64;
 const MAX_DOCUMENTS_MAX: u64 = 320;
@@ -478,7 +481,7 @@ pub struct IdentityConfig {
     pub hashing_key: Option<SecretRef>,
     /// A subject with more reader tokens gets `authorization_unavailable`.
     #[serde(default = "default_max_tokens_per_user")]
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1, max = MAX_TOKENS_PER_USER_MAX))]
     pub max_tokens_per_user: u32,
     /// The subject of the stdio transport (one process identity).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 #[derive(Clone)]
 pub(crate) struct AuthenticatedSubject {
@@ -57,6 +57,9 @@ struct Claims {
 const JWKS_VALIDITY: Duration = Duration::from_secs(300);
 /// The least time between two fetches.
 const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// Requests that wait for a fetch of expired keys; each holds a request permit
+/// while it waits, so the others are answered at once.
+const MAX_REFRESH_WAITERS: usize = 16;
 /// A moment on both clocks: the monotonic one may stand still while the
 /// process is frozen, and the wall clock may be set back.
 #[derive(Clone, Copy)]
@@ -105,44 +108,55 @@ pub(crate) struct Authenticator {
     client: reqwest::Client,
     trust: Arc<Mutex<Trust>>,
     refresh: Arc<Mutex<()>>,
+    waiters: Arc<Semaphore>,
 }
 impl Authenticator {
     /// Readiness needs fresh pinned trust; uptime alone is insufficient.
     pub(crate) async fn ready(&self) -> bool {
         let fresh = self.trust.lock().await.fresh();
         if !fresh {
-            let _ = self.refresh(true).await;
+            self.refresh(true).await;
         }
         self.trust.lock().await.fresh()
     }
     /// Fetches the keys at most once per `JWKS_REFRESH_INTERVAL`. With `stale`
     /// keys the caller has nothing to verify with, so it waits for a fetch in
-    /// flight and shares its result; otherwise it never waits.
-    async fn refresh(&self, stale: bool) -> Result<()> {
-        let _refresh = if stale {
-            self.refresh.lock().await
+    /// flight and shares its result, unless `MAX_REFRESH_WAITERS` already
+    /// wait; otherwise it never waits.
+    async fn refresh(&self, stale: bool) {
+        let (_waiting, refresh) = if stale {
+            let Ok(waiting) = self.waiters.try_acquire() else {
+                return;
+            };
+            (Some(waiting), self.refresh.clone().lock_owned().await)
         } else {
             // Unknown keys cannot queue refreshes or block verification of current keys.
-            let Ok(refresh) = self.refresh.try_lock() else {
-                return Ok(());
+            let Ok(refresh) = self.refresh.clone().try_lock_owned() else {
+                return;
             };
-            refresh
+            (None, refresh)
         };
         let mut trust = self.trust.lock().await;
-        if (stale && trust.fresh())
-            || trust
-                .attempted
-                .is_some_and(|at| at.within(JWKS_REFRESH_INTERVAL))
+        if trust
+            .attempted
+            .is_some_and(|at| at.within(JWKS_REFRESH_INTERVAL))
         {
-            return Ok(());
+            return;
         }
         trust.attempted = Some(Moment::now());
         drop(trust);
-        let keys = self.fetch_keys().await?;
-        let mut trust = self.trust.lock().await;
-        trust.keys = Some(keys);
-        trust.fetched = Some(Moment::now());
-        Ok(())
+        // The fetch holds the refresh lock to its end, so a caller that stops
+        // waiting (its deadline, a closed connection) leaves it to the others.
+        let this = self.clone();
+        let fetch = tokio::spawn(async move {
+            let _refresh = refresh;
+            if let Ok(keys) = this.fetch_keys().await {
+                let mut trust = this.trust.lock().await;
+                trust.keys = Some(keys);
+                trust.fetched = Some(Moment::now());
+            }
+        });
+        let _ = fetch.await;
     }
     pub(crate) fn new(config: &Config) -> Result<Self> {
         let oidc = config.identity.oidc.clone().ok_or(ConfigurationInvalid)?;
@@ -154,6 +168,7 @@ impl Authenticator {
             .map_err(|_| ConfigurationInvalid)?;
         Ok(Self {
             refresh: Arc::new(Mutex::new(())),
+            waiters: Arc::new(Semaphore::new(MAX_REFRESH_WAITERS)),
             config: config.clone(),
             oidc,
             client,
@@ -187,7 +202,7 @@ impl Authenticator {
         });
         drop(trust);
         if !fresh || !known {
-            let _ = self.refresh(!fresh).await;
+            self.refresh(!fresh).await;
         }
         let mut trust = self.trust.lock().await;
         if !trust.fresh() {
@@ -439,7 +454,10 @@ mod refresh_tests {
             ))
             .unwrap()
             .config;
-            Authenticator::new(&config).unwrap()
+            let mut auth = Authenticator::new(&config).unwrap();
+            // Only the test ends a fetch, never the client's timeout.
+            auth.client = reqwest::Client::new();
+            auth
         }
         fn token(&self, kid: &str) -> String {
             let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
@@ -476,6 +494,33 @@ mod refresh_tests {
         trust.fetched = Some(old);
         trust.attempted = Some(old);
     }
+    /// `future`, which must end without help: a wait that never ends fails.
+    async fn soon<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(30), future)
+            .await
+            .expect("ends without waiting for the key endpoint")
+    }
+    fn spawn(
+        auth: &Authenticator,
+        token: &str,
+    ) -> tokio::task::JoinHandle<Result<AuthenticatedSubject>> {
+        let (auth, token) = (auth.clone(), token.to_owned());
+        tokio::spawn(async move { auth.authenticate(&token).await })
+    }
+    async fn joined(
+        task: tokio::task::JoinHandle<Result<AuthenticatedSubject>>,
+    ) -> Result<AuthenticatedSubject> {
+        soon(task).await.unwrap()
+    }
+    /// Until `count` requests wait for a fetch of expired keys.
+    async fn waiting(auth: &Authenticator, count: usize) {
+        soon(async {
+            while MAX_REFRESH_WAITERS - auth.waiters.available_permits() < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn requests_wait_for_the_refresh_of_expired_keys() {
@@ -483,45 +528,84 @@ mod refresh_tests {
         let auth = issuer.authenticator();
         let good = issuer.token("good");
         issuer.gate.add_permits(1);
-        auth.authenticate(&good).await.unwrap();
+        soon(auth.authenticate(&good)).await.unwrap();
         assert_eq!(issuer.requests(), 1);
 
         // While current keys are trusted, a fetch for an unknown key ID holds
-        // no one with a known key.
+        // no one: neither a known key nor another unknown one.
         age(&auth, JWKS_REFRESH_INTERVAL).await;
-        let unknown = tokio::spawn({
-            let (auth, token) = (auth.clone(), issuer.token("unknown"));
-            async move { auth.authenticate(&token).await }
-        });
+        let unknown = spawn(&auth, &issuer.token("unknown"));
         issuer.received(2).await;
-        auth.authenticate(&good).await.unwrap();
+        soon(auth.authenticate(&good)).await.unwrap();
+        assert_eq!(
+            soon(auth.authenticate(&issuer.token("other"))).await.err(),
+            Some(Unauthorized)
+        );
         issuer.gate.add_permits(1);
-        assert_eq!(unknown.await.unwrap().err(), Some(Unauthorized));
+        assert_eq!(joined(unknown).await.err(), Some(Unauthorized));
 
         // With expired keys, the requests that arrive during the fetch wait
         // for it and share it.
         age(&auth, JWKS_VALIDITY).await;
-        let first = tokio::spawn({
-            let (auth, token) = (auth.clone(), good.clone());
-            async move { auth.authenticate(&token).await }
-        });
+        let first = spawn(&auth, &good);
         issuer.received(3).await;
-        let waiting: Vec<_> = (0..3)
-            .map(|_| {
-                let (auth, token) = (auth.clone(), good.clone());
-                tokio::spawn(async move { auth.authenticate(&token).await })
-            })
-            .collect();
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        let waiters: Vec<_> = (0..3).map(|_| spawn(&auth, &good)).collect();
+        waiting(&auth, 4).await;
         issuer.gate.add_permits(1);
-        first.await.unwrap().unwrap();
-        for waiter in waiting {
-            waiter.await.unwrap().unwrap();
+        joined(first).await.unwrap();
+        for waiter in waiters {
+            joined(waiter).await.unwrap();
         }
         assert_eq!(issuer.requests(), 3, "one fetch for all of them");
-        assert!(auth.ready().await);
+        assert!(soon(auth.ready()).await);
+    }
+
+    #[tokio::test]
+    async fn requests_beyond_the_waiters_are_answered_at_once() {
+        let issuer = Issuer::start().await;
+        let auth = issuer.authenticator();
+        let good = issuer.token("good");
+        issuer.gate.add_permits(1);
+        soon(auth.authenticate(&good)).await.unwrap();
+
+        age(&auth, JWKS_VALIDITY).await;
+        let waiters: Vec<_> = (0..MAX_REFRESH_WAITERS)
+            .map(|_| spawn(&auth, &good))
+            .collect();
+        issuer.received(2).await;
+        waiting(&auth, MAX_REFRESH_WAITERS).await;
+        assert_eq!(
+            soon(auth.authenticate(&good)).await.err(),
+            Some(AuthorizationUnavailable)
+        );
+        assert!(!soon(auth.ready()).await);
+        issuer.gate.add_permits(1);
+        for waiter in waiters {
+            joined(waiter).await.unwrap();
+        }
+        assert_eq!(issuer.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_stops_waiting_leaves_the_fetch_to_the_others() {
+        let issuer = Issuer::start().await;
+        let auth = issuer.authenticator();
+        let good = issuer.token("good");
+        issuer.gate.add_permits(1);
+        soon(auth.authenticate(&good)).await.unwrap();
+
+        age(&auth, JWKS_VALIDITY).await;
+        let first = spawn(&auth, &good);
+        issuer.received(2).await;
+        let waiter = spawn(&auth, &good);
+        waiting(&auth, 2).await;
+        // The request that started the fetch ends, as at its deadline.
+        first.abort();
+        assert!(soon(first).await.err().is_some_and(|e| e.is_cancelled()));
+        issuer.gate.add_permits(1);
+        joined(waiter).await.unwrap();
+        soon(auth.authenticate(&good)).await.unwrap();
+        assert_eq!(issuer.requests(), 2);
     }
 
     #[tokio::test]
@@ -530,30 +614,24 @@ mod refresh_tests {
         let auth = issuer.authenticator();
         let good = issuer.token("good");
         issuer.gate.add_permits(1);
-        auth.authenticate(&good).await.unwrap();
+        soon(auth.authenticate(&good)).await.unwrap();
 
         age(&auth, JWKS_VALIDITY).await;
         *issuer.answer.lock().unwrap() = (503, serde_json::json!({}));
-        let first = tokio::spawn({
-            let (auth, token) = (auth.clone(), good.clone());
-            async move { auth.authenticate(&token).await }
-        });
+        let first = spawn(&auth, &good);
         issuer.received(2).await;
-        let waiter = tokio::spawn({
-            let (auth, token) = (auth.clone(), good.clone());
-            async move { auth.authenticate(&token).await }
-        });
+        let waiter = spawn(&auth, &good);
         issuer.gate.add_permits(1);
-        assert_eq!(first.await.unwrap().err(), Some(AuthorizationUnavailable));
-        assert_eq!(waiter.await.unwrap().err(), Some(AuthorizationUnavailable));
+        assert_eq!(joined(first).await.err(), Some(AuthorizationUnavailable));
+        assert_eq!(joined(waiter).await.err(), Some(AuthorizationUnavailable));
         // No further fetch within the refresh interval, and readiness agrees.
         *issuer.answer.lock().unwrap() = (200, issuer.jwks.clone());
         issuer.gate.add_permits(1);
         assert_eq!(
-            auth.authenticate(&good).await.err(),
+            soon(auth.authenticate(&good)).await.err(),
             Some(AuthorizationUnavailable)
         );
-        assert!(!auth.ready().await);
+        assert!(!soon(auth.ready()).await);
         assert_eq!(issuer.requests(), 2);
     }
 }

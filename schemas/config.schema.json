@@ -848,6 +848,7 @@
           "format": "uint32",
           "minimum": 1,
           "description": "A subject with more reader tokens gets `authorization_unavailable`.",
+          "maximum": 8192,
           "default": 5000
         },
         "stdio_user": {
