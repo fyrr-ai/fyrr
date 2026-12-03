@@ -868,8 +868,8 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
     flood_reader.stop().await;
 
-    // Expired trust forces a slow refresh; concurrent requests fail closed
-    // immediately without doing authorization or tool work.
+    // Expired trust forces a slow refresh; concurrent requests wait for it
+    // within their deadline and do no authorization or tool work.
     let mut auth_reader = Reader::start(&config, &root, &issuer, 1000, 1000).await;
     // A read that the reader before this one was stopped in ends without an answer.
     let started = std::time::Instant::now();
@@ -911,7 +911,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
             json!({"name":"search","arguments":{"query":"fixture query","deadline_ms":100}}),
         )
         .await;
-    assert_eq!(short.status(), 503);
+    assert_eq!(short.status(), 408);
     assert!(started.elapsed() < Duration::from_millis(1100));
     assert_eq!(
         heads.load(Ordering::SeqCst),
@@ -1083,6 +1083,40 @@ fn publish_directory(commit: &Path, root: &Path, snapshot: &mut DirectorySnapsho
         .output()
         .unwrap();
     assert!(pull.status.success(), "{}", report(&pull));
+}
+#[tokio::test]
+#[ignore = "real HTTP MCP executable, pinned JWKS and local storage; scripts/ci"]
+async fn identity_http_subject_in_more_groups_than_the_default_token_limit_on_storage() {
+    let (_, issuer_root) = setup();
+    let issuer = Issuer::new(&issuer_root).await;
+    let (worker, commit, root, mut snapshot) = fixture(&issuer).await;
+    for path in [&worker, &commit] {
+        let text = std::fs::read_to_string(path).unwrap().replacen(
+            "[identity]\n",
+            "[identity]\nmax_tokens_per_user = 6000\n",
+            1,
+        );
+        std::fs::write(path, text).unwrap();
+    }
+    let config = fyrr_core::config::load(&commit).unwrap().config;
+    let member = snapshot.users[0].key.clone();
+    snapshot.groups.extend((0..5001).map(|i| DirectoryGroup {
+        token: principal_hash(&config, "tok", &format!("grp:many-{i}")),
+        members: vec![member.clone()],
+    }));
+    publish_directory(&commit, &root, &mut snapshot);
+    let reader = Reader::start(&worker, &root, &issuer, 1000, 1000).await;
+    let token = issuer.token("subject-0", json!({}), json!({}));
+    let result = reader
+        .call(&token, 1, "search", json!({"query":"fixture query"}))
+        .await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert!(
+        !result["structuredContent"]["hits"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 #[tokio::test]
 #[ignore = "real HTTP MCP executable, pinned JWKS and local storage; scripts/ci"]

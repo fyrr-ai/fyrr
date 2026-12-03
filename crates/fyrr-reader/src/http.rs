@@ -38,7 +38,6 @@ const MAX_CONTROLS_IN_FLIGHT: usize = 8;
 const MAX_CONTROL_KEYS: usize = 1024;
 const MAX_CONTROL_REQUESTS_PER_MINUTE: u32 = 30;
 const MAX_CONTROL_ATTEMPTS_PER_SECOND: u32 = 32;
-const MAX_KEYS_PER_SUBJECT: usize = 5001;
 const MAX_TRACKED_RATE_KEYS: usize = 32768;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const CONTROL_ATTEMPT_WINDOW: Duration = Duration::from_secs(1);
@@ -999,9 +998,9 @@ async fn authenticate_mcp(
             .into_iter()
             .map(|g| (format!("group:{g}"), h.group_requests_per_minute)),
     );
-    if keys.len() > MAX_KEYS_PER_SUBJECT
-        || limits.len() + keys.iter().filter(|(k, _)| !limits.contains_key(k)).count()
-            > MAX_TRACKED_RATE_KEYS
+    // Admission bounds the keys of a subject by `identity.max_tokens_per_user`.
+    if limits.len() + keys.iter().filter(|(k, _)| !limits.contains_key(k)).count()
+        > MAX_TRACKED_RATE_KEYS
     {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,

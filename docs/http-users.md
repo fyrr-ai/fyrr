@@ -311,4 +311,6 @@ keys are in [identity](identity.md) and
 A signing key withdrawn by the identity provider remains trusted for up to
 5 minutes after the last successful JWKS fetch. Stale keys fail closed
 when refresh fails. Unknown key IDs trigger at most one refresh attempt per
-5 seconds; an in-flight refresh does not block current keys.
+5 seconds; an in-flight refresh does not block current keys. Once the keys
+are older than 5 minutes, requests wait for the refresh in flight, within
+their deadline, and share its result.
