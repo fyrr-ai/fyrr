@@ -13,13 +13,14 @@ def test_jira_static_browse_and_secured_comment_intersections(jira, jira_index):
     jira.levels[1][20] = [{"type": "group", "value": "g2"}]
     jira.issue(101, security={"id": "20"})
     jira.comment(101, 201, "Restricted.", visibility={"type": "group", "identifier": "g1"})
+    # Members reads the audiences of published bindings: content comes first.
+    content = [r for b in jira_index.run() for r in jira_index.apply(b)]
     permissions = list(jira_index.run("permissions"))
     grants = [d for b in permissions for d in b.documents]
     assert len(grants) == 1 and not grants[0].containers
     members = list(jira_index.run("members"))
     groups = {g.id: set(g.members) for b in members for g in b.groups}
     assert any(v == {"usr:atlassian.net:" + jira.cloud + ":U001"} for v in groups.values())
-    content = [r for b in jira_index.run() for r in rows_to_json(b.changes)]
     restricted = next(s for s in content[0]["sections"] if s["text"].endswith("\nRestricted."))
     assert not content[0]["readers"]
     assert len(restricted["readers"]) == 1 and restricted["readers"][0].startswith("grp:")
@@ -71,9 +72,9 @@ def test_jira_dynamic_only_browse_gets_fields_but_never_restricted_usr(jira, jir
     jira.schemes[1] = [{"permission": "BROWSE_PROJECTS", "holder": {"type": "reporter"}}]
     jira.issue(101)
     jira.comment(101, 201, "Restricted.", visibility={"type": "role", "identifier": "10"})
+    content = [r for b in jira_index.run() for r in jira_index.apply(b)]
     records, _ = readers(jira_index)
     assert allowed(next(iter(records.values())), tokens(jira_index), jira.cloud, "U001")
-    content = [r for b in jira_index.run() for r in rows_to_json(b.changes)]
     own = content[0]["sections"][-1]["readers"]
     assert len(own) == 1 and own[0].startswith("grp:")
     assert tokens(jira_index)[own[0][4:]] == set()
@@ -208,7 +209,8 @@ def test_jira_unknown_security_and_comment_visibility_are_denied(jira, jira_inde
 
 def test_jira_failed_secured_enumeration_yields_no_permission_heartbeat(jira, jira_index):
     jira_index.mode = "sync"
-    jira.levels[1][20] = [{"type": "group", "value": "g1"}]
+    # A dynamic holder: a membership change searches the level's issues again.
+    jira.levels[1][20] = [{"type": "group", "value": "g1"}, {"type": "reporter"}]
     for identity in range(101, 105):
         jira.issue(identity, security={"id": "20"})
     jira_index.sync()
@@ -244,7 +246,7 @@ def test_jira_member_envelope_is_checked_before_first_yield(jira, jira_index):
         next(jira_index.run("members"))
 
 
-@pytest.mark.parametrize("kind", ["permissions", "members"])
+@pytest.mark.parametrize("kind", ["permissions"])
 @pytest.mark.parametrize("existing_target", [False, True])
 def test_jira_changed_comment_visibility_cannot_refresh_stale_content(
     jira, jira_index, kind, existing_target
@@ -294,3 +296,92 @@ def test_jira_custom_field_holder_replacement_revisits_erased_dynamic_bindings(j
     latest, _ = readers(jira_index, cursor)
     assert set(latest) == set(original)
     assert all(not any(t.startswith("usr:") for t in d.readers) for d in latest.values())
+
+
+DYNAMIC_HOLDERS = {
+    "reporter": ({"type": "reporter"}, lambda jira: {"reporter": jira.users["U004"]}),
+    "assignee": ({"type": "assignee"}, lambda jira: {"assignee": jira.users["U004"]}),
+    "userCF": (
+        {"type": "userCF", "value": "customfield_10060"},
+        lambda jira: {"customfield_10060": {"accountId": "U004"}},
+    ),
+    "groupCF": (
+        {"type": "groupCF", "value": "customfield_10061"},
+        lambda jira: {"customfield_10061": {"groupId": "g3"}},
+    ),
+}
+
+
+def _secured_world(jira, holder, place):
+    """Twenty issues at level 20; issue 110 names U004 in a dynamic holder,
+    in the Browse rule or in the level. U004 reads 110 through that holder
+    and through one static group, the one a membership change empties."""
+    for name in ("U002", "U003", "U004"):
+        jira.user(name)
+    jira.group("g3", ["U004"])
+    rule = [{"type": "group", "value": "g1"}]
+    level = [{"type": "group", "value": "g2"}]
+    if place == "browse":
+        jira.group("g1", ["U001", "U002", "U003"])
+        jira.group("g2", ["U001", "U004"])
+        rule.append(holder)
+    else:
+        jira.group("g1", ["U001", "U004"])
+        jira.group("g2", ["U001"])
+        level.append(holder)
+    jira.schemes[1] = [{"permission": "BROWSE_PROJECTS", "holder": h} for h in rule]
+    jira.levels[1][20] = level
+    return "g2" if place == "browse" else "g1"
+
+
+@pytest.mark.parametrize("place", ["browse", "level"])
+@pytest.mark.parametrize("kind", sorted(DYNAMIC_HOLDERS))
+def test_jira_a_membership_change_revokes_a_dynamic_reader_in_the_same_pass(
+    jira, jira_index, kind, place
+):
+    """The issue is neither in the window nor in the rotation: only the
+    search of its level after the membership change reads it again."""
+    jira_index.mode = "sync"
+    holder, fields = DYNAMIC_HOLDERS[kind]
+    emptied = _secured_world(jira, holder, place)
+    for identity in range(101, 121):
+        extra = fields(jira) if identity == 110 else {}
+        jira.issue(identity, security={"id": "20"}, **extra)
+    root = "jira:" + jira.cloud + ":issue:110"
+    reader = "usr:atlassian.net:" + jira.cloud + ":U004"
+    jira.clock += 1000
+    jira_index.sync()
+    first, cursor = readers(jira_index)
+    assert reader in first[root].readers
+    jira.clock += 1000
+    jira.groups[emptied]["members"] = ["U001"]
+    latest, _ = readers(jira_index, cursor)
+    assert root in latest and reader not in latest[root].readers
+    recomputed, _ = readers(jira_index)
+    assert latest[root].readers == recomputed[root].readers
+
+
+def test_jira_a_membership_change_without_a_dynamic_holder_reads_no_issue_again(jira, jira_index):
+    """Static holders only: an issue's readers are policy groups, which the
+    members read rewrites; the permissions read searches no level."""
+    jira_index.mode = "sync"
+    for name in ("U002", "U004"):
+        jira.user(name)
+    jira.group("g1", ["U001", "U004"])
+    jira.group("g2", ["U001", "U004"])
+    jira.levels[1][20] = [{"type": "group", "value": "g2"}]
+    for identity in range(101, 121):
+        jira.issue(identity, security={"id": "20"})
+    jira.clock += 1000
+    jira_index.sync()
+    _, cursor = readers(jira_index)
+    jira.clock += 1000
+    jira.groups["g2"]["members"] = ["U001"]
+    del jira.requests[:]
+    latest, _ = readers(jira_index, cursor)
+    assert not any(b and "level = 20" in b.get("jql", "") for _, _, b in jira.requests)
+    recomputed, _ = readers(jira_index)
+    assert {r: d.readers for r, d in latest.items()} == {r: recomputed[r].readers for r in latest}
+    groups = tokens(jira_index)
+    level = next(g for g in groups if g.endswith(":policy:1:20:none"))
+    assert groups[level] == {"usr:atlassian.net:" + jira.cloud + ":U001"}

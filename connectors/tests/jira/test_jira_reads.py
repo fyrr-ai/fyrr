@@ -1,7 +1,7 @@
 """One read per project, catalog and unchanged issue: the requests a run
 makes, and the readers it hands over, which match the reference in
-`golden/readers.json` (written by the connector before these reads were
-shared)."""
+`golden/readers.json` (written by the connector of #799, before the reads
+of #762's last items were cut)."""
 
 import json
 import os
@@ -68,10 +68,19 @@ def _run(jira, jira_index, kind):
 def test_jira_readers_match_the_reference(jira, jira_index):
     jira_index.mode = "sync"
     _workspace(jira, issues=30)
+    # The issues predate the window of the next pass, as on a real tenant.
+    jira.clock += 1000
     content, _ = _run(jira, jira_index, "content")
+    for batch in content:
+        jira_index.apply(batch)
     permissions, _ = _run(jira, jira_index, "permissions")
     members, _ = _run(jira, jira_index, "members")
     listing, _ = _run(jira, jira_index, "reconcile")
+    # A member leaves the level's group; the next permissions and members reads.
+    jira.clock += 1000
+    jira.group("g2", ["U001"])
+    changed = list(jira_index.run("permissions", permissions[-1].cursor))
+    regrouped = list(jira_index.run("members"))
     found = {
         "content": sorted(
             [
@@ -96,6 +105,14 @@ def test_jira_readers_match_the_reference(jira, jira_index):
         "groups": sorted([g.id, sorted(g.members)] for batch in members for g in batch.groups),
         "users": sorted([u.id, u.active] for batch in members for u in batch.users),
         "listed": sorted(root for batch in listing for root in batch.root_ids),
+        "changed_documents": sorted(
+            [d.root_id, d.permission_revision, list(d.readers), list(d.containers)]
+            for batch in changed
+            for d in batch.documents
+        ),
+        "changed_groups": sorted(
+            [g.id, sorted(g.members)] for batch in regrouped for g in batch.groups
+        ),
     }
     if os.environ.get("FYRR_UPDATE_GOLDEN"):
         GOLDEN.write_text(json.dumps(found, indent=1) + "\n")
@@ -106,21 +123,29 @@ def test_jira_a_run_reads_each_project_and_catalog_once(jira, jira_index):
     """100 issues. Each project, application-role list, group name and role
     catalog is read once and once more before anything is handed over:
     content reads it again before its batch and before its final cursor. A
-    snapshot read is a page and its recheck. The listing's second pass reads
-    no unchanged issue: one search reconciled for their IDs stands in."""
+    catalog that fits one page is read once; each comment list here does.
+    Members reads the audiences of the projects and published bindings, and
+    no issue. The listing's second pass reads no unchanged issue: one search
+    reconciled for their IDs stands in."""
     jira_index.mode = "sync"
     _workspace(jira)
-    _, content = _run(jira, jira_index, "content")
-    assert content["/project/N"] == 3
-    assert content["/project/N/role"] == 3
-    assert content["/group/bulk"] == 6
-    assert content["/applicationrole"] == 3
-    for kind in ("permissions", "members"):
-        _, counts = _run(jira, jira_index, kind)
-        assert counts["/project/N"] == 2
-        assert counts["/applicationrole"] == 2
-        assert counts["/project/N/role"] == 2
-        assert counts["/group/bulk"] == 4
+    content, counts = _run(jira, jira_index, "content")
+    assert counts["/project/N"] == 3
+    assert counts["/project/N/role"] == 3
+    assert counts["/group/bulk"] == 3
+    assert counts["/applicationrole"] == 3
+    assert counts["/issue/N/comment"] == 100
+    for batch in content:
+        jira_index.apply(batch)
+    _, counts = _run(jira, jira_index, "permissions")
+    assert counts["/project/N"] == 2
+    assert counts["/applicationrole"] == 2
+    assert counts["/project/N/role"] == 2
+    assert counts["/group/bulk"] == 2
+    _, counts = _run(jira, jira_index, "members")
+    assert counts["/project/N"] == 2
+    assert counts["/applicationrole"] == 2
+    assert not counts["/issue/N"] and not counts["/project/N/role"]
     _, listing = _run(jira, jira_index, "reconcile")
     assert listing["/issue/N"] == 100
     assert listing["/project/N"] == 3
@@ -168,9 +193,9 @@ def test_jira_a_group_name_that_moves_during_a_run_hands_over_nothing(jira, jira
     asked = []
 
     def resolved(method, path, params, body):
-        # The first resolution is a page and its recheck; the name moves after it.
+        # The first resolution is one page; the name moves after it.
         asked.extend([path] if path == "/group/bulk" else [])
-        return len(asked) == 2
+        return len(asked) == 1
 
     jira.after(resolved, rename)
     with pytest.raises(ValueError, match="jira_policy_catalog_changed"):
@@ -408,3 +433,84 @@ def test_jira_content_refuses_a_browse_role_permissions_refuse(jira, jira_index,
     for kind in ("content", "permissions"):
         with pytest.raises(ValueError, match=refusal):
             next(jira_index.run(kind))
+
+
+def test_jira_a_comment_list_that_fits_one_page_is_read_once(jira, jira_index):
+    """A catalog that states its total and fits one page has no boundary to
+    move. One that spans pages is still read again from its first page."""
+    jira.issue(101)
+    jira.issue(102)
+    jira.comment(101, 201, "One.")
+    for number in range(3):
+        jira.comment(102, 301 + number, f"Comment {number}.")
+    jira_index.sync()
+    reads = Counter(path for _, path, _ in jira.requests if path.endswith("/comment"))
+    # Two canonical reads of each issue; three pages for 102's three comments.
+    assert reads == {"/issue/101/comment": 1, "/issue/102/comment": 3}
+
+
+def _passes(jira_index, kind, cursor):
+    """One pass of `kind` from `cursor`, applied; its last cursor."""
+    batches = list(jira_index.run(kind, cursor))
+    if kind == "content":
+        for batch in batches:
+            jira_index.apply(batch)
+    return batches, batches[-1].cursor
+
+
+@pytest.mark.parametrize(("mode", "kind"), [("fixed", "content"), ("sync", "permissions")])
+def test_jira_the_rescan_leaves_known_unchanged_issues_to_the_rotation(
+    jira, jira_index, mode, kind
+):
+    """Passes run every few minutes; the one 12 hours after the last rescan
+    rescans. It reads an issue the index does not know and one edited since,
+    and of the known unchanged issues only the one its rotation reads."""
+    jira_index.mode = mode
+    for identity in range(101, 121):
+        jira.issue(identity)
+    jira.clock += 1000
+    jira_index.sync()
+    _, cursor = _passes(jira_index, kind, None if kind == "permissions" else jira_index.cursor)
+    jira.clock += 43_000
+    _, cursor = _passes(jira_index, kind, cursor)
+    jira.clock += 300
+    missed = "jira:" + jira.cloud + ":issue:115"
+    jira_index.revisions.pop(missed)
+    jira.edit(118, summary="Edited.")
+    del jira.requests[:]
+    batches, _ = _passes(jira_index, kind, cursor)
+    read = {int(p.split("/")[2]) for _, p, _ in jira.requests if re.fullmatch(r"/issue/\d+", p)}
+    assert {115, 118} <= read
+    assert len(read - {115, 118}) <= 1, "the rotation reads one known issue"
+    if kind == "content":
+        handed = {row["root_id"] for b in batches for row in rows_to_json(b.changes)}
+        assert missed in handed
+
+
+def test_jira_members_reads_no_issue(jira, jira_index):
+    jira_index.mode = "sync"
+    _workspace(jira, issues=10)
+    for batch in jira_index.run():
+        jira_index.apply(batch)
+    _, counts = _run(jira, jira_index, "members")
+    assert not counts["/issue/N"] and not counts["/search/jql"]
+
+
+def test_jira_a_comment_target_no_published_issue_carries_gets_members_next_run(jira, jira_index):
+    """Members reads the audiences of the projects and the published
+    bindings. A target that only an unpublished comment restriction names has
+    no members until content publishes it and members runs again."""
+    jira_index.mode = "sync"
+    jira.group("g2", ["U001"])
+    jira.issue(101)
+    jira_index.sync()
+    jira.comment(101, 201, "By group.", visibility={"type": "group", "identifier": "g2"})
+
+    def targets():
+        return {g.id for b in jira_index.run("members") for g in b.groups if g.id.count(":") == 5}
+
+    before = targets()
+    assert not any(not g.endswith(":none") for g in before)
+    jira_index.sync()
+    after = targets()
+    assert any(not g.endswith(":none") for g in after)

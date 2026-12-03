@@ -121,6 +121,8 @@ class Client:
     def snapshot(self, path, key, *, params=None, order=None):
         # Jira supplies offset-only catalogs. Read a complete ephemeral snapshot,
         # recheck its first boundary/total, and retry exactly once on movement.
+        # A catalog that states its total and fits one page is one answer: no
+        # page boundary can move, so it is not read again.
         arguments = {**(params or {}), "maxResults": 100}
         if order:
             arguments["orderBy"] = order
@@ -167,6 +169,8 @@ class Client:
                 offset += len(entries)
             else:
                 raise ApiError("page_limit")
+            if offset == 0 and first is not None and first[0] == len(values):
+                return values
             again = self.call(path, params={**arguments, "startAt": 0})
             start = (
                 again

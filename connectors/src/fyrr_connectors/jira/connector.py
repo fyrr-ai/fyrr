@@ -36,6 +36,11 @@ from .projects import Project, lead
 RECONCILE_IDS = 50
 
 
+def _dynamic(holders):
+    """Whether `holders` grant per issue: a reporter, assignee or picker field."""
+    return any(holder.get("type") in DYNAMIC for holder in holders)
+
+
 def _mark(hint):
     """What a search answer says of an issue that its binding depends on."""
     fields = hint["fields"]
@@ -303,6 +308,8 @@ class Jira(Connector[Settings, Scope]):
         full = not self.state.full or upper - self.state.full >= 43200
         lower = 0 if full else self.state.updated
         candidates = self._candidates(lower, upper)
+        if full:
+            candidates = self._rescanned(candidates)
         for identity in rotated:
             candidates.setdefault(identity, None)
         observed = {}
@@ -361,6 +368,8 @@ class Jira(Connector[Settings, Scope]):
                     self._confirm()
                     yield ContentBatch(changes=batcher.take()[1], cursor=durable)
             catchup = self._candidates(lower, self.client.now)
+            if full:
+                catchup = self._rescanned(catchup)
             candidates = {
                 identity: item
                 for identity, item in catchup.items()
@@ -489,7 +498,22 @@ class Jira(Connector[Settings, Scope]):
                 targets.append((comment.id, *target))
         return tuple(targets), dynamic, tuple(sorted(groups))
 
-    def _access(self, cursor):
+    def _rescanned(self, candidates):
+        """What a rescan reads: a known issue whose hint predates the window
+        of the last pass is left to the rotation, which reads every known
+        issue within 12 hours."""
+        if not self.state.updated:
+            return candidates
+        window = self.state.updated - 120
+        return {
+            identity: hint
+            for identity, hint in candidates.items()
+            if identity not in self.ids or stamp(hint["fields"]["updated"]) >= window
+        }
+
+    def _warm(self, cursor):
+        """The policy graph with the audiences of every project and every
+        published binding, and those bindings and projects."""
         self._open(cursor)
         graph = self._graph()
         descriptors = {
@@ -517,11 +541,17 @@ class Jira(Connector[Settings, Scope]):
             graph.audience(binding.project, binding.level)
             for target in binding.targets:
                 graph.audience(binding.project, binding.level, target)
+        return graph, descriptors, projects
+
+    def _access(self, cursor):
+        graph, descriptors, projects = self._warm(cursor)
         before_hash = graph.membership_hash()
         holder_types = graph.holder_type_hash()
         upper = self.client.now
         lower = 0 if not self.state.full or upper - self.state.full >= 43200 else self.state.updated
         candidates = self._candidates(lower, upper)
+        if lower == 0:
+            candidates = self._rescanned(candidates)
         rotated, marker, complete = rotation(
             self.ids, self.state.marker, upper - self.state.step if self.state.step else 900
         )
@@ -540,6 +570,13 @@ class Jira(Connector[Settings, Scope]):
                     if b and b.project == project and b.level is not None
                 }
                 for level in levels:
+                    # Without a dynamic holder in the Browse rule or the level,
+                    # an issue's readers are policy groups only: the members
+                    # read carries the change, and no issue reads differently.
+                    if not _dynamic(graph.rules[project]) and not _dynamic(
+                        graph.levels[project].get(level, [])
+                    ):
+                        continue
                     candidates.update(
                         self._candidates(extra=f"project = {project} AND level = {level}")
                     )
@@ -634,6 +671,8 @@ class Jira(Connector[Settings, Scope]):
                         stamp(hint["fields"]["updated"])
                         observed[identity] = hint["fields"]["updated"]
             catchup = self._candidates(lower, self.client.now)
+            if lower == 0:
+                catchup = self._rescanned(catchup)
             late = {
                 identity: item
                 for identity, item in catchup.items()
@@ -708,7 +747,12 @@ class Jira(Connector[Settings, Scope]):
     def members(self, cursor):
         if self.context.permissions == "fixed":
             return
-        _, _, groups, users = self._access(cursor)
+        # The audiences of every project and published binding. A comment
+        # target no published issue carries yet gets its members next run.
+        graph, _, _ = self._warm(cursor)
+        if not self._projects_held():
+            raise ValueError("jira_project_changed_during_read")
+        groups, users = graph.finish(), graph.directory.users(self.settings)
         snapshot = digest(
             [self.state.encode(), [g.__dict__ for g in groups], [u.__dict__ for u in users]]
         )

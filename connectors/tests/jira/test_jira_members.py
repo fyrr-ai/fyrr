@@ -60,7 +60,12 @@ def test_jira_incomplete_acl_reads_yield_nothing(jira, jira_index, path):
     jira.user("U002")
     jira.user("U003")
     jira.group("g1", ["U001", "U002", "U003"])
-    jira.levels[1][20] = [{"type": "group", "value": "g1"}]
+    # Three holders: the level catalog takes two pages, as the others do.
+    jira.levels[1][20] = [
+        {"type": "group", "value": "g1"},
+        {"type": "user", "value": "U002"},
+        {"type": "user", "value": "U003"},
+    ]
     jira.issue(101, security={"id": "20"})
     if path in ("/users/search", "/group/member", "/issuesecurityschemes/level/member"):
         jira.after(lambda m, p, a, b: p == path, lambda: jira.fail(path, 503, times=6))
@@ -172,6 +177,8 @@ def test_jira_member_snapshot_is_cut_at_the_negotiated_frame_size(
     jira.levels[1][20] = [{"type": "group", "value": "gA"}]
     jira.issue(101, security={"id": "20"})
     jira.issue(102)
+    # Members reads the audiences of published bindings.
+    jira_index.sync()
 
     def snapshot():
         return {

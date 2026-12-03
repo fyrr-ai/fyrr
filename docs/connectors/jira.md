@@ -112,9 +112,14 @@ key changes, project renames and moves keep their identity.
 - Title, author, project, status and timestamps come from issue fields,
   never from hidden comments. Unknown dates stay null.
 - Issues are discovered through the enhanced search API ordered by ID
-  with a two-minute `updated` overlap and a full rescan every 12 hours; comment edits and deletions that do not touch
-  the parent are caught by a rotation over published issues targeting 12
-  hours. A project that leaves the scope, is archived or deleted loses its
+  with a two-minute `updated` overlap; comment edits and deletions that do
+  not touch the parent are caught by a rotation over published issues
+  targeting 12 hours. Every 12 hours a rescan searches the whole scope for
+  issues the windowed searches missed: it reads an issue fyrr does not hold
+  and one updated since the last pass, and leaves a known issue updated
+  before it to the rotation. A rescan cut short by `--timeout` runs again
+  from the start on the next pass; the issues it already handed over are
+  known by then, so only what is still missing is read. A project that leaves the scope, is archived or deleted loses its
   grants and its documents at the next complete listing.
 - A listing reads every issue its search finds, then searches again. An
   issue whose `updated` time, project and security level did not move is
@@ -143,6 +148,16 @@ comment names and each project's role catalog once. Before it hands anything
 over it reads each of them again: one that moved fails the run
 (`jira_project_changed_during_read`, `jira_policy_catalog_changed`), and the
 next run reads them afresh.
+
+A permissions read re-reads the issues that changed, the rotation's share
+and, after a membership change, the issues of each security level whose
+level or Browse rule has a reporter, assignee or picker holder: only their
+own readers depend on group and role members. An issue whose holders are
+all static is read by policy groups alone, which the members read rewrites.
+The members read builds the policy groups of each project and of every
+published issue's binding and reads no issue; a comment restriction that no
+published issue carries yet gets its group on the members read after the
+content sync that publishes it.
 
 Under `sync` the audience of an issue is the intersection of three layers:
 the project's static Browse holders, the issue's security level and each
@@ -181,7 +196,8 @@ directory call is made.
   audit-log dependency.
 - Bounded JQL (8 KiB), IDs, lists, document depth and response sizes.
   Offset-paged catalogs (comments, users, members) are read as one checked
-  snapshot and reread once on movement; instability fails the pass.
+  snapshot and reread once on movement; instability fails the pass. A
+  catalog that states its total and fits one page is read once.
 - Policy groups per project are bounded by levels and visibility targets in
   use; a subject exceeding `identity.max_tokens_per_user` is refused by the
   reader, not truncated.
