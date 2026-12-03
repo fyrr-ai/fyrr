@@ -268,6 +268,49 @@ or e-mail addresses, and scope them to the tenant
   directory snapshot.
 - Public, link-only, anonymous or unknown holders grant nobody.
 
+## Consistent reads
+
+A source can change while a run reads it. A listing paged by offset shifts
+when an entry is added or removed between two pages, so one read can keep an
+entry that is gone and miss one that is there; a fact read once and reused
+(an ancestor, a role catalog, a group's ID for a name) can change before the
+batch built from it is handed over. The SDK (`fyrr-connectors>=0.1.4`) has one
+helper for each:
+
+```python
+from fyrr_connectors import ConfirmedFacts, consistent_read
+
+# Reads every page, then again, until two consecutive reads agree; else
+# ValueError("example_members_unstable") and nothing of the run is handed over.
+members = consistent_read(lambda: read_all_member_pages(repo), attempts=4,
+                          error="example_members_unstable")
+
+facts = ConfirmedFacts(error="example_catalog_changed")
+roles = facts.get(("roles", project), lambda: read_role_catalog(project))
+...
+facts.confirm()          # reads each stored fact again; any difference raises
+yield batch
+```
+
+A provider must use them:
+
+- `consistent_read` for every listing of access read over more than one page
+  (collaborators, members, ACL entries), unless the source offers one
+  consistent snapshot. Compare what decides readers, with `compare=`, so a
+  counter or an order that does not affect them is not a change.
+- `ConfirmedFacts` for every fact it reads once and reuses when the fact
+  decides who reads a document: ancestors, catalogs, group or role
+  resolutions. Call `confirm()` right before each batch built from the facts
+  is handed over, and before a final cursor that moves past documents skipped
+  on them.
+
+Either raises `ValueError` with the code the provider names; a failed run
+keeps its cursor, so the next run reads afresh. `held()` answers the same
+question without raising, for a pass that can simply run again. The GitHub
+provider reads its collaborator lists with `consistent_read`; the Jira
+provider keeps its projects and its group, role and application-role
+catalogs in `ConfirmedFacts`.
+
 ## Cursors
 
 Cursors are opaque strings of at most 16 KiB. Put only positions in them

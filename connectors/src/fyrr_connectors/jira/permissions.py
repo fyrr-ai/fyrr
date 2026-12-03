@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from .._http import MAX_ENTRIES
 from ..connector import SourceGroup
+from ..consistency import ConfirmedFacts
 from .client import Client, number
 from .config import Settings
 from .members import Directory, account_id, user_id
@@ -61,7 +62,9 @@ class PolicyGraph:
     associations: dict = field(default_factory=dict)
     audiences: dict = field(default_factory=dict)
     #: Catalog answers read once per run; `confirm` reads each again.
-    lookups: dict = field(default_factory=dict)
+    lookups: ConfirmedFacts = field(
+        default_factory=lambda: ConfirmedFacts(error="jira_policy_catalog_changed")
+    )
     edges: int = 0
 
     def _read(self, key):
@@ -73,16 +76,12 @@ class PolicyGraph:
         return self.client.call(f"/project/{arguments[0]}/role")
 
     def _lookup(self, *key):
-        if key not in self.lookups:
-            self.lookups[key] = self._read(key)
-        return self.lookups[key]
+        return self.lookups.get(key, lambda: self._read(key))
 
     def confirm(self):
         """Read each catalog answer the run reused again: one that moved
         since fails the run, so nothing built on the old answer is handed over."""
-        for key, value in self.lookups.items():
-            if self._read(key) != value:
-                raise ValueError("jira_policy_catalog_changed")
+        self.lookups.confirm()
 
     def group(self, identity):
         identity = account_id(identity)

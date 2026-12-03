@@ -485,6 +485,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- The connector SDK (0.1.4) offers `consistent_read`, which reads a paged listing until two
+  consecutive reads agree, and `ConfirmedFacts`, which reads the facts a run reused again
+  right before a batch is handed over. The GitHub connector reads its collaborator lists
+  with `consistent_read` and the Jira connector keeps its per-run projects and catalogs in
+  `ConfirmedFacts`, both with the reads and requests they made before.
+  `docs/connectors/authoring.md` says when a provider must use them
+  ([#803](https://github.com/fyrr-ai/fyrr/issues/803)).
+
 - The connector SDK packs content batches with `ContentBatcher`: it builds and checks
   each change once, joins the built rows into a batch, starts a new batch for a root that
   is already pending, and tells the connector when a change alone is over a batch.

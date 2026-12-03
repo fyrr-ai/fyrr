@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from .._http import MAX_ENTRIES
 from ..connector import SourceUser
+from ..consistency import consistent_read
 from ..validate import MAX_READERS
 from .client import Client, object_id
 from .feeds import Repository
@@ -24,8 +25,8 @@ def collaborators(client: Client, repo: Repository) -> dict[int, bool]:
     read can keep an entry that is gone and miss one that is there. Two
     complete reads in a row that agree are taken; `github_acl_snapshot_unstable`
     if none do within `COLLABORATOR_READS`."""
-    previous: dict[int, bool] | None = None
-    for _ in range(COLLABORATOR_READS):
+
+    def read() -> dict[int, bool]:
         effective: dict[int, bool] = {}
         count = 0
         for entries in client.pages(
@@ -45,10 +46,9 @@ def collaborators(client: Client, repo: Repository) -> dict[int, bool]:
                 # A later contradictory entry wins. Never use login,
                 # profile e-mail, role name, invitations or a bot grant.
                 effective[user_id] = kind == "User" and permissions["pull"]
-        if effective == previous:
-            return effective
-        previous = effective
-    raise ValueError("github_acl_snapshot_unstable")
+        return effective
+
+    return consistent_read(read, attempts=COLLABORATOR_READS, error="github_acl_snapshot_unstable")
 
 
 @dataclass(frozen=True)

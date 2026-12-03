@@ -41,6 +41,7 @@ from .connector import (
     SourceUser,
     SyncKind,
 )
+from .consistency import ConfirmedFacts, consistent_read
 from .provider import provider_info
 from .validate import ContractViolation
 from .versions import (
@@ -63,6 +64,7 @@ __all__ = [
     "SDK_VERSION",
     "ConfigError",
     "ConfigModel",
+    "ConfirmedFacts",
     "Connector",
     "ContainerGrant",
     "ContentBatch",
@@ -87,6 +89,7 @@ __all__ = [
     "Upsert",
     "accepts",
     "check_document_changes",
+    "consistent_read",
     "contract_major",
     "document_changes",
     "provider_info",
