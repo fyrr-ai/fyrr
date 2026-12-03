@@ -9,6 +9,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- `reader.max_response_bytes` counts what each transport sends. A JSON route such as
+  `POST /v1/namespaces/{namespace}/query` sends the answer once, so it now keeps every hit
+  while its body fits the budget, where it was trimmed at about half of it; an MCP tool
+  result, which also carries the answer as text, is sized as before
+  ([#745](https://github.com/fyrr-ai/fyrr/issues/745)).
+
 - A local-files source follows a change of its `paths`: adding, removing or reordering a path
   republishes its files under their new IDs and source URIs and deletes the old IDs, where a
   content sync used to fail until the paths were restored

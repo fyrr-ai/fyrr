@@ -1179,17 +1179,14 @@ async fn tool_json(request: Request) -> Response {
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
     let strong = extensions.get::<StrongRead>().is_some();
-    let result = served
+    let code = match served
         .service
         .call_json(call, subject, arrived, claims, strong)
-        .await;
-    if result.is_error != Some(true) {
-        return axum::Json(result.structured_content).into_response();
-    }
-    let code = result
-        .structured_content
-        .and_then(|value| serde_json::from_value::<fyrr_core::mcp::ToolError>(value).ok())
-        .map_or(ErrorCode::StorageUnavailable, |error| error.code);
+        .await
+    {
+        Ok(value) => return axum::Json(value).into_response(),
+        Err(code) => code.mcp_code(),
+    };
     let status = match code {
         ErrorCode::InvalidArgument | ErrorCode::ScanLimitExceeded => StatusCode::BAD_REQUEST,
         ErrorCode::StaleCursor => StatusCode::CONFLICT,

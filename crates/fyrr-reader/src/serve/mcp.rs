@@ -8,6 +8,23 @@ pub(super) fn tool_error(code: ReaderError) -> CallToolResult {
         retryable: code.retryable(),
     }))
 }
+/// The MCP tool result of an answer of the scheduler.
+pub(super) fn tool_result(answer: Result<Value>) -> CallToolResult {
+    match answer {
+        Ok(value) => CallToolResult::structured(value),
+        Err(code) => tool_error(code),
+    }
+}
+/// A typed answer as JSON.
+fn value(answer: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(answer).map_err(|_| StorageUnavailable)
+}
+/// What a call answers before its telemetry and the response budget: a search
+/// stays typed until the budget has trimmed it.
+enum Answer {
+    Search(Box<fyrr_core::mcp::SearchOutput>),
+    Other(Value),
+}
 #[derive(Clone, Debug)]
 pub(crate) enum ToolCall {
     Search(Box<SearchInput>),
@@ -104,26 +121,26 @@ pub(super) async fn execute(
                         Some(context.deadline.into_std()),
                     )
                     .await
-                    .and_then(|output| {
-                        serde_json::to_value(output).map_err(|_| StorageUnavailable)
-                    }),
-                ToolCall::Fetch(args) => reader
-                    .fetch(args)
-                    .await
-                    .and_then(|r| serde_json::to_value(r).map_err(|_| StorageUnavailable)),
+                    .map(|output| Answer::Search(Box::new(output))),
+                ToolCall::Fetch(args) => {
+                    reader.fetch(args).await.and_then(value).map(Answer::Other)
+                }
                 ToolCall::ListFilters(args) => reader
                     .list_filters(args)
                     .await
-                    .and_then(|r| serde_json::to_value(r).map_err(|_| StorageUnavailable)),
+                    .and_then(value)
+                    .map(Answer::Other),
                 ToolCall::Aggregate(args) => reader
                     .aggregate(args)
                     .await
-                    .and_then(|r| serde_json::to_value(r).map_err(|_| StorageUnavailable)),
+                    .and_then(value)
+                    .map(Answer::Other),
                 ToolCall::Recall(args) => reader
                     .recall(args, job.subject.as_ref().map(|subject| subject.expires))
                     .await
-                    .and_then(|r| serde_json::to_value(r).map_err(|_| StorageUnavailable)),
-                ToolCall::Report => reader.report().await,
+                    .and_then(value)
+                    .map(Answer::Other),
+                ToolCall::Report => reader.report().await.map(Answer::Other),
             }
         };
         let result = bounded(&context, work).await;
@@ -142,12 +159,12 @@ pub(super) async fn execute(
     let successful = outcome.is_ok() && !context.cancelled.is_cancelled();
     let expires = job.subject.as_ref().map(|subject| subject.expires);
     *crate::sync::lock(&job.response_claims.scratch) = reader.response_claim.take();
-    let result = match outcome {
-        Ok(mut value) => {
-            let with_telemetry = !matches!(
-                request,
-                ToolCall::Search(_) | ToolCall::Recall(_) | ToolCall::Report
-            );
+    let result = outcome.and_then(|answer| match answer {
+        Answer::Search(output) => {
+            search_answer(*output, reader.config.reader.max_response_bytes, job.sent)
+        }
+        Answer::Other(mut value) => {
+            let with_telemetry = !matches!(request, ToolCall::Recall(_) | ToolCall::Report);
             if with_telemetry && job.subject.is_some() {
                 value["metadata"]["telemetry"]["stage_us"]["authorization_cache_build"] =
                     json!(context.authorization_build_us);
@@ -157,30 +174,9 @@ pub(super) async fn execute(
                 value["metadata"]["telemetry"]["stage_us"]["total"] =
                     json!(micros(context.arrived.elapsed()));
             }
-            if matches!(request, ToolCall::Search(_)) {
-                if value["hits"].as_array().is_some_and(Vec::is_empty) {
-                    value["metadata"]["telemetry"] = json!(fyrr_core::mcp::Telemetry::default());
-                }
-                if let Some(max) = reader.config.reader.max_response_bytes {
-                    let fitted = serde_json::from_value(value)
-                        .map_err(|_| StorageUnavailable)
-                        .and_then(|mut output| {
-                            crate::response_budget::fit_response(&mut output, max)?;
-                            serde_json::to_value(output).map_err(|_| StorageUnavailable)
-                        });
-                    match fitted {
-                        Ok(value) => CallToolResult::structured(value),
-                        Err(code) => tool_error(code),
-                    }
-                } else {
-                    CallToolResult::structured(value)
-                }
-            } else {
-                CallToolResult::structured(value)
-            }
+            Ok(value)
         }
-        Err(code) => tool_error(code),
-    };
+    });
     #[cfg(test)]
     reader.test_hooks.observe_admission(&reader, false);
     let sent = job.reply.send(result).is_ok();
@@ -193,6 +189,22 @@ pub(super) async fn execute(
             None
         },
     )
+}
+
+/// A search's answer: without hits, no telemetry; within the response budget,
+/// sized as it is `sent`.
+pub(crate) fn search_answer(
+    mut output: fyrr_core::mcp::SearchOutput,
+    max_response_bytes: Option<usize>,
+    sent: crate::response_budget::Sent,
+) -> Result<Value> {
+    if output.hits.is_empty() {
+        output.metadata.telemetry = fyrr_core::mcp::Telemetry::default();
+    }
+    if let Some(max) = max_response_bytes {
+        crate::response_budget::fit_response(&mut output, max, sent)?;
+    }
+    serde_json::to_value(output).map_err(|_| StorageUnavailable)
 }
 
 impl McpService {
@@ -215,12 +227,14 @@ impl McpService {
         cancelled: CancellationToken,
         permit: Arc<tokio::sync::OwnedSemaphorePermit>,
         strong: bool,
-    ) -> CallToolResult {
+        sent: crate::response_budget::Sent,
+    ) -> Result<Value> {
         let (reply, response) = oneshot::channel();
         let deadline = arrived + Duration::from_millis(u64::from(call.deadline_ms()));
         let job = Job {
             request: call,
             reply,
+            sent,
             timing: RequestTiming {
                 arrived,
                 deadline,
@@ -234,11 +248,9 @@ impl McpService {
             strong,
         };
         if self.sender.try_send(job).is_err() {
-            return tool_error(Busy);
+            return Err(Busy);
         }
-        response
-            .await
-            .unwrap_or_else(|_| tool_error(StorageUnavailable))
+        response.await.unwrap_or(Err(StorageUnavailable))
     }
     /// An authenticated HTTP call without an MCP request ID: the caller's
     /// disconnect, which drops `cancelled`'s guard, cancels it.
@@ -249,12 +261,12 @@ impl McpService {
         arrived: Instant,
         response_claims: Arc<ResponseClaims>,
         strong: bool,
-    ) -> CallToolResult {
+    ) -> Result<Value> {
         if subject.is_none() {
-            return tool_error(AuthorizationUnavailable);
+            return Err(AuthorizationUnavailable);
         }
         let Ok(permit) = self.slots.clone().try_acquire_owned() else {
-            return tool_error(Busy);
+            return Err(Busy);
         };
         let permit = Arc::new(permit);
         *crate::sync::lock(&response_claims.admission) = Some(permit.clone());
@@ -268,6 +280,7 @@ impl McpService {
             cancelled,
             permit,
             strong,
+            crate::response_budget::Sent::Json,
         )
         .await
     }
@@ -421,7 +434,7 @@ impl ServerHandler for McpService {
             registry: self.cancellations.clone(),
             token: cancellation.clone(),
         };
-        tool_response(
+        tool_response(tool_result(
             self.run(
                 call,
                 subject,
@@ -430,9 +443,10 @@ impl ServerHandler for McpService {
                 cancellation,
                 permit,
                 false,
+                crate::response_budget::Sent::Mcp,
             )
             .await,
-        )
+        ))
     }
 }
 /// A value the HTTP transport stored on the request parts; stdio has none.

@@ -61,6 +61,7 @@ async fn submit(
         .send(Job {
             request,
             reply,
+            sent: crate::response_budget::Sent::Mcp,
             subject: None,
             _permit: permit,
             response_claims: Arc::default(),
@@ -75,7 +76,7 @@ async fn submit(
         })
         .await
         .unwrap();
-    receiver
+    tool_results(receiver)
 }
 async fn search(service: &McpService, args: &SearchInput) {
     let reply = enqueue(service, ToolCall::Search(Box::new(args.clone())), false)
