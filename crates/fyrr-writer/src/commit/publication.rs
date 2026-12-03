@@ -1,5 +1,6 @@
 use super::*;
 use fyrr_core::attributes::{AttributeIndexes, indexes_present, possible_indexes};
+use fyrr_core::limits::{Json, digest_json};
 use lance::index::DatasetIndexInternalExt;
 use lance::table::format::IndexMetadata;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -219,16 +220,15 @@ pub(crate) async fn write_manifest(
         .collect();
     let publication_id = format!(
         "pub-{}",
-        &digest(
-            serde_json::json!([
+        &digest_json(
+            &serde_json::json!([
                 config.namespace.name,
                 sequence,
                 dataset.version().version,
                 receipts,
                 lineage
-            ])
-            .to_string()
-            .as_bytes()
+            ]),
+            Json::Compact
         )[7..39]
     );
     if acl_changed {

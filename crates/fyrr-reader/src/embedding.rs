@@ -9,6 +9,7 @@ use fyrr_core::envelope::{
     EmbeddingApiStyle, EmbeddingIdentity, EmbeddingRole, EmbeddingRoles, EmbeddingSettings,
 };
 pub use fyrr_core::limits::digest;
+use fyrr_core::limits::{Json, digest_json};
 use std::sync::Arc;
 
 mod error;
@@ -34,17 +35,16 @@ pub(crate) fn transform(config: &EmbeddingConfig, text: &str, role: Role) -> Str
 
 /// Profile and role bound key of provider input `transformed`.
 pub fn transformed_key(config: &EmbeddingConfig, transformed: &str, role: Role) -> String {
-    digest(
-        serde_json::json!([
+    digest_json(
+        &serde_json::json!([
             identity(config).fingerprint,
             match role {
                 Role::Document => "document",
                 Role::Query => "query",
             },
             transformed
-        ])
-        .to_string()
-        .as_bytes(),
+        ]),
+        Json::Compact,
     )
 }
 

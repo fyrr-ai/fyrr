@@ -92,6 +92,9 @@ impl JsonSchema for SchemaVersion {
     }
 }
 
+/// The top-level members of a contract document, each as it is written.
+pub type Members<'a> = std::collections::BTreeMap<String, &'a serde_json::value::RawValue>;
+
 /// A versioned contract document with a top-level `schema_version` field.
 pub trait Contract: Serialize + DeserializeOwned {
     /// Stable contract name, used in errors and golden-fixture paths.
@@ -99,9 +102,9 @@ pub trait Contract: Serialize + DeserializeOwned {
     /// The version this build writes. Its major is the only major it reads.
     const VERSION: SchemaVersion;
 
-    /// Checks on the raw document before it is read as `Self`: what the typed
-    /// form cannot tell, such as a field that is absent and defaulted.
-    fn check_document(_document: &serde_json::Value) -> Result<(), String> {
+    /// Checks on the members of the document before it is read as `Self`: what
+    /// the typed form cannot tell, such as a field that is absent and defaulted.
+    fn check_document(_members: &Members<'_>) -> Result<(), String> {
         Ok(())
     }
 
@@ -162,25 +165,37 @@ pub fn check_compatible(
 
 /// Parses a contract document, refusing an unknown major version before the
 /// body is interpreted (fail closed), then validates it.
+///
+/// The members are read as written, with no tree of the body: the document is
+/// then read as `T` from its bytes, so a data error has its line and column.
 pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
-    let object = value
-        .as_object()
-        .ok_or(ContractError::NotAnObject { contract: T::NAME })?;
-    let version = match object.get("schema_version") {
+    let members: Members<'_> = match serde_json::from_slice(bytes) {
+        Ok(members) => members,
+        // JSON of another kind is no object; anything that is no JSON is
+        // malformed, where a read of all of it finds that.
+        Err(error) if error.classify() == serde_json::error::Category::Data => {
+            return Err(
+                match serde_json::from_slice::<serde::de::IgnoredAny>(bytes) {
+                    Ok(_) => ContractError::NotAnObject { contract: T::NAME },
+                    Err(error) => malformed::<T>(&error),
+                },
+            );
+        }
+        Err(error) => return Err(malformed::<T>(&error)),
+    };
+    let version = match members.get("schema_version") {
         None => return Err(ContractError::MissingVersion { contract: T::NAME }),
-        Some(serde_json::Value::String(text)) => text
-            .parse::<SchemaVersion>()
-            .map_err(|_| ContractError::MalformedVersion { contract: T::NAME })?,
-        Some(_) => return Err(ContractError::MalformedVersion { contract: T::NAME }),
+        Some(raw) => serde_json::from_str::<String>(raw.get())
+            .ok()
+            .and_then(|text| text.parse::<SchemaVersion>().ok())
+            .ok_or(ContractError::MalformedVersion { contract: T::NAME })?,
     };
     check_compatible(T::NAME, T::VERSION, version)?;
-    T::check_document(&value).map_err(|message| ContractError::Invalid {
+    T::check_document(&members).map_err(|message| ContractError::Invalid {
         contract: T::NAME,
         message,
     })?;
-    let document: T = serde_json::from_value(value).map_err(|error| malformed::<T>(&error))?;
+    let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
     document
         .validate()
         .map_err(|message| ContractError::Invalid {

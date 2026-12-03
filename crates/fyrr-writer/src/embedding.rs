@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use fyrr_core::config::{Config, DenseElement, EmbeddingConfig};
+use fyrr_core::limits::{Json, digest_json};
 use fyrr_reader::embedding::{EmbeddingClient, ProviderStats, Role, cache_key, digest, validate};
 
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -73,15 +74,14 @@ impl WriterEmbedding {
             let base =
                 fs::canonicalize(base).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
             // Separate namespaces and sources never share mutable cache ownership.
-            let scope = digest(
-                serde_json::json!([
+            let scope = digest_json(
+                &serde_json::json!([
                     config.storage.uri,
                     config.storage.endpoint,
                     config.namespace.name,
                     source
-                ])
-                .to_string()
-                .as_bytes(),
+                ]),
+                Json::Compact,
             );
             let local = base.join(&scope[7..]);
             match fs::DirBuilder::new().mode(0o700).create(&local) {

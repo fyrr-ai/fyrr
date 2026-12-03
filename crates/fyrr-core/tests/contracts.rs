@@ -531,6 +531,40 @@ fn minor_addition_accepted<T: Contract + PartialEq + std::fmt::Debug>() -> usize
     files.len()
 }
 
+fn hashed_as_written<T: Contract>() -> usize {
+    use fyrr_core::limits::{Json, digest, digest_json, json_len};
+    let files = fixture_files(T::NAME);
+    for file in &files {
+        let document: T = parse(&common::read_json(file)).expect(file);
+        let stored = write_contract(&document);
+        assert_eq!(
+            digest_json(&document, Json::Contract),
+            digest(&stored),
+            "{file}"
+        );
+        assert_eq!(json_len(&document, Json::Contract), stored.len(), "{file}");
+        let compact = serde_json::to_vec(&document).expect(file);
+        assert_eq!(
+            digest_json(&document, Json::Compact),
+            digest(&compact),
+            "{file}"
+        );
+        assert_eq!(json_len(&document, Json::Compact), compact.len(), "{file}");
+    }
+    files.len()
+}
+
+/// A digest or length taken as the JSON is written equals the one of the
+/// written bytes, for every contract.
+#[test]
+fn contracts_are_hashed_and_counted_as_written() {
+    assert!(
+        common::for_each_contract!(hashed_as_written)
+            .iter()
+            .all(|&n| n > 0)
+    );
+}
+
 #[test]
 fn golden_fixtures_round_trip_and_match_schemas() {
     let checked: usize = common::for_each_contract!(round_trip).iter().sum();
@@ -944,6 +978,44 @@ fn semantic_violations_are_refused_without_echoing_values() {
     let error = parse::<ConnectorBatch>(&typed).expect_err("type error");
     assert!(matches!(error, ContractError::Malformed { .. }), "{error}");
     assert!(!error.to_string().contains(sentinel), "{error}");
+}
+
+/// A contract is read from its stored bytes, so a key written twice is
+/// refused rather than resolved to one of its values.
+#[test]
+fn a_repeated_key_is_refused() {
+    use fyrr_core::publication::ServingHead;
+    let text = common::read("fixtures/contracts/serving-head/head.json");
+    parse_contract::<ServingHead>(text.as_bytes()).expect("fixture");
+    let repeated = text.replacen(
+        "\"namespace\": \"acme\",",
+        "\"namespace\": \"acme\",\n  \"namespace\": \"other\",",
+        1,
+    );
+    let error = parse_contract::<ServingHead>(repeated.as_bytes()).expect_err("repeated key");
+    assert!(
+        matches!(error, ContractError::Malformed { line: 4, .. }),
+        "{error}"
+    );
+}
+
+/// A field of the wrong type is reported at its line and column in the
+/// stored document.
+#[test]
+fn a_data_error_reports_its_position() {
+    use fyrr_core::publication::ServingHead;
+    let text = common::read("fixtures/contracts/serving-head/head.json");
+    let wrong = text.replacen("\"sequence\": 42,", "\"sequence\": \"42\",", 1);
+    let error = parse_contract::<ServingHead>(wrong.as_bytes()).expect_err("type error");
+    assert_eq!(
+        error,
+        ContractError::Malformed {
+            contract: ServingHead::NAME,
+            line: 6,
+            column: 20,
+            category: "unexpected field type or value",
+        }
+    );
 }
 
 #[test]

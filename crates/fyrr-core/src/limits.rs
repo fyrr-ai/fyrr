@@ -222,21 +222,73 @@ pub fn digest(bytes: &[u8]) -> String {
 /// the digest of the compact JSON array `[source, root, record, text]`, written
 /// straight into the hash, with no copy of the text.
 pub fn record_revision(source: &str, root: &str, record: &str, text: &str) -> String {
+    digest_json(&[source, root, record, text], Json::Compact)
+}
+
+/// How a value is written as JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Json {
+    /// `serde_json::to_vec`.
+    Compact,
+    /// The bytes of [`crate::write_contract`]: pretty JSON and a newline.
+    Contract,
+}
+
+/// The [`digest`] of `value` written as `form`, hashed as it is written,
+/// with no copy of the JSON.
+///
+/// Panics if `value` does not serialize, as [`crate::write_contract`] does:
+/// for a value whose maps have string keys it always does.
+pub fn digest_json<T: serde::Serialize + ?Sized>(value: &T, form: Json) -> String {
     use sha2::{Digest, Sha256};
-    struct Hashing(Sha256);
-    impl std::io::Write for Hashing {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
+    let sink = written(
+        value,
+        form,
+        Sink {
+            hash: Some(Sha256::new()),
+            len: 0,
+        },
+    );
+    let hash = sink.hash.unwrap_or_else(|| unreachable!("the sink hashes"));
+    format!("sha256:{}", hex::encode(hash.finalize()))
+}
+
+/// The length of `value` written as `form`, counted as it is written, with
+/// no copy of the JSON. Panics as [`digest_json`] does.
+pub fn json_len<T: serde::Serialize + ?Sized>(value: &T, form: Json) -> usize {
+    written(value, form, Sink { hash: None, len: 0 }).len
+}
+
+/// Counts what is written to it and hashes it if asked; keeps none of it.
+struct Sink {
+    hash: Option<sha2::Sha256>,
+    len: usize,
+}
+
+impl std::io::Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Some(hash) = &mut self.hash {
+            sha2::Digest::update(hash, bytes);
         }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+        self.len += bytes.len();
+        Ok(bytes.len())
     }
-    let mut hash = Hashing(Sha256::new());
-    serde_json::to_writer(&mut hash, &[source, root, record, text])
-        .unwrap_or_else(|error| unreachable!("strings serialize to JSON: {error}"));
-    format!("sha256:{}", hex::encode(hash.0.finalize()))
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn written<T: serde::Serialize + ?Sized>(value: &T, form: Json, mut sink: Sink) -> Sink {
+    match form {
+        Json::Compact => serde_json::to_writer(&mut sink, value),
+        Json::Contract => serde_json::to_writer_pretty(&mut sink, value),
+    }
+    .unwrap_or_else(|error| unreachable!("the value serializes to JSON: {error}"));
+    if form == Json::Contract {
+        std::io::Write::write_all(&mut sink, b"\n")
+            .unwrap_or_else(|_| unreachable!("the sink takes every byte"));
+    }
+    sink
 }
 
 /// Validates the canonical digest representation used by every contract.

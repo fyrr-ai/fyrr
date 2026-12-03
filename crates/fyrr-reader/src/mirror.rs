@@ -3,6 +3,7 @@
 use crate::embedding::digest;
 use crate::error::{ReaderError, ReaderError::*};
 use futures::{StreamExt, stream::BoxStream};
+use fyrr_core::limits::{Json, digest_json};
 use lance_io::object_store::WrappingObjectStore;
 use object_store::Result;
 use object_store::list::PaginatedListStore;
@@ -506,7 +507,7 @@ impl MirrorStore {
         manifest: &fyrr_core::publication::ContentManifest,
     ) -> Self {
         let mut bound = self.clone();
-        bound.publication = Some(digest(&fyrr_core::write_contract(manifest)));
+        bound.publication = Some(digest_json(manifest, Json::Contract));
         bound.version_manifests = Some(Self::version_manifests(&manifest.files));
         bound
     }

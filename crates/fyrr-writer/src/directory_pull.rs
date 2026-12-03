@@ -1,6 +1,7 @@
 //! Complete bounded directory reads. Failed or partial reads never publish.
 use crate::lease::rewritten;
 use crate::{Result, WriterError};
+use fyrr_core::limits::{Json, digest_json};
 use fyrr_core::{
     Contract,
     config::{Config, DirectoryProvider},
@@ -37,7 +38,7 @@ pub(crate) async fn current(
     snapshot
         .validate()
         .map_err(|_| WriterError::DirectorySnapshotInvalid)?;
-    if fyrr_reader::embedding::digest(&fyrr_core::write_contract(&snapshot)) != input.digest
+    if digest_json(&snapshot, Json::Contract) != input.digest
         || snapshot.namespace != config.namespace.name
     {
         return Err(WriterError::DirectorySnapshotInvalid);
