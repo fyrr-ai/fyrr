@@ -324,6 +324,25 @@ fn local_store_child_process() {
         put(&store, b"new-reference", PutMode::Overwrite).unwrap();
         return;
     }
+    if std::env::var("FYRR_TEST_LOCAL_ACTION").as_deref() == Ok("cleanup-limit") {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        let store = store.cleanup_batch();
+        // Room for the descriptors a batch holds, the chain of one delete and a
+        // few more; not for a second chain opened while all of them are held.
+        let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = Some(open + CLEANUP_DIRECTORIES as u64 + 9);
+        setrlimit(Resource::Nofile, limit).unwrap();
+        for n in 0..CLEANUP_DIRECTORIES + 44 {
+            let file = format!("namespaces/ns/dataset.lance/_indices/{n}/part.idx");
+            store.delete_blocking(&at(&store, &file)).unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(store.finish_cleanup()).unwrap();
+        return;
+    }
     if std::env::var("FYRR_TEST_LOCAL_ACTION").as_deref() == Ok("cleanup") {
         let store = store.cleanup_batch();
         store
@@ -1836,5 +1855,26 @@ async fn local_store_delete_succeeds_when_an_emptied_directory_cannot_be_removed
     if !rustix::process::geteuid().is_root() {
         assert!(root.join("namespaces/ns/leases").exists());
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A cleanup batch prunes emptied directories only after it let go of the
+/// descriptors it held: under a descriptor limit that leaves room for the batch
+/// and one chain, it deletes in more directories than a flush holds and finishes.
+#[test]
+fn cleanup_batch_prunes_after_it_lets_its_descriptors_go() {
+    let root = scratch("cleanup-limit");
+    LocalStore::open(&root).unwrap();
+    let dataset = root.join("namespaces/ns/dataset.lance");
+    std::fs::create_dir_all(dataset.join("_versions")).unwrap();
+    std::fs::write(dataset.join("_versions/1.manifest"), b"kept").unwrap();
+    for n in 0..CLEANUP_DIRECTORIES + 44 {
+        std::fs::create_dir_all(dataset.join(format!("_indices/{n}"))).unwrap();
+        std::fs::write(dataset.join(format!("_indices/{n}/part.idx")), b"retired").unwrap();
+    }
+    let status = child(&root, "cleanup-limit", &[]).wait().unwrap();
+    assert!(status.success(), "{status}");
+    assert!(!dataset.join("_indices").exists());
+    assert!(dataset.join("_versions/1.manifest").exists());
     std::fs::remove_dir_all(root).unwrap();
 }

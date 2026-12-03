@@ -365,8 +365,10 @@ impl LocalStore {
         .await
     }
 
-    /// Flushes the directories a cleanup batch deleted in, then removes the
-    /// ones it left empty, and lets their descriptors go.
+    /// Flushes the directories a cleanup batch deleted in and lets their
+    /// descriptors go, then removes the ones it left empty. Once the unlinks
+    /// are durable the removal is best-effort: a directory whose chain does not
+    /// open again (removed with one below it, or no descriptor left) stays.
     fn flush_cleanup(
         &self,
         directories: &mut std::collections::BTreeMap<PathBuf, File>,
@@ -374,23 +376,20 @@ impl LocalStore {
         for (path, directory) in directories.iter() {
             sync_file(directory, path).map_err(|error| failure(path, error))?;
         }
-        for path in directories.keys() {
-            let names: Vec<String> = path
-                .strip_prefix(&self.root_path)
-                .map_err(|error| failure(path, std::io::Error::other(error)))?
+        // Every descriptor goes before any chain opens again.
+        let paths: Vec<PathBuf> = std::mem::take(directories).into_keys().collect();
+        for path in paths {
+            let Ok(relative) = path.strip_prefix(&self.root_path) else {
+                continue;
+            };
+            let names: Vec<String> = relative
                 .iter()
                 .map(|name| name.to_string_lossy().into_owned())
                 .collect();
-            match self.chain(&names, false) {
-                Ok(chain) => self
-                    .remove_empty(&chain, &names)
-                    .map_err(|error| failure(path, error))?,
-                // Removed with an emptied directory below it.
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(failure(path, error)),
+            if let Ok(chain) = self.chain(&names, false) {
+                self.remove_empty(&chain, &names);
             }
         }
-        directories.clear();
         Ok(())
     }
 
@@ -399,8 +398,10 @@ impl LocalStore {
     /// prefix, and a listing must not show one. A put that opened one of them
     /// meanwhile opens its directories again ([`Self::put_blocking`]). The
     /// directory above the highest one removed is flushed; the removals below
-    /// it are inside what that removal took away.
-    fn remove_empty(&self, chain: &[Directory], names: &[String]) -> std::io::Result<()> {
+    /// it are inside what that removal took away. Best-effort, after the
+    /// caller made its unlink durable: a removal that fails or is lost in a
+    /// crash leaves an empty directory, and the delete has still succeeded.
+    fn remove_empty(&self, chain: &[Directory], names: &[String]) {
         let mut removed = None;
         for at in (2..chain.len()).rev() {
             let above = &chain[at - 1];
@@ -416,9 +417,8 @@ impl LocalStore {
                 Err(_) => break,
             }
         }
-        match removed {
-            Some(directory) => directory.sync(),
-            None => Ok(()),
+        if let Some(directory) = removed {
+            let _ = directory.sync();
         }
     }
 
@@ -1096,7 +1096,7 @@ impl LocalStore {
             #[cfg(feature = "test-store")]
             super::test_store::sync::unlinked(&place.path).map_err(io)?;
             parent.sync().map_err(io)?;
-            store.remove_empty(&place.chain, &place.names).map_err(io)?;
+            store.remove_empty(&place.chain, &place.names);
             #[cfg(feature = "test-store")]
             super::test_store::sync::acknowledged("delete", &place.path).map_err(io)?;
             Ok(())
@@ -1147,7 +1147,7 @@ impl LocalStore {
             // A delete run again after a crash between the unlink and the
             // removal of the emptied directories finishes the removal.
             if self.cleanup_directories.is_none() {
-                self.remove_empty(&place.chain, &place.names).map_err(io)?;
+                self.remove_empty(&place.chain, &place.names);
             }
             return Ok(());
         }
@@ -1169,7 +1169,7 @@ impl LocalStore {
             super::test_store::sync::acknowledged("deferred", &place.path).map_err(io)?;
         } else {
             parent.sync().map_err(io)?;
-            self.remove_empty(&place.chain, &place.names).map_err(io)?;
+            self.remove_empty(&place.chain, &place.names);
             #[cfg(feature = "test-store")]
             super::test_store::sync::acknowledged("delete", &place.path).map_err(io)?;
         }
