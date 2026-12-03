@@ -546,6 +546,18 @@ fn s3_namespace_store(
     ),
     StorageError,
 > {
+    let (built, root) = s3_store(config)?;
+    let (store, client) = (*built).clone();
+    Ok((store, root, client))
+}
+
+/// An S3 store with the client of its conditional deletes.
+type BuiltStore = Arc<(
+    object_store::aws::AmazonS3,
+    object_store::client::HttpClient,
+)>;
+
+fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
     let Some(StorageBackend::S3 { bucket, prefix }) = config.storage.backend() else {
         return Err(StorageError::StorageConfigurationInvalid);
     };
@@ -570,10 +582,10 @@ fn s3_namespace_store(
     let hold = HOLDING.get().is_some_and(|holding| {
         tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
     });
-    let now = std::time::Instant::now();
-    if hold && let Some((store, client)) = held_store(&inputs, now)? {
-        return Ok((store, root, client));
+    if hold && let Some(held) = held_store(&inputs)? {
+        return Ok((held, root));
     }
+    let started = store_clock();
     let mut builder = AmazonS3Builder::from_env().with_bucket_name(&inputs.bucket);
     for (key, value) in &inputs.options {
         builder = builder.with_config(
@@ -596,10 +608,11 @@ fn s3_namespace_store(
     let client = transport
         .client()
         .map_err(|_| StorageError::StorageConfigurationInvalid)?;
+    let built = Arc::new((store, client));
     if hold {
-        hold_store(inputs, &store, &client, now)?;
+        return Ok((hold_store(inputs, built, started)?, root));
     }
-    Ok((store, root, client))
+    Ok((built, root))
 }
 
 /// Everything an S3 store is built from: the bucket, the resolved options with
@@ -612,14 +625,9 @@ struct StoreInputs {
 }
 
 /// The S3 stores this process built on the runtime of [`hold_stores`], least
-/// recently used first, with when each was built; until it is called every
+/// recently used first, with when each build started; until it is called every
 /// call builds its own store.
-type HeldStore = (
-    StoreInputs,
-    object_store::aws::AmazonS3,
-    object_store::client::HttpClient,
-    std::time::Instant,
-);
+type HeldStore = (StoreInputs, BuiltStore, std::time::Instant);
 static STORES: std::sync::Mutex<Vec<HeldStore>> = std::sync::Mutex::new(Vec::new());
 const STORES_MAX: usize = 8;
 /// How long a held store serves. A client reads the trusted CA certificates
@@ -639,48 +647,64 @@ pub fn hold_stores(runtime: tokio::runtime::Id) {
     let _ = HOLDING.set(runtime);
 }
 
-/// The store held for `inputs`, unless it is older than [`STORE_MAX_AGE`] at
-/// `now`: then it is let go and built again.
-fn held_store(
-    inputs: &StoreInputs,
-    now: std::time::Instant,
-) -> Result<
-    Option<(
-        object_store::aws::AmazonS3,
-        object_store::client::HttpClient,
-    )>,
-    StorageError,
-> {
+/// The time held stores are aged by; tests move it on.
+fn store_clock() -> std::time::Instant {
+    let now = std::time::Instant::now();
+    #[cfg(test)]
+    let now = now
+        + std::time::Duration::from_secs(
+            STORE_CLOCK_SKEW.load(std::sync::atomic::Ordering::Relaxed),
+        );
+    now
+}
+#[cfg(test)]
+static STORE_CLOCK_SKEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a store whose build started at `started` still serves.
+fn young(started: std::time::Instant) -> bool {
+    store_clock().saturating_duration_since(started) < STORE_MAX_AGE
+}
+
+/// The store held for `inputs`, unless it is older than [`STORE_MAX_AGE`]:
+/// then it is let go and built again.
+fn held_store(inputs: &StoreInputs) -> Result<Option<BuiltStore>, StorageError> {
     let mut held = STORES
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
-    let Some(at) = held.iter().position(|(built, ..)| built == inputs) else {
+    let Some(at) = held.iter().position(|(of, ..)| of == inputs) else {
         return Ok(None);
     };
     let entry = held.remove(at);
-    if now.saturating_duration_since(entry.3) >= STORE_MAX_AGE {
+    if !young(entry.2) {
         return Ok(None);
     }
-    let found = (entry.1.clone(), entry.2.clone());
+    let found = entry.1.clone();
     held.push(entry);
     Ok(Some(found))
 }
 
+/// Holds `built`, whose build started at `started`, unless another call held a
+/// store for `inputs` meanwhile that still serves: that one is returned, and
+/// `built` let go. A slower build, maybe of an older trust, never replaces it.
 fn hold_store(
     inputs: StoreInputs,
-    store: &object_store::aws::AmazonS3,
-    client: &object_store::client::HttpClient,
-    built: std::time::Instant,
-) -> Result<(), StorageError> {
+    built: BuiltStore,
+    started: std::time::Instant,
+) -> Result<BuiltStore, StorageError> {
     let mut held = STORES
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
-    held.retain(|(of, ..)| *of != inputs);
+    if let Some(at) = held.iter().position(|(of, ..)| *of == inputs) {
+        if young(held[at].2) {
+            return Ok(held[at].1.clone());
+        }
+        held.remove(at);
+    }
     if held.len() >= STORES_MAX {
         held.remove(0);
     }
-    held.push((inputs, store.clone(), client.clone(), built));
-    Ok(())
+    held.push((inputs, built.clone(), started));
+    Ok(built)
 }
 
 /// Whether the namespace's store honors conditional deletion, checked without

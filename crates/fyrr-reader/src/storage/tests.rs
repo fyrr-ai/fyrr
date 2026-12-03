@@ -519,28 +519,13 @@ async fn a_process_that_does_not_hold_stores_keeps_none() {
     );
 }
 
-fn s3_config(bucket: &str) -> Config {
-    fyrr_core::config::parse(&format!(
-        "[namespace]\nname='held'\n[storage]\nuri='s3://{bucket}'\n\
-         endpoint='http://127.0.0.1:9'\nallow_http=true\n\
-         [embedding]\nendpoint='https://embed.invalid'\n"
-    ))
-    .unwrap()
-    .config
-}
-
-fn held_buckets() -> Vec<String> {
-    STORES
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(inputs, ..)| inputs.bucket.clone())
-        .collect()
-}
-
-/// Stores are kept for the runtime that `hold_stores` names, and only for it.
+/// A held store serves the runtime that `hold_stores` names, for the same
+/// inputs, until it is older than its age limit; any other runtime builds its
+/// own; and a slower build held after it does not replace it. One test: a
+/// process names one runtime.
 #[test]
-fn stores_are_held_only_on_the_runtime_that_holds_them() {
+fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
+    use std::sync::atomic::Ordering;
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
             .build()
@@ -548,43 +533,52 @@ fn stores_are_held_only_on_the_runtime_that_holds_them() {
     };
     let (holding, other) = (runtime(), runtime());
     hold_stores(holding.handle().id());
-    holding.block_on(async {
-        namespace_store(&s3_config("held-here")).unwrap();
-    });
-    other.block_on(async {
-        namespace_store(&s3_config("held-elsewhere")).unwrap();
-    });
-    let held = held_buckets();
-    assert!(held.contains(&"held-here".to_owned()), "{held:?}");
-    assert!(!held.contains(&"held-elsewhere".to_owned()), "{held:?}");
-}
-
-/// A held store older than its age limit is built again: a client takes the
-/// trusted certificates of when it was built.
-#[test]
-fn a_held_store_past_its_age_is_built_again() {
-    use object_store::client::{ClientOptions, HttpConnector, ReqwestConnector};
-    let inputs = || StoreInputs {
-        bucket: "aged".into(),
-        options: Default::default(),
-        env: Vec::new(),
-    };
-    let store = AmazonS3Builder::new()
-        .with_bucket_name("aged")
-        .build()
-        .unwrap();
-    let client = ReqwestConnector::default()
-        .connect(&ClientOptions::default())
-        .unwrap();
-    let built = std::time::Instant::now();
-    hold_store(inputs(), &store, &client, built).unwrap();
-    let young = built + STORE_MAX_AGE - std::time::Duration::from_secs(1);
-    assert!(held_store(&inputs(), young).unwrap().is_some());
+    let config = fyrr_core::config::parse(
+        "[namespace]\nname='held'\n[storage]\nuri='s3://held'\n\
+         endpoint='http://127.0.0.1:9'\nallow_http=true\n\
+         [embedding]\nendpoint='https://embed.invalid'\n",
+    )
+    .unwrap()
+    .config;
+    let store = |on: &tokio::runtime::Runtime| on.block_on(async { s3_store(&config).unwrap().0 });
+    let first = store(&holding);
     assert!(
-        held_store(&inputs(), built + STORE_MAX_AGE)
-            .unwrap()
-            .is_none()
+        Arc::ptr_eq(&first, &store(&holding)),
+        "reused on its runtime"
     );
-    // The old store was let go: nothing is held until a new one is built.
-    assert!(held_store(&inputs(), built).unwrap().is_none());
+    assert!(
+        !Arc::ptr_eq(&first, &store(&other)),
+        "another runtime builds its own"
+    );
+
+    // A build that started before the held one, held after it, is let go.
+    let held = STORES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(inputs, ..)| inputs.bucket == "held")
+        .map(|(inputs, ..)| StoreInputs {
+            bucket: inputs.bucket.clone(),
+            options: inputs.options.clone(),
+            env: inputs.env.clone(),
+        })
+        .unwrap();
+    let slower = Arc::new((*first).clone());
+    let kept = hold_store(held, slower, store_clock()).unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &kept),
+        "a slower build replaced a held store"
+    );
+
+    // At its age limit the store is built again, and the new one is held.
+    STORE_CLOCK_SKEW.store(STORE_MAX_AGE.as_secs(), Ordering::Relaxed);
+    let renewed = store(&holding);
+    STORE_CLOCK_SKEW.store(0, Ordering::Relaxed);
+    assert!(!Arc::ptr_eq(&first, &renewed), "an expired store served");
+    STORE_CLOCK_SKEW.store(STORE_MAX_AGE.as_secs(), Ordering::Relaxed);
+    assert!(
+        Arc::ptr_eq(&renewed, &store(&holding)),
+        "the new store is held"
+    );
+    STORE_CLOCK_SKEW.store(0, Ordering::Relaxed);
 }
