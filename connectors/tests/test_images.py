@@ -1,6 +1,7 @@
 """The reader image's Python scan passes only a complete listing with no match."""
 
 import io
+import os
 import subprocess
 import tarfile
 from pathlib import Path
@@ -76,3 +77,81 @@ def test_padding_after_the_end_of_archive_passes(tmp_path):
     # the producer with SIGPIPE and fail a clean image.
     path = archive(tmp_path, "usr/bin/fyrr")
     assert scan(f"bash -c 'cat {path}; head -c 50000000 /dev/zero'") == (0, "clean")
+
+
+REPO = Path(__file__).parents[2]
+# Records every call; `create` hands out container-1, container-2, ... and `cp`
+# copies the supplied binary out, fails, or copies other bytes, as told.
+DOCKER = """#!/usr/bin/env bash
+echo "$*" >> "$FAKE_ROOT/events"
+case "$1" in
+  create)
+    count=$(( $(cat "$FAKE_ROOT/created" 2>/dev/null || echo 0) + 1 ))
+    echo "$count" > "$FAKE_ROOT/created"
+    echo "container-$count" ;;
+  cp)
+    [[ "$FAKE_COPY" != fails ]] || { echo 'Error: copy failed' >&2; exit 1; }
+    source="$FAKE_BINARIES/${4##*/packaged-}"
+    [[ "$FAKE_COPY" != differs ]] || source=/dev/null
+    cp "$source" "$4" ;;
+  image) exit 1 ;;
+esac
+"""
+
+
+def images(tmp_path, copy):
+    """Runs the real scripts/images --binaries in a disposable checkout up to
+    the wheel build, which fails, with a recording Docker substitute."""
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    for name in ("images", "lib.sh", "pins.env"):
+        (root / "scripts" / name).write_bytes((REPO / "scripts" / name).read_bytes())
+    (root / "scripts/check-chart").write_text("#!/bin/sh\n")
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "docker").write_text(DOCKER)
+    (tools / "uv").write_text("#!/bin/sh\nexit 1\n")
+    binaries = tmp_path / "binaries"
+    binaries.mkdir()
+    for name in ("fyrr", "fyrr-reader"):
+        (binaries / name).write_text(f"{name} binary\n")
+    executables = [*binaries.iterdir(), *tools.iterdir(), root / "scripts/images"]
+    for path in [*executables, root / "scripts/check-chart"]:
+        path.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tools}:{os.environ['PATH']}",
+        "CARGO_HOME": str(root / "no-cargo"),
+        "FAKE_ROOT": str(root),
+        "FAKE_BINARIES": str(binaries),
+        "FAKE_COPY": copy,
+    }
+    result = subprocess.run(
+        [str(root / "scripts/images"), "--binaries", str(binaries)],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    events = (root / "events").read_text().splitlines()
+    created = [f"container-{n}" for n in range(1, int((root / "created").read_text()) + 1)]
+    return result, events, created
+
+
+@pytest.mark.parametrize("copy", ["fails", "differs", "succeeds"])
+def test_each_copy_container_is_removed_once(tmp_path, copy):
+    result, events, created = images(tmp_path, copy)
+    # The run stops at the copy check, or at the stand-in wheel build after it.
+    assert result.returncode != 0
+    removed = [event.split()[-1] for event in events if event.startswith("rm ")]
+    assert sorted(removed) == created
+    if copy == "fails":
+        assert created == ["container-1"]
+        assert "Error: copy failed" in result.stderr
+    elif copy == "differs":
+        assert created == ["container-1"]
+        assert "does not contain" in result.stderr
+    else:
+        assert created == ["container-1", "container-2"]
+        assert result.stdout.count("packages the prebuilt") == 2
+        assert "building examples/markdown-provider failed" in result.stderr
