@@ -61,11 +61,12 @@ jobs:
           sudo mkswap /fyrr-swapfile >/dev/null
           sudo swapon /fyrr-swapfile
 
+      # As in ci.yml: scripts/doctor checks rustfmt and clippy.
       - name: Install the pinned Rust toolchain
         if: steps.select.outputs.count != '0'
         run: |
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$channel" --profile minimal
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
           rustup default "$channel"
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -89,7 +90,10 @@ jobs:
           FYRR_CI_REVISION: ${{ github.sha }}
           CI_PRIVATE: ${{ github.event.repository.private }}
         run: |
-          args=()
+          # doctor prepares what ci.yml's full run prepares before any case:
+          # the uv-managed Python and connectors/.venv, which the cases run
+          # providers in, and the pinned tools.
+          args=(--step=doctor)
           while IFS= read -r row; do args+=("--step=$row"); done < "$RUNNER_TEMP/rows"
           if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
           scripts/ci "${args[@]}"
