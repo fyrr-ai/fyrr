@@ -568,7 +568,7 @@ async fn no_claim_waits_for_a_dense_search(
     }
 
     config.embedding.reader_live = true;
-    let (settled, _, warm) = measured[0];
+    let (settled, _, _) = measured[0];
     let native = PreparationReservation::cache_bytes(&manifest);
     // Without room in the mirror a fetch settles, with no need for the memory.
     let fetch = serde_json::json!({"source_id": "allowed", "root_id": "0.txt"});
@@ -593,10 +593,11 @@ async fn no_claim_waits_for_a_dense_search(
         assert_eq!(reservation.bytes(), settled, "mirror of {mirror} bytes");
     }
     // One namespace answered a fetch and has warmed, a second is idle: a third
-    // is funded in full where the first alone has settled.
+    // is funded in full where the first alone has settled, and only then.
     let mut reader = PreparedReader::open(&config).await.unwrap();
     with_returning_claim(&mut reader);
     let (first, pool) = served_memory(&reader);
+    let claimed = first.bytes();
     let directory = PreparedReader::mirror_dataset_directory(&config).unwrap();
     let service = crate::serve::start(reader).await.unwrap();
     let call = ToolCall::Fetch(serde_json::from_value(fetch).unwrap());
@@ -608,12 +609,17 @@ async fn no_claim_waits_for_a_dense_search(
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!(first.bytes(), settled);
+    let returned = pages(claimed - first.bytes());
+    assert_ne!(returned, 0);
     let open = || async {
         PreparedReader::open_in(&config, pool.clone(), 1024 * 1024, Some(directory.clone()))
             .await
             .unwrap()
     };
     let second = open().await;
+    // The readers this closure opens claim as the second does, without the
+    // returning claim of the first.
+    let warm = second.preparation_reservation.warm_bytes();
     let warming = second.test_hooks.clone();
     warming.cache_warming.enabled.store(true, Ordering::SeqCst);
     let _second = crate::serve::start(second).await.unwrap();
@@ -623,6 +629,15 @@ async fn no_claim_waits_for_a_dense_search(
         .clone()
         .try_acquire_many_owned(u32::try_from(pool.permits.available_permits() - third).unwrap())
         .unwrap();
+    // Without the pages the first namespace's settlement returned, the third
+    // cannot fund its native caches.
+    let unreturned = pool
+        .permits
+        .clone()
+        .try_acquire_many_owned(u32::try_from(returned).unwrap())
+        .unwrap();
+    assert!(open().await.readiness_state().cache_degraded);
+    drop(unreturned);
     let state = open().await.readiness_state();
     assert_ne!(state.state, GenerationState::Cold);
     assert!(!state.cache_degraded);
