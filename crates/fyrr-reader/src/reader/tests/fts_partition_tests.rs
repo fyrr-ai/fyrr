@@ -621,6 +621,9 @@ async fn fuzzy_hits(
 /// with deleted rows and a state marker in the table and under a request filter.
 #[tokio::test]
 async fn a_grant_of_every_document_finds_without_checks_what_its_checks_found() {
+    use arrow_array::cast::AsArray;
+    use futures::TryStreamExt;
+
     let mut words = one_edit("zebra", "zezra", 60);
     words.push("zezra".into());
     let (path, mut dataset) = words_dataset("fuzzy-every-document", &words).await;
@@ -654,8 +657,6 @@ async fn a_grant_of_every_document_finds_without_checks_what_its_checks_found() 
     assert_eq!(dataset.count_rows(None).await.unwrap(), 63);
     assert_eq!(super::authorization::content_rows(&dataset).await, Some(62));
 
-    use arrow_array::cast::AsArray;
-    use futures::TryStreamExt;
     // The grant of every document as `rebuild_admission` builds it: the row ids
     // of the live rows that are no state marker.
     let mut scan = dataset.scan();
