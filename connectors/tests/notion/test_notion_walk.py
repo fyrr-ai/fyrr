@@ -2,6 +2,7 @@
 that is complete or absent, and bounded work on a hostile workspace."""
 
 import json
+from datetime import timedelta
 
 import pytest
 from fake_notion import FakeNotion, block, ident
@@ -200,3 +201,162 @@ def test_a_listing_reads_no_table_children_while_content_renders_every_row(notio
     changes = index.sync()
     assert all(f"r{n}" in text(changes["plan"]) for n in range(7))
     assert notion.count(table) == 4
+
+
+def _nested(notion: FakeNotion) -> None:
+    """Pages and a database inside blocks, a database's rows, a page beneath a row."""
+    _forest(notion)
+    notion.page(
+        "c",
+        "root",
+        blocks=[
+            block("toggle", "Open", name="t"),
+            block("column_list", "", block("column", "", name="col"), name="cols"),
+        ],
+    )
+    notion.page("in-toggle", "c", under="t", blocks=_note("In a toggle."))
+    notion.page("deeper", "in-toggle", blocks=_note("Beneath it."))
+    notion.page("in-column", "c", under="col", blocks=_note("In a column."))
+    notion.database("toggled", "c", under="t")
+    notion.row("toggled-row", "toggled", title="Toggled row")
+    notion.page("under-toggled-row", "toggled-row", blocks=_note("Beneath a row."))
+
+
+def _rows_of(names: set[str], database: str) -> set[str]:
+    return {name for name in names if name.startswith(f"{database}-") or name == "under-row"}
+
+
+def test_rows_follow_a_database_moved_after_the_walk_found_it(
+    notion: FakeNotion, index: Index
+) -> None:
+    order = _forest(notion)
+    # The root's blocks list the database; it leaves the roots before its
+    # rows are read.
+    notion.after(lambda path, _: path == f"/v1/pages/{ident('a')}", lambda: notion.move("rows"))
+    published = set(index.sync())
+    assert published == set(order) - _rows_of(set(order), "row")
+    assert index.listing() == sorted(published | {"root"})
+
+
+def _move_block(notion: FakeNotion, name: str, page: str) -> None:
+    """Move a block, with what lies in it, to the end of another page."""
+    block_id, page_id = ident(name), ident(page)
+    record = notion._blocks[block_id]
+    notion.pages[record["page"]]["blocks"].remove(block_id)
+    record["parent"], record["page"] = ("page", page_id), page_id
+    notion.pages[page_id]["blocks"].append(block_id)
+
+
+BENEATH_TOGGLE = {"in-toggle", "deeper", "toggled-row", "under-toggled-row"}
+
+
+def test_pages_in_a_block_follow_the_block_moved_after_the_walk_found_them(
+    notion: FakeNotion, index: Index
+) -> None:
+    _nested(notion)
+    notion.page("elsewhere", None, blocks=_note("Outside."))
+    notion.after(
+        lambda path, _: path == f"/v1/pages/{ident('in-toggle')}",
+        lambda: _move_block(notion, "c/t", "elsewhere"),
+    )
+    published = set(index.sync())
+    assert not published & BENEATH_TOGGLE
+    assert "in-column" in published and "row-1" in published
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_pages_in_a_block_that_can_no_longer_be_read_are_not_published(
+    notion: FakeNotion, index: Index, status: int
+) -> None:
+    _nested(notion)
+    notion.fail(lambda path, _: path == f"/v1/blocks/{ident('c/t')}", status, "x", times=99)
+    published = set(index.sync())
+    assert not published & BENEATH_TOGGLE
+    assert "in-column" in published and "row-1" in published
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_rows_of_a_database_that_can_no_longer_be_read_are_not_published(
+    notion: FakeNotion, index: Index, status: int
+) -> None:
+    order = _forest(notion)
+    if status == 404:
+        notion.unshare("rows")
+        assert set(index.sync()) == set(order) - _rows_of(set(order), "row")
+    else:
+        # A database Notion refuses fails the walk.
+        notion.fail(lambda path, _: path == f"/v1/databases/{ident('rows')}", 403, "x", times=99)
+        with pytest.raises(ApiError):
+            index.sync()
+        assert not set(index.revisions) & {ident(name) for name in order if "row" in name}
+
+
+def test_a_page_moved_under_a_page_that_left_the_roots_is_not_published(
+    notion: FakeNotion, index: Index
+) -> None:
+    """The walk placed `b` under the root and `a1` under `a`. Once `a1` is
+    found under `b`, which has left the roots since, neither place holds."""
+    order = _forest(notion)
+
+    def move() -> None:
+        notion.move("b")
+        notion.move("a1", "b")
+
+    notion.after(lambda path, _: path == f"/v1/blocks/{ident('a')}/children", move)
+    published = set(index.sync())
+    assert published == set(order) - {"a1", "b", "b1"}
+
+
+def test_a_block_that_refuses_its_pages_stays_refused_after_the_parents_are_read_again(
+    notion: FakeNotion, index: Index
+) -> None:
+    """The listing reads every parent again for each recent search hint, and
+    the hint `c` reads its blocks again: the toggle refuses each time, so its
+    pages are never listed."""
+    notion.lead = timedelta(0)
+    _nested(notion)
+    notion.page("c")
+    notion.fail(lambda path, _: path == f"/v1/blocks/{ident('c/t')}", 403, "x", times=10_000)
+    listed = set(index.listing())
+    assert not listed & BENEATH_TOGGLE
+    assert {"c", "in-column", "row-1"} <= listed
+
+
+def test_rows_follow_a_database_moved_between_its_rows(notion: FakeNotion, index: Index) -> None:
+    order = _forest(notion)
+    # The first answer holds row-0 and row-1; the database leaves the roots
+    # once the second is read.
+    notion.after(
+        lambda path, sent: path.endswith("/query") and "start_cursor" in sent,
+        lambda: notion.move("rows"),
+    )
+    published = set(index.sync())
+    assert published == set(order) - {"row-2", "row-3", "row-4"}
+
+
+def test_pages_in_a_block_follow_the_block_moved_between_them(
+    notion: FakeNotion, index: Index
+) -> None:
+    notion.page("c", "root", blocks=[block("toggle", "Open", name="t")])
+    notion.page("first", "c", under="t", blocks=_note("First."))
+    notion.page("second", "c", under="t", blocks=_note("Second."))
+    notion.page("elsewhere", None, blocks=_note("Outside."))
+    notion.after(
+        lambda path, _: path == f"/v1/blocks/{ident('first')}/children",
+        lambda: _move_block(notion, "c/t", "elsewhere"),
+    )
+    published = set(index.sync())
+    assert "first" in published and "second" not in published
+
+
+def test_a_row_edited_while_its_database_was_briefly_unreadable_is_published(
+    notion: FakeNotion, index: Index
+) -> None:
+    """The walk queued by the root's edit finds the database gone once; the
+    row's own search hint still places it under the root."""
+    _forest(notion)
+    index.sync()
+    notion.row("row-2", "rows", title="Row 2, edited")
+    notion.page("root", blocks=_note("Root, edited."))
+    notion.fail(lambda path, _: path == f"/v1/databases/{ident('rows')}", 404, "x", times=1)
+    assert "row-2" in index.sync()

@@ -19,7 +19,8 @@ from .. import _http
 API_VERSION = "2025-09-03"
 PAGE_SIZE = 100
 MAX_WAIT_SECONDS = 60.0
-TIMEOUT_SECONDS = 60
+#: Connect, then read.
+TIMEOUT_SECONDS = (10, 60)
 #: Notion allows an integration about three requests per second.
 MIN_INTERVAL_SECONDS = 0.35
 # Only known codes may enter diagnostics; a syntactically plausible string
@@ -71,9 +72,9 @@ def session(token: str) -> requests.Session:
     return _http.session({"Authorization": f"Bearer {token}", "Notion-Version": API_VERSION})
 
 
-def _code(response: requests.Response) -> str:
+def _code(data: bytes) -> str:
     try:
-        code = json.loads(response.content)["code"]
+        code = json.loads(data)["code"]
     except (ValueError, KeyError, TypeError):
         return ""
     return code if isinstance(code, str) and code in _CODES else ""
@@ -111,17 +112,16 @@ class Client:
             json=body,
             timeout=TIMEOUT_SECONDS,
             stream=True,
+            allow_redirects=False,
         )
-        try:
-            response._content = _http.read_body(
+        with response:
+            data = _http.read_body(
                 response, _http.MAX_RESPONSE, ValueError("notion_response_limit")
             )
-        finally:
-            response.close()
         status = response.status_code
         if status < 300:
             try:
-                answer = response.json()
+                answer = json.loads(data)
             except ValueError:
                 answer = None
             if isinstance(answer, dict):
@@ -129,7 +129,7 @@ class Client:
                 return answer
             # Not Notion's JSON: a proxy in between.
             return _http.Retry(ApiError(status, "body", transient=True))
-        code = _code(response)
+        code = _code(data)
         if _retry.policy.retryable(status):
             after = _http.retry_after(response.headers.get("Retry-After", ""))
             wait = None if after is None else max(after, _retry.wait)

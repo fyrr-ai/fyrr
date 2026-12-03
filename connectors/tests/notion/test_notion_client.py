@@ -198,3 +198,31 @@ def test_retry_after_does_not_shorten_backoff(notion, header):
     _client().get(ROOT)
     assert 1 <= notion.sleeps[0] <= 2
     assert 2 <= notion.sleeps[1] <= 3
+
+
+def test_a_redirect_is_not_followed(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Redirecting(BaseAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sent: list[tuple[str, object]] = []
+
+        def send(self, request: requests.PreparedRequest, **kwargs) -> requests.Response:
+            self.sent.append((request.url or "", kwargs.get("timeout")))
+            response = requests.Response()
+            response.status_code = 302
+            response.headers["Location"] = "https://elsewhere.example/v1/pages"
+            response.raw = io.BytesIO(b"{}")
+            response.request = request
+            return response
+
+        def close(self) -> None:
+            pass
+
+    adapter = Redirecting()
+    session = requests.Session()
+    session.mount("https://", adapter)
+    monkeypatch.setattr(client, "session", lambda _token: session)
+    with pytest.raises(ApiError) as failure:
+        _client().get(ROOT)
+    assert failure.value.status == 302 and not failure.value.transient
+    assert adapter.sent == [(f"https://api.notion.com/v1/{ROOT}", (10, 60))]

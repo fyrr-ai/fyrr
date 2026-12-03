@@ -133,6 +133,16 @@ def test_too_many_roots_for_the_cursor_fail_instead_of_being_cut(
     assert index.cursor is None
 
 
+def test_fifty_seven_roots_sync_and_list(notion: FakeNotion, index: Index) -> None:
+    index.roots = [f"root-{number}" for number in range(57)]
+    for root in index.roots:
+        notion.page(root, None, blocks=_note(f"{root}."))
+    assert sorted(index.sync()) == sorted(index.roots)
+    assert len(index.cursor) <= 16 * 1024
+    assert index.sync() == {}
+    assert index.listing() == sorted(index.roots)
+
+
 def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(notion):
     """Alone, neither a page of located sections nor a quarantine marker holds
     a location bitmap; together each location column does, so their batch is
@@ -157,3 +167,23 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(noti
     limit = whole.get_total_buffer_size() - 1
     sizes = [changes.get_total_buffer_size() for changes in batches(limit)]
     assert len(sizes) == 2 and max(sizes) <= limit
+
+
+def test_a_page_search_shows_twice_is_deleted_once(notion: FakeNotion, index: Index) -> None:
+    """A page edited while search is paged moves to its front and shifts the
+    rest: a trashed page at the end of one answer opens the next one too."""
+    index.lookup = False
+    notion.search_trashed = True
+    for name in ("x", "gone", "z"):
+        notion.page(name, "root", blocks=_note(f"{name}."))
+    index.sync()
+    notion.trash("gone")
+    notion.page("z", blocks=_note("Z, edited."))
+    notion.after(
+        lambda path, sent: path == "/v1/search" and "start_cursor" not in sent,
+        lambda: notion.page("fresh", "root", blocks=_note("Fresh.")),
+    )
+    index.batches.clear()
+    index.sync()
+    deletes = [batch["gone"] for batch in index.batches if "gone" in batch]
+    assert [change["op"] for change in deletes] == ["delete"]
