@@ -63,7 +63,7 @@ from .permissions import PERMISSION_FIELDS, principals, readers, revision
 #: as it orders the republished file after its earlier export (`_order`).
 EXPORT_FORMAT = 2
 EXPORT_WORKERS = 8
-#: The worker's revision lookup takes at most this many documents.
+#: Permission documents gathered before a batch is cut.
 LOOKUP_ROWS = 256
 #: A My Drive file's own resource carries its permissions for who may share
 #: it; other users and shared-drive files need a list call.
@@ -107,6 +107,7 @@ def _run(operation):
             with ThreadPoolExecutor(EXPORT_WORKERS) as pool:
                 self._pool = pool
                 self._drives_lock = threading.Lock()
+                self._reread = set()
                 yield from operation(self, *args, **kwargs)
         finally:
             if hasattr(self, "_client"):
@@ -118,6 +119,8 @@ def _run(operation):
 class GoogleDrive(Connector[Settings, Scope]):
     _pool: ThreadPoolExecutor
     _drives_lock: threading.Lock
+    #: The shared drives whose members this run read again.
+    _reread: set[str]
     Settings = Settings
     Scope = Scope
 
@@ -172,17 +175,15 @@ class GoogleDrive(Connector[Settings, Scope]):
                 if not (user.get("suspended") or user.get("archived"))
             ]
             users = [user for user in active if not users or user in users]
-        return discover(self._client, scope, users)
+        return discover(self._client, scope, users, self._pool.map)
 
     def _published(self, roots: list[str]) -> dict[str, str] | None:
         """Published and pending revisions of `roots`; None without the worker."""
         lookup = self.context.lookup_revisions
         if lookup is None:
             return None
-        found: dict[str, str] = {}
-        for start in range(0, len(roots), LOOKUP_ROWS):
-            found.update(lookup(roots[start : start + LOOKUP_ROWS]))
-        return found
+        # The host asks the worker 256 roots at a time.
+        return lookup(roots) if roots else {}
 
     def _export(self, feed: Feed, file: dict[str, Any]) -> list[Section] | None:
         """The file's sections; `QUARANTINE` when it cannot be exported; None
@@ -349,6 +350,8 @@ class GoogleDrive(Connector[Settings, Scope]):
                             oversized.discard(change.root_id)
                 step()
                 durable = state.encode()
+            # Every read as the feed's user has ended: its sessions close.
+            self._client.release(feed.subject)
         if pending or durable != sent:
             yield flush()
 
@@ -382,7 +385,10 @@ class GoogleDrive(Connector[Settings, Scope]):
             # feed not yet listed into one already listed is in neither listing.
             # The changes of every feed since before the listing name such a file.
             began = datetime.now(UTC) + CLOCK_SKEW
-            since = Cursor(feeds={feed.key: start_token(self._client, feed) for feed in feeds})
+            tokens = self._pool.map(partial(start_token, self._client), feeds)
+            since = Cursor(
+                feeds={feed.key: token for feed, token in zip(feeds, tokens, strict=True)}
+            )
             # Any failed page raises: no final part, so nothing is deleted.
             for feed in feeds:
                 for files in listed(self._client, feed, types, fields):
@@ -469,8 +475,11 @@ class GoogleDrive(Connector[Settings, Scope]):
         with self._drives_lock:
             drive = drives.get(feed.drive_id or "")
             tokens, inherits = readers(listed, drive, feed.drive_id)
-            if drive is not None and not inherits:
-                # A member left since the drive was read, or a limited-access folder.
+            if drive is not None and not inherits and feed.drive_id not in self._reread:
+                # A member left since the drive was read, or a limited-access
+                # folder. Read once per run: a file that still does not show
+                # every member as inherited gets no container, only its own grants.
+                self._reread.add(feed.drive_id or "")
                 drive = drives[feed.drive_id or ""] = frozenset(
                     permission["id"] for permission in self._drive_permissions(feed.drive_id or "")
                 )
@@ -494,21 +503,24 @@ class GoogleDrive(Connector[Settings, Scope]):
         # once, so a revoke waits for the read to complete.
         drives: dict[str, frozenset[str]] = {}
         grants = []
-        for feed in feeds:
-            if feed.drive_id is not None:
-                members = self._drive_permissions(feed.drive_id)
-                drives[feed.drive_id] = frozenset(member["id"] for member in members)
-                tokens, _ = readers(members)
-                if state.grants.get(feed.drive_id) != revision(tokens):
-                    state.grants[feed.drive_id] = revision(tokens)
-                    grants.append(
-                        ContainerGrant(
-                            container_id=feed.drive_id,
-                            container_kind="drive",
-                            permission_revision=revision(tokens),
-                            readers=tokens,
-                        )
+        # Read in parallel, taken in feed order: the first drive whose read
+        # fails fails the read.
+        ids = [feed.drive_id for feed in feeds if feed.drive_id is not None]
+        for drive_id, members in zip(
+            ids, self._pool.map(self._drive_permissions, ids), strict=True
+        ):
+            drives[drive_id] = frozenset(member["id"] for member in members)
+            tokens, _ = readers(members)
+            if state.grants.get(drive_id) != revision(tokens):
+                state.grants[drive_id] = revision(tokens)
+                grants.append(
+                    ContainerGrant(
+                        container_id=drive_id,
+                        container_kind="drive",
+                        permission_revision=revision(tokens),
+                        readers=tokens,
                     )
+                )
         durable, sent = state.encode(), cursor
         pending: dict[str, DocumentPermission] = {}
 
@@ -558,6 +570,8 @@ class GoogleDrive(Connector[Settings, Scope]):
                             pending[document.root_id] = document
                 step()
                 durable = state.encode()
+            # Every read as the feed's user has ended: its sessions close.
+            self._client.release(feed.subject)
         if pending or durable != sent:
             yield from flush()
 
@@ -571,23 +585,29 @@ class GoogleDrive(Connector[Settings, Scope]):
                 budget.add(value, edges=int(edges), entries=int(not edges))
                 yield value
 
-        groups = {
-            group["email"]: list(
-                bounded(
-                    self._directory(
-                        f"groups/{quote(group['email'], safe='@')}/members",
-                        "members",
-                        maxResults=200,
-                        fields="email,type",
-                    ),
-                    edges=True,
+        def members_of(email: str) -> list[dict[str, Any]]:
+            return list(
+                self._directory(
+                    f"groups/{quote(email, safe='@')}/members",
+                    "members",
+                    maxResults=200,
+                    fields="email,type",
                 )
             )
+
+        emails = [
+            group["email"]
             for group in bounded(
                 self._directory(
                     "groups", "groups", customer="my_customer", maxResults=200, fields="email"
                 )
             )
+        ]
+        # Read in parallel, taken in Directory order; the budget is charged
+        # here, and the first group whose read fails fails the snapshot.
+        groups = {
+            email: list(bounded(members, edges=True))
+            for email, members in zip(emails, self._pool.map(members_of, emails), strict=True)
         }
         users, found = principals(self._directory_users(), groups)
         snapshot_id = hashlib.sha256(f"{cursor}:{time.time_ns()}".encode()).hexdigest()

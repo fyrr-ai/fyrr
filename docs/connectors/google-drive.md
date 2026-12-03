@@ -110,7 +110,10 @@ exactly `scope.owners`.
 - JSON success and error bodies are streamed with a 16 MiB limit. Each
   paginated list or changes read allows at most 10,000 pages as a backstop
   against a nonterminating upstream read. File listings request 100 files
-  per page, allowing up to 1,000,000 files per feed when pages are full.
+  per page and the full-ID listing 1,000, Drive's largest page. The full-ID
+  listing takes at most 200,000 files per source: a larger source fails it
+  (`google_drive_aggregate_limit`), so it never deletes; split it into
+  sources with disjoint `owners` or drives.
   Repeated or malformed page tokens fail the read. These limits refuse an
   incomplete read rather than reporting it as complete.
 - 429, rate-limit 403s, 5xx and transport errors back off with jitter and
@@ -118,7 +121,17 @@ exactly `scope.owners`.
   failing stalls its feed rather than being skipped. Other 403 and 404
   responses are authoritative.
 - Sheets are read up to 20 million cells per workbook. Export runs on a
-  pool of eight requests per page.
+  pool of eight requests per page. The same pool reads each user's shared
+  drives, each feed's start token, each shared drive's members and each
+  group's members; results are taken in the order a serial read would take
+  them, and the first failed read fails the pass. With named
+  `shared_drives`, users are asked eight at a time until every named drive
+  has a reader. A user's sessions close when the feed read as that user
+  ends.
+- A shared drive's members are read once per pass, and at most once more
+  when a file does not show every member as inherited; a file that still
+  does not gets no container, only its own grants. A folder's parent and
+  its limited-access flag are read together, once per pass and user.
 - The cursor is capped at 16 KiB; split sources with disjoint `owners`
   if their feed state exceeds that bound.
 - A suspended user's My Drive leaves the scope at the next listing; an

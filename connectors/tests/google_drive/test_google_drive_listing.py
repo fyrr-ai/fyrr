@@ -51,3 +51,37 @@ def test_an_invalid_token_during_listing_catch_up_never_completes(
         assert error.status == 400
     assert not any(part.last and part.complete for part in parts)
     assert "/drive/v3/changes" in drive.paths()
+
+
+def test_the_listing_asks_for_drives_largest_page(drive: FakeDrive, index: Index) -> None:
+    _world(drive)
+    index.listing()
+    sizes = {params["pageSize"] for path, params in _listings(drive)}
+    assert sizes == {"1000"}
+
+
+def _listings(drive: FakeDrive):
+    return [
+        (path, params)
+        for _, path, params in drive.requests
+        if (path.endswith("/files") and "'me' in owners" in params.get("q", ""))
+        or (path.endswith("/files") and params.get("corpora") == "drive")
+    ]
+
+
+@pytest.mark.parametrize(("files", "complete"), [(5, True), (6, False)])
+def test_a_listing_takes_files_up_to_its_bound(
+    drive: FakeDrive, index: Index, monkeypatch: pytest.MonkeyPatch, files: int, complete: bool
+) -> None:
+    """At most `bounds.MAX_ENTRIES` file IDs per source listing (200,000);
+    one more fails the listing, which then deletes nothing."""
+    from fyrr_connectors.google_drive import bounds
+
+    monkeypatch.setattr(bounds, "MAX_ENTRIES", 5)
+    for number in range(files):
+        drive.put(f"doc-{number}", b"Text.", owner=ALICE)
+    if complete:
+        assert len(index.listing()) == files
+    else:
+        with pytest.raises(ValueError, match="google_drive_aggregate_limit"):
+            list(index.run("reconcile"))

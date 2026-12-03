@@ -43,13 +43,28 @@ class ApiError(_http.ApiError):
         self.location = location
 
 
-def authorized_session(key: Mapping[str, Any], subject: str, api: str) -> requests.Session:
+class Credentials:
+    """The service account's credentials: parsed and built once per API, then
+    derived for each subject."""
+
+    def __init__(self, key: Mapping[str, Any]) -> None:
+        self.key = key
+        self._built: dict[str, service_account.Credentials] = {}
+        self._lock = threading.Lock()
+
+    def acting_as(self, subject: str, api: str) -> service_account.Credentials:
+        with self._lock:
+            if api not in self._built:
+                scopes = [DRIVE_SCOPE] if api == DRIVE else list(DIRECTORY_SCOPES)
+                self._built[api] = service_account.Credentials.from_service_account_info(
+                    self.key, scopes=scopes
+                )
+            return self._built[api].with_subject(subject)
+
+
+def authorized_session(credentials: Credentials, subject: str, api: str) -> requests.Session:
     """A session that acts as `subject` on one API. The tests replace this function."""
-    scopes = [DRIVE_SCOPE] if api == DRIVE else list(DIRECTORY_SCOPES)
-    credentials = service_account.Credentials.from_service_account_info(
-        key, scopes=scopes, subject=subject
-    )
-    return AuthorizedSession(credentials)
+    return AuthorizedSession(credentials.acting_as(subject, api))
 
 
 def _json(response: requests.Response) -> dict[str, Any]:
@@ -81,29 +96,37 @@ class Client:
             self._key = json.loads(service_account_key)
         except ValueError:
             raise ValueError("google_drive_service_account_invalid") from None
+        self._credentials = Credentials(self._key)
         self._endpoint = endpoint
-        self._local = threading.local()
         self._lock = threading.Lock()
-        self._sessions: list[requests.Session] = []
+        #: One session per thread, subject and API, until the subject is released.
+        self._sessions: dict[tuple[int, str, str], requests.Session] = {}
 
     def _session(self, subject: str, api: str) -> requests.Session:
-        sessions = getattr(self._local, "sessions", None)
-        if sessions is None:
-            sessions = self._local.sessions = {}
-        if (subject, api) not in sessions:
-            session = authorized_session(self._key, subject, api)
-            sessions[subject, api] = session
+        key = (threading.get_ident(), subject, api)
+        with self._lock:
+            session = self._sessions.get(key)
+        if session is None:
+            session = authorized_session(self._credentials, subject, api)
             with self._lock:
-                self._sessions.append(session)
-        return sessions[subject, api]
+                self._sessions[key] = session
+        return session
+
+    def release(self, subject: str) -> None:
+        """Close the subject's sessions in every thread: no read as that
+        subject is running. A later read opens new ones."""
+        with self._lock:
+            released = [key for key in self._sessions if key[1] == subject]
+            sessions = [self._sessions.pop(key) for key in released]
+        for session in sessions:
+            session.close()
 
     def close(self) -> None:
         # Called after all run workers have stopped.
         with self._lock:
-            for session in self._sessions:
-                session.close()
-            self._sessions.clear()
-            self._local = threading.local()
+            sessions, self._sessions = list(self._sessions.values()), {}
+        for session in sessions:
+            session.close()
 
     @_http.retry(
         _http.RetryPolicy(wait_cap=MAX_WAIT_SECONDS, jitter=True),

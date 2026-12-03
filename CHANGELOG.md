@@ -9,6 +9,18 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Google Drive reads per user and per group in parallel: each user's shared drives, each
+  feed's start token, each shared drive's members and each group's members run on the
+  sync's pool of eight, taken in the order a serial read takes them. A shared drive's
+  members are read again at most once per pass, a folder's parent and limited-access flag
+  in one read without holding a lock, and a feed's sessions close when its read ends. With
+  named `shared_drives`, discovery stops once each has a reader. The full-ID listing asks
+  for 1,000 files per page; the documentation now states its bound of 200,000 files per
+  source. On the fake with 5 ms per request: an idle content sync of 500 users 6.7 s →
+  3.9 s, a members sync of 1,000 groups 6.1 s → 0.9 s, the first permissions read of a
+  drive with 500 folders 3.5 s → 1.1 s and 1,021 → 1,012 requests
+  ([#765](https://github.com/fyrr-ai/fyrr/issues/765)).
+
 - A Jira run reads each project, the application-role list, each group named by a holder or
   comment and each project's role catalog once, and once more before it hands anything over;
   one that moved fails the run. A content sync packs its changes with the SDK's
