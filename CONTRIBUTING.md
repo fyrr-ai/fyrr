@@ -142,10 +142,22 @@ Keycloak and long maintenance/history campaigns. Cases excluded by the tier
 are `n/e` in `case-plan.json` and row results; wholly excluded rows are `n/e`
 in `summary.txt`. A mixed row counts only its selected cases as passed.
 
-PRs and pushes to main run `--quick`. Changes confined to
-`examples/quickstart/` run the local quickstart row when successful CI has
-cached a binary for their exact base commit on main. A cache miss runs the
-usual quick tier. The `v*` tags run the full tier and then build the release
+PRs and pushes to main run `--quick`. Beside it, a PR that touches `crates/`
+runs the full-tier rows its changed paths select
+(`.github/workflows/ci-rows.yml`). `scripts/ci-rows-for-paths` maps reader
+sources to `local: retrieval-publication` and `local: tools`, the reader's
+authentication, HTTP and serving code also to `local: identity`, writer
+maintenance to `local: maintenance` and writer apply/listing code to
+`local: incremental`. The test modules `scripts/ci-cases.json` gives each of
+those rows select that row, and the shared harness
+`crates/fyrr/tests/dense_path.rs` selects every row that runs cases from it.
+A path the map does not name selects nothing, and a PR that touches no
+`crates/` path starts no job. The job's wall time is a notice on the PR's
+checks. When a selected set takes longer than the quick tier, narrow the map.
+
+Changes confined to `examples/quickstart/` run the local quickstart row when
+successful CI has cached a binary for their exact base commit on main. A cache
+miss runs the usual quick tier. The `v*` tags run the full tier and then build the release
 artifacts and images in a separate job (see
 [Releasing](#releasing)).
 New PR commits cancel superseded CI runs. On main, the active run finishes
