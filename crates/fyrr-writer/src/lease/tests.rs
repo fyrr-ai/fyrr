@@ -335,7 +335,7 @@ async fn a_slow_renewal_within_the_ttl_keeps_the_lease_on_local_storage() {
         .expect("the first renewal reached its write");
     let held = tokio::time::Instant::now();
     tokio::time::sleep(Duration::from_secs(42)).await;
-    let (slow_version, _) = stored().await;
+    let (slow_version, slow_expires) = stored().await;
     resume.notify_one();
     // Just before the expiry the slow renewal wrote, a newer one is stored, and
     // its expiry is a TTL after it (wall time barely moves in paused time).
@@ -345,6 +345,7 @@ async fn a_slow_renewal_within_the_ttl_keeps_the_lease_on_local_storage() {
         version, slow_version,
         "no renewal before the expiry the slow one wrote"
     );
+    assert!(expires > slow_expires, "the renewal moved the expiry");
     let ahead = (expires - fyrr_core::clock::now()).to_std().unwrap();
     assert!(
         ahead > ttl * 3 / 4,
