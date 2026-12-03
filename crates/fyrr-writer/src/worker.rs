@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use fyrr_core::connector::SyncKind;
 use rustix::process::{
-    Pid, Resource, Rlimit, Signal, WaitOptions, kill_process, kill_process_group,
-    set_child_subreaper, setrlimit, waitpid,
+    Pid, Resource, Rlimit, Signal, WaitOptions, getpgrp, getpid, getppid,
+    kill_current_process_group, kill_process, kill_process_group, set_child_subreaper,
+    set_parent_process_death_signal, setrlimit, waitpid,
 };
 use serde::{Deserialize, Serialize};
 
@@ -150,6 +151,48 @@ pub fn initialize() -> io::Result<()> {
             maximum: Some(0),
         },
     )?;
+    follow_supervisor()
+}
+
+/// Ends the worker's process group, the Python host and the provider's
+/// children with it, when the supervisor dies without killing it: a
+/// supervisor that ran no drop (`SIGKILL`, the OOM killer, `Ctrl-C` on
+/// `writer sync`) would leave it holding the source's cursor lease. The
+/// parent-death signal fires when the supervisor's spawning thread ends; each
+/// supervisor spawns and reaps its workers on one thread. The supervisor's PID
+/// is in the result socket name, `fyrr-worker-<pid>-<n>`; a worker started any
+/// other way is left alone.
+fn follow_supervisor() -> io::Result<()> {
+    let supervisor = std::env::var("FYRR_WORKER_RESULT").ok().and_then(|name| {
+        let (pid, _) = name.strip_prefix("fyrr-worker-")?.split_once('-')?;
+        Pid::from_raw(pid.parse().ok()?)
+    });
+    let Some(supervisor) = supervisor else {
+        return Ok(());
+    };
+    let end = || {
+        // Only a group this worker leads: the supervisor starts each in its own.
+        if getpgrp() == getpid() {
+            let _ = kill_current_process_group(Signal::KILL);
+        }
+        std::process::exit(1);
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let mut ended = {
+        let _context = runtime.enter();
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?
+    };
+    std::thread::spawn(move || {
+        runtime.block_on(ended.recv());
+        end();
+    });
+    set_parent_process_death_signal(Some(Signal::TERM))?;
+    // A supervisor that died before the signal was set is no longer the parent.
+    if getppid() != Some(supervisor) {
+        end();
+    }
     Ok(())
 }
 

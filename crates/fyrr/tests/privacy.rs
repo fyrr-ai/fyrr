@@ -1187,6 +1187,100 @@ mod providers {
         worker_descendants_case(true);
     }
 
+    /// A supervisor killed without running its drop takes its worker's process
+    /// group with it: the worker, its Python host and the provider's child.
+    #[test]
+    fn a_worker_group_ends_with_its_supervisor() {
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+        let mut sentinels = Sentinels::new();
+        let sandbox = Sandbox::new("privacy-worker-orphan");
+        let pid_file = sandbox.output().join("child.pid");
+        let mut data: serde_json::Value =
+            serde_json::from_str(&provider_fixture(&mut sentinels)).unwrap();
+        data["pid_file"] = pid_file.to_str().unwrap().into();
+        let fixture = sandbox.input("docs.json", &data.to_string());
+        let config = sandbox.input(
+            "fyrr.toml",
+            &config_with(&source(
+                "review",
+                "sentinel-review",
+                &fixture,
+                "mode = \"child-timeout\"",
+            )),
+        );
+        let mut supervisor = common::fyrr()
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "writer",
+                "sync",
+                "--dry-run",
+                "--timeout",
+                "120s",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !pid_file.exists() && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The worker is the supervisor's child, and leads its own process group.
+        let children = |pid: u32| -> Vec<u32> {
+            std::fs::read_dir(format!("/proc/{pid}/task"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|task| std::fs::read_to_string(task.path().join("children")).ok())
+                .flat_map(|text| {
+                    text.split_whitespace()
+                        .filter_map(|pid| pid.parse().ok())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let workers = children(supervisor.id());
+        assert!(pid_file.exists(), "the provider did not start its child");
+        assert_eq!(workers.len(), 1, "{workers:?}");
+        let group = workers[0];
+        // Live members of the group: state and process group from `/proc/<pid>/stat`.
+        let members = || -> Vec<u32> {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| {
+                    let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+                    let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+                    let mut fields = stat.rsplit_once(") ")?.1.split(' ');
+                    let state = fields.next()?;
+                    let pgrp: u32 = fields.nth(1)?.parse().ok()?;
+                    (pgrp == group && !matches!(state, "Z" | "X")).then_some(pid)
+                })
+                .collect()
+        };
+        assert!(members().len() >= 3, "{:?}", members());
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !members().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survivors = members();
+        if !survivors.is_empty() {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{group}")])
+                .status();
+        }
+        assert_eq!(
+            survivors,
+            [] as [u32; 0],
+            "the worker group outlived its supervisor"
+        );
+    }
+
     #[test]
     fn scalar_secret_arrays_are_never_printed_as_aggregates() {
         let mut sentinels = Sentinels::new();
