@@ -40,7 +40,12 @@ done
 # Keep the previous bundle until the new one passes every check.
 mkdir -p -- "$OUT"
 STAGING="$(mktemp -d -- "$DESTINATION.tmp.XXXXXXXXXX")"
-trap 'rm -rf -- "$STAGING"' EXIT
+cleanup() {
+  # An interrupted swap puts the previous bundle back.
+  [[ -e "$DESTINATION" || ! -d "$STAGING/previous" ]] || mv -T -- "$STAGING/previous" "$DESTINATION"
+  rm -rf -- "$STAGING"
+}
+trap cleanup EXIT
 DIR="$STAGING/release"
 mkdir -- "$DIR"
 platforms=()
@@ -81,7 +86,7 @@ done
   done
 } >"$DIR/manifest.txt"
 (cd "$DIR" && sha256sum -- * >SHA256SUMS && sha256sum --check --quiet SHA256SUMS)
-rm -rf -- "$DESTINATION"
+[[ ! -e "$DESTINATION" ]] || mv -T -- "$DESTINATION" "$STAGING/previous"
 mv -T -- "$DIR" "$DESTINATION"
 log "done: ${DESTINATION} (${#platforms[@]} platform(s), $(grep -c . "$DESTINATION/SHA256SUMS") files, SHA256SUMS verified); nothing was published"
 cat "$DESTINATION/manifest.txt"

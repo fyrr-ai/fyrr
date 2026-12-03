@@ -287,6 +287,59 @@ def test_failed_swap_restores_the_previous_bundle(release_root, tmp_path):
     assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
 
 
+def platform_bundle(directory, platform, payload):
+    """A platform directory as scripts/release writes it, reduced to what the combiner reads."""
+    directory.mkdir(parents=True)
+    (directory / "manifest.txt").write_text(
+        f"fyrr 1.2.3\ncommit 0123456789ab\nplatform {platform}\n"
+    )
+    (directory / f"fyrr-1.2.3-{platform}").write_text(payload)
+    (directory / "LICENSE").write_text("license")
+    subprocess.run(["bash", "-c", "sha256sum -- * >SHA256SUMS"], cwd=directory, check=True)
+    return directory
+
+
+def combine(root, tools, out, inputs):
+    script = root / "scripts/release-combine"
+    if not script.exists():
+        script.write_bytes((REPO / "scripts/release-combine").read_bytes())
+        script.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "FAKE_ROOT": str(root)}
+    command = [str(script), "--version", "1.2.3", "--out", str(out), *map(str, inputs)]
+    return subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+
+
+def test_failed_combine_swap_keeps_the_previous_bundle(release_root, tmp_path):
+    root, tools, _ = release_root
+    out = tmp_path / "out"
+    bundle = out / "fyrr-1.2.3"
+    inputs = {
+        build: [platform_bundle(tmp_path / build / p, p, f"{p} {build}") for p in PLATFORMS]
+        for build in ("first", "second")
+    }
+    first = combine(root, tools, out, inputs["first"])
+    assert first.returncode == 0, first.stderr
+    before = verified(bundle)
+    assert before["fyrr-1.2.3-linux-x86_64"] == b"linux-x86_64 first"
+
+    # The final rename fails: the previous bundle stays, complete and verified.
+    (root / "mv-fails").touch()
+    failed = combine(root, tools, out, inputs["second"])
+    assert failed.returncode != 0
+    assert "No space left on device" in failed.stderr
+    assert verified(bundle) == before
+    assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
+
+    # A clean retry installs the new bundle.
+    (root / "mv-fails").unlink()
+    retried = combine(root, tools, out, inputs["second"])
+    assert retried.returncode == 0, retried.stderr
+    after = verified(bundle)
+    assert after["fyrr-1.2.3-linux-aarch64"] == b"linux-aarch64 second"
+    assert after["manifest.txt"].decode().startswith(f"fyrr 1.2.3\ncommit 0123456789ab\n{MANIFEST}")
+    assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
+
+
 def test_image_free_host_compile_still_requires_the_pinned_mbx(release_root, tmp_path):
     root, tools, binaries = release_root
     failed = release(root, tools, binaries, tmp_path / "out", "--no-images", supplied=False)
