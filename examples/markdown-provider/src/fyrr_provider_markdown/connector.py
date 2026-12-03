@@ -5,7 +5,9 @@ batches of at most `batch_size` and the writer's row and byte limits; the
 cursor after a batch is the last file's `mtime_ns:path`, so a later sync
 resumes after it. A file without text (empty or headings only) is sent as a
 delete; one whose row alone is over a batch's bytes is sent as an invalid
-document (a single `"\\0"` section), which fyrr quarantines. Removed files
+document (a single `"\\0"` section), which fyrr quarantines. Front-matter
+values and headings are cut to the metadata limits (1,024 bytes, 32 labels),
+control characters becoming spaces. Removed files
 are not seen by content syncs; the full-ID listing (reconcile) lists every
 file in scope, in parts within the writer's limits, and is complete, so fyrr
 derives them.
@@ -19,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -40,7 +43,12 @@ from fyrr_connectors import (
     setting,
 )
 from fyrr_connectors.arrow import batch_weight
-from fyrr_connectors.validate import MAX_ID_BYTES, check_text
+from fyrr_connectors.validate import (
+    MAX_ID_BYTES,
+    MAX_LABELS,
+    MAX_METADATA_VALUE_BYTES,
+    check_text,
+)
 
 
 class Settings(ConfigModel):
@@ -93,6 +101,13 @@ def _is_root_id(relative: str) -> bool:
     return True
 
 
+def _fit(value: str) -> str | None:
+    """A display value as the contract takes it: control characters become
+    spaces, the value is cut on a character boundary and stripped."""
+    spaced = "".join(" " if unicodedata.category(c) == "Cc" else c for c in value)
+    return spaced.encode()[:MAX_METADATA_VALUE_BYTES].decode("utf-8", "ignore").strip() or None
+
+
 def _front_matter(text: str) -> tuple[dict[str, str], str]:
     if not text.startswith("---\n"):
         return {}, text
@@ -115,7 +130,8 @@ def _sections(body: str) -> list[Section]:
     def flush() -> None:
         text = "\n".join(lines).strip()
         if text:
-            location = Location(kind="heading", label=heading) if heading else None
+            label = _fit(heading) if heading else None
+            location = Location(kind="heading", label=label) if label else None
             sections.append(Section(text=text, location=location))
 
     for line in body.splitlines():
@@ -173,10 +189,12 @@ class MarkdownConnector(Connector[Settings, Scope]):
             # A file without text (empty, or headings only) is no document;
             # deleting it removes what an earlier version of it published.
             return Delete(root_id=relative)
-        title = fields.get("title")
+        # Front matter is cut to the metadata limits, as the bundled connectors
+        # cut theirs: a value over them would refuse the whole read.
+        title = _fit(fields.get("title", ""))
         if title is None and sections[0].location is not None:
             title = sections[0].location.label
-        labels = [label.strip() for label in fields.get("labels", "").split(",") if label.strip()]
+        labels = [label for part in fields.get("labels", "").split(",") if (label := _fit(part))]
         modified = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
         return Upsert(
             root_id=relative,
@@ -185,8 +203,8 @@ class MarkdownConnector(Connector[Settings, Scope]):
                 source_uri=path.resolve().as_uri(),
                 source_type="markdown.file",
                 title=title or path.stem,
-                author=fields.get("author"),
-                labels=labels,
+                author=_fit(fields.get("author", "")),
+                labels=labels[:MAX_LABELS],
                 updated_at=modified,
             ),
             attributes=[f"markdown.directory={Path(relative).parent.as_posix()}"],

@@ -245,6 +245,32 @@ def test_a_document_over_a_batch_alone_is_quarantined(tmp_path: Path) -> None:
     assert _changes(edited) == [("upsert", "rich.md", ["line"])]
 
 
+def test_front_matter_over_the_metadata_limits_is_cut_to_them(tmp_path: Path) -> None:
+    # A value over 1,024 bytes, more than 32 labels, a control character and a
+    # heading over 1,024 bytes: each alone failed the read on every run.
+    _files(tmp_path, ["before.md", "wide.md", "after.md"])
+    wide = tmp_path / "wide.md"
+    stamp = wide.stat().st_mtime_ns
+    labels = ", ".join(f"label-{index}" for index in range(40))
+    wide.write_text(
+        f"---\ntitle: {'ž' * 512}x\nauthor: Ada\tLovelace\nlabels: {labels}\n---\n"
+        f"# {'h' * 1025}\n\nline\n",
+        encoding="utf-8",
+    )
+    os.utime(wide, ns=(stamp, stamp))
+    result = testkit.run_sync("markdown-dir", "content", scope={"root": str(tmp_path)})
+    assert _changes(result) == [
+        ("upsert", "before.md", ["body 0"]),
+        ("upsert", "wide.md", ["line"]),
+        ("upsert", "after.md", ["body 2"]),
+    ]
+    change = result.documents[0]["body"]["changes"][1]
+    assert change["metadata"]["title"] == "ž" * 512
+    assert change["metadata"]["author"] == "Ada Lovelace"
+    assert change["metadata"]["labels"] == [f"label-{index}" for index in range(32)]
+    assert change["sections"][0]["location"]["label"] == "h" * 1024
+
+
 def test_a_quarantined_document_and_its_neighbor_are_weighed_as_one_batch(
     tmp_path: Path,
 ) -> None:
