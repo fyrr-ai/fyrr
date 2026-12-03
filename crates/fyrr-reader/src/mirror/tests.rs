@@ -1808,6 +1808,90 @@ async fn a_read_without_room_refuses_a_size_the_manifest_does_not_state() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// `len` bytes that differ from one offset to the next.
+fn content(len: usize) -> Vec<u8> {
+    (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+}
+
+/// A pinned file of 100,000 bytes on a mirror of 60,000, read past it.
+async fn past_the_mirror(
+    name: &str,
+    object: usize,
+) -> (
+    PathBuf,
+    Arc<MirrorStore>,
+    Arc<object_store::memory::InMemory>,
+    Vec<fyrr_core::envelope::FileRef>,
+) {
+    let directory = temporary_directory(name);
+    let mirror = bound_mirror(&directory, 60_000);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    source
+        .put(
+            &Path::from("dataset.lance/data/f.lance"),
+            content(object).into(),
+        )
+        .await
+        .unwrap();
+    let files = vec![fyrr_core::envelope::FileRef {
+        path: "data/f.lance".into(),
+        size_bytes: 100_000,
+    }];
+    (directory, mirror, source, files)
+}
+
+/// A range read past the mirror lies within the manifest's size, of an
+/// object of that size: not past its end, after a fill that asked nothing.
+#[tokio::test]
+async fn a_range_past_the_mirror_stays_within_the_manifest() {
+    let (directory, mirror, source, files) = past_the_mirror("past-range", 110_000).await;
+    let _lease = mirror.pin(&files).await.unwrap();
+    let _ = mirror.prewarm(source.clone(), &files).await;
+    assert_eq!(mirror.totals().requests, 0, "the fill asks nothing");
+    let store = mirror.wrap("s3$bucket", source);
+    let path = Path::from("dataset.lance/data/f.lance");
+    assert!(store.get_range(&path, 100_000..100_010).await.is_err());
+    assert!(store.get_range(&path, 0..10).await.is_err());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A file read past the mirror once is read past it again with the same
+/// checks: an object replaced by one of another size is refused.
+#[tokio::test]
+async fn a_file_read_past_the_mirror_before_is_checked_again() {
+    let (directory, mirror, source, files) = past_the_mirror("past-again", 100_000).await;
+    let _lease = mirror.pin(&files).await.unwrap();
+    let store = mirror.wrap("s3$bucket", source.clone());
+    let path = Path::from("dataset.lance/data/f.lance");
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        content(100_000)
+    );
+    source.put(&path, content(90_000).into()).await.unwrap();
+    assert!(store.get(&path).await.is_err());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A body read past the mirror that ends before the manifest's size is an
+/// error, not a short answer.
+#[tokio::test]
+async fn a_short_body_past_the_mirror_is_an_error() {
+    let (directory, mirror, source, files) = past_the_mirror("past-short", 100_000).await;
+    let _lease = mirror.pin(&files).await.unwrap();
+    let store = mirror.wrap(
+        "s3$bucket",
+        Arc::new(StalledBodies {
+            inner: source,
+            release: Arc::default(),
+            short: true,
+        }),
+    );
+    let path = Path::from("dataset.lance/data/f.lance");
+    let read = async { store.get(&path).await?.bytes().await };
+    assert!(read.await.is_err());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// A checksum proof that cannot be read fails the read and leaves the
 /// complete file in place; only a digest that differs replaces it.
 #[tokio::test]
@@ -1882,11 +1966,13 @@ async fn prewarm_if_room_copies_the_files_after_one_without_room() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// An object store whose bodies stop halfway until `release` is notified.
+/// An object store whose bodies stop halfway until `release` is notified,
+/// or, when `short`, end there without an error.
 #[derive(Debug)]
 struct StalledBodies {
     inner: Arc<object_store::memory::InMemory>,
     release: Arc<tokio::sync::Notify>,
+    short: bool,
 }
 impl std::fmt::Display for StalledBodies {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1905,10 +1991,14 @@ impl ObjectStore for StalledBodies {
         let half = bytes.len() / 2;
         let release = self.release.clone();
         let (first, rest) = (bytes.slice(..half), bytes.slice(half..));
-        let body = futures::stream::iter([Ok(first)]).chain(futures::stream::once(async move {
-            release.notified().await;
-            Ok(rest)
-        }));
+        let short = self.short;
+        let body = futures::stream::iter([Ok(first)]).chain(
+            futures::stream::once(async move {
+                release.notified().await;
+                Ok(rest)
+            })
+            .take(usize::from(!short)),
+        );
         Ok(object_store::GetResult {
             payload: object_store::GetResultPayload::Stream(Box::pin(body)),
             ..self
@@ -1995,6 +2085,7 @@ async fn a_download_cancelled_mid_body_keeps_nothing() {
         Arc::new(StalledBodies {
             inner: source.clone(),
             release: release.clone(),
+            short: false,
         }),
     );
     let cut = tokio::time::timeout(

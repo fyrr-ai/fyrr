@@ -960,6 +960,7 @@ impl MirrorStore {
                     )
                 } else {
                     let (sender, receiver) = tokio::sync::watch::channel(None);
+                    let (mine, key_of_task) = (receiver.clone(), key.clone());
                     files.insert(
                         key,
                         Verification {
@@ -986,6 +987,17 @@ impl MirrorStore {
                         .map_err(std::io::Error::other)
                         .and_then(|r| r)
                         .map_err(Arc::new);
+                        // An error is no verdict on the file: it is not kept, so
+                        // the next read verifies again, whoever still waits.
+                        if result.is_err() {
+                            let mut files = crate::sync::lock(&pool.files);
+                            if files
+                                .get(&key_of_task)
+                                .is_some_and(|v| v.result.same_channel(&mine))
+                            {
+                                files.remove(&key_of_task);
+                            }
+                        }
                         sender.send_replace(Some(result));
                     });
                     (receiver, true)
@@ -1005,13 +1017,8 @@ impl MirrorStore {
             let Some(result) = receiver.borrow().clone() else {
                 unreachable!("the verification task has completed");
             };
-            match &result {
-                Ok(true) => {
-                    crate::sync::lock(&self.verified).insert(path.to_owned(), fingerprint);
-                }
-                Ok(false) => {}
-                // An error is no verdict on the file: the next read verifies it again.
-                Err(_) => Verifications::forget(path),
+            if matches!(result, Ok(true)) {
+                crate::sync::lock(&self.verified).insert(path.to_owned(), fingerprint);
             }
             return result.map_err(std::io::Error::other);
         }

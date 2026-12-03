@@ -137,10 +137,6 @@ impl MirrorStore {
             return self.pass_through(location, options, &counters).await;
         };
         let file = self.directory.join(name);
-        // A fill is answered without a request instead.
-        if crate::sync::lock(&self.oversized).contains(&file) && fill.is_none() {
-            return self.pass_through(location, options, &counters).await;
-        }
         let size = self
             .manifest_size(&file)
             .filter(|_| paged && self.ranged_class(location));
@@ -148,6 +144,10 @@ impl MirrorStore {
             && options.head
         {
             return Ok(Self::head_result(location, &file, size));
+        }
+        // A fill is answered without a request instead.
+        if crate::sync::lock(&self.oversized).contains(&file) && fill.is_none() {
+            return self.bypass(location, options, &counters, size).await;
         }
         if let Some((opened, metadata)) = self
             .open_verified_blob(&file)
@@ -173,7 +173,7 @@ impl MirrorStore {
         {
             if size > self.max_bytes {
                 Self::remember_oversized(&self.oversized, file);
-                return self.pass_through(location, options, &counters).await;
+                return self.bypass(location, options, &counters, Some(size)).await;
             }
             // An object that fits the mirror whole but not with its page map
             // is downloaded whole below: pages could not keep it.
@@ -240,8 +240,8 @@ impl MirrorStore {
         if let Some(size) = expected {
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
             let evict = fill.is_none_or(|fill| fill.evict);
-            let oversized = size > self.max_bytes;
-            let room = if oversized {
+            let room = if size > self.max_bytes {
+                Self::remember_oversized(&self.oversized, file.clone());
                 false
             } else if evict {
                 // The complete file supersedes any pages of the same object;
@@ -257,16 +257,7 @@ impl MirrorStore {
                 }
                 drop(_host);
                 drop(_lock);
-                let result = self.pass_through(location, options, counters).await?;
-                // A pinned data file has the size its manifest states, as after
-                // a download; only then are its later reads sent past the mirror.
-                if result.meta.size != size {
-                    return Err(Self::failure());
-                }
-                if oversized {
-                    Self::remember_oversized(&self.oversized, file);
-                }
-                return Ok(result);
+                return self.bypass(location, options, counters, Some(size)).await;
             }
             let output = std::fs::OpenOptions::new()
                 .write(true)
@@ -290,7 +281,7 @@ impl MirrorStore {
         }
         if metadata.size > self.max_bytes {
             Self::remember_oversized(&self.oversized, file);
-            return self.pass_through(location, options, counters).await;
+            return self.bypass(location, options, counters, expected).await;
         }
         let mut output = if let Some(reserved) = reserved {
             reserved
@@ -304,7 +295,7 @@ impl MirrorStore {
             if !self.make_room(metadata.size)? {
                 drop(_host);
                 drop(_lock);
-                return self.pass_through(location, options, counters).await;
+                return self.bypass(location, options, counters, expected).await;
             }
             let output = std::fs::OpenOptions::new()
                 .write(true)
@@ -364,6 +355,70 @@ impl MirrorStore {
         Self::blob_result(location, file, options, opened, metadata)
     }
 
+    /// A read past the mirror. Of a file whose manifest states `size`, it
+    /// serves exactly the manifest's bytes or fails: a range lies within
+    /// `size`, the object has that size, and the body ends at the requested
+    /// length, neither short nor long.
+    async fn bypass(
+        &self,
+        location: &Path,
+        mut options: GetOptions,
+        counters: &IoCounters,
+        size: Option<u64>,
+    ) -> Result<GetResult> {
+        let Some(size) = size else {
+            return self.pass_through(location, options, counters).await;
+        };
+        let range = match &options.range {
+            Some(range) => range.as_range(size).map_err(|source| Error::Generic {
+                store: "fyrr immutable mirror",
+                source: Box::new(source),
+            })?,
+            None => 0..size,
+        };
+        if options.range.is_some() {
+            options.range = Some(GetRange::Bounded(range.clone()));
+        }
+        let head = options.head;
+        let mut result = self.pass_through(location, options, counters).await?;
+        if result.meta.size != size || (!head && result.range != range) {
+            return Err(Self::failure());
+        }
+        if head {
+            return Ok(result);
+        }
+        let payload = std::mem::replace(
+            &mut result.payload,
+            GetResultPayload::Stream(futures::stream::empty().boxed()),
+        );
+        let body = GetResult {
+            payload,
+            meta: result.meta.clone(),
+            range: result.range.clone(),
+            attributes: Default::default(),
+            extensions: Default::default(),
+        }
+        .into_stream();
+        let length = range.end - range.start;
+        let exact = futures::stream::unfold(Some((body, 0_u64)), move |state| async move {
+            let (mut body, seen) = state?;
+            match body.next().await {
+                Some(Ok(chunk)) => {
+                    let seen = seen.saturating_add(chunk.len() as u64);
+                    if seen > length {
+                        Some((Err(Self::failure()), None))
+                    } else {
+                        Some((Ok(chunk), Some((body, seen))))
+                    }
+                }
+                Some(Err(error)) => Some((Err(error), None)),
+                None if seen != length => Some((Err(Self::failure()), None)),
+                None => None,
+            }
+        });
+        result.payload = GetResultPayload::Stream(exact.boxed());
+        Ok(result)
+    }
     fn remember_oversized(
         oversized: &std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
         file: PathBuf,
