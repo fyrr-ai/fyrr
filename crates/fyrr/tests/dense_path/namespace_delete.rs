@@ -539,6 +539,8 @@ async fn interrupted_delete_finishes_when_run_again_on_local_storage() {
         assert!(resumed.status.success(), "{}", report(&resumed));
         let left: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
         assert!(left.is_empty(), "{left:?}");
+        // No object is left under the name, so it is not listed.
+        assert_eq!(listed(&name), json!({"namespaces":[]}));
     }
     let created = delete_command(&commit, &["create"]);
     assert!(created.status.success(), "{}", report(&created));

@@ -23,15 +23,16 @@ pub(super) fn pause(stage: &str) {
     }
 }
 
-/// Callbacks a delimited listing runs before it checks a common prefix, by the
-/// prefix's directory: each runs once, and only the test that set it sees it.
+/// Callbacks by directory: a delimited listing runs one before it checks a
+/// common prefix, a put before it stages an object in the directory. Each runs
+/// once, and only the test that set it sees it.
 #[allow(clippy::type_complexity)]
-static BEFORE_PREFIX_CHECK: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> =
+static DIRECTORY_HOOKS: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> =
     std::sync::Mutex::new(Vec::new());
 
-pub(super) fn before_prefix_check(directory: &std::path::Path) {
+pub(super) fn directory_hook(directory: &std::path::Path) {
     let hook = {
-        let mut hooks = BEFORE_PREFIX_CHECK.lock().expect("prefix hooks");
+        let mut hooks = DIRECTORY_HOOKS.lock().expect("directory hooks");
         hooks
             .iter()
             .position(|(path, _)| path == directory)
@@ -1694,7 +1695,7 @@ async fn local_store_delimited_listing_drops_a_prefix_that_vanished() {
         .inner
         .path_to_filesystem(&at(&store, "namespaces/gone"))
         .unwrap();
-    BEFORE_PREFIX_CHECK.lock().unwrap().push((
+    DIRECTORY_HOOKS.lock().unwrap().push((
         directory,
         Box::new(move || std::fs::remove_dir_all(&gone).unwrap()),
     ));
@@ -1703,5 +1704,115 @@ async fn local_store_delimited_listing_drops_a_prefix_that_vanished() {
         .await
         .unwrap();
     assert_eq!(listed.common_prefixes, [at(&store, "namespaces/kept")]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A cleanup batch holds a bounded number of directory descriptors however
+/// many directories it deletes in, and a directory emptied by the batch, as
+/// that of a retired index segment, is gone once the batch finishes.
+#[tokio::test]
+async fn cleanup_batch_holds_few_directories_and_removes_the_emptied_ones() {
+    let root = scratch("cleanup-directories");
+    let store = LocalStore::open(&root).unwrap().cleanup_batch();
+    let dataset = root.join("namespaces/ns/dataset.lance");
+    std::fs::create_dir_all(dataset.join("_versions")).unwrap();
+    std::fs::write(dataset.join("_versions/1.manifest"), b"kept").unwrap();
+    let segments: Vec<_> = (0..2000).map(|n| format!("_indices/{n}")).collect();
+    for segment in &segments {
+        std::fs::create_dir_all(dataset.join(segment)).unwrap();
+        std::fs::write(dataset.join(segment).join("part.idx"), b"retired").unwrap();
+    }
+    let descriptors = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = descriptors();
+    for segment in &segments {
+        let file = at(
+            &store,
+            &format!("namespaces/ns/dataset.lance/{segment}/part.idx"),
+        );
+        store.delete_blocking(&file).unwrap();
+    }
+    // Other tests of this process open descriptors too; on main this grew by 2,000.
+    let held = descriptors().saturating_sub(before);
+    assert!(held < 1000, "{held} descriptors held");
+    store.finish_cleanup().await.unwrap();
+    for segment in &segments {
+        assert!(!dataset.join(segment).exists(), "{segment}");
+    }
+    assert!(!dataset.join("_indices").exists());
+    assert_eq!(
+        std::fs::read(dataset.join("_versions/1.manifest")).unwrap(),
+        b"kept"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Deleting the last object of a namespace removes its empty directories, so
+/// the name is no longer listed; another namespace keeps its own.
+#[tokio::test]
+async fn local_store_delete_removes_emptied_directories_up_to_the_namespace() {
+    let root = scratch("emptied-namespace");
+    let store = LocalStore::open(&root).unwrap();
+    for name in [
+        "namespaces/kept/head.json",
+        "namespaces/gone/head.json",
+        "namespaces/gone/leases/sync/source.json",
+    ] {
+        store
+            .put(&at(&store, name), b"{}".to_vec().into())
+            .await
+            .unwrap();
+    }
+    store
+        .delete(&at(&store, "namespaces/gone/leases/sync/source.json"))
+        .await
+        .unwrap();
+    assert!(!root.join("namespaces/gone/leases").exists());
+    assert!(root.join("namespaces/gone").exists());
+    store
+        .delete(&at(&store, "namespaces/gone/head.json"))
+        .await
+        .unwrap();
+    assert!(!root.join("namespaces/gone").exists());
+    let listed = store
+        .list_with_delimiter(Some(&at(&store, "namespaces")))
+        .await
+        .unwrap();
+    assert_eq!(listed.common_prefixes, [at(&store, "namespaces/kept")]);
+    assert!(root.join("namespaces").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A put whose directory a delete removed after the put opened it, as the
+/// delete of that directory's last object does, opens its directories again
+/// and publishes the object.
+#[test]
+fn local_store_put_into_a_directory_removed_meanwhile_publishes() {
+    let root = scratch("removed-directory");
+    let store = LocalStore::open(&root).unwrap();
+    put_at(&store, "namespaces/ns/head.json", b"{}", PutMode::Create).unwrap();
+    let directory = root.join("namespaces/ns/leases");
+    let removed = directory.clone();
+    DIRECTORY_HOOKS.lock().unwrap().push((
+        directory.clone(),
+        Box::new(move || std::fs::remove_dir(&removed).unwrap()),
+    ));
+    put_at(
+        &store,
+        "namespaces/ns/leases/source.json",
+        b"lease",
+        PutMode::Create,
+    )
+    .unwrap();
+    assert!(
+        DIRECTORY_HOOKS
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _)| *path != directory)
+    );
+    assert_eq!(
+        read_at(&store, "namespaces/ns/leases/source.json").0,
+        b"lease"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
