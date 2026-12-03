@@ -179,9 +179,11 @@ pub(crate) fn highlight(
 pub(crate) struct Terms {
     terms: Vec<String>,
     tokenizer: Box<dyn LanceTokenizer>,
+    kind: Tokenizer,
 }
 impl Terms {
-    /// The terms of `query` as `tokenizer`, the tokenizer of the index, cuts them.
+    /// The terms of `query` as `tokenizer`, the tokenizer of the index, cuts them;
+    /// `kind` is the tokenizer it was built with.
     ///
     /// `fyrr_core` refuses the `ngram` tokenizer for the text at `namespace.analyzer`,
     /// in a configuration file, and in the stored settings of a namespace
@@ -189,10 +191,18 @@ impl Terms {
     /// an excerpt is only ever of `searchable_text`: no n-gram tokenizer reaches
     /// `Terms`. N-gram tokens would match every sentence and cost a window per
     /// n-gram, so selection must not be given one.
-    pub(crate) fn new(tokenizer: &dyn LanceTokenizer, query: &str) -> Result<Self, String> {
+    pub(crate) fn new(
+        tokenizer: &dyn LanceTokenizer,
+        kind: Tokenizer,
+        query: &str,
+    ) -> Result<Self, String> {
         let mut tokenizer = tokenizer.box_clone();
         let terms = query_terms(tokenizer.as_mut(), query)?;
-        Ok(Self { terms, tokenizer })
+        Ok(Self {
+            terms,
+            tokenizer,
+            kind,
+        })
     }
     pub(crate) fn select(&self, text: &str, cap: u32) -> Result<Excerpt, String> {
         select(
@@ -200,13 +210,19 @@ impl Terms {
                 terms: &self.terms,
                 tokenizer: self.tokenizer.box_clone(),
             },
+            self.kind,
             text,
             cap,
         )
     }
 }
 
-fn select(matcher: &mut AnalyzedMatcher<'_>, text: &str, cap: u32) -> Result<Excerpt, String> {
+fn select(
+    matcher: &mut AnalyzedMatcher<'_>,
+    kind: Tokenizer,
+    text: &str,
+    cap: u32,
+) -> Result<Excerpt, String> {
     let cap = cap as usize;
     // A query without terms matches nothing: the head of the text, as the
     // fallback would find it, without tokenizing the text.
@@ -294,11 +310,18 @@ fn select(matcher: &mut AnalyzedMatcher<'_>, text: &str, cap: u32) -> Result<Exc
     // each edge and starts over after it, so the tokens of the whole text are
     // those of its sentences and the fallback would find nothing either. Other
     // white space, such as a no-break space after a full stop, may be inside a
-    // `whitespace` or `unicode` token that crosses the edge.
+    // `whitespace` or `unicode` token that crosses the edge. `unicode` also
+    // joins a combining mark (U+093E, U+0345) that starts a sentence to the
+    // space before it, which can make a token of them: there a sentence must
+    // start with an ASCII character.
     let starts = spans.iter().map(|span| span.start).chain([text.len()]);
     let ends = std::iter::once(0).chain(spans.iter().map(|span| span.end));
     let space = |gap: &str| gap.bytes().all(|byte| byte.is_ascii_whitespace());
     if !skipped
+        && (kind != Tokenizer::Unicode
+            || spans
+                .iter()
+                .all(|span| text.as_bytes()[span.start].is_ascii()))
         && starts
             .zip(ends)
             .all(|(start, end)| space(&text[end..start]))

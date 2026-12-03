@@ -17,7 +17,12 @@ fn namespace(extra: serde_json::Value) -> NamespaceConfig {
 /// The terms of `query` as the reader builds them for `namespace`.
 fn terms(namespace: &NamespaceConfig, query: &str) -> Terms {
     let tokenizer = fts_params(namespace).unwrap().build().unwrap();
-    Terms::new(tokenizer.as_ref(), query).unwrap()
+    Terms::new(
+        tokenizer.as_ref(),
+        namespace.settings.analyzer.tokenizer,
+        query,
+    )
+    .unwrap()
 }
 fn select_in(extra: serde_json::Value, text: &str, query: &str, cap: u32) -> Excerpt {
     terms(&namespace(extra), query).select(text, cap).unwrap()
@@ -542,10 +547,11 @@ fn highlights_of_every_passage_are_the_tokens_of_the_whole_record() {
 /// Where no sentence within the cap holds a term, the passage is the one the
 /// fallback finds by tokenizing the whole record: the head of the record when
 /// the query has no terms, or when the sentences tile the record with ASCII
-/// white space between them, and a window around a token that crosses a
-/// sentence edge otherwise. In every analyzer, with a no-break space after a
-/// full stop, `İ`, CJK, terms at sentence and window edges, and records longer
-/// than the cap.
+/// white space between them (and, for `unicode`, start with an ASCII
+/// character), and a window around a token that crosses a sentence edge
+/// otherwise. In every analyzer, with a no-break space after a full stop, a
+/// combining mark after a space, `İ`, CJK, terms at sentence and window edges,
+/// and records longer than the cap.
 #[test]
 fn a_passage_without_a_sentence_window_is_the_one_of_the_fallback() {
     let analyzers = [
@@ -575,6 +581,11 @@ fn a_passage_without_a_sentence_window_is_the_one_of_the_fallback() {
         "",
         "   ",
         "\u{a0}",
+        // `unicode` joins a combining mark after a space to the space: in the
+        // whole record that is a token, alone the sentence starts with the mark.
+        "Aaa aaa aaa. Foo. \u{93e}bar baz. Ccc ccc ccc.",
+        "Ab. Cd. Ef. Gh. Dog. \u{345}cat. End.",
+        "Ab. Cd. \u{64b}x. Ef.",
     ];
     let queries = [
         "",
@@ -586,6 +597,9 @@ fn a_passage_without_a_sentence_window_is_the_one_of_the_fallback() {
         "世界 起源",
         "dog. cat",
         "\u{a0}cat",
+        "q \u{93e}",
+        "absent \u{345}!",
+        "\u{64b}",
     ];
     for extra in analyzers {
         let namespace = namespace(extra);

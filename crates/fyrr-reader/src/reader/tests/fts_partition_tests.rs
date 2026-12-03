@@ -603,7 +603,7 @@ async fn fuzzy_hits(
 ) -> (Vec<(String, u64)>, usize) {
     use super::lexical::FUZZY_HOLDS;
     let text = TextMatch {
-        fuzzy: Some((Fuzziness::Edits(1), vec![Analyzer::default()])),
+        fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()])),
         ..TextMatch::default()
     };
     let rights = grant.map(|rows| FuzzyRights {

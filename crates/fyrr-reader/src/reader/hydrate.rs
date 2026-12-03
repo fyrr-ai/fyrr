@@ -565,6 +565,7 @@ impl PreparedReader {
                     std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Arc::new(
                         crate::excerpt::Terms::new(
                             tokenizer.as_deref().ok_or(ConfigurationInvalid)?,
+                            self.config.namespace.settings.analyzer.tokenizer,
                             hit.query,
                         )
                         .map_err(|_| ConfigurationInvalid)?,
