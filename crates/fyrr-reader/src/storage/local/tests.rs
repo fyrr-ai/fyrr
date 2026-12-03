@@ -88,6 +88,9 @@ fn read_at(store: &LocalStore, relative: &str) -> (Vec<u8>, String) {
 }
 
 const STRESS_ROUNDS: usize = 20;
+/// The failed-closed updates in a row a contender takes for a slow holder,
+/// about two minutes of lock waits; past them it takes the holder for frozen.
+const STRESS_BUSY: usize = 24;
 
 /// One contender of the stress test: per round a key of its own, a key every
 /// contender creates, and one compare-and-swap increment of a shared counter.
@@ -101,29 +104,49 @@ fn stress(store: &LocalStore) {
         let own = format!("namespaces/ns/own/{id}-{round}");
         put_at(store, &own, &payload(round, id), PutMode::Create).unwrap();
         let raced = format!("namespaces/ns/raced/{round}");
-        if outcome(put_at(store, &raced, &payload(round, id), PutMode::Create)) == Outcome::Won {
-            log.push(format!("raced {round}"));
+        // A create takes no object lock: it wins or finds the winner's object.
+        match outcome(put_at(store, &raced, &payload(round, id), PutMode::Create)) {
+            Outcome::Won => log.push(format!("raced {round}")),
+            Outcome::Exists => {}
+            other => panic!("a contested create reported {other:?}"),
         }
+        let mut busy = 0;
         loop {
+            // The counter holds one count per contender: each adds to its own.
             let (bytes, tag) = read_at(store, "namespaces/ns/counter");
-            let next = String::from_utf8(bytes).unwrap().parse::<u64>().unwrap() + 1;
+            let mut counts = counts(&bytes);
+            counts[id] += 1;
+            let next = counts
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
             let mode = PutMode::Update(version(Some(tag.clone())));
             match outcome(put_at(
                 store,
                 "namespaces/ns/counter",
-                next.to_string().as_bytes(),
+                next.as_bytes(),
                 mode,
             )) {
                 Outcome::Won => {
                     log.push(format!("swapped {tag}"));
                     break;
                 }
+                Outcome::Precondition => {}
                 // On a loaded host a holder can keep the lock past `LOCK_WAIT`
                 // (the stopped contender, or one starved of CPU): the update
-                // fails closed without writing, and is tried again like a lost
-                // compare-and-swap. The final count shows it wrote nothing.
-                Outcome::Precondition => {}
-                Outcome::Busy => log.push(format!("busy {round}")),
+                // fails closed before it renames anything, and is tried again
+                // like a lost compare-and-swap. A holder that never lets go is
+                // frozen: the contender gives up instead of polling for ever.
+                Outcome::Busy(error) => {
+                    busy += 1;
+                    assert!(
+                        busy <= STRESS_BUSY,
+                        "round {round}: {busy} updates in a row failed closed, the last with \
+                         {error}: a lock holder is frozen"
+                    );
+                    log.push(format!("busy {round}"));
+                }
                 Outcome::Exists => panic!("an update cannot report an existing object"),
             }
         }
@@ -184,6 +207,15 @@ fn current(store: &LocalStore) -> String {
     version_tag(read_version(&File::open(path).unwrap()).unwrap())
 }
 
+/// The counts of the stress test's counter, one per contender.
+fn counts(bytes: &[u8]) -> Vec<usize> {
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .split(',')
+        .map(|count| count.parse().unwrap())
+        .collect()
+}
+
 /// Same-size payloads exercise versions independently of file size.
 fn payload(round: usize, contender: usize) -> Vec<u8> {
     format!("round-{round:04}-contender-{contender:04}").into_bytes()
@@ -194,22 +226,31 @@ enum Outcome {
     Won,
     Precondition,
     Exists,
-    /// The write failed closed without writing: its lock did not come within
-    /// `LOCK_WAIT`, or the object kept changing under it.
-    Busy,
+    /// An update failed closed before it renamed anything: its object's lock
+    /// did not come within `LOCK_WAIT`, or the object kept changing under it.
+    /// The error, as `Debug` shows it.
+    Busy(String),
 }
+
+/// The two errors with which a write fails closed under contention.
+const FAILED_CLOSED: [&str; 2] = [
+    "storage lock acquisition deadline exceeded",
+    "storage object kept changing under this write",
+];
 
 fn outcome(result: Result<PutResult>) -> Outcome {
     match result {
         Ok(_) => Outcome::Won,
         Err(Error::Precondition { .. }) => Outcome::Precondition,
         Err(Error::AlreadyExists { .. }) => Outcome::Exists,
-        Err(Error::Generic { source, .. })
-            if source
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == ErrorKind::WouldBlock) =>
+        Err(error @ Error::Generic { .. })
+            if matches!(&error, Error::Generic { source, .. }
+            if source.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                io.kind() == ErrorKind::WouldBlock
+                    && FAILED_CLOSED.contains(&io.to_string().as_str())
+            })) =>
         {
-            Outcome::Busy
+            Outcome::Busy(format!("{error:?}"))
         }
         Err(error) => panic!("unexpected storage error: {error:?}"),
     }
@@ -294,7 +335,7 @@ fn local_store_child_process() {
         Outcome::Won => "won",
         Outcome::Precondition => "precondition",
         Outcome::Exists => "exists",
-        Outcome::Busy => "busy",
+        Outcome::Busy(error) => panic!("a single write failed closed: {error}"),
     };
     std::fs::write(std::env::var_os("FYRR_TEST_LOCAL_RESULT").unwrap(), result).unwrap();
 }
@@ -1471,7 +1512,14 @@ fn local_store_processes_stress_the_same_and_different_objects() {
     const KILLED: usize = PROCESSES - 1;
     let root = scratch("stress");
     let store = LocalStore::open(&root).unwrap();
-    put_at(&store, "namespaces/ns/counter", b"0", PutMode::Create).unwrap();
+    let zero = ["0"; PROCESSES].join(",");
+    put_at(
+        &store,
+        "namespaces/ns/counter",
+        zero.as_bytes(),
+        PutMode::Create,
+    )
+    .unwrap();
     let go = root.join("go");
     let mut children: Vec<_> = (0..PROCESSES)
         .map(|id| {
@@ -1514,8 +1562,24 @@ fn local_store_processes_stress_the_same_and_different_objects() {
     // Updates that failed closed and were tried again.
     let mut busy = 0;
     let mut finished = Vec::new();
-    for (id, (process, result)) in children.iter_mut().enumerate() {
-        let status = process.wait().unwrap();
+    // Contenders give up after `STRESS_BUSY` failed-closed updates in a row;
+    // any still running past this is killed and reaped, never left behind.
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    for id in 0..PROCESSES {
+        let status = loop {
+            if let Some(status) = children[id].0.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                for (process, _) in &mut children {
+                    let _ = process.kill();
+                    let _ = process.wait();
+                }
+                panic!("contender {id} still running after ten minutes");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let result = &children[id].1;
         // The killed contender may have finished first on a fast disk.
         let Ok(log) = std::fs::read_to_string(result) else {
             assert!(id == KILLED && !status.success(), "contender {id}");
@@ -1545,13 +1609,23 @@ fn local_store_processes_stress_the_same_and_different_objects() {
     assert!(finished.len() >= PROCESSES - 1);
     let acknowledged = finished.len() * STRESS_ROUNDS;
     let (bytes, last) = read_at(&store, "namespaces/ns/counter");
-    let counter: usize = String::from_utf8(bytes).unwrap().parse().unwrap();
-    // Every acknowledged increment is there. The killed contender adds the
-    // increments it published, acknowledged or not, and never more.
-    assert!(
-        (acknowledged..=PROCESSES * STRESS_ROUNDS).contains(&counter),
-        "{counter} increments for {acknowledged} acknowledged"
-    );
+    let counts = counts(&bytes);
+    // Each finished contender's increments are all there and no other. The
+    // killed one adds those it published unacknowledged: at most one for each
+    // round it began, as it creates its own key of a round before it touches
+    // the counter.
+    for id in &finished {
+        assert_eq!(counts[*id], STRESS_ROUNDS, "contender {id}: {counts:?}");
+    }
+    if !finished.contains(&KILLED) {
+        let begun = (0..STRESS_ROUNDS)
+            .filter(|round| {
+                root.join(format!("namespaces/ns/own/{KILLED}-{round}"))
+                    .exists()
+            })
+            .count();
+        assert!(counts[KILLED] <= begun, "{counts:?}: {begun} rounds begun");
+    }
     assert_eq!(swapped.len(), acknowledged);
     assert!(!swapped.contains(&last));
     for round in 0..STRESS_ROUNDS {
