@@ -7,12 +7,17 @@ A path that no pattern names selects nothing, so a change to the docs or the
 connectors selects no row.
 
 The map is short on purpose: it names the code whose breakage only full-tier
-rows have caught, and the test modules of those rows. A row it selects runs
-whole, quick cases included. Patterns use `fnmatch`, where `*` also matches `/`.
+rows have caught. The test modules each of those rows runs cases from, as
+`scripts/ci-cases.json` names them (`dense_path::<module>::`), select that row
+too. A row it selects runs whole, quick cases included. Patterns use
+`fnmatch`, where `*` also matches `/`.
 """
 
 import fnmatch
+import json
+import re
 import sys
+from pathlib import Path
 
 READER = ("local: retrieval-publication", "local: tools")
 IDENTITY = ("local: identity",)
@@ -20,7 +25,7 @@ MAINTENANCE = ("local: maintenance",)
 INCREMENTAL = ("local: incremental",)
 TESTS = "crates/fyrr/tests/dense_path/"
 
-MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
+SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/*", READER),
     # `local: identity` alone takes longer than the quick tier: only the
     # reader's authentication, HTTP and serving code select it.
@@ -29,19 +34,33 @@ MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/http/*", IDENTITY),
     ("crates/fyrr-reader/src/serve.rs", IDENTITY),
     ("crates/fyrr-reader/src/serve/*", IDENTITY),
-    (TESTS + "retrieval.rs", ("local: retrieval-publication",)),
-    (TESTS + "tools.rs", ("local: tools",)),
-    (TESTS + "identity.rs", IDENTITY),
     ("crates/fyrr-writer/src/maintenance.rs", MAINTENANCE),
     ("crates/fyrr-writer/src/maintenance/*", MAINTENANCE),
-    (TESTS + "maintenance.rs", MAINTENANCE),
-    (TESTS + "maintenance/*", MAINTENANCE),
     # Applying content and listing batches.
     ("crates/fyrr-writer/src/apply.rs", INCREMENTAL),
     ("crates/fyrr-writer/src/apply/*", INCREMENTAL),
-    (TESTS + "incremental.rs", INCREMENTAL),
-    (TESTS + "incremental/*", INCREMENTAL),
 )
+
+
+def test_modules(manifest: dict, titles: set[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """For each row titled in `titles`, its test modules under `TESTS`: those
+    its owned prefixes and listed cases name."""
+    rows: dict[str, list[str]] = {}
+    for spec in manifest.values():
+        if spec.get("title") not in titles:
+            continue
+        keys = [*spec.get("owns", {}), *spec.get("cases", {})]
+        for module in sorted({m for key in keys for m in re.findall(r"dense_path::(\w+)::", key)}):
+            rows.setdefault(module, []).append(spec["title"])
+    return tuple(
+        (TESTS + module + suffix, tuple(rows[module]))
+        for module in sorted(rows)
+        for suffix in (".rs", "/*")
+    )
+
+
+MANIFEST = json.loads((Path(__file__).resolve().parent / "ci-cases.json").read_text())
+MAP = SOURCES + test_modules(MANIFEST, {row for _, rows in SOURCES for row in rows})
 
 
 def select(paths: list[str]) -> list[str]:

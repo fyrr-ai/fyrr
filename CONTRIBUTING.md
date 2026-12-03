@@ -147,7 +147,8 @@ its changed paths select: `scripts/ci-rows-for-paths` maps reader sources to
 `local: retrieval-publication` and `local: tools`, the reader's
 authentication, HTTP and serving code also to `local: identity`, writer
 maintenance to `local: maintenance`, writer apply/listing code to
-`local: incremental`, and each row's own test module to that row. A path the
+`local: incremental`, and the test modules `scripts/ci-cases.json` gives each
+of those rows to that row. A path the
 map does not name selects nothing, so docs and connector changes run no row.
 The job's wall time is a notice on the PR's checks. When a selected set takes
 longer than the quick tier, narrow the map. Changes confined to

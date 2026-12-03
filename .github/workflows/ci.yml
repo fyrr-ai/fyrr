@@ -203,7 +203,8 @@ jobs:
         id: select
         run: |
           echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
-          git diff --name-only HEAD^1 HEAD | scripts/ci-rows-for-paths > "$RUNNER_TEMP/rows"
+          # A rename lists its source path too.
+          git diff --no-renames --name-only HEAD^1 HEAD | scripts/ci-rows-for-paths > "$RUNNER_TEMP/rows"
           echo "count=$(wc -l < "$RUNNER_TEMP/rows")" >> "$GITHUB_OUTPUT"
           {
             echo "### Full-tier rows for changed paths"
