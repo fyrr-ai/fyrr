@@ -27,8 +27,6 @@ struct RenderedHits {
     hits: Vec<SearchHit>,
     omitted_bytes: u64,
     excerpt_jobs: Vec<ExcerptJob>,
-    revision_us: u64,
-    selection_us: u64,
 }
 
 /// A row's stored metadata as a hit reads it, in one pass: the record revision
@@ -261,7 +259,6 @@ impl PreparedReader {
                 .collect();
             let mut rendered = self.render_hits(selected, &mut rows, scores)?;
             if !rendered.excerpt_jobs.is_empty() {
-                let selection_start = Instant::now();
                 let text = strings(
                     rows.text_batch.as_ref().ok_or(StorageUnavailable)?,
                     "searchable_text",
@@ -308,7 +305,6 @@ impl PreparedReader {
                         rendered.hits[hit].excerpt = Some(excerpt);
                     }
                 }
-                rendered.selection_us += micros(selection_start.elapsed());
             }
             if fields.is_some_and(|fields| fields.highlights) {
                 let mut tokenizer = self
@@ -335,12 +331,6 @@ impl PreparedReader {
                     }
                 }
             }
-            telemetry
-                .stage_us
-                .insert("excerpts_revision".into(), rendered.revision_us);
-            telemetry
-                .stage_us
-                .insert("excerpts_selection".into(), rendered.selection_us);
             self.stage(&mut telemetry, "excerpts", start, self.mirror.counters());
             hits = rendered.hits;
             omitted_bytes = rendered.omitted_bytes;
@@ -525,7 +515,6 @@ impl PreparedReader {
             })
             .transpose()?;
         let mut excerpt_jobs = Vec::new();
-        let (mut revision_us, mut selection_us) = (0u64, 0u64);
         for hit in selected {
             let candidate = hit.candidate;
             let (metadata, private) = metadata
@@ -543,7 +532,6 @@ impl PreparedReader {
             } else {
                 None
             };
-            let revision_start = Instant::now();
             let (revision, length) = private;
             if let Some(text) = text
                 && (length != text.len() as u64
@@ -557,8 +545,6 @@ impl PreparedReader {
             {
                 return Err(PublicationRowsInvalid);
             }
-            revision_us += micros(revision_start.elapsed());
-            let selection_start = Instant::now();
             let excerpt = if hit.output == OutputMode::Excerpt {
                 let terms = match excerpt_terms.entry(hit.query) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -585,7 +571,6 @@ impl PreparedReader {
             } else {
                 None
             };
-            selection_us += micros(selection_start.elapsed());
             let content = if hit.output == OutputMode::Content {
                 Some(text.ok_or(StorageUnavailable)?.to_owned())
             } else {
@@ -626,8 +611,6 @@ impl PreparedReader {
             hits,
             omitted_bytes,
             excerpt_jobs,
-            revision_us,
-            selection_us,
         })
     }
 }

@@ -40,7 +40,6 @@ impl std::fmt::Debug for QueryEmbeddings {
 pub(crate) struct QueryWork {
     pub(crate) vectors: Vec<Result<Vec<f32>>>,
     pub(crate) provider: ProviderStats,
-    pub(crate) provider_us: u64,
     keys: Vec<String>,
     _copies: Option<OwnedSemaphorePermit>,
 }
@@ -50,7 +49,6 @@ impl QueryWork {
         Self {
             vectors: vec![Ok(vector)],
             provider: ProviderStats::default(),
-            provider_us: 0,
             keys: Vec::new(),
             _copies: None,
         }
@@ -155,7 +153,6 @@ impl QueryEmbeddings {
         let mut work = QueryWork {
             vectors: Vec::with_capacity(queries.len()),
             provider: ProviderStats::default(),
-            provider_us: 0,
             keys: Vec::with_capacity(queries.len()),
             _copies: copies,
         };
@@ -204,7 +201,6 @@ impl QueryEmbeddings {
             .values()
             .map(|indices| queries[indices[0]])
             .collect();
-        let start = std::time::Instant::now();
         let response = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             self.client.embed(&inputs, Role::Query, &mut work.provider),
@@ -212,7 +208,6 @@ impl QueryEmbeddings {
         .await
         .unwrap_or(Err(super::EmbeddingError::EmbeddingTimeout))
         .map_err(ReaderError::from);
-        work.provider_us = crate::telemetry::micros(start.elapsed());
         match response {
             Ok(vectors) => {
                 for ((key, indices), vector) in missing.into_iter().zip(vectors) {

@@ -183,15 +183,11 @@ impl PreparedReader {
             } else {
                 None
             };
-        let start = Instant::now();
         let runtime = self.query_embeddings.clone();
         let mut vectors = match args.dense_key() {
             Some(key) => embedding::QueryWork::supplied(key.into_owned()),
             None => runtime.prepare(queries)?,
         };
-        telemetry
-            .stage_us
-            .insert("embedding".into(), micros(start.elapsed()));
         // A missing vector fails the dense lane unless it is fetched below.
         if args.vector_attribute.is_none()
             && args.exact != Some(true)
@@ -223,7 +219,7 @@ impl PreparedReader {
         let fallback_telemetry = telemetry.clone();
         let start = Instant::now();
         let counters = self.mirror.counters();
-        let ((lexical, lexical_us, lexical_arm_us, fallback), dense) = tokio::join!(
+        let ((lexical, fallback), dense) = tokio::join!(
             self.lexical_batch(
                 args,
                 queries,
@@ -242,7 +238,6 @@ impl PreparedReader {
             ),
         );
         let (dense, embedding_failed) = dense?;
-        *telemetry.stage_us.entry("lexical".into()).or_default() += lexical_us;
         // Shared mirror counters cannot attribute overlapping reads to a lane.
         // Keep lane timers, but charge concurrent I/O exactly once to this stage.
         telemetry
@@ -252,16 +247,6 @@ impl PreparedReader {
             .stage_s3_bytes
             .retain(|name, _| !name.starts_with("dense_") && name != "float16_rescore");
         self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
-        if vectors.provider_us != 0 {
-            // Only subtract waiting that did not overlap native lexical
-            // work. Storage counters keep their single shared charge.
-            let wait_only = vectors.provider_us.saturating_sub(lexical_arm_us);
-            let concurrent = telemetry
-                .stage_us
-                .get_mut("retrieval_concurrent")
-                .ok_or(StorageUnavailable)?;
-            *concurrent = concurrent.saturating_sub(wait_only);
-        }
         let ranked_queries = self
             .compose_queries(
                 args,
@@ -341,12 +326,18 @@ impl PreparedReader {
     ) -> Result<SearchOutput> {
         self.authorization()?;
         self.filter_selection = None;
-        // An unknown field or a mistyped value is refused even when nothing matches.
-        for sub in subs {
-            if let Some(tree) = args.sub_query_filter(sub) {
-                crate::filter_sql(&tree, &self.manifest.settings.namespace.attributes)?;
-            }
-        }
+        // An unknown field or a mistyped value is refused even when nothing
+        // matches, before any scan. Each filter is compiled once.
+        let filters = subs
+            .iter()
+            .map(|sub| {
+                args.sub_query_filter(sub)
+                    .map(|tree| {
+                        crate::filter_sql(&tree, &self.manifest.settings.namespace.attributes)
+                    })
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
         // The answer holds the hits of every sub-query, or the fused documents.
         let documents = if args.members.fusion.is_some() {
@@ -369,7 +360,6 @@ impl PreparedReader {
         }
         self.response_claim = Some(self.batch_claim(subs.len(), documents, rescored)?);
         // The vectors of the sub-queries that bring none, embedded together.
-        let start = Instant::now();
         let runtime = self.query_embeddings.clone();
         let keys: Vec<_> = subs.iter().map(SubQuery::dense_key).collect();
         let texts: Vec<&str> = subs
@@ -403,13 +393,10 @@ impl PreparedReader {
         if let Some(slot) = &slot {
             slot.resume().await?;
         }
-        telemetry
-            .stage_us
-            .insert("embedding".into(), micros(start.elapsed()));
         let mut embedded = work.vectors.iter_mut();
         let mut ranked = Vec::with_capacity(subs.len());
         let mut embedding_failed = false;
-        for (sub, key) in subs.iter().zip(keys) {
+        for ((sub, key), filter) in subs.iter().zip(keys).zip(filters) {
             let vector = match key {
                 Some(key) => Ok(key.into_owned()),
                 None => embedded.next().map_or(Err(EmbeddingUnavailable), |vector| {
@@ -419,53 +406,73 @@ impl PreparedReader {
             embedding_failed |= vector.is_err();
             let stage = Instant::now();
             let counters = self.mirror.counters();
-            // The sub-query's own selection replaces the previous one.
-            self.filter_selection = None;
             let present =
                 self.present_vector(sub.vector_attribute.as_deref(), sub.query.is_some())?;
-            self.apply_filters(args.sub_query_filter(sub).as_ref(), present)
-                .await?;
+            // The sub-query's own selection replaces the previous one. The
+            // selection of an equal filter, on the same admission, is kept.
+            let filter = crate::tools::selection_filter(filter, present);
+            let kept = self.filter_selection.as_ref().is_some_and(|selection| {
+                !selection.masked && Some(&selection.predicate) == filter.as_ref()
+            });
+            if !kept {
+                self.filter_selection = None;
+                if let Some(filter) = filter {
+                    self.apply_filter_sql(filter).await?;
+                }
+            }
             let predicate = self.request_predicate()?;
             self.stage(&mut telemetry, "predicate", stage, counters);
             let limit = sub.limit as usize;
             let (mut dense, mut lexical) = (Vec::new(), Vec::new());
             if self.selected_rows().max_len().unwrap_or(0) != 0 {
-                if let Some(text) = &sub.query {
-                    let start = Instant::now();
-                    let (rows, fetched, bound_hits) = Self::lexical(
-                        &self.dataset,
-                        self.selected_rows(),
-                        Self::fts_requires_sql_prefilter(
+                // The dense lane routes first; then both lanes run at once, under
+                // the claim the request holds for both lanes of every sub-query.
+                if vector.is_ok() && sub.vector_attribute.is_none() {
+                    self.route(&mut telemetry).await?;
+                }
+                let lexical_lane = async {
+                    let Some(text) = &sub.query else {
+                        return None;
+                    };
+                    Some(
+                        Self::lexical(
                             &self.dataset,
-                            &self.indexes,
+                            self.selected_rows(),
+                            Self::fts_requires_sql_prefilter(
+                                &self.dataset,
+                                &self.indexes,
+                                &TextMatch::default(),
+                            )
+                            .then_some(predicate.as_str()),
+                            text,
                             &TextMatch::default(),
+                            None,
+                            LEXICAL_CANDIDATES,
                         )
-                        .then_some(predicate.as_str()),
-                        text,
-                        &TextMatch::default(),
-                        None,
-                        LEXICAL_CANDIDATES,
+                        .await,
                     )
-                    .await?;
+                };
+                let dense_lane = async {
+                    let Ok(vector) = &vector else {
+                        return Ok(Vec::new());
+                    };
+                    self.dense_attribute(
+                        sub.vector_attribute.as_deref(),
+                        vector,
+                        false,
+                        &mut telemetry,
+                    )
+                    .await
+                };
+                let (lexical_rows, dense_rows) = tokio::join!(lexical_lane, dense_lane);
+                // A failed lexical lane answers first, as when it ran alone first.
+                if let Some(result) = lexical_rows {
+                    let (rows, fetched, bound_hits) = result?;
                     lexical = rows;
                     telemetry.lexical_candidates_fetched += fetched;
                     telemetry.lexical_tie_bound_hits += bound_hits;
-                    *telemetry.stage_us.entry("lexical".into()).or_default() +=
-                        micros(start.elapsed());
                 }
-                if let Ok(vector) = &vector {
-                    if sub.vector_attribute.is_none() {
-                        self.route(&mut telemetry).await?;
-                    }
-                    dense = self
-                        .dense_attribute(
-                            sub.vector_attribute.as_deref(),
-                            vector,
-                            false,
-                            &mut telemetry,
-                        )
-                        .await?;
-                }
+                dense = dense_rows?;
             }
             let stage = Instant::now();
             let depth = crate::rerank::configured(self, args.members.rerank.as_ref())
@@ -554,8 +561,7 @@ impl PreparedReader {
         text: &TextMatch,
         fallback_needed: bool,
         fallback_telemetry: Telemetry,
-    ) -> (Vec<LexicalQuery>, u64, u64, Option<Result<SearchOutput>>) {
-        let arm_started = Instant::now();
+    ) -> (Vec<LexicalQuery>, Option<Result<SearchOutput>>) {
         let k = args.effective_limit() as usize;
         let output = args.output.unwrap_or(OutputMode::Excerpt);
         let max_documents = if args.queries.is_some() {
@@ -576,9 +582,7 @@ impl PreparedReader {
             checks: std::sync::atomic::AtomicUsize::new(FUZZY_CHECKS),
         });
         let mut results = Vec::with_capacity(queries.len());
-        let mut elapsed = 0;
         for query in queries {
-            let start = Instant::now();
             // A vector without text has no lexical lane.
             let result = if !args.has_text() {
                 Ok((Vec::new(), 0, 0))
@@ -594,9 +598,17 @@ impl PreparedReader {
                 )
                 .await
             };
-            elapsed += micros(start.elapsed());
             results.push(result);
         }
+        // The lexical answer is kept only for a request that ends parked, as
+        // one does whose provider has not answered while its lexical lane
+        // still holds the slot. One that has answered keeps the slot, and the
+        // fused answer is hydrated instead.
+        let fallback_needed = fallback_needed
+            && !self
+                .execution_slot
+                .as_ref()
+                .is_some_and(|slot| slot.provider_answered());
         let fallback = if fallback_needed {
             Some(
                 async {
@@ -643,7 +655,7 @@ impl PreparedReader {
                 self.test_hooks.embedding_parked.notify_one();
             }
         }
-        (results, elapsed, micros(arm_started.elapsed()), fallback)
+        (results, fallback)
     }
 
     /// Refuses a vector attribute the namespace does not declare, a supplied
@@ -875,11 +887,6 @@ impl PreparedReader {
         };
         if self.parked() {
             let mut result = fallback.take().ok_or(StorageUnavailable)??;
-            for (stage, micros) in result.metadata.telemetry.stage_us {
-                if matches!(stage.as_str(), "metadata" | "excerpts") {
-                    telemetry.stage_us.insert(stage, micros);
-                }
-            }
             // No native hydration or rerank preparation may run on a parked slot.
             // Optional reranking fails open to the prepared composition in this
             // contended deadline path; normal reranking retains its existing path.
