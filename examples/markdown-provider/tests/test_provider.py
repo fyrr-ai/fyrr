@@ -245,6 +245,37 @@ def test_a_document_over_a_batch_alone_is_quarantined(tmp_path: Path) -> None:
     assert _changes(edited) == [("upsert", "rich.md", ["line"])]
 
 
+def test_a_quarantined_document_and_its_neighbor_are_weighed_as_one_batch(
+    tmp_path: Path,
+) -> None:
+    # The marker's one section has no location and every section of the neighbor
+    # has one: a batch of both needs validity bitmaps that neither row has alone.
+    def headings(count: int) -> str:
+        return "".join(f"## Heading {index}\n\nline {index}\n\n" for index in range(count))
+
+    _files(tmp_path, ["a-rich.md", "b-neighbor.md", "c-after.md"])
+    for name, count in (("a-rich.md", 20_000), ("b-neighbor.md", 3_000)):
+        path = tmp_path / name
+        stamp = path.stat().st_mtime_ns
+        path.write_text(headings(count), encoding="utf-8")
+        os.utime(path, ns=(stamp, stamp))
+    scope = {"root": str(tmp_path)}
+    alone = testkit.run_sync(
+        "markdown-dir",
+        "content",
+        scope=scope,
+        settings={"batch_size": 1},
+        limits=Limits(max_rows=256, max_bytes=400 << 10, document_max_bytes=8 << 20),
+    )
+    assert _changes(alone)[0] == ("upsert", "a-rich.md", ["\0"])
+    marker, neighbor, _ = (batch.get_total_buffer_size() for batch in alone.record_batches)
+    # At a limit of exactly their two rows the test kit, which checks every batch
+    # against `limits`, sees whether they were joined.
+    limits = Limits(max_rows=256, max_bytes=marker + neighbor, document_max_bytes=8 << 20)
+    result = testkit.run_sync("markdown-dir", "content", scope=scope, limits=limits)
+    assert [root for _, root, _ in _changes(result)] == ["a-rich.md", "b-neighbor.md", "c-after.md"]
+
+
 def _parts(result: testkit.SyncResult) -> list[dict]:
     return [doc["body"] for doc in result.documents]
 

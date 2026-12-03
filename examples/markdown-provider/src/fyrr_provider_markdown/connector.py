@@ -39,6 +39,7 @@ from fyrr_connectors import (
     document_changes,
     setting,
 )
+from fyrr_connectors.arrow import batch_weight
 from fyrr_connectors.validate import MAX_ID_BYTES, check_text
 
 
@@ -198,7 +199,8 @@ class MarkdownConnector(Connector[Settings, Scope]):
             cursor_mtime, _, relative = cursor.partition(":")
             after = (int(cursor_mtime), relative)
         # A batch holds at most `batch_size` changes and the writer's `max_rows`, and its rows
-        # at most `max_bytes`, bounded by the sum of each change's own buffer size.
+        # at most `max_bytes`, bounded by the sum of each change's `batch_weight`: its own
+        # bytes and the validity bitmaps a batch with other rows may need.
         width = min(self.context.settings.batch_size, self.context.limits.max_rows)
         pending: list[Upsert | Delete] = []
         size = 0
@@ -207,13 +209,16 @@ class MarkdownConnector(Connector[Settings, Scope]):
             if after is not None and (mtime, relative) <= after:
                 continue
             change = self._document(relative, path)
-            weight = document_changes([change]).get_total_buffer_size()
-            if weight > self.context.limits.max_bytes and isinstance(change, Upsert):
+            encoded = document_changes([change])
+            if encoded.get_total_buffer_size() > self.context.limits.max_bytes and isinstance(
+                change, Upsert
+            ):
                 # Its own row is over a batch, say of many short sections: it is sent
                 # as an invalid document, which fyrr quarantines, keeping its last
                 # good revision, so later files still sync.
                 change = replace(change, sections=[Section(text="\0")])
-                weight = document_changes([change]).get_total_buffer_size()
+                encoded = document_changes([change])
+            weight = batch_weight(encoded)
             if pending and size + weight > self.context.limits.max_bytes:
                 yield ContentBatch(changes=document_changes(pending), cursor=last)
                 pending, size = [], 0
