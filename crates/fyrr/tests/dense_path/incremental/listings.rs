@@ -1436,8 +1436,9 @@ async fn incremental_a_delivery_spares_only_its_own_document_on_storage() {
 
 /// Of what came after its read, a listing spares a document whose new revision was
 /// quarantined, taken or waiting, and not one whose delete apply skipped, taken
-/// or waiting. A waiting delete without an order, which states the revision it
-/// deletes, spares it: the listing goes first and must leave it to the delete.
+/// or waiting. A waiting delete that states the revision it deletes spares it:
+/// one without an order, or one with an order of a document stored without one.
+/// The listing goes first and must leave the document to the delete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_delete_on_storage() {
@@ -1446,17 +1447,21 @@ async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_dele
     let delete = json!({"id":"b","delete":true,"revision_order":7});
     let unordered = json!({"id":"b","delete":true,"expected_prior_revision":"r2"});
     let oversized = doc("b", "r3", &"x".repeat(2000));
-    for (change, taken, served) in [
-        (delete.clone(), true, &["a"][..]),
-        (delete, false, &["a"]),
-        (unordered, false, &["a"]),
-        (oversized.clone(), true, &["a", "b"]),
-        (oversized, false, &["a", "b"]),
+    // Whether `b` is stored with an order before the listing is read.
+    for (stored_ordered, change, taken, served) in [
+        (true, delete.clone(), true, &["a"][..]),
+        (true, delete.clone(), false, &["a"]),
+        (false, delete, false, &["a"]),
+        (true, unordered, false, &["a"]),
+        (true, oversized.clone(), true, &["a", "b"]),
+        (true, oversized, false, &["a", "b"]),
     ] {
         let (worker, commit, root) = published_with(&["c"]);
-        input(&root, json!({"epoch":2,"content":[[ordered.clone()]]}));
-        worker_sync(&worker, &["incremental", "--kind", "content"]);
-        publish(&commit);
+        if stored_ordered {
+            input(&root, json!({"epoch":2,"content":[[ordered.clone()]]}));
+            worker_sync(&worker, &["incremental", "--kind", "content"]);
+            publish(&commit);
+        }
         let text = std::fs::read_to_string(&worker).unwrap();
         let text = text.replace("[reader]", "[writer]\ndocument_max_bytes='1KiB'\n[reader]");
         std::fs::write(&worker, text).unwrap();
@@ -1470,7 +1475,11 @@ async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_dele
         })
         .await;
         publish(&commit);
-        assert_eq!(documents(&worker).await, served, "{change}: {taken}");
+        assert_eq!(
+            documents(&worker).await,
+            served,
+            "{change}: {stored_ordered} {taken}"
+        );
         settled(&commit, json!([]));
         // No envelope was rejected, which `writer status` does not show.
         let loaded = fyrr_core::config::load(&worker).unwrap();
@@ -1479,7 +1488,10 @@ async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_dele
             futures::TryStreamExt::try_collect(store.list(Some(&ns.join("rejections"))))
                 .await
                 .unwrap();
-        assert!(rejected.is_empty(), "{change}: {rejected:?}");
+        assert!(
+            rejected.is_empty(),
+            "{change}: {stored_ordered} {rejected:?}"
+        );
     }
 }
 
