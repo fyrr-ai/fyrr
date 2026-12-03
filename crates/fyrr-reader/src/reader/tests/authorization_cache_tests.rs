@@ -397,9 +397,39 @@ fn served_memory(reader: &PreparedReader) -> (Arc<PreparationReservation>, Memor
     )
 }
 
-/// The claim for opening the vector index goes back to the pool when the index
-/// files are warm, and before a request that probes the index claims memory:
-/// both find the room that they found when a binding walked the index.
+/// Gives `reader` a claim larger by 4 MiB of vector index files, which settling
+/// returns, as it does for an index whose files outweigh its roots. The roots of
+/// this fixture's 1,024-dimension index outgrow its files by their per-thread
+/// buffers, so its own claim returns nothing (#336).
+fn with_returning_claim(reader: &mut PreparedReader) {
+    let mut manifest = reader.manifest.clone();
+    let uuid = manifest
+        .indexes
+        .iter()
+        .find(|index| index.name == "vector_idx")
+        .unwrap()
+        .uuid
+        .clone();
+    manifest.files.push(fyrr_core::envelope::FileRef {
+        path: format!("_indices/{uuid}/returned"),
+        size_bytes: 4 << 20,
+    });
+    let rows = (reader.dataset.manifest().fragments.iter())
+        .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
+        .sum();
+    reader.preparation_reservation = PreparationReservation::acquire(
+        &reader.config,
+        &manifest,
+        rows,
+        reader.preparation_budget.permits.clone(),
+    )
+    .unwrap();
+}
+
+/// What the claim for opening the vector index holds beyond the opened roots
+/// goes back to the pool when the index files are warm, and before a request
+/// that probes the index claims memory: both find the room that they found
+/// when a binding walked the index.
 async fn no_claim_waits_for_a_dense_search(
     config: &fyrr_core::config::Config,
     subject: &crate::auth::AuthenticatedSubject,
@@ -427,10 +457,15 @@ async fn no_claim_waits_for_a_dense_search(
     let (mut measured, mut files, mut manifest) = (Vec::new(), Vec::new(), None);
     for text in [false, true] {
         config.embedding.reader_live = !text;
-        let reader = PreparedReader::open(&config).await.unwrap();
+        let mut reader = PreparedReader::open(&config).await.unwrap();
+        with_returning_claim(&mut reader);
         let mut worker = reader.worker().await.unwrap();
         worker.bind_subject(subject, true).await.unwrap();
         worker.search(&dense).await.unwrap();
+        // The search opened the roots and settled the claim, which stays warm.
+        assert!(
+            reader.preparation_reservation.warm() && !reader.preparation_reservation.unsettled()
+        );
         let settled = reader.preparation_reservation.bytes();
         worker.search(&batch(text)).await.unwrap();
         let claimed = worker.response_claim.take().unwrap().num_permits();
@@ -490,6 +525,7 @@ async fn no_claim_waits_for_a_dense_search(
             hide(false);
         }
         let mut reader = PreparedReader::open(&config).await.unwrap();
+        with_returning_claim(&mut reader);
         // The files of a full mirror are those that opening read.
         if warming {
             let expected = if outage {
@@ -532,7 +568,7 @@ async fn no_claim_waits_for_a_dense_search(
     }
 
     config.embedding.reader_live = true;
-    let (settled, _, warm) = measured[0];
+    let (settled, _, _) = measured[0];
     let native = PreparationReservation::cache_bytes(&manifest);
     // Without room in the mirror a fetch settles, with no need for the memory.
     let fetch = serde_json::json!({"source_id": "allowed", "root_id": "0.txt"});
@@ -543,7 +579,8 @@ async fn no_claim_waits_for_a_dense_search(
             .mirror_path
             .map(|path| format!("{path}-no-room-{mirror}"));
         config.reader.mirror_max_bytes = mirror;
-        let reader = PreparedReader::open(&config).await.unwrap();
+        let mut reader = PreparedReader::open(&config).await.unwrap();
+        with_returning_claim(&mut reader);
         let hooks = reader.test_hooks.clone();
         hooks.cache_warming.enabled.store(true, Ordering::SeqCst);
         let (reservation, _) = served_memory(&reader);
@@ -552,28 +589,37 @@ async fn no_claim_waits_for_a_dense_search(
         let call = ToolCall::Fetch(serde_json::from_value(fetch.clone()).unwrap());
         let reply = cache_test_enqueue(&service, call, subject.clone()).await;
         assert_ne!(reply.await.unwrap().is_error, Some(true));
+        assert!(!reservation.unsettled(), "mirror of {mirror} bytes");
         assert_eq!(reservation.bytes(), settled, "mirror of {mirror} bytes");
     }
     // One namespace answered a fetch and has warmed, a second is idle: a third
-    // is funded in full where the first alone has settled.
-    let reader = PreparedReader::open(&config).await.unwrap();
+    // is funded in full where the first alone has settled, and only then.
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    with_returning_claim(&mut reader);
     let (first, pool) = served_memory(&reader);
+    let claimed = first.bytes();
     let directory = PreparedReader::mirror_dataset_directory(&config).unwrap();
     let service = crate::serve::start(reader).await.unwrap();
     let call = ToolCall::Fetch(serde_json::from_value(fetch).unwrap());
     let reply = cache_test_enqueue(&service, call, subject.clone()).await;
     assert_ne!(reply.await.unwrap().is_error, Some(true));
     let deadline = Instant::now() + std::time::Duration::from_secs(60);
-    while first.bytes() != settled {
+    while first.unsettled() {
         assert!(Instant::now() < deadline, "warming settled nothing");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert_eq!(first.bytes(), settled);
+    let returned = pages(claimed - first.bytes());
+    assert_ne!(returned, 0);
     let open = || async {
         PreparedReader::open_in(&config, pool.clone(), 1024 * 1024, Some(directory.clone()))
             .await
             .unwrap()
     };
     let second = open().await;
+    // The readers this closure opens claim as the second does, without the
+    // returning claim of the first.
+    let warm = second.preparation_reservation.warm_bytes();
     let warming = second.test_hooks.clone();
     warming.cache_warming.enabled.store(true, Ordering::SeqCst);
     let _second = crate::serve::start(second).await.unwrap();
@@ -583,6 +629,15 @@ async fn no_claim_waits_for_a_dense_search(
         .clone()
         .try_acquire_many_owned(u32::try_from(pool.permits.available_permits() - third).unwrap())
         .unwrap();
+    // Without the pages the first namespace's settlement returned, the third
+    // cannot fund its native caches.
+    let unreturned = pool
+        .permits
+        .clone()
+        .try_acquire_many_owned(u32::try_from(returned).unwrap())
+        .unwrap();
+    assert!(open().await.readiness_state().cache_degraded);
+    drop(unreturned);
     let state = open().await.readiness_state();
     assert_ne!(state.state, GenerationState::Cold);
     assert!(!state.cache_degraded);
@@ -671,8 +726,15 @@ async fn authorization_cache_budget_on_storage() {
     // Workers clone the generation's opened version: creating one reads
     // nothing, and a read on the empty mirror counts for its worker alone.
     // The first worker builds the stdio subject's admission into the cache
-    // (`open` leaves it empty); the next ones bind the cached one.
+    // (`open` leaves it empty); the next ones bind the cached one. Opening
+    // counts the content rows (#780), which reads the data files, so this
+    // reader keeps nothing in its mirror and every read is a cold one.
     {
+        let mut unmirrored = config.clone();
+        unmirrored.reader.mirror_max_bytes = 0;
+        unmirrored.reader.mirror_path =
+            (unmirrored.reader.mirror_path).map(|path| format!("{path}-unmirrored"));
+        let reader = PreparedReader::open(&unmirrored).await.unwrap();
         // The stdio subject's maps are ready before any request, in the opened
         // reader and in its workers.
         assert!(reader.maps_enabled && reader.admission.maps.is_some());
