@@ -98,7 +98,7 @@ pub(crate) async fn cas_put<T: Contract>(
     document: &T,
     mode: PutMode,
 ) -> Result<UpdateVersion, object_store::Error> {
-    store
+    let result = store
         .put_opts(
             path,
             write_contract(document).into(),
@@ -108,7 +108,11 @@ pub(crate) async fn cas_put<T: Contract>(
             },
         )
         .await
-        .map(Into::into)
+        .map(Into::into);
+    // A test can have the answer come late, as a slow store's does.
+    #[cfg(test)]
+    tests::answer_late().await;
+    result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

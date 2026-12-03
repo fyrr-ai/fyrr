@@ -7,8 +7,11 @@ use fyrr_core::parse_contract;
 use fyrr_reader::storage::namespace_store;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Mutex;
+// The guard's clock is the runtime's, which a test can pause; the same clock
+// as `std::time::Instant` otherwise.
+use tokio::time::Instant;
 
 /// Keep lease failures separate from operation errors with paid-call accounting.
 #[derive(Debug, PartialEq)]
@@ -401,6 +404,88 @@ pub(crate) mod tests {
             .expect("the completed renewal must not leave the cursor leased");
         assert!(next.state().await.unwrap().lease.unwrap().epoch > 1);
         next.release().await.unwrap();
+    }
+
+    /// How late the tests below have a cursor write answered.
+    const LATE: Duration = Duration::from_secs(20);
+
+    /// The lease is live until the expiry a write counted from `written`
+    /// stored, and no longer: its local guard runs from that instant, not
+    /// from the late answer (#399, N94).
+    async fn lost_at_the_expiry_it_wrote(lease: &CursorLease, written: Instant) {
+        tokio::time::sleep_until(written + lease.ttl - Duration::from_millis(1)).await;
+        assert!(
+            lease.state().await.is_ok(),
+            "live before the expiry it wrote"
+        );
+        tokio::time::sleep_until(written + lease.ttl).await;
+        assert!(
+            matches!(lease.state().await, Err(WriterError::SyncLeaseLost)),
+            "the cursor lease outlived the expiry it wrote"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answered_cursor_acquisition_holds_no_longer_than_the_expiry_it_wrote() {
+        let (config, root) = crate::lease::tests::local_config("late-cursor-acquisition");
+        crate::lease::tests::put_head(&config).await;
+        // The cursor exists, so the acquisition below is one conditional write.
+        let first = CursorLease::acquire(&config, "late", SyncKind::Members)
+            .await
+            .unwrap();
+        first.release().await.unwrap();
+        let written = Instant::now();
+        let lease = crate::lease::tests::answered_late(
+            LATE,
+            CursorLease::acquire(&config, "late", SyncKind::Members),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written.elapsed(), LATE);
+        lost_at_the_expiry_it_wrote(&lease, written).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answered_cursor_write_holds_no_longer_than_the_expiry_it_wrote() {
+        let (config, root) = crate::lease::tests::local_config("late-cursor-write");
+        crate::lease::tests::put_head(&config).await;
+        let lease = CursorLease::acquire(&config, "late", SyncKind::Members)
+            .await
+            .unwrap();
+        // Later than the acquisition, so the write moves the expiry on.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let state = lease.state().await.unwrap();
+        let written = Instant::now();
+        crate::lease::tests::answered_late(LATE, lease.write(state))
+            .await
+            .unwrap();
+        assert_eq!(written.elapsed(), LATE);
+        lost_at_the_expiry_it_wrote(&lease, written).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answered_cursor_renewal_holds_no_longer_than_the_expiry_it_wrote() {
+        let (config, root) = crate::lease::tests::local_config("late-cursor-renewal");
+        crate::lease::tests::put_head(&config).await;
+        let mut lease = CursorLease::acquire(&config, "late", SyncKind::Members)
+            .await
+            .unwrap();
+        let (store, entered, resume) = crate::lease::tests::held_store(lease.store.clone(), true);
+        Arc::get_mut(&mut lease).unwrap().store = store;
+        let renewal = lease.keepalive();
+        tokio::time::timeout(lease.ttl, entered.notified())
+            .await
+            .expect("the renewal reached its write");
+        // Its expiry was computed as the write began; the answer comes later.
+        let written = Instant::now();
+        tokio::time::sleep(LATE).await;
+        let stopping = renewal.stop();
+        resume.notify_one();
+        stopping.await.unwrap();
+        lost_at_the_expiry_it_wrote(&lease, written).await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
