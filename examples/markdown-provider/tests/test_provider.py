@@ -314,6 +314,33 @@ def test_only_markdown_line_endings_split_lines(tmp_path: Path) -> None:
     ]
 
 
+def test_a_modification_time_no_datetime_holds_leaves_out_updated_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A file dated before year 1 refused the whole read with "year 0 is out of
+    # range" (on tmpfs), so the files after it never synced. Not every filesystem
+    # keeps such a time, so the conversion fails here for any time before 1970.
+    from datetime import datetime
+
+    from fyrr_provider_markdown import connector
+
+    class Bounded(datetime):
+        @classmethod
+        def fromtimestamp(cls, stamp, tz=None):  # type: ignore[override]
+            if stamp < 0:
+                raise ValueError("year 0 is out of range")
+            return datetime.fromtimestamp(stamp, tz)
+
+    monkeypatch.setattr(connector, "datetime", Bounded)
+    _write(tmp_path / "old.md", "# Old\n\ntext\n", -1_000)
+    _write(tmp_path / "new.md", "# New\n\ntext\n", 1_759_225_000)
+    result = testkit.run_sync("markdown-dir", "content", scope={"root": str(tmp_path)})
+    changes = [change for doc in result.documents for change in doc["body"]["changes"]]
+    assert [change["root_id"] for change in changes] == ["old.md", "new.md"]
+    assert changes[0]["metadata"].get("updated_at") is None
+    assert changes[1]["metadata"]["updated_at"] == "2025-09-30T09:36:40Z"
+
+
 def test_a_document_whose_uri_is_over_the_limit_is_quarantined(tmp_path: Path) -> None:
     # Each "ž" is six bytes of the file URI: this root alone is over its 4,096.
     root = tmp_path.joinpath(*["ž" * 120] * 6)

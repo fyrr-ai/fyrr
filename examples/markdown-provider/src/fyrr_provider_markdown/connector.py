@@ -211,7 +211,12 @@ class MarkdownConnector(Connector[Settings, Scope]):
         # A stem such as "notes " is not a title as it stands; the root ID is one.
         title = title or _fit(path.stem) or relative
         labels = [label for part in fields.get("labels", "").split(",") if (label := _fit(part))]
-        modified = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+        try:
+            modified: datetime | None = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            # A modification time no datetime holds (before year 1, after 9999) is
+            # no reason to refuse the read: the document goes without `updated_at`.
+            modified = None
         # A directory that is no attribute value as it stands has none: a cut
         # value would name another directory in a filter.
         directory = f"markdown.directory={Path(relative).parent.as_posix()}"
