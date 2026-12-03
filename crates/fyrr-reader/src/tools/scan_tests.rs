@@ -15,19 +15,18 @@ fn batch(rows: &[(&str, &str, &str)]) -> RecordBatch {
 
 /// The `(root_id, project)` of each row the scan visits, over `batches` in order.
 fn visited(batches: &[RecordBatch]) -> Vec<(String, String)> {
-    let mut seen = BTreeSet::new();
-    let mut rows = Vec::new();
+    let mut seen = Documents::default();
+    let (mut rows, mut visited) = (Vec::new(), Vec::new());
     for batch in batches {
-        visit_new_documents(batch, &mut seen, |batch, row| {
-            rows.push((
-                strings(batch, "root_id")?.value(row).to_owned(),
-                strings(batch, "project")?.value(row).to_owned(),
+        new_documents(batch, &mut seen, &mut rows).unwrap();
+        for row in &rows {
+            visited.push((
+                strings(batch, "root_id").unwrap().value(*row).to_owned(),
+                strings(batch, "project").unwrap().value(*row).to_owned(),
             ));
-            Ok(())
-        })
-        .unwrap();
+        }
     }
-    rows
+    visited
 }
 
 #[test]
@@ -48,4 +47,10 @@ fn a_document_counts_once_by_its_first_row_wherever_its_rows_are() {
         [("a".into(), "first".into()), ("a".into(), "other".into())]
     );
     assert!(visited(&[batch(&[])]).is_empty());
+    // A source that ends where another begins is not the same document: the
+    // key holds the length of the source.
+    assert_eq!(
+        visited(&[batch(&[("ab", "c", "one"), ("a", "bc", "two")])]),
+        [("c".into(), "one".into()), ("bc".into(), "two".into())]
+    );
 }

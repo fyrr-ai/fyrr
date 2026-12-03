@@ -45,51 +45,6 @@ enum Cell {
 }
 
 impl Cell {
-    /// The value of `name` in `row`, or `None` when it is null. The caller
-    /// has checked that `kind` is a scalar.
-    fn read(
-        batch: &RecordBatch,
-        name: &str,
-        kind: AttributeType,
-        row: usize,
-    ) -> Result<Option<Self>> {
-        let array = batch.column_by_name(name).ok_or(PublicationRowsInvalid)?;
-        if array.is_null(row) {
-            return Ok(None);
-        }
-        Ok(Some(match kind {
-            AttributeType::String => Self::Text(
-                column::<StringArray>(batch, name, PublicationRowsInvalid)?
-                    .value(row)
-                    .to_owned(),
-            ),
-            AttributeType::Int => {
-                Self::Int(column::<Int64Array>(batch, name, PublicationRowsInvalid)?.value(row))
-            }
-            AttributeType::Uint => {
-                Self::Uint(column::<UInt64Array>(batch, name, PublicationRowsInvalid)?.value(row))
-            }
-            // `-0.0` is `0.0`: one group, one minimum.
-            AttributeType::Float => Self::Float(Float(
-                column::<Float64Array>(batch, name, PublicationRowsInvalid)?.value(row) + 0.0,
-            )),
-            AttributeType::Bool => {
-                Self::Bool(column::<BooleanArray>(batch, name, PublicationRowsInvalid)?.value(row))
-            }
-            AttributeType::Datetime => Self::Time(
-                column::<TimestampMicrosecondArray>(batch, name, PublicationRowsInvalid)?
-                    .value(row),
-            ),
-            AttributeType::Uuid => Self::Uuid(
-                column::<FixedSizeBinaryArray>(batch, name, PublicationRowsInvalid)?
-                    .value(row)
-                    .try_into()
-                    .map_err(|_| PublicationRowsInvalid)?,
-            ),
-            AttributeType::Bytes | AttributeType::Array(_) => return Err(InvalidArgument),
-        }))
-    }
-
     fn json(&self) -> Value {
         match self {
             Self::Int(value) => (*value).into(),
@@ -102,6 +57,118 @@ impl Cell {
             Self::Uuid(bytes) => format_uuid(*bytes).into(),
         }
     }
+}
+
+/// A scalar column of a batch, downcast once for its kind.
+enum Column<'a> {
+    Int(&'a Int64Array),
+    Uint(&'a UInt64Array),
+    Float(&'a Float64Array),
+    Bool(&'a BooleanArray),
+    Text(&'a StringArray),
+    Time(&'a TimestampMicrosecondArray),
+    Uuid(&'a FixedSizeBinaryArray),
+}
+
+impl<'a> Column<'a> {
+    /// The column `name` of `batch`. The caller has checked that `kind` is a
+    /// scalar.
+    fn of(batch: &'a RecordBatch, name: &str, kind: AttributeType) -> Result<Self> {
+        let error = PublicationRowsInvalid;
+        Ok(match kind {
+            AttributeType::String => Self::Text(column(batch, name, error)?),
+            AttributeType::Int => Self::Int(column(batch, name, error)?),
+            AttributeType::Uint => Self::Uint(column(batch, name, error)?),
+            AttributeType::Float => Self::Float(column(batch, name, error)?),
+            AttributeType::Bool => Self::Bool(column(batch, name, error)?),
+            AttributeType::Datetime => Self::Time(column(batch, name, error)?),
+            AttributeType::Uuid => Self::Uuid(column(batch, name, error)?),
+            AttributeType::Bytes | AttributeType::Array(_) => return Err(InvalidArgument),
+        })
+    }
+
+    /// The value of `row`, or `None` when it is null.
+    fn get(&self, row: usize) -> Result<Option<Scalar<'a>>> {
+        let value =
+            |array: &dyn Array, value: &dyn Fn() -> Scalar<'a>| (!array.is_null(row)).then(value);
+        Ok(match self {
+            Self::Int(array) => value(*array, &|| Scalar::Int(array.value(row))),
+            Self::Uint(array) => value(*array, &|| Scalar::Uint(array.value(row))),
+            // `-0.0` is `0.0`: one group, one minimum.
+            Self::Float(array) => value(*array, &|| Scalar::Float(Float(array.value(row) + 0.0))),
+            Self::Bool(array) => value(*array, &|| Scalar::Bool(array.value(row))),
+            Self::Text(array) => value(*array, &|| Scalar::Text(array.value(row))),
+            Self::Time(array) => value(*array, &|| Scalar::Time(array.value(row))),
+            Self::Uuid(array) if array.is_null(row) => None,
+            Self::Uuid(array) => Some(Scalar::Uuid(
+                array
+                    .value(row)
+                    .try_into()
+                    .map_err(|_| PublicationRowsInvalid)?,
+            )),
+        })
+    }
+}
+
+/// A value of a row, its text borrowed from the batch: a [`Cell`] is made of
+/// it only for a new group key or a new minimum or maximum.
+#[derive(Clone, Copy, Debug)]
+enum Scalar<'a> {
+    Int(i64),
+    Uint(u64),
+    Float(Float),
+    Bool(bool),
+    Text(&'a str),
+    Time(i64),
+    Uuid([u8; 16]),
+}
+
+impl Scalar<'_> {
+    fn owned(self) -> Cell {
+        match self {
+            Self::Int(value) => Cell::Int(value),
+            Self::Uint(value) => Cell::Uint(value),
+            Self::Float(value) => Cell::Float(value),
+            Self::Bool(value) => Cell::Bool(value),
+            Self::Text(value) => Cell::Text(value.to_owned()),
+            Self::Time(value) => Cell::Time(value),
+            Self::Uuid(value) => Cell::Uuid(value),
+        }
+    }
+
+    /// The order of this value against `cell`, as [`Cell`]'s own order.
+    fn cmp(self, cell: &Cell) -> Ordering {
+        match (self, cell) {
+            (Self::Int(a), Cell::Int(b)) => a.cmp(b),
+            (Self::Uint(a), Cell::Uint(b)) => a.cmp(b),
+            (Self::Float(a), Cell::Float(b)) => a.cmp(b),
+            (Self::Bool(a), Cell::Bool(b)) => a.cmp(b),
+            (Self::Text(a), Cell::Text(b)) => a.cmp(b.as_str()),
+            (Self::Time(a), Cell::Time(b)) => a.cmp(b),
+            (Self::Uuid(a), Cell::Uuid(b)) => a.cmp(b),
+            (value, cell) => value.owned().cmp(cell),
+        }
+    }
+}
+
+/// The order of the group key `group` against the values `key`, as the order
+/// of `Vec<Cell>`.
+fn compare(group: &[Cell], key: &[Scalar<'_>]) -> Ordering {
+    group
+        .iter()
+        .zip(key)
+        .map(|(cell, value)| value.cmp(cell).reverse())
+        .find(|order| order.is_ne())
+        .unwrap_or_else(|| group.len().cmp(&key.len()))
+}
+
+/// What a measure reads of a batch.
+enum Input<'a> {
+    /// Documents, whatever they hold.
+    Documents,
+    /// Whether a document holds the field, of any type.
+    Present(&'a arrow_array::ArrayRef),
+    Value(Column<'a>),
 }
 
 /// A float as JSON; `null` when JSON cannot hold it (NaN and infinity).
@@ -139,35 +206,52 @@ impl Measure {
         })
     }
 
-    /// Adds the document of `row`; a null value is skipped.
-    fn add(&self, acc: &mut Acc, batch: &RecordBatch, row: usize) -> Result<()> {
-        let Some((name, kind)) = &self.column else {
-            acc.count += 1;
-            return Ok(());
+    /// What this measure reads of `batch`.
+    fn input<'a>(&self, batch: &'a RecordBatch) -> Result<Input<'a>> {
+        Ok(match &self.column {
+            None => Input::Documents,
+            Some((name, _)) if self.op == AggregateOp::Count => {
+                Input::Present(batch.column_by_name(name).ok_or(PublicationRowsInvalid)?)
+            }
+            Some((name, kind)) => Input::Value(Column::of(batch, name, *kind)?),
+        })
+    }
+
+    /// Adds the document of `row`, read through `input`; a null value is skipped.
+    fn add(&self, acc: &mut Acc, input: &Input<'_>, row: usize) -> Result<()> {
+        let value = match input {
+            Input::Documents => {
+                acc.count += 1;
+                return Ok(());
+            }
+            Input::Present(array) => {
+                acc.count += u64::from(!array.is_null(row));
+                return Ok(());
+            }
+            Input::Value(column) => column.get(row)?,
         };
-        if self.op == AggregateOp::Count {
-            let array = batch.column_by_name(name).ok_or(PublicationRowsInvalid)?;
-            acc.count += u64::from(!array.is_null(row));
-            return Ok(());
-        }
-        let Some(cell) = Cell::read(batch, name, *kind, row)? else {
+        let Some(value) = value else {
             return Ok(());
         };
         acc.count += 1;
-        match (self.op, cell) {
-            (_, Cell::Int(value)) if self.sums() => acc.int += i128::from(value),
-            (_, Cell::Uint(value)) if self.sums() => acc.int += i128::from(value),
-            (AggregateOp::Sum, Cell::Float(value)) => acc.float += value.0,
+        match (self.op, value) {
+            (_, Scalar::Int(value)) if self.sums() => acc.int += i128::from(value),
+            (_, Scalar::Uint(value)) if self.sums() => acc.int += i128::from(value),
+            (AggregateOp::Sum, Scalar::Float(value)) => acc.float += value.0,
             // A running mean: the sum of two large finite values overflows, their mean does not.
-            (AggregateOp::Avg, Cell::Float(value)) => {
+            (AggregateOp::Avg, Scalar::Float(value)) => {
                 let n = acc.count as f64;
                 acc.float = acc.float - acc.float / n + value.0 / n;
             }
-            (AggregateOp::Min, cell) if acc.best.as_ref().is_none_or(|best| cell < *best) => {
-                acc.best = Some(cell);
+            (AggregateOp::Min, value)
+                if acc.best.as_ref().is_none_or(|best| value.cmp(best).is_lt()) =>
+            {
+                acc.best = Some(value.owned());
             }
-            (AggregateOp::Max, cell) if acc.best.as_ref().is_none_or(|best| cell > *best) => {
-                acc.best = Some(cell);
+            (AggregateOp::Max, value)
+                if acc.best.as_ref().is_none_or(|best| value.cmp(best).is_gt()) =>
+            {
+                acc.best = Some(value.owned());
             }
             _ => {}
         }
@@ -243,28 +327,47 @@ impl PreparedReader {
                     .map(|(name, _)| name.as_str()),
             )
             .collect();
-        let mut groups: BTreeMap<Vec<Cell>, Vec<Acc>> = BTreeMap::new();
+        // The groups in key order.
+        let mut groups: Vec<(Vec<Cell>, Vec<Acc>)> = Vec::new();
         if group_by.is_empty() {
             // Without `group_by` the answer is one group, even over no document.
-            groups.insert(vec![], vec![Acc::default(); measures.len()]);
+            groups.push((vec![], vec![Acc::default(); measures.len()]));
         }
         let metadata = self
-            .scan_documents(args.filter.as_ref(), &columns, |batch, row| {
-                let mut key = Vec::with_capacity(group_by.len());
-                for (name, kind) in &group_by {
-                    match Cell::read(batch, name, *kind, row)? {
-                        Some(cell) => key.push(cell),
-                        None => return Ok(()),
+            .scan_documents(args.filter.as_ref(), &columns, |batch, rows| {
+                let keys = group_by
+                    .iter()
+                    .map(|(name, kind)| Column::of(batch, name, *kind))
+                    .collect::<Result<Vec<_>>>()?;
+                let inputs = measures
+                    .iter()
+                    .map(|measure| measure.input(batch))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut key = Vec::with_capacity(keys.len());
+                'rows: for row in rows {
+                    key.clear();
+                    for column in &keys {
+                        match column.get(*row)? {
+                            Some(value) => key.push(value),
+                            None => continue 'rows,
+                        }
                     }
-                }
-                if !groups.contains_key(&key) && groups.len() >= MAX_AGGREGATE_GROUPS {
-                    return Err(InvalidArgument);
-                }
-                let accs = groups
-                    .entry(key)
-                    .or_insert_with(|| vec![Acc::default(); measures.len()]);
-                for (measure, acc) in measures.iter().zip(accs) {
-                    measure.add(acc, batch, row)?;
+                    let group = match groups.binary_search_by(|(group, _)| compare(group, &key)) {
+                        Ok(group) => group,
+                        Err(_) if groups.len() >= MAX_AGGREGATE_GROUPS => {
+                            return Err(InvalidArgument);
+                        }
+                        Err(group) => {
+                            let cells = key.iter().map(|value| value.owned()).collect();
+                            groups.insert(group, (cells, vec![Acc::default(); measures.len()]));
+                            group
+                        }
+                    };
+                    for ((measure, acc), input) in
+                        measures.iter().zip(&mut groups[group].1).zip(&inputs)
+                    {
+                        measure.add(acc, input, *row)?;
+                    }
                 }
                 Ok(())
             })
@@ -310,8 +413,9 @@ mod tests {
             column: Some((field.into(), kind)),
         };
         let mut acc = Acc::default();
+        let input = measure.input(batch).unwrap();
         for row in 0..batch.num_rows() {
-            measure.add(&mut acc, batch, row).unwrap();
+            measure.add(&mut acc, &input, row).unwrap();
         }
         measure.finish(&acc)
     }
@@ -350,11 +454,64 @@ mod tests {
         batch(&vec![0.0; ints.len()], ints)
     }
 
+    /// A key read from a batch orders against a kept key as the kept keys
+    /// order among themselves, so the groups stay in key order.
+    #[test]
+    fn a_borrowed_key_orders_as_a_kept_one() {
+        let texts = ["", "a", "ab", "b", "é", "Z", "a\u{0}"];
+        let floats = [
+            -0.0,
+            0.0,
+            -1.5,
+            2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let batch = RecordBatch::try_from_iter([
+            ("t", Arc::new(StringArray::from(texts.to_vec())) as ArrayRef),
+            (
+                "f",
+                Arc::new(Float64Array::from(floats.to_vec())) as ArrayRef,
+            ),
+            (
+                "i",
+                Arc::new(Int64Array::from(vec![3, -1, 0, i64::MIN, 7, 3, i64::MAX])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let columns = [
+            Column::of(&batch, "t", AttributeType::String).unwrap(),
+            Column::of(&batch, "f", AttributeType::Float).unwrap(),
+            Column::of(&batch, "i", AttributeType::Int).unwrap(),
+        ];
+        let key = |row: usize, width: usize| -> Vec<Scalar<'_>> {
+            columns[..width]
+                .iter()
+                .map(|column| column.get(row).unwrap().unwrap())
+                .collect()
+        };
+        for width in 1..=3 {
+            for a in 0..texts.len() {
+                for b in 0..texts.len() {
+                    let kept: Vec<Cell> = key(a, width).into_iter().map(Scalar::owned).collect();
+                    let other: Vec<Cell> = key(b, width).into_iter().map(Scalar::owned).collect();
+                    assert_eq!(
+                        compare(&kept, &key(b, width)),
+                        kept.cmp(&other),
+                        "{a} {b} {width}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn negative_zero_is_zero_in_a_key_and_a_minimum() {
         let batch = batch(&[-0.0, 0.0], &[0, 0]);
+        let column = Column::of(&batch, "f", AttributeType::Float).unwrap();
         let keys: Vec<_> = (0..2)
-            .map(|row| Cell::read(&batch, "f", AttributeType::Float, row).unwrap())
+            .map(|row| column.get(row).unwrap().map(Scalar::owned))
             .collect();
         assert_eq!(keys[0], keys[1]);
         assert_eq!(
