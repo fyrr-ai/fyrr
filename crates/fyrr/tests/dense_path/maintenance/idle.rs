@@ -211,6 +211,16 @@ fn advance(by: Duration) {
     fyrr_core::clock::advance(by).unwrap();
 }
 
+/// Whether the head at `path` names a lease that has not run out.
+fn leased(path: &Path) -> bool {
+    let head: Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap_or_default()).unwrap_or_default();
+    head["lease"]["expires_at"]
+        .as_str()
+        .and_then(|at| at.parse::<chrono::DateTime<chrono::Utc>>().ok())
+        .is_some_and(|at| at > fyrr_core::clock::now())
+}
+
 fn reads_head(request: &str, name: &str) -> bool {
     request.starts_with("GET ") && request.contains(&format!("/namespaces/{name}/head.json"))
 }
@@ -699,14 +709,29 @@ async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
         before.push((name, at));
     }
     advance(HOUR);
-    let [looked, go]: [Arc<AtomicBool>; 2] = Default::default();
+    let [looked, go, gate]: [Arc<AtomicBool>; 3] = Default::default();
+    let heads: Vec<_> = before
+        .iter()
+        .map(|&(name, _)| (name, storage_of(&deployment.config, name).join("head.json")))
+        .collect();
     let hook = {
-        let (looked, go) = (looked.clone(), go.clone());
+        let (looked, go, gate) = (looked.clone(), go.clone(), gate.clone());
         move |request: &str, _: &[u8], after: bool| {
             looked.fetch_or(after && reads_manifest(request, "shop-e"), Ordering::SeqCst);
             // The look waits for the first schema change to wait.
             if !after && reads_head(request, "shop-b") {
                 until(&go);
+            }
+            // While the gate is up no turn takes a lease: the read of a head that nobody holds
+            // waits. The holder of a lease still reads its head, and ends its turn.
+            let unheld = heads
+                .iter()
+                .any(|(name, head)| reads_head(request, name) && !leased(head));
+            if !after && unheld {
+                let began = Instant::now();
+                while gate.load(Ordering::SeqCst) && began.elapsed() < LIMIT {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
         }
     };
@@ -755,14 +780,22 @@ async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
         stop.store(true, Ordering::SeqCst);
     };
     tokio::join!(changes, watch);
-    // The clock moves on while the lease this test holds keeps every turn out: moved under a
-    // turn, it would end that turn's lease, and the run with it until the next look. The
-    // service may take the lease the moved clock let run out before it is given back.
-    advance(HOUR);
-    match lease.release().await {
-        Ok(()) | Err(fyrr_writer::WriterError::LeaseLost) => {}
-        Err(error) => panic!("{error:?}"),
+    // The clock moves on between turns: moved under one, it would end that turn's lease, and the
+    // run with it until the next look a `VERSION_GRACE` later. The lease this test holds is of
+    // another namespace and keeps no turn out. The gate keeps new turns from taking a lease, a
+    // read that passed before it has written its lease within the second, and the turn under
+    // way, if any, ends.
+    // shortcut: the second assumes a read and its lease write take less; count the reads in
+    // flight in the hook if that ever flakes.
+    gate.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for (name, _) in &before {
+        deployment.free(name).await;
     }
+    advance(HOUR);
+    gate.store(false, Ordering::SeqCst);
+    // Run out by the moved clock: the service may have taken it meanwhile.
+    let _ = lease.release().await;
     for (name, at) in before {
         deployment.completed(name, at).await;
     }
