@@ -30,6 +30,8 @@
       "default": {
         "stdio_readers": [],
         "max_tokens_per_user": 5000,
+        "max_state_bytes": "16MiB",
+        "max_snapshot_bytes": "16MiB",
         "directory": {
           "provider": "none",
           "sync_interval": "15m",
@@ -851,6 +853,16 @@
           "maximum": 8192,
           "default": 5000
         },
+        "max_state_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "description": "The most the sealed SCIM state may hold, as JSON. A change that would\ntake it over gets a 413 `tooLarge`.",
+          "default": "16MiB"
+        },
+        "max_snapshot_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "description": "The most a directory snapshot may hold, as it is written. A pull or a\nSCIM change that would take it over is refused.",
+          "default": "16MiB"
+        },
         "stdio_user": {
           "type": [
             "string",
@@ -886,6 +898,11 @@
         }
       },
       "description": "Identity mapping and the identity artifact."
+    },
+    "ByteSize": {
+      "description": "Byte size: an integer followed by B, KiB, MiB, GiB or TiB (bytes when omitted).",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(B|KiB|MiB|GiB|TiB)?$"
     },
     "DirectoryConfig": {
       "type": "object",
@@ -1183,11 +1200,6 @@
         "public_url"
       ],
       "description": "Operator-controlled HTTP boundary and bounded authorized-state retention."
-    },
-    "ByteSize": {
-      "description": "Byte size: an integer followed by B, KiB, MiB, GiB or TiB (bytes when omitted).",
-      "type": "string",
-      "pattern": "^(0|[1-9][0-9]*)(B|KiB|MiB|GiB|TiB)?$"
     },
     "WriterConfig": {
       "type": "object",

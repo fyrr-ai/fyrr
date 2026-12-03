@@ -1915,22 +1915,34 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
         .unwrap();
     let path = object_store::path::Path::from(format!("{root}/{}", member.object));
     let mut future: Value = serde_json::from_slice(
-        &fyrr_writer::secrets::read_bytes(&loaded.config, store.as_ref(), &path)
-            .await
-            .unwrap(),
+        &fyrr_writer::secrets::read_bytes(
+            &loaded.config,
+            store.as_ref(),
+            &path,
+            fyrr_writer::secrets::SEAL_MAX,
+        )
+        .await
+        .unwrap(),
     )
     .unwrap();
     future["schema_version"] = json!("2.0");
     let future_path =
         object_store::path::Path::from(format!("{root}/members/future-major-refusal.json"));
-    fyrr_writer::secrets::put(&loaded.config, store.as_ref(), &future_path, &future)
-        .await
-        .unwrap();
+    fyrr_writer::secrets::put(
+        &loaded.config,
+        store.as_ref(),
+        &future_path,
+        &future,
+        fyrr_writer::secrets::SEAL_MAX,
+    )
+    .await
+    .unwrap();
     assert!(
         fyrr_writer::secrets::read::<fyrr_core::connector::ConnectorBatch>(
             &loaded.config,
             store.as_ref(),
-            &future_path
+            &future_path,
+            fyrr_writer::secrets::SEAL_MAX
         )
         .await
         .is_err()

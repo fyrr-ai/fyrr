@@ -235,6 +235,7 @@ async fn member_input(
             config,
             store,
             &object_store::path::Path::from(format!("{root}/{}", p.snapshot_object)),
+            crate::secrets::SEAL_MAX,
         )
         .await?;
         if digest(&write_contract(&batch)) != p.snapshot_digest {
@@ -266,6 +267,7 @@ async fn member_input(
         store,
         &object_store::path::Path::from(format!("{root}/{object}")),
         &batch,
+        crate::secrets::SEAL_MAX,
     )
     .await?;
     Ok(input(object, hash))
@@ -333,6 +335,7 @@ async fn read_directory(
             config,
             store,
             &object_store::path::Path::from(format!("{root}/{}", input.object)),
+            crate::secrets::DIRECTORY_READ_MAX,
         )
         .await?;
         rewritten::<fyrr_core::directory::DirectorySnapshot>(snapshot.schema_version)?;
@@ -431,6 +434,7 @@ async fn source_grants(
         config,
         store,
         &object_store::path::Path::from(format!("{root}/{}", input.object)),
+        crate::secrets::SEAL_MAX,
     )
     .await?;
     if digest(&write_contract(&batch)) != input.digest {
@@ -576,6 +580,7 @@ pub(crate) async fn published_members_equal(
         config,
         store.as_ref(),
         &object_store::path::Path::from(format!("{root}/{}", input.object)),
+        crate::secrets::SEAL_MAX,
     )
     .await?;
     let BatchBody::PrincipalSnapshot(published) = published.body else {

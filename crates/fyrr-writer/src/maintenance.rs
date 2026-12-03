@@ -2172,7 +2172,13 @@ async fn superseded_inputs(
         for input in crate::membership::inputs(&identity)? {
             let path = Path::from(format!("{root}/{}", input.object));
             if named.insert(key(&path)) && states && input.kind == IdentityInputKind::Directory {
-                let read = crate::secrets::read(config, store.as_ref(), &path).await;
+                let read = crate::secrets::read(
+                    config,
+                    store.as_ref(),
+                    &path,
+                    crate::secrets::DIRECTORY_READ_MAX,
+                )
+                .await;
                 // An earlier pass deleted the snapshot, as no head of its grace named
                 // it, and ended before the state, which then nothing else names.
                 let gone = async || {

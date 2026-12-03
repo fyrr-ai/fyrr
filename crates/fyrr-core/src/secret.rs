@@ -4,6 +4,13 @@ use crate::{Contract, SchemaVersion};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// The most hexadecimal ciphertext, or stored envelope bytes, that a sealed
+/// plaintext of at most `plaintext_max` bytes takes: two characters a byte, the
+/// tag and the envelope's other fields, with room to spare.
+pub const fn ciphertext_max(plaintext_max: u64) -> u64 {
+    2 * plaintext_max + 2 * 1024 * 1024
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EncryptedSecret {
     pub schema_version: SchemaVersion,
@@ -25,7 +32,9 @@ impl Contract for EncryptedSecret {
             || !lowercase_hex(&self.key_id, 64)
             || !lowercase_hex(&self.nonce, 24)
             || self.ciphertext.len() < 32
-            || self.ciphertext.len() > 34 * 1024 * 1024
+            // The writer holds one to the bounds it is configured with.
+            || self.ciphertext.len() as u64
+                > ciphertext_max(crate::directory::MAX_DIRECTORY_BYTES)
             || !self.ciphertext.len().is_multiple_of(2)
             || !lowercase_hex(&self.ciphertext, self.ciphertext.len())
         {

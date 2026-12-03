@@ -154,6 +154,7 @@ pub(super) async fn stored(config: &Path, object: &str) -> DirectorySnapshot {
         &loaded.config,
         store.as_ref(),
         &object_store::path::Path::from(format!("{root}/{object}")),
+        fyrr_writer::secrets::DIRECTORY_READ_MAX,
     )
     .await
     .unwrap()
@@ -346,9 +347,15 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
         }
     }
     let path = object_store::path::Path::from(format!("{root}/directory/newer.json"));
-    fyrr_writer::secrets::put(config, store.as_ref(), &path, &newer)
-        .await
-        .unwrap();
+    fyrr_writer::secrets::put(
+        config,
+        store.as_ref(),
+        &path,
+        &newer,
+        fyrr_writer::secrets::SEAL_MAX,
+    )
+    .await
+    .unwrap();
     head.identity.object = "identity/newer.json".into();
     head.identity.digest = digest(&write_contract(&identity));
     let path = object_store::path::Path::from(format!("{root}/{}", head.identity.object));

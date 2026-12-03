@@ -376,6 +376,7 @@ impl ScimState {
             config,
             store.as_ref(),
             &Path::from(format!("{root}/{}", pointer.object)),
+            crate::secrets::DIRECTORY_READ_MAX,
         )
         .await?;
         if fyrr_reader::embedding::digest(
@@ -512,15 +513,27 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
             let digest = fyrr_reader::embedding::digest(&bytes);
             let epoch = lease.holder().epoch;
             let object = format!("directory/state-{epoch}-{}.json", &digest[7..]);
+            snapshot.state = Some(DirectoryStatePointer {
+                object: object.clone(),
+                digest,
+            });
+            // A state or snapshot over its bound would fail every change after
+            // it: this one is refused for good, before anything is sealed.
+            if bytes.len() as u64 > config.identity.max_state_bytes.as_u64()
+                || fyrr_core::write_contract(&snapshot).len() as u64
+                    > config.identity.max_snapshot_bytes.as_u64()
+            {
+                return Err(ScimError::new(413, "tooLarge"));
+            }
             let (store, root) = namespace_store(config)?;
             crate::secrets::put(
                 config,
                 store.as_ref(),
                 &Path::from(format!("{root}/{object}")),
                 &state,
+                config.identity.max_state_bytes.as_u64(),
             )
             .await?;
-            snapshot.state = Some(DirectoryStatePointer { object, digest });
             crate::directory::publish_held(config, &snapshot, &lease).await?;
             let body = value
                 .as_ref()

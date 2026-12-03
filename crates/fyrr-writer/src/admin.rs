@@ -418,7 +418,12 @@ pub(crate) async fn start(
     if !address.ip().is_loopback() && !admin.tls_terminated {
         return Err(WriterError::AdminTlsRequired);
     }
-    let _ = crate::secrets::seal(config, &Path::from("startup-validation"), b"")?;
+    let _ = crate::secrets::seal(
+        config,
+        &Path::from("startup-validation"),
+        b"",
+        crate::secrets::SEAL_MAX,
+    )?;
     let operator = token_tag(&crate::secrets::resolve(config, &admin.operator_token).await?)?;
     let scim = if config.identity.directory.provider == DirectoryProvider::Scim {
         Some(token_tag(

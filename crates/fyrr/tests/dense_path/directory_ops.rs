@@ -34,6 +34,15 @@ impl Drop for Service {
 }
 impl Service {
     async fn start(config: &Path, root: &Path) -> Self {
+        let text = std::fs::read_to_string(config).unwrap();
+        // Started again: as configured the first time.
+        let address = match text.split_once("[writer.serve.admin]\nlisten='") {
+            Some((_, rest)) => rest.split('\'').next().unwrap().to_owned(),
+            None => Self::configure(config),
+        };
+        Self::spawn(config, root, &address).await
+    }
+    fn configure(config: &Path) -> String {
         let address = free_address();
         // The case advances the clock by days: a worker that this made due would write
         // envelopes, which the maintenance beside it publishes instead of going on
@@ -50,6 +59,9 @@ impl Service {
             );
         assert_eq!(text.matches("content='90d'").count(), 3);
         std::fs::write(config, format!("{text}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={{env='SCIM_TOKEN'}}\nsync_interval='5m'\n[writer.commit]\ncoalescing_timer='10m'\n[writer.serve.admin]\nlisten='{address}'\noperator_token={{env='OP_TOKEN'}}\n")).unwrap();
+        address.to_string()
+    }
+    async fn spawn(config: &Path, root: &Path, address: &str) -> Self {
         let child = super::coordination::worker_command(config)
             .args(["writer", "serve", "--jobs", "1"])
             .env("SCIM_TOKEN", SCIM_TOKEN)
@@ -145,6 +157,97 @@ async fn state(config: &Path) -> ServingHead {
 /// The provisioning state that the published directory snapshot names.
 async fn scim_state(config: &Path) -> fyrr_core::directory::DirectoryStatePointer {
     super::identity::published(config).await.state.unwrap()
+}
+
+/// A change that would take the sealed SCIM state over `identity.max_state_bytes`
+/// (16 MiB by default) is refused with a 413, which a provider does
+/// not retry, before anything is sealed: what is published stays as it was.
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let service = Service::start(&commit, &root).await;
+    // About 0.95 MiB a user: e-mail entries with a long display each.
+    let large = |n: usize| {
+        let mut user = user(&format!("user{n}@example.test"));
+        let emails = user["emails"].as_array_mut().unwrap();
+        for at in 1..64 {
+            emails.push(
+                json!({"value": format!("u{n}-{at}@example.test"), "display": "x".repeat(15_000)}),
+            );
+        }
+        user
+    };
+    let mut refused = None;
+    for n in 0..30 {
+        let before = state(&commit).await.identity;
+        let response = service
+            .client
+            .post(format!("{}/scim/v2/Users", service.endpoint))
+            .bearer_auth(SCIM_TOKEN)
+            .json(&large(n))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body: Value = response.json().await.unwrap();
+        if status != 201 {
+            // `tooLarge` is no SCIM error type: the status says it.
+            assert_eq!((status, &body["status"]), (413, &json!("413")), "{body}");
+            assert_eq!(state(&commit).await.identity, before);
+            refused = Some(n);
+            break;
+        }
+    }
+    // 17 users of 0.95 MiB fit in 16 MiB, the 18th does not.
+    assert_eq!(refused, Some(17));
+
+    // Bounds lowered under what is stored: it still opens, and identity
+    // publishes go on. Only SCIM changes wait until a bound is raised again.
+    drop(service);
+    for config in [&worker, &commit] {
+        let text = std::fs::read_to_string(config).unwrap();
+        assert_eq!(text.matches("[identity]\n").count(), 1);
+        let lowered = text.replace(
+            "[identity]\n",
+            "[identity]\nmax_state_bytes='1MiB'\nmax_snapshot_bytes='1MiB'\n",
+        );
+        std::fs::write(config, lowered).unwrap();
+    }
+    // The state, over both bounds now, is read; a change waits for a raise.
+    let service = Service::start(&commit, &root).await;
+    let listed = service
+        .request(
+            Method::GET,
+            "/scim/v2/Users?count=1",
+            Value::Null,
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(listed["totalResults"], 17);
+    service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("late@example.test"),
+            None,
+            413,
+        )
+        .await;
+    drop(service);
+    // A source group of a directory user changes what the identity grants.
+    let before = state(&commit).await.identity;
+    super::incremental::input(
+        &root,
+        json!({"epoch": 9, "members": [
+            {"last": false, "users": [{"id": "u", "email": "user0@example.test", "email_verification": "verified_corporate", "active": true}]},
+            {"last": true, "groups": [{"id": "group", "members": ["usr:u"]}]}]}),
+    );
+    super::coordination::worker_sync(&worker, &["incremental", "--kind", "members"]);
+    publish(&commit);
+    assert!(state(&commit).await.identity.generation > before.generation);
 }
 
 #[tokio::test]

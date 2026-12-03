@@ -312,7 +312,8 @@
     "cases": {
       "full:fyrr:test:integration/dense_path::api_keys::bad_secret_does_not_block_revocation": {"tier": "full", "seconds": 16.63},
       "full:fyrr:test:integration/dense_path::api_keys::oidc_and_keys_coexist": {"tier": "full", "seconds": 7.006},
-      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_crud_patch_replay_collision_and_revocation_on_storage": {"tier": "full", "seconds": 47.941}
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_crud_patch_replay_collision_and_revocation_on_storage": {"tier": "full", "seconds": 47.941},
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_refuses_a_state_over_its_bound_on_storage": {"tier": "full", "seconds": 60}
     }
   },
   "local-github": {
