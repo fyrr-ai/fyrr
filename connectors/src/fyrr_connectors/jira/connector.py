@@ -22,6 +22,8 @@ from ..connector import (
     DocumentPermission,
     PermissionBatch,
     PrincipalBatch,
+    SourceGroup,
+    SourceUser,
     SyncKind,
 )
 from ..runtime import header_bytes
@@ -650,40 +652,22 @@ class Jira(Connector[Settings, Scope]):
         snapshot = digest(
             [self.state.encode(), [g.__dict__ for g in groups], [u.__dict__ for u in users]]
         )
-        user_width = min(500, self.context.limits.max_rows)
-        group_width = min(100, self.context.limits.max_rows)
-        pages = [
-            PrincipalBatch(
+        start, end = cursor or self.state.encode(), self.state.encode()
+
+        def part(entries, number, last):
+            return PrincipalBatch(
                 snapshot_id=snapshot,
-                part=0,
-                last=False,
-                users=users[i : i + user_width],
-                cursor=cursor or self.state.encode(),
+                part=number,
+                last=last,
+                users=[entry for entry in entries if isinstance(entry, SourceUser)],
+                groups=[entry for entry in entries if isinstance(entry, SourceGroup)],
+                cursor=end if last else start,
             )
-            for i in range(0, len(users), user_width)
-        ]
-        pages += [
-            PrincipalBatch(
-                snapshot_id=snapshot,
-                part=0,
-                last=False,
-                groups=groups[i : i + group_width],
-                cursor=cursor or self.state.encode(),
-            )
-            for i in range(0, len(groups), group_width)
-        ]
-        if not pages:
-            pages = [
-                PrincipalBatch(snapshot_id=snapshot, part=0, last=True, cursor=self.state.encode())
-            ]
-        batches = [
-            replace(
-                batch,
-                part=i,
-                last=i == len(pages) - 1,
-                cursor=self.state.encode() if i == len(pages) - 1 else batch.cursor,
-            )
-            for i, batch in enumerate(pages)
-        ]
-        self._preflight(SyncKind.MEMBERS, cursor, batches)
+
+        # Whole users and groups, within the writer's rows and the negotiated
+        # header size, all cut and measured before the first part is handed off.
+        try:
+            batches = list(self.split_batches(SyncKind.MEMBERS, cursor, [*users, *groups], part))
+        except ContractViolation as error:
+            raise ValueError("jira_snapshot_envelope_limit") from error
         yield from batches
