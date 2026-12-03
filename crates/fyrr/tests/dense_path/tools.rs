@@ -1,4 +1,5 @@
-//! All tools through independent stdio requests over the writer's real S3 publication.
+//! All tools through independent stdio requests over the writer's real S3 publication
+//! (the `local: tools` row; `scripts/ci-rows-for-paths` selects it for this file).
 use super::http_mcp::Reader;
 use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, embed, secret, vector};
 use super::*;
