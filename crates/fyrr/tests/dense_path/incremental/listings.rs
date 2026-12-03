@@ -1435,7 +1435,8 @@ async fn incremental_a_delivery_spares_only_its_own_document_on_storage() {
 }
 
 /// Of what came after its read, a listing spares a document whose new revision was
-/// quarantined, taken or waiting, and not one whose delete apply skipped.
+/// quarantined, taken or waiting, and not one whose delete apply skipped, taken
+/// or waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_delete_on_storage() {
@@ -1444,7 +1445,8 @@ async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_dele
     let delete = json!({"id":"b","delete":true,"revision_order":7});
     let oversized = doc("b", "r3", &"x".repeat(2000));
     for (change, taken, served) in [
-        (delete, true, &["a"][..]),
+        (delete.clone(), true, &["a"][..]),
+        (delete, false, &["a"]),
         (oversized.clone(), true, &["a", "b"]),
         (oversized, false, &["a", "b"]),
     ] {

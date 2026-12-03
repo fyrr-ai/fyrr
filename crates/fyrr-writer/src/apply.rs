@@ -644,7 +644,10 @@ pub async fn reconcile(
         if item.source_id == envelope.source_id
             && let EnvelopePayload::Content(p) = item.payload
         {
-            delivered.extend(p.documents.iter().map(|d| digest(d.root_id.as_bytes())));
+            // A delete is no delivery, also one that apply skips.
+            let content = p.documents.iter();
+            let content = content.filter(|d| d.intent != DocumentIntent::Delete);
+            delivered.extend(content.map(|d| digest(d.root_id.as_bytes())));
             delivered.extend(p.quarantined.into_iter().map(|q| q.root_digest));
         }
     }
