@@ -140,3 +140,52 @@ def test_jira_sync_batches_honor_the_context_row_limit(jira, jira_index, kind):
             assert len(batch.documents) + len(batch.container_grants) <= 1
         else:
             assert len(batch.users) + len(batch.groups) <= 1
+
+
+@pytest.mark.parametrize(("max_rows", "max_bytes"), [(256, 204_800), (1, 204_800), (256, 1 << 20)])
+def test_jira_member_snapshot_is_cut_at_the_negotiated_frame_size(
+    jira, jira_index, max_rows, max_bytes
+):
+    """Two policy groups of 1,801 and 1,700 members fit a 200 KiB frame alone but
+    not together: the snapshot is cut by rows and by its exact headers, each group
+    whole, and holds what one uncut part holds."""
+    from dataclasses import replace
+
+    from fyrr_connectors.connector import SyncKind
+    from fyrr_connectors.runtime import header_bytes
+
+    jira_index.mode = "sync"
+    names = [f"U{n:04}" for n in range(2, 1802)]
+    for name in names:
+        jira.user(name)
+    # The browse group holds everyone; the security level a part of them.
+    jira.group("g1", ["U001", *names])
+    jira.group("gA", names[:1700])
+    jira.levels[1][20] = [{"type": "group", "value": "gA"}]
+    jira.issue(101, security={"id": "20"})
+    jira.issue(102)
+
+    def snapshot():
+        return {
+            "users": sorted((u.id, u.active) for b in batches for u in b.users),
+            "groups": sorted((g.id, tuple(sorted(g.members))) for b in batches for g in b.groups),
+        }
+
+    batches = list(jira_index.run("members"))
+    whole = snapshot()
+    assert len(whole["groups"]) == 2
+    assert sorted(len(members) for _, members in whole["groups"]) == [1700, 1801]
+    jira_index.limits = replace(jira_index.limits, max_rows=max_rows, max_bytes=max_bytes)
+    batches = list(jira_index.run("members"))
+    assert snapshot() == whole
+    groups = [g.id for b in batches for g in b.groups]
+    assert len(groups) == len(set(groups))
+    assert [b.part for b in batches] == list(range(len(batches)))
+    assert [b.last for b in batches] == [False] * (len(batches) - 1) + [True]
+    assert len({b.snapshot_id for b in batches}) == 1
+    cursor = None
+    for batch in batches:
+        assert len(batch.users) + len(batch.groups) <= max_rows
+        assert header_bytes("jira", SyncKind.MEMBERS, cursor, batch) <= max_bytes
+        cursor = batch.cursor
+    assert len({b.cursor for b in batches[:-1]}) <= 1
