@@ -191,7 +191,7 @@ pub(super) type Requests = std::collections::BTreeMap<String, usize>;
 
 /// The requests of a command run at `config`, by method and kind of object.
 pub(super) fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Output) -> Requests {
-    let (requests, output) = counted_with(config, run, |_| {});
+    let (requests, output) = counted_with(config, run, |_, _| {});
     assert!(
         output.status.success(),
         "{}",
@@ -200,12 +200,12 @@ pub(super) fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Ou
     requests
 }
 
-/// [`counted`], calling `before` with the method and kind of each request before it
-/// is sent, and whatever the command answers.
+/// [`counted`], calling `before` with the method and kind of each request, and its
+/// request line, before it is sent, and whatever the command answers.
 pub(super) fn counted_with(
     config: &Path,
     run: impl FnOnce(&Path) -> std::process::Output,
-    before: impl Fn(&str) + Send + Sync + 'static,
+    before: impl Fn(&str, &str) + Send + Sync + 'static,
 ) -> (Requests, std::process::Output) {
     let requests = Arc::new(Mutex::new(Requests::new()));
     let seen = requests.clone();
@@ -222,7 +222,7 @@ pub(super) fn counted_with(
                 None => "other",
             };
             let name = format!("{method} {kind}");
-            before(&name);
+            before(&name, line);
             *seen.lock().unwrap().entry(name).or_default() += 1;
         }
         false

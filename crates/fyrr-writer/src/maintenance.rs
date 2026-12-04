@@ -404,9 +404,9 @@ pub(crate) fn lineage(lease: &LeaseGuard, head: &ServingHead) -> CommitLineage {
 async fn boundary(
     config: &Config,
     lease: &LeaseGuard,
-    drained: &mut commit::Drained,
+    log_read: &mut commit::Read,
 ) -> Result<ServingHead> {
-    commit::drain_authorization(config, lease, drained).await?;
+    commit::drain_authorization(config, lease, log_read).await?;
     lease.head().await
 }
 
@@ -416,9 +416,9 @@ async fn command_recover(
     config: &Config,
     lease: &LeaseGuard,
     run: &Run,
-    drained: &mut commit::Drained,
+    log_read: &mut commit::Read,
 ) -> Result<ServingHead> {
-    commit::drain_authorization(config, lease, drained).await?;
+    commit::drain_authorization(config, lease, log_read).await?;
     let outcome = &mut Default::default();
     commit::commit_as(config, !run.swept, false, lease, Vec::new(), outcome).await?;
     lease.head().await
@@ -736,15 +736,15 @@ pub(crate) async fn turn(
                 .with_settings(&policy.settings)
                 .ok_or(WriterError::ConfigurationInvalid)?;
             // The envelopes the authorization drain of this turn has read.
-            let mut drained = commit::Drained::new();
+            let mut log_read = commit::Read::default();
             let mut result =
-                Box::pin(turn_held(config, &lease, run, &mut turn, &mut drained)).await;
+                Box::pin(turn_held(config, &lease, run, &mut turn, &mut log_read)).await;
             // Every expired native step yields to authorization, including storage
             // reads during purge/compaction/index planning before cleanup begins.
             if result
                 .as_ref()
                 .is_err_and(|error| *error == WriterError::MaintenanceStepDeadline)
-                && let Err(error) = command_recover(config, &lease, run, &mut drained).await
+                && let Err(error) = command_recover(config, &lease, run, &mut log_read).await
             {
                 result = Err(error);
             }
@@ -772,7 +772,7 @@ async fn turn_held(
     lease: &LeaseGuard,
     run: &mut Run,
     turn: &mut Boundaries<'_>,
-    drained: &mut commit::Drained,
+    log_read: &mut commit::Read,
 ) -> Result<Outcome> {
     let began = lease.head().await?;
     if !turn.one_step && !run.verified {
@@ -784,7 +784,7 @@ async fn turn_held(
     }
     // Recover the previous command's private suffix and reconcile configuration
     // once. Quiet native boundaries need only fresh authorization discovery.
-    let head = command_recover(config, lease, run, drained).await?;
+    let head = command_recover(config, lease, run, log_read).await?;
     let (store, root) = namespace_store(config)?;
     let mut manifest = commit::previous_manifest(store.as_ref(), &root, &head).await?;
     if let Some(manifest) = manifest.as_ref().filter(|m| lacks_index(config, m)) {
@@ -794,7 +794,7 @@ async fn turn_held(
         }
     }
     while let Some(name) = manifest.as_ref().and_then(|m| crowded(config, run, m)) {
-        match Box::pin(merge_once(config, lease, run, drained, &name)).await? {
+        match Box::pin(merge_once(config, lease, run, log_read, &name)).await? {
             Some("skip") => {}
             Some(_) => run.join = true,
             None => drop(run.skipped.insert(name)),
@@ -807,7 +807,7 @@ async fn turn_held(
     }
     if turn.one_step {
         if run.join {
-            let head = boundary(config, lease, drained).await?;
+            let head = boundary(config, lease, log_read).await?;
             let dataset = pinned(config, &head).await?;
             let newest = *run.joins.get_or_insert(newest_fragment(&dataset));
             let old = |id| id <= newest;
@@ -823,7 +823,7 @@ async fn turn_held(
             run.join = match within_step(config, Box::pin(step)).await {
                 Ok(joined) => joined,
                 Err(WriterError::MaintenanceStepDeadline) => {
-                    command_recover(config, lease, run, drained).await?;
+                    command_recover(config, lease, run, log_read).await?;
                     false
                 }
                 Err(error) => return Err(error),
@@ -839,7 +839,7 @@ async fn turn_held(
     // What this turn writes is compacted, too: nothing else is written meanwhile.
     let mut written = None;
     while !run.compacted {
-        let head = boundary(config, lease, drained).await?;
+        let head = boundary(config, lease, log_read).await?;
         if head.content.is_none() {
             break;
         }
@@ -868,13 +868,13 @@ async fn turn_held(
             // A wide step that ran out of time: the run goes on with the smallest ones, so that it
             // gets past the compaction wherever those fit.
             Err(WriterError::MaintenanceStepDeadline) if !run.narrow => {
-                command_recover(config, lease, run, drained).await?;
+                command_recover(config, lease, run, log_read).await?;
                 run.narrow = true;
             }
             // A join is optional: the merges and the cleanup do not wait for it. Deleted rows must
             // leave storage, so a run that cannot rewrite their fragment does not complete.
             Err(WriterError::MaintenanceStepDeadline) if !deletions => {
-                command_recover(config, lease, run, drained).await?;
+                command_recover(config, lease, run, log_read).await?;
                 run.compacted = true;
                 (run.join, run.joins) = (false, None);
             }
@@ -886,7 +886,7 @@ async fn turn_held(
     }
     // One index name per interruptible step: `vector_step` for a vector index, `text_step` for a
     // full-text one, a merge of all the segments for any other.
-    let head = boundary(config, lease, drained).await?;
+    let head = boundary(config, lease, log_read).await?;
     if head.content.is_some() {
         let dataset = pinned(config, &head).await?;
         let names: BTreeSet<_> = dataset
@@ -905,7 +905,8 @@ async fn turn_held(
             }
             // Each step merges the newest segments only, so the next one finds
             // the step's output among them.
-            while let Some(kind) = Box::pin(merge_once(config, lease, run, drained, &name)).await? {
+            while let Some(kind) = Box::pin(merge_once(config, lease, run, log_read, &name)).await?
+            {
                 if turn.step() {
                     // What is written until the next turn adds a segment, which waits for the
                     // next run.
@@ -929,7 +930,7 @@ async fn turn_held(
     }
     // One retained set for both cleanups: a manifest goes only with the
     // version files that this set protects. Each part is done once in a run.
-    let mut head = boundary(config, lease, drained).await?;
+    let mut head = boundary(config, lease, log_read).await?;
     let mut kept = within_step(config, retained(config, &head, run.oldest)).await?;
     if run.cleanup == 0 {
         // Before the cleanup lists the log: what a members cursor confirmed under an
@@ -945,7 +946,7 @@ async fn turn_held(
         if let Some(waiting) = waiting {
             let inputs = inputs.into_iter().filter(|key| !waiting.contains(key));
             run.deleted_files +=
-                delete_inputs(config, lease, drained, &head, inputs.collect()).await?;
+                delete_inputs(config, lease, log_read, &head, inputs.collect()).await?;
         }
         run.cleanup = 1;
         if turn.step() {
@@ -960,7 +961,7 @@ async fn turn_held(
     if run.cleanup == 1 {
         let (removed, protected, unverified_protected, cleaned) = within_step(
             config,
-            cleanup_versions(config, lease, drained, &head, &kept),
+            cleanup_versions(config, lease, log_read, &head, &kept),
         )
         .await?;
         run.deleted_files += removed;
@@ -988,13 +989,13 @@ async fn turn_held(
     // A manifest is the proof that its version's files were removed: it goes
     // only once the version cleanup of this run has left none behind.
     if run.cleanup == 2 && run.protected == 0 {
-        run.deleted_files += superseded_history(config, lease, drained, &head, &kept).await?;
+        run.deleted_files += superseded_history(config, lease, log_read, &head, &kept).await?;
         run.cleanup = 3;
         if turn.step() {
             return Ok(Outcome::GoesOn);
         }
     }
-    let head = boundary(config, lease, drained).await?;
+    let head = boundary(config, lease, log_read).await?;
     if head.content.is_some() {
         let dataset = pinned(config, &head).await?;
         let work = lineage(lease, &head);
@@ -1077,10 +1078,10 @@ async fn merge_once(
     config: &Config,
     lease: &LeaseGuard,
     run: &mut Run,
-    drained: &mut commit::Drained,
+    log_read: &mut commit::Read,
     name: &str,
 ) -> Result<Option<&'static str>> {
-    let head = boundary(config, lease, drained).await?;
+    let head = boundary(config, lease, log_read).await?;
     let dataset = pinned(config, &head).await?;
     let segments = dataset
         .load_indices()
@@ -1122,7 +1123,7 @@ async fn merge_once(
             skip_merge(&config.namespace.name, name, at);
             run.skipped.insert(name.to_owned());
             crate::telemetry::index_merge_skipped(name);
-            command_recover(config, lease, run, drained).await?;
+            command_recover(config, lease, run, log_read).await?;
             Ok(Some("skip"))
         }
         Err(error) => Err(error),
@@ -1933,7 +1934,7 @@ async fn verify_history(
 async fn superseded_history(
     config: &Config,
     lease: &LeaseGuard,
-    drained: &mut commit::Drained,
+    log_read: &mut commit::Read,
     head: &ServingHead,
     kept: &[ContentManifest],
 ) -> Result<usize> {
@@ -2048,7 +2049,7 @@ async fn superseded_history(
             if !delete_each(
                 config,
                 lease,
-                drained,
+                log_read,
                 head,
                 &store,
                 start,
@@ -2073,7 +2074,7 @@ async fn superseded_history(
 async fn delete_each(
     config: &Config,
     lease: &LeaseGuard,
-    drained: &mut commit::Drained,
+    log_read: &mut commit::Read,
     head: &ServingHead,
     store: &dyn ObjectStore,
     start: std::time::Instant,
@@ -2087,7 +2088,7 @@ async fn delete_each(
             break;
         }
         let current = if deleted.is_multiple_of(64) {
-            boundary(config, lease, drained).await?
+            boundary(config, lease, log_read).await?
         } else {
             lease.head().await?
         };
@@ -2239,7 +2240,7 @@ async fn superseded_inputs(
 async fn delete_inputs(
     config: &Config,
     lease: &LeaseGuard,
-    drained: &mut commit::Drained,
+    log_read: &mut commit::Read,
     head: &ServingHead,
     keys: Vec<String>,
 ) -> Result<usize> {
@@ -2252,7 +2253,7 @@ async fn delete_inputs(
         delete_each(
             config,
             lease,
-            drained,
+            log_read,
             head,
             &store,
             start,
@@ -2321,7 +2322,7 @@ mod generation_key_tests {
 async fn cleanup_versions(
     config: &Config,
     lease: &LeaseGuard,
-    drained: &mut commit::Drained,
+    log_read: &mut commit::Read,
     head: &ServingHead,
     kept: &[ContentManifest],
 ) -> Result<(usize, usize, usize, bool)> {
@@ -2411,7 +2412,7 @@ async fn cleanup_versions(
         }
         // Keep the 64-delete revocation boundary and the row/time budgets.
         let current = if removed % 64 == 0 {
-            boundary(config, lease, drained).await?
+            boundary(config, lease, log_read).await?
         } else {
             lease.head().await?
         };
