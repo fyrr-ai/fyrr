@@ -101,11 +101,96 @@ impl MirrorStore {
         self.get_immutable(location, options, false, Some(Fill { size, evict }))
             .await
     }
-    /// A read through the mirror. With `paged`, a head of a pinned `data/`
-    /// or `_indices/` file is answered from the manifest and a ranged read of one is served
-    /// in pages, or downloads a small file whole when it fits; without it, a
-    /// miss downloads the complete file.
+    /// A read through the mirror, by any path, and its one exit: of a file
+    /// whose pinned manifest states its size, it serves exactly those bytes or
+    /// fails. A range must lie within that size (one past it is refused, not
+    /// clipped), the answer must state that size and the requested range, and
+    /// a streamed body must end at exactly the requested length.
     async fn get_immutable(
+        &self,
+        location: &Path,
+        options: GetOptions,
+        paged: bool,
+        fill: Option<Fill>,
+    ) -> Result<GetResult> {
+        let stated = self
+            .blob_name(&self.prefix, location.as_ref())
+            .and_then(|name| self.manifest_size(&self.directory.join(name)));
+        let Some(size) = stated else {
+            return self.answer(location, options, paged, fill).await;
+        };
+        let range = match &options.range {
+            Some(range) => Self::within(range, size)?,
+            None => 0..size,
+        };
+        let head = options.head;
+        let result = self.answer(location, options, paged, fill).await?;
+        Self::exact(result, size, range, head)
+    }
+    /// `range` of an object of `size` bytes, refused when it reaches past the end.
+    fn within(range: &GetRange, size: u64) -> Result<std::ops::Range<u64>> {
+        let inside = match range {
+            GetRange::Bounded(range) => range.end <= size,
+            GetRange::Offset(_) => true,
+            GetRange::Suffix(length) => *length <= size,
+        };
+        range
+            .as_range(size)
+            .ok()
+            .filter(|_| inside)
+            .ok_or_else(|| Error::Generic {
+                store: "fyrr immutable mirror",
+                source: "the range reaches past the end of the object".into(),
+            })
+    }
+    /// `result`, if it is the object of `size` bytes and, unless a head, of
+    /// `range`. A streamed body fails when it ends before or past the range's
+    /// length; a file of the mirror is read with `read_range`, which fails on
+    /// a short file.
+    fn exact(
+        mut result: GetResult,
+        size: u64,
+        range: std::ops::Range<u64>,
+        head: bool,
+    ) -> Result<GetResult> {
+        if result.meta.size != size || (!head && result.range != range) {
+            return Err(Self::failure());
+        }
+        if head || !matches!(result.payload, GetResultPayload::Stream(_)) {
+            return Ok(result);
+        }
+        let GetResultPayload::Stream(body) = std::mem::replace(
+            &mut result.payload,
+            GetResultPayload::Stream(futures::stream::empty().boxed()),
+        ) else {
+            unreachable!("a streamed payload was matched");
+        };
+        let length = range.end - range.start;
+        let exact = futures::stream::unfold(Some((body, 0_u64)), move |state| async move {
+            let (mut body, seen) = state?;
+            match body.next().await {
+                Some(Ok(chunk)) => {
+                    let seen = seen.saturating_add(chunk.len() as u64);
+                    if seen > length {
+                        Some((Err(Self::failure()), None))
+                    } else {
+                        Some((Ok(chunk), Some((body, seen))))
+                    }
+                }
+                Some(Err(error)) => Some((Err(error), None)),
+                None if seen != length => Some((Err(Self::failure()), None)),
+                None => None,
+            }
+        });
+        result.payload = GetResultPayload::Stream(exact.boxed());
+        Ok(result)
+    }
+    /// The answer of [`Self::get_immutable`], checked there. With `paged`, a
+    /// head of a pinned `data/` or `_indices/` file is answered from the
+    /// manifest and a ranged read of one is served in pages, or downloads a
+    /// small file whole when it fits; without it, a miss downloads the
+    /// complete file.
+    async fn answer(
         &self,
         location: &Path,
         options: GetOptions,
@@ -137,10 +222,6 @@ impl MirrorStore {
             return self.pass_through(location, options, &counters).await;
         };
         let file = self.directory.join(name);
-        // A fill that may not evict is answered without a request instead.
-        if crate::sync::lock(&self.oversized).contains(&file) && fill.is_none_or(|f| f.evict) {
-            return self.pass_through(location, options, &counters).await;
-        }
         let size = self
             .manifest_size(&file)
             .filter(|_| paged && self.ranged_class(location));
@@ -148,6 +229,10 @@ impl MirrorStore {
             && options.head
         {
             return Ok(Self::head_result(location, &file, size));
+        }
+        // A fill is answered without a request instead.
+        if crate::sync::lock(&self.oversized).contains(&file) && fill.is_none() {
+            return self.pass_through(location, options, &counters).await;
         }
         if let Some((opened, metadata)) = self
             .open_verified_blob(&file)
@@ -191,8 +276,11 @@ impl MirrorStore {
             .download_lock(&file)
             .await
             .map_err(|_| Self::failure())?;
+        // Every pinned file has the size its manifest states, of any class:
+        // one of another size is refused before any byte is kept.
+        let stated = self.manifest_size(&file);
         let result = self
-            .populate(location, options, &counters, file, size, fill)
+            .populate(location, options, &counters, file, stated, fill)
             .await;
         object.finish().await.map_err(|_| Self::failure())?;
         result
@@ -204,10 +292,12 @@ impl MirrorStore {
         options: GetOptions,
         counters: &IoCounters,
         file: PathBuf,
-        paged: Option<u64>,
+        stated: Option<u64>,
         fill: Option<Fill>,
     ) -> Result<GetResult> {
-        let expected = paged.or(fill.map(|f| f.size));
+        // A fill states the size of the publication it warms; otherwise the
+        // pinned manifest does.
+        let expected = fill.map(|f| f.size).or(stated);
         let temporary = file.with_extension("partial");
         let _lock = self.lock.lock().await;
         let _host = self.host_lock().await.map_err(|_| Self::failure())?;
@@ -223,26 +313,61 @@ impl MirrorStore {
             }
             drop(opened);
             self.discard_blob(&file)?;
+        } else if file.symlink_metadata().is_ok() {
+            // A complete copy that failed verification is replaced: its room is
+            // released before the download reserves its own. The download flock
+            // is ours, so no other process publishes this object meanwhile.
+            self.discard_blob(&file)?;
         }
-        // A fill that may not evict reserves its room here, checked and taken
-        // under the locks before any request, as the partial file's length. The
-        // download flock is ours, so a partial of this name is dead.
+        // An object of a known size, a fill's or a pinned file's, reserves its
+        // room here, checked and taken under the locks before any request, as
+        // the partial file's length; only a fill that may evict, or a read,
+        // evicts unpinned files for it. Without room a fill answers with the
+        // manifest's head and a read goes past the mirror: no request is made
+        // for a body nobody keeps. The download flock is ours, so a partial of
+        // this name is dead.
         let mut reserved = None;
-        if let Some(Fill { size, evict: false }) = fill {
+        // A read or an evicting fill of an object whose pages hold at least
+        // its size reserves nothing before its request: after valid headers
+        // it replaces the pages and makes room below, as main does, so a
+        // request that fails leaves them to serve. A fill that may not evict
+        // counts them, as main does, and without room answers from the head.
+        if let Some(size) = expected {
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
-            if size > self.max_bytes || self.used_bytes()?.saturating_add(size) > self.max_bytes {
-                return Ok(Self::head_result(location, &file, size));
+            let evict = fill.is_none_or(|fill| fill.evict);
+            let paged_room = evict
+                && std::fs::symlink_metadata(file.with_extension("sparse"))
+                    .is_ok_and(|pages| pages.len() >= size);
+            let room = if size > self.max_bytes {
+                Self::remember_oversized(&self.oversized, file.clone());
+                false
+            } else if paged_room {
+                true
+            } else if evict {
+                self.make_room(size)?
+            } else {
+                self.used_bytes()?.saturating_add(size) <= self.max_bytes
+            };
+            if !room {
+                if fill.is_some() {
+                    return Ok(Self::head_result(location, &file, size));
+                }
+                drop(_host);
+                drop(_lock);
+                return self.pass_through(location, options, counters).await;
             }
-            let output = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|_| Self::failure())?;
-            output.set_len(size).map_err(|_| Self::failure())?;
-            // A partial that is left by a failed, cancelled or finished download
-            // is removed with its download lock, under the host lock.
-            reserved = Some(output);
+            if !paged_room {
+                let output = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temporary)
+                    .map_err(|_| Self::failure())?;
+                output.set_len(size).map_err(|_| Self::failure())?;
+                // A partial that is left by a failed, cancelled or finished download
+                // is removed with its download lock, under the host lock.
+                reserved = Some(output);
+            }
         }
         drop(_host);
         drop(_lock);
@@ -269,10 +394,7 @@ impl MirrorStore {
             if !self.make_room(metadata.size)? {
                 drop(_host);
                 drop(_lock);
-                self.record(counters, Io::Request, 1);
-                let result = self.target().get_opts(location, options).await?;
-                self.record(counters, Io::Bytes, result.range.end - result.range.start);
-                return Ok(result);
+                return self.pass_through(location, options, counters).await;
             }
             let output = std::fs::OpenOptions::new()
                 .write(true)
@@ -355,11 +477,13 @@ impl MirrorStore {
     //
     // Every change to the counted bytes (a partial's reservation, its rename, an
     // eviction, a sweep) happens under those same locks, in this or another
-    // process, so a listing taken here is exact. It is read without a stat: a
-    // `.blob` has the size of the object its name addresses, and a `.partial` is
-    // reserved at its final length, so a file already seen under the same name
-    // and inode keeps its size. Only the evicting path below scans the directory
-    // and the leases.
+    // process, so a listing taken here is exact. It is read without a stat:
+    // every counted file is made at its final length and never grows in place
+    // (a `.blob` has the size of the object its name addresses, a `.partial`
+    // is reserved at the full length of its download, `.sparse` and `.map` at
+    // the lengths their pages need), so a file already seen under the same
+    // name and inode keeps its size. Only the evicting path below scans the
+    // directory and the leases.
     pub(super) fn make_room(&self, incoming: u64) -> Result<bool> {
         if self.used_bytes()?.saturating_add(incoming) <= self.max_bytes {
             return Ok(true);
@@ -382,10 +506,11 @@ impl MirrorStore {
         let _host = self.host_lock().await.map_err(|_| Self::failure())?;
         Ok(self.used_bytes()?.saturating_add(size) <= self.max_bytes)
     }
-    // Apparent bytes of every `.blob` and `.partial` seen under its name. A name
-    // fixes its size (mirrored objects are immutable), so an entry is statted
-    // once; a dead partial stays counted until the eviction path or a sweep
-    // removes it, which only makes this count conservative.
+    // Apparent bytes of every counted file (`.blob`, `.partial`, `.sparse` and
+    // `.map`) seen under its name. Each is made at its final length and never
+    // grows in place, so an entry is statted once per name and inode; a dead
+    // partial stays counted until the eviction path or a sweep removes it,
+    // which only makes this count conservative.
     pub(super) fn used_bytes(&self) -> Result<u64> {
         #[cfg(test)]
         self.room_probes.listings.fetch_add(1, Ordering::SeqCst);

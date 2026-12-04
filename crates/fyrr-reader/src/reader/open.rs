@@ -158,8 +158,29 @@ impl PreparedReader {
         if config.reader.http.is_none() {
             Self::principal_tokens(&config, &identity, &policy, None)?;
         }
+        // A namespace replaced under the open changes its files under the
+        // names the open reads: the mirror refuses them, and the open is
+        // superseded rather than storage unavailable.
+        let superseded = async |code| {
+            if code != StorageUnavailable {
+                return code;
+            }
+            match head_cache.read_fresh(store.as_ref(), &root).await {
+                Ok(latest)
+                    if !Self::same_lineage(
+                        &latest,
+                        &manifest.publication_id,
+                        manifest.sequence,
+                        &manifest.incarnation,
+                    ) =>
+                {
+                    PreparationSuperseded
+                }
+                _ => code,
+            }
+        };
         let (dataset, mirror_pin, generation_state, native_session, preparation_reservation) =
-            Self::open_generation(
+            match Self::open_generation(
                 &config,
                 &manifest,
                 &mirror,
@@ -167,8 +188,15 @@ impl PreparedReader {
                 &preparation_budget,
                 options,
             )
-            .await?;
-        let indexes = verify_indices(&dataset, &manifest, &config).await?;
+            .await
+            {
+                Ok(opened) => opened,
+                Err(code) => return Err(superseded(code).await),
+            };
+        let indexes = match verify_indices(&dataset, &manifest, &config).await {
+            Ok(indexes) => indexes,
+            Err(code) => return Err(superseded(code.into()).await),
+        };
         let reranker = config
             .namespace
             .rerank

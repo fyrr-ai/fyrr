@@ -30,6 +30,9 @@ pub struct MirrorStore {
     sweep_runs: Arc<AtomicU64>,
     #[cfg(test)]
     room_probes: Arc<RoomProbes>,
+    /// Makes reading a checksum proof fail, for tests.
+    #[cfg(test)]
+    checksum_read_fails: Arc<AtomicBool>,
     directory: PathBuf,
     max_bytes: u64,
     /// A data file up to this size is downloaded whole on its first read.
@@ -484,6 +487,8 @@ impl MirrorStore {
             sweep_runs: Arc::default(),
             #[cfg(test)]
             room_probes: Arc::default(),
+            #[cfg(test)]
+            checksum_read_fails: Arc::default(),
             directory,
             max_bytes,
             whole_bytes: range::WHOLE_FILE_BYTES,
@@ -674,8 +679,9 @@ impl MirrorStore {
             return Err(std::io::Error::other("storage_unavailable"));
         }
         holder.lock()?;
+        // Read only while this process holds its lock; after a crash the lock
+        // is gone and the lease with it, so it needs no sync.
         serde_json::to_writer(&mut holder, &blobs)?;
-        holder.sync_all()?;
         crate::sync::lock(&self.manifest_sizes).extend(
             blobs
                 .iter()
@@ -905,16 +911,23 @@ impl MirrorStore {
                 if meta.len() != 64 || Some(&CachedFile::of(&meta)) != checksum {
                     return Ok(false);
                 }
-                let mut text = String::new();
-                if proof.read_to_string(&mut text).is_err() {
-                    return Ok(false);
-                }
+                // A proof that cannot be read is an error, not a mismatch:
+                // only a computed digest that differs condemns the blob.
+                let mut text = Vec::new();
+                let read = proof.read_to_end(&mut text);
+                #[cfg(test)]
+                let read = if self.checksum_read_fails.load(Ordering::Relaxed) {
+                    Err(std::io::Error::other("injected read error"))
+                } else {
+                    read
+                };
+                read?;
                 text
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
-        if proof != crate::file_digest::sha256(&mut file)?
+        if proof != crate::file_digest::sha256(&mut file)?.as_bytes()
             || CachedFile::of(&file.metadata()?) != *fingerprint
             || Self::file_fingerprint(&path.with_extension("checksum"))?.as_ref() != checksum
         {
@@ -947,6 +960,7 @@ impl MirrorStore {
                     )
                 } else {
                     let (sender, receiver) = tokio::sync::watch::channel(None);
+                    let (mine, key_of_task) = (receiver.clone(), key.clone());
                     files.insert(
                         key,
                         Verification {
@@ -973,6 +987,17 @@ impl MirrorStore {
                         .map_err(std::io::Error::other)
                         .and_then(|r| r)
                         .map_err(Arc::new);
+                        // An error is no verdict on the file: it is not kept, so
+                        // the next read verifies again, whoever still waits.
+                        if result.is_err() {
+                            let mut files = crate::sync::lock(&pool.files);
+                            if files
+                                .get(&key_of_task)
+                                .is_some_and(|v| v.result.same_channel(&mine))
+                            {
+                                files.remove(&key_of_task);
+                            }
+                        }
                         sender.send_replace(Some(result));
                     });
                     (receiver, true)
@@ -1038,7 +1063,12 @@ impl MirrorStore {
         // Ordered by (capacity failure, manifest index); the smallest wins.
         let mut first: Option<((bool, usize), ReaderError)> = None;
         loop {
-            while first.is_none()
+            // A file without room stops warming, which evicts for later files
+            // in vain; a fill that only takes free room goes on to the files
+            // after it, which may fit.
+            while first
+                .as_ref()
+                .is_none_or(|((capacity, _), _)| !warming && *capacity)
                 && running.len() < Self::PREWARM_CONCURRENCY
                 && let Some((index, file)) = pending.next()
             {
