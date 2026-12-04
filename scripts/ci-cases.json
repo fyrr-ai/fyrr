@@ -594,9 +594,16 @@
     "cases": {
       "full:fyrr:test:integration/dense_path::embedding::tools_default_concurrency_serves_eight_clients_on_storage": {"tier": "quick", "seconds": 3.0},
       "full:fyrr:test:integration/dense_path::embedding::tools_failed_scheduler_terminates_stdio_on_storage": {"tier": "full", "seconds": 8.965},
-      "full:fyrr:test:integration/dense_path::embedding::tools_saturated_namespace_leaves_another_every_slot_on_storage": {"tier": "quick", "seconds": 3.0}
+      "full:fyrr:test:integration/dense_path::embedding::tools_saturated_namespace_leaves_another_every_slot_on_storage": {"tier": "quick", "seconds": 3.0},
+      "full:fyrr:test:integration/dense_path::embedding::tools_a_stdio_call_refused_before_dispatch_leaves_its_id_free_on_storage": {"tier": "quick", "seconds": 3.0}
     },
     "children": {
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_stdio_call_refused_before_dispatch_leaves_its_id_free_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::embedding::tools_a_stdio_call_refused_before_dispatch_leaves_its_id_free_on_storage"
+        ]
+      },
       "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::stdio_terminates_after_scheduler_failure_on_storage": {
         "tier": "full",
         "parents": [

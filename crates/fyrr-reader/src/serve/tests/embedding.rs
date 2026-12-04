@@ -7,6 +7,12 @@ struct EmbeddingWire {
 }
 impl EmbeddingWire {
     async fn open(service: McpService) -> Self {
+        let mut wire = Self::connect(service);
+        wire.initialize().await;
+        wire
+    }
+    /// A stdio client of `service` that has sent nothing yet.
+    fn connect(service: McpService) -> Self {
         use tokio::io::AsyncBufReadExt;
         let (client, server) = tokio::io::duplex(1024 * 1024);
         let (read, write) = tokio::io::split(server);
@@ -18,11 +24,14 @@ impl EmbeddingWire {
         };
         let serving = tokio::spawn(service.run_stdio(transport));
         let (read, write) = tokio::io::split(client);
-        let mut wire = Self {
+        Self {
             write,
             lines: tokio::io::BufReader::new(read).lines(),
             serving,
-        };
+        }
+    }
+    async fn initialize(&mut self) {
+        let wire = self;
         wire.send(json!({"jsonrpc":"2.0",
             "id":0,
             "method":"initialize",
@@ -34,7 +43,6 @@ impl EmbeddingWire {
         assert_eq!(wire.reply().await["id"], 0);
         wire.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
             .await;
-        wire
     }
     async fn send(&mut self, value: Value) {
         use tokio::io::AsyncWriteExt;
@@ -239,6 +247,36 @@ impl ParkedEmbedding {
         self.wire.close().await;
         self.server.abort();
     }
+}
+
+/// A stdio call that the SDK answers before it reaches the tool, as one sent
+/// before `initialize` without the protocol metadata, keeps nothing under its
+/// ID: a later call with that ID runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication and stdio"]
+async fn a_stdio_call_refused_before_dispatch_leaves_its_id_free_on_storage() {
+    let fixture = ParkedEmbedding::open("10s").await;
+    let mut wire = EmbeddingWire::connect(fixture.service.clone());
+    let count = json!({"aggregations":[{"op":"count"}]});
+    wire.call(7, "aggregate", count.clone()).await;
+    let refused = wire.reply().await;
+    assert_eq!(refused["id"], 7, "{refused}");
+    assert!(refused["error"].is_object(), "{refused}");
+    let key = ("stdio".to_owned(), rmcp::model::NumberOrString::Number(7));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while crate::sync::lock(&fixture.service.cancellations).contains_key(&key) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no registration stays for the refused call");
+    wire.initialize().await;
+    wire.call(7, "aggregate", count).await;
+    let answered = wire.reply().await;
+    assert_eq!(answered["id"], 7, "{answered}");
+    assert_ne!(answered["result"]["isError"], true, "{answered}");
+    wire.close().await;
+    fixture.close().await;
 }
 
 /// A request whose provider fails after another request took its native slot

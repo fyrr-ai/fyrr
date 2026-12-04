@@ -467,6 +467,23 @@ impl PreparedReader {
             self.grant()
         }
     }
+    /// How long until [`Self::expire_pin`] releases a retired pin; `None`
+    /// for a pin that is not retired or is released already.
+    pub(crate) fn pin_expires_in(&self) -> Option<std::time::Duration> {
+        if !self.mirror_pin.retired() || self.mirror_pin.expired() {
+            return None;
+        }
+        let age = (fyrr_core::clock::now() - self.manifest.committed_at)
+            .to_std()
+            .unwrap_or_default();
+        Some(
+            self.config
+                .writer
+                .purge_window
+                .as_duration()
+                .saturating_sub(age),
+        )
+    }
     pub(crate) fn expire_pin(&self) {
         self.mirror_pin.expire(
             (fyrr_core::clock::now() - self.manifest.committed_at)

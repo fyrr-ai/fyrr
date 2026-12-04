@@ -416,24 +416,26 @@ impl ServerHandler for McpService {
                 .map_or_else(|| "stdio".into(), |s| s.key.clone()),
             context.id.clone(),
         );
-        let cancellation = if let Some(slot) = context.extensions.get::<StdioAdmissionSlot>() {
-            slot.cancellation.clone()
-        } else {
-            let mut registry = self
-                .cancellations
-                .lock()
-                .map_err(|_| rmcp::ErrorData::internal_error("authorization_unavailable", None))?;
-            if registry.contains_key(&key) {
-                return tool_response(tool_error(InvalidArgument));
-            }
-            registry.insert(key.clone(), context.ct.clone());
-            context.ct.clone()
-        };
-        let _registration = CancellationRegistration {
-            key,
-            registry: self.cancellations.clone(),
-            token: cancellation.clone(),
-        };
+        // A stdio call was registered as it arrived, and its registration
+        // goes with the request; any other call registers here.
+        let (cancellation, _registration) =
+            if let Some(slot) = context.extensions.get::<StdioAdmissionSlot>() {
+                (slot.cancellation.clone(), None)
+            } else {
+                let mut registry = self.cancellations.lock().map_err(|_| {
+                    rmcp::ErrorData::internal_error("authorization_unavailable", None)
+                })?;
+                if registry.contains_key(&key) {
+                    return tool_response(tool_error(InvalidArgument));
+                }
+                registry.insert(key.clone(), context.ct.clone());
+                let registration = CancellationRegistration {
+                    key,
+                    registry: self.cancellations.clone(),
+                    token: context.ct.clone(),
+                };
+                (context.ct.clone(), Some(registration))
+            };
         tool_response(tool_result(
             self.run(
                 call,

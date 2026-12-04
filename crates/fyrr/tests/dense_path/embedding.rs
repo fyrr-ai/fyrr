@@ -681,6 +681,14 @@ fn tools_slow_cleanup_after_a_deadline_answers_deadline_exceeded_on_storage() {
 }
 
 #[test]
+#[ignore = "real publication and stdio"]
+fn tools_a_stdio_call_refused_before_dispatch_leaves_its_id_free_on_storage() {
+    parked_reader_test(
+        "serve::tests::embedding::a_stdio_call_refused_before_dispatch_leaves_its_id_free_on_storage",
+    );
+}
+
+#[test]
 #[ignore = "real S3 and stdio failure lifecycle"]
 fn tools_failed_scheduler_terminates_stdio_on_storage() {
     parked_reader_test(
