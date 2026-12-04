@@ -752,6 +752,473 @@ fn age_observations(request: &str, response: &mut Vec<u8>, expired: Option<&str>
     });
 }
 
+/// Documents of a `sync` source whose readers one permission read takes away.
+const DENIED: usize = 20;
+
+/// The publications and index segments of `config`'s namespace now.
+async fn published(config: &Path) -> (u64, usize) {
+    use lance::index::DatasetIndexExt;
+    let (_, manifest) = publication(config).await;
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let ds = fyrr_reader::storage::open_version(
+        &fyrr_reader::storage::dataset_uri(&loaded.config),
+        loaded
+            .config
+            .storage
+            .object_store_options(&fyrr_core::config::ProcessEnvironment)
+            .unwrap(),
+        manifest.lance_version,
+        None,
+    )
+    .await
+    .unwrap();
+    (manifest.sequence, ds.load_indices().await.unwrap().len())
+}
+
+/// The rows of the roots `ids` in the version `config` serves, of whatever source: the
+/// root, its source, whether its state says its content was purged, and its revision.
+async fn rows_of(config: &Path, ids: &[String]) -> Vec<(String, String, bool, Option<String>)> {
+    let (head, _) = publication(config).await;
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let ds = fyrr_reader::storage::open_version(
+        &fyrr_reader::storage::dataset_uri(&loaded.config),
+        loaded
+            .config
+            .storage
+            .object_store_options(&fyrr_core::config::ProcessEnvironment)
+            .unwrap(),
+        head.content.unwrap().lance_version,
+        None,
+    )
+    .await
+    .unwrap();
+    let roots: Vec<_> = ids.iter().map(|id| fyrr_reader::storage::sql(id)).collect();
+    let batch = ds
+        .scan()
+        .filter(&format!("root_id IN ({})", roots.join(",")))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let roots = super::incremental::roots(&batch);
+    let sources = fyrr_writer::apply::strings(&batch, "source_id").unwrap();
+    let mut rows: Vec<_> = (0..batch.num_rows())
+        .map(|row| {
+            let state = fyrr_writer::apply::state(&batch, row).unwrap();
+            let source = sources.value(row).to_owned();
+            (
+                roots[row].clone(),
+                source,
+                state.content_purged,
+                state.revision,
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// The documents of the source `incremental` and whether each was purged, in order.
+async fn purged_documents(worker: &Path) -> Vec<(String, bool)> {
+    let batch = source_rows(worker, "incremental").await;
+    let roots = super::incremental::roots(&batch);
+    let mut documents: Vec<_> = (0..batch.num_rows())
+        .map(|row| {
+            let state = fyrr_writer::apply::state(&batch, row).unwrap();
+            (roots[row].clone(), state.content_purged)
+        })
+        .collect();
+    documents.sort();
+    documents
+}
+
+/// Publishes `DENIED` documents of the `sync` source `incremental` readable by a group,
+/// then a permission read that takes their readers away. Their IDs.
+fn deny(worker: &Path, commit: &Path, root: &Path) -> Vec<String> {
+    let ids: Vec<String> = (0..DENIED).map(|n| format!("denied-{n:02}")).collect();
+    let granted = |readers: Value| -> Vec<Value> {
+        ids.iter()
+            .map(|id| json!({"id": id, "revision": format!("p-{readers}"), "readers": readers}))
+            .collect()
+    };
+    let members = json!([{"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}],"groups":[{"id":"group","members":["usr:u"]}]}]);
+    let content: Vec<Value> = (ids.iter().enumerate())
+        .map(|(n, id)| doc(id, "r1", &format!("fixture document {n}")))
+        .collect();
+    input(
+        root,
+        json!({"epoch":1,"content":[content],"permissions":[granted(json!(["grp:group"]))],"members":members}),
+    );
+    worker_sync(
+        worker,
+        &[
+            "incremental",
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+            "--kind",
+            "members",
+        ],
+    );
+    publish(commit);
+    input(root, json!({"epoch":2,"permissions":[granted(json!([]))]}));
+    worker_sync(worker, &["incremental", "--kind", "permissions"]);
+    publish(commit);
+    ids
+}
+
+/// One permission read takes the readers of `DENIED` documents of a `sync` source
+/// away; one `writer maintain` purges them in one publication.
+#[tokio::test]
+#[ignore = "real CLI and RustFS; scripts/ci"]
+async fn maintenance_purges_the_denied_documents_of_a_source_on_storage() {
+    let (worker, commit, root) = fixture();
+    let ids = deny(&worker, &commit, &root);
+    let before = published(&commit).await;
+    let others = || async {
+        source_rows(&worker, "allowed").await.num_rows()
+            + source_rows(&worker, "denied").await.num_rows()
+    };
+    let kept = others().await;
+    let denied = purged_documents(&worker).await;
+    assert_eq!(denied.len(), DENIED, "{denied:?}");
+    let maintained = command(&commit, &["writer", "maintain"]);
+    let after = published(&commit).await;
+    // As on main, no row of a denied document is served after the run, each leaves its
+    // state marker at the revision it had, and the other sources keep theirs.
+    assert_eq!(purged_documents(&worker).await, [], "{maintained}");
+    let state_source = fyrr_writer::apply::state_source("incremental");
+    let markers: Vec<_> = (ids.iter())
+        .map(|id| {
+            (
+                id.clone(),
+                state_source.clone(),
+                true,
+                Some("r1".to_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(rows_of(&commit, &ids).await, markers);
+    assert_eq!(others().await, kept);
+    // The rest of the run publishes a compaction step or an index merge each; the
+    // purge publishes once (20 times, once per document, before).
+    let steps = maintained["compaction_steps"].as_u64().unwrap()
+        + maintained["index_merge_steps"].as_u64().unwrap();
+    assert!(
+        after.0 - before.0 - steps <= 2,
+        "{} publications: {maintained}",
+        after.0 - before.0
+    );
+    assert!(
+        after.1 <= before.1,
+        "index segments {before:?} -> {after:?}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Another process takes the grant of a document away between two turns of one
+/// maintenance run, after a turn whose scan found nothing to purge: the next turn
+/// purges it, and the same grant given again with no new content serves nothing of it,
+/// as on main.
+#[tokio::test]
+#[ignore = "real CLI and RustFS; scripts/ci"]
+async fn maintenance_purges_a_grant_removed_between_its_turns_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    // A second publication of content, so that the run compacts.
+    input(
+        &root,
+        json!({"epoch":2,"content":[[replacement("b","r2","r1","fixture document 3")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    let (slow, revoked) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (host, input_root, committer) = (worker.clone(), root.to_path_buf(), commit.clone());
+    let (delayed, fired) = (slow.clone(), revoked.clone());
+    let hook: corrections::BoundaryHook = Arc::new(move |request, body, after| {
+        // The run's first data write outlasts a turn: the turn ends after its step.
+        if !after
+            && request.starts_with("PUT ")
+            && request.contains("/dataset.lance/data/")
+            && !delayed.swap(true, Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_secs(11));
+        }
+        // As the run gives the lease back, another process takes the grant of `a` away.
+        if after
+            && request.starts_with("PUT ")
+            && request.contains("/head.json")
+            && String::from_utf8_lossy(body).contains("1970-01-01")
+            && !fired.swap(true, Ordering::SeqCst)
+        {
+            input(
+                &input_root,
+                json!({"epoch":3,"permissions":[[{"id":"a","revision":"p3","readers":[]}]]}),
+            );
+            worker_sync(&host, &["incremental", "--kind", "permissions"]);
+            publish(&committer);
+        }
+        false
+    });
+    let (endpoint, mut guard) = corrections::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    guard.resume = Arc::new(AtomicBool::new(true));
+    let maintained = command(&proxied(&commit, &endpoint), &["writer", "maintain"]);
+    drop(guard);
+    assert!(slow.load(Ordering::SeqCst), "the first turn compacted");
+    assert!(revoked.load(Ordering::SeqCst), "{maintained}");
+    // The same grant again, with no new content.
+    input(
+        &root,
+        json!({"epoch":4,"permissions":[[{"id":"a","revision":"p4","readers":["grp:group"]}]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    publish(&commit);
+    let reader = reader_config(&worker, &root, "interval");
+    let mut mcp = tools::Mcp::open(&reader);
+    assert!(!readable(&fetch(&mut mcp, "a")), "{maintained}");
+    assert!(readable(&fetch(&mut mcp, "b")));
+}
+
+/// `commit::TURN` and a margin.
+const PAST_A_TURN: Duration = Duration::from_millis(10_500);
+
+/// Every row the namespace holds of `incremental`, content and state markers.
+async fn held(config: &Path) -> Vec<Value> {
+    let mut all = Vec::new();
+    let marker = fyrr_writer::apply::state_source("incremental");
+    for (kind, source) in [("content", "incremental"), ("state", marker.as_str())] {
+        let batch = source_rows(config, source).await;
+        let roots = super::incremental::roots(&batch);
+        for (row, root) in roots.iter().enumerate() {
+            let state = fyrr_writer::apply::state(&batch, row).unwrap();
+            all.push(json!({
+                "kind": kind,
+                "root": root,
+                "state": serde_json::to_value(&state).unwrap(),
+            }));
+        }
+    }
+    all.sort_by_key(Value::to_string);
+    all
+}
+
+fn of<'a>(rows: &'a [Value], root: &str, kind: &str) -> Vec<&'a Value> {
+    rows.iter()
+        .filter(|row| row["root"] == root && row["kind"] == kind)
+        .collect()
+}
+
+fn markers(rows: &[Value]) -> usize {
+    rows.iter()
+        .filter(|row| row["kind"] == "state" && row["state"]["content_purged"] == true)
+        .count()
+}
+
+fn proxy(hook: corrections::BoundaryHook) -> (String, corrections::ProxyGuard) {
+    let (endpoint, mut guard) = corrections::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    guard.resume = Arc::new(AtomicBool::new(true));
+    (endpoint, guard)
+}
+
+/// The fixture with `a` and `b` readable and a fragment with a deletion, so that a run
+/// has a compaction step.
+fn compactable() -> (PathBuf, PathBuf, FixtureRoot) {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    std::fs::remove_file(root.join("sources/0.txt")).unwrap();
+    worker_sync(&worker, &["allowed"]);
+    publish(&commit);
+    (worker, commit, root)
+}
+
+/// One `writer maintain` whose first compaction step is held past a turn, so that its
+/// turn ends after that step; `denies` runs once the turn gave its lease back, before the
+/// next one. As on main, nothing of `denied` is left or served after the run but its
+/// state marker.
+async fn denied_between_turns(
+    prepare: impl Fn(&Path, &Path, &Path),
+    denies: impl Fn(&Path, &Path, &Path) + Send + Sync + 'static,
+    denied: &str,
+) {
+    use std::sync::atomic::AtomicUsize;
+    let (worker, commit, root) = compactable();
+    prepare(&worker, &commit, &root);
+    let stage = Arc::new(AtomicUsize::new(0));
+    let seen = stage.clone();
+    let (host, direct, inputs) = (worker.clone(), commit.clone(), root.to_path_buf());
+    let hook: corrections::BoundaryHook = Arc::new(move |request, body, after| {
+        if !after || !request.starts_with("PUT ") {
+            return false;
+        }
+        let released = || String::from_utf8_lossy(body).contains("1970-01-01T00:00:00");
+        if request.contains("/_versions/")
+            && seen
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            std::thread::sleep(PAST_A_TURN);
+        } else if request.contains("/head.json ")
+            && released()
+            && seen
+                .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            denies(&host, &direct, &inputs);
+        }
+        false
+    });
+    let (endpoint, guard) = proxy(hook);
+    let output = run(&proxied(&commit, &endpoint), &["writer", "maintain"]);
+    drop(guard);
+    assert!(output.status.success(), "{}", report(&output));
+    assert_eq!(
+        stage.load(Ordering::SeqCst),
+        2,
+        "the denial was published between two turns of the run"
+    );
+    let after = held(&worker).await;
+    let reader = reader_config(&worker, &root, "interval");
+    assert!(!readable(&fetch(&mut tools::Mcp::open(&reader), denied)));
+    assert_eq!(of(&after, denied, "content").len(), 0, "{after:?}");
+    assert_eq!(of(&after, denied, "state").len(), 1, "{after:?}");
+    assert_eq!(markers(&after), 1, "{after:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Another process publishes a permission read that takes the readers of `a` away, between
+/// two turns of one `writer maintain`: the next turn purges `a`.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn maintenance_purges_permissions_of_another_process_between_two_turns_on_storage() {
+    denied_between_turns(
+        |_, _, _| {},
+        |worker, commit, root| {
+            input(
+                root,
+                json!({"epoch":2,"permissions":[[{"id":"a","revision":"p2","readers":[]}]]}),
+            );
+            worker_sync(worker, &["incremental", "--kind", "permissions"]);
+            publish(commit);
+        },
+        "a",
+    )
+    .await;
+}
+
+/// Another process publishes the content of a document that nobody may read, between two
+/// turns of one `writer maintain`: a content group, no authorization group. The next turn
+/// purges it.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn maintenance_purges_content_of_another_process_between_two_turns_on_storage() {
+    denied_between_turns(
+        |worker, commit, root| {
+            input(
+                root,
+                json!({"epoch":2,"permissions":[[{"id":"c","revision":"p1","readers":[]}]]}),
+            );
+            worker_sync(worker, &["incremental", "--kind", "permissions"]);
+            publish(commit);
+        },
+        |worker, commit, root| {
+            input(
+                root,
+                json!({"epoch":3,"content":[[doc("c","r1","fixture document 5")]]}),
+            );
+            worker_sync(worker, &["incremental", "--kind", "content"]);
+            publish(commit);
+        },
+        "c",
+    )
+    .await;
+}
+
+/// A purge step that runs out of time is tried again with half as many documents, and
+/// each attempt is a step: past a turn, the run gives its lease back between attempts, as
+/// it did between purges of one document. The first two attempts never write their rows;
+/// the next two commit their native versions and run out of time before their head; then
+/// the purge publishes, and every document leaves its marker.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn maintenance_a_purge_step_out_of_time_halves_its_documents_on_storage() {
+    use std::sync::atomic::AtomicUsize;
+    const STEP: Duration = Duration::from_secs(6);
+    let (worker, commit, root) = fixture();
+    deny(&worker, &commit, &root);
+    let text = std::fs::read_to_string(&commit).unwrap();
+    assert!(!text.contains("[writer.maintenance]"), "{text}");
+    std::fs::write(
+        &commit,
+        text + "\n[writer.maintenance]\nstep_max_duration='6s'\n",
+    )
+    .unwrap();
+    let data = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicBool::new(false));
+    // The data writes there were when the run first gave its lease back.
+    let released = Arc::new(AtomicUsize::new(usize::MAX));
+    let (seen, arm, given) = (data.clone(), armed.clone(), released.clone());
+    let hook: corrections::BoundaryHook = Arc::new(move |request, body, after| {
+        if !request.starts_with("PUT ") {
+            return false;
+        }
+        if !after && request.contains("/data/") {
+            return match seen.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => {
+                    std::thread::sleep(STEP + Duration::from_millis(500));
+                    true
+                }
+                2 | 3 => {
+                    arm.store(true, Ordering::SeqCst);
+                    false
+                }
+                _ => false,
+            };
+        }
+        if after && request.contains("/_versions/") && arm.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(STEP + Duration::from_millis(500));
+        }
+        if after
+            && request.contains("/head.json ")
+            && String::from_utf8_lossy(body).contains("1970-01-01T00:00:00")
+        {
+            let _ = given.compare_exchange(
+                usize::MAX,
+                seen.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+        false
+    });
+    let (endpoint, guard) = proxy(hook);
+    let output = run(&proxied(&commit, &endpoint), &["writer", "maintain"]);
+    drop(guard);
+    assert!(output.status.success(), "{}", report(&output));
+    assert!(
+        released.load(Ordering::SeqCst) <= 2,
+        "the lease was first given back after {} data writes",
+        released.load(Ordering::SeqCst)
+    );
+    let after = held(&worker).await;
+    assert_eq!(markers(&after), DENIED, "{after:?}");
+    assert_eq!(after.len(), DENIED, "{after:?}");
+    let verified = run(&commit, &["writer", "verify"]);
+    assert!(verified.status.success(), "{}", report(&verified));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 #[ignore = "real CLI and RustFS; scripts/ci"]
 async fn maintenance_purge_window_on_storage() {

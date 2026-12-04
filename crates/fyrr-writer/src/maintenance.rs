@@ -567,6 +567,8 @@ pub(crate) struct Run {
     protected: usize,
     unverified_protected: usize,
     deleted_envelopes: usize,
+    /// How often a purge step ran out of time: each halves the roots of the next.
+    purge_narrowed: u32,
 }
 impl Run {
     pub(crate) fn note(&mut self, due: &Due) {
@@ -843,12 +845,28 @@ async fn turn_held(
         if head.content.is_none() {
             break;
         }
-        let dataset = pinned(config, &head).await?;
-        if within_step(config, purge_denied(config, lease, &head)).await? {
-            if turn.step() {
-                return Ok(Outcome::GoesOn);
+        let mut dataset = pinned(config, &head).await?;
+        let most = (PURGE_ROOTS >> run.purge_narrowed).max(1);
+        let purge = purge_denied(config, lease, &head, &mut dataset, most);
+        match within_step(config, purge).await {
+            Ok(true) => {
+                if turn.step() {
+                    return Ok(Outcome::GoesOn);
+                }
+                continue;
             }
-            continue;
+            Ok(false) => {}
+            // Fewer roots fit; one that does not fails the run, as it did alone. The attempt
+            // was a step: a write that waits goes first at the same boundaries as before.
+            Err(WriterError::MaintenanceStepDeadline) if most > 1 => {
+                command_recover(config, lease, run, drained).await?;
+                run.purge_narrowed += 1;
+                if turn.step() {
+                    return Ok(Outcome::GoesOn);
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
         }
         let newest = newest_fragment(&dataset);
         let written = *written.get_or_insert(newest);
@@ -1740,10 +1758,22 @@ async fn merge_step(
     Ok(Some(rows))
 }
 
+/// Document roots that one purge step rewrites at most; a step that runs out of time
+/// halves them for the rest of the run.
+const PURGE_ROOTS: usize = 256;
+
 /// Remove unreadable chunks; wholly unreadable content becomes a row-local state marker.
 /// A later grant requires content refetch; a stale content envelope keeps the marker.
-async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -> Result<bool> {
-    let mut dataset = pinned(config, head).await?;
+/// The denied documents of the first source that has any, at most `most` of them in
+/// scan order, are purged in one write and one publication of `dataset`, the version
+/// `head` serves.
+async fn purge_denied(
+    config: &Config,
+    lease: &LeaseGuard,
+    head: &ServingHead,
+    dataset: &mut Dataset,
+    most: usize,
+) -> Result<bool> {
     for source in &config.sources {
         let filter = if source.permissions == fyrr_core::config::PermissionsMode::Fixed {
             if !source.readers.is_empty() {
@@ -1756,25 +1786,21 @@ async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -
                 fyrr_reader::storage::sql(&source.id)
             )
         };
-        let rows = dataset
-            .scan()
-            .project(&["root_id"])
-            .map_err(|_| WriterError::ChangedRowsInvalid)?
-            .filter(&filter)
-            .map_err(|_| WriterError::ChangedRowsInvalid)?
-            .limit(Some(1), None)
-            .map_err(|_| WriterError::ChangedRowsInvalid)?
-            .try_into_batch()
-            .await
-            .map_err(|_| WriterError::ChangedRowScanFailed)?;
-        if rows.num_rows() == 0 {
+        let roots = denied_roots(dataset, &filter, most).await?;
+        if roots.is_empty() {
             continue;
         }
-        let root = apply::strings(&rows, "root_id")?.value(0).to_owned();
-        let filter = apply::keys_filter(&source.id, std::slice::from_ref(&root));
-        let output = purged(config, &dataset, source, &root).await?;
+        let mut steps = apply::Steps::default();
+        for root in &roots {
+            purged(config, dataset, source, root, &mut steps).await?;
+        }
+        let output = steps.finish(config).await?;
+        let filter = apply::keys_filter(&source.id, &roots);
         let mut work = lineage(lease, head);
-        commit::apply_staged(config, &mut dataset, lease, &mut work, vec![filter], output).await?;
+        commit::apply_staged(config, dataset, lease, &mut work, vec![filter], output).await?;
+        // Purged roots may hold every row that a vector index answers for, as a write's
+        // deletes may: that is encoded first, as a write does, or the append trains anew.
+        encode_uncovered(config, lease, dataset, &mut work).await?;
         let before = dataset.version().version;
         crate::commit::native_step(
             lease,
@@ -1782,11 +1808,11 @@ async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -
             WriterError::IndexBuildFailed,
         )
         .await?;
-        commit::record_transaction(&dataset, &mut work, before).await?;
+        commit::record_transaction(dataset, &mut work, before).await?;
         commit::publish(
             config,
             lease,
-            &dataset,
+            dataset,
             head.clone(),
             work,
             &[],
@@ -1801,14 +1827,42 @@ async fn purge_denied(config: &Config, lease: &LeaseGuard, head: &ServingHead) -
     Ok(false)
 }
 
-/// What is left of the document `root`: its readable rows, written in steps, or its
+/// The first `most` distinct roots of the rows that `filter` selects, in scan order.
+async fn denied_roots(dataset: &Dataset, filter: &str, most: usize) -> Result<Vec<String>> {
+    let mut scan = dataset.scan();
+    scan.project(&["root_id"])
+        .map_err(|_| WriterError::ChangedRowsInvalid)?
+        .filter(filter)
+        .map_err(|_| WriterError::ChangedRowsInvalid)?;
+    let mut stream = scan
+        .try_into_stream()
+        .await
+        .map_err(|_| WriterError::ChangedRowScanFailed)?;
+    let (mut roots, mut seen) = (Vec::new(), BTreeSet::new());
+    while roots.len() < most
+        && let Some(rows) = stream
+            .try_next()
+            .await
+            .map_err(|_| WriterError::ChangedRowScanFailed)?
+    {
+        for root in apply::strings(&rows, "root_id")?.iter().flatten() {
+            if roots.len() < most && seen.insert(root.to_owned()) {
+                roots.push(root.to_owned());
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// What is left of the document `root`, added to `steps`: its readable rows, or its
 /// state marker.
 async fn purged(
     config: &Config,
     dataset: &Dataset,
     source: &fyrr_core::config::SourceConfig,
     root: &String,
-) -> Result<Vec<serde_json::Value>> {
+    steps: &mut apply::Steps,
+) -> Result<()> {
     let mut scan = dataset.scan();
     scan.filter(&apply::keys_filter(&source.id, std::slice::from_ref(root)))
         .map_err(|_| WriterError::ChangedRowsInvalid)?;
@@ -1816,7 +1870,6 @@ async fn purged(
         .try_into_stream()
         .await
         .map_err(|_| WriterError::ChangedRowScanFailed)?;
-    let mut steps = apply::Steps::default();
     let (mut state, mut readable) = (None, false);
     while let Some(rows) = stream
         .try_next()
@@ -1848,7 +1901,7 @@ async fn purged(
         )?;
         steps.push(config, marker).await?;
     }
-    steps.finish(config).await
+    Ok(())
 }
 
 /// Keep the publication window and, independently, the grace after retirement; with `oldest`
@@ -2713,9 +2766,17 @@ mod purge_tests {
             let dataset = Dataset::write(rows, directory.join("read").to_str().unwrap(), None)
                 .await
                 .unwrap();
-            let left = purged(&config, &dataset, &config.sources[0], &"root".into())
-                .await
-                .unwrap();
+            let mut steps = apply::Steps::default();
+            purged(
+                &config,
+                &dataset,
+                &config.sources[0],
+                &"root".into(),
+                &mut steps,
+            )
+            .await
+            .unwrap();
+            let left = steps.finish(&config).await.unwrap();
             let rows: u64 = (left.iter())
                 .map(|f| f["physical_rows"].as_u64().unwrap())
                 .sum();
