@@ -2341,23 +2341,25 @@ async fn cleanup_versions(
     // Native cleanup doesn't know prepared envelopes. Filter its candidates under
     // the namespace lease; protect every fragment of what no publication took.
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let objects = commit::envelope_objects(config).await?;
+    let mut objects = commit::envelope_objects(config).await?;
     let taken = commit::taken(config, head).await?;
-    let (envelopes, _) = commit::read_envelopes(config, &objects).await?;
-    let mut protected = BTreeSet::new();
-    for (_, envelope) in envelopes {
-        if taken.contains(&envelope.envelope_id) {
-            continue;
-        }
-        if let EnvelopePayload::Content(payload) = envelope.payload {
-            protected.extend(
-                payload
-                    .fragments
-                    .iter()
-                    .flat_map(|f| f.files.iter().map(|file| file.path.clone())),
-            );
-        }
-    }
+    // One whose name states a taken ID is not read, as the committer does not read it.
+    objects.retain(|object| {
+        !commit::envelope_id_of(&object.location).is_some_and(|id| taken.contains(id))
+    });
+    // Of each envelope, the files it names, kept as it is read.
+    let (named, _) =
+        commit::read_envelopes_with(config, &objects, |_, envelope| match envelope.payload {
+            EnvelopePayload::Content(payload) if !taken.contains(&envelope.envelope_id) => {
+                (payload.fragments.into_iter())
+                    .flat_map(|fragment| fragment.files)
+                    .map(|file| file.path)
+                    .collect()
+            }
+            _ => Vec::new(),
+        })
+        .await?;
+    let protected: BTreeSet<_> = named.into_iter().flatten().collect();
     let plan = dataset
         .cleanup(policy)
         .with_max_candidate_files(100_000)

@@ -1628,6 +1628,16 @@ pub(crate) async fn read_envelopes(
     config: &Config,
     listed: &[object_store::ObjectMeta],
 ) -> Result<(Vec<(Path, PreparedEnvelope)>, BTreeSet<String>)> {
+    read_envelopes_with(config, listed, |path, envelope| (path.clone(), envelope)).await
+}
+
+/// [`read_envelopes`], keeping of each envelope what `keep` makes of it as soon as its
+/// run is read: no more than one run of bodies is held at once.
+pub(crate) async fn read_envelopes_with<T>(
+    config: &Config,
+    listed: &[object_store::ObjectMeta],
+    mut keep: impl FnMut(&Path, PreparedEnvelope) -> T,
+) -> Result<(Vec<T>, BTreeSet<String>)> {
     let (store, _) = namespace_store(config)?;
     let store = store.as_ref();
     let mut envelopes = Vec::new();
@@ -1644,7 +1654,7 @@ pub(crate) async fn read_envelopes(
         for (object, envelope) in run.iter().zip(read) {
             let path = &object.location;
             match envelope {
-                Ok(envelope) => envelopes.push((path.clone(), envelope)),
+                Ok(envelope) => envelopes.push(keep(path, envelope)),
                 Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
                     crate::telemetry::envelope_unreadable(path);
                     if let Some(id) = envelope_id_of(path) {
