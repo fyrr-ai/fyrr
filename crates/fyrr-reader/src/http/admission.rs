@@ -42,6 +42,20 @@ impl Admission {
             .await?;
         Ok(())
     }
+    /// The identity `pointer` names if this process holds it, for readiness:
+    /// never a read of storage.
+    pub(super) async fn held_identity(
+        &self,
+        config: &Config,
+        pointer: &GenerationPointer,
+    ) -> Option<Arc<IdentityArtifact>> {
+        let identity = match self.cached_identity.lock().await.as_ref() {
+            Some((bound, identity)) if bound == pointer => identity.clone(),
+            _ => return None,
+        };
+        (identity.namespace == config.namespace.name && identity.generation == pointer.generation)
+            .then_some(identity)
+    }
     /// Whether it holds a head that a check may use, with no read of storage.
     pub(super) async fn holds_head(&self) -> bool {
         self.heads
@@ -49,12 +63,10 @@ impl Admission {
             .await
             .is_ok()
     }
-    /// The head as storage holds it now, for readiness.
-    pub(super) async fn fresh_head(&self) -> Result<ServingHead, ReaderError> {
-        self.heads
-            .read_fresh(self.store.as_ref(), &self.root)
-            .await
-            .map_err(Into::into)
+    /// The head the version checks hold while it is valid; readiness reads no
+    /// storage for it.
+    pub(super) async fn held_head(&self) -> Option<ServingHead> {
+        self.heads.held(self.store.as_ref(), &self.root).await.ok()
     }
     /// The identity `pointer` names; sets `read` when it read storage for it.
     pub(super) async fn identity(

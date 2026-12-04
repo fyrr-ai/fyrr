@@ -52,6 +52,13 @@ pub(crate) fn head_check_every() -> bool {
     *EVERY.get_or_init(|| setting("head-check").as_deref() == Some("every"))
 }
 
+/// Whether this process keeps no artifact in its process-wide cache
+/// (`# fyrr-test-artifact-cache = off`), as for one over its size bound.
+pub(crate) fn artifact_cache_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| setting("artifact-cache").as_deref() == Some("off"))
+}
+
 /// The rows of a publication group (`# fyrr-test-group-rows = `), for suites that
 /// fill one with a few rows.
 pub(crate) fn group_rows() -> Option<u64> {

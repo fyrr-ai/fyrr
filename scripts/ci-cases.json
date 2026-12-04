@@ -427,6 +427,12 @@
         "parents": [
           "full:fyrr:test:integration/dense_path::embedding::tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_storage"
         ]
+      },
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::warming_keeps_a_failed_check": {
+        "tier": "full",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::embedding::tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_storage"
+        ]
       }
     }
   },

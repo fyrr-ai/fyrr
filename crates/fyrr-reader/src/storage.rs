@@ -1269,6 +1269,10 @@ fn hold_artifact(
     bytes: u64,
     value: Arc<dyn std::any::Any + Send + Sync>,
 ) -> Result<(), StorageError> {
+    #[cfg(feature = "test-store")]
+    if test_store::artifact_cache_off() {
+        return Ok(());
+    }
     let mut held = ARTIFACTS
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;

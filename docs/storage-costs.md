@@ -30,7 +30,7 @@ publication, so a running reader asks storage nothing else.
 | Restart on a warm mirror | the control artifacts; files in the mirror are verified locally (from the code, not measured) |
 | HTTP reader that declares API keys | one more `GET`, of `api-keys.json` in the storage root, at start and per `reader.version_check_interval`; none per request while it is readable (CI bound) |
 | HTTP JSON request with `consistency: "strong"` | one `GET` of the serving head when it has not moved (CI bound); the requests of a switch when it has |
-| HTTP readiness probe | one `GET` of the serving head per `/readyz` request, plus one `GET` of the identity artifact on the first request and when the identity changes |
+| HTTP readiness probe | none: `/readyz` answers from the head the version check holds (0 per probe, CI bound); one `GET` of the identity artifact when the reader opens and when a version check finds it changed, which requests then use |
 
 A data file of up to 2 MiB is downloaded whole on its first read when it
 fits the mirror, so it is read once. A larger file, or one that does not fit,

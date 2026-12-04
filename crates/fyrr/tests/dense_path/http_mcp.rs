@@ -1756,6 +1756,9 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     other.stop().await;
 }
 
+/// A failed scheduler of the configured namespace refuses readiness and ends
+/// the HTTP reader's serving loop with an error, which `fyrr reader serve`
+/// turns into a nonzero exit code, so that its supervisor restarts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "local storage, native request failure and HTTP readiness"]
 async fn tools_failed_scheduler_refuses_readiness_on_storage() {

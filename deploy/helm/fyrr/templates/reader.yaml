@@ -50,7 +50,10 @@ spec:
             httpGet:
               path: /readyz
               port: http
-            # Each probe reads the serving head from storage.
+            # A probe answers from the head the version check holds: no
+            # storage request. A reader whose scheduler fails exits, and the
+            # kubelet restarts it, so there is no liveness probe.
+            periodSeconds: 10
             timeoutSeconds: 5
           {{- with .Values.reader.resources }}
           resources:

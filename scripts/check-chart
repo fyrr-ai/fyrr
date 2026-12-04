@@ -22,8 +22,12 @@ for key in version appVersion; do
     die "chart: $key in $chart/Chart.yaml is not the workspace version $workspace_version"
 done
 grep -q 'path: /readyz' <<<"$default" || die "chart: readers have no /readyz readiness probe"
-grep -A6 'readinessProbe:' <<<"$default" | grep -q 'timeoutSeconds: 5$' ||
-  die "chart: the readiness probe does not wait 5 s for storage"
+grep -A8 'readinessProbe:' <<<"$default" | grep -q 'timeoutSeconds: 5$' ||
+  die "chart: the readiness probe does not wait 5 s"
+grep -A8 'readinessProbe:' <<<"$default" | grep -q 'periodSeconds: 10$' ||
+  die "chart: the readiness probe does not run every 10 s"
+! grep -q 'livenessProbe:' <<<"$default" ||
+  die "chart: a reader whose scheduler fails exits; no liveness probe"
 reader="$("$helm" template fyrr "$chart" --show-only templates/reader.yaml)" || die "helm template of the readers failed"
 grep -q '^      terminationGracePeriodSeconds: 305$' <<<"$reader" ||
   die "chart: readers are not given the 305 s their drain needs"

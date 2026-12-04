@@ -1126,21 +1126,28 @@ async fn readiness(State(state): State<Arc<HttpState>>) -> Response {
     {
         return error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable);
     }
-    let Ok(head) = state.admission.fresh_head().await else {
+    // The head the version checks hold: a probe reads no storage. It is gone
+    // once a check failed or the head is two check intervals old.
+    let Some(head) = state.admission.held_head().await else {
         return error(StatusCode::SERVICE_UNAVAILABLE, PublicationUnavailable);
     };
+    // The identity the version check read, also with no read of storage.
     if head.namespace != state.config.namespace.name
         || !state
             .admission
-            .identity(&state.config, &head.incarnation, &head.identity, &mut false)
+            .held_identity(&state.config, &head.identity)
             .await
-            .is_ok_and(|identity| crate::storage::directory_published(&state.config, &identity))
+            .is_some_and(|identity| crate::storage::directory_published(&state.config, &identity))
     {
         return error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable);
     }
     let serde_json::Value::Object(mut readiness) = state.service.publication().await else {
         unreachable!("serving readiness is an object");
     };
+    // Not ready from a failed version check until a later one succeeds.
+    if state.service.check_failed().await {
+        readiness.insert("ready".into(), false.into());
+    }
     readiness.retain(|key, _| {
         matches!(
             key.as_str(),
@@ -1401,6 +1408,7 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
     transport.legacy_session_mode = false;
     transport.json_response = true;
     transport.allowed_hosts = vec![public.authority().to_owned()];
+    let scheduler = service.clone();
     let mcp = StreamableHttpService::new(
         move || Ok(service.clone()),
         Arc::new(LocalSessionManager::default()),
@@ -1430,14 +1438,35 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
     let router = router
         .layer(middleware::from_fn_with_state(state.clone(), boundary))
         .with_state(state);
+    accept(listener, router, metrics, &scheduler).await
+}
+
+/// Serves `router` on `listener` until SIGTERM, or until the scheduler of the
+/// configured namespace (`scheduler`) fails: then, as stdio does, the process
+/// ends with an error after the drain, so that its supervisor restarts it. A
+/// namespace opened by path has a scheduler of its own; a failed one answers
+/// `503` for that namespace only.
+pub(crate) async fn accept(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    metrics: Option<tokio::task::JoinHandle<()>>,
+    scheduler: &crate::serve::McpService,
+) -> Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| TransportUnavailable)?;
-    // SIGTERM stops the listener and the metrics, and the connections in
-    // flight drain.
+    // SIGTERM, or the failure of the configured scheduler, stops the listener
+    // and the metrics, and the connections in flight drain.
     let stop = tokio_util::sync::CancellationToken::new();
-    let stopping = stop.clone();
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stopping, ended, scheduler) = (stop.clone(), failed.clone(), scheduler.clone());
     tokio::spawn(async move {
-        terminate.recv().await;
+        tokio::select! {
+            _ = terminate.recv() => {},
+            () = scheduler.closed() => {
+                crate::telemetry::emit(format_args!("http reader_exit reason=scheduler_failed"));
+                ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         stopping.cancel();
         if let Some(metrics) = metrics {
             metrics.abort();
@@ -1451,6 +1480,9 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
         stop,
     )
     .await;
+    if failed.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(TransportUnavailable);
+    }
     Ok(())
 }
 

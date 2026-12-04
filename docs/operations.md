@@ -22,9 +22,14 @@ Setting a deployment up (topology, images, scheduling) is in
   [blocked sources](#blocked-sources) (`blocked_sources`) and a `warnings` list with fixed codes (for example
   `physical_purge_deadline_at_risk`). It never names documents or users.
 - `fyrr reader check` exits nonzero when the publication cannot be admitted;
-  the HTTP server answers `/readyz`. A reader whose request scheduler fails
-  stops serving (HTTP 503 from `/readyz`, or exit on stdio) and must be
-  restarted.
+  the HTTP server answers `/readyz` from the head the version check holds,
+  with no storage request: not ready once a check fails or that head is two
+  check intervals old, or when the scheduler has failed. A reader whose
+  request scheduler of the configured namespace fails exits with a nonzero
+  code, over stdio and over HTTP (after draining its requests), so that its
+  supervisor restarts it; no liveness probe is needed. A failed scheduler of
+  a namespace opened by path does not end the process: that namespace
+  answers 503 until the reader restarts.
 - [Metrics](#metrics) are served in the Prometheus text format when a
   `metrics_listen` address is configured.
 - [Vector recall](#vector-recall) says how closely the vector index agrees with

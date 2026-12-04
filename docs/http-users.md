@@ -284,7 +284,9 @@ requests get `503 authorization_unavailable`.
   and a request to 301 seconds. Each canonical user and each group has
   `user_requests_per_minute` and `group_requests_per_minute` (120); over
   them, `429 rate_limited`.
-- `GET /readyz` is 200 when the reader can serve, else 503. With the public
+- `GET /readyz` is 200 when the reader can serve, else 503. It reads no
+  storage: it answers from the head the last version check read, and is 503
+  once a check fails or that head is two check intervals old. With the public
   `Host` the body names the serving publication; with any other `Host`, as
   health probes send it, the body is empty.
 - `POST /admin/refresh` forces a head check, at most every 5 seconds
