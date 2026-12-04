@@ -161,8 +161,14 @@ pub async fn publish_held(
 
     let (store, root) = namespace_store(config)?;
     let mut head = lease.head().await?;
-    let current: IdentityArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.identity).await?;
+    let current: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.identity,
+    )
+    .await?;
     if snapshot.hashing != current.hashing {
         return Err(WriterError::DirectorySnapshotInvalid);
     }
@@ -218,7 +224,14 @@ pub async fn publish_held(
         .checked_add(1)
         .ok_or(WriterError::IdentityGenerationOverflow)?;
     let configured = crate::commit::configured_identity(config, generation)?;
-    let policy = fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy = fyrr_reader::storage::artifact(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?;
     let next = crate::membership::build(config, &inputs, &policy, &[], configured, epoch).await?;
     if next.principals == current.principals
         && next.tokens == current.tokens

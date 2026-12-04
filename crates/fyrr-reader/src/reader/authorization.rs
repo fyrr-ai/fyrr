@@ -705,10 +705,16 @@ impl PreparedReader {
                 .as_ref()
                 .is_none_or(|(pointer, _)| pointer != &current.policy)
             {
-                let policy = artifact(store.as_ref(), root, &current.policy)
-                    .await
-                    .map_err(|_| AuthorizationUnavailable)?;
-                *cached = Some((current.policy.clone(), Arc::new(policy)));
+                let policy = artifact(
+                    &self.config,
+                    store.as_ref(),
+                    root,
+                    &current.incarnation,
+                    &current.policy,
+                )
+                .await
+                .map_err(|_| AuthorizationUnavailable)?;
+                *cached = Some((current.policy.clone(), policy));
             }
             self.policy = cached.as_ref().ok_or(AuthorizationUnavailable)?.1.clone();
         }
@@ -734,10 +740,16 @@ impl PreparedReader {
                 .as_ref()
                 .is_none_or(|(pointer, _)| pointer != &current.identity)
             {
-                let identity = artifact(store.as_ref(), root, &current.identity)
-                    .await
-                    .map_err(|_| AuthorizationUnavailable)?;
-                *cached = Some((current.identity.clone(), Arc::new(identity)));
+                let identity = artifact(
+                    &self.config,
+                    store.as_ref(),
+                    root,
+                    &current.incarnation,
+                    &current.identity,
+                )
+                .await
+                .map_err(|_| AuthorizationUnavailable)?;
+                *cached = Some((current.identity.clone(), identity));
             }
             self.identity = cached.as_ref().ok_or(AuthorizationUnavailable)?.1.clone();
         }

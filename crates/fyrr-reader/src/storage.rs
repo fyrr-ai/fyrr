@@ -557,36 +557,75 @@ type BuiltStore = Arc<(
     object_store::client::HttpClient,
 )>;
 
-fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
-    let Some(StorageBackend::S3 { bucket, prefix }) = config.storage.backend() else {
-        return Err(StorageError::StorageConfigurationInvalid);
-    };
-    let root = Path::from(prefix)
-        .join("namespaces")
-        .join(config.namespace.name.as_str());
-    let options = config
-        .storage
-        .object_store_options(&ProcessEnvironment)
-        .map_err(|_| StorageError::StorageConfigurationInvalid)?
-        .into_map();
-    // What `AmazonS3Builder::from_env` reads.
-    let mut env: Vec<_> = std::env::vars_os()
-        .filter(|(key, _)| key.to_str().is_some_and(|key| key.starts_with("AWS_")))
+/// The proxy variables the HTTP client of an S3 store reads when it is built,
+/// unless `AWS_PROXY_URL` is set.
+const PROXY_VARIABLES: [&str; 8] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// The variables of `vars` that an S3 store client reads, sorted: the `AWS_`
+/// ones its builder reads and the proxy ones its HTTP client reads.
+fn client_variables(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env: Vec<_> = vars
+        .filter(|(key, _)| {
+            key.to_str()
+                .is_some_and(|key| key.starts_with("AWS_") || PROXY_VARIABLES.contains(&key))
+        })
         .collect();
     env.sort();
-    let inputs = StoreInputs {
+    env
+}
+
+/// [`client_variables`] of the process.
+fn client_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    client_variables(std::env::vars_os())
+}
+
+/// What the S3 store of `config` is built from, its secrets resolved from `env`
+/// and `aws` the variables of [`client_variables`].
+fn s3_inputs(
+    config: &Config,
+    env: &dyn fyrr_core::config::Environment,
+    aws: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<StoreInputs, StorageError> {
+    let Some(StorageBackend::S3 { bucket, .. }) = config.storage.backend() else {
+        return Err(StorageError::StorageConfigurationInvalid);
+    };
+    let options = config
+        .storage
+        .object_store_options(env)
+        .map_err(|_| StorageError::StorageConfigurationInvalid)?
+        .into_map();
+    Ok(StoreInputs {
         bucket: bucket.to_owned(),
         options,
-        env,
-    };
-    let hold = HOLDING.get().is_some_and(|holding| {
-        tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
-    });
-    if hold && let Some(held) = held_store(&inputs)? {
-        return Ok((held, root));
+        env: aws,
+    })
+}
+
+/// The builder of the S3 store of `inputs`: what `AmazonS3Builder::from_env`
+/// reads, then the bucket and the configured options. The store and the key of
+/// what this process keeps of it both come from it.
+fn s3_builder(inputs: &StoreInputs) -> Result<AmazonS3Builder, StorageError> {
+    let mut builder = AmazonS3Builder::new();
+    for (key, value) in &inputs.env {
+        if let (Some(key), Some(value)) = (key.to_str(), value.to_str())
+            && key.starts_with("AWS_")
+            && let Ok(key) = key.to_ascii_lowercase().parse()
+        {
+            builder = builder.with_config(key, value);
+        }
     }
-    let started = store_clock();
-    let mut builder = AmazonS3Builder::from_env().with_bucket_name(&inputs.bucket);
+    builder = builder.with_bucket_name(&inputs.bucket);
     for (key, value) in &inputs.options {
         builder = builder.with_config(
             key.parse()
@@ -594,6 +633,25 @@ fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
             value,
         );
     }
+    Ok(builder)
+}
+
+fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
+    let Some(StorageBackend::S3 { prefix, .. }) = config.storage.backend() else {
+        return Err(StorageError::StorageConfigurationInvalid);
+    };
+    let root = Path::from(prefix)
+        .join("namespaces")
+        .join(config.namespace.name.as_str());
+    let inputs = s3_inputs(config, &ProcessEnvironment, client_environment())?;
+    let hold = HOLDING.get().is_some_and(|holding| {
+        tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
+    });
+    if hold && let Some(held) = held_store(&inputs)? {
+        return Ok((held, root));
+    }
+    let started = store_clock();
+    let builder = s3_builder(&inputs)?;
     let instance_disabled = std::env::var("AWS_EC2_METADATA_DISABLED")
         .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
         && uses_instance_credentials(&builder);
@@ -616,12 +674,47 @@ fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
 }
 
 /// Everything an S3 store is built from: the bucket, the resolved options with
-/// their secrets, and the `AWS_` environment. A changed secret is another store.
-#[derive(PartialEq)]
+/// their secrets, and the variables of [`client_variables`]. A changed secret
+/// is another store.
+#[derive(Clone, PartialEq)]
 struct StoreInputs {
     bucket: String,
     options: std::collections::BTreeMap<String, String>,
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl StoreInputs {
+    /// A digest of every input, each with its length, in a fixed order: any
+    /// difference is another digest, and no input is kept.
+    fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let Self {
+            bucket,
+            options,
+            env,
+        } = self;
+        let mut hash = Sha256::new();
+        hash_field(&mut hash, bucket.as_bytes());
+        hash_field(&mut hash, &(options.len() as u64).to_le_bytes());
+        for (key, value) in options {
+            hash_field(&mut hash, key.as_bytes());
+            hash_field(&mut hash, value.as_bytes());
+        }
+        hash_field(&mut hash, &(env.len() as u64).to_le_bytes());
+        for (key, value) in env {
+            hash_field(&mut hash, key.as_encoded_bytes());
+            hash_field(&mut hash, value.as_encoded_bytes());
+        }
+        format!("sha256:{}", hex::encode(hash.finalize()))
+    }
+}
+
+/// Feeds `bytes` to `hash` after their length, so that no two sequences of
+/// fields give the same input.
+fn hash_field(hash: &mut sha2::Sha256, bytes: &[u8]) {
+    use sha2::Digest;
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
 }
 
 /// The S3 stores this process built on the runtime of [`hold_stores`], least
@@ -1013,11 +1106,86 @@ pub(crate) async fn read_through(
     Ok(dataset.with_object_store(store, Some(params)))
 }
 
-pub async fn artifact<T: fyrr_core::Contract>(
+/// What the objects of `config`'s namespace are reached by: a digest of every
+/// input its store client is built from, and the namespace. What a process
+/// keeps of a namespace is keyed by it, never by how a store names itself.
+pub fn namespace_location(config: &Config) -> Result<String, StorageError> {
+    location_in(config, &ProcessEnvironment, client_environment())
+}
+
+/// [`namespace_location`] with secrets from `env` and `aws` the variables of
+/// [`client_variables`]: a digest of every input the store client of `config`
+/// is built from, and of the namespace. For S3 that is the URI and
+/// [`StoreInputs::digest`] (the bucket, every option fyrr sets from the
+/// configuration, client options among them, and every variable the client
+/// reads, name and value); for local storage the URI and the bytes of the root
+/// directory. Each input is fed in a fixed order with its length, so
+/// any difference in any of them is another key, and none is kept.
+fn location_in(
+    config: &Config,
+    env: &dyn fyrr_core::config::Environment,
+    aws: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<String, StorageError> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash_field(&mut hash, config.namespace.name.as_bytes());
+    hash_field(&mut hash, config.storage.uri.as_bytes());
+    match config.storage.backend() {
+        Some(StorageBackend::Local { root }) => {
+            hash_field(&mut hash, b"local");
+            hash_field(&mut hash, root.as_os_str().as_encoded_bytes());
+        }
+        Some(StorageBackend::S3 { .. }) => {
+            hash_field(&mut hash, b"s3");
+            hash_field(&mut hash, s3_inputs(config, env, aws)?.digest().as_bytes());
+        }
+        None => return Err(StorageError::StorageConfigurationInvalid),
+    }
+    Ok(format!("sha256:{}", hex::encode(hash.finalize())))
+}
+
+/// The artifact `pointer` names, read and checked against its digest once: a
+/// pointer names one immutable object, so this process keeps the newest
+/// `ARTIFACT_GENERATIONS` of each kind of each namespace incarnation it read,
+/// and serves those again without a request. An artifact of another
+/// location, incarnation, object or digest is read anew. `store` and `root`
+/// are those of `config`, as [`namespace_store`] opens them, or a wrapper of
+/// them.
+pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
+    config: &Config,
+    store: &dyn object_store::ObjectStore,
+    root: &Path,
+    incarnation: &str,
+    pointer: &GenerationPointer,
+) -> Result<Arc<T>, StorageError> {
+    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, incarnation, pointer);
+    if let Some(held) = held_artifact(&key)?
+        && let Ok(held) = held.downcast::<T>()
+    {
+        return Ok(held);
+    }
+    read_artifact(store, root, pointer, key).await
+}
+
+/// [`artifact`] read from storage whatever this process holds, as a write that
+/// rewrites what it read does: an object damaged since it was held is found.
+pub async fn artifact_fresh<T: fyrr_core::Contract + Send + Sync + 'static>(
+    config: &Config,
+    store: &dyn object_store::ObjectStore,
+    root: &Path,
+    incarnation: &str,
+    pointer: &GenerationPointer,
+) -> Result<Arc<T>, StorageError> {
+    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, incarnation, pointer);
+    read_artifact(store, root, pointer, key).await
+}
+
+async fn read_artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     store: &dyn object_store::ObjectStore,
     root: &Path,
     pointer: &GenerationPointer,
-) -> Result<T, StorageError> {
+    key: ArtifactKey,
+) -> Result<Arc<T>, StorageError> {
     let bytes = store
         .get(&object_store::path::Path::from(format!(
             "{root}/{}",
@@ -1031,7 +1199,113 @@ pub async fn artifact<T: fyrr_core::Contract>(
     if digest(&bytes) != pointer.digest {
         return Err(StorageError::AuthorizationUnavailable);
     }
-    parse_stored(&bytes, StorageError::AuthorizationUnavailable)
+    let parsed: Arc<T> = Arc::new(parse_stored(
+        &bytes,
+        StorageError::AuthorizationUnavailable,
+    )?);
+    hold_artifact(key, bytes.len() as u64, parsed.clone())?;
+    Ok(parsed)
+}
+
+#[derive(PartialEq)]
+struct ArtifactKey {
+    kind: std::any::TypeId,
+    /// [`namespace_location`].
+    location: String,
+    root: String,
+    incarnation: String,
+    object: String,
+    digest: String,
+}
+impl ArtifactKey {
+    fn of<T: 'static>(
+        location: String,
+        root: &Path,
+        incarnation: &str,
+        pointer: &GenerationPointer,
+    ) -> Self {
+        Self {
+            kind: std::any::TypeId::of::<T>(),
+            location,
+            root: root.to_string(),
+            incarnation: incarnation.to_owned(),
+            object: pointer.object.clone(),
+            digest: pointer.digest.clone(),
+        }
+    }
+}
+/// An artifact read, with the size of its stored bytes.
+type HeldArtifact = (ArtifactKey, u64, Arc<dyn std::any::Any + Send + Sync>);
+/// Artifacts read, least recently used first.
+static ARTIFACTS: std::sync::Mutex<Vec<HeldArtifact>> = std::sync::Mutex::new(Vec::new());
+/// Generations kept of one kind of one namespace: the served one and the one
+/// before it.
+const ARTIFACT_GENERATIONS: usize = 2;
+/// Artifacts kept in all.
+const ARTIFACTS_MAX: usize = 256;
+/// Stored bytes of the artifacts kept in all, which their parsed form roughly
+/// follows. An identity artifact of 100,000 principals is about 16 MiB.
+const ARTIFACT_BYTES_MAX: u64 = 64 * 1024 * 1024;
+/// A larger artifact is read each time and never kept.
+const ARTIFACT_BYTES_KEPT: u64 = ARTIFACT_BYTES_MAX / 2;
+
+fn held_artifact(
+    key: &ArtifactKey,
+) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, StorageError> {
+    let mut held = ARTIFACTS
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    let Some(at) = held.iter().position(|(of, ..)| of == key) else {
+        return Ok(None);
+    };
+    let entry = held.remove(at);
+    let found = entry.2.clone();
+    held.push(entry);
+    Ok(Some(found))
+}
+
+fn hold_artifact(
+    key: ArtifactKey,
+    bytes: u64,
+    value: Arc<dyn std::any::Any + Send + Sync>,
+) -> Result<(), StorageError> {
+    let mut held = ARTIFACTS
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    hold_in(&mut held, key, bytes, value);
+    Ok(())
+}
+
+/// Holds `value` in `held` within `ARTIFACT_GENERATIONS` of its kind and
+/// namespace, `ARTIFACTS_MAX` and `ARTIFACT_BYTES_MAX`, least recently used out
+/// first; one over `ARTIFACT_BYTES_KEPT` is not held.
+fn hold_in(
+    held: &mut Vec<HeldArtifact>,
+    key: ArtifactKey,
+    bytes: u64,
+    value: Arc<dyn std::any::Any + Send + Sync>,
+) {
+    held.retain(|(of, ..)| *of != key);
+    if bytes > ARTIFACT_BYTES_KEPT {
+        return;
+    }
+    let same = |of: &ArtifactKey| {
+        of.kind == key.kind && of.location == key.location && of.root == key.root
+    };
+    while held.iter().filter(|(of, ..)| same(of)).count() >= ARTIFACT_GENERATIONS {
+        let oldest = held
+            .iter()
+            .position(|(of, ..)| same(of))
+            .unwrap_or_else(|| unreachable!("counted above"));
+        held.remove(oldest);
+    }
+    while !held.is_empty()
+        && (held.len() >= ARTIFACTS_MAX
+            || held.iter().map(|(_, size, _)| size).sum::<u64>() + bytes > ARTIFACT_BYTES_MAX)
+    {
+        held.remove(0);
+    }
+    held.push((key, bytes, value));
 }
 
 /// Parses a stored contract. One written by an earlier fyrr is refused with
@@ -1055,8 +1329,14 @@ pub async fn with_namespace_settings(config: &Config) -> Result<Option<Config>, 
         return Ok(Some(config.clone()));
     };
     let (store, root) = namespace_store(config)?;
-    let policy: fyrr_core::publication::PolicyArtifact =
-        artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy: Arc<fyrr_core::publication::PolicyArtifact> = artifact(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?;
     Ok(config.with_settings(&policy.settings))
 }
 

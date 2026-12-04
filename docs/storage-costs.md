@@ -65,27 +65,30 @@ nothing:
 | Request, per idle tick | Count |
 | --- | --- |
 | `GET` head | 2 (the committer's, and the watch task's when sources are configured) |
-| `GET` policy | 1 |
-| `GET` identity | 1 |
-| `GET` publication manifest | 1 |
+| `GET` policy | 0 (once per policy generation) |
+| `GET` identity, and the inputs it names | 0 (once per identity generation) |
+| `GET` publication manifest | 0 (once per publication) |
 | `HEAD` and `GET` of the dataset | 7 |
 | `LIST` envelopes | 1 |
 | `LIST` of the dataset's `_versions/` on S3 | 1 (estimate: the local store of the tests does not show it) |
 | `PUT` | 0 |
 
-That is 12 `GET` or `HEAD` (11 without sources) and at least 2 `LIST` per
-tick on S3 Standard (the measured run saw 12 and 1). It does not grow with the number of
+That is 9 `GET` or `HEAD` (8 without sources) and at least 2 `LIST` per
+tick on S3 Standard (the measured run, on local storage and without
+sources, saw 8 and 1). A process keeps the policy, identity and manifest it
+read, by namespace incarnation and digest, so a tick reads them again only
+after a publication changed them. It does not grow with the number of
 publications; the envelope `LIST` grows by one per 1,000 envelopes kept
 (`writer maintenance` removes applied ones). Both parts scale with the
 timer:
 
 | `coalescing_timer` | Ticks per month | Cost per month |
 | --- | --- | --- |
-| `10s` | 259,200 | $3.84 |
-| `60s` (default) | 43,200 | $0.64 |
-| `5m` | 8,640 | $0.13 |
+| `10s` | 259,200 | $3.53 |
+| `60s` (default) | 43,200 | $0.59 |
+| `5m` | 8,640 | $0.12 |
 
-At the default timer the 518,400 `GET` or `HEAD` cost $0.21 and the 86,400
+At the default timer the 388,800 `GET` or `HEAD` cost $0.16 and the 86,400
 `LIST` at least $0.43. With `writer.serve.committer = false` only the watch
 task remains: one head `GET` per timer, 43,200 a month, $0.017. A service
 without sources starts no watch task, so it then reads nothing.
@@ -104,7 +107,7 @@ envelope listing.
 
 | Per worker, estimated from the code | Requests |
 | --- | --- |
-| Each kind not due | 4 `GET` outside the history: head and policy (retirement check), head and cursor (scheduler) |
+| Each kind not due | 3 `GET` outside the history: the cursor, and the head before and after it; the policy once per worker (measured: 4 kinds, 14 `GET` with the manifest) |
 | Each kind due, nothing changed | at least 3 `PUT` (lease take, cursor write, lease release), 1 `LIST`, about 9 `GET`; a members read and a listing (`reconcile`) make no `LIST`, read no retained envelope, and read the content cursor and the content that waits |
 | History, once per worker | 1 `GET` per publication of the namespace, plus the rejection records they carry |
 | Envelopes of the source that wait | also 1 `GET` each, once by the content and permissions kinds of a pass; none of another source |

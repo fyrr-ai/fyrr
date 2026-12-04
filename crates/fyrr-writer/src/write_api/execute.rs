@@ -259,7 +259,7 @@ async fn publish_settings(
     }
     // The policy that is served decides, also when another creation or another
     // schema change won.
-    let policy = writable_policy(store.as_ref(), &root, &head).await?;
+    let policy = writable_policy(config, store.as_ref(), &root, &head).await?;
     if policy.settings != request.settings {
         return Err(ApiError(409, "namespace_settings_fixed"));
     }

@@ -451,8 +451,14 @@ pub async fn restore(config: &Config, publication: &str) -> Result<serde_json::V
 /// write API namespace whatever the configuration lists.
 async fn restorable(config: &Config, head: &ServingHead) -> Result<()> {
     let (store, root) = namespace_store(config)?;
-    let policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?;
     if policy.settings.namespace.write_api.is_none() || !policy.retired_sources.is_empty() {
         return Err(WriterError::RestoreUnsupported);
     }
@@ -725,7 +731,7 @@ pub(crate) async fn turn(
             };
             run.step = false;
             // The settings may have changed since the turn before.
-            let policy = commit::rewritable_policy(store.as_ref(), &root, &head).await?;
+            let policy = commit::rewritable_policy(config, store.as_ref(), &root, &head).await?;
             let config = &config
                 .with_settings(&policy.settings)
                 .ok_or(WriterError::ConfigurationInvalid)?;
@@ -2167,8 +2173,14 @@ async fn superseded_inputs(
     let pointers = identities.into_values().map(|pointer| (pointer, false));
     let mut named = BTreeSet::new();
     for (pointer, older) in pointers.chain(older.map(|pointer| (pointer, true))) {
-        let identity: IdentityArtifact =
-            fyrr_reader::storage::artifact(store.as_ref(), &root, pointer).await?;
+        let identity: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
+            config,
+            store.as_ref(),
+            &root,
+            &began.incarnation,
+            pointer,
+        )
+        .await?;
         for input in crate::membership::inputs(&identity)? {
             let path = Path::from(format!("{root}/{}", input.object));
             if named.insert(key(&path)) && states && input.kind == IdentityInputKind::Directory {
@@ -2454,8 +2466,14 @@ pub async fn verify(config: &Config) -> Result<serde_json::Value> {
     )
     .await?;
     // The same check as the reader's: the publication matches the namespace's settings.
-    let policy: PolicyArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+    let policy: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?;
     if !manifest.built_with(&policy.settings) {
         return Err(WriterError::IncompatibleIndex);
     }

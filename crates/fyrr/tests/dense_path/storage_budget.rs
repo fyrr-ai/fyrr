@@ -1341,15 +1341,16 @@ pub(super) fn writes_storage(request: &str) -> bool {
 /// the budget adds.
 const TICKS: usize = 20;
 /// Storage requests of one idle committer tick, other than reads of
-/// publication manifests: the head, the policy, the envelope listing, the
-/// identity and the dataset open (11 measured). None of them writes. A service
+/// publication manifests: the head, the envelope listing and the dataset open
+/// (9 measured; 11 before the policy and the identity were kept by digest).
+/// None of them writes. A service
 /// with sources also watches the head (one more read per tick, passed as
 /// `held`).
-const IDLE_TICK_BUDGET: usize = 11;
-/// Reads of publication manifests by one idle tick: the served manifest,
-/// once for the receipt. A walk of the history would read `PUBLICATIONS` or
-/// more.
-const IDLE_TICK_MANIFESTS: usize = 1;
+const IDLE_TICK_BUDGET: usize = 9;
+/// Reads of publication manifests by one idle tick: none, the served manifest
+/// is kept once read (1 before). A walk of the history would read
+/// `PUBLICATIONS` or more.
+const IDLE_TICK_MANIFESTS: usize = 0;
 
 /// Watches a running writer service: waits until it has written nothing for
 /// two seconds in a row, after its first seconds, then follows it for `TICKS`
@@ -1386,7 +1387,12 @@ fn watch_idle(
         );
         assert!(
             std::time::Instant::now() < deadline,
-            "the service never settled"
+            "the service never settled: {:?}\n{}",
+            seen.all(mark)
+                .into_iter()
+                .filter(|request| writes_storage(request))
+                .collect::<Vec<_>>(),
+            std::fs::read_to_string(log).unwrap_or_default()
         );
     }
     let events = |event: &str| {
@@ -1690,6 +1696,155 @@ async fn an_idle_writer_service_after_a_purge_stays_within_its_storage_request_b
     // The members of the source, and the listing for what a worker of the purged
     // source put late.
     assert_idle_window(requests, ticks, published, 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Requests by method and the first part of the object key: `GET policy`,
+/// `GET head.json`.
+fn by_kind(requests: &[String]) -> std::collections::BTreeMap<String, usize> {
+    let mut kinds = std::collections::BTreeMap::new();
+    for request in requests {
+        let (method, path) = request.split_once(' ').unwrap();
+        let kind = path.split('/').next().unwrap();
+        *kinds.entry(format!("{method} {kind}")).or_insert(0) += 1;
+    }
+    kinds
+}
+
+/// Reads of identity inputs, policies and identities by one idle tick of a
+/// namespace with a directory and a source whose members are published: none.
+/// The served identity names them, and nothing pending can change it.
+const IDLE_IDENTITY_READS: [&str; 5] = [
+    "GET policy",
+    "GET identity",
+    "GET directory",
+    "GET members",
+    "GET grants",
+];
+
+/// An idle tick of a namespace with a snapshot directory and a members source
+/// reads neither them nor the policy and identity it serves.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn an_idle_writer_service_with_a_directory_reads_no_identity_input() {
+    use super::coordination::worker_sync;
+    use super::incremental::{fixture, input, publish, publish_initial};
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let mut directory = super::identity::snapshot(&loaded.config, "snapshot");
+    directory.hashing = super::identity::artifact(&commit).await.1.hashing;
+    directory.users.push(super::identity::user(
+        &loaded.config,
+        "fixture@example.test",
+    ));
+    let file = root.join("directory-snapshot.json");
+    std::fs::write(&file, fyrr_core::write_contract(&directory)).unwrap();
+    let text = std::fs::read_to_string(&commit).unwrap();
+    // The service's committer ticks by `[writer.commit]`, which this fixture has not.
+    assert!(!text.contains("[writer.commit]"));
+    let text = text.replacen(
+        "[[sources]]",
+        &format!(
+            "[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n[writer.commit]\n[[sources]]",
+            file.display()
+        ),
+        1,
+    );
+    std::fs::write(&commit, text).unwrap();
+    success(&commit, &["writer", "sync", "--directory"]);
+    input(
+        &root,
+        json!({"epoch":2,"members":[
+            {"last":false,"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}]},
+            {"last":true,"groups":[{"id":"group","members":["usr:u"]}]}]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "members"]);
+    publish(&commit);
+    let identity = super::identity::artifact(&commit).await.1;
+    let inputs = identity.inputs.unwrap_or_default();
+    assert!(inputs.len() >= 2, "{inputs:?}");
+    let (requests, ticks, published) = idle_committer(&commit, &root);
+    let kinds = by_kind(&requests);
+    let read: Vec<_> = IDLE_IDENTITY_READS
+        .iter()
+        .map(|kind| (*kind, kinds.get(*kind).copied().unwrap_or(0)))
+        .collect();
+    assert_eq!(
+        read,
+        IDLE_IDENTITY_READS.map(|kind| (kind, 0)),
+        "{ticks} ticks: {kinds:?}"
+    );
+    assert_idle_window(requests, ticks, published, 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Requests of `fyrr writer sync SRC --due` of a source of four kinds with
+/// nothing due, by kind: each kind's head and cursor, the policy once, and the
+/// served manifest (main: 14 heads and 10 policies).
+const NOT_DUE_REQUESTS: [(&str, usize); 4] = [
+    ("GET cursors", 4),
+    ("GET head.json", 8),
+    ("GET policy", 1),
+    ("GET publications", 1),
+];
+
+/// A sync of a source with nothing due reads the head and the policy once, not
+/// once per helper of each kind.
+#[tokio::test]
+#[ignore = "real worker and local storage; scripts/ci"]
+async fn a_sync_with_nothing_due_reads_the_policy_once() {
+    use super::coordination::worker_command;
+    use super::incremental::{fixture, publish_initial};
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    // The first run reads what is due since the fixture, its listing too.
+    let first = worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--due"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{}", report(&first));
+    let seen = Seen::default();
+    let text = std::fs::read_to_string(&worker).unwrap();
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let output = worker_command(&observed)
+        .args(["writer", "sync", "incremental", "--due"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for kind in report["kinds"].as_array().unwrap() {
+        assert_eq!(kind["skipped"], "interval_not_due", "{report}");
+    }
+    // Each kind reads its head after its cursor: a rejection published in
+    // between, which rewinds the cursor, is seen.
+    let requests = seen.all(0);
+    let mut after_cursor = false;
+    for request in &requests {
+        if request.starts_with("GET cursors/") {
+            assert!(
+                !after_cursor,
+                "a cursor without a head after it: {requests:?}"
+            );
+            after_cursor = true;
+        } else if request == "GET head.json" {
+            after_cursor = false;
+        }
+    }
+    assert!(
+        !after_cursor,
+        "a cursor without a head after it: {requests:?}"
+    );
+    let kinds = by_kind(&requests);
+    assert_eq!(
+        kinds.into_iter().collect::<Vec<_>>(),
+        NOT_DUE_REQUESTS
+            .iter()
+            .map(|(kind, n)| ((*kind).to_owned(), *n))
+            .collect::<Vec<_>>(),
+        "{report}"
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2891,11 +3046,14 @@ async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_o
 /// is not here, a cursor or an envelope, is not asked for. The writes are exact;
 /// the reads are upper bounds, for the first of the writes that are counted, which
 /// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 51 other reads).
+/// `GET other` is the least of three writes: 57 before the identity and the
+/// served manifest were kept by digest; what a write changes still reads its
+/// policy from storage.
 const API_WRITE_REQUESTS: [(&str, usize); 5] = [
     ("PUT head.json", 3),
     ("PUT other", 29),
     ("GET head.json", 3),
-    ("GET other", 57),
+    ("GET other", 54),
     ("HEAD other", 22),
 ];
 

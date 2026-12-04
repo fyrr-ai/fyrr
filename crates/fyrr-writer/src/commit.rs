@@ -13,7 +13,9 @@ use fyrr_core::limits::{Json, MAX_ENVELOPE_AGE, MAX_PENDING_CONTENT_ENVELOPES, j
 use fyrr_core::publication::*;
 use fyrr_core::write_contract;
 use fyrr_reader::embedding::{digest, identity};
-use fyrr_reader::storage::{dataset_uri, hash_principal, namespace_store, read_older_manifest};
+use fyrr_reader::storage::{
+    dataset_uri, hash_principal, namespace_location, namespace_store, read_older_manifest,
+};
 use lance::Dataset;
 use lance::dataset::transaction::Operation;
 use lance::index::DatasetIndexExt;
@@ -279,7 +281,14 @@ pub(crate) async fn confirmed(
         Some(policy) => policy,
         None => {
             let (store, root) = namespace_store(config)?;
-            read = fyrr_reader::storage::artifact(store.as_ref(), &root, &head.policy).await?;
+            read = fyrr_reader::storage::artifact(
+                config,
+                store.as_ref(),
+                &root,
+                &head.incarnation,
+                &head.policy,
+            )
+            .await?;
             &read
         }
     };
@@ -787,27 +796,116 @@ fn replaced(rejected: &ChainPosition, reads: &[&PreparedEnvelope]) -> bool {
 struct Held {
     namespace: (String, String),
     manifest: String,
+    /// The manifest itself, unless it holds more than `TAKEN_BYTES_KEPT`.
+    served: Option<Arc<ContentManifest>>,
     taken: Arc<Taken>,
+    /// [`held_bytes`] of `served` and `taken`.
+    bytes: usize,
 }
 static TAKEN: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
 const TAKEN_MAX: usize = 16;
+/// Bytes the manifests and what they took hold in all: a file of a manifest
+/// is about 100 bytes held.
+const TAKEN_BYTES_MAX: usize = 20 * 1024 * 1024;
+/// A manifest that holds more is read again for its receipt.
+const TAKEN_BYTES_KEPT: usize = TAKEN_BYTES_MAX / 4;
 
-/// What the served head took: its manifest tells it of every older one.
-pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
-    let Some(pointer) = &head.content else {
-        return Ok(Arc::new(Taken::of_head(head)));
+/// What `strings` hold in memory.
+fn strings_bytes(strings: &[String]) -> usize {
+    strings
+        .iter()
+        .map(|text| std::mem::size_of::<String>() + text.len())
+        .sum()
+}
+
+/// What `chains` hold in memory.
+fn chains_bytes(chains: &Chains) -> usize {
+    chains
+        .iter()
+        .map(|(source, kinds)| {
+            std::mem::size_of::<String>()
+                + source.len()
+                + kinds
+                    .values()
+                    .map(|last| std::mem::size_of::<(SyncKind, LastEnvelope)>() + last.id.len())
+                    .sum::<usize>()
+        })
+        .sum()
+}
+
+/// What `taken` holds in memory, and `manifest` beside it: its files, envelopes,
+/// chains, open rejections and transactions. shortcut: its settings and indexes
+/// are not counted, they are bounded by the attributes of a namespace; count
+/// them if a namespace can hold many more.
+fn held_bytes(manifest: Option<&ContentManifest>, taken: &Taken) -> usize {
+    let taken = chains_bytes(&taken.chains) + strings_bytes(&taken.open_rejections);
+    taken
+        + manifest.map_or(0, |manifest| {
+            manifest
+                .files
+                .iter()
+                .map(|file| std::mem::size_of::<FileRef>() + file.path.len())
+                .sum::<usize>()
+                + strings_bytes(&manifest.envelope_ids)
+                + chains_bytes(&manifest.chains)
+                + strings_bytes(&manifest.open_rejections)
+                + manifest.lineage.transactions.len()
+                    * std::mem::size_of::<fyrr_core::publication::LineageTransaction>()
+        })
+}
+
+/// Keeps what `served` read of `namespace`, least recently used out first, within
+/// `TAKEN_MAX` and `TAKEN_BYTES_MAX`. The manifest is kept only up to
+/// `TAKEN_BYTES_KEPT`.
+fn hold_taken(
+    cache: &mut Vec<Held>,
+    namespace: (String, String),
+    manifest_object: &str,
+    manifest: &Arc<ContentManifest>,
+    taken: &Arc<Taken>,
+) {
+    cache.retain(|held| held.namespace != namespace);
+    let whole = held_bytes(Some(manifest), taken);
+    let (served, bytes) = if whole <= TAKEN_BYTES_KEPT {
+        (Some(manifest.clone()), whole)
+    } else {
+        (None, held_bytes(None, taken))
     };
-    let namespace = (dataset_uri(config), head.incarnation.clone());
+    if bytes > TAKEN_BYTES_KEPT {
+        return;
+    }
+    while !cache.is_empty()
+        && (cache.len() >= TAKEN_MAX
+            || cache.iter().map(|held| held.bytes).sum::<usize>() + bytes > TAKEN_BYTES_MAX)
+    {
+        cache.remove(0);
+    }
+    cache.push(Held {
+        namespace,
+        manifest: manifest_object.to_owned(),
+        served,
+        taken: taken.clone(),
+        bytes,
+    });
+}
+
+/// The manifest the head serves and what it took, read once per publication.
+async fn served(
+    config: &Config,
+    head: &ServingHead,
+    pointer: &ContentPointer,
+) -> Result<(Option<Arc<ContentManifest>>, Arc<Taken>)> {
+    let namespace = (namespace_location(config)?, head.incarnation.clone());
     let cache = || TAKEN.lock().map_err(|_| WriterError::RuntimeUnavailable);
     {
         let mut cache = cache()?;
         if let Some(at) = cache.iter().position(|held| held.namespace == namespace) {
             let held = cache.remove(at);
-            let taken = held.taken.clone();
-            let served = held.manifest == pointer.manifest;
+            let found = (held.served.clone(), held.taken.clone());
+            let current = held.manifest == pointer.manifest;
             cache.push(held);
-            if served {
-                return Ok(taken);
+            if current {
+                return Ok(found);
             }
         }
     }
@@ -815,17 +913,23 @@ pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
     let manifest =
         fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
     let taken = Arc::new(Taken::of(&manifest));
-    let mut cache = cache()?;
-    cache.retain(|held| held.namespace != namespace);
-    if cache.len() >= TAKEN_MAX {
-        cache.remove(0);
-    }
-    cache.push(Held {
+    let manifest = Arc::new(manifest);
+    hold_taken(
+        &mut *cache()?,
         namespace,
-        manifest: pointer.manifest.clone(),
-        taken: taken.clone(),
-    });
-    Ok(taken)
+        &pointer.manifest,
+        &manifest,
+        &taken,
+    );
+    Ok((Some(manifest), taken))
+}
+
+/// What the served head took: its manifest tells it of every older one.
+pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
+    let Some(pointer) = &head.content else {
+        return Ok(Arc::new(Taken::of_head(head)));
+    };
+    Ok(served(config, head, pointer).await?.1)
 }
 
 /// A receipt is a projection of a published manifest, never a stored artifact.
@@ -903,7 +1007,17 @@ pub async fn commit_until_stopped(
     // Every tick takes the namespace's current settings: a long-running service
     // must not judge batches by the settings of a namespace it served before.
     let (store, root) = namespace_store(config)?;
-    let policy = rewritable_policy(store.as_ref(), &root, &head).await?;
+    // An idle tick takes the policy this process holds; a commit reads it again.
+    let mut policy: PolicyArtifact = (*fyrr_reader::storage::artifact::<PolicyArtifact>(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?)
+        .clone();
+    policy.schema_version = crate::lease::rewritten::<PolicyArtifact>(policy.schema_version)?;
     let config = &config
         .with_settings(&policy.settings)
         .ok_or(WriterError::ConfigurationInvalid)?;
@@ -934,8 +1048,20 @@ pub async fn commit_until_stopped(
 /// when the configuration no longer matches the namespace that publication
 /// built.
 async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitReceipt, Due)> {
-    let (store, root) = namespace_store(config)?;
-    let manifest = publication::rewritable_manifest(store.as_ref(), &root, head).await?;
+    let manifest = match &head.content {
+        Some(pointer) => match served(config, head, pointer).await?.0 {
+            Some(manifest) => Some(manifest),
+            // Too large to be kept: read again.
+            None => {
+                let (store, root) = namespace_store(config)?;
+                Some(Arc::new(
+                    fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest)
+                        .await?,
+                ))
+            }
+        },
+        None => None,
+    };
     let Some(manifest) = manifest else {
         let receipt = CommitReceipt {
             lance_version: 0,
@@ -944,11 +1070,15 @@ async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitRe
         };
         return Ok((receipt, Due::default()));
     };
+    if manifest.chunk_profile != chunk_identity() {
+        return Err(WriterError::ChunkProfileMismatch);
+    }
+    crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
     let due = crate::maintenance::due(config, &manifest);
     let receipt = CommitReceipt {
         lance_version: manifest.lance_version,
-        publication_id: Some(manifest.publication_id),
-        envelope_ids: manifest.envelope_ids,
+        publication_id: Some(manifest.publication_id.clone()),
+        envelope_ids: manifest.envelope_ids.clone(),
     };
     Ok((receipt, due))
 }
@@ -1760,6 +1890,53 @@ mod taken_tests {
                 at("b", Content, 1, 0)
             ]
         );
+    }
+
+    /// What a manifest holds is counted in bytes, not files: a few files of
+    /// long paths are read again, and what is held stays within its bound.
+    #[test]
+    fn held_manifests_are_bounded_by_their_bytes() {
+        let path = crate::repo().join("fixtures/contracts/content-manifest/manifest.json");
+        let fixture: ContentManifest =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        let sized = |paths: usize, bytes: usize| {
+            let mut manifest = fixture.clone();
+            manifest.files = (0..paths)
+                .map(|at| FileRef {
+                    path: format!("{at}{}", "p".repeat(bytes / paths)),
+                    size_bytes: 1,
+                })
+                .collect();
+            let taken = Arc::new(Taken::of(&manifest));
+            (Arc::new(manifest), taken)
+        };
+        let mut cache = Vec::new();
+        // Two files, past the bound of one manifest: what it took is held alone.
+        let (manifest, taken) = sized(2, TAKEN_BYTES_KEPT + 1);
+        hold_taken(
+            &mut cache,
+            ("s".into(), "long".into()),
+            "m",
+            &manifest,
+            &taken,
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(cache[0].served.is_none());
+        // Ten files each just within it: the newest stay within the bound of all.
+        for at in 0..10 {
+            let (manifest, taken) = sized(10, TAKEN_BYTES_KEPT - 4096);
+            hold_taken(
+                &mut cache,
+                ("s".into(), format!("{at}")),
+                "m",
+                &manifest,
+                &taken,
+            );
+            assert!(cache.last().unwrap().served.is_some());
+        }
+        let held: usize = cache.iter().map(|held| held.bytes).sum();
+        assert!(held <= TAKEN_BYTES_MAX, "{held}");
+        assert!(cache.len() < 10, "{}", cache.len());
     }
 
     /// A watermark only rises, and only for its own source and kind.

@@ -679,12 +679,19 @@ pub(super) async fn named(config: &Path) -> (BTreeSet<String>, ServingHead) {
         .await
         .unwrap()
         .unwrap();
-    let identity: fyrr_core::identity::IdentityArtifact =
-        fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.identity)
-            .await
-            .unwrap();
+    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
+        fyrr_reader::storage::artifact(
+            &loaded.config,
+            store.as_ref(),
+            &ns,
+            &head.incarnation,
+            &head.identity,
+        )
+        .await
+        .unwrap();
     let objects = identity
         .inputs
+        .clone()
         .into_iter()
         .flatten()
         .map(|i| i.object)

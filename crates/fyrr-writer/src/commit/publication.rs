@@ -232,7 +232,7 @@ pub(crate) async fn write_manifest(
         )[7..39]
     );
     if acl_changed {
-        let mut policy = rewritable_policy(store.as_ref(), &root, head).await?;
+        let mut policy = rewritable_policy(config, store.as_ref(), &root, head).await?;
         policy.generation = head
             .policy
             .generation

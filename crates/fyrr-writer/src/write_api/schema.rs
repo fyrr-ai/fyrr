@@ -89,11 +89,12 @@ fn check_settings(settings: &NamespaceSettings, takes_row_key: bool) -> Result<(
 
 /// The policy that `head` serves, of a namespace that the API writes.
 pub(super) async fn writable_policy(
+    config: &Config,
     store: &dyn object_store::ObjectStore,
     root: &object_store::path::Path,
     head: &ServingHead,
 ) -> Result<PolicyArtifact, ApiError> {
-    let policy = crate::commit::rewritable_policy(store, root, head).await?;
+    let policy = crate::commit::rewritable_policy(config, store, root, head).await?;
     if policy.settings.namespace.write_api.is_none() {
         return Err(ApiError(409, "namespace_not_writable"));
     }
@@ -124,7 +125,7 @@ pub(super) async fn resolve_namespace(
     };
     rewritten::<ServingHead>(head.schema_version)?;
     let (store, root) = fyrr_reader::storage::namespace_store(config)?;
-    let policy = writable_policy(store.as_ref(), &root, &head).await?;
+    let policy = writable_policy(config, store.as_ref(), &root, &head).await?;
     let settings = changed_schema(&policy.settings, requested)?;
     // Refused before anything is embedded or written. The committer judges it
     // again, under the namespace lease, as it publishes the write.

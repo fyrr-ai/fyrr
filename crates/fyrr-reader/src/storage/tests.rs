@@ -608,3 +608,445 @@ fn an_api_key_is_hashed_in_the_namespace_it_acts_in() {
         elsewhere
     );
 }
+
+/// A configuration of namespace `held` at `uri`, and at `endpoint` if given.
+fn located(uri: &str, endpoint: Option<&str>) -> Config {
+    let endpoint = endpoint.map_or(String::new(), |endpoint| format!("endpoint='{endpoint}'\n"));
+    fyrr_core::config::parse(&format!(
+        "[namespace]\nname='held'\n[storage]\nuri='{uri}'\n{endpoint}\
+         [embedding]\nendpoint='http://127.0.0.1:9/v1'\n"
+    ))
+    .unwrap()
+    .config
+}
+
+/// An artifact is read once per namespace incarnation, object and digest: the
+/// same names in a namespace deleted and created again are read anew.
+#[tokio::test]
+async fn an_artifact_is_held_for_its_incarnation_and_digest_only() {
+    use fyrr_core::publication::PolicyArtifact;
+    use object_store::ObjectStoreExt;
+    let config = &located("s3://held-artifact", None);
+    let store = object_store::memory::InMemory::new();
+    let root = Path::from("namespaces/held-artifact");
+    let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    let bytes = fyrr_core::write_contract(&policy);
+    let pointer = GenerationPointer {
+        generation: policy.generation,
+        object: format!("policy/{}-held.json", policy.generation),
+        digest: digest(&bytes),
+    };
+    let path = Path::from(format!("{root}/{}", pointer.object));
+    store.put(&path, bytes.into()).await.unwrap();
+    let first = artifact::<PolicyArtifact>(config, &store, &root, "first", &pointer)
+        .await
+        .unwrap();
+    store.delete(&path).await.unwrap();
+    // Held: no read of the object, which is gone.
+    let again = artifact::<PolicyArtifact>(config, &store, &root, "first", &pointer)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    // The same names, another incarnation: read, and gone.
+    assert_eq!(
+        artifact::<PolicyArtifact>(config, &store, &root, "second", &pointer)
+            .await
+            .unwrap_err(),
+        StorageError::StorageUnavailable
+    );
+    // Another digest of the same object is read too.
+    let mut other = pointer.clone();
+    other.digest = digest(b"another");
+    assert_eq!(
+        artifact::<PolicyArtifact>(config, &store, &root, "first", &other)
+            .await
+            .unwrap_err(),
+        StorageError::StorageUnavailable
+    );
+}
+
+/// What one store holds is not served for another of the same names: a bucket
+/// with the same prefix reads its own.
+#[tokio::test]
+async fn an_artifact_held_of_one_store_is_not_served_for_another() {
+    use fyrr_core::publication::PolicyArtifact;
+    use object_store::ObjectStoreExt;
+    let (held_at, other_at) = (
+        located("s3://two-stores-held", None),
+        located("s3://two-stores-other", None),
+    );
+    let held = object_store::memory::InMemory::new();
+    let other_root = std::env::temp_dir().join(format!(
+        "fyrr-other-store-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
+    std::fs::create_dir_all(&other_root).unwrap();
+    let other = object_store::local::LocalFileSystem::new_with_prefix(&other_root).unwrap();
+    let root = Path::from("namespaces/two-stores");
+    let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    let bytes = fyrr_core::write_contract(&policy);
+    let pointer = GenerationPointer {
+        generation: policy.generation,
+        object: format!("policy/{}-two-stores.json", policy.generation),
+        digest: digest(&bytes),
+    };
+    held.put(
+        &Path::from(format!("{root}/{}", pointer.object)),
+        bytes.into(),
+    )
+    .await
+    .unwrap();
+    artifact::<PolicyArtifact>(&held_at, &held, &root, "same", &pointer)
+        .await
+        .unwrap();
+    // The other store has no such object.
+    assert_eq!(
+        artifact::<PolicyArtifact>(&other_at, &other, &root, "same", &pointer)
+            .await
+            .unwrap_err(),
+        StorageError::StorageUnavailable
+    );
+    std::fs::remove_dir_all(other_root).unwrap();
+}
+
+/// Stores name themselves alike where they differ: an S3 store names only its
+/// bucket, and the mirror a constant. What is held is keyed by the location
+/// the configuration gives, which tells them apart.
+#[test]
+fn artifacts_are_keyed_by_the_configured_location() {
+    use fyrr_core::publication::PolicyArtifact;
+    use lance_io::object_store::WrappingObjectStore;
+    let pointer = GenerationPointer {
+        generation: 1,
+        object: "policy/1.json".into(),
+        digest: digest(b"policy"),
+    };
+    let key = |config: &Config| {
+        let location = location_in(config, &|_: &str| None, Vec::new()).unwrap();
+        ArtifactKey::of::<PolicyArtifact>(location, &Path::from("ns"), "i", &pointer)
+    };
+    // Two endpoints, one bucket.
+    let s3 = |endpoint: &str| {
+        object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_region("us-east-1")
+            .with_endpoint(endpoint)
+            .build()
+            .unwrap()
+    };
+    let (a, b) = (
+        located("s3://bucket/prefix", Some("https://a.example")),
+        located("s3://bucket/prefix", Some("https://b.example")),
+    );
+    assert_eq!(
+        s3("https://a.example").to_string(),
+        s3("https://b.example").to_string()
+    );
+    assert!(key(&a) != key(&b));
+    // Two buckets behind the mirror.
+    let directory = std::env::temp_dir().join(format!(
+        "fyrr-located-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
+    let mirror = crate::mirror::MirrorStore::new(directory.clone(), 1024 * 1024).unwrap();
+    let (one, two) = (
+        mirror.wrap("control", Arc::new(object_store::memory::InMemory::new())),
+        mirror.wrap("control", Arc::new(object_store::memory::InMemory::new())),
+    );
+    assert_eq!(one.to_string(), two.to_string());
+    assert!(key(&located("s3://one/prefix", None)) != key(&located("s3://two/prefix", None)));
+    // The same location is one key.
+    assert!(key(&a) == key(&located("s3://bucket/prefix", Some("https://a.example"))));
+    std::fs::remove_dir_all(directory).ok();
+}
+
+/// The location is what the store client resolves, after the environment: an
+/// `AWS_ENDPOINT_URL_S3` the client prefers to the configured endpoint, and the
+/// account it signs as, which on a shared endpoint can select another bucket.
+/// The account is digested, never named.
+#[test]
+fn a_location_is_the_target_and_account_the_store_client_resolves() {
+    let config = located("s3://bucket/prefix", Some("https://a.example"));
+    let at = |config: &Config, env: &dyn fyrr_core::config::Environment, aws: &[(&str, &str)]| {
+        let aws = aws
+            .iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+        location_in(config, env, aws).unwrap()
+    };
+    let none = |_: &str| None;
+    let plain = at(&config, &none, &[]);
+    assert_eq!(plain, at(&config, &none, &[]));
+    assert_ne!(
+        plain,
+        at(
+            &config,
+            &none,
+            &[("AWS_ENDPOINT_URL_S3", "https://b.example")]
+        ),
+        "the endpoint the client prefers"
+    );
+    let signed = |id: &str, secret: &str| {
+        at(
+            &config,
+            &none,
+            &[("AWS_ACCESS_KEY_ID", id), ("AWS_SECRET_ACCESS_KEY", secret)],
+        )
+    };
+    let (one, two) = (
+        signed("AKIAKEYONE", "secret-one"),
+        signed("AKIAKEYTWO", "secret-two"),
+    );
+    assert_ne!(one, two, "two accounts on one endpoint");
+    assert_ne!(one, plain);
+    // Static keys of the configuration, resolved from its environment.
+    let keyed = fyrr_core::config::parse(
+        "[namespace]\nname='held'\n[storage]\nuri='s3://bucket/prefix'\n\
+         endpoint='https://a.example'\naccess_key_id={ env = 'KEY_ID' }\n\
+         secret_access_key={ env = 'KEY_SECRET' }\n\
+         [embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
+    )
+    .unwrap()
+    .config;
+    let account = |id: &'static str| {
+        move |name: &str| {
+            Some(match name {
+                "KEY_ID" => id.to_owned(),
+                _ => "configured-secret".to_owned(),
+            })
+        }
+    };
+    let (three, four) = (
+        at(&keyed, &account("AKIAKEYTHREE"), &[]),
+        at(&keyed, &account("AKIAKEYFOUR"), &[]),
+    );
+    assert_ne!(three, four);
+    for location in [&one, &two, &three, &four] {
+        for raw in ["AKIAKEY", "secret-", "configured-secret"] {
+            assert!(!location.contains(raw), "{location}");
+        }
+    }
+    // A local store is its root directory.
+    assert_ne!(
+        at(&located("file:///srv/one", None), &none, &[]),
+        at(&located("file:///srv/two", None), &none, &[])
+    );
+}
+
+/// The location of an S3 namespace whose endpoint carries a password, with
+/// these `AWS_` variables.
+fn s3_location(aws: &[(&str, &str)]) -> String {
+    let config = located(
+        "s3://bucket/prefix",
+        Some("https://user:pass-word@a.example"),
+    );
+    let aws = aws
+        .iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    location_in(&config, &|_: &str| None, aws).unwrap()
+}
+
+/// The location keeps no input: no key, secret, password or path.
+fn keeps_none(location: &str) {
+    for raw in [
+        "AKIAKEY",
+        "secret-one",
+        "pass-word",
+        "proxy-pass",
+        "/var/run",
+    ] {
+        assert!(!location.contains(raw), "{location}");
+    }
+}
+
+/// Signed and anonymous access with one static key are two locations.
+#[test]
+fn anonymous_access_is_another_location() {
+    let key = [
+        ("AWS_ACCESS_KEY_ID", "AKIAKEYONE"),
+        ("AWS_SECRET_ACCESS_KEY", "secret-one"),
+    ];
+    let signed = s3_location(&key);
+    let anonymous = s3_location(&[key[0], key[1], ("AWS_SKIP_SIGNATURE", "true")]);
+    assert_ne!(signed, anonymous);
+    keeps_none(&signed);
+    keeps_none(&anonymous);
+}
+
+/// Two container authorization tokens are two locations.
+#[test]
+fn another_container_token_is_another_location() {
+    let token = |file: &str| {
+        s3_location(&[
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                "http://169.254.170.23/v1/credentials",
+            ),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", file),
+        ])
+    };
+    assert_ne!(token("/var/run/one"), token("/var/run/two"));
+    keeps_none(&token("/var/run/one"));
+}
+
+/// A proxy is another location.
+#[test]
+fn a_proxy_is_another_location() {
+    let proxied = s3_location(&[(
+        "AWS_PROXY_URL",
+        "http://proxy-user:proxy-pass@proxy.example:3128",
+    )]);
+    assert_ne!(s3_location(&[]), proxied);
+    keeps_none(&proxied);
+}
+
+/// A root that is no UTF-8 is keyed by its bytes.
+#[test]
+fn a_root_that_is_no_utf8_has_a_location() {
+    let none = |_: &str| None;
+    let at = |uri| location_in(&located(uri, None), &none, Vec::new()).unwrap();
+    assert_ne!(at("file:///srv/%FF"), at("file:///srv/%FE"));
+}
+
+/// The proxy variables the store's HTTP client reads are among its inputs,
+/// beside the `AWS_` ones; others are not.
+#[test]
+fn the_proxy_variables_are_inputs_of_the_store_client() {
+    let vars = [
+        "PATH",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "AWS_REGION",
+        "HOME",
+    ]
+    .map(|name| (name.into(), "value".into()));
+    let kept: Vec<String> = client_variables(vars.into_iter())
+        .into_iter()
+        .map(|(name, _)| name.into_string().unwrap())
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "ALL_PROXY",
+            "AWS_REGION",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "all_proxy",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+        ]
+    );
+    // A proxy variable is not given to the S3 builder, which reads `AWS_` ones.
+    let inputs = StoreInputs {
+        bucket: "bucket".into(),
+        options: Default::default(),
+        env: vec![("HTTPS_PROXY".into(), "http://proxy.example:3128".into())],
+    };
+    assert!(s3_builder(&inputs).is_ok());
+}
+
+/// The key of an S3 store is the digest of its inputs: each field of
+/// `StoreInputs` changes it, and the location follows it.
+#[test]
+fn the_location_is_bound_to_the_store_inputs() {
+    let inputs = StoreInputs {
+        bucket: "bucket".into(),
+        options: [("aws_region".to_owned(), "eu-central-1".to_owned())].into(),
+        env: vec![("AWS_PROFILE".into(), "one".into())],
+    };
+    let base = inputs.digest();
+    let mut bucket = inputs.clone();
+    bucket.bucket = "other".into();
+    let mut options = inputs.clone();
+    options.options.insert("allow_http".into(), "true".into());
+    let mut env = inputs.clone();
+    env.env
+        .push(("HTTPS_PROXY".into(), "http://proxy.example".into()));
+    for changed in [bucket, options, env] {
+        assert_ne!(base, changed.digest());
+    }
+    // The location of a configuration is that of its store inputs.
+    let config = located("s3://bucket/prefix", None);
+    let none = |_: &str| None;
+    let at = |aws: Vec<(std::ffi::OsString, std::ffi::OsString)>| {
+        (
+            location_in(&config, &none, aws.clone()).unwrap(),
+            s3_inputs(&config, &none, aws).unwrap().digest(),
+        )
+    };
+    let (one, one_inputs) = at(Vec::new());
+    let (two, two_inputs) = at(vec![("HTTPS_PROXY".into(), "http://proxy.example".into())]);
+    assert_ne!(one_inputs, two_inputs);
+    assert_ne!(one, two);
+}
+
+/// Two namespaces of one store are two locations.
+#[test]
+fn the_namespace_is_part_of_the_location() {
+    let none = |_: &str| None;
+    let named = |name: &str| {
+        let mut config = located("s3://bucket/prefix", None);
+        config.namespace.name = name.into();
+        location_in(&config, &none, Vec::new()).unwrap()
+    };
+    assert_ne!(named("one"), named("two"));
+}
+
+/// What is held is bounded: two generations of a kind of a namespace, one too
+/// large is not held, and the total within its count and bytes.
+#[test]
+fn held_artifacts_are_bounded() {
+    let entry = |root: &str, object: &str| ArtifactKey {
+        kind: std::any::TypeId::of::<u8>(),
+        location: "location".into(),
+        root: root.into(),
+        incarnation: "i".into(),
+        object: object.into(),
+        digest: "d".into(),
+    };
+    let value = || Arc::new(0u8) as Arc<dyn std::any::Any + Send + Sync>;
+    let mut held = Vec::new();
+    for object in ["one", "two", "three"] {
+        hold_in(&mut held, entry("ns", object), 1, value());
+    }
+    let objects: Vec<_> = held.iter().map(|(key, ..)| key.object.as_str()).collect();
+    assert_eq!(objects, ["two", "three"]);
+    hold_in(
+        &mut held,
+        entry("large", "x"),
+        ARTIFACT_BYTES_KEPT + 1,
+        value(),
+    );
+    assert_eq!(held.len(), 2);
+    for at in 0..ARTIFACTS_MAX + 10 {
+        hold_in(&mut held, entry(&format!("ns-{at}"), "x"), 1, value());
+    }
+    assert_eq!(held.len(), ARTIFACTS_MAX);
+    for at in 0..4 {
+        hold_in(
+            &mut held,
+            entry(&format!("big-{at}"), "x"),
+            ARTIFACT_BYTES_KEPT,
+            value(),
+        );
+    }
+    let bytes: u64 = held.iter().map(|(_, size, _)| size).sum();
+    assert!(bytes <= ARTIFACT_BYTES_MAX, "{bytes}");
+}

@@ -897,8 +897,9 @@ async fn incremental_a_listing_adds_no_read_to_commit_and_status_on_storage() {
     read_ok(&worker);
     let partial = counted(&commit, commit_at);
     assert!(of(&partial, "PUT publications") > 0, "{partial:?}");
-    // 9 before #658 reused the predecessor manifest the commit had already checked.
-    assert_eq!(chains(&partial), 8, "{partial:?}");
+    // 9 before #658 reused the predecessor manifest the commit had already checked; 8 before
+    // the served manifest was kept once read (its receipt read it again).
+    assert_eq!(chains(&partial), 7, "{partial:?}");
     let after = counted(&commit, status_at);
     assert!(of(&before, "GET cursors") > 0, "{before:?}");
     assert_eq!(of(&before, "GET cursors"), of(&after, "GET cursors"));
@@ -912,7 +913,8 @@ async fn incremental_a_listing_adds_no_read_to_commit_and_status_on_storage() {
     read_ok(&worker);
     let blocked = counted(&commit, commit_at);
     assert_eq!(of(&blocked, "PUT publications"), 0, "{blocked:?}");
-    assert_eq!(chains(&blocked), 4, "{blocked:?}");
+    // 4 before the served manifest was kept once read (its receipt read it again).
+    assert_eq!(chains(&blocked), 3, "{blocked:?}");
     assert_eq!(documents(&worker).await, ["a", "b"]);
 }
 
