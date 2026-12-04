@@ -152,7 +152,13 @@ impl Authenticator {
         let this = self.clone();
         let fetch = tokio::spawn(async move {
             let _refresh = refresh;
-            if let Ok(keys) = this.fetch_keys().await {
+            let fetched = this.fetch_keys().await;
+            // The fetch has ended and its result is not stored yet: a test moves
+            // the clock only here (`fyrr_core::clock::park`, test builds only).
+            while fyrr_core::clock::park_wanted("jwks") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if let Ok(keys) = fetched {
                 let mut trust = this.trust.lock().await;
                 trust.keys = Some(keys);
                 trust.fetched = Some(Moment::now());
