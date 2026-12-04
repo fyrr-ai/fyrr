@@ -132,9 +132,20 @@ class Incremental(Connector):
     def gate(self, data: dict, kind: str) -> None:
         """When the test gates `kind`: the read waits for the test, then asks
         for the revisions."""
+        root = Path(self.context.scope.fixture).parent
+        if data.get("gate_between") == kind:
+            # Revisions looked up, then the test, then the next ones.
+            seen: dict = {"lookup": self.context.lookup_revisions(data["gate_revisions"])}
+            (root / "gate-ready").touch()
+            while not (root / "gate-go").exists():
+                time.sleep(0.05)
+            seen["next"] = []
+            while page := self.context.next_revisions():
+                seen["next"].extend(page)
+            (root / "revisions-seen.json").write_text(json.dumps(seen))
+            return
         if data.get("gate") != kind:
             return
-        root = Path(self.context.scope.fixture).parent
         (root / "gate-ready").touch()
         while not (root / "gate-go").exists():
             time.sleep(0.05)

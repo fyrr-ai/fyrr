@@ -2952,7 +2952,7 @@ async fn incremental_caught_revision_failure_fails_the_read_on_storage() {
             // content envelope that the kind's scan did not keep.
             let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
                 if !after
-                    && request.starts_with("GET ")
+                    && (request.starts_with("GET ") || request.starts_with("HEAD "))
                     && (request.contains("/envelopes/") || request.contains("/data/"))
                     && marker_hook.exists()
                 {
@@ -9472,6 +9472,62 @@ async fn incremental_an_envelope_gone_before_its_kind_reads_it_fails_that_kind_o
     input(
         &root,
         json!({"epoch":2,"gate":"content","gate_revisions":["pending"],"content":[]}),
+    );
+    let mut child = worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = root.join("gate-ready");
+    let started = std::time::Instant::now();
+    while !ready.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the worker ended early"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let (store, _) =
+        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
+            .unwrap();
+    store.delete(&path).await.unwrap();
+    std::fs::write(root.join("gate-go"), "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success(), "{report}");
+    assert_eq!(
+        report["kinds"][0]["error"], "storage_unavailable",
+        "{report}"
+    );
+    assert!(!root.join("revisions-seen.json").exists(), "{report}");
+    assert_eq!(
+        cursor_of(&worker, SyncKind::Content).await.last,
+        before.last
+    );
+}
+
+/// The pending revisions read an envelope where they read it before: one that
+/// is gone after the revisions were looked up, and before the next ones are
+/// read, fails the read as it does without the index.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_an_envelope_gone_before_the_next_revisions_fails_that_kind_on_storage() {
+    let (worker, _commit, root) = fixture();
+    input(
+        &root,
+        json!({"epoch":1,"content":[[doc("pending","r2","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let (path, _) = envelopes(&worker)
+        .await
+        .into_iter()
+        .find(|(_, e)| e.kind == SyncKind::Content && e.source_id == "incremental")
+        .unwrap();
+    let before = cursor_of(&worker, SyncKind::Content).await;
+    input(
+        &root,
+        json!({"epoch":2,"gate_between":"content","gate_revisions":["pending"],"content":[]}),
     );
     let mut child = worker_command(&worker)
         .args(["writer", "sync", "incremental", "--kind", "content"])

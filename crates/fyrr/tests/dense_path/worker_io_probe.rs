@@ -134,12 +134,12 @@ Incremental.catch_revision_failure = _io_probe
     let entered = metrics.with_extension("entered");
     let reads = Arc::new(AtomicUsize::new(0));
     let observed = reads.clone();
-    // The callback reads the published rows; the 64 waiting envelopes it
-    // overlays are the ones the kind's scan read and kept.
+    // The callback asks storage for each of the 64 waiting envelopes: a HEAD
+    // where the body was kept by the kind's scan.
     let hook: corrections::BoundaryHook = Arc::new(move |request, _, after| {
         if !after
-            && request.starts_with("GET ")
-            && (request.contains("/envelopes/") || request.contains("/data/"))
+            && (request.starts_with("GET ") || request.starts_with("HEAD "))
+            && request.contains("/envelopes/")
             && entered.exists()
         {
             observed.fetch_add(1, Ordering::SeqCst);
@@ -177,10 +177,12 @@ Incremental.catch_revision_failure = _io_probe
     );
     let value: Value = serde_json::from_slice(&std::fs::read(metrics).unwrap()).unwrap();
     println!(
-        "worker-io-probe: metrics={value}, delayed_gets={}",
+        "worker-io-probe: metrics={value}, delayed_envelope_reads={}",
         reads.load(Ordering::SeqCst)
     );
-    assert!(reads.load(Ordering::SeqCst) > 0);
+    assert!(reads.load(Ordering::SeqCst) >= 64);
+    // The callback waited for the delayed reads.
+    assert!(value["callback_ms"].as_f64().unwrap() >= 20.0, "{value}");
     assert!(value["control_ticks"].as_u64().unwrap() > 0);
     drop(proxy);
 }
