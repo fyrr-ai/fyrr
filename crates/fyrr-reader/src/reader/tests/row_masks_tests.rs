@@ -2,6 +2,9 @@
 //! loops of main, on generated fragments, deletions, sources, grants, batch
 //! orders and vector segments. A faster step (bulk masks, a partition table)
 //! must give the same rows, counts, errors and partition counts for every seed.
+// The generator draws indexes and offsets from u64 below small bounds, and the
+// microbench prints what it measured.
+#![allow(clippy::cast_possible_truncation, clippy::print_stderr)]
 use super::row_masks::{self, PartitionCount};
 use super::*;
 
@@ -183,7 +186,10 @@ fn namespace(rng: &mut Rng) -> Namespace {
     let mut names = SOURCES.to_vec();
     rng.shuffle(&mut names);
     let retired = [0, 1, 3][rng.below(3) as usize];
-    let retired = names[..retired].iter().map(|s| (s.to_string(), ())).collect();
+    let retired = names[..retired]
+        .iter()
+        .map(|s| (s.to_string(), ()))
+        .collect();
     Namespace {
         rows,
         live,
@@ -271,9 +277,17 @@ fn grant(seed: u64, rng: &mut Rng, ns: &Namespace, density: f64) {
     let by_source = !ns.retired.is_empty();
     let (eligible, admitted) = admission(&scan, by_source, &ns.retired);
     let (expected, expected_admitted) = on_main::admission(&scan, by_source, &ns.retired);
-    assert_eq!(addrs(&eligible), addrs(&expected), "admission rows, {context}");
+    assert_eq!(
+        addrs(&eligible),
+        addrs(&expected),
+        "admission rows, {context}"
+    );
     assert_eq!(admitted, expected_admitted, "admitted, {context}");
-    assert_eq!(serialized(eligible.clone()), serialized(expected), "{context}");
+    assert_eq!(
+        serialized(eligible.clone()),
+        serialized(expected),
+        "{context}"
+    );
     let mut optimized = eligible;
     optimized.optimize();
     let eligible = RowAddrMask::from_allowed(optimized);
@@ -297,14 +311,22 @@ fn grant(seed: u64, rng: &mut Rng, ns: &Namespace, density: f64) {
     }
     found.sort_unstable();
     let found = batches(rng, found, order, 4_096);
-    match (filter_rows(&found, &eligible), on_main::filter_rows(&found, &eligible)) {
+    match (
+        filter_rows(&found, &eligible),
+        on_main::filter_rows(&found, &eligible),
+    ) {
         (Ok(got), Ok(want)) => assert_eq!(addrs(&got), addrs(&want), "filter, {context}"),
         (Err(got), Err(want)) => assert_eq!(got.to_string(), want.to_string(), "{context}"),
         (got, want) => panic!("filter {got:?} against main {want:?}, {context}"),
     }
 
     // A fetch locator matches any row, the grant's or not.
-    let mut located: Vec<u64> = ns.rows.iter().copied().filter(|_| rng.chance(0.05)).collect();
+    let mut located: Vec<u64> = ns
+        .rows
+        .iter()
+        .copied()
+        .filter(|_| rng.chance(0.05))
+        .collect();
     located.sort_unstable();
     let located = batches(rng, located, order, 4_096);
     assert_eq!(
@@ -395,7 +417,11 @@ fn row_mask_steps_microbench() {
     let none = BTreeMap::<String, ()>::new();
     for every in [1u64, 10, 100] {
         let ids: Vec<u64> = (0..FRAGMENTS)
-            .flat_map(|f| (0..ROWS).filter(move |r| r % every == 0).map(move |r| (f << 32) | r))
+            .flat_map(|f| {
+                (0..ROWS)
+                    .filter(move |r| r % every == 0)
+                    .map(move |r| (f << 32) | r)
+            })
             .collect();
         let scan: Vec<&[u64]> = ids.chunks(8_192).collect();
         let best = |f: &mut dyn FnMut() -> RowAddrTreeMap| {
