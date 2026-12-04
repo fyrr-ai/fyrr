@@ -840,3 +840,79 @@ fn a_location_is_the_target_and_account_the_store_client_resolves() {
         at(&located("file:///srv/two", None), &none, &[])
     );
 }
+
+/// The location of an S3 namespace whose endpoint carries a password, with
+/// these `AWS_` variables.
+fn s3_location(aws: &[(&str, &str)]) -> String {
+    let config = located(
+        "s3://bucket/prefix",
+        Some("https://user:pass-word@a.example"),
+    );
+    let aws = aws
+        .iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    location_in(&config, &|_: &str| None, aws).unwrap()
+}
+
+/// The location keeps no input: no key, secret, password or path.
+fn keeps_none(location: &str) {
+    for raw in [
+        "AKIAKEY",
+        "secret-one",
+        "pass-word",
+        "proxy-pass",
+        "/var/run",
+    ] {
+        assert!(!location.contains(raw), "{location}");
+    }
+}
+
+/// Signed and anonymous access with one static key are two locations.
+#[test]
+fn anonymous_access_is_another_location() {
+    let key = [
+        ("AWS_ACCESS_KEY_ID", "AKIAKEYONE"),
+        ("AWS_SECRET_ACCESS_KEY", "secret-one"),
+    ];
+    let signed = s3_location(&key);
+    let anonymous = s3_location(&[key[0], key[1], ("AWS_SKIP_SIGNATURE", "true")]);
+    assert_ne!(signed, anonymous);
+    keeps_none(&signed);
+    keeps_none(&anonymous);
+}
+
+/// Two container authorization tokens are two locations.
+#[test]
+fn another_container_token_is_another_location() {
+    let token = |file: &str| {
+        s3_location(&[
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                "http://169.254.170.23/v1/credentials",
+            ),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", file),
+        ])
+    };
+    assert_ne!(token("/var/run/one"), token("/var/run/two"));
+    keeps_none(&token("/var/run/one"));
+}
+
+/// A proxy is another location.
+#[test]
+fn a_proxy_is_another_location() {
+    let proxied = s3_location(&[(
+        "AWS_PROXY_URL",
+        "http://proxy-user:proxy-pass@proxy.example:3128",
+    )]);
+    assert_ne!(s3_location(&[]), proxied);
+    keeps_none(&proxied);
+}
+
+/// A root that is no UTF-8 is keyed by its bytes.
+#[test]
+fn a_root_that_is_no_utf8_has_a_location() {
+    let none = |_: &str| None;
+    let at = |uri| location_in(&located(uri, None), &none, Vec::new()).unwrap();
+    assert_ne!(at("file:///srv/%FF"), at("file:///srv/%FE"));
+}

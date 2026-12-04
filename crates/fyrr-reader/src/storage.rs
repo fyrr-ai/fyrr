@@ -1046,56 +1046,56 @@ pub(crate) async fn read_through(
     Ok(dataset.with_object_store(store, Some(params)))
 }
 
-/// Where the objects of `config`'s namespace are, as its store client resolves
-/// them, and the namespace. What a process keeps of a namespace is keyed by it,
-/// never by how a store names itself.
+/// What the objects of `config`'s namespace are reached by: a digest of every
+/// input its store client is built from, and the namespace. What a process
+/// keeps of a namespace is keyed by it, never by how a store names itself.
 pub fn namespace_location(config: &Config) -> Result<String, StorageError> {
     location_in(config, &ProcessEnvironment, aws_environment())
 }
 
 /// [`namespace_location`] with secrets from `env` and `aws` the `AWS_`
-/// variables. For S3: the bucket and prefix, the endpoints, region and request
-/// style the builder of the store ends with, after the environment, and a
-/// digest of the account it signs as (its access key ID, or else where its
-/// credentials come from). For local storage: the root directory.
+/// variables: a digest of every input the store client of `config` is built
+/// from, and of the namespace. For S3 that is the URI, the bucket, every option
+/// fyrr sets from the configuration (client options among them) and every
+/// `AWS_` variable, name and value; for local storage the URI and the bytes of
+/// the root directory. Each input is fed in a fixed order with its length, so
+/// any difference in any of them is another key, and none is kept.
 fn location_in(
     config: &Config,
     env: &dyn fyrr_core::config::Environment,
     aws: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<String, StorageError> {
-    use AmazonS3ConfigKey as Key;
-    let target = match config.storage.backend() {
-        Some(StorageBackend::Local { root }) => serde_json::json!(["local", root]),
-        Some(StorageBackend::S3 { prefix, .. }) => {
-            let builder = s3_builder(&s3_inputs(config, env, aws)?)?;
-            let value = |key| builder.get_config_value(&key);
-            let account = match value(Key::AccessKeyId) {
-                Some(id) => serde_json::json!(["key", id]),
-                None => serde_json::json!([
-                    "source",
-                    value(Key::RoleArn),
-                    value(Key::WebIdentityTokenFile),
-                    value(Key::ContainerCredentialsRelativeUri),
-                    value(Key::ContainerCredentialsFullUri),
-                    value(Key::MetadataEndpoint),
-                    value(Key::SkipSignature)
-                ]),
-            };
-            serde_json::json!([
-                "s3",
-                value(Key::Bucket),
-                prefix,
-                value(Key::Endpoint),
-                value(Key::S3Endpoint),
-                value(Key::Region),
-                value(Key::VirtualHostedStyleRequest),
-                value(Key::S3Express),
-                digest(account.to_string().as_bytes())
-            ])
+    use sha2::{Digest, Sha256};
+    fn field(hash: &mut Sha256, bytes: &[u8]) {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    let mut hash = Sha256::new();
+    field(&mut hash, config.namespace.name.as_bytes());
+    field(&mut hash, config.storage.uri.as_bytes());
+    match config.storage.backend() {
+        Some(StorageBackend::Local { root }) => {
+            field(&mut hash, b"local");
+            field(&mut hash, root.as_os_str().as_encoded_bytes());
+        }
+        Some(StorageBackend::S3 { .. }) => {
+            let inputs = s3_inputs(config, env, aws)?;
+            field(&mut hash, b"s3");
+            field(&mut hash, inputs.bucket.as_bytes());
+            field(&mut hash, &(inputs.options.len() as u64).to_le_bytes());
+            for (key, value) in &inputs.options {
+                field(&mut hash, key.as_bytes());
+                field(&mut hash, value.as_bytes());
+            }
+            field(&mut hash, &(inputs.env.len() as u64).to_le_bytes());
+            for (key, value) in &inputs.env {
+                field(&mut hash, key.as_encoded_bytes());
+                field(&mut hash, value.as_encoded_bytes());
+            }
         }
         None => return Err(StorageError::StorageConfigurationInvalid),
-    };
-    Ok(serde_json::json!([target, config.namespace.name]).to_string())
+    }
+    Ok(format!("sha256:{}", hex::encode(hash.finalize())))
 }
 
 /// The artifact `pointer` names, read and checked against its digest once: a
