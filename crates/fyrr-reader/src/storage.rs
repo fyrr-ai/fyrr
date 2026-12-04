@@ -901,6 +901,31 @@ pub async fn read_contract<T: Contract>(
     parse_stored(&bytes, StorageError::PublicationInvalid)
 }
 
+/// [`read_contract`] in one GET that asks for the object only if its e-tag is
+/// no longer `e_tag`: `None` when storage answers that it is unchanged. A store
+/// that does not honour the condition answers with the object, which is read
+/// as [`read_contract`] reads it.
+pub async fn read_contract_if_changed<T: Contract>(
+    store: &dyn ObjectStore,
+    path: &Path,
+    e_tag: &str,
+) -> Result<Option<T>, StorageError> {
+    let options = object_store::GetOptions {
+        if_none_match: Some(e_tag.to_owned()),
+        ..Default::default()
+    };
+    let result = match store.get_opts(path, options).await {
+        Ok(result) => result,
+        Err(object_store::Error::NotModified { .. }) => return Ok(None),
+        Err(_) => return Err(StorageError::StorageUnavailable),
+    };
+    let bytes = result
+        .bytes()
+        .await
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    parse_stored(&bytes, StorageError::PublicationInvalid).map(Some)
+}
+
 /// The object that holds a deployment's API keys, under [`deployment_root`].
 pub const API_KEYS_FILE: &str = "api-keys.json";
 

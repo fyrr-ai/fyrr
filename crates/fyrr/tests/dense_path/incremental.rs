@@ -9634,3 +9634,106 @@ async fn incremental_an_envelope_replaced_after_the_row_budget_is_seen_as_replac
         "{report}"
     );
 }
+
+/// With a row limit, the revisions are looked up (r2); then the pending envelope
+/// is replaced under its key (r3), and deleted right after storage first
+/// answers for it while the next revisions are read. That one answer is the
+/// envelope's read, as without the index: the next revisions show r3, and the
+/// read succeeds.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_an_envelope_replaced_then_gone_after_its_next_read_is_seen_as_read_on_storage()
+{
+    let (worker, _commit, root) = fixture();
+    input(
+        &root,
+        json!({"epoch":1,"content":[[doc("pending","r2","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let (path, _) = envelopes(&worker)
+        .await
+        .into_iter()
+        .find(|(_, e)| e.kind == SyncKind::Content && e.source_id == "incremental")
+        .unwrap();
+    let text = std::fs::read_to_string(&worker).unwrap();
+    assert!(text.contains("id='incremental'\n"));
+    std::fs::write(
+        &worker,
+        text.replace("id='incremental'\n", "id='incremental'\nrow_error=100\n"),
+    )
+    .unwrap();
+    input(
+        &root,
+        json!({"epoch":2,"gate_between":"content","gate_revisions":["pending"],"content":[]}),
+    );
+    let (retiring, _) =
+        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
+            .unwrap();
+    let go = root.join("gate-go");
+    let retiring_key = path.clone();
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = fired.clone();
+    let hook: super::corrections::BoundaryHook = std::sync::Arc::new(move |request, _, after| {
+        if after
+            && go.exists()
+            && request.contains(retiring_key.as_ref())
+            && (request.starts_with("GET ") || request.starts_with("HEAD "))
+            && !observed.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(retiring.delete(&retiring_key)).unwrap();
+        }
+        false
+    });
+    let (endpoint, _proxy) = super::corrections::proxy_at_boundary(
+        "local-storage".into(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hook,
+    );
+    let proxied = super::corrections::proxied(&worker, &endpoint);
+    let mut child = worker_command(&proxied)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = root.join("gate-ready");
+    let started = std::time::Instant::now();
+    while !ready.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the worker ended early"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    // The same envelope, its document at r3: another object under the key.
+    let (store, _) =
+        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
+            .unwrap();
+    let mut envelope: Value =
+        serde_json::from_slice(&store.get(&path).await.unwrap().bytes().await.unwrap()).unwrap();
+    for document in envelope["payload"]["documents"].as_array_mut().unwrap() {
+        if document["root_id"] == "pending" {
+            document["source_revision"] = json!("r3");
+        }
+    }
+    store
+        .put(&path, serde_json::to_vec(&envelope).unwrap().into())
+        .await
+        .unwrap();
+    std::fs::write(root.join("gate-go"), "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(output.status.success(), "{report}");
+    let seen: Value =
+        serde_json::from_slice(&std::fs::read(root.join("revisions-seen.json")).unwrap()).unwrap();
+    assert_eq!(
+        seen,
+        json!({"lookup": {"pending": "r2"}, "next": [["pending", "r3"]]}),
+        "{report}"
+    );
+}

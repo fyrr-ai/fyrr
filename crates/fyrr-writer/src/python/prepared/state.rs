@@ -170,6 +170,13 @@ pub(super) fn stamp(object: &object_store::ObjectMeta) -> Result<String> {
     .map_err(|_| WriterError::PublicationInvalid)
 }
 
+/// The e-tag in a listing's `stamp`, if storage gave one.
+pub(super) fn listed_e_tag(stamp: &str) -> Option<String> {
+    let (e_tag, ..): (Option<String>, Option<String>, u64, serde_json::Value) =
+        serde_json::from_str(stamp).ok()?;
+    e_tag
+}
+
 pub(super) struct Pending {
     /// Whether an envelope of the source, of any kind but members, which change
     /// no row, is in the log and no publication applied or rejected it. A

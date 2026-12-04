@@ -1,7 +1,6 @@
 //! Bounded published revisions, pending overlays and row counts for one source.
 use super::*;
 use arrow_array::StringArray;
-use object_store::ObjectStoreExt;
 
 pub(super) type RevisionStream = futures::stream::BoxStream<'static, Result<Vec<(String, String)>>>;
 
@@ -71,38 +70,30 @@ impl PendingRevisions {
         }
     }
 
-    /// The envelope at `path`, asked of storage where it was read before: an
-    /// envelope this kind's scan listed and kept is taken from the index when
-    /// storage still shows it with the stamp of that listing, and one that is
-    /// gone fails as its read would. Any other envelope is read: a chain link
-    /// no listing showed, one only an earlier kind listed, one whose stamp
-    /// changed.
+    /// The envelope at `path`, read where it was read before, in one GET. For
+    /// an envelope this kind's scan listed and kept, the GET asks for it only
+    /// if its e-tag changed since that listing: unchanged, the kept body is
+    /// taken; changed, the body storage returns is. One that is gone fails as
+    /// its read did. Any other envelope is read whole.
     async fn body(&self, path: &Path) -> Result<PreparedEnvelope> {
-        match self.kept(path).await? {
-            Some(envelope) => Ok(envelope),
-            None => Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?),
-        }
-    }
-
-    /// The kept body of `path` when this kind's scan listed it and storage
-    /// shows it now with that listing's stamp. A HEAD stands where the read
-    /// was: an envelope that is gone fails as the read does.
-    async fn kept(&self, path: &Path) -> Result<Option<PreparedEnvelope>> {
-        if !self.listed.contains(path.as_ref()) {
-            return Ok(None);
-        }
-        let Ok(Some((listed, envelope))) = self
-            .bodies
-            .get::<(String, PreparedEnvelope)>(Evidence::Preparation, path.as_ref())
-        else {
-            return Ok(None);
+        let kept = if self.listed.contains(path.as_ref()) {
+            self.bodies
+                .get::<(String, PreparedEnvelope)>(Evidence::Preparation, path.as_ref())
+                .ok()
+                .flatten()
+        } else {
+            None
         };
-        let meta = self
-            .store
-            .head(path)
-            .await
-            .map_err(|_| fyrr_reader::storage::StorageError::StorageUnavailable)?;
-        Ok((super::state::stamp(&meta)? == listed).then_some(envelope))
+        let Some((tag, envelope)) =
+            kept.and_then(|(stamp, envelope)| Some((super::state::listed_e_tag(&stamp)?, envelope)))
+        else {
+            return Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?);
+        };
+        Ok(
+            fyrr_reader::storage::read_contract_if_changed(self.store.as_ref(), path, &tag)
+                .await?
+                .unwrap_or(envelope),
+        )
     }
 
     async fn summary(&self) -> Result<&Index> {
