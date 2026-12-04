@@ -124,17 +124,26 @@ pub(super) fn prepare_version(
                 let replaced =
                     !PreparedReader::same_lineage(&head, publication_id, *sequence, incarnation);
                 if !replaced && pointer.sequence <= *sequence {
-                    // The identity can change alone. Hold the one the head names,
-                    // read as a request reads it (none while held), so that
-                    // readiness follows it without a read of its own.
-                    let _: Arc<fyrr_core::identity::IdentityArtifact> = crate::storage::artifact(
-                        config,
-                        store.as_ref(),
-                        &root,
-                        &head.incarnation,
-                        &head.identity,
-                    )
-                    .await?;
+                    // The identity can change alone. The reader holds the one the
+                    // head names in the one place a request holds it, read once
+                    // when it changes, so readiness follows it and the next
+                    // request uses it.
+                    let mut cached = context.identity_cache.lock().await;
+                    if cached
+                        .as_ref()
+                        .is_none_or(|(pointer, _)| *pointer != head.identity)
+                    {
+                        let identity = crate::storage::artifact(
+                            config,
+                            store.as_ref(),
+                            &root,
+                            &head.incarnation,
+                            &head.identity,
+                        )
+                        .await?;
+                        *cached = Some((head.identity.clone(), identity));
+                    }
+                    drop(cached);
                     // Collection must not queue the head check behind a large
                     // cache fill in this or another reader process.
                     if trigger == Trigger::Collect

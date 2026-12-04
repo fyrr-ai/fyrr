@@ -5,7 +5,7 @@
 use super::corrections::{BoundaryHook, proxy_at_boundary};
 use super::mirror_identity::{EXTRA, KEPT, served, sync_texts};
 use super::*;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -461,7 +461,6 @@ async fn answered(send: impl Fn() -> reqwest::RequestBuilder) -> (u16, String) {
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn readiness_reads_no_storage_and_follows_the_version_check() {
-    use std::sync::atomic::Ordering;
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
@@ -606,6 +605,7 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
 /// writer, its text, the fixture root and the reader.
 async fn readiness_fixture(
     hook: BoundaryHook,
+    reader_only: &str,
 ) -> (
     PathBuf,
     String,
@@ -623,7 +623,11 @@ async fn readiness_fixture(
     std::fs::write(&config, &text).unwrap();
     publish_kept(&config, &root);
     with_budget_key(&config, &["writer", "keys"], &format!("fyrr_key_{:064}", 6));
-    let (observed, _stop, observer) = behind(root.join("observed.toml"), &text, hook);
+    let (observed, _stop, observer) = behind(
+        root.join("observed.toml"),
+        &format!("{reader_only}{text}"),
+        hook,
+    );
     let reader = super::http_mcp::Reader::start_http(&observed, &root).await;
     (config, text, root, reader, observer)
 }
@@ -639,13 +643,16 @@ async fn readyz(reader: &super::http_mcp::Reader) -> u16 {
         .as_u16()
 }
 
-/// A commit that changes only the identity: the version check holds the new
-/// identity, so readiness follows it with no request of anyone.
+/// A commit that changes only the identity: the version check reads the new
+/// identity once and the reader holds it, so readiness follows it with no
+/// request of anyone and the next request reads no identity. The process-wide
+/// artifact cache is off, as for an identity over its size bound.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn readiness_follows_an_identity_only_change() {
+    let seen = Seen::default();
     let (config, text, _root, reader, _observer) =
-        readiness_fixture(Arc::new(|_, _, _| false)).await;
+        readiness_fixture(seen.hook(), "# fyrr-test-artifact-cache = off\n").await;
     assert_eq!(readyz(&reader).await, 200);
     let before = super::coordination::publication(&config).await.0;
     // Another reader of the key changes the identity, not the content.
@@ -668,16 +675,114 @@ async fn readiness_follows_an_identity_only_change() {
         after.content.map(|content| content.sequence),
         before.content.map(|content| content.sequence)
     );
-    // Some checks read the new head; readiness answers 200 again.
-    tokio::time::sleep(3 * INTERVAL).await;
+    let identity_reads = || {
+        seen.all(0)
+            .iter()
+            .filter(|seen| seen.starts_with("GET ") && seen.ends_with(&after.identity.object))
+            .count()
+    };
     let started = std::time::Instant::now();
-    while readyz(&reader).await != 200 {
+    while readyz(&reader).await != 200 || identity_reads() == 0 {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "not ready after an identity-only change"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // Later checks and probes keep it without a read, and so does a request.
+    for _ in 0..5 {
+        tokio::time::sleep(INTERVAL).await;
+        assert_eq!(readyz(&reader).await, 200, "not ready at a later check");
+    }
+    let answered = reader
+        .client
+        .post(format!(
+            "{}/v1/namespaces/dense-fixture/aggregate",
+            reader.base
+        ))
+        .bearer_auth(format!("fyrr_key_{:064}", 6))
+        .json(&json!({"aggregations":[{"op":"count"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answered.status().as_u16(), 200);
+    assert_eq!(identity_reads(), 1, "{:?}", seen.all(0));
+}
+
+/// A request that arrives while the version check reads a new identity waits
+/// for that read and uses what it read: one `GET` of the identity in all.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_request_during_the_checks_identity_read_reads_it_not_again() {
+    let seen = Seen::default();
+    let (hold, entered) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let hook = {
+        let (observe, hold, entered) = (seen.hook(), hold.clone(), entered.clone());
+        Arc::new(move |request: &str, body: &[u8], after: bool| {
+            let refused = observe(request, body, after);
+            if !after && request.starts_with("GET ") && request.contains("/identity/") {
+                // One proxy thread per connection: only this read waits.
+                while hold.load(Ordering::SeqCst) {
+                    entered.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            refused
+        }) as BoundaryHook
+    };
+    let (config, text, _root, reader, _observer) =
+        readiness_fixture(hook, "# fyrr-test-artifact-cache = off\n").await;
+    assert_eq!(readyz(&reader).await, 200);
+    hold.store(true, Ordering::SeqCst);
+    std::fs::write(
+        &config,
+        text.replace(
+            "readers=['usr:budget']",
+            "readers=['usr:budget','usr:other']",
+        ),
+    )
+    .unwrap();
+    with_budget_key(
+        &config,
+        &["writer", "commit"],
+        &format!("fyrr_key_{:064}", 6),
+    );
+    let after = super::coordination::publication(&config).await.0;
+    let started = std::time::Instant::now();
+    while !entered.load(Ordering::SeqCst) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no check read the new identity"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The check's read waits at the boundary; a request arrives.
+    let request = tokio::spawn({
+        let (client, base) = (reader.client.clone(), reader.base.clone());
+        async move {
+            client
+                .post(format!("{base}/v1/namespaces/dense-fixture/aggregate"))
+                .bearer_auth(format!("fyrr_key_{:064}", 6))
+                .json(&json!({"aggregations":[{"op":"count"}]}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    hold.store(false, Ordering::SeqCst);
+    assert_eq!(request.await.unwrap(), 200);
+    let reads = seen
+        .all(0)
+        .iter()
+        .filter(|seen| seen.starts_with("GET ") && seen.ends_with(&after.identity.object))
+        .count();
+    assert_eq!(reads, 1, "{:?}", seen.all(0));
 }
 
 /// What a reader that declares API keys adds to the budgets above: one `GET`

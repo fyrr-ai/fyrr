@@ -1135,7 +1135,7 @@ async fn readiness(State(state): State<Arc<HttpState>>) -> Response {
     if head.namespace != state.config.namespace.name
         || !state
             .admission
-            .held_identity(&state.config, &head.incarnation, &head.identity)
+            .held_identity(&state.config, &head.identity)
             .await
             .is_some_and(|identity| crate::storage::directory_published(&state.config, &identity))
     {

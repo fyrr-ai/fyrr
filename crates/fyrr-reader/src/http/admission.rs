@@ -47,13 +47,11 @@ impl Admission {
     pub(super) async fn held_identity(
         &self,
         config: &Config,
-        incarnation: &str,
         pointer: &GenerationPointer,
     ) -> Option<Arc<IdentityArtifact>> {
-        let cached = self.cached_identity.lock().await.clone();
-        let identity = match cached {
-            Some((bound, identity)) if bound == *pointer => identity,
-            _ => crate::storage::held_artifact_of(config, &self.root, incarnation, pointer)?,
+        let identity = match self.cached_identity.lock().await.as_ref() {
+            Some((bound, identity)) if bound == pointer => identity.clone(),
+            _ => return None,
         };
         (identity.namespace == config.namespace.name && identity.generation == pointer.generation)
             .then_some(identity)
