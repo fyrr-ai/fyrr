@@ -1950,29 +1950,371 @@ async fn a_range_past_the_end_is_refused_not_clipped() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// Apparent bytes of every file the budget counts, read from the disk now.
+fn counted_on_disk(directory: &std::path::Path) -> u64 {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            [".blob", ".partial", ".sparse", ".map"]
+                .iter()
+                .any(|suffix| MirrorStore::cache_name(&name, suffix))
+        })
+        .map(|entry| entry.metadata().unwrap().len())
+        .sum()
+}
+fn inode(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|meta| meta.ino())
+}
+fn file_ref(path: &str, size: usize) -> fyrr_core::envelope::FileRef {
+    fyrr_core::envelope::FileRef {
+        path: path.into(),
+        size_bytes: size as u64,
+    }
+}
+
+/// A store that holds the whole GET of `path` before its headers, and again
+/// before the second half of its body.
+#[derive(Debug)]
+struct GatedBodies {
+    inner: Arc<object_store::memory::InMemory>,
+    path: Path,
+    entered: tokio::sync::Notify,
+    headers: tokio::sync::Notify,
+    half: tokio::sync::Notify,
+    body: Arc<tokio::sync::Notify>,
+}
+impl GatedBodies {
+    fn new(inner: &Arc<object_store::memory::InMemory>, path: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            inner: inner.clone(),
+            path: path.clone(),
+            entered: tokio::sync::Notify::new(),
+            headers: tokio::sync::Notify::new(),
+            half: tokio::sync::Notify::new(),
+            body: Arc::default(),
+        })
+    }
+}
+impl std::fmt::Display for GatedBodies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GatedBodies")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for GatedBodies {
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if *location != self.path || options.head || options.range.is_some() {
+            return self.inner.get_opts(location, options).await;
+        }
+        self.entered.notify_one();
+        self.headers.notified().await;
+        let result = self.inner.get_opts(location, options).await?;
+        let meta = result.meta.clone();
+        let bytes = result.bytes().await?;
+        let cut = bytes.len() / 2;
+        let (first, rest) = (bytes.slice(..cut), bytes.slice(cut..));
+        self.half.notify_one();
+        let body = self.body.clone();
+        let stream = futures::stream::iter([Ok(first)]).chain(futures::stream::once(async move {
+            body.notified().await;
+            Ok(rest)
+        }));
+        Ok(object_store::GetResult {
+            payload: object_store::GetResultPayload::Stream(Box::pin(stream)),
+            range: 0..meta.size,
+            meta,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        })
+    }
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
 /// A request that fails leaves the pages of its file, as on main: a fill and
-/// a whole read, after the object is gone at the source, fail and keep the
-/// pages, which still serve.
+/// a whole read, after the object is gone at the source or answers with
+/// another size, fail and keep the same page files, no partial and the same
+/// counted bytes. Once the object is back, the complete file replaces them.
 #[tokio::test]
 async fn a_failed_request_keeps_the_pages_it_would_replace() {
     for whole in [false, true] {
         let name = if whole { "kept-read" } else { "kept-fill" };
         let f = PagedFixture::new(name, 1 << 20).await;
         assert_eq!(f.read(0..100).await.unwrap(), PagedFixture::bytes(0)[..100]);
+        let before = counted_on_disk(&f.directory);
+        let pages = || {
+            (
+                inode(&f.blob.with_extension("sparse")),
+                inode(&f.blob.with_extension("map")),
+            )
+        };
+        let kept = pages();
+        let attempt = async || {
+            if whole {
+                assert!(f.store.get(&f.path).await.is_err(), "{name}");
+            } else {
+                assert!(
+                    f.mirror.prewarm(f.source.clone(), &f.files).await.is_err(),
+                    "{name}"
+                );
+            }
+        };
         f.source.delete(&f.path).await.unwrap();
-        if whole {
-            assert!(f.store.get(&f.path).await.is_err());
-        } else {
-            let _ = f.mirror.prewarm(f.source.clone(), &f.files).await;
-        }
-        assert!(f.blob.with_extension("sparse").exists(), "{name}");
-        assert!(f.blob.with_extension("map").exists(), "{name}");
+        attempt().await;
+        assert_eq!(pages(), kept, "{name}: the same page files");
+        assert!(!f.exists("partial") && !f.exists("blob"), "{name}");
+        assert_eq!(counted_on_disk(&f.directory), before, "{name}");
         assert_eq!(
             f.read(0..100).await.unwrap(),
             PagedFixture::bytes(0)[..100],
             "{name}: the pages still serve"
         );
+        f.source.put(&f.path, vec![9; 90_000].into()).await.unwrap();
+        attempt().await;
+        assert_eq!(pages(), kept, "{name}: another size keeps them too");
+        assert!(!f.exists("partial") && !f.exists("blob"), "{name}");
+        f.source
+            .put(&f.path, PagedFixture::bytes(0).into())
+            .await
+            .unwrap();
+        if whole {
+            assert_eq!(
+                f.store.get(&f.path).await.unwrap().bytes().await.unwrap(),
+                PagedFixture::bytes(0)
+            );
+        } else {
+            f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+        }
+        assert!(f.exists("blob") && !f.exists("sparse") && !f.exists("partial"));
+        assert_eq!(counted_on_disk(&f.directory), PAGED_SIZE as u64, "{name}");
     }
+}
+
+/// The complete file replaces pages within the budget at every step: no
+/// partial before the headers, the pages serving meanwhile; a full partial
+/// in their place during the body; the complete file at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_complete_file_replaces_pages_within_the_budget() {
+    let f = PagedFixture::new("swap-steps", 150_000).await;
+    f.read(0..100).await.unwrap();
+    let gate = GatedBodies::new(&f.source, &f.path);
+    let fill = {
+        let (mirror, gate, files) = (f.mirror.clone(), gate.clone(), f.files.clone());
+        tokio::spawn(async move { mirror.prewarm(gate, &files).await })
+    };
+    gate.entered.notified().await;
+    assert!(!f.exists("partial") && f.exists("sparse") && f.exists("map"));
+    assert_eq!(f.read(0..100).await.unwrap(), PagedFixture::bytes(0)[..100]);
+    assert!(counted_on_disk(&f.directory) <= 150_000);
+    gate.headers.notify_one();
+    gate.half.notified().await;
+    // The partial is made and sized under the host lock, which a listing of
+    // the mirror takes too; this test reads without it, so it waits.
+    let partial = f.blob.with_extension("partial");
+    while std::fs::metadata(&partial).map_or(0, |meta| meta.len()) != PAGED_SIZE as u64 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!f.exists("sparse") && !f.exists("map"));
+    assert!(counted_on_disk(&f.directory) <= 150_000);
+    gate.body.notify_one();
+    fill.await.unwrap().unwrap();
+    assert!(f.exists("blob") && !f.exists("partial"));
+    assert_eq!(counted_on_disk(&f.directory), PAGED_SIZE as u64);
+}
+
+/// What another process, or the same one, counts while pages are replaced
+/// is what the disk holds, so a second pinned file that does not fit beside
+/// the first is refused: the budget holds whatever inode numbers the file
+/// system gives out again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_count_after_pages_are_replaced_is_what_the_disk_holds() {
+    for same in [false, true] {
+        const MAX: u64 = 150_000;
+        // On the disk of the working tree, which gives freed inode numbers
+        // out again, unlike the tmpfs that runs the other tests.
+        let directory = crate::repo().join("target/tmp").join(format!(
+            "fyrr-mirror-count-{same}-{}-{}",
+            std::process::id(),
+            fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(directory.parent().unwrap()).unwrap();
+        let ours = bound_mirror(&directory, MAX);
+        let other = if same {
+            ours.clone()
+        } else {
+            bound_mirror(&directory, MAX)
+        };
+        let source = Arc::new(object_store::memory::InMemory::new());
+        let put = async |name: &str, bytes: Vec<u8>| {
+            let path = Path::from(format!("dataset.lance/{name}"));
+            source.put(&path, bytes.into()).await.unwrap();
+            path
+        };
+        // Two older files, evicted below, free low inode numbers.
+        put("data/o1.lance", vec![1; 10]).await;
+        put("data/o2.lance", vec![2; 10]).await;
+        ours.prewarm(
+            source.clone(),
+            &[file_ref("data/o1.lance", 10), file_ref("data/o2.lance", 10)],
+        )
+        .await
+        .unwrap();
+        let f = put("data/f.lance", PagedFixture::bytes(0)).await;
+        put("data/g.lance", vec![7; PAGED_SIZE]).await;
+        put("data/h.lance", vec![8; 10]).await;
+        let pinned = [
+            file_ref("data/f.lance", PAGED_SIZE),
+            file_ref("data/g.lance", PAGED_SIZE),
+        ];
+        let _lease = ours.pin(&pinned).await.unwrap();
+        let store = ours.wrap("s3$bucket", source.clone());
+        store.get_range(&f, 0..100).await.unwrap();
+        ours.evict_unpinned().await.unwrap();
+        let gate = GatedBodies::new(&source, &f);
+        let fill = {
+            let (mirror, gate) = (ours.clone(), gate.clone());
+            let files = [file_ref("data/f.lance", PAGED_SIZE)];
+            tokio::spawn(async move { mirror.prewarm(gate, &files).await })
+        };
+        gate.entered.notified().await;
+        // The other one fills a small file meanwhile, so its count lists the
+        // directory as it is before the headers.
+        other
+            .prewarm(source.clone(), &[file_ref("data/h.lance", 10)])
+            .await
+            .unwrap();
+        gate.headers.notify_one();
+        gate.half.notified().await;
+        let blob = directory.join(ours.blob_name("s3$bucket", f.as_ref()).unwrap());
+        let partial = blob.with_extension("partial");
+        while std::fs::metadata(&partial).map_or(0, |meta| meta.len()) != PAGED_SIZE as u64 {
+            tokio::task::yield_now().await;
+        }
+        let disk = counted_on_disk(&directory);
+        assert_eq!(other.used_bytes().unwrap(), disk, "same process: {same}");
+        assert_eq!(ours.used_bytes().unwrap(), disk, "same process: {same}");
+        let second = other
+            .prewarm(source.clone(), &[file_ref("data/g.lance", PAGED_SIZE)])
+            .await;
+        assert!(second.is_err(), "same process: {same}: {second:?}");
+        assert!(counted_on_disk(&directory) <= MAX);
+        gate.body.notify_one();
+        fill.await.unwrap().unwrap();
+        assert!(counted_on_disk(&directory) <= MAX);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+}
+
+/// Pages that are evicted while the request that replaces them waits for its
+/// headers leave their room to others: the complete file then makes room as
+/// any download, within the budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pages_evicted_during_their_replacement_keep_the_budget() {
+    const MAX: u64 = 150_000;
+    let mut f = PagedFixture::new("evicted-pages", MAX).await;
+    f.read(0..100).await.unwrap();
+    drop(f.lease.take());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let other = Path::from("dataset.lance/data/g.lance");
+    f.source
+        .put(&other, vec![1; PAGED_SIZE].into())
+        .await
+        .unwrap();
+    let gate = GatedBodies::new(&f.source, &f.path);
+    let fill = {
+        let (mirror, gate, files) = (f.mirror.clone(), gate.clone(), f.files.clone());
+        tokio::spawn(async move { mirror.prewarm(gate, &files).await })
+    };
+    gate.entered.notified().await;
+    assert_eq!(
+        f.store
+            .get(&other)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .len(),
+        PAGED_SIZE
+    );
+    gate.headers.notify_one();
+    gate.half.notified().await;
+    assert!(counted_on_disk(&f.directory) <= MAX);
+    gate.body.notify_one();
+    let _ = fill.await.unwrap();
+    assert!(counted_on_disk(&f.directory) <= MAX);
+}
+
+/// A fill that may not evict counts the pages of its file, as main does:
+/// without room beside them it answers from the head, asks nothing and keeps
+/// the pages.
+#[tokio::test]
+async fn a_fill_that_may_not_evict_counts_the_pages_and_asks_nothing() {
+    let f = PagedFixture::new("room-pages", 150_000).await;
+    f.read(0..100).await.unwrap();
+    let requests = f.mirror.totals().requests;
+    assert!(
+        f.mirror
+            .prewarm_if_room(f.source.clone(), &f.files)
+            .await
+            .is_err()
+    );
+    assert_eq!(f.mirror.totals().requests, requests, "no request");
+    assert!(f.exists("sparse") && f.exists("map") && !f.exists("blob"));
 }
 
 /// A checksum proof that cannot be read fails the read and leaves the

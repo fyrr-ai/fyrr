@@ -327,15 +327,17 @@ impl MirrorStore {
         // for a body nobody keeps. The download flock is ours, so a partial of
         // this name is dead.
         let mut reserved = None;
-        // Pages of the object hold at least its size: they keep its room, and
-        // are removed only once the request has answered, so that a request
-        // that fails leaves them to serve.
-        let mut paged_room = false;
+        // A read or an evicting fill of an object whose pages hold at least
+        // its size reserves nothing before its request: after valid headers
+        // it replaces the pages and makes room below, as main does, so a
+        // request that fails leaves them to serve. A fill that may not evict
+        // counts them, as main does, and without room answers from the head.
         if let Some(size) = expected {
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
             let evict = fill.is_none_or(|fill| fill.evict);
-            paged_room = std::fs::symlink_metadata(file.with_extension("sparse"))
-                .is_ok_and(|pages| pages.len() >= size);
+            let paged_room = evict
+                && std::fs::symlink_metadata(file.with_extension("sparse"))
+                    .is_ok_and(|pages| pages.len() >= size);
             let room = if size > self.max_bytes {
                 Self::remember_oversized(&self.oversized, file.clone());
                 false
@@ -354,18 +356,18 @@ impl MirrorStore {
                 drop(_lock);
                 return self.pass_through(location, options, counters).await;
             }
-            let output = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|_| Self::failure())?;
             if !paged_room {
+                let output = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temporary)
+                    .map_err(|_| Self::failure())?;
                 output.set_len(size).map_err(|_| Self::failure())?;
+                // A partial that is left by a failed, cancelled or finished download
+                // is removed with its download lock, under the host lock.
+                reserved = Some(output);
             }
-            // A partial that is left by a failed, cancelled or finished download
-            // is removed with its download lock, under the host lock.
-            reserved = Some(output);
         }
         drop(_host);
         drop(_lock);
@@ -381,26 +383,7 @@ impl MirrorStore {
             return self.pass_through(location, options, counters).await;
         }
         let mut output = if let Some(reserved) = reserved {
-            if paged_room {
-                // The complete file supersedes the pages, whose room it takes.
-                // The partial is made again at its full length: a new inode,
-                // which every process's count of used bytes reads anew.
-                let _lock = self.lock.lock().await;
-                let _host = self.host_lock().await.map_err(|_| Self::failure())?;
-                self.remove_pages(&file).map_err(|_| Self::failure())?;
-                drop(reserved);
-                Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
-                let output = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&temporary)
-                    .map_err(|_| Self::failure())?;
-                output.set_len(metadata.size).map_err(|_| Self::failure())?;
-                output
-            } else {
-                reserved
-            }
+            reserved
         } else {
             let _lock = self.lock.lock().await;
             let _host = self.host_lock().await.map_err(|_| Self::failure())?;
@@ -494,11 +477,13 @@ impl MirrorStore {
     //
     // Every change to the counted bytes (a partial's reservation, its rename, an
     // eviction, a sweep) happens under those same locks, in this or another
-    // process, so a listing taken here is exact. It is read without a stat: a
-    // `.blob` has the size of the object its name addresses, and a `.partial` is
-    // reserved at its final length, so a file already seen under the same name
-    // and inode keeps its size. Only the evicting path below scans the directory
-    // and the leases.
+    // process, so a listing taken here is exact. It is read without a stat:
+    // every counted file is made at its final length and never grows in place
+    // (a `.blob` has the size of the object its name addresses, a `.partial`
+    // is reserved at the full length of its download, `.sparse` and `.map` at
+    // the lengths their pages need), so a file already seen under the same
+    // name and inode keeps its size. Only the evicting path below scans the
+    // directory and the leases.
     pub(super) fn make_room(&self, incoming: u64) -> Result<bool> {
         if self.used_bytes()?.saturating_add(incoming) <= self.max_bytes {
             return Ok(true);
@@ -521,10 +506,11 @@ impl MirrorStore {
         let _host = self.host_lock().await.map_err(|_| Self::failure())?;
         Ok(self.used_bytes()?.saturating_add(size) <= self.max_bytes)
     }
-    // Apparent bytes of every `.blob` and `.partial` seen under its name. A name
-    // fixes its size (mirrored objects are immutable), so an entry is statted
-    // once; a dead partial stays counted until the eviction path or a sweep
-    // removes it, which only makes this count conservative.
+    // Apparent bytes of every counted file (`.blob`, `.partial`, `.sparse` and
+    // `.map`) seen under its name. Each is made at its final length and never
+    // grows in place, so an entry is statted once per name and inode; a dead
+    // partial stays counted until the eviction path or a sweep removes it,
+    // which only makes this count conservative.
     pub(super) fn used_bytes(&self) -> Result<u64> {
         #[cfg(test)]
         self.room_probes.listings.fetch_add(1, Ordering::SeqCst);
