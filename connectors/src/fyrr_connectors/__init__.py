@@ -14,8 +14,9 @@ The SDK is semantically versioned (`SDK_VERSION`): its series (`SDK_SERIES`,
 the provider's own tests.
 """
 
+from typing import Any
+
 from .arrow import (
-    DOCUMENT_CHANGES_SCHEMA,
     Delete,
     Location,
     Metadata,
@@ -54,6 +55,16 @@ from .versions import (
     contract_major,
     sdk_series,
 )
+
+
+def __getattr__(name: str) -> Any:
+    # Built on first access, so that importing the SDK does not import pyarrow.
+    if name == "DOCUMENT_CHANGES_SCHEMA":
+        from .arrow import document_changes_schema
+
+        return document_changes_schema()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "CONNECTOR_CONTRACT_VERSION",

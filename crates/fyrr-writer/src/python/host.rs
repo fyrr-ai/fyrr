@@ -71,7 +71,8 @@ pub(super) const MIN_PYTHON: (u32, u32) = (3, 11);
 /// 4. run what start-up would have run: `site.main()` (virtual environments,
 ///    the user site, `.pth` files, `sitecustomize`) and `PYTHONPATH` stay
 ///    as documented, but only now, with nothing inherited left to leak;
-/// 5. import the SDK and the host, with an exit code for each import that
+/// 5. find pyarrow, which the SDK imports only for content, without importing
+///    it, then import the SDK and the host, with an exit code for each that
 ///    can fail, and serve.
 pub(super) fn entry(minimum: (u32, u32)) -> [String; 3] {
     let (major, minor) = minimum;
@@ -110,6 +111,9 @@ for name in names:
             pass
 import site
 site.main()
+import importlib.util
+if importlib.util.find_spec('pyarrow') is None:
+    sys.exit({EXIT_NO_SDK})
 try:
     import fyrr_connectors.runtime
 except ImportError:
