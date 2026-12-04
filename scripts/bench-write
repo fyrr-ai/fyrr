@@ -320,7 +320,7 @@ def concurrent(args, binary):
                 "large_write_ms": round(large_elapsed * 1000, 2),
                 "alone": summary(alone),
                 "beside_large": summary(beside) if beside else None,
-                "answered_beside_large": len(beside),
+                "sent_beside_large": len(beside),
                 "refused_beside_large": dict(refused),
                 "writer_peak_rss_mib": peak_rss_mib(writer.pid),
             }
@@ -357,9 +357,11 @@ def main():
     )
     parser.add_argument("--large-rows", type=int, default=50000, help="with --concurrent")
     parser.add_argument(
-        "--provider-delay", type=float, default=0.02, help="seconds per embedding call"
+        "--provider-delay", type=float, default=0.02, help="with --concurrent: seconds per embedding call"
     )
     args = parser.parse_args()
+    # A SIGTERM unwinds through the `finally` blocks like any other exit.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if args.concurrent:
         report = {
             "storage": args.storage,
@@ -437,8 +439,6 @@ def main():
 
     writer_log, reader_log = work / "writer.jsonl", work / "reader.jsonl"
     writer = reader = None
-    # A SIGTERM unwinds through the `finally` below like any other exit.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         keys = subprocess.run([*base, "writer", "keys"], env=env, capture_output=True, text=True)
         if keys.returncode:
