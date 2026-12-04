@@ -20,14 +20,15 @@ pub fn subject_key(config: &Config, issuer: &str, subject: &str) -> Result<Strin
     .map_err(WriterError::from)
 }
 
-/// Hashed, unambiguous directory lookups built once per snapshot.
-pub(crate) struct DirectoryResolver {
-    active: BTreeSet<String>,
+/// Hashed, unambiguous directory lookups built once per snapshot. `active`
+/// holds the keys of the snapshot's active users.
+pub(crate) struct DirectoryResolver<'a> {
+    active: &'a BTreeSet<&'a str>,
     aliases: BTreeMap<String, BTreeSet<String>>,
     links: BTreeMap<(String, String), BTreeSet<String>>,
 }
-impl DirectoryResolver {
-    pub(crate) fn new(snapshot: &DirectorySnapshot) -> Self {
+impl<'a> DirectoryResolver<'a> {
+    pub(crate) fn new(snapshot: &DirectorySnapshot, active: &'a BTreeSet<&'a str>) -> Self {
         let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for user in &snapshot.users {
             for alias in std::iter::once(&user.key).chain(&user.aliases) {
@@ -46,12 +47,7 @@ impl DirectoryResolver {
                 .insert(link.principal.clone());
         }
         Self {
-            active: snapshot
-                .users
-                .iter()
-                .filter(|u| u.active)
-                .map(|u| u.key.clone())
-                .collect(),
+            active,
             aliases,
             links,
         }
@@ -61,7 +57,7 @@ impl DirectoryResolver {
             return None;
         }
         keys.first()
-            .filter(|key| self.active.contains(*key))
+            .filter(|key| self.active.contains(key.as_str()))
             .cloned()
     }
     pub(crate) fn account(
@@ -90,39 +86,39 @@ impl DirectoryResolver {
 
 /// Expand nested memberships. Dangling/inactive members grant nothing; cycles terminate.
 pub(crate) fn expand(
-    groups: &BTreeMap<String, Vec<String>>,
-    users: &BTreeSet<String>,
+    groups: &BTreeMap<&str, &[String]>,
+    users: &BTreeSet<&str>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut work = 0usize;
-    for group in groups.keys() {
-        let mut pending = vec![group.clone()];
+    for &group in groups.keys() {
+        let mut pending = vec![group];
         let mut seen = BTreeSet::new();
         while let Some(member) = pending.pop() {
             work += 1;
             if work > 10_000_000 {
                 return Err(WriterError::MembershipExpansionLimit);
             }
-            if !seen.insert(member.clone()) {
+            if !seen.insert(member) {
                 continue;
             }
-            if users.contains(&member) {
-                out.entry(member).or_default().insert(group.clone());
-            } else if let Some(nested) = groups.get(&member) {
-                pending.extend(nested.iter().cloned());
+            if users.contains(member) {
+                out.entry(member.to_owned())
+                    .or_default()
+                    .insert(group.to_owned());
+            } else if let Some(nested) = groups.get(member) {
+                pending.extend(nested.iter().map(String::as_str));
             }
         }
     }
     Ok(out)
 }
 
-pub(crate) fn bindings(snapshot: &DirectorySnapshot) -> Vec<SubjectBinding> {
-    let users: BTreeSet<_> = snapshot
-        .users
-        .iter()
-        .filter(|u| u.active)
-        .map(|u| u.key.clone())
-        .collect();
+/// `users` holds the keys of the snapshot's active users.
+pub(crate) fn bindings(
+    snapshot: &DirectorySnapshot,
+    users: &BTreeSet<&str>,
+) -> Vec<SubjectBinding> {
     let mut subjects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for u in &snapshot.users {
         for subject in &u.subjects {
@@ -140,7 +136,7 @@ pub(crate) fn bindings(snapshot: &DirectorySnapshot) -> Vec<SubjectBinding> {
             }
             let principal = keys.into_iter().next()?;
             users
-                .contains(&principal)
+                .contains(principal.as_str())
                 .then_some(SubjectBinding { subject, principal })
         })
         .collect()
@@ -232,16 +228,9 @@ pub async fn publish_held(
         &head.policy,
     )
     .await?;
+    // Equal content returned above: `inputs` hold the new directory object, so
+    // the identity differs from the current one.
     let next = crate::membership::build(config, &inputs, &policy, &[], configured, epoch).await?;
-    if next.principals == current.principals
-        && next.tokens == current.tokens
-        && next.subjects == current.subjects
-        && next.inputs == current.inputs
-    {
-        return Ok(
-            serde_json::json!({"identity_generation": head.identity.generation, "changed": false}),
-        );
-    }
     head.identity =
         crate::prepare::put_generation(store.as_ref(), &root, "identity", generation, &next)
             .await?;
@@ -266,7 +255,11 @@ mod tests {
                 vec!["child".into(), "inactive".into(), "missing".into()],
             ),
         ]);
-        let result = expand(&groups, &BTreeSet::from(["active".into()])).unwrap();
+        let groups = groups
+            .iter()
+            .map(|(token, members): (&String, &Vec<String>)| (token.as_str(), members.as_slice()))
+            .collect();
+        let result = expand(&groups, &BTreeSet::from(["active"])).unwrap();
         assert_eq!(
             result,
             BTreeMap::from([(
@@ -308,13 +301,13 @@ mod tests {
             state: None,
         };
         assert_eq!(
-            bindings(&snapshot),
+            bindings(&snapshot, &BTreeSet::from(["active"])),
             vec![SubjectBinding {
                 subject: "unique-subject".into(),
                 principal: "active".into()
             }]
         );
         snapshot.users[0].active = false;
-        assert!(bindings(&snapshot).is_empty());
+        assert!(bindings(&snapshot, &BTreeSet::new()).is_empty());
     }
 }
