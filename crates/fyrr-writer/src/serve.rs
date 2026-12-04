@@ -222,8 +222,9 @@ pub async fn run(
     directory_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut runs = Runs::new();
     'serving: loop {
-        // Between two rounds no turn or commit holds a lease: a test moves the
-        // clock only here (`fyrr_core::clock::park`, test builds only).
+        // Between two rounds no turn or commit of this loop holds a lease (admin
+        // paths and sync workers take theirs outside it): a test moves the clock
+        // only here (`fyrr_core::clock::park`, test builds only).
         while fyrr_core::clock::park_wanted("maintenance") {
             tokio::time::sleep(crate::worker::POLL).await;
         }

@@ -115,14 +115,18 @@ mod test_clock {
         park_file("parked", name).is_some_and(|path| path.exists())
     }
 
-    /// Lets the loop `name` go on from its turn boundary.
+    /// Lets the loop `name` go on from its turn boundary, and forgets that it
+    /// was parked, so that a later [`parked`] sees only a new park.
     #[cfg(feature = "test-clock")]
     pub fn resume(name: &str) -> io::Result<()> {
-        let path = park_file("park", name).ok_or_else(|| io::Error::other("no test clock"))?;
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+        for what in ["park", "parked"] {
+            let path = park_file(what, name).ok_or_else(|| io::Error::other("no test clock"))?;
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
         }
+        Ok(())
     }
 
     /// The loop's side of [`park`]: while asked, it says it is parked.

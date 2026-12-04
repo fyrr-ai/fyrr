@@ -326,22 +326,35 @@ pub fn provider_fixture(sentinels: &mut Sentinels) -> String {
     .to_string()
 }
 
-/// Parks the background loop `name` of this fixture's processes at its next
-/// turn boundary, and waits until one has: the test may move the clock then,
-/// with no turn under way. [`resume`] lets it go on.
-pub async fn park(name: &str) {
+/// Asks the background loop `name` of this fixture's processes to park at its
+/// next turn boundary, where the test may move the clock with no turn under
+/// way. Dropping the guard lets the loop go on, also when the test panics: the
+/// cases of a batch share the clock's directory.
+pub fn park(name: &str) -> Parked {
     fyrr_core::clock::park(name).unwrap();
-    let began = std::time::Instant::now();
-    while !fyrr_core::clock::parked(name) {
-        assert!(
-            began.elapsed() < std::time::Duration::from_secs(120),
-            "the loop {name} did not park"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    Parked(name.to_owned())
+}
+
+/// A park that [`park`] asked for; dropping it resumes the loop.
+pub struct Parked(String);
+
+impl Parked {
+    /// Waits until the loop waits at its turn boundary.
+    pub async fn reached(&self) {
+        let began = std::time::Instant::now();
+        while !fyrr_core::clock::parked(&self.0) {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(120),
+                "the loop {} did not park",
+                self.0
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }
 
-/// Lets the loop `name` go on from where [`park`] held it.
-pub fn resume(name: &str) {
-    fyrr_core::clock::resume(name).unwrap();
+impl Drop for Parked {
+    fn drop(&mut self) {
+        let _ = fyrr_core::clock::resume(&self.0);
+    }
 }

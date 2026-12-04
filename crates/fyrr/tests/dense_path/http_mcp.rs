@@ -1279,15 +1279,15 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     *issuer.state.lock().unwrap() = (503, issuer.jwks.clone());
     let good = issuer.token("subject-0", json!({}), json!({}));
     let before = issuer.requests.load(Ordering::SeqCst);
-    fyrr_core::clock::park("jwks").unwrap();
+    let parked = crate::common::park("jwks");
     let refresh = reader.rpc(&unknown, 900, "tools/list", json!({}));
     let current = async {
-        crate::common::park("jwks").await;
+        parked.reached().await;
         let answer =
             tokio::time::timeout(WATCHDOG, reader.rpc(&good, 901, "tools/list", json!({})));
         assert_eq!(answer.await.expect("blocked by the refresh").status(), 200);
         advance(JWKS_VALIDITY);
-        crate::common::resume("jwks");
+        drop(parked);
     };
     let (miss, ()) = tokio::join!(refresh, current);
     // The initiating request outlives the trust validity.
