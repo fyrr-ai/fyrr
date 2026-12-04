@@ -44,7 +44,6 @@ const CONTROL_ATTEMPT_WINDOW: Duration = Duration::from_secs(1);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(301);
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(302);
 /// The caller went away before its answer; no standard status says so.
 const CLIENT_CLOSED_REQUEST: StatusCode = match StatusCode::from_u16(499) {
     Ok(status) => status,
@@ -1431,38 +1430,20 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
     let router = router
         .layer(middleware::from_fn_with_state(state.clone(), boundary))
         .with_state(state);
-    let sockets = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let drain = tokio_util::sync::CancellationToken::new();
-    let mut connections = tokio::task::JoinSet::new();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| TransportUnavailable)?;
-    loop {
-        let accepted = tokio::select! {
-            biased;
-            _=terminate.recv()=>{drain.cancel();break;},
-            Some(_)=connections.join_next(), if !connections.is_empty()=>continue,
-            accepted = listener.accept() => accepted,
-        };
-        let (socket, _) = accepted.map_err(|_| TransportUnavailable)?;
-        let Ok(permit) = sockets.clone().try_acquire_owned() else {
-            drop(socket);
-            continue;
-        };
-        connections.spawn(serve_connection(
-            socket,
-            router.clone(),
-            drain.clone(),
-            permit,
-        ));
-    }
-    drop(listener);
-    if let Some(metrics) = metrics {
-        metrics.abort();
-    }
-    let finish = async { while connections.join_next().await.is_some() {} };
-    if tokio::time::timeout(DRAIN_TIMEOUT, finish).await.is_err() {
-        connections.abort_all();
-    }
+    // SIGTERM stops the listener and the metrics, and the connections in
+    // flight drain.
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stopping = stop.clone();
+    tokio::spawn(async move {
+        terminate.recv().await;
+        stopping.cancel();
+        if let Some(metrics) = metrics {
+            metrics.abort();
+        }
+    });
+    crate::listener::serve(listener, router, crate::listener::Connections::Reader, stop).await;
     Ok(())
 }
 
