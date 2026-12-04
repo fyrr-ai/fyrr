@@ -510,6 +510,82 @@ async fn incremental_a_members_read_follows_a_removal_that_waits_on_storage() {
     settled(&commit, &[]);
 }
 
+/// A members read of a connector SDK of a newer minor is published as earlier
+/// releases published it: its part is stored as it came, and the published
+/// input is that part. The reads after it, of one part and of several, compare
+/// with it and publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_members_of_a_newer_minor_connector_are_published_on_storage() {
+    let (worker, commit, root) = published();
+    let ahead = |mut value: Value| {
+        value["contract_minor_ahead"] = json!(true);
+        value
+    };
+    let whole = |epoch: u64| {
+        ahead(json!({"epoch":epoch,"members":[{"last":true,
+            "users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}],
+            "groups":[{"id":"group","members":["usr:u"]}]}]}))
+    };
+    input(&root, whole(2));
+    read_ok(&worker);
+    publish(&commit);
+    settled(&commit, &[]);
+    assert!(reads(&worker));
+    let part = parts(&worker).await.pop().unwrap();
+    let fyrr_core::envelope::EnvelopePayload::Members(part) = part.payload else {
+        panic!("a members part")
+    };
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap()
+        .unwrap();
+    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
+        fyrr_reader::storage::artifact(
+            &loaded.config,
+            store.as_ref(),
+            &ns,
+            &head.incarnation,
+            &head.identity,
+        )
+        .await
+        .unwrap();
+    let served = identity
+        .inputs
+        .iter()
+        .flatten()
+        .find(|i| i.id == "incremental")
+        .unwrap();
+    assert_eq!(
+        (&served.object, &served.digest),
+        (&part.snapshot_object, &part.snapshot_digest)
+    );
+    let stored: fyrr_core::connector::ConnectorBatch = fyrr_writer::secrets::read(
+        &loaded.config,
+        store.as_ref(),
+        &object_store::path::Path::from(format!("{ns}/{}", served.object)),
+        fyrr_writer::secrets::SEAL_MAX,
+    )
+    .await
+    .unwrap();
+    let mut sdk = fyrr_core::connector::CONNECTOR_CONTRACT_VERSION;
+    sdk.minor += 1;
+    assert_eq!(stored.schema_version, sdk);
+    // A read of one part compares with the published one; one of several parts
+    // is assembled from them.
+    input(&root, whole(3));
+    read_ok(&worker);
+    publish(&commit);
+    settled(&commit, &[]);
+    input(&root, ahead(snapshot(4, false)));
+    read_ok(&worker);
+    publish(&commit);
+    settled(&commit, &[]);
+    assert!(!reads(&worker));
+}
+
 /// A copy has no members chain: the first read there is whole and is published,
 /// and one that dies before it holds nothing, whatever became of the cursor that
 /// was copied. A cursor lost in the copy holds its source until a read there has

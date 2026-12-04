@@ -36,7 +36,7 @@ pub(crate) async fn current(
         &input.object,
         &input.digest,
         crate::membership::Stored::Sealed(crate::secrets::DIRECTORY_READ_MAX),
-        |snapshot: &DirectorySnapshot| snapshot.schema_version,
+        |snapshot: &DirectorySnapshot| Some(snapshot.schema_version),
         WriterError::DirectorySnapshotInvalid,
     )
     .await?;

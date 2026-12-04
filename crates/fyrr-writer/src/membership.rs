@@ -32,11 +32,13 @@ pub(crate) enum Stored {
     Contract,
 }
 
-/// The stored identity input at `object`. One of a newer minor is refused
-/// first, as `newer_release_required`: a newer release stored it (a writer
-/// stores a connector's batch as the version it read, `prepare::sealed_members`),
-/// and the digest is of fields this build may not know. Then its digest must
-/// be `digest`, or it is `invalid`.
+/// The stored identity input at `object`. One that a writer wrote, of a newer
+/// minor, is refused first, as `newer_release_required`: a newer release wrote
+/// it, and the digest is of fields this build may not know. `version` gives the
+/// version of such an input, and none for a connector's batch: the connector
+/// SDK, not a writer, chose its version, and it is read as it parses, with the
+/// fields this build does not know dropped. Then its digest must be `digest`,
+/// or it is `invalid`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_stored<T: fyrr_core::Contract>(
     config: &Config,
@@ -45,7 +47,7 @@ pub(crate) async fn read_stored<T: fyrr_core::Contract>(
     object: &str,
     digest: &str,
     stored: Stored,
-    version: impl Fn(&T) -> fyrr_core::SchemaVersion,
+    version: impl Fn(&T) -> Option<fyrr_core::SchemaVersion>,
     invalid: WriterError,
 ) -> Result<T> {
     let path = Path::from(format!("{root}/{object}"));
@@ -53,7 +55,9 @@ pub(crate) async fn read_stored<T: fyrr_core::Contract>(
         Stored::Sealed(max) => crate::secrets::read(config, store, &path, max).await?,
         Stored::Contract => fyrr_reader::storage::read_contract(store, &path).await?,
     };
-    rewritten::<T>(version(&value))?;
+    if let Some(version) = version(&value) {
+        rewritten::<T>(version)?;
+    }
     if digest_json(&value, Json::Contract) != digest {
         return Err(invalid);
     }
@@ -284,7 +288,7 @@ async fn member_input(
             &p.snapshot_object,
             &p.snapshot_digest,
             Stored::Sealed(crate::secrets::SEAL_MAX),
-            |batch: &ConnectorBatch| batch.schema_version,
+            |_: &ConnectorBatch| None,
             WriterError::MembershipSnapshotInvalid,
         )
         .await?;
@@ -339,7 +343,7 @@ async fn permission_input(
             &old.object,
             &old.digest,
             Stored::Contract,
-            |envelope: &PreparedEnvelope| envelope.schema_version,
+            |envelope: &PreparedEnvelope| Some(envelope.schema_version),
             WriterError::PermissionSnapshotInvalid,
         )
         .await?;
@@ -391,7 +395,7 @@ async fn read_directory(
             &input.object,
             &input.digest,
             Stored::Sealed(crate::secrets::DIRECTORY_READ_MAX),
-            |snapshot: &fyrr_core::directory::DirectorySnapshot| snapshot.schema_version,
+            |snapshot: &fyrr_core::directory::DirectorySnapshot| Some(snapshot.schema_version),
             WriterError::DirectorySnapshotInvalid,
         )
         .await?;
@@ -490,7 +494,7 @@ async fn source_grants(
         &input.object,
         &input.digest,
         Stored::Sealed(crate::secrets::SEAL_MAX),
-        |batch: &ConnectorBatch| batch.schema_version,
+        |_: &ConnectorBatch| None,
         WriterError::MembershipSnapshotInvalid,
     )
     .await?;
@@ -606,7 +610,7 @@ async fn container_grants(
             &input.object,
             &input.digest,
             Stored::Contract,
-            |envelope: &PreparedEnvelope| envelope.schema_version,
+            |envelope: &PreparedEnvelope| Some(envelope.schema_version),
             WriterError::PermissionSnapshotInvalid,
         )
         .await?;
@@ -700,7 +704,7 @@ pub(crate) async fn published_members_equal(
         &input.object,
         &input.digest,
         Stored::Sealed(crate::secrets::SEAL_MAX),
-        |batch: &ConnectorBatch| batch.schema_version,
+        |_: &ConnectorBatch| None,
         WriterError::MembershipSnapshotInvalid,
     )
     .await?;
@@ -772,7 +776,7 @@ pub(crate) async fn published_container_grants(
         &input.object,
         &input.digest,
         Stored::Contract,
-        |envelope: &PreparedEnvelope| envelope.schema_version,
+        |envelope: &PreparedEnvelope| Some(envelope.schema_version),
         WriterError::PermissionSnapshotInvalid,
     )
     .await?;
@@ -793,7 +797,6 @@ pub(crate) async fn published_container_grants(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fyrr_core::Contract;
 
     /// The set comparison with every principal that container grants made
     /// before the index: the reference for `Holders`.
@@ -902,22 +905,17 @@ mod tests {
         value
     }
 
-    /// Each stored identity input a newer minor wrote, at each of the eight
-    /// places that read one, answers `newer_release_required`: the digest is
-    /// not compared first, as it covers fields this build may not know.
+    /// Each stored identity input that a writer of a newer minor wrote, at each
+    /// of the five places that read one, answers `newer_release_required`: the
+    /// digest is not compared first, as it covers fields this build may not know.
     #[tokio::test]
-    async fn an_input_of_a_newer_minor_is_refused_where_any_is_read() {
+    async fn an_input_a_writer_of_a_newer_minor_wrote_is_refused_where_any_is_read() {
         let config = keyed_config("newer-inputs");
         let config = &config;
         let (store, root) = namespace_store(config).unwrap();
         let (store, root) = (store.as_ref(), &root);
         let refused = Some(WriterError::NewerReleaseRequired);
 
-        let mut batch: ConnectorBatch = newer(
-            include_bytes!("../../../fixtures/contracts/connector-batch/principal-snapshot.json"),
-            |b: &mut ConnectorBatch| b.schema_version.minor += 1,
-        );
-        batch.source_id = "slack-acme".into();
         let mut directory: fyrr_core::directory::DirectorySnapshot = newer(
             include_bytes!("../../../fixtures/contracts/directory-snapshot/snapshot.json"),
             |d: &mut fyrr_core::directory::DirectorySnapshot| d.schema_version.minor += 1,
@@ -929,9 +927,6 @@ mod tests {
         );
         let path = |object: &str| Path::from(format!("{root}/{object}"));
         let max = crate::secrets::SEAL_MAX;
-        crate::secrets::put(config, store, &path("members/newer.json"), &batch, max)
-            .await
-            .unwrap();
         crate::secrets::put(
             config,
             store,
@@ -951,12 +946,6 @@ mod tests {
             digest,
             read_at: envelope.created_at,
         };
-        let members = input(
-            IdentityInputKind::Source,
-            "slack-acme",
-            "members/newer.json",
-            digest_json(&batch, Json::Contract),
-        );
         let directory_input = input(
             IdentityInputKind::Directory,
             "scim",
@@ -970,35 +959,7 @@ mod tests {
             grants.digest.clone(),
         );
 
-        // 1. A part of a principal snapshot in several parts.
-        let first: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
-            "../../../fixtures/contracts/prepared-envelope/members.json"
-        ))
-        .unwrap();
-        let mut first = first;
-        let EnvelopePayload::Members(part) = &mut first.payload else {
-            unreachable!()
-        };
-        part.snapshot_object = members.object.clone();
-        part.snapshot_digest = members.digest.clone();
-        part.last = false;
-        let mut last = first.clone();
-        last.envelope_id = format!("{}-last", first.envelope_id);
-        last.previous = Some(first.envelope_id.clone());
-        let EnvelopePayload::Members(payload) = &mut last.payload else {
-            unreachable!()
-        };
-        payload.part = 1;
-        payload.last = true;
-        let payload = payload.clone();
-        let group = [first, last.clone()];
-        assert_eq!(
-            member_input(config, store, root, &group, &last, &payload, &[], 1)
-                .await
-                .err(),
-            refused
-        );
-        // 2. The container grants a new grant read merges with.
+        // The container grants a new grant read merges with.
         let EnvelopePayload::Permissions(current) = &envelope.payload else {
             unreachable!()
         };
@@ -1018,7 +979,7 @@ mod tests {
             .err(),
             refused
         );
-        // 3. The directory snapshot.
+        // The directory snapshot.
         let mut identity = fixture_identity();
         let hashing = identity.hashing.clone();
         assert_eq!(
@@ -1033,23 +994,8 @@ mod tests {
             .err(),
             refused
         );
-        // 4. A source's principal snapshot.
-        let (mut grants_of, mut memberships) = (BTreeMap::new(), BTreeMap::new());
-        assert_eq!(
-            source_grants(
-                config,
-                store,
-                root,
-                &members,
-                None,
-                &mut grants_of,
-                &mut memberships
-            )
-            .await
-            .err(),
-            refused
-        );
-        // 5. Container grants.
+        let mut grants_of = BTreeMap::new();
+        // Container grants.
         assert_eq!(
             container_grants(
                 config,
@@ -1062,15 +1008,9 @@ mod tests {
             .err(),
             refused
         );
-        // 6, 7 and 8 read the inputs of the published identity.
-        identity.inputs = Some(vec![members, directory_input, permissions]);
+        // The published container grants and directory snapshot.
+        identity.inputs = Some(vec![directory_input, permissions]);
         let head = published(config, identity).await;
-        assert_eq!(
-            published_members_equal(config, "slack-acme", &[])
-                .await
-                .err(),
-            refused
-        );
         assert_eq!(
             published_container_grants(config, &envelope.source_id)
                 .await
@@ -1114,63 +1054,90 @@ mod tests {
         .unwrap()
     }
 
-    /// A members batch of a connector of a newer minor is sealed as the version
-    /// this build read, and read back as an identity input; sealed as it came,
-    /// it would be refused as one a newer release stored.
+    /// A members part that a connector of a newer minor wrote is stored as it
+    /// came, as earlier releases stored it, and read at each of the three places
+    /// that read one: the connector SDK chose its version, not a writer.
     #[tokio::test]
-    async fn a_members_batch_of_a_newer_minor_connector_is_read() {
+    async fn a_members_part_of_a_newer_minor_connector_is_read_where_any_is_read() {
         let config = keyed_config("newer-connector");
         let config = &config;
         let (store, root) = namespace_store(config).unwrap();
         let (store, root) = (store.as_ref(), &root);
-        let mut batch: ConnectorBatch = fyrr_core::parse_contract(include_bytes!(
-            "../../../fixtures/contracts/connector-batch/principal-snapshot.json"
+        let batch: ConnectorBatch = newer(
+            include_bytes!("../../../fixtures/contracts/connector-batch/principal-snapshot.json"),
+            |b: &mut ConnectorBatch| {
+                b.schema_version.minor += 1;
+                // Without an e-mail, no user needs a hashing key.
+                let BatchBody::PrincipalSnapshot(part) = &mut b.body else {
+                    unreachable!()
+                };
+                for user in &mut part.users {
+                    user.email = None;
+                }
+            },
+        );
+        let object = "members/newer.json";
+        crate::secrets::put(
+            config,
+            store,
+            &Path::from(format!("{root}/{object}")),
+            &batch,
+            crate::secrets::SEAL_MAX,
+        )
+        .await
+        .unwrap();
+        let members = IdentityInput {
+            kind: IdentityInputKind::Source,
+            id: batch.source_id.clone(),
+            object: object.into(),
+            digest: digest_json(&batch, Json::Contract),
+            read_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        // A part of a principal snapshot in several parts.
+        let mut first: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/prepared-envelope/members.json"
         ))
         .unwrap();
-        batch.schema_version.minor += 1;
-        // Without an e-mail, no user needs a hashing key.
-        let BatchBody::PrincipalSnapshot(part) = &mut batch.body else {
+        first.source_id.clone_from(&batch.source_id);
+        let EnvelopePayload::Members(part) = &mut first.payload else {
             unreachable!()
         };
-        for user in &mut part.users {
-            user.email = None;
-        }
-        let read = async |object: &str, value: &ConnectorBatch| {
-            crate::secrets::put(
-                config,
-                store,
-                &Path::from(format!("{root}/{object}")),
-                value,
-                crate::secrets::SEAL_MAX,
-            )
+        part.snapshot_object = members.object.clone();
+        part.snapshot_digest = members.digest.clone();
+        part.last = false;
+        let mut last = first.clone();
+        last.envelope_id = format!("{}-last", first.envelope_id);
+        last.previous = Some(first.envelope_id.clone());
+        let EnvelopePayload::Members(payload) = &mut last.payload else {
+            unreachable!()
+        };
+        payload.part = 1;
+        payload.last = true;
+        let payload = payload.clone();
+        let group = [first, last.clone()];
+        member_input(config, store, root, &group, &last, &payload, &[], 1)
             .await
             .unwrap();
-            let input = IdentityInput {
-                kind: IdentityInputKind::Source,
-                id: value.source_id.clone(),
-                object: object.into(),
-                digest: digest_json(value, Json::Contract),
-                read_at: fyrr_core::clock::now(),
-            };
-            let (mut grants, mut memberships) = (BTreeMap::new(), BTreeMap::new());
-            source_grants(
-                config,
-                store,
-                root,
-                &input,
-                None,
-                &mut grants,
-                &mut memberships,
-            )
+        // A source's principal snapshot.
+        let (mut grants, mut memberships) = (BTreeMap::new(), BTreeMap::new());
+        source_grants(
+            config,
+            store,
+            root,
+            &members,
+            None,
+            &mut grants,
+            &mut memberships,
+        )
+        .await
+        .unwrap();
+        // The published principal snapshot.
+        let mut identity = fixture_identity();
+        identity.inputs = Some(vec![members]);
+        published(config, identity).await;
+        published_members_equal(config, &batch.source_id, &[])
             .await
-        };
-        let sealed = crate::prepare::sealed_members(&batch);
-        assert_eq!(sealed.schema_version, ConnectorBatch::VERSION);
-        read("members/sealed.json", &sealed).await.unwrap();
-        assert_eq!(
-            read("members/as-it-came.json", &batch).await.err(),
-            Some(WriterError::NewerReleaseRequired)
-        );
+            .unwrap();
     }
 
     /// An input whose object is not the one its digest names is refused where

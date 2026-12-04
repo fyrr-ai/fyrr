@@ -1141,16 +1141,6 @@ fn permission_envelope(
     )
 }
 
-/// A members part as it is sealed: of the version this build read, whatever
-/// minor the connector wrote. What it parsed holds only the fields this build
-/// knows, as the directory file does (`directory_pull`), so an identity input
-/// of a newer minor is one a newer release stored.
-pub(crate) fn sealed_members(batch: &ConnectorBatch) -> ConnectorBatch {
-    let mut sealed = batch.clone();
-    sealed.schema_version = sealed.schema_version.min(ConnectorBatch::VERSION);
-    sealed
-}
-
 /// A members part or a listing part, as one envelope that moves the cursor,
 /// unless it ends a read. The cursor write after a listing part confirms it;
 /// no part of a members read is confirmed before the write that completes it.
@@ -1167,7 +1157,6 @@ pub async fn non_content(
     let payload = match &batch.body {
         BatchBody::PrincipalSnapshot(part) => {
             let (store, root) = namespace_store(config)?;
-            let batch = &sealed_members(batch);
             let bytes = write_contract(batch);
             let hash = digest(&bytes);
             // The lease generation is the cursor's own, so the source is in the key.
