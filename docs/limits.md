@@ -107,3 +107,5 @@ These are not constants of `limits.rs`:
   write request (record text, settings) are in
   [Write documents](http-api.md#write-documents). No script checks these two
   against the code yet.
+
+<!-- TEMP probe for #822: a Markdown-only change; this PR is closed unmerged. -->
