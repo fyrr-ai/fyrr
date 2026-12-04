@@ -621,7 +621,7 @@ fn unchanged_key(
     let read = serde_json::to_vec(&(identity, &config.sources, secrets))
         .map_err(|_| WriterError::ConfigurationInvalid)?;
     Ok((
-        (namespace_location(config), head.incarnation.clone()),
+        (namespace_location(config)?, head.incarnation.clone()),
         head.identity.clone(),
         head.policy.clone(),
         digest(&read),

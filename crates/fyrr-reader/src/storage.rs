@@ -557,36 +557,50 @@ type BuiltStore = Arc<(
     object_store::client::HttpClient,
 )>;
 
-fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
-    let Some(StorageBackend::S3 { bucket, prefix }) = config.storage.backend() else {
-        return Err(StorageError::StorageConfigurationInvalid);
-    };
-    let root = Path::from(prefix)
-        .join("namespaces")
-        .join(config.namespace.name.as_str());
-    let options = config
-        .storage
-        .object_store_options(&ProcessEnvironment)
-        .map_err(|_| StorageError::StorageConfigurationInvalid)?
-        .into_map();
-    // What `AmazonS3Builder::from_env` reads.
+/// The `AWS_` variables of the process, which an S3 store reads.
+fn aws_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut env: Vec<_> = std::env::vars_os()
         .filter(|(key, _)| key.to_str().is_some_and(|key| key.starts_with("AWS_")))
         .collect();
     env.sort();
-    let inputs = StoreInputs {
+    env
+}
+
+/// What the S3 store of `config` is built from, its secrets resolved from `env`
+/// and `aws` the `AWS_` variables it reads.
+fn s3_inputs(
+    config: &Config,
+    env: &dyn fyrr_core::config::Environment,
+    aws: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<StoreInputs, StorageError> {
+    let Some(StorageBackend::S3 { bucket, .. }) = config.storage.backend() else {
+        return Err(StorageError::StorageConfigurationInvalid);
+    };
+    let options = config
+        .storage
+        .object_store_options(env)
+        .map_err(|_| StorageError::StorageConfigurationInvalid)?
+        .into_map();
+    Ok(StoreInputs {
         bucket: bucket.to_owned(),
         options,
-        env,
-    };
-    let hold = HOLDING.get().is_some_and(|holding| {
-        tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
-    });
-    if hold && let Some(held) = held_store(&inputs)? {
-        return Ok((held, root));
+        env: aws,
+    })
+}
+
+/// The builder of the S3 store of `inputs`: what `AmazonS3Builder::from_env`
+/// reads, then the bucket and the configured options. The store and the key of
+/// what this process keeps of it both come from it.
+fn s3_builder(inputs: &StoreInputs) -> Result<AmazonS3Builder, StorageError> {
+    let mut builder = AmazonS3Builder::new();
+    for (key, value) in &inputs.env {
+        if let (Some(key), Some(value)) = (key.to_str(), value.to_str())
+            && let Ok(key) = key.to_ascii_lowercase().parse()
+        {
+            builder = builder.with_config(key, value);
+        }
     }
-    let started = store_clock();
-    let mut builder = AmazonS3Builder::from_env().with_bucket_name(&inputs.bucket);
+    builder = builder.with_bucket_name(&inputs.bucket);
     for (key, value) in &inputs.options {
         builder = builder.with_config(
             key.parse()
@@ -594,6 +608,25 @@ fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
             value,
         );
     }
+    Ok(builder)
+}
+
+fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
+    let Some(StorageBackend::S3 { prefix, .. }) = config.storage.backend() else {
+        return Err(StorageError::StorageConfigurationInvalid);
+    };
+    let root = Path::from(prefix)
+        .join("namespaces")
+        .join(config.namespace.name.as_str());
+    let inputs = s3_inputs(config, &ProcessEnvironment, aws_environment())?;
+    let hold = HOLDING.get().is_some_and(|holding| {
+        tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
+    });
+    if hold && let Some(held) = held_store(&inputs)? {
+        return Ok((held, root));
+    }
+    let started = store_clock();
+    let builder = s3_builder(&inputs)?;
     let instance_disabled = std::env::var("AWS_EC2_METADATA_DISABLED")
         .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
         && uses_instance_credentials(&builder);
@@ -1013,20 +1046,56 @@ pub(crate) async fn read_through(
     Ok(dataset.with_object_store(store, Some(params)))
 }
 
-/// Where the objects of `config`'s namespace are: all that selects them in
-/// storage (the URI with its scheme, bucket or path and prefix, the endpoint,
-/// the region and the request style) and the namespace. What a process keeps
-/// of a namespace is keyed by it, never by how a store names itself.
-pub fn namespace_location(config: &Config) -> String {
-    let storage = &config.storage;
-    serde_json::json!([
-        storage.uri,
-        storage.endpoint,
-        storage.region,
-        storage.virtual_hosted_style,
-        config.namespace.name
-    ])
-    .to_string()
+/// Where the objects of `config`'s namespace are, as its store client resolves
+/// them, and the namespace. What a process keeps of a namespace is keyed by it,
+/// never by how a store names itself.
+pub fn namespace_location(config: &Config) -> Result<String, StorageError> {
+    location_in(config, &ProcessEnvironment, aws_environment())
+}
+
+/// [`namespace_location`] with secrets from `env` and `aws` the `AWS_`
+/// variables. For S3: the bucket and prefix, the endpoints, region and request
+/// style the builder of the store ends with, after the environment, and a
+/// digest of the account it signs as (its access key ID, or else where its
+/// credentials come from). For local storage: the root directory.
+fn location_in(
+    config: &Config,
+    env: &dyn fyrr_core::config::Environment,
+    aws: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<String, StorageError> {
+    use AmazonS3ConfigKey as Key;
+    let target = match config.storage.backend() {
+        Some(StorageBackend::Local { root }) => serde_json::json!(["local", root]),
+        Some(StorageBackend::S3 { prefix, .. }) => {
+            let builder = s3_builder(&s3_inputs(config, env, aws)?)?;
+            let value = |key| builder.get_config_value(&key);
+            let account = match value(Key::AccessKeyId) {
+                Some(id) => serde_json::json!(["key", id]),
+                None => serde_json::json!([
+                    "source",
+                    value(Key::RoleArn),
+                    value(Key::WebIdentityTokenFile),
+                    value(Key::ContainerCredentialsRelativeUri),
+                    value(Key::ContainerCredentialsFullUri),
+                    value(Key::MetadataEndpoint),
+                    value(Key::SkipSignature)
+                ]),
+            };
+            serde_json::json!([
+                "s3",
+                value(Key::Bucket),
+                prefix,
+                value(Key::Endpoint),
+                value(Key::S3Endpoint),
+                value(Key::Region),
+                value(Key::VirtualHostedStyleRequest),
+                value(Key::S3Express),
+                digest(account.to_string().as_bytes())
+            ])
+        }
+        None => return Err(StorageError::StorageConfigurationInvalid),
+    };
+    Ok(serde_json::json!([target, config.namespace.name]).to_string())
 }
 
 /// The artifact `pointer` names, read and checked against its digest once: a
@@ -1043,7 +1112,7 @@ pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     incarnation: &str,
     pointer: &GenerationPointer,
 ) -> Result<Arc<T>, StorageError> {
-    let key = ArtifactKey::of::<T>(config, root, incarnation, pointer);
+    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, incarnation, pointer);
     if let Some(held) = held_artifact(&key)?
         && let Ok(held) = held.downcast::<T>()
     {
@@ -1061,7 +1130,7 @@ pub async fn artifact_fresh<T: fyrr_core::Contract + Send + Sync + 'static>(
     incarnation: &str,
     pointer: &GenerationPointer,
 ) -> Result<Arc<T>, StorageError> {
-    let key = ArtifactKey::of::<T>(config, root, incarnation, pointer);
+    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, incarnation, pointer);
     read_artifact(store, root, pointer, key).await
 }
 
@@ -1104,14 +1173,14 @@ struct ArtifactKey {
 }
 impl ArtifactKey {
     fn of<T: 'static>(
-        config: &Config,
+        location: String,
         root: &Path,
         incarnation: &str,
         pointer: &GenerationPointer,
     ) -> Self {
         Self {
             kind: std::any::TypeId::of::<T>(),
-            location: namespace_location(config),
+            location,
             root: root.to_string(),
             incarnation: incarnation.to_owned(),
             object: pointer.object.clone(),

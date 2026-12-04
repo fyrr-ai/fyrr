@@ -895,7 +895,7 @@ async fn served(
     head: &ServingHead,
     pointer: &ContentPointer,
 ) -> Result<(Option<Arc<ContentManifest>>, Arc<Taken>)> {
-    let namespace = (namespace_location(config), head.incarnation.clone());
+    let namespace = (namespace_location(config)?, head.incarnation.clone());
     let cache = || TAKEN.lock().map_err(|_| WriterError::RuntimeUnavailable);
     {
         let mut cache = cache()?;

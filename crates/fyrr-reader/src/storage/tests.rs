@@ -729,7 +729,8 @@ fn artifacts_are_keyed_by_the_configured_location() {
         digest: digest(b"policy"),
     };
     let key = |config: &Config| {
-        ArtifactKey::of::<PolicyArtifact>(config, &Path::from("ns"), "i", &pointer)
+        let location = location_in(config, &|_: &str| None, Vec::new()).unwrap();
+        ArtifactKey::of::<PolicyArtifact>(location, &Path::from("ns"), "i", &pointer)
     };
     // Two endpoints, one bucket.
     let s3 = |endpoint: &str| {
@@ -765,4 +766,77 @@ fn artifacts_are_keyed_by_the_configured_location() {
     // The same location is one key.
     assert!(key(&a) == key(&located("s3://bucket/prefix", Some("https://a.example"))));
     std::fs::remove_dir_all(directory).ok();
+}
+
+/// The location is what the store client resolves, after the environment: an
+/// `AWS_ENDPOINT_URL_S3` the client prefers to the configured endpoint, and the
+/// account it signs as, which on a shared endpoint can select another bucket.
+/// The account is digested, never named.
+#[test]
+fn a_location_is_the_target_and_account_the_store_client_resolves() {
+    let config = located("s3://bucket/prefix", Some("https://a.example"));
+    let at = |config: &Config, env: &dyn fyrr_core::config::Environment, aws: &[(&str, &str)]| {
+        let aws = aws
+            .iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+        location_in(config, env, aws).unwrap()
+    };
+    let none = |_: &str| None;
+    let plain = at(&config, &none, &[]);
+    assert_eq!(plain, at(&config, &none, &[]));
+    assert_ne!(
+        plain,
+        at(
+            &config,
+            &none,
+            &[("AWS_ENDPOINT_URL_S3", "https://b.example")]
+        ),
+        "the endpoint the client prefers"
+    );
+    let signed = |id: &str, secret: &str| {
+        at(
+            &config,
+            &none,
+            &[("AWS_ACCESS_KEY_ID", id), ("AWS_SECRET_ACCESS_KEY", secret)],
+        )
+    };
+    let (one, two) = (
+        signed("AKIAKEYONE", "secret-one"),
+        signed("AKIAKEYTWO", "secret-two"),
+    );
+    assert_ne!(one, two, "two accounts on one endpoint");
+    assert_ne!(one, plain);
+    // Static keys of the configuration, resolved from its environment.
+    let keyed = fyrr_core::config::parse(
+        "[namespace]\nname='held'\n[storage]\nuri='s3://bucket/prefix'\n\
+         endpoint='https://a.example'\naccess_key_id={ env = 'KEY_ID' }\n\
+         secret_access_key={ env = 'KEY_SECRET' }\n\
+         [embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
+    )
+    .unwrap()
+    .config;
+    let account = |id: &'static str| {
+        move |name: &str| {
+            Some(match name {
+                "KEY_ID" => id.to_owned(),
+                _ => "configured-secret".to_owned(),
+            })
+        }
+    };
+    let (three, four) = (
+        at(&keyed, &account("AKIAKEYTHREE"), &[]),
+        at(&keyed, &account("AKIAKEYFOUR"), &[]),
+    );
+    assert_ne!(three, four);
+    for location in [&one, &two, &three, &four] {
+        for raw in ["AKIAKEY", "secret-", "configured-secret"] {
+            assert!(!location.contains(raw), "{location}");
+        }
+    }
+    // A local store is its root directory.
+    assert_ne!(
+        at(&located("file:///srv/one", None), &none, &[]),
+        at(&located("file:///srv/two", None), &none, &[])
+    );
 }
