@@ -436,10 +436,14 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
     for (name, dimensions) in [("small", 8), ("large", 8192)] {
-        reader.config.namespace.settings.vectors.insert(
-            name.into(),
-            serde_json::from_value(json!({"dimensions": dimensions})).unwrap(),
-        );
+        Arc::make_mut(&mut reader.config)
+            .namespace
+            .settings
+            .vectors
+            .insert(
+                name.into(),
+                serde_json::from_value(json!({"dimensions": dimensions})).unwrap(),
+            );
     }
     let mut claims = Vec::new();
     for attributes in [

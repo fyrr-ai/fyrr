@@ -917,13 +917,17 @@ fn hash_in_domain(
 /// not the one of `hash_principal(config, "key", …)` (directory users, the
 /// stdio subject, OIDC subjects), so no value of those can produce it.
 pub fn api_key_subject(config: &Config, secret: &str) -> Result<String, StorageError> {
-    hash_in_domain(
-        config,
-        &config.namespace.name,
-        "key",
-        "api-key-secret",
-        secret,
-    )
+    api_key_subject_in(config, &config.namespace.name, secret)
+}
+
+/// [`api_key_subject`] in the namespace `namespace`, which need not be the
+/// one `config` names.
+pub(crate) fn api_key_subject_in(
+    config: &Config,
+    namespace: &str,
+    secret: &str,
+) -> Result<String, StorageError> {
+    hash_in_domain(config, namespace, "key", "api-key-secret", secret)
 }
 
 /// The hash of an API-key secret that names no namespace: the same in every

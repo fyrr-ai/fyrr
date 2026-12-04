@@ -402,7 +402,7 @@ fn served_memory(reader: &PreparedReader) -> (Arc<PreparationReservation>, Memor
 /// this fixture's 1,024-dimension index outgrow its files by their per-thread
 /// buffers, so its own claim returns nothing (#336).
 fn with_returning_claim(reader: &mut PreparedReader) {
-    let mut manifest = reader.manifest.clone();
+    let mut manifest = reader.manifest.as_ref().clone();
     let uuid = manifest
         .indexes
         .iter()
@@ -758,7 +758,7 @@ async fn authorization_cache_budget_on_storage() {
     let hooks = reader.test_hooks.clone();
     hooks.cache_warming.enabled.store(true, Ordering::SeqCst);
     let mut head = reader.head.clone();
-    let mut manifest = reader.manifest.clone();
+    let mut manifest = reader.manifest.as_ref().clone();
     let old_publication = manifest.publication_id.clone();
     let mut subjects = cache_subjects(&config, &head.identity);
     let args: SearchInput = serde_json::from_value(serde_json::json!({
