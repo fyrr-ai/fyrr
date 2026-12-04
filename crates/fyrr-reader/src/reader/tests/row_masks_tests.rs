@@ -406,7 +406,9 @@ fn row_mask_steps_fail_closed_as_main() {
 /// A local measurement for #750, not a check: the share of the row-by-row
 /// insert and probe in a mask of 3,000,000 rows, as `bench-scale` lays them
 /// out (60 fragments of 50,000; a grant of every row, every 10th, every 100th),
-/// against a build from sorted runs. Run by hand: `cargo test -p fyrr-reader
+/// against a build from sorted runs, and the lookup of the source of each row
+/// when a source is retired (a namespace written through the API has none, so
+/// `bench-scale` cannot measure it). Run by hand: `cargo test -p fyrr-reader
 /// --lib row_mask_steps_microbench -- --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement, run by hand"]
@@ -441,6 +443,19 @@ fn row_mask_steps_microbench() {
             }
             eligible
         });
+        // With a retired source the scan reads `source_id`: one lookup a row.
+        let retired = BTreeMap::from([("retired".to_string(), ())]);
+        let sources: Vec<StringArray> = scan
+            .iter()
+            .map(|batch| StringArray::from(vec!["api"; batch.len()]))
+            .collect();
+        let by_source = best(&mut || {
+            let mut eligible = RowAddrTreeMap::new();
+            for (batch, sources) in scan.iter().zip(&sources) {
+                row_masks::admit(&mut eligible, batch, Some(sources), &retired);
+            }
+            eligible
+        });
         let by_runs = best(&mut || RowAddrTreeMap::from_sorted_runs(scan.iter().copied()));
         let mut mask = RowAddrTreeMap::from_sorted_runs(scan.iter().copied());
         mask.optimize();
@@ -464,8 +479,9 @@ fn row_mask_steps_microbench() {
         let walk = started.elapsed();
         assert_eq!(u64::from(count.admitted), ids.len() as u64);
         eprintln!(
-            "every {every}: {} rows; admit by row {by_row:?}, from sorted runs {by_runs:?}; \
-             filter by row {checked:?}; walk count of {} rows {walk:?}",
+            "every {every}: {} rows; admit by row {by_row:?}, with a retired source \
+             {by_source:?}, from sorted runs {by_runs:?}; filter by row {checked:?}; \
+             walk count of {} rows {walk:?}",
             ids.len(),
             all.len()
         );

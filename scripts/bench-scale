@@ -51,9 +51,8 @@ same tokens, so each key's first query builds a mask and walks of its own on
 files already read. Per key: the first full-text query (the mask build), the
 first dense query (the partition walk) and `REPS` more dense queries; then
 `--filter-queries` dense and hybrid queries filtered to the even rows (an
-exact 50%: every row has `parity` "even" or "odd"); then, after `writer
-source retire bench-retired` (final for the namespace), each key's first
-full-text query again, which builds its mask with a retired source. Every
+exact 50%: every row has `parity` "even" or "odd"). A retired source is not
+measured: a namespace written through the API takes no `[[sources]]`. Every
 request records its wall time, the reader's CPU time (utime + stime of
 `/proc/<pid>/stat`) and the change of the reader's authorization metrics
 (`fyrr_reader_admission_*`, `fyrr_reader_partition_walk_*`,
@@ -115,7 +114,6 @@ K = 10
 NAMESPACE = "bench-scale"
 SUBJECTS = (("all", 1), ("p10", 10), ("p1", 100))  # name, one row in N is readable
 REPS = 5  # API keys per subject, and warm dense queries per key, of --authorization
-RETIRED = "bench-retired"  # the source --authorization retires
 LANES = ("dense", "fts", "hybrid")
 WRITER_CORES = "0-3"
 MAINTAIN_RUNS = 8
@@ -369,7 +367,6 @@ def write_config(
     memory_max_bytes,
     keys,
     step_max_duration,
-    retired_source=False,
 ):
     config = work / "fyrr.toml"
     maintenance = (
@@ -385,13 +382,6 @@ def write_config(
         for name, key, env in subject_keys()
         if env in keys["env"]
     )
-    # Declared only for `writer source retire`: a reader needs no block.
-    if retired_source:
-        subjects += (
-            "[[sources]]\nid = '%s'\ntype = 'local-files'\npermissions = 'fixed'\n"
-            "readers = ['grp:none']\n[sources.scope]\npaths = ['%s']\n"
-            % (RETIRED, work / "retired-source")
-        )
     config.write_text(
         '[namespace]\nname = "%s"\n[namespace.attributes]\nparity = "string"\n'
         '[storage]\nuri = "file://%s"\n'
@@ -439,7 +429,7 @@ class Run:
         self.metrics_address = free_address()
         self.children = []  # every process started and not yet reaped
 
-    def base(self, memory_max_bytes, retired_source=False):
+    def base(self, memory_max_bytes):
         config = write_config(
             self.work,
             self.writer_address,
@@ -448,7 +438,6 @@ class Run:
             memory_max_bytes,
             self.secrets,
             self.args.maintain_step,
-            retired_source,
         )
         return [self.binary, "--config", str(config)]
 
@@ -1105,22 +1094,6 @@ def authorization(run, memory_max_bytes, vectors, texts, out):
                     file=sys.stderr,
                     flush=True,
                 )
-        # With a retired source: each key builds its mask again.
-        if args.authorization_retire:
-            retire = subprocess.run(
-                run.base(memory_max_bytes, retired_source=True)
-                + ["writer", "source", "retire", RETIRED],
-                env=run.env,
-                capture_output=True,
-                text=True,
-            )
-            out["retire"] = {"exit_code": retire.returncode, "stdout": retire.stdout}
-            # Rewrite the configuration without the source block.
-            run.base(memory_max_bytes)
-            out["retired_fts"] = []
-            for subject, key, env_ in subject_keys():
-                sample = measured(env[env_], fts(0, consistency="strong"))
-                out["retired_fts"].append({"subject": subject, "key": key, **sample})
     finally:
         out["reader_peak_rss_mib"] = run.stop(reader)
     out["summary"] = authorization_summary(out)
@@ -1219,17 +1192,6 @@ def authorization_summary(out):
                         3,
                     ),
                 }
-        retired = [r for r in out.get("retired_fts", []) if r["subject"] == subject]
-        if retired:
-            line["retired_admission_build_ms"] = spread(
-                [1000 * metric(r, build, 'retired="1"') for r in retired]
-            )
-            line["retired_builds_seen"] = sum(
-                1
-                for r in retired
-                if metric(r, "fyrr_reader_admission_build_seconds_count", 'retired="1"')
-            )
-            line["retired_first_fts_ms"] = spread([r["ms"] for r in retired])
         summary[subject] = line
     return summary
 
@@ -1353,20 +1315,13 @@ def main():
     parser.add_argument(
         "--authorization",
         action="store_true",
-        help="measure the authorization work of #750 instead of the arms; retires "
-        "the source %s of the namespace for good" % RETIRED,
+        help="measure the authorization work of #750 instead of the arms",
     )
     parser.add_argument(
         "--filter-queries",
         type=int,
         default=100,
         help="with --authorization: filtered dense and hybrid queries per subject",
-    )
-    parser.add_argument(
-        "--no-retire",
-        dest="authorization_retire",
-        action="store_false",
-        help="with --authorization: skip the retired source (it is final)",
     )
     args = parser.parse_args()
     if args.rows % WRITE_ROWS and args.rows > WRITE_ROWS:
