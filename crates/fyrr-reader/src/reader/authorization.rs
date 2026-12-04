@@ -55,7 +55,12 @@ impl PreparedReader {
             self.settle_once().await;
             return Ok(());
         }
-        let mut admitted = 0u64;
+        let (mut admitted, mut scanned) = (0u64, 0u64);
+        let retired = if self.policy.retired_sources.is_empty() {
+            "0"
+        } else {
+            "1"
+        };
         let mut eligible = {
             let predicate = Self::predicate(
                 &self.config,
@@ -81,20 +86,18 @@ impl PreparedReader {
                 .await
                 .map_err(|_| StorageUnavailable)?;
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-                if !by_source {
-                    for id in ids(&batch)?.values() {
-                        admitted += u64::from(eligible.insert(*id));
-                    }
-                    continue;
-                }
-                let sources = strings(&batch, "source_id")?;
-                for (row, id) in ids(&batch)?.values().iter().enumerate() {
-                    let source = sources.value(row);
-                    // A retired source is denied for good.
-                    if !self.policy.retired_sources.contains_key(source) {
-                        admitted += u64::from(eligible.insert(*id));
-                    }
-                }
+                let sources = if by_source {
+                    Some(strings(&batch, "source_id")?)
+                } else {
+                    None
+                };
+                scanned += batch.num_rows() as u64;
+                admitted += row_masks::admit(
+                    &mut eligible,
+                    ids(&batch)?.values(),
+                    sources,
+                    &self.policy.retired_sources,
+                );
             }
             eligible
         };
@@ -121,6 +124,17 @@ impl PreparedReader {
                 fallback_probes: self.fallback_probes,
             },
         )?;
+        let labels = [("retired", retired)];
+        crate::metrics::observe(
+            &crate::metrics::ADMISSION_BUILD,
+            &labels,
+            build_started.elapsed(),
+        );
+        crate::metrics::add(
+            &crate::metrics::ADMISSION_ROWS,
+            &labels,
+            i64::try_from(scanned).unwrap_or(i64::MAX),
+        );
         self.settle_once().await;
         self.admission_build_us = micros(build_started.elapsed());
         Ok(())
@@ -356,11 +370,18 @@ impl PreparedReader {
         let indexes = self.indexes.clone();
         let mut maps = Vec::new();
 
+        let started = Instant::now();
         if !self.settle_roots().await? {
             return Err(PreparationBudgetExhausted);
         }
         let roots = self.vector_roots.clone();
         let roots = roots.get().ok_or(PartitionMapUnavailable)?;
+        crate::metrics::observe(
+            &crate::metrics::PARTITION_WALK,
+            &[("phase", "roots")],
+            started.elapsed(),
+        );
+        let (started, mut partitions, mut read) = (Instant::now(), 0u64, 0u64);
         for (metadata, index) in indexes
             .iter()
             .filter(|i| i.name == Layout::VECTOR_INDEX)
@@ -373,53 +394,70 @@ impl PreparedReader {
             let index = &index;
             #[cfg(test)]
             let hooks = &self.test_hooks.clone();
-            let counts: Vec<(u32, u64, bool)> = futures::stream::iter(0..index.total_partitions())
-                .map(|partition| async move {
-                    let mut stream = index
-                        .partition_reader(partition, false, &NoOpMetricsCollector)
-                        .await
-                        .map_err(|_| PartitionMapUnavailable)?;
-                    let (mut rows, mut indexed, mut foreign) = (0u32, 0u64, false);
-                    while let Some(batch) = stream
-                        .try_next()
-                        .await
-                        .map_err(|_| PartitionMapUnavailable)?
-                    {
-                        let batch_ids = ids(&batch)?;
-                        for id in batch_ids.values() {
-                            // Index membership is only a routing
-                            // hint. Row admission remains native.
-                            if metadata
-                                .fragment_bitmap
-                                .as_ref()
-                                .is_some_and(|b| b.contains((id >> 32) as u32))
-                            {
-                                indexed += 1;
-                                rows += u32::from(eligible.selected(*id));
-                            } else {
-                                foreign |= eligible.selected(*id);
-                            }
+            let covered = |fragment: u32| {
+                metadata
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|b| b.contains(fragment))
+            };
+            let counts: Vec<(row_masks::PartitionCount, u64)> =
+                futures::stream::iter(0..index.total_partitions())
+                    .map(|partition| async move {
+                        let mut stream = index
+                            .partition_reader(partition, false, &NoOpMetricsCollector)
+                            .await
+                            .map_err(|_| PartitionMapUnavailable)?;
+                        let (mut count, mut read) = (row_masks::PartitionCount::default(), 0u64);
+                        while let Some(batch) = stream
+                            .try_next()
+                            .await
+                            .map_err(|_| PartitionMapUnavailable)?
+                        {
+                            let batch_ids = ids(&batch)?;
+                            read += batch_ids.len() as u64;
+                            row_masks::count_partition(
+                                &mut count,
+                                batch_ids.values(),
+                                covered,
+                                eligible,
+                            );
                         }
-                    }
-                    // Held after the first partition, while the others are not counted.
-                    #[cfg(test)]
-                    if partition == 0 {
-                        hooks.partition_walk.wait_once().await;
-                    }
-                    Ok::<_, ReaderError>((rows, indexed, foreign))
-                })
-                .buffered(INDEX_OPEN_CONCURRENCY)
-                .try_collect()
-                .await?;
-            let admitted = counts.iter().map(|count| count.0).collect();
-            let indexed_rows = counts.iter().map(|count| count.1).sum();
+                        // Held after the first partition, while the others are not counted.
+                        #[cfg(test)]
+                        if partition == 0 {
+                            hooks.partition_walk.wait_once().await;
+                        }
+                        Ok::<_, ReaderError>((count, read))
+                    })
+                    .buffered(INDEX_OPEN_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+            partitions += counts.len() as u64;
+            read += counts.iter().map(|count| count.1).sum::<u64>();
+            let admitted = counts.iter().map(|count| count.0.admitted).collect();
+            let indexed_rows = counts.iter().map(|count| count.0.indexed).sum();
             maps.push(PartitionMap {
                 segment: metadata.uuid.to_string(),
                 admitted,
                 indexed_rows,
-                foreign: counts.iter().any(|count| count.2),
+                foreign: counts.iter().any(|count| count.0.foreign),
             });
         }
+        crate::metrics::observe(
+            &crate::metrics::PARTITION_WALK,
+            &[("phase", "partitions")],
+            started.elapsed(),
+        );
+        crate::metrics::add(
+            &crate::metrics::PARTITION_WALK_PARTITIONS,
+            &[],
+            i64::try_from(partitions).unwrap_or(i64::MAX),
+        );
+        crate::metrics::add(
+            &crate::metrics::PARTITION_WALK_ROWS,
+            &[],
+            i64::try_from(read).unwrap_or(i64::MAX),
+        );
         Ok::<_, ReaderError>(maps)
     }
 

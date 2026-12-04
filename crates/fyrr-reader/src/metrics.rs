@@ -223,6 +223,37 @@ pub(crate) static OPEN_NAMESPACES: Metric = Metric::gauge(
     "fyrr_reader_open_namespaces",
     "Namespaces the reader holds open.",
 );
+pub(crate) static ADMISSION_BUILD: Metric = Metric::histogram(
+    "fyrr_reader_admission_build_seconds",
+    "Row mask builds of a grant, by whether a source is retired (`retired`): the scan under \
+     the permission predicate and the mask, without the reservation settled after it.",
+);
+pub(crate) static ADMISSION_ROWS: Metric = Metric::counter(
+    "fyrr_reader_admission_rows_total",
+    "Rows the scans of the row mask builds returned, by whether a source is retired.",
+);
+pub(crate) static PARTITION_WALK: Metric = Metric::histogram(
+    "fyrr_reader_partition_walk_seconds",
+    "Walks of the vector index for the partition maps of a grant, by phase: `roots` opens \
+     the index, `partitions` reads every partition and counts its admitted rows.",
+);
+pub(crate) static PARTITION_WALK_PARTITIONS: Metric = Metric::counter(
+    "fyrr_reader_partition_walk_partitions_total",
+    "Partitions the walks for the partition maps read.",
+);
+pub(crate) static PARTITION_WALK_ROWS: Metric = Metric::counter(
+    "fyrr_reader_partition_walk_rows_total",
+    "Row IDs of partition files the walks for the partition maps checked.",
+);
+pub(crate) static FILTER_MASK: Metric = Metric::histogram(
+    "fyrr_reader_filter_mask_seconds",
+    "Row masks of a request, by kind: `filter` (the filter of a search), `contains` (its \
+     `contains` and phrase conditions) and `fetch` (the rows a fetch locates).",
+);
+pub(crate) static FILTER_MASK_ROWS: Metric = Metric::counter(
+    "fyrr_reader_filter_mask_rows_total",
+    "Row IDs the scans of the request row masks returned, by kind.",
+);
 pub(crate) static RECALL_SAMPLES: Metric = Metric::counter(
     "fyrr_reader_recall_samples_total",
     "Background recall samples by outcome: completed or the reason it was skipped.",

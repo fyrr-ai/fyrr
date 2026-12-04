@@ -285,15 +285,17 @@ impl PreparedReader {
                 // This is slower, but bounds the new mask without truncating
                 // raw matches before authorization or starving allowed rows.
                 self.stage(telemetry, "fetch_lookup", start, counters);
+                Self::mask_measured("fetch", start, matches as u64);
                 return Ok(self.selected_rows().clone());
             }
-            for id in ids(&batch)?.values() {
-                if self.selected_rows().selected(*id) {
-                    allowed.insert(*id);
-                }
-            }
+            crate::search::row_masks::admit_selected(
+                &mut allowed,
+                ids(&batch)?.values(),
+                self.selected_rows(),
+            );
         }
         self.stage(telemetry, "fetch_lookup", start, counters);
+        Self::mask_measured("fetch", start, matches as u64);
         Ok(RowAddrMask::from_allowed(allowed))
     }
     async fn shared_document_keys(
