@@ -872,32 +872,15 @@ mod tests {
         assert_eq!(build(&envelope, &[held], 4).await.err(), error);
     }
 
-    /// A namespace on local storage with the test keys: the harness's when it
-    /// set them, fixed ones otherwise, set once for the process.
+    /// A namespace on local storage whose encryption key is set for this
+    /// thread only.
     fn keyed_config(name: &str) -> Config {
-        use fyrr_core::config::SecretRef;
-        static KEYS: std::sync::Once = std::sync::Once::new();
-        KEYS.call_once(|| {
-            for (name, value) in [
-                ("FYRR_TEST_SECRET", "fyrr-local-test-secret".to_owned()),
-                ("FYRR_TEST_ENCRYPTION_KEY", "ab".repeat(32)),
-            ] {
-                if std::env::var_os(name).is_none() {
-                    // SAFETY: std reads and writes the environment under one
-                    // lock, and no test of this crate reads it from C.
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        std::env::set_var(name, value)
-                    };
-                }
-            }
+        crate::secrets::tests::THREAD_KEYS.with_borrow_mut(|keys| {
+            keys.insert("FYRR_THREAD_ENCRYPTION_KEY".into(), "ab".repeat(32))
         });
         let (mut config, _) = crate::lease::tests::local_config(name);
-        config.identity.hashing_key = Some(SecretRef {
-            env: "FYRR_TEST_SECRET".into(),
-        });
-        config.identity.encryption_key = Some(SecretRef {
-            env: "FYRR_TEST_ENCRYPTION_KEY".into(),
+        config.identity.encryption_key = Some(fyrr_core::config::SecretRef {
+            env: "FYRR_THREAD_ENCRYPTION_KEY".into(),
         });
         config
     }
@@ -1025,9 +1008,11 @@ mod tests {
             refused
         );
         // 3. The directory snapshot.
-        let hashing = crate::commit::configured_identity(config, 1)
-            .unwrap()
-            .hashing;
+        let mut identity: IdentityArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/identity-artifact/artifact.json"
+        ))
+        .unwrap();
+        let hashing = identity.hashing.clone();
         assert_eq!(
             read_directory(
                 config,
@@ -1070,7 +1055,7 @@ mod tests {
             refused
         );
         // 6, 7 and 8 read the inputs of the published identity.
-        let mut identity = crate::commit::configured_identity(config, 1).unwrap();
+        identity.namespace = config.namespace.name.clone();
         identity.inputs = Some(vec![members, directory_input, permissions]);
         let pointer = crate::prepare::put_generation(store, root, "identity", 1, &identity)
             .await
