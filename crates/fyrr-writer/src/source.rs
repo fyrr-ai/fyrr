@@ -66,8 +66,8 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
     } else {
         0
     };
-    let paths = commit::envelope_paths(config).await?;
-    let (read, unreadable) = commit::read_envelopes(config, &paths).await?;
+    let objects = commit::envelope_objects(config).await?;
+    let (read, unreadable) = commit::read_envelopes(config, &objects).await?;
     let envelopes = read
         .into_iter()
         .filter(|(_, envelope)| envelope.source_id == source)

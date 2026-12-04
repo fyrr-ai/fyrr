@@ -9,7 +9,9 @@ use fyrr_core::config::{Config, ProcessEnvironment};
 use fyrr_core::connector::{LastEnvelope, SyncKind};
 use fyrr_core::envelope::*;
 use fyrr_core::identity::*;
-use fyrr_core::limits::{Json, MAX_ENVELOPE_AGE, MAX_PENDING_CONTENT_ENVELOPES, json_len};
+use fyrr_core::limits::{
+    Json, MAX_ENVELOPE_AGE, MAX_ENVELOPE_BYTES, MAX_PENDING_CONTENT_ENVELOPES, json_len,
+};
 use fyrr_core::publication::*;
 use fyrr_core::write_contract;
 use fyrr_reader::embedding::{digest, identity};
@@ -84,8 +86,8 @@ async fn pending_of(
         })
         .map(|object| (object.location.clone(), object))
         .collect();
-    let paths: Vec<_> = listed.keys().cloned().collect();
-    let (read, unreadable) = read_envelopes(config, &paths).await?;
+    let objects: Vec<_> = listed.values().cloned().collect();
+    let (read, unreadable) = read_envelopes(config, &objects).await?;
     let mut result = Vec::new();
     for (path, envelope) in read {
         if envelope.namespace != config.namespace.name {
@@ -299,11 +301,8 @@ pub(crate) async fn confirmed(
         .into_iter()
         .map(|e| (e.envelope_id.clone(), e))
         .collect();
-    let (chains, links) = chains(config, &taken.chains, policy, &keys, unreadable, &listed).await?;
-    let mut kept: Vec<_> = links
-        .into_iter()
-        .filter(|link| !listed.contains_key(&link.envelope_id))
-        .collect();
+    let (chains, mut kept) =
+        chains(config, &taken.chains, policy, &keys, unreadable, &listed).await?;
     kept.extend(listed.into_values());
     let facts = Facts {
         retired: &policy.retired_sources,
@@ -315,7 +314,8 @@ pub(crate) async fn confirmed(
 
 /// Walks each chain of `keys` whose source is not retired, from the newest
 /// envelope its cursor confirmed back to its watermark: what each chain is, and
-/// its links after that, oldest first. `listed` holds envelopes the caller has
+/// those of its links after that which it read by ID, not being in `listed`, oldest
+/// first. `listed` holds envelopes the caller has
 /// read that are not taken. While these name not all of `unreadable`, the members
 /// and listing chains and those of the retired sources not yet purged are walked
 /// too. An envelope of `unreadable` is none of a whole chain's: one that no walk
@@ -424,13 +424,13 @@ pub(crate) async fn chains<L: Link>(
 /// The links of a chain after its end, as one walk finds them.
 struct Walk<L> {
     ids: BTreeSet<String>,
-    /// The links, oldest first.
+    /// The links it read by ID, which the caller did not list, oldest first.
     links: Vec<L>,
 }
 
 /// What a walk and [`classify`] read of an envelope: the whole envelope for the
 /// committer, less for a count.
-pub(crate) trait Link: Clone + From<PreparedEnvelope> {
+pub(crate) trait Link: From<PreparedEnvelope> {
     fn id(&self) -> &str;
     fn source_id(&self) -> &str;
     fn kind(&self) -> SyncKind;
@@ -513,13 +513,14 @@ async fn walk<L: Link>(
             return Ok((None, found.ids));
         }
         // The listed links were read under their ID, of this namespace's kind.
+        let mut read = None;
         let link = match listed.get(&id) {
-            Some(link) => link.clone(),
+            Some(link) => link,
             None => match stored_link(store, root, &id).await {
                 Ok(Some(envelope))
                     if envelope.namespace == config.namespace.name && envelope.kind == kind =>
                 {
-                    L::from(envelope)
+                    read.insert(L::from(envelope))
                 }
                 Ok(_) | Err(WriterError::PublicationInvalid) => return Ok((None, found.ids)),
                 Err(error) => return Err(error),
@@ -529,7 +530,7 @@ async fn walk<L: Link>(
             return Ok((None, found.ids));
         }
         next = link.previous().cloned();
-        found.links.push(link);
+        found.links.extend(read);
     }
     // The chain starts here, so it is whole unless the publication names an end.
     if end.is_some() {
@@ -635,16 +636,18 @@ pub(crate) async fn chain_log(config: &Config, source: &str, kind: SyncKind) -> 
         log.sequence = log.sequence.max(at.sequence);
         log.rejection_generation = log.rejection_generation.max(at.rejection_generation);
     }
-    let mut paths = envelope_paths(config).await?;
-    paths.retain(|path| {
-        let at = envelope_id_of(path).and_then(chain_position);
+    let mut objects = envelope_objects(config).await?;
+    objects.retain(|object| {
+        let at = envelope_id_of(&object.location).and_then(chain_position);
         at.is_some_and(|at| (at.source_id, at.kind) == (source, kind))
     });
-    paths.sort_by_key(|path| envelope_id_of(path).is_some_and(|id| taken.contains(id)));
-    for path in paths {
+    objects.sort_by_key(|object| {
+        envelope_id_of(&object.location).is_some_and(|id| taken.contains(id))
+    });
+    for object in objects {
         // One of this chain's that does not parse may be of a generation a new cursor
         // must exceed.
-        let (mut read, _) = read_envelopes(config, &[path]).await?;
+        let (mut read, _) = read_envelopes(config, std::slice::from_ref(&object)).await?;
         let (_, envelope) = read.pop().ok_or(WriterError::PublicationInvalid)?;
         log.generation = log.generation.max(envelope.lease_generation);
         log.sequence = log.sequence.max(envelope.sequence);
@@ -662,13 +665,13 @@ pub(crate) fn envelope_id_of(path: &Path) -> Option<&str> {
     path.filename()?.strip_suffix(".json")
 }
 
-pub async fn envelope_paths(config: &Config) -> Result<Vec<Path>> {
+/// The objects of the envelope log, as one listing shows them.
+pub async fn envelope_objects(config: &Config) -> Result<Vec<object_store::ObjectMeta>> {
     let (store, root) = namespace_store(config)?;
-    let paths: Vec<_> = store
+    Ok(store
         .list(Some(&root.clone().join("envelopes")))
         .try_collect()
-        .await?;
-    Ok(paths.into_iter().map(|p| p.location).collect())
+        .await?)
 }
 
 /// What the served head took of each chain, and the rejections that nothing
@@ -1616,26 +1619,58 @@ const INDEXES: &[(&str, &str, IndexType)] = &[
 /// the walk of that chain, which reads it by ID, blocks that source alone. A
 /// caller that needs every envelope fails on one that no chain can hold
 /// ([`chains`]).
+///
+/// They are read in order, a run of them at once: at most [`crate::io::CONCURRENCY`], of
+/// at most [`MAX_ENVELOPE_BYTES`] listed bytes together, but one at least. Each run is
+/// judged in order, so the first error in order is the one returned, as when they were
+/// read one by one.
 pub(crate) async fn read_envelopes(
     config: &Config,
-    paths: &[Path],
+    listed: &[object_store::ObjectMeta],
 ) -> Result<(Vec<(Path, PreparedEnvelope)>, BTreeSet<String>)> {
     let (store, _) = namespace_store(config)?;
+    let store = store.as_ref();
     let mut envelopes = Vec::new();
     let mut unreadable = BTreeSet::new();
-    for path in paths {
-        match fyrr_reader::storage::read_contract(store.as_ref(), path).await {
-            Ok(envelope) => envelopes.push((path.clone(), envelope)),
-            Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
-                crate::telemetry::envelope_unreadable(path);
-                if let Some(id) = envelope_id_of(path) {
-                    unreadable.insert(id.to_owned());
+    let mut rest = listed;
+    while !rest.is_empty() {
+        let (run, after) = rest.split_at(read_run(rest));
+        rest = after;
+        let read = futures::future::join_all(
+            run.iter()
+                .map(|object| fyrr_reader::storage::read_contract(store, &object.location)),
+        )
+        .await;
+        for (object, envelope) in run.iter().zip(read) {
+            let path = &object.location;
+            match envelope {
+                Ok(envelope) => envelopes.push((path.clone(), envelope)),
+                Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
+                    crate::telemetry::envelope_unreadable(path);
+                    if let Some(id) = envelope_id_of(path) {
+                        unreadable.insert(id.to_owned());
+                    }
                 }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
         }
     }
     Ok((envelopes, unreadable))
+}
+
+/// How many of the first of `listed` are read at once: at most
+/// [`crate::io::CONCURRENCY`], of at most [`MAX_ENVELOPE_BYTES`] listed bytes together,
+/// and one at least.
+fn read_run(listed: &[object_store::ObjectMeta]) -> usize {
+    let mut bytes = 0u64;
+    let fits = listed
+        .iter()
+        .take(crate::io::CONCURRENCY)
+        .take_while(|object| {
+            bytes = bytes.saturating_add(object.size);
+            bytes <= MAX_ENVELOPE_BYTES
+        });
+    fits.count().max(1)
 }
 
 /// The sources whose content a commit holds back, unjudged, until a read
@@ -1817,6 +1852,39 @@ mod group_tests {
             .await
             .unwrap();
         assert_eq!(group.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod read_run_tests {
+    use super::*;
+
+    /// A run is at most `CONCURRENCY` envelopes of at most `MAX_ENVELOPE_BYTES` listed
+    /// bytes together, and one at least, however large it is.
+    #[test]
+    fn a_run_is_bounded_by_count_and_listed_bytes() {
+        let listed = |sizes: &[u64]| -> Vec<object_store::ObjectMeta> {
+            (sizes.iter().enumerate())
+                .map(|(at, size)| object_store::ObjectMeta {
+                    location: Path::from(format!("envelopes/{at}.json")),
+                    last_modified: chrono::DateTime::UNIX_EPOCH,
+                    size: *size,
+                    e_tag: None,
+                    version: None,
+                })
+                .collect()
+        };
+        let max = MAX_ENVELOPE_BYTES;
+        for (sizes, run) in [
+            (vec![1; 20], crate::io::CONCURRENCY),
+            (vec![1; 3], 3),
+            (vec![max / 2, max / 2, 1], 2),
+            (vec![max, 1], 1),
+            (vec![max + 1, 1], 1),
+            (vec![1, max], 1),
+        ] {
+            assert_eq!(read_run(&listed(&sizes)), run, "{sizes:?}");
+        }
     }
 }
 
@@ -2099,6 +2167,7 @@ mod chain_tests {
         }
     }
 
+    /// The sequences of the links the walk read by ID, not being listed.
     async fn walk(
         config: &Config,
         applied: Option<&PreparedEnvelope>,
@@ -2136,12 +2205,13 @@ mod chain_tests {
     async fn a_chain_is_read_by_id_whatever_a_listing_shows_on_local_storage() {
         let (config, root) = crate::lease::tests::local_config("chain-by-id");
         let links = confirmed_chain(&config).await;
-        // The listing shows the newest envelope and not the two before it.
-        assert_eq!(walk(&config, None, &[&links[2]]).await, Some(vec![1, 2, 3]));
+        // The listing shows the newest envelope and not the two before it, which the
+        // walk reads by ID.
+        assert_eq!(walk(&config, None, &[&links[2]]).await, Some(vec![1, 2]));
         // The manifest took the first: the walk stops at it.
         assert_eq!(
             walk(&config, Some(&links[0]), &[&links[2]]).await,
-            Some(vec![2, 3])
+            Some(vec![2])
         );
         // Everything taken: nothing to do, and nothing read.
         assert_eq!(walk(&config, Some(&links[2]), &[]).await, Some(vec![]));

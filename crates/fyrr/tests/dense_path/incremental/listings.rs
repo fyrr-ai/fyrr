@@ -191,6 +191,22 @@ pub(super) type Requests = std::collections::BTreeMap<String, usize>;
 
 /// The requests of a command run at `config`, by method and kind of object.
 pub(super) fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Output) -> Requests {
+    let (requests, output) = counted_with(config, run, |_| {});
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    requests
+}
+
+/// [`counted`], calling `before` with the method and kind of each request before it
+/// is sent, and whatever the command answers.
+pub(super) fn counted_with(
+    config: &Path,
+    run: impl FnOnce(&Path) -> std::process::Output,
+    before: impl Fn(&str) + Send + Sync + 'static,
+) -> (Requests, std::process::Output) {
     let requests = Arc::new(Mutex::new(Requests::new()));
     let seen = requests.clone();
     let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
@@ -205,11 +221,9 @@ pub(super) fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Ou
                 Some((_, path)) => path.split(['/', ' ', '?', '&']).next().unwrap(),
                 None => "other",
             };
-            *seen
-                .lock()
-                .unwrap()
-                .entry(format!("{method} {kind}"))
-                .or_default() += 1;
+            let name = format!("{method} {kind}");
+            before(&name);
+            *seen.lock().unwrap().entry(name).or_default() += 1;
         }
         false
     });
@@ -219,13 +233,9 @@ pub(super) fn counted(config: &Path, run: impl FnOnce(&Path) -> std::process::Ou
         hook,
     );
     let output = run(&crate::dense_path::corrections::proxied(config, &endpoint));
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
     drop(proxy);
-    requests.lock().unwrap().clone()
+    let requests = requests.lock().unwrap().clone();
+    (requests, output)
 }
 
 pub(super) fn of(requests: &Requests, name: &str) -> usize {

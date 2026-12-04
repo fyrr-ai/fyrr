@@ -63,7 +63,6 @@ async fn source_reads(
 /// and the walk of a chain read, and no body.
 ///
 /// [`classify`]: crate::commit::classify
-#[derive(Clone)]
 struct StatusLink {
     id: String,
     source_id: String,
@@ -224,10 +223,7 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     let pending_state = |e: &StatusLink| crate::commit::classify(e, &facts) == State::Pending;
     let mut pending = unresolved.values().filter(|e| pending_state(e)).count();
     // A link the walk read by ID, which no listing showed, is pending too.
-    pending += links
-        .iter()
-        .filter(|link| !unresolved.contains_key(&link.id) && pending_state(link))
-        .count();
+    pending += links.iter().filter(|link| pending_state(link)).count();
     // A source whose chain does not reach what a publication took publishes
     // nothing of its permissions, content or listings until it is whole again.
     let blocked_sources: BTreeSet<&String> = chains
@@ -289,13 +285,13 @@ pub(crate) async fn purged_envelopes(
     if !policy.retired_sources.keys().any(|source| purged(source)) {
         return Ok(Vec::new());
     }
-    let mut paths = crate::commit::envelope_paths(config).await?;
+    let mut objects = crate::commit::envelope_objects(config).await?;
     // An ID states its source: an envelope of one that is not purged is not read.
-    paths.retain(|path| {
-        let at = crate::commit::envelope_id_of(path).and_then(chain_position);
+    objects.retain(|object| {
+        let at = crate::commit::envelope_id_of(&object.location).and_then(chain_position);
         at.is_none_or(|at| purged(at.source_id))
     });
-    let (mut read, _) = crate::commit::read_envelopes(config, &paths).await?;
+    let (mut read, _) = crate::commit::read_envelopes(config, &objects).await?;
     read.retain(|(_, envelope)| purged(&envelope.source_id));
     Ok(read)
 }
@@ -375,9 +371,9 @@ pub(crate) async fn cleanup_held(
     discard_purged(config, lease).await?;
     let head = lease.head().await?;
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let paths = crate::commit::envelope_paths(config).await?;
+    let objects = crate::commit::envelope_objects(config).await?;
     let taken = crate::commit::taken(config, &head).await?;
-    let (envelopes, unreadable) = crate::commit::read_envelopes(config, &paths).await?;
+    let (envelopes, unreadable) = crate::commit::read_envelopes(config, &objects).await?;
     let mut members = BTreeSet::new();
     let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
         fyrr_reader::storage::artifact(
