@@ -208,6 +208,10 @@ pub(crate) fn search_answer(
 }
 
 impl McpService {
+    /// Resolves once the scheduler has stopped taking requests: it failed.
+    pub(crate) async fn closed(&self) {
+        self.sender.closed().await;
+    }
     pub(crate) fn cancel(&self, subject: &str, id: &RequestId) {
         if let Ok(registry) = self.cancellations.lock()
             && let Some(token) = registry.get(&(subject.to_owned(), id.clone()))

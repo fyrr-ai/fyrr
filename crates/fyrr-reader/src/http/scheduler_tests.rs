@@ -66,6 +66,14 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
         .route("/readyz", get(readiness))
         .layer(middleware::from_fn_with_state(state.clone(), boundary))
         .with_state(state);
+    // The reader's own loop serves the same router on a second listener: the
+    // configured namespace's failed scheduler ends it with an error, as the
+    // process then ends with a nonzero code.
+    let accepting = tokio::spawn({
+        let (router, scheduler) = (router.clone(), service.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        async move { accept(listener, router, None, &scheduler).await }
+    });
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -129,6 +137,11 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
             .unwrap()
             .is_err()
     );
+    let ended = tokio::time::timeout(Duration::from_secs(30), accepting)
+        .await
+        .expect("the reader stops serving once its scheduler failed")
+        .unwrap();
+    assert_eq!(ended.err(), Some(TransportUnavailable));
     server.abort();
 }
 

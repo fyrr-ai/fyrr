@@ -454,6 +454,80 @@ async fn answered(send: impl Fn() -> reqwest::RequestBuilder) -> (u16, String) {
     answer
 }
 
+/// `/readyz` answers from the head the version checks hold: probes read no
+/// storage. While storage refuses every request it answers not-ready, at the
+/// latest once the held head is two check intervals old, and ready again after
+/// a check reads the head.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn readiness_reads_no_storage_and_follows_the_version_check() {
+    use std::sync::atomic::Ordering;
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    // An HTTP reader needs a way to authenticate callers: one API key.
+    let text = format!(
+        "{}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nreaders=['usr:budget']\n",
+        checked_every(&config, "1s")
+    );
+    std::fs::write(&config, &text).unwrap();
+    publish_kept(&config, &root);
+    with_budget_key(&config, &["writer", "keys"], &format!("fyrr_key_{:064}", 6));
+    let seen = Seen::default();
+    let outage = Arc::new(AtomicBool::new(false));
+    let hook: BoundaryHook = {
+        let (seen, outage) = (seen.hook(), outage.clone());
+        Arc::new(move |request, body, after| {
+            seen(request, body, after) || (!after && outage.load(Ordering::SeqCst))
+        })
+    };
+    let (observed, _stop, _observer) = behind(root.join("observed.toml"), &text, hook);
+    let reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let ready = || async {
+        reader
+            .client
+            .get(format!("{}/readyz", reader.base))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    // A probe read only the head: count its reads. Those of the version
+    // check, one per interval, are allowed.
+    let (mark, started) = (seen.len(), std::time::Instant::now());
+    for _ in 0..50 {
+        assert_eq!(ready().await, 200);
+    }
+    let allowed = head_reads_allowed(started.elapsed(), 0);
+    let heads = seen.since(mark).0;
+    assert!(
+        heads <= allowed,
+        "50 probes read the head {heads} times, the version checks {allowed} at most"
+    );
+
+    outage.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while ready().await == 200 {
+        // Two intervals of validity, and the check that finds it gone.
+        assert!(
+            started.elapsed() < 4 * INTERVAL + Duration::from_secs(10),
+            "still ready {:?} into the outage",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    outage.store(false, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while ready().await != 200 {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "not ready again after storage came back"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// What a reader that declares API keys adds to the budgets above: one `GET`
 /// of the published keys when it starts and one per version check, and nothing
 /// per request.

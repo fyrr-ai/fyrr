@@ -49,12 +49,10 @@ impl Admission {
             .await
             .is_ok()
     }
-    /// The head as storage holds it now, for readiness.
-    pub(super) async fn fresh_head(&self) -> Result<ServingHead, ReaderError> {
-        self.heads
-            .read_fresh(self.store.as_ref(), &self.root)
-            .await
-            .map_err(Into::into)
+    /// The head the version checks hold while it is valid; readiness reads no
+    /// storage for it.
+    pub(super) async fn held_head(&self) -> Option<ServingHead> {
+        self.heads.held(self.store.as_ref(), &self.root).await.ok()
     }
     /// The identity `pointer` names; sets `read` when it read storage for it.
     pub(super) async fn identity(

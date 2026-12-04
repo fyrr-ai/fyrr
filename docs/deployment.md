@@ -230,7 +230,9 @@ helm install fyrr deploy/helm/fyrr --values my-values.yaml
 - **Readers.** `reader.replicas` pods of the `fyrr-reader` image run
   `fyrr reader serve`. Readiness is `GET /readyz` on `reader.port`, which
   must be the port of `reader.http.listen` in the configuration (bind
-  `0.0.0.0`); each probe reads the serving head and may take 5 s. The
+  `0.0.0.0`); each probe, every 10 s, answers from the head the version check
+  holds and reads no storage. A reader whose scheduler fails exits, and the
+  kubelet restarts it; there is no liveness probe. The
   `Service` forwards that port. On `SIGTERM` a reader drains its requests for
   up to 302 s, within a grace period of 305 s
   (`reader.terminationGracePeriodSeconds`). A memory limit in
