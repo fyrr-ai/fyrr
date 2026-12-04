@@ -136,15 +136,10 @@ class Slack(Connector[Settings, Scope]):
         from the view as the run opened."""
         return sorted(stamp for each, stamp in self.view.get(channel.id, ()) if each == kind)
 
-    def _history(self, channel, oldest, latest):
-        """The channel's messages in the range, parsed as they are read."""
-        return history(
-            self.client, channel, oldest, latest, lambda body: Message.parse(body, self.scope.bots)
-        )
-
-    def _messages(self, parsed, known_threads):
+    def _messages(self, payloads, known_threads):
         result = []
-        for item in parsed.values():
+        for body in payloads.values():
+            item = Message.parse(body, self.scope.bots)
             if item is not None:
                 if item.eligible:
                     try:
@@ -204,7 +199,6 @@ class Slack(Connector[Settings, Scope]):
     def _content_channel(self, channel, previous):
         frontier = self.client.now
         known_windows, known_threads = self._refs(channel, "window"), self._refs(channel, "thread")
-        known_thread_set = set(known_threads)
         positions = {stamp: index for index, stamp in enumerate(known_windows)}
         elapsed = max(1, frontier - previous.step) if previous.step else 900_000_000
         selected, wmarker, wcomplete = rotation(known_windows, previous.windows, elapsed)
@@ -212,12 +206,12 @@ class Slack(Connector[Settings, Scope]):
         anchors = [WindowAnchor(*pair) for pair in previous.anchors]
         tail = max((pair[0] for pair in previous.anchors), default=previous.since)
         oldest = min(tail, max(0, previous.since - 3600_000_000)) if previous.since else 0
-        parsed = self._history(channel, oldest, frontier)
+        payloads = history(self.client, channel, oldest, frontier)
         for stamp in selected:
             position = positions[stamp]
             end = known_windows[position + 1] - 1 if position + 1 < len(known_windows) else frontier
-            parsed.update(self._history(channel, stamp, end))
-        messages = self._messages(parsed, known_thread_set)
+            payloads.update(history(self.client, channel, stamp, end))
+        messages = self._messages(payloads, set(known_threads))
         windows = build(messages, anchors)
         changes = [self._change(channel, "window", item.start, item.messages) for item in windows]
         # Tracked empty windows can be deleted authoritatively. Beyond the ledger
@@ -389,8 +383,9 @@ class Slack(Connector[Settings, Scope]):
         yield flush(self.state.encode())
 
     def _listing_channel(self, channel, state, latest):
+        payloads = history(self.client, channel, 0, latest)
         known_threads = set(self._refs(channel, "thread"))
-        messages = self._messages(self._history(channel, 0, latest), known_threads)
+        messages = self._messages(payloads, known_threads)
         windows = build(messages, [WindowAnchor(*a) for a in state.anchors])
         roots = {
             root(self.identity.workspace, channel.id, "window", item.start) for item in windows
@@ -399,11 +394,7 @@ class Slack(Connector[Settings, Scope]):
             {item.thread for item in messages if item.thread is not None} | known_threads
         ):
             thread = threads.read(
-                self.client,
-                channel,
-                stamp,
-                self.scope.bots,
-                self.context.limits.document_max_bytes,
+                self.client, channel, stamp, self.scope.bots, self.context.limits.document_max_bytes
             )
             if thread and any(item.eligible for item in thread.messages):
                 roots.add(root(self.identity.workspace, channel.id, "thread", stamp))

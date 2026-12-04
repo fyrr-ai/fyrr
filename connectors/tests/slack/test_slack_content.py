@@ -216,31 +216,6 @@ def test_slack_window_text_is_unescaped_once(slack, slack_index):
     assert texts == ["&lt; <@U001> <b> & @Fixture author"]
 
 
-def calls(slack, start, method):
-    return sum(name == method for name, _ in slack.requests[start:])
-
-
-def test_bulk_history_holds_parsed_messages(slack, slack_index, monkeypatch):
-    from fyrr_connectors.slack import connector
-    from fyrr_connectors.slack.windows import Message
-
-    held = []
-    real = connector.history
-
-    def spy(client, channel, oldest, latest, *args, **kwargs):
-        result = real(client, channel, oldest, latest, *args, **kwargs)
-        if oldest != latest:
-            held.extend(result.values())
-        return result
-
-    monkeypatch.setattr(connector, "history", spy)
-    parent = slack.post(seconds=400)
-    slack.post(text="Reply.", thread=parent["ts"])
-    slack.post(seconds=400)
-    slack_index.sync()
-    assert held and all(isinstance(item, Message) for item in held)
-
-
 def test_a_channel_that_changes_after_its_last_thread_read_fails_the_listing(slack, slack_index):
     """C001 turns private right after the listing read its last thread, and is
     public again while C002 is read: only the read of C001 after its last
@@ -353,4 +328,21 @@ def test_a_valid_history_entry_after_an_invalid_one_of_the_same_ts_counts(slack,
     changes = slack_index.sync()
     assert [section["text"] for change in changes.values() for section in change["sections"]] == [
         "Valid."
+    ]
+
+
+def test_a_message_invalid_in_one_history_range_and_valid_in_the_next_counts(slack, slack_index):
+    """A message reads invalid in the run's first history range and valid in
+    the next one, which covers it too: the valid entry counts."""
+    message = slack.post(text="Initially valid.")
+    slack_index.sync()
+    slack.clock += 900 * 1_000_000
+    message.update(text="Invalid.", reply_count=-1)
+    slack.after(
+        lambda method, params: method == "conversations.history" and params["channel"] == "C001",
+        lambda: message.update(text="Valid again.", reply_count=0),
+    )
+    changes = slack_index.sync()
+    assert [section["text"] for change in changes.values() for section in change["sections"]] == [
+        "Valid again."
     ]
