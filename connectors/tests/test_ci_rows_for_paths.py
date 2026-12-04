@@ -39,7 +39,27 @@ loader.exec_module(rows)
         ),
         (["crates/fyrr/tests/dense_path/storage_budget.rs"], ["local storage"]),
         (
-            ["crates/fyrr-reader/src/storage/local.rs", "crates/fyrr-reader/src/reader/open.rs"],
+            ["crates/fyrr-reader/src/mirror/range.rs"],
+            ["local: retrieval-publication", "local: tools", "local storage"],
+        ),
+        (
+            ["crates/fyrr-reader/src/serve/preparation.rs"],
+            ["local: retrieval-publication", "local: tools", "local: identity", "local storage"],
+        ),
+        (
+            ["crates/fyrr-reader/src/storage.rs"],
+            ["local: retrieval-publication", "local: tools", "local storage"],
+        ),
+        (
+            ["crates/fyrr-reader/src/storage/local.rs"],
+            ["local: retrieval-publication", "local: tools", "local storage"],
+        ),
+        # Left out for wall time: other storage modules and opening a namespace.
+        (
+            [
+                "crates/fyrr-reader/src/storage/conditional.rs",
+                "crates/fyrr-reader/src/reader/open.rs",
+            ],
             ["local: retrieval-publication", "local: tools"],
         ),
         (
@@ -83,7 +103,11 @@ loader.exec_module(rows)
         "reader-mirror",
         "reader-serve",
         "storage-tests",
+        "reader-mirror-module",
+        "reader-preparation",
+        "reader-storage",
         "reader-storage-local",
+        "reader-storage-other",
         "writer",
         "maintenance-tests",
         "tools-tests",

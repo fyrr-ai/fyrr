@@ -40,16 +40,19 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/serve.rs", IDENTITY),
     ("crates/fyrr-reader/src/serve/*", IDENTITY),
     # `local storage` alone also takes longer than the quick tier: only the code
-    # whose request and memory budgets and mirror only its cases check selects
-    # it (`storage_budget`, `mirror_identity`, `preparation_evidence`, the
-    # mirror and memory budgets of `api_keys`). `storage/*` has the LocalStore
-    # unit tests of the quick tier; `reader/open.rs`, `serve.rs` and the rest
-    # of `serve/` have the rows above.
+    # that only its cases check selects it. The mirror (`mirror_identity`, the
+    # mirror budgets of `storage_budget` and `api_keys`), the scheduler and
+    # preparation (the prewarm and request budgets of `storage_budget`, the
+    # memory budget of `api_keys`), the storage request budgets (`storage.rs`)
+    # and the fsync order of the local store (`durability_syncs`). The rest of
+    # `storage/` has the LocalStore unit tests of the quick tier;
+    # `reader/open.rs`, `serve.rs` and the rest of `serve/` have the rows above.
     ("crates/fyrr-reader/src/mirror.rs", STORAGE),
     ("crates/fyrr-reader/src/mirror/*", STORAGE),
     ("crates/fyrr-reader/src/serve/scheduler.rs", STORAGE),
     ("crates/fyrr-reader/src/serve/preparation.rs", STORAGE),
     ("crates/fyrr-reader/src/storage.rs", STORAGE),
+    ("crates/fyrr-reader/src/storage/local.rs", STORAGE),
     ("crates/fyrr-writer/src/maintenance.rs", MAINTENANCE),
     ("crates/fyrr-writer/src/maintenance/*", MAINTENANCE),
     # Applying content and listing batches.
