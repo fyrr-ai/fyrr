@@ -442,9 +442,11 @@ pub(super) async fn source_roots(config: &Path, source: &str) -> Vec<String> {
 pub(super) async fn envelopes(config: &Path) -> Vec<(object_store::path::Path, PreparedEnvelope)> {
     let loaded = fyrr_core::config::load(config).unwrap();
     let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let paths = fyrr_writer::commit::envelope_paths(&loaded.config)
+    let paths = fyrr_writer::commit::envelope_objects(&loaded.config)
         .await
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .map(|object| object.location);
     let mut out = Vec::new();
     for path in paths {
         let envelope = fyrr_reader::storage::read_contract(store.as_ref(), &path)
@@ -536,6 +538,152 @@ async fn incremental_a_commit_of_many_envelopes_stays_within_its_requests_on_sto
     }
     let (_, manifest) = publication(&worker).await;
     assert!(manifest.open_rejections.is_empty(), "none is refused");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Envelopes that wait for one commit, and the applied ones one maintenance run walks.
+const ENVELOPE_LOG: (usize, usize) = (50, 300);
+/// What the commit and the maintenance run of `ENVELOPE_LOG` read of the log at most:
+/// envelope `GET`s and `LIST`s. Measured on the RustFS fixture: the commit 100 and 3,
+/// the maintenance run 608 and 48 to 51.
+const ENVELOPE_LOG_READS: ((usize, usize), (usize, usize)) = ((100, 3), (608, 51));
+
+/// Writes `count` content envelopes of the epoch `epoch`, one document each.
+fn sync_envelopes(worker: &Path, root: &Path, epoch: &str, count: usize) {
+    let content: Vec<_> = (0..count)
+        .map(|n| json!([doc(&format!("{epoch}-{n}"), "r1", "fixture document 2")]))
+        .collect();
+    input(root, json!({"epoch": epoch, "content": content}));
+    worker_sync(worker, &["incremental", "--kind", "content"]);
+}
+
+/// What one commit over `ENVELOPE_LOG.0` waiting envelopes, and one maintenance run over
+/// a log of `ENVELOPE_LOG.1` applied ones, read of the envelope log.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+#[allow(clippy::print_stderr)]
+async fn incremental_envelope_log_reads_of_a_commit_and_a_maintenance_run_on_storage() {
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
+    let (waiting, applied) = ENVELOPE_LOG;
+    sync_envelopes(&worker, &root, "waiting", waiting);
+    let started = std::time::Instant::now();
+    let committed = listings::counted(&commit, listings::commit_at);
+    let commit_ms = started.elapsed().as_millis();
+    for round in 1..applied / waiting {
+        sync_envelopes(&worker, &root, &format!("applied{round}"), waiting);
+        publish(&commit);
+    }
+    let started = std::time::Instant::now();
+    let maintained = listings::counted(&commit, |config| {
+        host_command(config)
+            .args(["writer", "maintain"])
+            .output()
+            .unwrap()
+    });
+    let maintain_ms = started.elapsed().as_millis();
+    let envelope_reads = |requests: &listings::Requests| {
+        (
+            listings::of(requests, "GET envelopes"),
+            listings::of(requests, "LIST envelopes"),
+        )
+    };
+    let (commit_budget, maintain_budget) = ENVELOPE_LOG_READS;
+    let (commit_reads, maintain_reads) = (envelope_reads(&committed), envelope_reads(&maintained));
+    eprintln!(
+        "commit {commit_reads:?} {commit_ms} ms; maintain {maintain_reads:?} {maintain_ms} ms"
+    );
+    assert!(
+        commit_reads.0 <= commit_budget.0 && commit_reads.1 <= commit_budget.1,
+        "{committed:?}"
+    );
+    assert!(
+        maintain_reads.0 <= maintain_budget.0 && maintain_reads.1 <= maintain_budget.1,
+        "{maintained:?}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The envelope sequences of the source that each publication took, oldest first.
+async fn taken_sequences(config: &Path) -> Vec<Vec<u64>> {
+    use futures::TryStreamExt;
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let head = publication(config).await.0.content.unwrap();
+    let mut history: Vec<_> =
+        fyrr_reader::storage::manifest_chain(store, root, Some(head.manifest))
+            .try_collect()
+            .await
+            .unwrap();
+    history.reverse();
+    history
+        .into_iter()
+        .map(|manifest| {
+            (manifest.envelope_ids.iter())
+                .filter_map(|id| fyrr_core::envelope::chain_position(id))
+                .filter(|at| at.source_id == "incremental")
+                .map(|at| at.sequence)
+                .collect()
+        })
+        .collect()
+}
+
+/// The same commits on main and on a branch give the same publications: an envelope
+/// that arrives while a commit reads the log, and a lease that another commit takes over
+/// after the log is listed under it. What each publication took, in order, and whether
+/// each commit succeeded, are fixed.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_envelopes_arriving_or_a_lease_lost_mid_pass_publish_as_on_main_on_storage() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
+    sync_envelopes(&worker, &root, "before", 20);
+    // Five more arrive at the first envelope read.
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let (late_worker, late_root, seen) = (worker.clone(), root.to_path_buf(), arrived.clone());
+    let (_, first) = listings::counted_with(&commit, listings::commit_at, move |request| {
+        if request == "GET envelopes" && seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            sync_envelopes(&late_worker, &late_root, "during", 5);
+        }
+    });
+    let after_arrival = taken_sequences(&commit).await;
+    publish(&commit);
+    let after_rest = taken_sequences(&commit).await;
+    // Another commit takes the lease over once this one has listed the log under it.
+    sync_envelopes(&worker, &root, "contested", 20);
+    let lists = Arc::new(AtomicUsize::new(0));
+    let (other, seen) = (commit.clone(), lists.clone());
+    let (_, contested) = listings::counted_with(&commit, listings::commit_at, move |request| {
+        if request == "LIST envelopes" && seen.fetch_add(1, Ordering::SeqCst) == 1 {
+            fyrr_core::clock::advance(Duration::from_secs(150)).unwrap();
+            assert!(listings::commit_at(&other).status.success());
+        }
+    });
+    publish(&commit);
+    let probe = json!({
+        "first_succeeded": first.status.success(),
+        "after_arrival": after_arrival,
+        "after_rest": after_rest,
+        "contested_succeeded": contested.status.success(),
+        "final": taken_sequences(&commit).await,
+    });
+    // As on main: what arrived before the log was listed under the lease is taken with
+    // the rest, in order; the commit that lost its lease publishes nothing, and the one
+    // that took it over publishes what waited.
+    let (first, contested): (Vec<u64>, Vec<u64>) = ((1..=25).collect(), (26..=45).collect());
+    assert_eq!(
+        probe,
+        json!({
+            "first_succeeded": true,
+            "after_arrival": [[], first],
+            "after_rest": [[], first],
+            "contested_succeeded": false,
+            "final": [[], first, contested],
+        })
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2552,9 +2700,11 @@ async fn incremental_delta_genesis_undeclared_row_rejected_on_storage() {
         .await
         .unwrap()
         .unwrap();
-    let paths = fyrr_writer::commit::envelope_paths(&loaded.config)
+    let paths = fyrr_writer::commit::envelope_objects(&loaded.config)
         .await
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .map(|object| object.location);
     for path in paths {
         let mut envelope: PreparedEnvelope =
             fyrr_reader::storage::read_contract(store.as_ref(), &path)
