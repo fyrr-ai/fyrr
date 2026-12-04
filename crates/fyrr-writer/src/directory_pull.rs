@@ -1,7 +1,5 @@
 //! Complete bounded directory reads. Failed or partial reads never publish.
-use crate::lease::rewritten;
 use crate::{Result, WriterError};
-use fyrr_core::limits::{Json, digest_json};
 use fyrr_core::{
     Contract,
     config::{Config, DirectoryProvider},
@@ -9,7 +7,6 @@ use fyrr_core::{
     identity::{HashingScheme, IdentityArtifact, IdentityInputKind},
 };
 use fyrr_reader::storage::{hash_principal, namespace_store};
-use object_store::path::Path;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,21 +29,21 @@ pub(crate) async fn current(
     else {
         return Ok(None);
     };
-    let snapshot: DirectorySnapshot = crate::secrets::read(
+    let snapshot: DirectorySnapshot = crate::membership::read_stored(
         config,
         store.as_ref(),
-        &Path::from(format!("{root}/{}", input.object)),
-        crate::secrets::DIRECTORY_READ_MAX,
+        &root,
+        &input.object,
+        &input.digest,
+        crate::membership::Stored::Sealed(crate::secrets::DIRECTORY_READ_MAX),
+        |snapshot: &DirectorySnapshot| snapshot.schema_version,
+        WriterError::DirectorySnapshotInvalid,
     )
     .await?;
-    // Before the digest, which fields this build does not know change.
-    rewritten::<DirectorySnapshot>(snapshot.schema_version)?;
     snapshot
         .validate()
         .map_err(|_| WriterError::DirectorySnapshotInvalid)?;
-    if digest_json(&snapshot, Json::Contract) != input.digest
-        || snapshot.namespace != config.namespace.name
-    {
+    if snapshot.namespace != config.namespace.name {
         return Err(WriterError::DirectorySnapshotInvalid);
     }
     Ok(Some(snapshot))
