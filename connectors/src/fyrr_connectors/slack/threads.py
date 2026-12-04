@@ -13,15 +13,10 @@ class Thread:
     messages: tuple[Message, ...]
 
 
-def read(client, channel, start, bots, limit, *, check_channel=True):
-    """The thread's messages, or None when its parent is gone. With
-    `check_channel`, the channel is read after the thread, kept as on main for
-    content. The listing reads the channel itself after its last thread,
-    before anything is handed over, and passes False."""
+def read(client, channel, start, bots, limit):
     before = history(client, channel, start, start)
     if start not in before:
-        if check_channel:
-            Channel.read(client, channel.id)
+        Channel.read(client, channel.id)
         return None
     found = {}
     size = 0
@@ -52,6 +47,6 @@ def read(client, channel, start, bots, limit, *, check_channel=True):
     if start not in found:
         raise ValueError("slack_thread_incomplete")
     after = history(client, channel, start, start)
-    if before != after or (check_channel and Channel.read(client, channel.id) != channel):
+    if before != after or Channel.read(client, channel.id) != channel:
         raise ValueError("slack_thread_changed_during_read")
     return Thread(start, tuple(found[key] for key in sorted(found)))

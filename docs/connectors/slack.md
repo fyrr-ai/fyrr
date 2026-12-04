@@ -66,10 +66,8 @@ include_shared = false                   # Slack Connect / shared channels; fixe
   it changes.
 - Messages render as plain text with author, time and a permalink
   location; user and channel mentions are resolved to names where the
-  token can see them. Slack's `&amp;`, `&lt;` and `&gt;` are unescaped
-  once, so text a user typed as `&lt;` or `<@U…>` is kept as typed. Join,
-  leave, topic and other system messages are dropped. Files, attachments,
-  canvases and unfurls are not fetched.
+  token can see them. Join, leave, topic and other system messages are
+  dropped. Files, attachments, canvases and unfurls are not fetched.
 - History is read by creation time with an overlap. Old edits, deletions
   and new replies on old parents are found by a rotation over published
   windows and threads targeting 12 hours; large workspaces or strict rate

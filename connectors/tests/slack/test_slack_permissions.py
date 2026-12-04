@@ -433,19 +433,65 @@ def test_a_workspace_group_that_fits_only_as_the_final_part_is_yielded(slack, sl
         list(slack_index.run("members"))
 
 
-def test_a_permission_read_reads_no_channel_per_thread(slack, slack_index):
-    """Three threads, read in each of the listing's two passes. The channel
-    is read by the catalog and the access snapshot, then per pass after its
-    last thread, by the re-read of every channel and by the catalog: never
-    once per thread."""
-    slack.page_size = 100
-    slack_index.mode = "sync"
-    for _ in range(3):
+def _unavailable_between_threads(slack, change=lambda: None):
+    """`conversations.info` answers `not_in_channel` from right after the
+    first thread's last read until the second thread is read; `change` runs
+    when it starts."""
+    reads = []
+    state = {"out": False}
+    original = slack._answer
+
+    def answer(method, params):
+        if state["out"] and method == "conversations.info":
+            return {"ok": False, "error": "not_in_channel"}
+        return original(method, params)
+
+    def first_thread_done(method, params):
+        if method == "conversations.history" and params["oldest"] == params["latest"]:
+            reads.append(params["oldest"])
+            return len(reads) == 2
+        return False
+
+    def start():
+        state["out"] = True
+        change()
+
+    slack._answer = answer
+    slack.after(first_thread_done, start)
+    slack.after(
+        lambda method, params: method == "conversations.replies" and state["out"],
+        lambda: state.update(out=False),
+    )
+
+
+def _private_channel_with_two_threads(slack, slack_index):
+    slack.user("U002")
+    slack.channels["C001"]["is_private"] = True
+    slack.members["C001"] = ["U001", "U002"]
+    for _ in range(2):
         parent = slack.post(seconds=400)
         slack.post(text="Reply.", thread=parent["ts"])
+    slack_index.mode = "sync"
     slack_index.sync()
-    start = len(slack.requests)
-    list(slack_index.run("permissions"))
-    methods = [method for method, _ in slack.requests[start:]]
-    assert methods.count("conversations.replies") == 6
-    assert methods.count("conversations.info") == 8
+
+
+def test_a_member_removed_while_the_channel_is_unavailable_between_threads_is_no_reader(
+    slack, slack_index
+):
+    """A member leaves the private channel while it answers `not_in_channel`
+    between two thread reads. The channel read after the first thread sees
+    it: the permission read hands over no reader that left."""
+    _private_channel_with_two_threads(slack, slack_index)
+    _unavailable_between_threads(slack, lambda: slack.members["C001"].remove("U002"))
+    readers = grants(slack_index)[CONTAINER].readers
+    assert "usr:slack.com:T001:U002" not in readers
+
+
+def test_a_channel_unavailable_between_threads_lists_none_of_its_roots(slack, slack_index):
+    """The channel answers `not_in_channel` between two thread reads of a
+    listing: the channel read after the first thread sees it, and the listing
+    names none of the channel's roots."""
+    _private_channel_with_two_threads(slack, slack_index)
+    _unavailable_between_threads(slack)
+    parts = list(slack_index.run("reconcile"))
+    assert not any(":C001:" in key for part in parts for key in part.root_ids)

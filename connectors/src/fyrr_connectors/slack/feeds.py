@@ -204,9 +204,7 @@ def rotation(values, marker, elapsed):
     return selected, (selected[-1] if selected and budget != len(tail) else 0), complete
 
 
-def history(client, channel, oldest, latest, keep=None):
-    """The channel's messages from `oldest` to `latest`, by timestamp: each
-    raw body, or what `keep` makes of it, so a bulk read holds no raw body."""
+def history(client, channel, oldest, latest):
     result = {}
     for entries in client.pages(
         "conversations.history",
@@ -222,7 +220,7 @@ def history(client, channel, oldest, latest, keep=None):
             stamp = timestamp(body.get("ts"))
             if not oldest <= stamp <= latest:
                 raise ValueError("slack_history_bounds_invalid")
-            result[stamp] = keep(body) if keep else body
+            result[stamp] = body
             if len(result) > MAX_ENTRIES:
                 raise ValueError("slack_history_limit")
     return result

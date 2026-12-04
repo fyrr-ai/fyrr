@@ -66,9 +66,7 @@ class Rendered:
     sections: tuple[Section, ...]
 
 
-def document(identity, channel, kind, anchor, messages, users, channels, limit, rendered=False):
-    """`rendered`: the message bodies are already rendered (`mentions`), as a
-    window's are when its messages are parsed; a thread's are raw."""
+def document(identity, channel, kind, anchor, messages, users, channels, limit):
     eligible = [item for item in messages if item.eligible]
     if not eligible:
         return None
@@ -80,15 +78,16 @@ def document(identity, channel, kind, anchor, messages, users, channels, limit, 
         author = display(item.bot_name) if item.bot else users(item.user)
         if author:
             authors.add(author)
-        body = item.body if rendered else mentions(item.body, users, channels)
+        body = mentions(item.body, users, channels)
         stamp = date(item.ts)
-        text(body, UNIT)
-        total += len(body.encode())
+        rendered = body
+        text(rendered, UNIT)
+        total += len(rendered.encode())
         if total > limit or (kind == "window" and total > UNIT):
             raise InvalidDocument
         sections.append(
             Section(
-                text=body,
+                text=rendered,
                 location=Location(
                     kind="message",
                     label=(

@@ -207,40 +207,6 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(slac
     assert len(sizes) == 2 and max(sizes) <= limit
 
 
-def test_slack_window_text_is_unescaped_once(slack, slack_index):
-    """Slack escapes `&`, `<` and `>` in text. A user who typed `&lt;` and a
-    literal `<@U001>` keeps both: neither is unescaped twice, nor read as a
-    mention."""
-    slack.post(text="&amp;lt; &lt;@U001&gt; &lt;b&gt; &amp; <@U001>")
-    texts = [section["text"] for section in next(iter(slack_index.sync().values()))["sections"]]
-    assert texts == ["&lt; <@U001> <b> & @Fixture author"]
-
-
-def calls(slack, start, method):
-    return sum(name == method for name, _ in slack.requests[start:])
-
-
-def test_bulk_history_holds_parsed_messages(slack, slack_index, monkeypatch):
-    from fyrr_connectors.slack import connector
-    from fyrr_connectors.slack.windows import Message
-
-    held = []
-    real = connector.history
-
-    def spy(client, channel, oldest, latest, *args, **kwargs):
-        result = real(client, channel, oldest, latest, *args, **kwargs)
-        if oldest != latest:
-            held.extend(result.values())
-        return result
-
-    monkeypatch.setattr(connector, "history", spy)
-    parent = slack.post(seconds=400)
-    slack.post(text="Reply.", thread=parent["ts"])
-    slack.post(seconds=400)
-    slack_index.sync()
-    assert held and all(isinstance(item, Message) for item in held)
-
-
 def test_a_channel_that_changes_after_its_last_thread_read_fails_the_listing(slack, slack_index):
     """C001 turns private right after the listing read its last thread, and is
     public again while C002 is read: only the read of C001 after its last
@@ -345,31 +311,47 @@ def test_a_message_deleted_while_windows_are_read_deletes_no_other_window(slack,
         assert key in slack_index.revisions, key
 
 
-def test_content_reads_the_channel_after_each_thread_and_the_listing_after_the_last(
-    slack, slack_index
-):
-    """Three threads. Content reads the channel right after each thread's last
-    read, as on main; the listing only after the last one."""
-    slack.page_size = 100
-    for _ in range(3):
-        parent = slack.post(seconds=400)
-        slack.post(text="Reply.", thread=parent["ts"])
+def test_a_valid_history_entry_after_an_invalid_one_of_the_same_ts_counts(slack, slack_index):
+    """History holds an entry the parser refuses, then a valid one with the
+    same timestamp: the last one counts, as for a raw body."""
+    body = slack.post(text="Valid.")
+    slack.messages["C001"].insert(0, {**body, "text": "Invalid.", "reply_count": -1})
+    changes = slack_index.sync()
+    assert [section["text"] for change in changes.values() for section in change["sections"]] == [
+        "Valid."
+    ]
 
-    def after_thread_reads(start):
-        requests = slack.requests[start:]
-        seen, followed = {}, []
-        for index, (method, params) in enumerate(requests):
-            if method == "conversations.history" and params["oldest"] == params["latest"]:
-                seen[params["oldest"]] = seen.get(params["oldest"], 0) + 1
-                # A thread's second read of its parent is its last read.
-                if seen[params["oldest"]] == 2:
-                    following = requests[index + 1][0] if index + 1 < len(requests) else None
-                    followed.append(following == "conversations.info")
-        return followed
 
-    start = len(slack.requests)
+def test_a_message_invalid_in_one_history_range_and_valid_in_the_next_counts(slack, slack_index):
+    """A message reads invalid in the run's first history range and valid in
+    the next one, which covers it too: the valid entry counts."""
+    message = slack.post(text="Initially valid.")
     slack_index.sync()
-    assert after_thread_reads(start) == [True, True, True]
-    start = len(slack.requests)
-    slack_index.listing()
-    assert after_thread_reads(start) == [False, False, True]
+    slack.clock += 900 * 1_000_000
+    message.update(text="Invalid.", reply_count=-1)
+    slack.after(
+        lambda method, params: method == "conversations.history" and params["channel"] == "C001",
+        lambda: message.update(text="Valid again.", reply_count=0),
+    )
+    changes = slack_index.sync()
+    assert [section["text"] for change in changes.values() for section in change["sections"]] == [
+        "Valid again."
+    ]
+
+
+def test_a_published_window_id_with_a_leading_zero_does_not_stop_the_listing(slack, slack_index):
+    """A published window root whose stamp has a leading zero names the same
+    window: the listing reads it by the key it was published under."""
+    from fyrr_connectors.slack.connector import root
+    from fyrr_connectors.slack.feeds import timestamp
+
+    slack.page_size = 100
+    oldest = slack.post()
+    for _ in range(9):
+        slack.post(seconds=400)
+    slack_index.sync()
+    key = root("T001", "C001", "window", timestamp(oldest["ts"]))
+    alias = key.replace(":window:", ":window:0")
+    slack_index.revisions[alias] = slack_index.revisions.pop(key)
+    slack.remove("C001", oldest["ts"])
+    assert slack_index.listing()

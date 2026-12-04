@@ -72,12 +72,9 @@ class Slack(Connector[Settings, Scope]):
         seeds_max = 8
         live: set[str] = set()
         windows: dict[str, list[int]] = {}
-        #: Per channel, the kind and stamp of each published root, in view order.
-        self.view: dict[str, list[tuple[str, int]]] = {}
         for key in self.known:
             if parts := decode(key, self.settings.workspace_id):
                 live.add(parts[0])
-                self.view.setdefault(parts[0], []).append((parts[1], parts[2]))
                 if parts[1] == "window" and parts[0] not in self.state.channels:
                     newest = windows.setdefault(parts[0], [])
                     if parts[2] not in newest and (len(newest) < seeds_max or parts[2] > newest[0]):
@@ -132,19 +129,19 @@ class Slack(Connector[Settings, Scope]):
         return self.names[user]
 
     def _refs(self, channel, kind):
-        """The stamps of the channel's published roots of `kind`, sorted,
-        from the view as the run opened."""
-        return sorted(stamp for each, stamp in self.view.get(channel.id, ()) if each == kind)
-
-    def _history(self, channel, oldest, latest):
-        """The channel's messages in the range, parsed as they are read."""
-        return history(
-            self.client, channel, oldest, latest, lambda body: Message.parse(body, self.scope.bots)
+        return sorted(
+            {
+                parts[2]
+                for key in self.known
+                if (parts := decode(key, self.identity.workspace))
+                and parts[:2] == (channel.id, kind)
+            }
         )
 
-    def _messages(self, parsed, known_threads):
+    def _messages(self, payloads, known_threads):
         result = []
-        for item in parsed.values():
+        for body in payloads.values():
+            item = Message.parse(body, self.scope.bots)
             if item is not None:
                 if item.eligible:
                     try:
@@ -170,8 +167,6 @@ class Slack(Connector[Settings, Scope]):
                 self._name,
                 self.labels,
                 self.context.limits.document_max_bytes,
-                # A window's messages were rendered when they were parsed.
-                rendered=kind == "window",
             )
         except render.InvalidDocument:
             return Upsert(
@@ -204,7 +199,6 @@ class Slack(Connector[Settings, Scope]):
     def _content_channel(self, channel, previous):
         frontier = self.client.now
         known_windows, known_threads = self._refs(channel, "window"), self._refs(channel, "thread")
-        known_thread_set = set(known_threads)
         positions = {stamp: index for index, stamp in enumerate(known_windows)}
         elapsed = max(1, frontier - previous.step) if previous.step else 900_000_000
         selected, wmarker, wcomplete = rotation(known_windows, previous.windows, elapsed)
@@ -212,12 +206,12 @@ class Slack(Connector[Settings, Scope]):
         anchors = [WindowAnchor(*pair) for pair in previous.anchors]
         tail = max((pair[0] for pair in previous.anchors), default=previous.since)
         oldest = min(tail, max(0, previous.since - 3600_000_000)) if previous.since else 0
-        parsed = self._history(channel, oldest, frontier)
+        payloads = history(self.client, channel, oldest, frontier)
         for stamp in selected:
             position = positions[stamp]
             end = known_windows[position + 1] - 1 if position + 1 < len(known_windows) else frontier
-            parsed.update(self._history(channel, stamp, end))
-        messages = self._messages(parsed, known_thread_set)
+            payloads.update(history(self.client, channel, stamp, end))
+        messages = self._messages(payloads, known_threads)
         windows = build(messages, anchors)
         changes = [self._change(channel, "window", item.start, item.messages) for item in windows]
         # Tracked empty windows can be deleted authoritatively. Beyond the ledger
@@ -389,24 +383,18 @@ class Slack(Connector[Settings, Scope]):
         yield flush(self.state.encode())
 
     def _listing_channel(self, channel, state, latest):
+        payloads = history(self.client, channel, 0, latest)
         known_threads = set(self._refs(channel, "thread"))
-        messages = self._messages(self._history(channel, 0, latest), known_threads)
+        messages = self._messages(payloads, known_threads)
         windows = build(messages, [WindowAnchor(*a) for a in state.anchors])
         roots = {
             root(self.identity.workspace, channel.id, "window", item.start) for item in windows
         }
-        # The channel is read after the last thread, before anything is handed
-        # over: a thread read need not read it too.
         for stamp in sorted(
             {item.thread for item in messages if item.thread is not None} | known_threads
         ):
             thread = threads.read(
-                self.client,
-                channel,
-                stamp,
-                self.scope.bots,
-                self.context.limits.document_max_bytes,
-                check_channel=False,
+                self.client, channel, stamp, self.scope.bots, self.context.limits.document_max_bytes
             )
             if thread and any(item.eligible for item in thread.messages):
                 roots.add(root(self.identity.workspace, channel.id, "thread", stamp))
@@ -426,17 +414,16 @@ class Slack(Connector[Settings, Scope]):
             for item in window.messages
         }
         examined = 0
-        view = self.view.get(channel.id, ())
-        for kind, start in view:
-            key = root(self.identity.workspace, channel.id, kind, start)
-            if kind != "window" or key in roots:
+        for key in self.known:
+            parts = decode(key, self.identity.workspace)
+            if not parts or parts[:2] != (channel.id, "window") or key in roots:
                 continue
             match = re.fullmatch(r"[0-9a-f]{64}:([0-9]{1,18})", self.known[key])
             if not match:
                 roots.add(key)  # Unknown old span: no destructive inference.
                 continue
             end = int(match[1])
-            live = ordered[bisect_left(stamps, start) : bisect_right(stamps, end)]
+            live = ordered[bisect_left(stamps, parts[2]) : bisect_right(stamps, end)]
             examined += len(live)
             if examined > MAX_ENTRIES:
                 raise ValueError("slack_replacement_scan_limit")
@@ -448,7 +435,6 @@ class Slack(Connector[Settings, Scope]):
                     stamp,
                     self.scope.bots,
                     self.context.limits.document_max_bytes,
-                    check_channel=False,
                 )
                 target = root(self.identity.workspace, channel.id, "thread", stamp)
                 if thread:
@@ -466,9 +452,15 @@ class Slack(Connector[Settings, Scope]):
             ):
                 roots.add(key)
         # A pending root born after the listing's as-of fence cannot be deleted.
-        for kind, stamp in view:
-            if stamp > latest and history(self.client, channel, stamp, stamp):
-                roots.add(root(self.identity.workspace, channel.id, kind, stamp))
+        for key in self.known:
+            parts = decode(key, self.identity.workspace)
+            if (
+                parts
+                and parts[0] == channel.id
+                and parts[2] > latest
+                and history(self.client, channel, parts[2], parts[2])
+            ):
+                roots.add(key)
         if Channel.read(self.client, channel.id) != channel:
             raise ValueError("slack_channel_changed_during_listing")
         return roots
