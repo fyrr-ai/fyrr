@@ -84,8 +84,8 @@ impl PendingRevisions {
         } else {
             None
         };
-        let Some((tag, envelope)) =
-            kept.and_then(|(stamp, envelope)| Some((super::state::listed_e_tag(&stamp)?, envelope)))
+        let Some((tag, envelope)) = kept
+            .and_then(|(stamp, envelope)| Some((super::state::listed_e_tag(&stamp)?, envelope)))
         else {
             return Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?);
         };

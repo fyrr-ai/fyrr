@@ -9737,3 +9737,91 @@ async fn incremental_an_envelope_replaced_then_gone_after_its_next_read_is_seen_
         "{report}"
     );
 }
+
+/// On S3, the waiting envelopes a content kind listed are read where they were
+/// read before, each in one GET, and none in any other request: as many as
+/// without the index (the scan, the row budget with a row limit, the summary
+/// and the next revisions, once each). Every GET but the scan's carries the
+/// listing's e-tag, and S3 answers it with 304.
+#[tokio::test]
+#[ignore = "real CLI and real S3; scripts/ci"]
+async fn incremental_waiting_envelopes_are_read_conditionally_on_real_s3() {
+    let (worker, _commit, root) = fixture_on(Backend::S3);
+    for epoch in 1..=3u64 {
+        input(
+            &root,
+            json!({"epoch":epoch,"content":[[doc(&format!("d{epoch}"),"r1",&format!("fixture document {epoch}"))]]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+    }
+    let waiting: BTreeSet<String> = envelopes(&worker)
+        .await
+        .into_iter()
+        .filter(|(_, e)| e.kind == SyncKind::Content && e.source_id == "incremental")
+        .map(|(path, _)| {
+            fyrr_core::limits::digest(path.as_ref().as_bytes())
+                .trim_start_matches("sha256:")
+                .to_owned()
+        })
+        .collect();
+    let k = waiting.len();
+    assert_eq!(k, 3);
+    let text = std::fs::read_to_string(&worker).unwrap();
+    for (epoch, limit, reads) in [(10u64, None, 3), (11, Some(1000), 4)] {
+        let config = root.join(format!("s3-reads-{epoch}.toml"));
+        std::fs::write(
+            &config,
+            match limit {
+                Some(limit) => text.replace(
+                    "id='incremental'\n",
+                    &format!("id='incremental'\nrow_error={limit}\n"),
+                ),
+                None => text.clone(),
+            },
+        )
+        .unwrap();
+        input(
+            &root,
+            json!({"epoch":epoch,"record_revisions":["d1"],"content":[]}),
+        );
+        let log = root.join(format!("s3-reads-{epoch}.jsonl"));
+        let output = worker_command(&config)
+            .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)
+            .args(["writer", "sync", "incremental", "--kind", "content"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let records: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|r: &Value| waiting.contains(r["key_sha256"].as_str().unwrap()))
+            .collect();
+        let count = |method: &str, code: Option<&str>| {
+            records
+                .iter()
+                .filter(|r| r["method"] == method && code.is_none_or(|c| r["error_code"] == c))
+                .count()
+        };
+        let limit = format!("{limit:?}");
+        assert_eq!(
+            count("GET", None),
+            reads * k,
+            "GETs, row limit {limit}: {records:?}"
+        );
+        assert_eq!(
+            count("HEAD", None),
+            0,
+            "HEADs, row limit {limit}: {records:?}"
+        );
+        assert_eq!(
+            count("GET", Some("not_modified")),
+            (reads - 1) * k,
+            "304 answers, row limit {limit}: {records:?}"
+        );
+    }
+}
