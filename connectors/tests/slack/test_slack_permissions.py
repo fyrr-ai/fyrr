@@ -431,3 +431,21 @@ def test_a_workspace_group_that_fits_only_as_the_final_part_is_yielded(slack, sl
     slack_index.limits = replace(slack_index.limits, max_bytes=exact - 1)
     with pytest.raises(ContractViolation, match="max_bytes"):
         list(slack_index.run("members"))
+
+
+def test_a_permission_read_reads_no_channel_per_thread(slack, slack_index):
+    """Three threads, read in each of the listing's two passes. The channel
+    is read by the catalog and the access snapshot, then per pass after its
+    last thread, by the re-read of every channel and by the catalog: never
+    once per thread."""
+    slack.page_size = 100
+    slack_index.mode = "sync"
+    for _ in range(3):
+        parent = slack.post(seconds=400)
+        slack.post(text="Reply.", thread=parent["ts"])
+    slack_index.sync()
+    start = len(slack.requests)
+    list(slack_index.run("permissions"))
+    methods = [method for method, _ in slack.requests[start:]]
+    assert methods.count("conversations.replies") == 6
+    assert methods.count("conversations.info") == 8

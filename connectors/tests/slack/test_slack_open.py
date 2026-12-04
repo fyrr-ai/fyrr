@@ -83,3 +83,28 @@ def test_slack_open_decodes_each_root_once_and_seeds_from_the_newest_windows(
     assert resumed.gone == {"C777"}
     # A channel known only from the cursor is still looked up in Slack.
     assert "C009" in resumed.known_ids
+
+
+def test_slack_runs_decode_each_root_once(slack, slack_index, monkeypatch):
+    """A content sync and a listing split the published roots by channel and
+    kind when they open, and decode none again per channel."""
+    slack.channel("C002", "design")
+    for channel in ("C001", "C002"):
+        parent = slack.post(channel, "Parent.", seconds=400)
+        slack.post(channel, "Reply.", thread=parent["ts"])
+        slack.post(channel, "Window.", seconds=400)
+    slack_index.sync()
+    assert len(slack_index.revisions) == 4
+    calls = []
+    real = slack_connector.decode
+    monkeypatch.setattr(
+        slack_connector,
+        "decode",
+        lambda value, workspace: calls.append(value) or real(value, workspace),
+    )
+    slack.clock += 12 * 3600 * 1_000_000
+    slack_index.sync()
+    assert len(calls) == len(slack_index.revisions)
+    del calls[:]
+    slack_index.listing()
+    assert len(calls) == len(slack_index.revisions)
