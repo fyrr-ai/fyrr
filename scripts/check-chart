@@ -22,6 +22,11 @@ for key in version appVersion; do
     die "chart: $key in $chart/Chart.yaml is not the workspace version $workspace_version"
 done
 grep -q 'path: /readyz' <<<"$default" || die "chart: readers have no /readyz readiness probe"
+grep -A6 'readinessProbe:' <<<"$default" | grep -q 'timeoutSeconds: 5$' ||
+  die "chart: the readiness probe does not wait 5 s for storage"
+reader="$("$helm" template fyrr "$chart" --show-only templates/reader.yaml)" || die "helm template of the readers failed"
+grep -q '^      terminationGracePeriodSeconds: 305$' <<<"$reader" ||
+  die "chart: readers are not given the 305 s their drain needs"
 # One writer: the writer Deployment is the only one with a fixed replica count of 1.
 grep -A8 'name: fyrr-writer' <<<"$default" | grep -q 'replicas: 1' || die "chart: the writer is not a single replica"
 grep -q 'containerPort: 9090' <<<"$options" || die "chart: metrics.port opens no metrics port"

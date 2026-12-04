@@ -65,6 +65,10 @@ reader:
   # The readers' private mirror, an emptyDir the pod loses with itself.
   # Keep sizeLimit above reader.mirror_max_bytes.
   mirrorSizeLimit: 10Gi
+  # On SIGTERM a reader drains its requests for up to DRAIN_TIMEOUT (302 s,
+  # crates/fyrr-reader/src/http.rs): a request may ask for 300 s.
+  terminationGracePeriodSeconds: 305
+  # Keep a memory limit above reader.memory_max_bytes, which the reader takes from config, not the cgroup.
   resources: {}
 
 writer:
@@ -77,6 +81,7 @@ writer:
   serviceAccountName: ""
   # writer serve finishes its current commit group on SIGTERM, then releases the lease.
   terminationGracePeriodSeconds: 300
+  # Each provider worker and its Python host may commit writer.worker_memory_max_bytes, beyond the writer's own.
   resources: {}
 
 # Opt-in Prometheus listener (/metrics, unauthenticated) as a pod port named

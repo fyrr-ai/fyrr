@@ -13,6 +13,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   written twice is refused, and a data error reports its line and column in the stored
   document ([#739](https://github.com/fyrr-ai/fyrr/issues/739)).
 
+- The Helm chart's reader readiness probe waits 5 s for its storage read, and a reader pod
+  gets a 305 s grace period on `SIGTERM`, above its 302 s drain. `scripts/check-docs` checks
+  the chart's `config` block and its reader port
+  ([#755](https://github.com/fyrr-ai/fyrr/issues/755)).
+
 - Google Drive builds its service-account credentials once per API and derives them per
   user. A user's sessions close after the last content or permission feed read as that
   user, and the full-ID listing's once all its reads end; no run asks for more tokens
