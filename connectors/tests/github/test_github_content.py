@@ -509,8 +509,8 @@ def test_the_feeds_are_paged_before_a_conversation_is_read(github, index):
 
 def test_a_listed_pull_request_that_answers_404_is_left_to_its_refresh(github, index):
     """The issue listing names a pull request by its number alone. One that
-    answers 404 on both reads is not deleted in that run: the refresh,
-    which knows its ID, deletes it once it is due."""
+    answers 404 fails the run, as the listing's read of `/pulls/N` did, and
+    stays published; its refresh, which knows its ID, deletes it once due."""
     for number in (1, 2, 3):
         github.topic(number=number)
     github.topic(kind="pr", number=4)
