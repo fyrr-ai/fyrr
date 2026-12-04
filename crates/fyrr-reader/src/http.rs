@@ -51,12 +51,12 @@ const CLIENT_CLOSED_REQUEST: StatusCode = match StatusCode::from_u16(499) {
     Err(_) => unreachable!(),
 };
 
-#[derive(Clone)]
+/// What every request shares, behind one `Arc`: a request copies none of it.
 struct HttpState {
     admission: Arc<admission::Admission>,
     service: crate::serve::McpService,
     namespaces: Arc<Namespaces>,
-    config: Config,
+    config: Arc<Config>,
     public: reqwest::Url,
     /// Absent when only API keys authenticate callers.
     auth: Option<crate::auth::Authenticator>,
@@ -80,7 +80,7 @@ impl HttpState {
 
 /// A namespace this reader serves: its configuration, admission and scheduler.
 struct Served {
-    config: Config,
+    config: Arc<Config>,
     admission: Arc<admission::Admission>,
     service: crate::serve::McpService,
 }
@@ -633,7 +633,11 @@ fn route_label(request: &Request) -> &'static str {
         _ => json_tool(request).map_or("other", |(tool, _, _)| tool),
     }
 }
-async fn boundary(State(state): State<HttpState>, mut request: Request, next: Next) -> Response {
+async fn boundary(
+    State(state): State<Arc<HttpState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let route = route_label(&request);
     let arrived = tokio::time::Instant::now();
     request.extensions_mut().insert(arrived);
@@ -647,7 +651,7 @@ async fn boundary(State(state): State<HttpState>, mut request: Request, next: Ne
     );
     response
 }
-async fn boundary_inner(state: HttpState, mut request: Request, next: Next) -> Response {
+async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next) -> Response {
     let h = state.http();
     let public = &state.public;
     let expected = public.authority().to_owned();
@@ -849,14 +853,9 @@ async fn authenticate_mcp(
         }
     }
     // An API key is hashed in the namespace it acts in, as that identity binds it.
-    let scoped;
-    let config = match needs.namespace {
-        Some(name) if name != state.config.namespace.name => {
-            scoped = state.namespaces.config(name);
-            &scoped
-        }
-        _ => &state.config,
-    };
+    let namespace = needs
+        .namespace
+        .unwrap_or(state.config.namespace.name.as_str());
     let authenticated = timeout_at(deadline, async {
         match (token, &state.auth) {
             // Only a reader whose own configuration declares API keys takes
@@ -865,7 +864,7 @@ async fn authenticate_mcp(
                 if !state.config.identity.api_keys.is_empty()
                     && token.starts_with(fyrr_core::config::API_KEY_PREFIX) =>
             {
-                crate::auth::api_key(config, &token)
+                crate::auth::api_key(&state.config, namespace, &token)
             }
             (Ok(token), Some(auth)) => auth.authenticate(&token).await,
             _ => Err(Unauthorized),
@@ -950,9 +949,9 @@ async fn authenticate_mcp(
         (None, false)
     };
     let (config, admission): (_, &admission::Admission) = match &named {
-        Some(Named::Served(served)) => (&served.config, &served.admission),
+        Some(Named::Served(served)) => (&*served.config, &served.admission),
         Some(Named::Opening(opening)) => (&opening.config, &opening.admission),
-        None => (&state.config, &state.admission),
+        None => (&*state.config, &state.admission),
     };
     // The lookup of an API key precedes everything else, a cancellation included.
     let admit = || async {
@@ -1112,7 +1111,7 @@ impl hyper::body::Body for AccountedBody {
     }
 }
 
-async fn metadata(State(state): State<HttpState>) -> axum::Json<serde_json::Value> {
+async fn metadata(State(state): State<Arc<HttpState>>) -> axum::Json<serde_json::Value> {
     let h = state.http();
     let Some(oidc) = state.oidc() else {
         unreachable!("the metadata routes are registered only with an OIDC configuration");
@@ -1122,7 +1121,7 @@ async fn metadata(State(state): State<HttpState>) -> axum::Json<serde_json::Valu
             "scopes_supported":[oidc.scope],
             "bearer_methods_supported":["header"]}))
 }
-async fn readiness(State(state): State<HttpState>) -> Response {
+async fn readiness(State(state): State<Arc<HttpState>>) -> Response {
     if let Some(auth) = &state.auth
         && !auth.ready().await
     {
@@ -1202,7 +1201,7 @@ async fn tool_json(request: Request) -> Response {
 /// `POST /v1/namespaces/{namespace}/prewarm`: opens and warms the namespace in
 /// the background, for the caller the boundary has admitted. It takes no
 /// arguments: no body, or an empty object.
-async fn prewarm(State(state): State<HttpState>, request: Request) -> Response {
+async fn prewarm(State(state): State<Arc<HttpState>>, request: Request) -> Response {
     let Some(named) = request.extensions().get::<Named>().cloned() else {
         unreachable!("the HTTP boundary admits a prewarm before routing it");
     };
@@ -1230,7 +1229,7 @@ async fn prewarm(State(state): State<HttpState>, request: Request) -> Response {
 /// `GET /v1/namespaces[?prefix=P]`: the names of the namespaces that start with
 /// `P` and with the `namespace_prefix` of the caller's key, in name order. The
 /// boundary has admitted the caller; the only query member is `prefix`.
-async fn list_namespaces(State(state): State<HttpState>, request: Request) -> Response {
+async fn list_namespaces(State(state): State<Arc<HttpState>>, request: Request) -> Response {
     let Some(subject) = request
         .extensions()
         .get::<crate::auth::AuthenticatedSubject>()
@@ -1256,7 +1255,7 @@ async fn list_namespaces(State(state): State<HttpState>, request: Request) -> Re
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable),
     }
 }
-async fn refresh(State(state): State<HttpState>, request: Request) -> Response {
+async fn refresh(State(state): State<Arc<HttpState>>, request: Request) -> Response {
     let Some(credential) = &state.http().operator_credential else {
         unreachable!("the refresh route is registered only with an operator credential");
     };
@@ -1380,7 +1379,7 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
             namespaces.make_room(&requester, &reply).await;
         }
     });
-    let state = HttpState {
+    let state = Arc::new(HttpState {
         admission,
         service: service.clone(),
         namespaces,
@@ -1396,7 +1395,7 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
         })),
         limits: Arc::new(Mutex::new(BTreeMap::new())),
         refresh: Arc::new(Mutex::new(None)),
-    };
+    });
 
     let mut transport = StreamableHttpServerConfig::default().enforce_origin_validation();
     transport.max_request_body_bytes = MAX_REQUEST_BYTES;

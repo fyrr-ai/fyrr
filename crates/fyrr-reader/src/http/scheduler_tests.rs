@@ -28,13 +28,13 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     config.reader.http.as_mut().unwrap().public_url = format!("{url}/mcp");
-    let state = HttpState {
+    let state = Arc::new(HttpState {
         namespaces: Arc::new(Namespaces::new(
             process,
             budget,
             api_keys,
             Arc::new(Served {
-                config: config.clone(),
+                config: Arc::new(config.clone()),
                 admission: admission.clone(),
                 service: service.clone(),
             }),
@@ -50,8 +50,8 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
             .public_url
             .parse()
             .unwrap(),
-        auth: Some(crate::auth::Authenticator::new(&config).unwrap()),
-        config,
+        auth: Some(crate::auth::Authenticator::new(&Arc::new(config.clone())).unwrap()),
+        config: Arc::new(config),
         permits: Arc::new(Semaphore::new(MAX_REQUESTS_IN_FLIGHT)),
         controls: Arc::new(Semaphore::new(MAX_CONTROLS_IN_FLIGHT)),
         control_limits: Arc::new(Mutex::new(ControlLimits {
@@ -61,7 +61,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
         })),
         limits: Arc::new(Mutex::new(BTreeMap::new())),
         refresh: Arc::new(Mutex::new(None)),
-    };
+    });
     let router = Router::new()
         .route("/readyz", get(readiness))
         .layer(middleware::from_fn_with_state(state.clone(), boundary))

@@ -746,7 +746,12 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         ..Default::default()
     });
     let subject = |key: &str| {
-        let mut subject = crate::auth::api_key(&config, &std::env::var(key).unwrap()).unwrap();
+        let mut subject = crate::auth::api_key(
+            &config,
+            &config.namespace.name,
+            &std::env::var(key).unwrap(),
+        )
+        .unwrap();
         subject.identity = Some(reader.head.identity.clone());
         subject
     };

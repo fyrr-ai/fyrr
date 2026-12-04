@@ -582,3 +582,29 @@ fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
     );
     STORE_CLOCK_SKEW.store(0, Ordering::Relaxed);
 }
+
+/// An API key acting in another namespace is hashed as that namespace's own
+/// configuration hashes it, not as the configured one, and that is the
+/// subject a caller authenticates as there.
+#[test]
+fn an_api_key_is_hashed_in_the_namespace_it_acts_in() {
+    let config = fyrr_core::config::parse(
+        "[namespace]\nname='first'\n[storage]\nuri='s3://bucket'\n\
+         [embedding]\nendpoint='https://embed.invalid'\n\
+         [identity]\nhashing_key={env='PATH'}\n",
+    )
+    .unwrap()
+    .config;
+    let secret = format!("{}{}", fyrr_core::config::API_KEY_PREFIX, "a".repeat(43));
+    let mut other = config.clone();
+    other.namespace.name = "second".into();
+    let elsewhere = api_key_subject_in(&config, "second", &secret).unwrap();
+    assert_eq!(elsewhere, api_key_subject(&other, &secret).unwrap());
+    assert_ne!(elsewhere, api_key_subject(&config, &secret).unwrap());
+    assert_eq!(
+        crate::auth::api_key(&config, "second", &secret)
+            .unwrap()
+            .key,
+        elsewhere
+    );
+}

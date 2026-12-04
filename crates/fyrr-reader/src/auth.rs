@@ -89,13 +89,17 @@ impl Trust {
 /// before anything is hashed. The subject says nothing about whether the key
 /// exists: admission looks it up in the identity, so an unknown and a removed
 /// key fail the same way.
-pub(crate) fn api_key(config: &Config, token: &str) -> Result<AuthenticatedSubject> {
+pub(crate) fn api_key(
+    config: &Config,
+    namespace: &str,
+    token: &str,
+) -> Result<AuthenticatedSubject> {
     if !is_api_key_secret(token) {
         return Err(Unauthorized);
     }
     Ok(AuthenticatedSubject {
         read_storage: false,
-        key: crate::storage::api_key_subject(config, token)?,
+        key: crate::storage::api_key_subject_in(config, namespace, token)?,
         expires: i64::MAX,
         identity: None,
         api_key: Some(crate::storage::api_key_deployment_hash(config, token)?),
@@ -103,7 +107,7 @@ pub(crate) fn api_key(config: &Config, token: &str) -> Result<AuthenticatedSubje
 }
 #[derive(Clone)]
 pub(crate) struct Authenticator {
-    config: Config,
+    config: Arc<Config>,
     oidc: OidcConfig,
     client: reqwest::Client,
     trust: Arc<Mutex<Trust>>,
@@ -166,7 +170,7 @@ impl Authenticator {
         });
         let _ = fetch.await;
     }
-    pub(crate) fn new(config: &Config) -> Result<Self> {
+    pub(crate) fn new(config: &Arc<Config>) -> Result<Self> {
         let oidc = config.identity.oidc.clone().ok_or(ConfigurationInvalid)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -462,7 +466,7 @@ mod refresh_tests {
             ))
             .unwrap()
             .config;
-            let mut auth = Authenticator::new(&config).unwrap();
+            let mut auth = Authenticator::new(&Arc::new(config)).unwrap();
             // Only the test ends a fetch, never the client's timeout.
             auth.client = reqwest::Client::new();
             auth

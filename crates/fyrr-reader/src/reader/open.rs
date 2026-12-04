@@ -140,9 +140,11 @@ impl PreparedReader {
         // The namespace's own settings, not this process's file, define how it is read.
         // A namespace with a reranker needs this file's `[namespace.rerank]`.
         let process_config = Arc::new(config.clone());
-        let config = &config
-            .with_settings(&policy.settings)
-            .ok_or(IncompatibleIndex)?;
+        let config = Arc::new(
+            config
+                .with_settings(&policy.settings)
+                .ok_or(IncompatibleIndex)?,
+        );
         let query_embeddings = match query_embeddings {
             Some(shared) if shared.serves(&config.embedding) => shared,
             // The first open, or a namespace recreated with another profile.
@@ -154,11 +156,11 @@ impl PreparedReader {
         };
         let mirror = Arc::new(mirror.for_publication(&manifest));
         if config.reader.http.is_none() {
-            Self::principal_tokens(config, &identity, &policy, None)?;
+            Self::principal_tokens(&config, &identity, &policy, None)?;
         }
         let (dataset, mirror_pin, generation_state, native_session, preparation_reservation) =
             Self::open_generation(
-                config,
+                &config,
                 &manifest,
                 &mirror,
                 shared_session,
@@ -166,7 +168,7 @@ impl PreparedReader {
                 options,
             )
             .await?;
-        let indexes = verify_indices(&dataset, &manifest, config).await?;
+        let indexes = verify_indices(&dataset, &manifest, &config).await?;
         let reranker = config
             .namespace
             .rerank
@@ -184,7 +186,7 @@ impl PreparedReader {
             config: config.clone(),
             process_config,
             dataset,
-            manifest,
+            manifest: Arc::new(manifest),
             head,
             policy,
             identity,
@@ -462,38 +464,38 @@ impl PreparedReader {
                 test_hooks,
                 #[cfg(test)]
                 stage_trace: None,
-                config: config.clone(),
+                config,
                 process_config,
                 dataset,
-                manifest: manifest.clone(),
-                head: head.clone(),
-                policy_cache: policy_cache.clone(),
-                identity_cache: identity_cache.clone(),
-                head_cache: head_cache.clone(),
-                policy: policy.clone(),
-                identity: identity.clone(),
-                scope: scope.clone(),
-                admission_cache: admission_cache.clone(),
+                manifest,
+                head,
+                policy_cache,
+                identity_cache,
+                head_cache,
+                policy,
+                identity,
+                scope,
+                admission_cache,
                 admission_build_us: 0,
                 admission: Arc::new(Admission::nothing()),
                 rows_admitted: false,
                 maps_enabled: false,
-                indexes: indexes.clone(),
+                indexes,
                 fallback_probes,
-                vector_roots: vector_roots.clone(),
+                vector_roots,
                 tokenizers,
                 mirror,
-                mirror_pin: mirror_pin.clone(),
+                mirror_pin,
                 generation_state,
-                generation_id: generation_id.clone(),
+                generation_id,
                 native_session,
-                preparation_budget: preparation_budget.clone(),
-                preparation_reservation: preparation_reservation.clone(),
+                preparation_budget,
+                preparation_reservation,
                 query_embeddings,
                 reranker,
                 control_store,
-                control_backend: control_backend.clone(),
-                control_root: control_root.clone(),
+                control_backend,
+                control_root,
                 filter_selection: None,
                 response_claim: None,
                 execution_slot: None,
