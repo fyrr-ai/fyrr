@@ -1,5 +1,6 @@
 """Fixed content, aggregates, revisions, quarantine and acknowledged cursors."""
 
+import contextlib
 import hashlib
 import json
 from dataclasses import replace
@@ -194,8 +195,9 @@ def test_changed_files_request_count(github, index):
         f"repository={verification} total={len(github.requests)}"
     )
     assert blobs == commits == 10
-    assert verification == 5
-    assert len(github.requests) == 33
+    # One more check of the repository, right before its files are handed over.
+    assert verification == 6
+    assert len(github.requests) == 34
 
 
 def test_title_opens_the_first_section_so_it_is_searchable(github, index):
@@ -400,8 +402,8 @@ def reads(github, start, path):
 
 def test_a_conversation_is_read_once_per_run(github, index):
     """Thirty new comments name the issue thirty times in the comment feed,
-    the listing names it once more and the rotation is due to refresh it: it
-    is read once, its comments in one page."""
+    and the listing names it once more: it is read once, its comments in one
+    page. The rotation refreshes issue 2 in this run."""
     github.page_size = 100
     github.topic(number=1)
     github.topic(number=2)
@@ -428,7 +430,8 @@ def test_a_known_conversation_needs_no_read_to_resolve_a_comment(github, index):
     github.comment(number=1, body="New.")
     start = len(github.requests)
     assert list(index.sync()) == [ISSUE.format(101, 1)]
-    assert reads(github, start, REPO + "/issues/1") == 3
+    # Read for the comment, then refreshed by the rotation: three each.
+    assert reads(github, start, REPO + "/issues/1") == 6
 
 
 def test_a_child_list_on_one_page_is_read_once(github, index):
@@ -439,8 +442,10 @@ def test_a_child_list_on_one_page_is_read_once(github, index):
         github.comment(number=2, body=f"Two pages {n}.")
     start = len(github.requests)
     assert len(index.sync()) == 2
-    assert reads(github, start, REPO + "/issues/1/comments") == 1
-    assert reads(github, start, REPO + "/issues/1") == 2
+    # The listing names issue 1, and the rotation refreshes it: each read
+    # takes its comments in one request.
+    assert reads(github, start, REPO + "/issues/1/comments") == 2
+    assert reads(github, start, REPO + "/issues/1") == 4
     # Pages can shift between two requests: a longer list is read until two
     # reads agree.
     assert reads(github, start, REPO + "/issues/2/comments") == 4
@@ -454,8 +459,8 @@ def test_a_listed_pull_request_is_not_read_for_its_id(github, index):
     start = len(github.requests)
     assert list(index.sync()) == ["github:repo:1:pr:1001:1"]
     # The canonical read gives the ID; it is read again after each read of
-    # the comments.
-    assert reads(github, start, REPO + "/pulls/1") == 3
+    # the comments. The rotation then refreshes it the same way.
+    assert reads(github, start, REPO + "/pulls/1") == 6
 
 
 def test_a_finished_repository_advances_the_cursor_of_later_batches(github, index):
@@ -488,3 +493,130 @@ def test_a_review_takes_its_place_by_submission(github, index):
         "Review.",
         "After.",
     ]
+
+
+def test_the_feeds_are_paged_before_a_conversation_is_read(github, index):
+    github.topic(number=1)
+    index.sync()
+    github._tick += 15
+    github.topic(number=1)
+    github.comment(number=1, body="New.")
+    start = len(github.requests)
+    index.sync()
+    paths = [path for _, path, _ in github.requests[start:]]
+    assert paths.index(REPO + "/issues/1") > paths.index(REPO + "/pulls/comments")
+
+
+def test_a_listed_pull_request_that_answers_404_is_left_to_its_refresh(github, index):
+    """The issue listing names a pull request by its number alone. One that
+    answers 404 on both reads is not deleted in that run: the refresh,
+    which knows its ID, deletes it once it is due."""
+    for number in (1, 2, 3):
+        github.topic(number=number)
+    github.topic(kind="pr", number=4)
+    index.sync()
+    pr = "github:repo:1:pr:1004:4"
+    github._tick += 15
+    github.topic(kind="pr", number=4)
+    github.fail(REPO + "/pulls/4", 404, times=2)
+    # The rotation refreshes issue 2 in this run, not the pull request.
+    with contextlib.suppress(ApiError):
+        index.sync()
+    assert pr in index.published
+
+
+def test_an_issue_that_became_a_pull_request_is_read_as_one(github, index):
+    github.topic(number=1, body="Was an issue.")
+    index.sync()
+    github._tick += 15
+    github.topics[1, "pr", 1] = github.topics.pop((1, "issue", 1))
+    github.issue_ids[1, 1] = 101
+    github.topic(kind="pr", number=1, body="Now a pull request.")
+    changes = index.sync()
+    assert "github:repo:1:pr:1001:1" in changes
+
+
+def _changed_while_issue_2_is_read(github, index, change):
+    """Issues 1 and 2 are listed again and due for refresh. `change` runs
+    once issue 2 is read, after the feed read issue 1."""
+    for number in (1, 2):
+        github.topic(number=number, body=f"Body {number}.")
+    index.sync()
+    github._tick += 12 * 60
+    for number in (1, 2):
+        github.topic(number=number, body=f"Body {number}.")
+    github.after(lambda method, path, params: path == REPO + "/issues/2", change)
+    return index.sync()
+
+
+def _remove(github, repo_id=1):
+    for collection in (github.topics, github.comments, github.reviews, github.inline):
+        collection.pop((repo_id, "issue", 1), None)
+
+
+@pytest.mark.parametrize("change", ["edit", "delete", "move"])
+def test_a_refresh_due_reads_a_conversation_a_feed_read_earlier(github, index, change):
+    def apply():
+        if change == "edit":
+            github.topic(number=1, body="Edited.")
+        else:
+            _remove(github)
+        if change == "move":
+            github.repo(2)
+            github.topic(repo_id=2, number=1, body="Body 1.")
+
+    _changed_while_issue_2_is_read(github, index, apply)
+    root = ISSUE.format(101, 1)
+    if change == "edit":
+        assert index.published[root]["sections"][0]["text"].endswith("Edited.")
+    else:
+        assert root not in index.published
+
+
+@pytest.mark.parametrize("change", ["transfer", "private", "rename"])
+def test_a_repository_that_changed_before_its_changes_are_handed_over_fails_the_run(
+    github, index, change
+):
+    """Repository 1's issue waits in the batch while repository 2 is read;
+    repository 1 changes then. The check right before the hand-over fails
+    the run, and nothing is handed over."""
+    visibility = "public" if change == "private" else "private"
+    github.repo(1, visibility=visibility)
+    github.repo(2)
+    index.scope = {
+        "repositories": [
+            {"id": 1, "branch": "main", "prose": False},
+            {"id": 2, "branch": "main", "prose": False},
+        ]
+    }
+    github.topic(repo_id=1, number=1)
+
+    def apply():
+        repo = github.repos[1]
+        if change == "transfer":
+            repo["owner"] = {"id": github.account_id + 1, "type": "Organization"}
+        elif change == "private":
+            repo["visibility"] = "private"
+        else:
+            repo["full_name"] = "synthetic/renamed"
+
+    github.after(lambda method, path, params: path == "/repos/synthetic/repo-2/issues", apply)
+    with pytest.raises(ValueError, match="github_repository_changed_during_read"):
+        index.sync()
+    assert index.published == {} and index.cursor is None
+
+
+def test_a_conversation_is_read_where_its_last_mention_is(github, index):
+    """The listing names issues 1 and 2; a comment names issue 1 again. Issue
+    1 is read after issue 2, where the comment would have read it."""
+    for number in (1, 2):
+        github.topic(number=number)
+    index.sync()
+    github._tick += 15
+    for number in (1, 2):
+        github.topic(number=number)
+    github.comment(number=1, body="New.")
+    start = len(github.requests)
+    index.sync()
+    paths = [path for _, path, _ in github.requests[start:]]
+    assert paths.index(REPO + "/issues/2") < paths.index(REPO + "/issues/1")

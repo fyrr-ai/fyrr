@@ -101,12 +101,17 @@ Issue and pull-request feeds are read by `updated` timestamp with an
 overlap. Deleted comments do not update their parent, so the connector also
 rotates through published conversations with a target of 12 hours; on large
 repositories or under rate limits a deleted comment can stay searchable
-longer. A run reads each conversation once, after the issue and comment feeds
-are paged; a change after that is named by the next run's overlap. A comment,
-review or inline-comment list on one page is read once; a longer list is read
-until two reads agree, as its pages can shift between requests. Once a
-repository is read, every later batch of the run carries a cursor past it, so
-a run cut short does not read it again. Files are enumerated each pass and reread when the branch head, blob,
+longer. The feeds name each conversation once per run: it is read after the
+issue and comment feeds are paged, where its last mention is, and a change
+after that is named by the next run's overlap. A conversation due for refresh
+is read again. One that answers 404 is deleted only when it does so on every
+read its mentions would have made, at least two, and the repository is
+unchanged. A comment, review or inline-comment list on one page is read once; a
+longer list is read until two reads agree, as its pages can shift between
+requests. Each repository with a change in a batch is read again right before
+the batch is handed over, and one that moved or changed name or visibility
+fails the run. Once a repository is read, every later batch of the run carries
+a cursor past it, so a run cut short does not read it again. Files are enumerated each pass and reread when the branch head, blob,
 repository name, visibility or archived flag changes; file URLs pin the commit.
 
 ## Permissions

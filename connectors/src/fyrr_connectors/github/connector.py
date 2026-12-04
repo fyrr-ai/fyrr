@@ -89,6 +89,11 @@ class GitHub(Connector[Settings, Scope]):
         endpoint = "pulls" if ref.kind == FeedKind.PR else "issues"
         parent = self.client.get(repo.path + f"/{endpoint}/{ref.number}")
         repo.verify(self.client)
+        self._bind(repo, ref, parent)
+        return parent
+
+    def _bind(self, repo: Repository, ref: ConversationRef | Hint, parent: dict[str, Any]):
+        """The read conversation is the one named, in the repository read."""
         if (ref.id is not None and object_id(parent) != ref.id) or parent.get(
             "number"
         ) != ref.number:
@@ -102,7 +107,6 @@ class GitHub(Connector[Settings, Scope]):
                 raise ValueError("github_object_parent_changed")
         elif parent.get("repository_url") != self.client.origin + repo.path:
             raise ValueError("github_object_parent_changed")
-        return parent
 
     def _part(self, repo: Repository, ref: ConversationRef, entry: dict[str, Any], kind: str):
         object_id(entry)
@@ -242,18 +246,20 @@ class GitHub(Connector[Settings, Scope]):
             readers=self.context.readers if self.context.permissions == "fixed" else (),
         )
 
-    def _read(self, repo: Repository, hint: Hint) -> Upsert | Delete | None:
-        # A conversation is read once per run, so a 404 is asked again before
-        # it deletes: a one-off 404 must not drop a conversation no later
-        # listing names.
-        for attempt in range(2):
+    def _read(self, repo: Repository, hint: Hint, reads: int = 2) -> Upsert | Delete | None:
+        """Read the conversation `hint` names. One that answers 404 is asked
+        again, up to `reads` times in all: the reads its feeds named it for
+        before a run read each conversation once. It is gone only when every
+        read answers 404 and the repository is unchanged; any other failure,
+        a repository check's included, fails the run."""
+        endpoint = "pulls" if hint.kind == FeedKind.PR else "issues"
+        for attempt in range(reads):
             try:
-                before = self._parent(repo, hint)
-                break
+                before = self.client.get(repo.path + f"/{endpoint}/{hint.number}")
             except ApiError as error:
                 if error.status != 404 and not error.moved:
                     raise
-                if attempt == 0:
+                if attempt + 1 < reads:
                     continue
                 if Repository.read(self.client, repo.id) != repo:
                     raise ValueError("github_repository_moved_during_read") from None
@@ -263,6 +269,9 @@ class GitHub(Connector[Settings, Scope]):
                 if self.known.get(root):
                     return Delete(root_id=root, source_revision="absent")
                 return None
+            repo.verify(self.client)
+            self._bind(repo, hint, before)
+            break
         ref = ConversationRef(repo.id, hint.kind, object_id(before), hint.number)
         try:
             rendered = self._conversation(repo, ref, before)
@@ -278,6 +287,16 @@ class GitHub(Connector[Settings, Scope]):
         durable = cursor or Cursor(state.fingerprint).encode()
         limits = self.context.limits
         batcher = ContentBatcher(limits)
+        # The repositories of the changes pending in `batcher`.
+        pending: set[int] = set()
+
+        def flush(frontier: str) -> ContentBatch:
+            # Each repository is checked right before its changes are handed
+            # over: one that moved, or changed name or visibility, fails the run.
+            for repo_id in sorted(pending):
+                self.repos[repo_id].verify(self.client)
+            pending.clear()
+            return ContentBatch(changes=batcher.take()[1], cursor=frontier)
 
         def hand(change: Upsert | Delete | None):
             if change is None:
@@ -309,8 +328,9 @@ class GitHub(Connector[Settings, Scope]):
             # A full batch is handed over when the next change arrives, so a
             # failed read keeps the changes before it pending, as it did.
             if batcher.full or not batcher.fits(encoded):
-                yield ContentBatch(changes=batcher.take()[1], cursor=durable)
+                yield flush(durable)
             batcher.add(encoded)
+            pending.add(int(change.root_id.split(":")[2]))
             if isinstance(change, Upsert):
                 self.known[change.root_id] = change.source_revision
             else:
@@ -333,18 +353,31 @@ class GitHub(Connector[Settings, Scope]):
                 if (ref := ConversationRef.decode(root)) is not None and ref.repo_id == item.id
             }
             # Each conversation the feeds name is read once, after both are
-            # paged: a change after `frontier` is named again by the next run.
+            # paged, where its last mention would have read it: a change after
+            # `frontier` is named again by the next run. `reads` counts the
+            # reads of it the mentions made before: one per listing entry,
+            # two per comment (its parent, then the conversation).
             hints: dict[int, Hint] = {}
+            reads: dict[int, int] = {}
+            mentions: list[tuple[Hint, int]] = []
+            # A pull request the listing names is resolved by its canonical
+            # read; the listing's kind wins over a published root, as an issue
+            # can become a pull request.
             for hint in listed:
-                hints.setdefault(
-                    hint.number, hint if hint.id is not None else numbers.get(hint.number, hint)
-                )
-            for hint in comment_hints(
-                self.client, repo, item, previous.since, {**numbers, **hints}
-            ):
+                mentions.append((hint, 1))
                 hints.setdefault(hint.number, hint)
-            for hint in hints.values():
-                yield from hand(self._read(repo, hint))
+            mentions += (
+                (hint, 2)
+                for hint in comment_hints(
+                    self.client, repo, item, previous.since, {**numbers, **hints}
+                )
+            )
+            hints = {}
+            for hint, count in mentions:
+                hints[hint.number] = hints.pop(hint.number, hint)
+                reads[hint.number] = reads.get(hint.number, 0) + count
+            for number, hint in hints.items():
+                yield from hand(self._read(repo, hint, max(2, reads[number])))
             refresh = sorted(
                 (
                     ref
@@ -367,9 +400,10 @@ class GitHub(Connector[Settings, Scope]):
             remaining = [ref for ref in refresh if (ref.id, int(ref.kind == FeedKind.PR)) > rotate]
             # Fill the budget across the wrap: a short tail must not add a poll.
             candidates = (remaining + refresh[: max(0, budget - len(remaining))])[:budget]
+            # A scheduled refresh is read even when a feed named it earlier in
+            # the run: it is the run's latest read of that conversation.
             for ref in candidates:
-                if ref.number not in hints:
-                    yield from hand(self._read(repo, Hint(ref.kind, ref.number, ref.id)))
+                yield from hand(self._read(repo, Hint(ref.kind, ref.number, ref.id)))
             completed = budget >= len(remaining)
             next_rotate = (
                 (candidates[-1].id, int(candidates[-1].kind == FeedKind.PR))
@@ -449,7 +483,7 @@ class GitHub(Connector[Settings, Scope]):
             state.observed.add(item.id)
             # Batches after this one start past the repository just read.
             durable = state.encode()
-        yield ContentBatch(changes=batcher.take()[1], cursor=state.encode())
+        yield flush(state.encode())
 
     def _ids(self, repo: Repository, item: RepositoryScope):
         for hint in conversations(self.client, repo, item, None):

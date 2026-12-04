@@ -45,6 +45,9 @@ class FakeGitHub:
         self.commits: dict[str, dict[str, str]] = {}
         self.blobs: dict[str, bytes] = {}
         self.acls: dict[int, list[dict]] = {}
+        #: The issue ID of a pull request, by repository and number: an issue
+        #: converted to a pull request keeps its own.
+        self.issue_ids: dict[tuple[int, int], int] = {}
         self.requests: list[tuple[str, str, dict]] = []
         self.sleeps: list[float] = []
         self._tick = 0
@@ -332,7 +335,7 @@ class FakeGitHub:
                     continue
                 topic = self._topic(owner, kind, ordinal)
                 if route == "issues" and kind == "pr":
-                    topic["id"] = 2000 + ordinal
+                    topic["id"] = self.issue_ids.get((repo_id, ordinal), 2000 + ordinal)
                     topic["pull_request"] = {}
                 if params.get("since") and topic["updated_at"] < params["since"]:
                     continue
@@ -368,7 +371,7 @@ class FakeGitHub:
                 topic = self._topic(*key)
                 if topic and kind == "pr" and tail[0] == "issues":
                     topic["pull_request"] = {}
-                    topic["id"] = 2000 + ordinal
+                    topic["id"] = self.issue_ids.get((repo_id, ordinal), 2000 + ordinal)
                 return (200, topic, {}) if topic else (404, {}, {})
             collection = (
                 self.reviews

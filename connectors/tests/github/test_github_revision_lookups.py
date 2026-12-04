@@ -1,7 +1,12 @@
 """Revision callbacks of the content entry point: the effective view, drained
 when the run opens, answers every root; no root is asked for alone."""
 
+import contextlib
 from dataclasses import replace
+
+import pytest
+
+from fyrr_connectors.github.client import ApiError
 
 
 def counted(index):
@@ -82,3 +87,41 @@ def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
     deleted = [run for run in range(4, 12) if later(run).get(issue, {}).get("op") == "delete"]
     assert len(deleted) == 1
     assert issue not in index.published
+
+
+def test_a_repository_check_that_answers_404_fails_the_run(github, index):
+    """The issue answers; the repository checks after it answer 404. That
+    is no evidence the issue is gone: the run fails and keeps it."""
+    github.topic(body="Issue body.")
+    index.sync()
+    issue = "github:repo:1:issue:101:1"
+    github._tick += 15
+    github.topic(body="Issue body.")
+    github.after(
+        lambda method, path, params: path == "/repos/synthetic/repo-1/issues/1",
+        lambda: github.fail("/repositories/1", 404, times=2),
+    )
+    with pytest.raises(ApiError):
+        index.sync()
+    assert issue in index.published
+    github._faults.clear()
+    for _ in range(3):
+        github._tick += 15
+        index.sync()
+        assert issue in index.published
+
+
+def test_404s_on_fewer_reads_than_its_mentions_made_keep_an_issue(github, index):
+    """The listing and a comment name the issue: three reads before a run
+    read each conversation once. Two transient 404s do not delete it."""
+    github.topic(body="Issue body.")
+    index.sync()
+    issue = "github:repo:1:issue:101:1"
+    github._tick += 15
+    github.topic(body="Issue body.")
+    github.comment(body="New comment.")
+    github.fail("/repos/synthetic/repo-1/issues/1", 404, times=2)
+    # A run that fails keeps the issue too.
+    with contextlib.suppress(ApiError):
+        index.sync()
+    assert issue in index.published
