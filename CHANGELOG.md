@@ -26,14 +26,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   a `max_retries` or `backoff`, out of range when it is made; `None` and an `httpx.Timeout`
   are taken as before ([#774](https://github.com/fyrr-ai/fyrr/issues/774)).
 
-- A Slack run splits the published roots by channel and kind once, instead of decoding
-  every root again per channel. Window text is unescaped once: typed `&lt;` and `<@U…>`
-  stay as typed, and a mention inside a display name, such as `Renée <@U003>`, stays as
-  written instead of being expanded with one more `users.info` read. A window whose text
-  has such an entity gets a new revision and is published once more when the rotation
-  reaches it. Threads, the channel reads after each thread, history reads and requests are
-  as before; on the fake, content syncs of text without entities and permission reads make
-  the same requests ([#763](https://github.com/fyrr-ai/fyrr/issues/763)).
+- The Slack connector changes of [#818](https://github.com/fyrr-ai/fyrr/pull/818) are
+  reverted. Window text is still unescaped twice, a known defect left for a later change
+  with a `render.FORMAT` bump ([#763](https://github.com/fyrr-ai/fyrr/issues/763)).
 
 - Google Drive builds its service-account credentials once per API and derives them per
   user. A user's sessions close after the last content or permission feed read as that

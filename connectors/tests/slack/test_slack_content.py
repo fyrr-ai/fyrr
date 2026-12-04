@@ -207,15 +207,6 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(slac
     assert len(sizes) == 2 and max(sizes) <= limit
 
 
-def test_slack_window_text_is_unescaped_once(slack, slack_index):
-    """Slack escapes `&`, `<` and `>` in text. A user who typed `&lt;` and a
-    literal `<@U001>` keeps both: neither is unescaped twice, nor read as a
-    mention."""
-    slack.post(text="&amp;lt; &lt;@U001&gt; &lt;b&gt; &amp; <@U001>")
-    texts = [section["text"] for section in next(iter(slack_index.sync().values()))["sections"]]
-    assert texts == ["&lt; <@U001> <b> & @Fixture author"]
-
-
 def test_a_channel_that_changes_after_its_last_thread_read_fails_the_listing(slack, slack_index):
     """C001 turns private right after the listing read its last thread, and is
     public again while C002 is read: only the read of C001 after its last
@@ -346,3 +337,21 @@ def test_a_message_invalid_in_one_history_range_and_valid_in_the_next_counts(sla
     assert [section["text"] for change in changes.values() for section in change["sections"]] == [
         "Valid again."
     ]
+
+
+def test_a_published_window_id_with_a_leading_zero_does_not_stop_the_listing(slack, slack_index):
+    """A published window root whose stamp has a leading zero names the same
+    window: the listing reads it by the key it was published under."""
+    from fyrr_connectors.slack.connector import root
+    from fyrr_connectors.slack.feeds import timestamp
+
+    slack.page_size = 100
+    oldest = slack.post()
+    for _ in range(9):
+        slack.post(seconds=400)
+    slack_index.sync()
+    key = root("T001", "C001", "window", timestamp(oldest["ts"]))
+    alias = key.replace(":window:", ":window:0")
+    slack_index.revisions[alias] = slack_index.revisions.pop(key)
+    slack.remove("C001", oldest["ts"])
+    assert slack_index.listing()
