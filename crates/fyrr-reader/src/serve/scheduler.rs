@@ -152,6 +152,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 control,
                 served,
                 worker_count,
+                cap,
                 #[cfg(test)]
                 sample_events: observed_samples,
             }
@@ -182,13 +183,19 @@ type ExecutionResult = (
 type PreparationCompletion = <VersionPreparation as std::future::Future>::Output;
 
 /// How often the scheduler loop passes while it has work: a request pending
-/// or running, a check, a warming or a prewarm. Idle, it passes only when
-/// something wakes it or one of its timers is due.
+/// or running, a check, a warming or a prewarm. Idle, it passes when
+/// something wakes it, when one of its timers is due, and, unless dormant,
+/// every [`IDLE_TICK`].
 const TICK: Duration = Duration::from_millis(10);
 /// A gap between two passes of the scheduler loop, or past a timer of an
 /// idle loop, that means the process did not run: far above the tick and a
 /// busy host's scheduling delay.
 const STALL: Duration = Duration::from_secs(1);
+/// How often an idle scheduler that is not dormant passes: well below
+/// [`STALL`], so that a gap from a pass at most this old says the process did
+/// not run. A dormant one has no tick: it answers no request before a check
+/// has read the head.
+const IDLE_TICK: Duration = Duration::from_millis(500);
 /// How long requests wait for the version check that follows such a gap
 /// before they are answered from the version the reader holds.
 const VERSION_WAIT: Duration = Duration::from_secs(2);
@@ -253,6 +260,7 @@ struct Scheduler {
     control: mpsc::Receiver<oneshot::Sender<Result<Value>>>,
     served: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
     worker_count: usize,
+    cap: usize,
     #[cfg(test)]
     sample_events: tokio::sync::broadcast::Sender<Value>,
 }
@@ -457,13 +465,14 @@ impl Scheduler {
                 reader.generation_state != crate::generation::GenerationState::WarmReady
             })
     }
-    /// When an idle loop must pass next: its next version check, unless
-    /// dormant; when it falls dormant; when a warming is due; when a retired
-    /// pin expires. `None`: only a request, a prewarm, a signal, a control
-    /// or room made wakes it.
+    /// When an idle loop must pass next: unless dormant, at its idle tick and
+    /// its next version check; when it falls dormant; when a warming is due;
+    /// when a retired pin expires. `None`: only a request, a prewarm, a
+    /// signal, a control or room made wakes it.
     fn timer(&self, now: Instant) -> Option<Instant> {
         let template = self.template.as_ref();
         let due = [
+            (!self.dormant).then_some(now + IDLE_TICK),
             (!self.dormant).then_some(self.next_check),
             (self.sleeps && !self.dormant).then_some(self.last_request + self.interval),
             template
@@ -480,9 +489,10 @@ impl Scheduler {
     }
     /// A process that did not run for a while missed its version checks: an
     /// environment frozen between requests runs only while it serves one, and
-    /// a suspended host does not run at all. A busy loop passes every 10 ms;
-    /// an idle one is taken to have run until it woke or until its timer,
-    /// whichever came first. A longer gap on either clock says the process
+    /// a suspended host does not run at all. A busy loop passes every 10 ms,
+    /// an idle one at least every [`IDLE_TICK`] unless dormant, and an idle
+    /// loop is taken to have run until it woke or until its timer, whichever
+    /// came first. A longer gap on either clock says the process
     /// did not run. When a check is due after such a gap it starts in this
     /// pass, or again once a check the gap cut off ends, and requests wait for
     /// it ([`VERSION_WAIT`] from the gap) rather than answer from a version
@@ -541,12 +551,16 @@ impl Scheduler {
     }
     fn dispatch(&mut self, now: Instant) {
         // The oldest request that no longer waits for a check: one with
-        // little time must not expire behind one that can wait longer.
+        // little time must not expire behind one that can wait longer. Only
+        // the first `cap` requests, in arrival order, are candidates: the
+        // ones after them are held only to be answered at their deadline or
+        // cancellation, and never run ahead of an earlier one.
         while !self.handover
             && !self.idle.is_empty()
             && let Some(next) = self
                 .pending
                 .iter()
+                .take(self.cap)
                 .position(|job| !self.awaits_check(job, now))
         {
             let Ok(permit) = self.native_slots.clone().try_acquire_owned() else {

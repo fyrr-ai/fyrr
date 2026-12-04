@@ -3380,3 +3380,112 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
         "[served, an older one, cut] GETs: intact, purged, trimmed, trimmed and purged"
     );
 }
+
+/// A stdio reader stopped (SIGSTOP) for more than six seconds, which resumes
+/// just after a version check came due, notices that it did not run: its
+/// first answer comes from the publication made while it was stopped.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_reader_stopped_past_its_check_answers_from_the_new_publication() {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    let (config, root) = setup_on(Backend::Local);
+    publish_kept(&config, &root);
+    let seen = Seen::default();
+    let delay = Arc::new(AtomicBool::new(false));
+    let observe = seen.hook();
+    let slow = delay.clone();
+    let hook: BoundaryHook = Arc::new(move |request, body, after| {
+        observe(request, body, after);
+        if !after && request.contains("/head.json ") && slow.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        false
+    });
+    let (observed, stop, _observer) = behind(
+        root.join("observed.toml"),
+        &checked_every(&config, "6s"),
+        hook,
+    );
+    let mut client = super::tools::Mcp::open(&observed);
+    let first = served(&mut client).unwrap().0;
+    sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
+    seen.settle();
+    let mark = seen.len();
+    let until = Instant::now() + Duration::from_secs(8);
+    while seen.since(mark).0 == 0 {
+        assert!(Instant::now() < until, "no periodic check");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let checked = Instant::now();
+    std::thread::sleep(Duration::from_millis(200));
+    client.signal("STOP");
+    success(&config, &["writer", "commit"]);
+    let second = super::coordination::publication(&config)
+        .await
+        .1
+        .publication_id;
+    assert_ne!(first, second);
+    delay.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(6300).saturating_sub(checked.elapsed()));
+    let elapsed = checked.elapsed();
+    client.signal("CONT");
+    assert!(
+        elapsed < Duration::from_millis(6650),
+        "the test missed its resume window: {elapsed:?}"
+    );
+    let actual = served(&mut client).unwrap().0;
+    stop.store(true, Ordering::SeqCst);
+    drop(client);
+    assert_eq!(
+        actual, second,
+        "the first answer after a resume at {elapsed:?}, previous publication {first}"
+    );
+}
+
+/// With one request at a time, a cached read that arrives while an earlier
+/// strong read waits for its check answers only after it, in arrival order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_cached_read_waits_behind_an_earlier_strong_one() {
+    use std::sync::atomic::Ordering;
+    let (_config, root, text, namespace, key) = keyed("readers=['usr:budget']");
+    let held = Arc::new(AtomicBool::new(false));
+    let toggle = held.clone();
+    let (gate, hook) = super::corrections::RequestGate::new(move |request, _, after| {
+        !after && request.contains("/head.json ") && toggle.load(Ordering::SeqCst)
+    });
+    let text = text.replace("[reader]", "[reader]\nconcurrency=1");
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
+    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let ask = |level: &str| {
+        reader
+            .client
+            .post(format!("{}/v1/namespaces/{namespace}/query", reader.base))
+            .bearer_auth(&key)
+            .json(&json!({"query":"ledger","consistency":level}))
+            .send()
+    };
+    assert_eq!(ask("cached").await.unwrap().status(), 200);
+    held.store(true, Ordering::SeqCst);
+    let first = tokio::spawn(ask("strong"));
+    gate.entered();
+    let mut second = tokio::spawn(ask("cached"));
+    let early = tokio::time::timeout(Duration::from_millis(1100), &mut second)
+        .await
+        .ok();
+    gate.release();
+    assert_eq!(first.await.unwrap().unwrap().status(), 200);
+    let overtook = early.is_some();
+    let answered = match early {
+        Some(response) => response,
+        None => second.await,
+    };
+    assert_eq!(answered.unwrap().unwrap().status(), 200);
+    stop.store(true, Ordering::SeqCst);
+    reader.stop().await;
+    assert!(
+        !overtook,
+        "the cached read answered before the strong read's check was released"
+    );
+}
