@@ -1107,8 +1107,20 @@ def authorization_summary(out):
     summary = {}
     for subject, _ in SUBJECTS:
         keys = [k for k in out.get("keys", []) if k["subject"] == subject]
+        # A key with any answer but 200 (a deadline) is left out of the summary.
+        answered = [
+            k
+            for k in keys
+            if all(
+                x["status"] == 200
+                for x in [k["first_fts"], k["first_dense"], *k["warm_dense"]]
+            )
+        ]
+        keys_failed = len(keys) - len(answered)
+        keys = answered
         warm = [statistics.median(w["ms"] for w in k["warm_dense"]) for k in keys]
         line = {
+            "keys_failed": keys_failed,
             "admission_build_ms": spread(
                 [
                     1000 * metric(k["first_fts"], build, 'retired="0"')
