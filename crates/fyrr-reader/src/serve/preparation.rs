@@ -150,6 +150,7 @@ pub(super) fn prepare_version(
                 {
                     let policy: Arc<fyrr_core::publication::PolicyArtifact> =
                         crate::storage::artifact(
+                            config,
                             store.as_ref(),
                             &root,
                             &head.incarnation,

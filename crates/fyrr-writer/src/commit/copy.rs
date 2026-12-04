@@ -80,8 +80,9 @@ pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
     // What the head serves, not what the manifest was published with: a source
     // retired or a directory published since must stay in force. The copy is
     // writable whether or not the source is frozen.
-    let policy = rewritable_policy(source_store.as_ref(), &source_root, &head).await?;
+    let policy = rewritable_policy(from, source_store.as_ref(), &source_root, &head).await?;
     let identity: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
+        from,
         source_store.as_ref(),
         &source_root,
         &head.incarnation,

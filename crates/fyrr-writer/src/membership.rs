@@ -567,9 +567,14 @@ pub(crate) async fn published_members_equal(
         return Ok(false);
     };
     let (store, root) = namespace_store(config)?;
-    let identity: std::sync::Arc<IdentityArtifact> =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.incarnation, &head.identity)
-            .await?;
+    let identity: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.identity,
+    )
+    .await?;
     let Some(input) = inputs(&identity)?
         .iter()
         .find(|i| i.kind == IdentityInputKind::Source && i.id == source)
@@ -632,9 +637,14 @@ pub(crate) async fn published_container_grants(
         return Ok(BTreeMap::new());
     };
     let (store, root) = namespace_store(config)?;
-    let identity: std::sync::Arc<IdentityArtifact> =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.incarnation, &head.identity)
-            .await?;
+    let identity: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.identity,
+    )
+    .await?;
     let id = format!("permissions:{source}");
     let Some(input) = inputs(&identity)?.iter().find(|i| i.id == id) else {
         return Ok(BTreeMap::new());

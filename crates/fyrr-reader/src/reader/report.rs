@@ -24,6 +24,7 @@ impl PreparedReader {
                 .is_none_or(|(pointer, _)| pointer != &current.policy)
             {
                 let policy = artifact(
+                    &self.config,
                     self.control_store.as_ref(),
                     &self.control_root,
                     &current.incarnation,

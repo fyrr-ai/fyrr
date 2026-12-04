@@ -13,9 +13,15 @@ async fn a_namespace_keeps_its_own_settings_on_storage() {
     // The namespace records the settings of the file it was created from, once
     // in its policy and once in each publication.
     let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
-        fyrr_reader::storage::artifact(store.as_ref(), &path, &head.incarnation, &head.policy)
-            .await
-            .unwrap();
+        fyrr_reader::storage::artifact(
+            &original,
+            store.as_ref(),
+            &path,
+            &head.incarnation,
+            &head.policy,
+        )
+        .await
+        .unwrap();
     assert_eq!(policy.settings.namespace, original.namespace.settings);
     assert_eq!(published.settings, policy.settings);
     let before = write_contract(&head);

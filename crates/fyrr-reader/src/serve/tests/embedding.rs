@@ -153,6 +153,7 @@ impl ParkedEmbedding {
         let head = reader.head.clone();
         let (store, root) = crate::storage::namespace_store(&config).unwrap();
         let policy = (*crate::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
+            &config,
             store.as_ref(),
             &root,
             &head.incarnation,
@@ -733,6 +734,7 @@ async fn publish_policy(
 
     let (store, root) = crate::storage::namespace_store(config).unwrap();
     let mut policy: PolicyArtifact = (*crate::storage::artifact::<PolicyArtifact>(
+        config,
         store.as_ref(),
         &root,
         &head.incarnation,

@@ -57,7 +57,11 @@ pub(super) fn prepared_kind(
             Some(rt.block_on(fyrr_reader::storage::artifact::<
                 fyrr_core::publication::PolicyArtifact,
             >(
-                store.as_ref(), &root, &head.incarnation, &head.policy
+                &loaded.config,
+                store.as_ref(),
+                &root,
+                &head.incarnation,
+                &head.policy,
             ))?)
         }
         None => None,

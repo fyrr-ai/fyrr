@@ -1757,6 +1757,7 @@ mod tests {
     }
     #[tokio::test]
     async fn generation_pointer_reads_the_immutable_object_and_checks_its_digest() {
+        let config = &crate::lease::tests::local_config("generation-pointer").0;
         let store = object_store::memory::InMemory::new();
         let root = Path::from("namespace");
         let policy: fyrr_core::publication::PolicyArtifact = fyrr_core::parse_contract(
@@ -1767,7 +1768,7 @@ mod tests {
             .await
             .unwrap();
         let read: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
-            fyrr_reader::storage::artifact(&store, &root, "incarnation", &pointer)
+            fyrr_reader::storage::artifact(config, &store, &root, "incarnation", &pointer)
                 .await
                 .unwrap();
         assert_eq!(*read, policy);
@@ -1780,6 +1781,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             fyrr_reader::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
+                config,
                 &store,
                 &root,
                 "another incarnation",

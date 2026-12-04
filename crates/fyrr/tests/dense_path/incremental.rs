@@ -808,6 +808,7 @@ async fn incremental_read_only_namespace_refuses_syncs_and_commits_what_was_prep
     let (store, namespace_root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
         fyrr_reader::storage::artifact(
+            &loaded.config,
             store.as_ref(),
             &namespace_root,
             &head.incarnation,
@@ -3772,9 +3773,15 @@ async fn incremental_bounded_member_groups_reach_the_newest_snapshot_before_firs
             .unwrap()
             .unwrap();
         let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.incarnation, &head.identity)
-                .await
-                .unwrap();
+            fyrr_reader::storage::artifact(
+                &loaded.config,
+                store.as_ref(),
+                &ns,
+                &head.incarnation,
+                &head.identity,
+            )
+            .await
+            .unwrap();
         let input = identity
             .inputs
             .iter()
@@ -4052,9 +4059,15 @@ async fn incremental_empty_content_and_permissions_keep_no_members_snapshot_back
             .unwrap()
             .unwrap();
         let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.incarnation, &head.identity)
-                .await
-                .unwrap();
+            fyrr_reader::storage::artifact(
+                &loaded.config,
+                store.as_ref(),
+                &ns,
+                &head.incarnation,
+                &head.identity,
+            )
+            .await
+            .unwrap();
         served.push(
             identity
                 .inputs
@@ -5412,9 +5425,15 @@ async fn assert_prefixes(config: &Path) {
     }
     assert!(open.values().all(|count| *count <= 2), "{open:?}");
     let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
-        fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.incarnation, &head.policy)
-            .await
-            .unwrap();
+        fyrr_reader::storage::artifact(
+            &loaded.config,
+            store.as_ref(),
+            &ns,
+            &head.incarnation,
+            &head.policy,
+        )
+        .await
+        .unwrap();
     let cursors: Vec<_> = store
         .list(Some(&ns.clone().join("cursors")))
         .try_collect()
@@ -7472,9 +7491,15 @@ impl Run {
             .unwrap()
             .unwrap();
         let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-            fyrr_reader::storage::artifact(store.as_ref(), &ns, &head.incarnation, &head.identity)
-                .await
-                .unwrap();
+            fyrr_reader::storage::artifact(
+                &loaded.config,
+                store.as_ref(),
+                &ns,
+                &head.incarnation,
+                &head.identity,
+            )
+            .await
+            .unwrap();
         let input = identity
             .inputs
             .iter()

@@ -62,13 +62,18 @@ async fn read(
     let store = LatencyStore::new(store, LATENCY);
     let pointer = publication.head.content.as_ref().unwrap();
     let caches = (ArtifactCache::default(), ArtifactCache::default());
+    let config = fyrr_core::config::parse(&format!(
+        "[namespace]\nname='{namespace}'\n[storage]\nuri='s3://open-tests'\n"
+    ))
+    .unwrap()
+    .config;
     let start = tokio::time::Instant::now();
     let result = PreparedReader::read_publication(
         &store,
         &Path::from("ns"),
         &publication.head,
         pointer,
-        namespace,
+        &config,
         (&caches.0, &caches.1),
     )
     .await;

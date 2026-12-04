@@ -67,13 +67,15 @@ pub(crate) fn takes_row_key(settings: &NamespaceSettings) -> bool {
 /// A namespace that exists: creating it again changes nothing with the same
 /// settings and is refused with other ones, which are fixed for its life.
 async fn repeat_create(
+    config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
     head: &ServingHead,
     settings: &NamespaceSettings,
 ) -> Result<()> {
     let policy: std::sync::Arc<PolicyArtifact> =
-        fyrr_reader::storage::artifact(store, root, &head.incarnation, &head.policy).await?;
+        fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.policy)
+            .await?;
     if policy.settings == *settings {
         Ok(())
     } else {
@@ -90,7 +92,7 @@ pub async fn create(config: &Config) -> Result<()> {
 pub(crate) async fn create_with(config: &Config, settings: NamespaceSettings) -> Result<()> {
     let (store, root) = namespace_store(config)?;
     if let Some(head) = fyrr_reader::storage::optional_head(config).await? {
-        return repeat_create(store.as_ref(), &root, &head, &settings).await;
+        return repeat_create(config, store.as_ref(), &root, &head, &settings).await;
     }
     match create_new(config, store.as_ref(), &root, settings.clone()).await {
         // A concurrent creation won: judge its settings as a repeated one.
@@ -98,7 +100,7 @@ pub(crate) async fn create_with(config: &Config, settings: NamespaceSettings) ->
             let head = fyrr_reader::storage::optional_head(config)
                 .await?
                 .ok_or(WriterError::ImmutableObjectConflict)?;
-            repeat_create(store.as_ref(), &root, &head, &settings).await
+            repeat_create(config, store.as_ref(), &root, &head, &settings).await
         }
         result => result,
     }
@@ -244,11 +246,13 @@ pub(crate) async fn in_use(config: &Config) -> Result<bool> {
 /// The policy `head` names, read from storage: what is changed and written back
 /// starts from what is stored, not from what this process holds.
 pub(crate) async fn rewritable_policy(
+    config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
     head: &ServingHead,
 ) -> Result<PolicyArtifact> {
     let mut policy: PolicyArtifact = (*fyrr_reader::storage::artifact_fresh::<PolicyArtifact>(
+        config,
         store,
         root,
         &head.incarnation,
@@ -299,7 +303,7 @@ pub async fn set_read_only_held(
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let head = lease.head().await?;
-    let mut policy = rewritable_policy(store.as_ref(), &root, &head).await?;
+    let mut policy = rewritable_policy(config, store.as_ref(), &root, &head).await?;
     if policy.read_only == read_only {
         return Ok(false);
     }
@@ -323,9 +327,14 @@ pub(crate) async fn ensure_writable(config: &Config, kind: SyncKind) -> Result<(
     let head = fyrr_reader::storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
-    let policy: std::sync::Arc<PolicyArtifact> =
-        fyrr_reader::storage::artifact(store.as_ref(), &root, &head.incarnation, &head.policy)
-            .await?;
+    let policy: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?;
     if policy.read_only {
         return Err(WriterError::NamespaceReadOnly);
     }

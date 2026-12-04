@@ -1484,6 +1484,7 @@ async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_publ
             .unwrap()
             .unwrap();
         fyrr_reader::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
+            &loaded.config,
             store.as_ref(),
             &namespace_root,
             &head.incarnation,

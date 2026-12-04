@@ -1013,18 +1013,37 @@ pub(crate) async fn read_through(
     Ok(dataset.with_object_store(store, Some(params)))
 }
 
+/// Where the objects of `config`'s namespace are: all that selects them in
+/// storage (the URI with its scheme, bucket or path and prefix, the endpoint,
+/// the region and the request style) and the namespace. What a process keeps
+/// of a namespace is keyed by it, never by how a store names itself.
+pub fn namespace_location(config: &Config) -> String {
+    let storage = &config.storage;
+    serde_json::json!([
+        storage.uri,
+        storage.endpoint,
+        storage.region,
+        storage.virtual_hosted_style,
+        config.namespace.name
+    ])
+    .to_string()
+}
+
 /// The artifact `pointer` names, read and checked against its digest once: a
 /// pointer names one immutable object, so this process keeps the newest
 /// `ARTIFACT_GENERATIONS` of each kind of each namespace incarnation it read,
 /// and serves those again without a request. An artifact of another
-/// incarnation, object or digest is read anew.
+/// location, incarnation, object or digest is read anew. `store` and `root`
+/// are those of `config`, as [`namespace_store`] opens them, or a wrapper of
+/// them.
 pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
+    config: &Config,
     store: &dyn object_store::ObjectStore,
     root: &Path,
     incarnation: &str,
     pointer: &GenerationPointer,
 ) -> Result<Arc<T>, StorageError> {
-    let key = ArtifactKey::of::<T>(store, root, incarnation, pointer);
+    let key = ArtifactKey::of::<T>(config, root, incarnation, pointer);
     if let Some(held) = held_artifact(&key)?
         && let Ok(held) = held.downcast::<T>()
     {
@@ -1036,12 +1055,13 @@ pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
 /// [`artifact`] read from storage whatever this process holds, as a write that
 /// rewrites what it read does: an object damaged since it was held is found.
 pub async fn artifact_fresh<T: fyrr_core::Contract + Send + Sync + 'static>(
+    config: &Config,
     store: &dyn object_store::ObjectStore,
     root: &Path,
     incarnation: &str,
     pointer: &GenerationPointer,
 ) -> Result<Arc<T>, StorageError> {
-    let key = ArtifactKey::of::<T>(store, root, incarnation, pointer);
+    let key = ArtifactKey::of::<T>(config, root, incarnation, pointer);
     read_artifact(store, root, pointer, key).await
 }
 
@@ -1075,8 +1095,8 @@ async fn read_artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
 #[derive(PartialEq)]
 struct ArtifactKey {
     kind: std::any::TypeId,
-    /// The store, as it names itself: an S3 store names its bucket.
-    store: String,
+    /// [`namespace_location`].
+    location: String,
     root: String,
     incarnation: String,
     object: String,
@@ -1084,14 +1104,14 @@ struct ArtifactKey {
 }
 impl ArtifactKey {
     fn of<T: 'static>(
-        store: &dyn object_store::ObjectStore,
+        config: &Config,
         root: &Path,
         incarnation: &str,
         pointer: &GenerationPointer,
     ) -> Self {
         Self {
             kind: std::any::TypeId::of::<T>(),
-            store: store.to_string(),
+            location: namespace_location(config),
             root: root.to_string(),
             incarnation: incarnation.to_owned(),
             object: pointer.object.clone(),
@@ -1141,8 +1161,9 @@ fn hold_artifact(
     if bytes > ARTIFACT_BYTES_KEPT {
         return Ok(());
     }
-    let same =
-        |of: &ArtifactKey| of.kind == key.kind && of.store == key.store && of.root == key.root;
+    let same = |of: &ArtifactKey| {
+        of.kind == key.kind && of.location == key.location && of.root == key.root
+    };
     while held.iter().filter(|(of, ..)| same(of)).count() >= ARTIFACT_GENERATIONS {
         let oldest = held
             .iter()
@@ -1181,8 +1202,14 @@ pub async fn with_namespace_settings(config: &Config) -> Result<Option<Config>, 
         return Ok(Some(config.clone()));
     };
     let (store, root) = namespace_store(config)?;
-    let policy: Arc<fyrr_core::publication::PolicyArtifact> =
-        artifact(store.as_ref(), &root, &head.incarnation, &head.policy).await?;
+    let policy: Arc<fyrr_core::publication::PolicyArtifact> = artifact(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?;
     Ok(config.with_settings(&policy.settings))
 }
 

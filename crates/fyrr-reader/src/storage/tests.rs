@@ -609,12 +609,24 @@ fn an_api_key_is_hashed_in_the_namespace_it_acts_in() {
     );
 }
 
+/// A configuration of namespace `held` at `uri`, and at `endpoint` if given.
+fn located(uri: &str, endpoint: Option<&str>) -> Config {
+    let endpoint = endpoint.map_or(String::new(), |endpoint| format!("endpoint='{endpoint}'\n"));
+    fyrr_core::config::parse(&format!(
+        "[namespace]\nname='held'\n[storage]\nuri='{uri}'\n{endpoint}\
+         [embedding]\nendpoint='http://127.0.0.1:9/v1'\n"
+    ))
+    .unwrap()
+    .config
+}
+
 /// An artifact is read once per namespace incarnation, object and digest: the
 /// same names in a namespace deleted and created again are read anew.
 #[tokio::test]
 async fn an_artifact_is_held_for_its_incarnation_and_digest_only() {
     use fyrr_core::publication::PolicyArtifact;
     use object_store::ObjectStoreExt;
+    let config = &located("s3://held-artifact", None);
     let store = object_store::memory::InMemory::new();
     let root = Path::from("namespaces/held-artifact");
     let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
@@ -629,18 +641,18 @@ async fn an_artifact_is_held_for_its_incarnation_and_digest_only() {
     };
     let path = Path::from(format!("{root}/{}", pointer.object));
     store.put(&path, bytes.into()).await.unwrap();
-    let first = artifact::<PolicyArtifact>(&store, &root, "first", &pointer)
+    let first = artifact::<PolicyArtifact>(config, &store, &root, "first", &pointer)
         .await
         .unwrap();
     store.delete(&path).await.unwrap();
     // Held: no read of the object, which is gone.
-    let again = artifact::<PolicyArtifact>(&store, &root, "first", &pointer)
+    let again = artifact::<PolicyArtifact>(config, &store, &root, "first", &pointer)
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&first, &again));
     // The same names, another incarnation: read, and gone.
     assert_eq!(
-        artifact::<PolicyArtifact>(&store, &root, "second", &pointer)
+        artifact::<PolicyArtifact>(config, &store, &root, "second", &pointer)
             .await
             .unwrap_err(),
         StorageError::StorageUnavailable
@@ -649,7 +661,7 @@ async fn an_artifact_is_held_for_its_incarnation_and_digest_only() {
     let mut other = pointer.clone();
     other.digest = digest(b"another");
     assert_eq!(
-        artifact::<PolicyArtifact>(&store, &root, "first", &other)
+        artifact::<PolicyArtifact>(config, &store, &root, "first", &other)
             .await
             .unwrap_err(),
         StorageError::StorageUnavailable
@@ -662,6 +674,10 @@ async fn an_artifact_is_held_for_its_incarnation_and_digest_only() {
 async fn an_artifact_held_of_one_store_is_not_served_for_another() {
     use fyrr_core::publication::PolicyArtifact;
     use object_store::ObjectStoreExt;
+    let (held_at, other_at) = (
+        located("s3://two-stores-held", None),
+        located("s3://two-stores-other", None),
+    );
     let held = object_store::memory::InMemory::new();
     let other_root = std::env::temp_dir().join(format!(
         "fyrr-other-store-{}-{}",
@@ -687,15 +703,66 @@ async fn an_artifact_held_of_one_store_is_not_served_for_another() {
     )
     .await
     .unwrap();
-    artifact::<PolicyArtifact>(&held, &root, "same", &pointer)
+    artifact::<PolicyArtifact>(&held_at, &held, &root, "same", &pointer)
         .await
         .unwrap();
     // The other store has no such object.
     assert_eq!(
-        artifact::<PolicyArtifact>(&other, &root, "same", &pointer)
+        artifact::<PolicyArtifact>(&other_at, &other, &root, "same", &pointer)
             .await
             .unwrap_err(),
         StorageError::StorageUnavailable
     );
     std::fs::remove_dir_all(other_root).unwrap();
+}
+
+/// Stores name themselves alike where they differ: an S3 store names only its
+/// bucket, and the mirror a constant. What is held is keyed by the location
+/// the configuration gives, which tells them apart.
+#[test]
+fn artifacts_are_keyed_by_the_configured_location() {
+    use fyrr_core::publication::PolicyArtifact;
+    use lance_io::object_store::WrappingObjectStore;
+    let pointer = GenerationPointer {
+        generation: 1,
+        object: "policy/1.json".into(),
+        digest: digest(b"policy"),
+    };
+    let key = |config: &Config| {
+        ArtifactKey::of::<PolicyArtifact>(config, &Path::from("ns"), "i", &pointer)
+    };
+    // Two endpoints, one bucket.
+    let s3 = |endpoint: &str| {
+        object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_region("us-east-1")
+            .with_endpoint(endpoint)
+            .build()
+            .unwrap()
+    };
+    let (a, b) = (
+        located("s3://bucket/prefix", Some("https://a.example")),
+        located("s3://bucket/prefix", Some("https://b.example")),
+    );
+    assert_eq!(
+        s3("https://a.example").to_string(),
+        s3("https://b.example").to_string()
+    );
+    assert!(key(&a) != key(&b));
+    // Two buckets behind the mirror.
+    let directory = std::env::temp_dir().join(format!(
+        "fyrr-located-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
+    let mirror = crate::mirror::MirrorStore::new(directory.clone(), 1024 * 1024).unwrap();
+    let (one, two) = (
+        mirror.wrap("control", Arc::new(object_store::memory::InMemory::new())),
+        mirror.wrap("control", Arc::new(object_store::memory::InMemory::new())),
+    );
+    assert_eq!(one.to_string(), two.to_string());
+    assert!(key(&located("s3://one/prefix", None)) != key(&located("s3://two/prefix", None)));
+    // The same location is one key.
+    assert!(key(&a) == key(&located("s3://bucket/prefix", Some("https://a.example"))));
+    std::fs::remove_dir_all(directory).ok();
 }

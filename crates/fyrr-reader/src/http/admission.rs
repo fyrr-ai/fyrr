@@ -76,8 +76,14 @@ impl Admission {
             return Ok(identity.clone());
         }
         *read = true;
-        let identity: Arc<IdentityArtifact> =
-            crate::storage::artifact(self.store.as_ref(), &self.root, incarnation, pointer).await?;
+        let identity: Arc<IdentityArtifact> = crate::storage::artifact(
+            config,
+            self.store.as_ref(),
+            &self.root,
+            incarnation,
+            pointer,
+        )
+        .await?;
         if identity.namespace != config.namespace.name || identity.generation != pointer.generation
         {
             return Err(AuthorizationUnavailable);
@@ -231,15 +237,20 @@ mod tests {
             .unwrap()
     }
     impl Fixture {
+        /// A fixture of its own storage location and namespace incarnation:
+        /// nothing another fixture read is held for it.
         async fn new() -> Self {
-            let config = fyrr_core::config::parse(concat!(
-                "[namespace]\nname='acme'\n",
-                "[storage]\nuri='s3://admission'\n",
-                "[embedding]\nendpoint='https://embed.invalid'\n",
+            static FIXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let at = FIXTURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let config = fyrr_core::config::parse(&format!(
+                "[namespace]\nname='acme'\n[storage]\nuri='s3://admission-{}-{at}'\n\
+                 [embedding]\nendpoint='https://embed.invalid'\n",
+                std::process::id()
             ))
             .unwrap()
             .config;
-            let head: ServingHead = fixture("serving-head/head.json");
+            let mut head: ServingHead = fixture("serving-head/head.json");
+            head.incarnation = format!("admission-{at}");
             let mut identity: IdentityArtifact = fixture("identity-artifact/artifact.json");
             let key = format!("key:{}", "9".repeat(64));
             identity.subjects = vec![fyrr_core::identity::SubjectBinding {
@@ -597,5 +608,46 @@ mod tests {
             }
             assert_eq!(test.authorize().await, Err(AuthorizationUnavailable));
         }
+    }
+
+    /// A fresh fixture reads its own identity, and never takes one held of
+    /// another storage location with the same names.
+    #[tokio::test]
+    async fn a_fresh_admission_reads_the_identity_of_its_own_store() {
+        let first = Fixture::new().await;
+        let second = Fixture::new().await;
+        for test in [&first, &second] {
+            let before = test.mirror.totals().requests;
+            test.admission
+                .identity(
+                    &test.config,
+                    &test.head.incarnation,
+                    &test.head.identity,
+                    &mut false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(test.mirror.totals().requests - before, 1, "its own GET");
+        }
+        // The first one's names, in a store that does not have the object.
+        let cold = Fixture::new().await;
+        cold.remote
+            .delete(&Path::from(format!(
+                "namespace/{}",
+                first.head.identity.object
+            )))
+            .await
+            .unwrap();
+        assert!(
+            cold.admission
+                .identity(
+                    &cold.config,
+                    &first.head.incarnation,
+                    &first.head.identity,
+                    &mut false,
+                )
+                .await
+                .is_err()
+        );
     }
 }

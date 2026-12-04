@@ -705,9 +705,15 @@ impl PreparedReader {
                 .as_ref()
                 .is_none_or(|(pointer, _)| pointer != &current.policy)
             {
-                let policy = artifact(store.as_ref(), root, &current.incarnation, &current.policy)
-                    .await
-                    .map_err(|_| AuthorizationUnavailable)?;
+                let policy = artifact(
+                    &self.config,
+                    store.as_ref(),
+                    root,
+                    &current.incarnation,
+                    &current.policy,
+                )
+                .await
+                .map_err(|_| AuthorizationUnavailable)?;
                 *cached = Some((current.policy.clone(), policy));
             }
             self.policy = cached.as_ref().ok_or(AuthorizationUnavailable)?.1.clone();
@@ -735,6 +741,7 @@ impl PreparedReader {
                 .is_none_or(|(pointer, _)| pointer != &current.identity)
             {
                 let identity = artifact(
+                    &self.config,
                     store.as_ref(),
                     root,
                     &current.incarnation,

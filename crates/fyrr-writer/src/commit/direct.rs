@@ -451,7 +451,7 @@ async fn publish_groups(
     let (store, root) = namespace_store(config)?;
     let head = lease.head().await?;
     // The namespace as it is now, which decides whatever the requests saw.
-    let policy = rewritable_policy(store.as_ref(), &root, &head).await?;
+    let policy = rewritable_policy(config, store.as_ref(), &root, &head).await?;
     let config = &config
         .with_settings(&policy.settings)
         .ok_or(WriterError::ConfigurationInvalid)?;

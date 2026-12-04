@@ -53,7 +53,7 @@ pub(crate) async fn commit_as(
     let read_by = head.content.clone();
     let taken = taken(config, &head).await?;
     let markers = RejectionFences::new(&taken.open_rejections);
-    let current_policy = rewritable_policy(store.as_ref(), &root, &head).await?;
+    let current_policy = rewritable_policy(config, store.as_ref(), &root, &head).await?;
     // The namespace's settings change only by a schema request: a configuration
     // that does not carry the ones the policy holds now judges no batch, rather
     // than rejecting it for good.
@@ -595,24 +595,33 @@ static UNCHANGED: std::sync::Mutex<Vec<Unchanged>> = std::sync::Mutex::new(Vec::
 const UNCHANGED_MAX: usize = 16;
 
 /// What an identity build of `head` under `config` is remembered by: the
-/// pointers, and the configuration it reads, with the API keys' secrets: a
-/// changed reader grant or key builds again.
-fn unchanged_key(config: &Config, head: &ServingHead) -> Result<Unchanged> {
-    let secrets = config
-        .identity
-        .api_keys
-        .iter()
-        .map(|key| {
-            key.key
-                .resolve(&fyrr_core::config::ProcessEnvironment)
-                .map(|secret| digest(secret.expose().as_bytes()))
-                .unwrap_or_default()
-        })
-        .collect::<Vec<_>>();
-    let read = serde_json::to_vec(&(&config.identity, &config.sources, secrets))
+/// pointers, and the configuration it reads with a digest of each secret that
+/// shapes what it writes (the hashing and encryption keys and the API keys'
+/// secrets), never the secret itself: a changed reader grant, source or key
+/// builds again.
+fn unchanged_key(
+    config: &Config,
+    head: &ServingHead,
+    env: &dyn fyrr_core::config::Environment,
+) -> Result<Unchanged> {
+    let secret = |reference: Option<&fyrr_core::config::SecretRef>| {
+        reference
+            .and_then(|reference| reference.resolve(env).ok())
+            .map(|secret| digest(secret.expose().as_bytes()))
+            .unwrap_or_default()
+    };
+    let identity = &config.identity;
+    let secrets = [
+        secret(identity.hashing_key.as_ref()),
+        secret(identity.encryption_key.as_ref()),
+    ]
+    .into_iter()
+    .chain(identity.api_keys.iter().map(|key| secret(Some(&key.key))))
+    .collect::<Vec<_>>();
+    let read = serde_json::to_vec(&(identity, &config.sources, secrets))
         .map_err(|_| WriterError::ConfigurationInvalid)?;
     Ok((
-        (dataset_uri(config), head.incarnation.clone()),
+        (namespace_location(config), head.incarnation.clone()),
         head.identity.clone(),
         head.policy.clone(),
         digest(&read),
@@ -642,8 +651,9 @@ async fn next_identity(
     epoch: u64,
 ) -> Result<(std::sync::Arc<IdentityArtifact>, bool)> {
     let current_identity: std::sync::Arc<IdentityArtifact> =
-        fyrr_reader::storage::artifact(store, root, &head.incarnation, &head.identity).await?;
-    let built = unchanged_key(config, head)?;
+        fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.identity)
+            .await?;
+    let built = unchanged_key(config, head, &fyrr_core::config::ProcessEnvironment)?;
     let unchanged = || {
         UNCHANGED
             .lock()
@@ -1296,25 +1306,59 @@ mod tests {
 mod fences_tests {
     use super::*;
 
-    /// An identity build is remembered with the configuration it read: a
-    /// reader grant taken from the configuration builds again.
+    /// An identity build is remembered with the configuration it read and
+    /// the secrets that shape it: a reader grant taken from the configuration,
+    /// a changed source or a changed key builds again.
     #[test]
     fn an_unchanged_identity_is_remembered_with_its_configuration() {
+        use fyrr_core::config::SecretRef;
         let (config, _) = crate::lease::tests::local_config("unchanged-key");
         let path = crate::repo().join("fixtures/contracts/serving-head/head.json");
         let head: ServingHead = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let env = |name: &str| Some(format!("value-of-{name}"));
         let mut granted = config.clone();
         granted.identity.stdio_user = Some("me".into());
         granted.identity.stdio_readers = vec!["usr:me".into()];
-        let key = unchanged_key(&granted, &head).unwrap();
-        assert_eq!(key, unchanged_key(&granted, &head).unwrap());
+        granted.identity.hashing_key = Some(SecretRef {
+            env: "HASHING".into(),
+        });
+        granted.identity.encryption_key = Some(SecretRef {
+            env: "ENCRYPTION".into(),
+        });
+        let key = unchanged_key(&granted, &head, &env).unwrap();
+        assert_eq!(key, unchanged_key(&granted, &head, &env).unwrap());
         let mut revoked = granted.clone();
         revoked.identity.stdio_readers.clear();
-        assert_ne!(key, unchanged_key(&revoked, &head).unwrap());
+        assert_ne!(key, unchanged_key(&revoked, &head, &env).unwrap());
+        // Only the sources differ.
         let mut sourced = granted.clone();
-        sourced.sources = config.sources.clone();
-        sourced.identity.stdio_readers = vec!["usr:me".into(), "grp:all".into()];
-        assert_ne!(key, unchanged_key(&sourced, &head).unwrap());
+        sourced.sources = fyrr_core::config::parse(
+            "[namespace]\nname='unchanged-key'\n[storage]\nuri='s3://bucket/unchanged'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [[sources]]\nid='docs'\ntype='test'\npermissions='sync'\nreaders=['grp:eng']\n",
+        )
+        .unwrap()
+        .config
+        .sources;
+        assert!(!sourced.sources.is_empty());
+        assert_ne!(key, unchanged_key(&sourced, &head, &env).unwrap());
+        // The same variables, other values.
+        for rotated in ["HASHING", "ENCRYPTION"] {
+            let other = |name: &str| {
+                Some(if name == rotated {
+                    "rotated".to_owned()
+                } else {
+                    format!("value-of-{name}")
+                })
+            };
+            assert_ne!(
+                key,
+                unchanged_key(&granted, &head, &other).unwrap(),
+                "{rotated}"
+            );
+        }
+        // The values are digested, never kept.
+        assert!(!format!("{key:?}").contains("value-of-"));
     }
 
     fn envelope(kind: &str) -> PreparedEnvelope {

@@ -46,7 +46,7 @@ pub(crate) async fn change_schema(
     LeaseGuard::with(config, |lease| async move {
         let (store, root) = namespace_store(config)?;
         let mut head = lease.head().await?;
-        let current = rewritable_policy(store.as_ref(), &root, &head).await?;
+        let current = rewritable_policy(config, store.as_ref(), &root, &head).await?;
         // Judged under the lease, against the policy the head serves.
         if current.read_only {
             return Err(WriterError::NamespaceReadOnly);

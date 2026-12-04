@@ -129,7 +129,7 @@ impl PreparedReader {
             &root,
             &head,
             pointer,
-            &config.namespace.name,
+            config,
             (&policy_cache, &identity_cache),
         )
         .await?;
@@ -258,7 +258,7 @@ impl PreparedReader {
         root: &object_store::path::Path,
         head: &ServingHead,
         pointer: &fyrr_core::publication::ContentPointer,
-        namespace: &str,
+        config: &fyrr_core::config::Config,
         (policy_cache, identity_cache): (
             &ArtifactCache<PolicyArtifact>,
             &ArtifactCache<IdentityArtifact>,
@@ -273,15 +273,18 @@ impl PreparedReader {
                     .as_ref()
                     .is_none_or(|(pointer, _)| pointer != &head.policy)
                 {
-                    let policy =
-                        artifact::<PolicyArtifact>(store, root, &head.incarnation, &head.policy)
-                            .await
-                            .map_err(|error| match error {
-                                crate::storage::StorageError::NamespaceLayoutOld => {
-                                    NamespaceLayoutOld
-                                }
-                                _ => AuthorizationUnavailable,
-                            })?;
+                    let policy = artifact::<PolicyArtifact>(
+                        config,
+                        store,
+                        root,
+                        &head.incarnation,
+                        &head.policy,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        crate::storage::StorageError::NamespaceLayoutOld => NamespaceLayoutOld,
+                        _ => AuthorizationUnavailable,
+                    })?;
                     *cached = Some((head.policy.clone(), policy));
                 }
                 Ok::<_, ReaderError>(cached.as_ref().ok_or(AuthorizationUnavailable)?.1.clone())
@@ -293,6 +296,7 @@ impl PreparedReader {
                     .is_none_or(|(pointer, _)| pointer != &head.identity)
                 {
                     let identity = artifact::<IdentityArtifact>(
+                        config,
                         store,
                         root,
                         &head.incarnation,
@@ -309,7 +313,7 @@ impl PreparedReader {
             },
         );
         let manifest = manifest?;
-        if manifest.namespace != namespace
+        if manifest.namespace != config.namespace.name
             || manifest.publication_id != pointer.publication_id
             || manifest.lance_version != pointer.lance_version
         {
