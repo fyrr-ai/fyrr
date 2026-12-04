@@ -63,6 +63,7 @@ async fn source_reads(
 /// and the walk of a chain read, and no body.
 ///
 /// [`classify`]: crate::commit::classify
+#[derive(Clone)]
 struct StatusLink {
     id: String,
     source_id: String,
@@ -362,39 +363,66 @@ pub(crate) async fn discard(
     Ok(())
 }
 
+/// What [`cleanup_held`] reads of an envelope, kept as it is read: the rest of its
+/// body is dropped.
+struct Held {
+    path: Path,
+    link: StatusLink,
+    of_namespace: bool,
+    created_at: chrono::DateTime<chrono::Utc>,
+    /// A listing part that is not its read's last.
+    open_part: bool,
+    /// [`crate::commit::part_before`].
+    part_before: Option<String>,
+    /// The snapshot object of a members part.
+    members: Option<String>,
+}
+
+impl Held {
+    fn of(config: &Config, path: &Path, envelope: PreparedEnvelope) -> Self {
+        let part_before = crate::commit::part_before(&envelope).cloned();
+        let (open_part, members) = match envelope.payload {
+            EnvelopePayload::Reconcile(ref listing) => (!listing.last, None),
+            EnvelopePayload::Members(ref part) => (false, Some(part.snapshot_object.clone())),
+            _ => (false, None),
+        };
+        Self {
+            path: path.clone(),
+            of_namespace: envelope.namespace == config.namespace.name,
+            created_at: envelope.created_at,
+            open_part,
+            part_before,
+            members,
+            link: StatusLink::from(envelope),
+        }
+    }
+}
+
 /// Deletes the envelopes that are old and over. Returns how many, and the members
 /// objects that the rest of the log names, none when an envelope does not parse.
 pub(crate) async fn cleanup_held(
     config: &Config,
     lease: &crate::lease::LeaseGuard,
 ) -> Result<(usize, Option<BTreeSet<String>>)> {
-    discard_purged(config, lease).await?;
+    let policy = discard_purged(config, lease).await?;
     let head = lease.head().await?;
-    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let (store, _, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
     let objects = crate::commit::envelope_objects(config).await?;
     let taken = crate::commit::taken(config, &head).await?;
-    let (envelopes, unreadable) = crate::commit::read_envelopes(config, &objects).await?;
+    let (envelopes, unreadable) =
+        crate::commit::read_envelopes_with(config, &objects, |path, e| Held::of(config, path, e))
+            .await?;
     let mut members = BTreeSet::new();
-    let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
-        fyrr_reader::storage::artifact(
-            config,
-            store.as_ref(),
-            &root,
-            &head.incarnation,
-            &head.policy,
-        )
-        .await?;
     // The chains are walked as the committer walks them: what is on
     // a chain stays, and so does what the committer waits on. An envelope that
     // is dead goes after `MAX_ENVELOPE_AGE`.
     let listed: BTreeMap<_, _> = envelopes
         .iter()
-        .filter(|(_, e)| e.namespace == config.namespace.name)
-        .filter(|(_, e)| !taken.contains(&e.envelope_id))
-        .map(|(_, e)| (e.envelope_id.clone(), e.clone()))
+        .filter(|held| held.of_namespace && !taken.contains(&held.link.id))
+        .map(|held| (held.link.id.clone(), held.link.clone()))
         .collect();
     let keys = (listed.values())
-        .map(|e| (e.source_id.clone(), e.kind))
+        .map(|link| (link.source_id.clone(), link.kind))
         .collect();
     let (chains, _) = crate::commit::chains(
         config,
@@ -411,28 +439,28 @@ pub(crate) async fn cleanup_held(
     };
     let envelopes: Vec<_> = envelopes
         .into_iter()
-        .map(|(path, envelope)| {
-            let waits = !taken.contains(&envelope.envelope_id);
-            let state = waits.then(|| crate::commit::classify(&envelope, &facts));
-            (path, envelope, state)
+        .map(|held| {
+            let waits = !taken.contains(&held.link.id);
+            let state = waits.then(|| crate::commit::classify(&held.link, &facts));
+            (held, state)
         })
         .collect();
     // What waits needs the parts before it of its read, and so does the end of an open
     // listing: its last part is not taken, and none of it is refused.
     let by_id: BTreeMap<_, _> = (envelopes.iter())
-        .map(|(_, envelope, _)| (envelope.envelope_id.clone(), envelope))
+        .map(|(held, _)| (held.link.id.clone(), held))
         .collect();
     let mut parts = BTreeSet::new();
-    for (_, envelope, state) in &envelopes {
-        let id = &envelope.envelope_id;
-        let open = matches!(&envelope.payload, EnvelopePayload::Reconcile(p) if !p.last)
+    for (held, state) in &envelopes {
+        let link = &held.link;
+        let open = held.open_part
             && taken
-                .watermark(&envelope.source_id, envelope.kind)
-                .is_some_and(|end| end.id == *id)
-            && !taken.open_rejections.contains(id)
-            && !policy.retired_sources.contains_key(&envelope.source_id);
-        let mut part = (state.is_some() || open).then_some(envelope);
-        while let Some(before) = part.and_then(crate::commit::part_before) {
+                .watermark(&link.source_id, link.kind)
+                .is_some_and(|end| end.id == link.id)
+            && !taken.open_rejections.contains(&link.id)
+            && !policy.retired_sources.contains_key(&link.source_id);
+        let mut part = (state.is_some() || open).then_some(held);
+        while let Some(before) = part.and_then(|held| held.part_before.as_ref()) {
             part = by_id
                 .get(before)
                 .copied()
@@ -440,9 +468,9 @@ pub(crate) async fn cleanup_held(
         }
     }
     let mut retired = Vec::new();
-    for (path, envelope, state) in envelopes {
-        let id = &envelope.envelope_id;
-        let end = taken.watermark(&envelope.source_id, envelope.kind);
+    for (held, state) in envelopes {
+        let id = &held.link.id;
+        let end = taken.watermark(&held.link.source_id, held.link.kind);
         let kept = match state {
             Some(state) => state != State::Dead,
             // Of what is taken, the watermark holds the lease generation that a new
@@ -451,15 +479,12 @@ pub(crate) async fn cleanup_held(
         };
         if kept
             || retired.len() as u64 >= fyrr_reader::storage::group_max_rows()
-            || crate::maintenance::age(envelope.created_at)
-                .is_some_and(|age| age < MAX_ENVELOPE_AGE)
+            || crate::maintenance::age(held.created_at).is_some_and(|age| age < MAX_ENVELOPE_AGE)
         {
-            if let EnvelopePayload::Members(part) = envelope.payload {
-                members.insert(part.snapshot_object);
-            }
+            members.extend(held.members);
             continue;
         }
-        retired.push(path);
+        retired.push(held.path);
     }
     let deletion_store = store.as_ref();
     let deleted = crate::io::bounded(retired, |path| async move {

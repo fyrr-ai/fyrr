@@ -545,8 +545,9 @@ async fn incremental_a_commit_of_many_envelopes_stays_within_its_requests_on_sto
 const ENVELOPE_LOG: (usize, usize) = (50, 300);
 /// What the commit and the maintenance run of `ENVELOPE_LOG` read of the log at most:
 /// envelope `GET`s and `LIST`s. Measured on the RustFS fixture: the commit 100 and 3,
-/// the maintenance run 608 and 48 to 51.
-const ENVELOPE_LOG_READS: ((usize, usize), (usize, usize)) = ((100, 3), (608, 51));
+/// the maintenance run 304 and 48 (608 and 48 to 51 before the version cleanup skipped
+/// what is taken by name).
+const ENVELOPE_LOG_READS: ((usize, usize), (usize, usize)) = ((100, 3), (304, 51));
 
 /// Writes `count` content envelopes of the epoch `epoch`, one document each.
 fn sync_envelopes(worker: &Path, root: &Path, epoch: &str, count: usize) {
@@ -558,7 +559,8 @@ fn sync_envelopes(worker: &Path, root: &Path, epoch: &str, count: usize) {
 }
 
 /// What one commit over `ENVELOPE_LOG.0` waiting envelopes, and one maintenance run over
-/// a log of `ENVELOPE_LOG.1` applied ones, read of the envelope log.
+/// a log of `ENVELOPE_LOG.1` applied ones, read of the envelope log; the commit reads
+/// envelopes at once, not one after another.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
@@ -567,9 +569,34 @@ async fn incremental_envelope_log_reads_of_a_commit_and_a_maintenance_run_on_sto
     let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
     let (waiting, applied) = ENVELOPE_LOG;
     sync_envelopes(&worker, &root, "waiting", waiting);
+    // The first envelope read is held until another starts, as it does when they are
+    // read at once, or for at most 5 s.
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let overlapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (seen, overlap) = (reads.clone(), overlapped.clone());
     let started = std::time::Instant::now();
-    let committed = listings::counted(&commit, listings::commit_at);
+    let (committed, output) =
+        listings::counted_with(&commit, listings::commit_at, move |request| {
+            use std::sync::atomic::Ordering::SeqCst;
+            if request != "GET envelopes" || seen.fetch_add(1, SeqCst) > 0 {
+                return;
+            }
+            let held = std::time::Instant::now();
+            while seen.load(SeqCst) < 2 && held.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            overlap.store(seen.load(SeqCst) >= 2, SeqCst);
+        });
     let commit_ms = started.elapsed().as_millis();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        overlapped.load(std::sync::atomic::Ordering::SeqCst),
+        "the envelopes were read one after another"
+    );
     for round in 1..applied / waiting {
         sync_envelopes(&worker, &root, &format!("applied{round}"), waiting);
         publish(&commit);
@@ -601,6 +628,66 @@ async fn incremental_envelope_log_reads_of_a_commit_and_a_maintenance_run_on_sto
         maintain_reads.0 <= maintain_budget.0 && maintain_reads.1 <= maintain_budget.1,
         "{maintained:?}"
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The objects of the envelope log.
+async fn envelope_count(config: &Path) -> usize {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    fyrr_writer::commit::envelope_objects(&loaded.config)
+        .await
+        .unwrap()
+        .len()
+}
+
+/// What each envelope read waits in the cleanup case, as a remote store answers.
+const ENVELOPE_READ_LATENCY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// A maintenance run over a log of `ENVELOPE_LOG.1` applied envelopes past their age,
+/// each read after `ENVELOPE_READ_LATENCY`, deletes them within a step of 2 s. Read one
+/// after another, as before #737, the step failed as `maintenance_step_deadline`.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_cleanup_of_a_long_log_ends_within_its_step_on_storage() {
+    let setup = setup_sized(Backend::selected(), 8);
+    let (worker, commit, root) = fixture_host_at(8, true, "listings", setup);
+    let (waiting, applied) = ENVELOPE_LOG;
+    for round in 0..applied / waiting {
+        sync_envelopes(&worker, &root, &format!("applied{round}"), waiting);
+        publish(&commit);
+    }
+    let logged = envelope_count(&commit).await;
+    assert!(logged >= applied, "{logged}");
+    let text = std::fs::read_to_string(&commit).unwrap();
+    std::fs::write(
+        &commit,
+        format!("{text}\n[writer.maintenance]\nstep_max_duration = '2s'\n"),
+    )
+    .unwrap();
+    fyrr_core::clock::advance(fyrr_core::limits::MAX_ENVELOPE_AGE * 2).unwrap();
+    let (_, output) = listings::counted_with(
+        &commit,
+        |config| {
+            host_command(config)
+                .args(["writer", "maintain"])
+                .output()
+                .unwrap()
+        },
+        |request| {
+            if request == "GET envelopes" {
+                std::thread::sleep(ENVELOPE_READ_LATENCY);
+            }
+        },
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // What the watermark holds stays.
+    let left = envelope_count(&commit).await;
+    assert!(left < logged / 10, "{left} of {logged} left");
     std::fs::remove_dir_all(root).unwrap();
 }
 
