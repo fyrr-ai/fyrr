@@ -41,13 +41,16 @@ pub async fn run(
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| WriterError::SignalUnavailable)?;
     let stop = Arc::new(AtomicBool::new(false));
-    let requested = stop.clone();
+    // The administration listener stops where `stop` is set.
+    let stop_admin = tokio_util::sync::CancellationToken::new();
+    let (requested, requested_admin) = (stop.clone(), stop_admin.clone());
     let mut shutdown = tokio::spawn(async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {},
             _ = term.recv() => {},
         }
         requested.store(true, Ordering::Release);
+        requested_admin.cancel();
     });
     // A change of the served head, which carries rejections, makes
     // every source due: a task of its own counts them, so that a long commit
@@ -83,7 +86,7 @@ pub async fn run(
         None => None,
     };
     let (writes, mut queue) = crate::commit::Queue::new();
-    let admin = crate::admin::start(&loaded.config, stop.clone(), writes).await?;
+    let admin = crate::admin::start(&loaded.config, stop_admin.clone(), writes).await?;
     let (found, mut idle) = tokio::sync::mpsc::channel(1);
     let serve = &loaded.config.writer.serve;
     let api = loaded.config.namespace.settings.write_api.is_some() && admin.is_some();
@@ -311,6 +314,7 @@ pub async fn run(
     }
     queue.close().await;
     stop.store(true, Ordering::Release);
+    stop_admin.cancel();
     if let Some(metrics) = metrics {
         metrics.abort();
     }

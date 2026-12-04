@@ -1096,6 +1096,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The reader keeps serving after a failed accept, where it used to exit with
+  `transport_unavailable`. A peer that left before its accept is skipped; any other error,
+  such as running out of file descriptors, is logged as `telemetry listener=accept_failed`
+  and retried after one second. The metrics and administration listeners share the same
+  accept loop ([#768](https://github.com/fyrr-ai/fyrr/issues/768)).
+
 - A GitHub permission pass reads each repository's collaborator list as one consistent
   snapshot: GitHub pages it by offset, so a change between two pages could shift it. The
   list is read again until two reads agree; if none of four do, the pass fails with

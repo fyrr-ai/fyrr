@@ -31,6 +31,7 @@ lance-index.workspace = true
 lance-table.workspace = true
 object_store.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 futures.workspace = true
 hex.workspace = true
 half.workspace = true

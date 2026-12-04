@@ -17,10 +17,7 @@ use fyrr_reader::storage::{
 };
 use ring::hmac;
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 struct AdminState {
@@ -402,7 +399,7 @@ async fn process_request(
 
 pub(crate) async fn start(
     config: &Config,
-    stop: Arc<AtomicBool>,
+    stop: tokio_util::sync::CancellationToken,
     writes: tokio::sync::mpsc::UnboundedSender<crate::commit::Write>,
 ) -> Result<Option<tokio::task::JoinHandle<Result<(), WriterError>>>> {
     if config.namespace.settings.write_api.is_some() && !config.writer.serve.committer {
@@ -464,18 +461,19 @@ pub(crate) async fn start(
         .map_err(|_| WriterError::AdminListenUnavailable)?;
     let task = tokio::spawn(async move {
         let router = Router::new().fallback(handle).with_state(state.clone());
-        let served = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                while !stop.load(Ordering::Acquire) {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .map_err(|_| WriterError::AdminServiceFailed);
+        // As `axum::serve` served it: only the accept loop is shared.
+        fyrr_reader::listener::serve(
+            "admin",
+            listener,
+            router,
+            fyrr_reader::listener::Connections::Axum,
+            stop,
+        )
+        .await;
         if let Some(api) = &state.write {
             api.finish().await;
         }
-        served
+        Ok(())
     });
     Ok(Some(task))
 }
