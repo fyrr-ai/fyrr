@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::connector::{ContainerGrant, CursorStep, DocumentPermission, SyncKind};
-use crate::limits::{MAX_REVISION_BYTES, check_digest, check_id, check_text};
+use crate::limits::{Json, MAX_REVISION_BYTES, check_digest, check_id, check_text, digest_json};
 use crate::version::{Contract, SchemaVersion};
 
 /// The envelope contract version written by this build.
@@ -309,8 +309,8 @@ pub struct EmbeddingRole {
 impl EmbeddingSettings {
     /// A tuple avoids JSON object-order differences between feature graphs.
     pub fn fingerprint(&self, model: &str, dimensions: u32) -> String {
-        crate::limits::digest(
-            serde_json::json!([
+        digest_json(
+            &serde_json::json!([
                 "embedding-profile-v1",
                 model,
                 dimensions,
@@ -324,9 +324,8 @@ impl EmbeddingSettings {
                 self.roles.query.input_type,
                 self.send_dimensions,
                 "exact-utf8"
-            ])
-            .to_string()
-            .as_bytes(),
+            ]),
+            Json::Compact,
         )
     }
 }

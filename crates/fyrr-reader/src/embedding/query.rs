@@ -1,8 +1,9 @@
 //! Process-owned query vectors. Entries and live request copies are charged;
 //! cache-only copies use the native generation's existing request scratch.
-use super::{EmbeddingClient, ProviderStats, Role, digest, identity};
+use super::{EmbeddingClient, ProviderStats, Role, identity};
 use crate::error::*;
 use fyrr_core::config::{DenseElement, EmbeddingConfig};
+use fyrr_core::limits::{Json, digest_json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -158,10 +159,9 @@ impl QueryEmbeddings {
         };
         for query in queries {
             // Process entries include the full profile and preserve exact UTF-8.
-            let key = digest(
-                serde_json::json!([self.profile_fingerprint, "query", query])
-                    .to_string()
-                    .as_bytes(),
+            let key = digest_json(
+                &serde_json::json!([self.profile_fingerprint, "query", query]),
+                Json::Compact,
             );
             let cached = crate::sync::lock(&self.cache)
                 .entries

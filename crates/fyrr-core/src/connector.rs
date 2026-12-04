@@ -37,9 +37,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::limits::{
-    MAX_ATTRIBUTE_BYTES, MAX_ATTRIBUTE_KEY_BYTES, MAX_ATTRIBUTES, MAX_CONNECTOR_MAP_BYTES,
+    Json, MAX_ATTRIBUTE_BYTES, MAX_ATTRIBUTE_KEY_BYTES, MAX_ATTRIBUTES, MAX_CONNECTOR_MAP_BYTES,
     MAX_CURSOR_BYTES, MAX_ID_BYTES, MAX_LABELS, MAX_METADATA_VALUE_BYTES, MAX_READER_REF_BYTES,
-    MAX_READERS, MAX_REVISION_BYTES, MAX_URI_BYTES, check_count, check_id, check_text,
+    MAX_READERS, MAX_REVISION_BYTES, MAX_URI_BYTES, check_count, check_id, check_text, json_len,
 };
 use crate::version::{Contract, ContractError, SchemaVersion, check_compatible};
 
@@ -517,13 +517,12 @@ impl DocumentMetadata {
         for label in &self.labels {
             check_text("metadata.labels[]", label, MAX_METADATA_VALUE_BYTES)?;
         }
-        if let Some(map) = &self.connector_map {
-            let bytes = serde_json::to_vec(map).map_or(usize::MAX, |bytes| bytes.len());
-            if bytes > MAX_CONNECTOR_MAP_BYTES {
-                return Err(format!(
-                    "metadata.connector_map exceeds {MAX_CONNECTOR_MAP_BYTES} bytes"
-                ));
-            }
+        if let Some(map) = &self.connector_map
+            && json_len(map, Json::Compact) > MAX_CONNECTOR_MAP_BYTES
+        {
+            return Err(format!(
+                "metadata.connector_map exceeds {MAX_CONNECTOR_MAP_BYTES} bytes"
+            ));
         }
         Ok(())
     }

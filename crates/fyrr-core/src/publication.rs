@@ -145,8 +145,19 @@ impl NamespaceSettings {
     /// Refuses a stored document that leaves a setting out, which this build
     /// would fill with its own default, and a `retrieval` or `analyzer` that
     /// leaves out one of its members.
-    fn check_complete(document: &serde_json::Value) -> Result<(), String> {
-        let stored = document.get("settings").and_then(|s| s.as_object());
+    fn check_complete(members: &crate::version::Members<'_>) -> Result<(), String> {
+        // The settings alone are read as a tree, to see which keys they write.
+        let settings: Option<serde_json::Value> = members
+            .get("settings")
+            .map(|raw| serde_json::from_str(raw.get()))
+            .transpose()
+            .map_err(|error| {
+                // The reason alone: its position is within the settings.
+                let reason = error.to_string();
+                let reason = reason.split(" at line ").next().unwrap_or_default();
+                format!("settings cannot be read: {reason}")
+            })?;
+        let stored = settings.as_ref().and_then(|s| s.as_object());
         let defaults = PersistedSettings::defaults();
         let missing =
             |stored: &serde_json::Map<String, serde_json::Value>,
@@ -228,8 +239,8 @@ pub struct RetiredSource {
 impl Contract for PolicyArtifact {
     const NAME: &'static str = "policy-artifact";
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
-    fn check_document(document: &serde_json::Value) -> Result<(), String> {
-        NamespaceSettings::check_complete(document)
+    fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
+        NamespaceSettings::check_complete(members)
     }
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
@@ -476,8 +487,8 @@ impl Contract for ContentManifest {
     const NAME: &'static str = "content-manifest";
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
 
-    fn check_document(document: &serde_json::Value) -> Result<(), String> {
-        NamespaceSettings::check_complete(document)
+    fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
+        NamespaceSettings::check_complete(members)
     }
 
     fn validate(&self) -> Result<(), String> {

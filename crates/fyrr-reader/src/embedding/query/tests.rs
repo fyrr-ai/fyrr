@@ -1,5 +1,6 @@
 use super::*;
 use crate::ReaderError;
+use crate::embedding::digest;
 
 #[test]
 fn process_query_keys_include_the_profile_and_exact_utf8() {

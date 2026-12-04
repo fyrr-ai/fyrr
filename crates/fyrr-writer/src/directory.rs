@@ -3,6 +3,7 @@ use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::directory::DirectorySnapshot;
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind, SubjectBinding};
+use fyrr_core::limits::{Json, json_len};
 use fyrr_core::{Contract, write_contract};
 use fyrr_reader::embedding::digest;
 use fyrr_reader::storage::{hash_principal, namespace_store};
@@ -234,7 +235,7 @@ pub async fn publish_held(
     head.updated_at = fyrr_core::clock::now();
     lease.publish(head).await?;
     Ok(
-        serde_json::json!({"identity_generation": generation, "changed": true, "principals": next.principals.len(), "over_limit_subjects": next.principals.iter().filter(|p| p.tokens.len() > config.identity.max_tokens_per_user as usize).count(), "artifact_bytes": write_contract(&next).len()}),
+        serde_json::json!({"identity_generation": generation, "changed": true, "principals": next.principals.len(), "over_limit_subjects": next.principals.iter().filter(|p| p.tokens.len() > config.identity.max_tokens_per_user as usize).count(), "artifact_bytes": json_len(&next, Json::Contract)}),
     )
 }
 

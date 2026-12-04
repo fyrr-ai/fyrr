@@ -1,4 +1,5 @@
 use crate::error::*;
+use fyrr_core::limits::{Json, json_len};
 use fyrr_core::mcp::{SearchHit, SearchOutput, Truncation};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -11,7 +12,10 @@ fn serialized_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 fn serialized_len<T: Serialize>(value: &T) -> Result<usize> {
-    Ok(serialized_json(value)?.len())
+    let len = json_len(value, Json::Compact);
+    #[cfg(test)]
+    BUDGET_SERIALIZED_BYTES.with(|count| count.set(count.get() + len));
+    Ok(len)
 }
 
 #[cfg(test)]
@@ -45,18 +49,6 @@ fn answer_len(output: &SearchOutput, sent: Sent) -> Result<usize> {
     }
 }
 
-/// Counts the bytes written to it and keeps none.
-struct Counted(usize);
-impl std::io::Write for Counted {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The bytes of a hit: its JSON, which `omitted_bytes` counts when it is
 /// dropped, and what it adds to the answer as sent.
 #[derive(Clone, Copy, Debug)]
@@ -76,11 +68,9 @@ fn hit_size(hit: &SearchHit, sent: Sent) -> Result<HitSize> {
         });
     }
     let text = std::str::from_utf8(&json).map_err(|_| StorageUnavailable)?;
-    let mut escaped = Counted(0);
-    serde_json::to_writer(&mut escaped, text).map_err(|_| StorageUnavailable)?;
     Ok(HitSize {
         json: json.len(),
-        sent: json.len() + escaped.0 - 2,
+        sent: json.len() + json_len(text, Json::Compact) - 2,
     })
 }
 

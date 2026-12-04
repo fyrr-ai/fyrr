@@ -9,6 +9,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A stored contract is read from its bytes without a tree of the whole document. A field
+  written twice is refused, and a data error reports its line and column in the stored
+  document ([#739](https://github.com/fyrr-ai/fyrr/issues/739)).
+
 - Google Drive builds its service-account credentials once per API and derives them per
   user. A user's sessions close after the last content or permission feed read as that
   user, and the full-ID listing's once all its reads end; no run asks for more tokens

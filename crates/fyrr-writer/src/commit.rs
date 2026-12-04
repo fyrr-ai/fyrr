@@ -9,7 +9,7 @@ use fyrr_core::config::{Config, ProcessEnvironment};
 use fyrr_core::connector::{LastEnvelope, SyncKind};
 use fyrr_core::envelope::*;
 use fyrr_core::identity::*;
-use fyrr_core::limits::{MAX_ENVELOPE_AGE, MAX_PENDING_CONTENT_ENVELOPES};
+use fyrr_core::limits::{Json, MAX_ENVELOPE_AGE, MAX_PENDING_CONTENT_ENVELOPES, json_len};
 use fyrr_core::publication::*;
 use fyrr_core::write_contract;
 use fyrr_reader::embedding::{digest, identity};
@@ -1399,7 +1399,7 @@ fn envelope_work(config: &Config, envelope: &PreparedEnvelope) -> Result<(u64, u
                     .ok_or(WriterError::EnvelopeBoundsInvalid)
             })?;
             let bytes = p.fragments.iter().flat_map(|f| &f.files).try_fold(
-                write_contract(envelope).len() as u64,
+                json_len(envelope, Json::Contract) as u64,
                 |sum, f| {
                     sum.checked_add(f.size_bytes)
                         .ok_or(WriterError::EnvelopeBoundsInvalid)
@@ -1431,15 +1431,15 @@ fn envelope_work(config: &Config, envelope: &PreparedEnvelope) -> Result<(u64, u
         // their rows in bounded steps, whatever they hold.
         EnvelopePayload::Permissions(p) => (
             (p.documents.len() + p.container_grants.len()) as u64,
-            write_contract(envelope).len() as u64,
+            json_len(envelope, Json::Contract) as u64,
         ),
-        EnvelopePayload::Members(p) => (p.principals, write_contract(envelope).len() as u64),
+        EnvelopePayload::Members(p) => (p.principals, json_len(envelope, Json::Contract) as u64),
         // A listing part is weighed by its root IDs as compact JSON: never more
         // than the header its worker's batch checker bounded, whatever the
         // envelope's own encoding adds.
         EnvelopePayload::Reconcile(p) => (
             p.root_ids.len() as u64,
-            serde_json::to_vec(&p.root_ids).map_or(u64::MAX, |json| json.len() as u64),
+            json_len(&p.root_ids, Json::Compact) as u64,
         ),
     })
 }

@@ -9,9 +9,8 @@ use fyrr_core::envelope::{EnvelopePayload, MembersPayload, PermissionsPayload, P
 use fyrr_core::identity::{
     IdentityArtifact, IdentityInput, IdentityInputKind, Principal, SubjectBinding,
 };
+use fyrr_core::limits::{Json, digest_json};
 use fyrr_core::publication::PolicyArtifact;
-use fyrr_core::write_contract;
-use fyrr_reader::embedding::digest;
 use fyrr_reader::storage::{
     api_key_deployment_hash, api_key_principal, api_key_subject, hash_principal, namespace_store,
 };
@@ -238,7 +237,7 @@ async fn member_input(
             crate::secrets::SEAL_MAX,
         )
         .await?;
-        if digest(&write_contract(&batch)) != p.snapshot_digest {
+        if digest_json(&batch, Json::Contract) != p.snapshot_digest {
             return Err(WriterError::MembershipSnapshotInvalid);
         }
         let BatchBody::PrincipalSnapshot(part) = batch.body else {
@@ -254,7 +253,7 @@ async fn member_input(
         cursor: envelope.cursor.clone(),
         body: BatchBody::PrincipalSnapshot(snapshot),
     };
-    let hash = digest(&write_contract(&batch));
+    let hash = digest_json(&batch, Json::Contract);
     if let Some(held) = inputs
         .iter()
         .find(|i| i.id == envelope.source_id && i.digest == hash)
@@ -339,7 +338,7 @@ async fn read_directory(
         )
         .await?;
         rewritten::<fyrr_core::directory::DirectorySnapshot>(snapshot.schema_version)?;
-        if digest(&write_contract(&snapshot)) != input.digest
+        if digest_json(&snapshot, Json::Contract) != input.digest
             || snapshot.namespace != config.namespace.name
             || snapshot.hashing != *hashing
         {
@@ -437,7 +436,7 @@ async fn source_grants(
         crate::secrets::SEAL_MAX,
     )
     .await?;
-    if digest(&write_contract(&batch)) != input.digest {
+    if digest_json(&batch, Json::Contract) != input.digest {
         return Err(WriterError::MembershipSnapshotInvalid);
     }
     let BatchBody::PrincipalSnapshot(snapshot) = batch.body else {
@@ -536,7 +535,7 @@ async fn container_grants(
         )
         .await?;
         rewritten::<PreparedEnvelope>(snapshot.schema_version)?;
-        if digest(&write_contract(&snapshot)) != input.digest {
+        if digest_json(&snapshot, Json::Contract) != input.digest {
             return Err(WriterError::PermissionSnapshotInvalid);
         }
         let EnvelopePayload::Permissions(payload) = snapshot.payload else {
@@ -643,7 +642,7 @@ pub(crate) async fn published_container_grants(
         &object_store::path::Path::from(format!("{root}/{}", input.object)),
     )
     .await?;
-    if digest(&write_contract(&snapshot)) != input.digest {
+    if digest_json(&snapshot, Json::Contract) != input.digest {
         return Err(WriterError::PermissionSnapshotInvalid);
     }
     let EnvelopePayload::Permissions(payload) = snapshot.payload else {
