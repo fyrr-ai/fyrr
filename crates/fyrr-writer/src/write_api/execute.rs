@@ -152,19 +152,27 @@ impl CheckedRequest {
 }
 
 /// Checks the rows of `body` against `settings`, those of the namespace `head`
-/// serves or of the one the request creates.
+/// serves or of the one the request creates. The rows are checked off the
+/// runtime: a large body does not hold up the requests beside it.
 async fn check(
     process: &Config,
     head: Option<&ServingHead>,
-    mut settings: NamespaceSettings,
-    mut body: Payload,
+    settings: NamespaceSettings,
+    body: Payload,
 ) -> Result<CheckedRequest, ApiError> {
     // An attribute of a row that the namespace does not declare takes the type
     // of its first value; it is added to the schema once the request is checked.
     // A namespace without a publication keeps its schema until it has one.
-    let added = match head {
-        Some(head) if head.content.is_some() => inferred_attributes(&body, &settings)?,
-        _ => AttributeSchema::new(),
+    let (added, body, mut settings) = match head {
+        Some(head) if head.content.is_some() => {
+            let (added, body, settings) = off_runtime(move || {
+                let added = inferred_attributes(&body, &settings);
+                (added, body, settings)
+            })
+            .await?;
+            (added?, body, settings)
+        }
+        _ => (AttributeSchema::new(), body, settings),
     };
     settings.namespace.attributes.extend(added.clone());
     let config = process.with_settings(&settings).ok_or(match head {
@@ -173,15 +181,36 @@ async fn check(
         // Only the request asks for one.
         None => WriterError::SettingsInvalid.into(),
     })?;
+    // Only an upsert builds a fragment, so only it needs the table's columns.
+    let table = head.filter(|_| !body.upserts.0.is_empty());
+    let order = attribute_order(&config, table).await?;
+    off_runtime(move || checked_request(config, settings, added, body, order)).await?
+}
+
+/// `work` on a blocking thread. A panic in it answers as one in the request's
+/// task does.
+async fn off_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| ApiError(503, "unavailable"))
+}
+
+/// The rows of `body` checked against `config`, whose attributes are in `order`.
+fn checked_request(
+    config: Config,
+    settings: NamespaceSettings,
+    added: AttributeSchema,
+    mut body: Payload,
+    order: Vec<String>,
+) -> Result<CheckedRequest, ApiError> {
     let text_key = config
         .namespace
         .settings
         .write_api
         .as_ref()
         .map_or("text", |api| api.text_attribute.as_str());
-    // Only an upsert builds a fragment, so only it needs the table's columns.
-    let table = head.filter(|_| !body.upserts.0.is_empty());
-    let order = attribute_order(&config, table).await?;
     let (rows, attributes, patches, conditions) = checked(&mut body, &config, text_key, order)?;
     let filter_writes = checked_filter_writes(&mut body, &config, text_key)?;
     let (upserted, deleted) = (rows.len() as u64, body.deletes.0.len() as u64);
