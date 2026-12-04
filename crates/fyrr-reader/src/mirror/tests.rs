@@ -1929,6 +1929,8 @@ async fn a_pinned_transaction_of_another_size_is_refused() {
     let store = mirror.wrap("s3$bucket", source);
     let read = async { store.get(&path).await?.bytes().await };
     assert!(read.await.is_err());
+    let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    assert!(!blob.exists(), "refused before it is kept");
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1946,6 +1948,31 @@ async fn a_range_past_the_end_is_refused_not_clipped() {
         content(100_000)[99_990..]
     );
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A request that fails leaves the pages of its file, as on main: a fill and
+/// a whole read, after the object is gone at the source, fail and keep the
+/// pages, which still serve.
+#[tokio::test]
+async fn a_failed_request_keeps_the_pages_it_would_replace() {
+    for whole in [false, true] {
+        let name = if whole { "kept-read" } else { "kept-fill" };
+        let f = PagedFixture::new(name, 1 << 20).await;
+        assert_eq!(f.read(0..100).await.unwrap(), PagedFixture::bytes(0)[..100]);
+        f.source.delete(&f.path).await.unwrap();
+        if whole {
+            assert!(f.store.get(&f.path).await.is_err());
+        } else {
+            let _ = f.mirror.prewarm(f.source.clone(), &f.files).await;
+        }
+        assert!(f.blob.with_extension("sparse").exists(), "{name}");
+        assert!(f.blob.with_extension("map").exists(), "{name}");
+        assert_eq!(
+            f.read(0..100).await.unwrap(),
+            PagedFixture::bytes(0)[..100],
+            "{name}: the pages still serve"
+        );
+    }
 }
 
 /// A checksum proof that cannot be read fails the read and leaves the

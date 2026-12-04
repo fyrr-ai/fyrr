@@ -276,8 +276,11 @@ impl MirrorStore {
             .download_lock(&file)
             .await
             .map_err(|_| Self::failure())?;
+        // Every pinned file has the size its manifest states, of any class:
+        // one of another size is refused before any byte is kept.
+        let stated = self.manifest_size(&file);
         let result = self
-            .populate(location, options, &counters, file, size, fill)
+            .populate(location, options, &counters, file, stated, fill)
             .await;
         object.finish().await.map_err(|_| Self::failure())?;
         result
@@ -289,10 +292,12 @@ impl MirrorStore {
         options: GetOptions,
         counters: &IoCounters,
         file: PathBuf,
-        paged: Option<u64>,
+        stated: Option<u64>,
         fill: Option<Fill>,
     ) -> Result<GetResult> {
-        let expected = paged.or(fill.map(|f| f.size));
+        // A fill states the size of the publication it warms; otherwise the
+        // pinned manifest does.
+        let expected = fill.map(|f| f.size).or(stated);
         let temporary = file.with_extension("partial");
         let _lock = self.lock.lock().await;
         let _host = self.host_lock().await.map_err(|_| Self::failure())?;
@@ -322,16 +327,21 @@ impl MirrorStore {
         // for a body nobody keeps. The download flock is ours, so a partial of
         // this name is dead.
         let mut reserved = None;
+        // Pages of the object hold at least its size: they keep its room, and
+        // are removed only once the request has answered, so that a request
+        // that fails leaves them to serve.
+        let mut paged_room = false;
         if let Some(size) = expected {
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
             let evict = fill.is_none_or(|fill| fill.evict);
+            paged_room = std::fs::symlink_metadata(file.with_extension("sparse"))
+                .is_ok_and(|pages| pages.len() >= size);
             let room = if size > self.max_bytes {
                 Self::remember_oversized(&self.oversized, file.clone());
                 false
+            } else if paged_room {
+                true
             } else if evict {
-                // The complete file supersedes any pages of the same object;
-                // their room is released before the complete file reserves its own.
-                self.remove_pages(&file).map_err(|_| Self::failure())?;
                 self.make_room(size)?
             } else {
                 self.used_bytes()?.saturating_add(size) <= self.max_bytes
@@ -350,7 +360,9 @@ impl MirrorStore {
                 .mode(0o600)
                 .open(&temporary)
                 .map_err(|_| Self::failure())?;
-            output.set_len(size).map_err(|_| Self::failure())?;
+            if !paged_room {
+                output.set_len(size).map_err(|_| Self::failure())?;
+            }
             // A partial that is left by a failed, cancelled or finished download
             // is removed with its download lock, under the host lock.
             reserved = Some(output);
@@ -369,7 +381,26 @@ impl MirrorStore {
             return self.pass_through(location, options, counters).await;
         }
         let mut output = if let Some(reserved) = reserved {
-            reserved
+            if paged_room {
+                // The complete file supersedes the pages, whose room it takes.
+                // The partial is made again at its full length: a new inode,
+                // which every process's count of used bytes reads anew.
+                let _lock = self.lock.lock().await;
+                let _host = self.host_lock().await.map_err(|_| Self::failure())?;
+                self.remove_pages(&file).map_err(|_| Self::failure())?;
+                drop(reserved);
+                Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
+                let output = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temporary)
+                    .map_err(|_| Self::failure())?;
+                output.set_len(metadata.size).map_err(|_| Self::failure())?;
+                output
+            } else {
+                reserved
+            }
         } else {
             let _lock = self.lock.lock().await;
             let _host = self.host_lock().await.map_err(|_| Self::failure())?;
