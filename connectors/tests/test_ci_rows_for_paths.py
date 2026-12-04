@@ -30,10 +30,47 @@ loader.exec_module(rows)
             ["local: retrieval-publication", "local: tools", "local: identity"],
         ),
         (
+            ["crates/fyrr-reader/src/mirror.rs"],
+            ["local: retrieval-publication", "local: tools", "local storage"],
+        ),
+        (
+            ["crates/fyrr-reader/src/serve/scheduler.rs"],
+            ["local: retrieval-publication", "local: tools", "local: identity", "local storage"],
+        ),
+        (["crates/fyrr/tests/dense_path/storage_budget.rs"], ["local storage"]),
+        (
+            ["crates/fyrr-reader/src/mirror/range.rs"],
+            ["local: retrieval-publication", "local: tools", "local storage"],
+        ),
+        (
+            ["crates/fyrr-reader/src/serve/preparation.rs"],
+            ["local: retrieval-publication", "local: tools", "local: identity", "local storage"],
+        ),
+        (
+            ["crates/fyrr-reader/src/storage.rs"],
+            ["local: retrieval-publication", "local: tools", "local storage"],
+        ),
+        (
+            ["crates/fyrr-reader/src/storage/local.rs"],
+            ["local: retrieval-publication", "local: tools", "local storage"],
+        ),
+        # Left out for wall time: other storage modules and opening a namespace.
+        (
+            [
+                "crates/fyrr-reader/src/storage/conditional.rs",
+                "crates/fyrr-reader/src/reader/open.rs",
+            ],
+            ["local: retrieval-publication", "local: tools"],
+        ),
+        (
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
             ["local: maintenance", "local: incremental"],
         ),
-        (["crates/fyrr/tests/dense_path/maintenance/staging.rs"], ["local: maintenance"]),
+        # `local storage` runs one case of the `maintenance` test module.
+        (
+            ["crates/fyrr/tests/dense_path/maintenance/staging.rs"],
+            ["local storage", "local: maintenance"],
+        ),
         (["crates/fyrr/tests/dense_path/tools.rs"], ["local: tools"]),
         (["crates/fyrr/tests/dense_path/rerank.rs"], ["local: tools"]),
         (["crates/fyrr/tests/dense_path/http_mcp.rs"], ["local: identity"]),
@@ -50,6 +87,7 @@ loader.exec_module(rows)
                 "local: retrieval-publication",
                 "local: tools",
                 "local: identity",
+                "local storage",
                 "local: maintenance",
                 "local: incremental",
             ],
@@ -62,6 +100,14 @@ loader.exec_module(rows)
     ids=[
         "reader",
         "reader-http",
+        "reader-mirror",
+        "reader-serve",
+        "storage-tests",
+        "reader-mirror-module",
+        "reader-preparation",
+        "reader-storage",
+        "reader-storage-local",
+        "reader-storage-other",
         "writer",
         "maintenance-tests",
         "tools-tests",
