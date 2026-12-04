@@ -463,6 +463,7 @@ pub(crate) async fn start(
         let router = Router::new().fallback(handle).with_state(state.clone());
         // As `axum::serve` served it: only the accept loop is shared.
         fyrr_reader::listener::serve(
+            "admin",
             listener,
             router,
             fyrr_reader::listener::Connections::Axum,

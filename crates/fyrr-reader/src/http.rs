@@ -1443,7 +1443,14 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
             metrics.abort();
         }
     });
-    crate::listener::serve(listener, router, crate::listener::Connections::Reader, stop).await;
+    crate::listener::serve(
+        "reader",
+        listener,
+        router,
+        crate::listener::Connections::Reader,
+        stop,
+    )
+    .await;
     Ok(())
 }
 

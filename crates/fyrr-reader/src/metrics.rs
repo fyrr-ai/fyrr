@@ -167,6 +167,7 @@ fn render() -> String {
 pub async fn listen(address: &str) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     Ok(tokio::spawn(crate::listener::serve(
+        "metrics",
         listener,
         router(),
         crate::listener::Connections::Reader,
@@ -257,6 +258,7 @@ mod tests {
         let url = format!("http://{}/metrics", listener.local_addr().unwrap());
         let (fault, mut faults) = tokio::sync::mpsc::unbounded_channel::<std::io::Error>();
         let task = tokio::spawn(crate::listener::serve_from(
+            "metrics",
             move |cx| match faults.poll_recv(cx) {
                 Poll::Ready(Some(error)) => Poll::Ready(Err(error)),
                 _ => listener.poll_accept(cx).map_ok(|(socket, _)| socket),

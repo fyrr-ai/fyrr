@@ -26,16 +26,19 @@ pub enum Connections {
 
 /// Serves `router` on `listener` until `stop` is cancelled, its connections
 /// as `connections` says. A failed accept never ends it: a peer that left
-/// before its accept is skipped, and any other error is retried after
-/// [`ACCEPT_BACKOFF`], which `stop` cuts short. Once `stop` is cancelled the
-/// listener closes and the connections in flight end gracefully.
+/// before its accept is skipped, and any other error is logged with `name`
+/// and retried after [`ACCEPT_BACKOFF`], which `stop` cuts short. Once `stop`
+/// is cancelled the listener closes and the connections in flight end
+/// gracefully.
 pub async fn serve(
+    name: &'static str,
     listener: tokio::net::TcpListener,
     router: Router,
     connections: Connections,
     stop: CancellationToken,
 ) {
     serve_from(
+        name,
         move |cx| listener.poll_accept(cx).map_ok(|(socket, _)| socket),
         router,
         connections,
@@ -46,6 +49,7 @@ pub async fn serve(
 
 /// [`serve`] on the sockets `accept` yields.
 pub(crate) async fn serve_from(
+    name: &'static str,
     mut accept: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<tokio::net::TcpStream>>,
     router: Router,
     kind: Connections,
@@ -76,8 +80,16 @@ pub(crate) async fn serve_from(
             // Out of descriptors or memory, or a network error the kernel
             // reports at accept. The socket stays bound and its waiting peers
             // queued; retry after a pause instead of spinning on an error that
-            // persists, and stop at once when asked to.
-            Err(_) => {
+            // persists, and stop at once when asked to. One line per pause, so
+            // a descriptor leak shows in the log.
+            Err(error) => {
+                crate::telemetry::emit(format_args!(
+                    "telemetry listener=accept_failed name={name} kind={:?} os_error={} \
+                        retry_ms={}",
+                    error.kind(),
+                    error.raw_os_error().unwrap_or(0),
+                    ACCEPT_BACKOFF.as_millis()
+                ));
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => break,
@@ -142,16 +154,21 @@ mod tests {
     use super::*;
     use axum::routing::get;
 
-    /// A listener whose accept yields the errors sent on its channel first.
+    /// A listener whose accept yields the errors sent on its channel first,
+    /// and says on `yielded` each time it has yielded one.
     fn faulty(
         listener: tokio::net::TcpListener,
+        yielded: tokio::sync::mpsc::UnboundedSender<()>,
     ) -> (
         tokio::sync::mpsc::UnboundedSender<std::io::Error>,
         impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<tokio::net::TcpStream>>,
     ) {
         let (fault, mut faults) = tokio::sync::mpsc::unbounded_channel::<std::io::Error>();
         let accept = move |cx: &mut Context<'_>| match faults.poll_recv(cx) {
-            Poll::Ready(Some(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Some(error)) => {
+                let _ = yielded.send(());
+                Poll::Ready(Err(error))
+            }
             _ => listener.poll_accept(cx).map_ok(|(socket, _)| socket),
         };
         (fault, accept)
@@ -169,9 +186,10 @@ mod tests {
     async fn answered_after_an_accept_error(kind: Connections) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let (fault, accept) = faulty(listener);
+        let (fault, accept) = faulty(listener, tokio::sync::mpsc::unbounded_channel().0);
         let stop = CancellationToken::new();
         let task = tokio::spawn(serve_from(
+            "test",
             accept,
             Router::new().route("/", get(|| async { "ok" })),
             kind,
@@ -186,8 +204,13 @@ mod tests {
         let ask = || async { client.get(&url).send().await?.error_for_status() };
         ask().await.unwrap();
         // ECONNABORTED: a peer that left; no pause.
+        let began = std::time::Instant::now();
         fault.send(std::io::Error::from_raw_os_error(103)).unwrap();
         ask().await.unwrap();
+        assert!(
+            began.elapsed() < ACCEPT_BACKOFF,
+            "paused after a peer's error"
+        );
         // EMFILE: the process is out of file descriptors. Start the clock
         // before the fault: another worker may begin the pause before this
         // one runs again, and a sleep never ends early.
@@ -200,8 +223,8 @@ mod tests {
         assert!(ask().await.unwrap_err().is_connect());
     }
 
-    /// A stop during the pause after an accept error ends the loop at once,
-    /// and a connection in flight finishes its request.
+    /// A stop during the pause after an accept error closes the listener at
+    /// once, and the loop still waits for the request in flight.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stop_during_the_pause_drains_the_connection_in_flight() {
         for kind in [Connections::Reader, Connections::Axum] {
@@ -210,8 +233,10 @@ mod tests {
     }
     async fn stop_during_the_pause(kind: Connections) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        let (fault, accept) = faulty(listener);
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/");
+        let (yielded, mut yielded_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (fault, accept) = faulty(listener, yielded);
         let stop = CancellationToken::new();
         let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -227,7 +252,7 @@ mod tests {
                 }
             }),
         );
-        let task = tokio::spawn(serve_from(accept, router, kind, stop.clone()));
+        let task = tokio::spawn(serve_from("test", accept, router, kind, stop.clone()));
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let request = tokio::spawn({
             let (client, url) = (client.clone(), url.clone());
@@ -235,9 +260,24 @@ mod tests {
         });
         entered_rx.recv().await.unwrap();
         fault.send(std::io::Error::from_raw_os_error(24)).unwrap();
-        tokio::task::yield_now().await;
+        // The loop has the error: it is in the pause or about to enter it.
+        yielded_rx.recv().await.unwrap();
         let stopped = std::time::Instant::now();
         stop.cancel();
+        // The listener closes although a request is in flight...
+        while tokio::net::TcpStream::connect(addr).await.is_ok() {
+            assert!(
+                stopped.elapsed() < ACCEPT_BACKOFF,
+                "the stop waited for the pause"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // ...and the loop waits for that request.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !task.is_finished(),
+            "the request in flight was not waited for"
+        );
         release.notify_one();
         assert_eq!(request.await.unwrap().unwrap(), "ok");
         task.await.unwrap();
