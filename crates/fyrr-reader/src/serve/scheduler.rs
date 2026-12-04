@@ -133,6 +133,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 selected_samples: 0,
                 completed_samples: 0,
                 pending: VecDeque::new(),
+                waiting: VecDeque::new(),
                 hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                     .unwrap_or_else(|error| panic!("signal: {error:?}")),
                 tick: {
@@ -246,6 +247,10 @@ struct Scheduler {
     selected_samples: u64,
     completed_samples: u64,
     pending: VecDeque<Job>,
+    /// Jobs beyond the concurrency, in arrival order: those main leaves in
+    /// the channel. Only their deadline and cancellation are seen; each
+    /// enters `pending` through [`Self::on_job`] once `pending` has room.
+    waiting: VecDeque<Job>,
     hup: tokio::signal::unix::Signal,
     tick: tokio::time::Interval,
     /// Set when the loop last waited idle: until its next timer, if any.
@@ -273,12 +278,14 @@ impl Scheduler {
         loop {
             let now = Instant::now();
             self.notice_stall(now);
+            self.admit_waiting();
             let sampling_idle = sampling.is_empty();
             self.end_prewarm(now);
             if self.sleeps
                 && !self.dormant
                 && now >= self.last_request + self.interval
                 && self.pending.is_empty()
+                && self.waiting.is_empty()
                 && self.input.is_empty()
                 && self.running.is_empty()
                 && sampling_idle
@@ -353,6 +360,7 @@ impl Scheduler {
             }
             if self.eof
                 || !self.pending.is_empty()
+                || !self.waiting.is_empty()
                 || !self.input.is_empty()
                 || self.handover
                 || self.preparation.is_some()
@@ -360,31 +368,37 @@ impl Scheduler {
             {
                 self.sample_cancel.cancel();
             }
-            let mut retained = VecDeque::new();
-            while let Some(job) = self.pending.pop_front() {
-                let code = if job.timing.cancelled.is_cancelled() {
-                    Some(Cancelled)
-                } else if now >= job.timing.deadline {
-                    Some(if self.handover {
-                        Busy
+            let handover = self.handover;
+            let sweep = |queue: &mut VecDeque<Job>| {
+                let mut retained = VecDeque::new();
+                while let Some(job) = queue.pop_front() {
+                    let code = if job.timing.cancelled.is_cancelled() {
+                        Some(Cancelled)
+                    } else if now >= job.timing.deadline {
+                        Some(if handover { Busy } else { DeadlineExceeded })
                     } else {
-                        DeadlineExceeded
-                    })
-                } else {
-                    None
-                };
-                if let Some(code) = code {
-                    let _ = job.reply.send(Err(code));
-                } else {
-                    retained.push_back(job);
+                        None
+                    };
+                    if let Some(code) = code {
+                        let _ = job.reply.send(Err(code));
+                    } else {
+                        retained.push_back(job);
+                    }
                 }
-            }
-            self.pending = retained;
+                *queue = retained;
+            };
+            sweep(&mut self.pending);
+            sweep(&mut self.waiting);
             for reader in &mut self.idle {
                 reader.release_unreserved_roots();
             }
             self.dispatch(now);
-            if self.eof && self.pending.is_empty() && self.running.is_empty() && sampling.is_empty()
+            self.admit_waiting();
+            if self.eof
+                && self.pending.is_empty()
+                && self.waiting.is_empty()
+                && self.running.is_empty()
+                && sampling.is_empty()
             {
                 break;
             }
@@ -439,7 +453,12 @@ impl Scheduler {
                 // Admission bounds the queue: a job beyond the concurrency is
                 // taken too, so that its deadline and cancellation are seen.
                 job = self.input.recv(), if !self.eof => {
-                    self.on_job(job);
+                    match job {
+                        Some(job) if self.pending.len() >= self.cap || !self.waiting.is_empty() => {
+                            self.waiting.push_back(job);
+                        }
+                        job => self.on_job(job),
+                    }
                 },
             }
         }
@@ -449,6 +468,7 @@ impl Scheduler {
     /// handover, or a warming that is due but waits for the requests' pins.
     fn busy(&self, now: Instant, sampling_idle: bool) -> bool {
         !self.pending.is_empty()
+            || !self.waiting.is_empty()
             || !self.running.is_empty()
             || !sampling_idle
             || self.preparation.is_some()
@@ -498,7 +518,10 @@ impl Scheduler {
     /// it ([`VERSION_WAIT`] from the gap) rather than answer from a version
     /// the check is about to replace.
     fn notice_stall(&mut self, now: Instant) {
-        if let Some(timer) = self.asleep.take() {
+        // Only a dormant loop, which has no tick, is taken to have run until
+        // its timer or until it woke; any other loop's gap is from its last
+        // pass.
+        if let Some(timer) = self.asleep.take().filter(|_| self.dormant) {
             let ran = timer
                 .map_or(now, |timer| timer.min(now))
                 .saturating_duration_since(self.alive.0);
@@ -551,16 +574,12 @@ impl Scheduler {
     }
     fn dispatch(&mut self, now: Instant) {
         // The oldest request that no longer waits for a check: one with
-        // little time must not expire behind one that can wait longer. Only
-        // the first `cap` requests, in arrival order, are candidates: the
-        // ones after them are held only to be answered at their deadline or
-        // cancellation, and never run ahead of an earlier one.
+        // little time must not expire behind one that can wait longer.
         while !self.handover
             && !self.idle.is_empty()
             && let Some(next) = self
                 .pending
                 .iter()
-                .take(self.cap)
                 .position(|job| !self.awaits_check(job, now))
         {
             let Ok(permit) = self.native_slots.clone().try_acquire_owned() else {
@@ -891,6 +910,7 @@ impl Scheduler {
                 let skip = if !sampling_idle {
                     Some(SampleSkip::InFlight)
                 } else if !self.pending.is_empty()
+                    || !self.waiting.is_empty()
                     || !self.input.is_empty()
                     || (self.config.embedding.reader_live && !self.running.is_empty())
                 {
@@ -945,6 +965,7 @@ impl Scheduler {
         let result = if self.sample_cancel.is_cancelled()
             || self.eof
             || !self.pending.is_empty()
+            || !self.waiting.is_empty()
             || !self.input.is_empty()
             || self.handover
             || self.preparation.is_some()
@@ -985,6 +1006,15 @@ impl Scheduler {
         if self.dormant {
             self.next_check = self.last_request;
             self.woke = Some(self.last_request);
+        }
+    }
+    /// Jobs beyond the concurrency enter the window as main takes them from
+    /// the channel: as soon as it has room, in arrival order.
+    fn admit_waiting(&mut self) {
+        while self.pending.len() < self.cap
+            && let Some(job) = self.waiting.pop_front()
+        {
+            self.on_job(Some(job));
         }
     }
     fn on_job(&mut self, job: Option<Job>) {

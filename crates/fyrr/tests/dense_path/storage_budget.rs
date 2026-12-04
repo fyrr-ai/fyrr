@@ -3489,3 +3489,153 @@ async fn a_cached_read_waits_behind_an_earlier_strong_one() {
         "the cached read answered before the strong read's check was released"
     );
 }
+
+/// A stdio reader stopped for about 1.15 s across its due check notices that
+/// it did not run for a second or more: its first answer comes from the
+/// publication made before the stop, which the check reads.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_reader_stopped_a_second_past_its_check_answers_from_the_new_publication() {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    let (config, root) = setup_on(Backend::Local);
+    publish_kept(&config, &root);
+    let seen = Seen::default();
+    let delay = Arc::new(AtomicBool::new(false));
+    let observe = seen.hook();
+    let slow = delay.clone();
+    let hook: BoundaryHook = Arc::new(move |request, body, after| {
+        observe(request, body, after);
+        if !after && request.contains("/head.json ") && slow.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        false
+    });
+    let (observed, stop, _observer) = behind(
+        root.join("observed.toml"),
+        &checked_every(&config, "6s"),
+        hook,
+    );
+    let mut client = super::tools::Mcp::open(&observed);
+    let first = served(&mut client).unwrap().0;
+    sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
+    seen.settle();
+    let mark = seen.len();
+    let until = Instant::now() + Duration::from_secs(8);
+    while seen.since(mark).0 == 0 {
+        assert!(Instant::now() < until, "no periodic check");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let checked = Instant::now();
+    // The reader runs and is idle: it reads the head again only at its next check.
+    success(&config, &["writer", "commit"]);
+    let second = super::coordination::publication(&config)
+        .await
+        .1
+        .publication_id;
+    assert_ne!(first, second);
+    let committed = checked.elapsed();
+    assert!(
+        committed < Duration::from_millis(4950),
+        "the test missed its commit window: {committed:?}"
+    );
+    assert_eq!(seen.since(mark).0, 1, "a check ran before the stop");
+    delay.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(5250).saturating_sub(checked.elapsed()));
+    let stopped = checked.elapsed();
+    client.signal("STOP");
+    std::thread::sleep(Duration::from_millis(6400).saturating_sub(checked.elapsed()));
+    let resumed = checked.elapsed();
+    client.signal("CONT");
+    let actual = served(&mut client).unwrap().0;
+    stop.store(true, Ordering::SeqCst);
+    drop(client);
+    assert_eq!(
+        actual,
+        second,
+        "the first answer after a stop of {:?} ({stopped:?}..{resumed:?} after the check)",
+        resumed - stopped
+    );
+}
+
+/// A head read that the test holds on its first call until `release`, and
+/// fails on the call `failing`. A head read that comes while the first is
+/// held, as a request's own read of the head, is not counted.
+fn held_head_reads(
+    armed: Arc<AtomicBool>,
+    failing: usize,
+) -> (
+    BoundaryHook,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let heads = AtomicUsize::new(0);
+    let holding = AtomicBool::new(false);
+    let (entered_tx, entered) = std::sync::mpsc::sync_channel::<()>(1);
+    let (release, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let release_rx = Mutex::new(release_rx);
+    let hook: BoundaryHook = Arc::new(move |request, _, after| {
+        if after
+            || !request.contains("/head.json ")
+            || !armed.load(Ordering::SeqCst)
+            || holding.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let n = heads.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            holding.store(true, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap();
+            holding.store(false, Ordering::SeqCst);
+        }
+        n == failing
+    });
+    (hook, entered, release)
+}
+
+/// With two requests at a time, four strong reads: the first starts a check
+/// that is held, the other three arrive behind it; the first check passes,
+/// the second fails and the third passes. The failed check fails only the two
+/// requests that main holds then; the fourth waits for the third check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_failed_check_fails_only_the_requests_main_holds() {
+    use std::sync::atomic::Ordering;
+    let (_config, root, text, namespace, key) = keyed("readers=['usr:budget']");
+    let armed = Arc::new(AtomicBool::new(false));
+    let (hook, entered, release) = held_head_reads(armed.clone(), 2);
+    let text = text.replace("[reader]", "[reader]\nconcurrency=2");
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
+    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let ask = |level: &str| {
+        reader
+            .client
+            .post(format!("{}/v1/namespaces/{namespace}/query", reader.base))
+            .bearer_auth(&key)
+            .json(&json!({"query":"ledger","consistency":level}))
+            .send()
+    };
+    assert_eq!(ask("cached").await.unwrap().status(), 200);
+    armed.store(true, Ordering::SeqCst);
+    let mut calls = vec![tokio::spawn(ask("strong"))];
+    entered.recv_timeout(Duration::from_secs(60)).unwrap();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        calls.push(tokio::spawn(ask("strong")));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release.send(()).unwrap();
+    let mut statuses = Vec::new();
+    for call in calls {
+        statuses.push(call.await.unwrap().unwrap().status().as_u16());
+    }
+    stop.store(true, Ordering::SeqCst);
+    reader.stop().await;
+    assert_eq!(statuses, [200, 503, 503, 200]);
+}
