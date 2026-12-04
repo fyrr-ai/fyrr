@@ -1961,8 +1961,28 @@ fn counted_on_disk(directory: &std::path::Path) -> u64 {
                 .iter()
                 .any(|suffix| MirrorStore::cache_name(&name, suffix))
         })
-        .map(|entry| entry.metadata().unwrap().len())
+        // A file deleted between the listing and its `stat` holds nothing.
+        .filter_map(|entry| match entry.metadata() {
+            Ok(meta) => Some(meta.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("{error}"),
+        })
         .sum()
+}
+/// Removes a test's directory however the test ends. The sweep a dropped
+/// lease starts may create the host lock while the directory is removed, so
+/// the removal is tried again until the directory is gone.
+struct RemoveOnDrop(PathBuf);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        for _ in 0..100 {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+    }
 }
 fn inode(path: &std::path::Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
@@ -2192,6 +2212,7 @@ async fn the_count_after_pages_are_replaced_is_what_the_disk_holds() {
             fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
         ));
         std::fs::create_dir_all(directory.parent().unwrap()).unwrap();
+        let _remove = RemoveOnDrop(directory.clone());
         let ours = bound_mirror(&directory, MAX);
         let other = if same {
             ours.clone()
@@ -2255,7 +2276,6 @@ async fn the_count_after_pages_are_replaced_is_what_the_disk_holds() {
         gate.body.notify_one();
         fill.await.unwrap().unwrap();
         assert!(counted_on_disk(&directory) <= MAX);
-        std::fs::remove_dir_all(&directory).unwrap();
     }
 }
 
@@ -2293,6 +2313,12 @@ async fn pages_evicted_during_their_replacement_keep_the_budget() {
     );
     gate.headers.notify_one();
     gate.half.notified().await;
+    // The partial is made and sized under the host lock, after the fill has
+    // made its room; this test lists without it, so it waits.
+    let partial = f.blob.with_extension("partial");
+    while std::fs::metadata(&partial).map_or(0, |meta| meta.len()) != PAGED_SIZE as u64 {
+        tokio::task::yield_now().await;
+    }
     assert!(counted_on_disk(&f.directory) <= MAX);
     gate.body.notify_one();
     let _ = fill.await.unwrap();
