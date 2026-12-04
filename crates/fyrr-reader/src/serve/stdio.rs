@@ -96,12 +96,18 @@ where
                     if valid {
                         let cancellation = CancellationToken::new();
                         let mut permit = self.slots.clone().try_acquire_owned().ok().map(Arc::new);
+                        let mut registration = None;
                         if permit.is_some() {
                             if let Ok(mut registry) = self.cancellations.lock() {
                                 let key = ("stdio".into(), request.id.clone());
-                                match registry.entry(key) {
+                                match registry.entry(key.clone()) {
                                     std::collections::hash_map::Entry::Vacant(entry) => {
                                         entry.insert(cancellation.clone());
+                                        registration = Some(Arc::new(CancellationRegistration {
+                                            key,
+                                            registry: self.cancellations.clone(),
+                                            token: cancellation.clone(),
+                                        }));
                                     }
                                     std::collections::hash_map::Entry::Occupied(_) => {
                                         permit = None;
@@ -121,6 +127,7 @@ where
                         request.request.extensions_mut().insert(StdioAdmissionSlot {
                             permit,
                             cancellation,
+                            _registration: registration,
                         });
                     }
                 }

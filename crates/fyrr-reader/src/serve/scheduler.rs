@@ -135,7 +135,13 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 pending: VecDeque::new(),
                 hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                     .unwrap_or_else(|error| panic!("signal: {error:?}")),
-                tick: tokio::time::interval(TICK),
+                tick: {
+                    let mut tick = tokio::time::interval(TICK);
+                    // A process that did not run passes once, not once per missed tick.
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    tick
+                },
+                asleep: None,
                 eof: false,
                 reload_reply: None,
                 reload_force: false,
@@ -146,7 +152,6 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 control,
                 served,
                 worker_count,
-                cap,
                 #[cfg(test)]
                 sample_events: observed_samples,
             }
@@ -176,10 +181,13 @@ type ExecutionResult = (
 );
 type PreparationCompletion = <VersionPreparation as std::future::Future>::Output;
 
-/// How often the scheduler loop passes when nothing else wakes it.
+/// How often the scheduler loop passes while it has work: a request pending
+/// or running, a check, a warming or a prewarm. Idle, it passes only when
+/// something wakes it or one of its timers is due.
 const TICK: Duration = Duration::from_millis(10);
-/// A gap between two passes of the scheduler loop that means the process did
-/// not run: far above the tick and a busy host's scheduling delay.
+/// A gap between two passes of the scheduler loop, or past a timer of an
+/// idle loop, that means the process did not run: far above the tick and a
+/// busy host's scheduling delay.
 const STALL: Duration = Duration::from_secs(1);
 /// How long requests wait for the version check that follows such a gap
 /// before they are answered from the version the reader holds.
@@ -233,6 +241,8 @@ struct Scheduler {
     pending: VecDeque<Job>,
     hup: tokio::signal::unix::Signal,
     tick: tokio::time::Interval,
+    /// Set when the loop last waited idle: until its next timer, if any.
+    asleep: Option<Option<Instant>>,
     eof: bool,
     reload_reply: Option<oneshot::Sender<Result<Value>>>,
     reload_force: bool,
@@ -243,7 +253,6 @@ struct Scheduler {
     control: mpsc::Receiver<oneshot::Sender<Result<Value>>>,
     served: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
     worker_count: usize,
-    cap: usize,
     #[cfg(test)]
     sample_events: tokio::sync::broadcast::Sender<Value>,
 }
@@ -372,8 +381,13 @@ impl Scheduler {
                 break;
             }
             let made = self.room.as_ref().map(|room| room.reply.clone());
+            let busy = self.busy(now, sampling.is_empty());
+            let timer = if busy { None } else { self.timer(now) };
+            self.asleep = (!busy).then_some(timer);
             tokio::select! {
-                _ = self.tick.tick() => {},
+                _ = self.tick.tick(), if busy => {},
+                () = tokio::time::sleep_until(timer.unwrap_or(now)),
+                    if timer.is_some() => {},
                 () = async {
                     match &made {
                         Some(made) => made.made.notified().await,
@@ -414,20 +428,73 @@ impl Scheduler {
                 Some(result) = sampling.next(), if !sampling.is_empty() => {
                     self.on_sample(result);
                 },
-                job = self.input.recv(), if !self.eof && self.pending.len() < self.cap => {
+                // Admission bounds the queue: a job beyond the concurrency is
+                // taken too, so that its deadline and cancellation are seen.
+                job = self.input.recv(), if !self.eof => {
                     self.on_job(job);
                 },
             }
         }
     }
+    /// Whether the loop has work that needs it to pass every tick: a request
+    /// pending or running, a recall sample, a check, a warming, a prewarm, a
+    /// handover, or a warming that is due but waits for the requests' pins.
+    fn busy(&self, now: Instant, sampling_idle: bool) -> bool {
+        !self.pending.is_empty()
+            || !self.running.is_empty()
+            || !sampling_idle
+            || self.preparation.is_some()
+            || self.warming.is_some()
+            || self.prewarm.is_some()
+            || self.handover
+            || (self.warm_due(now) && self.context.mirror.requests() > 0)
+    }
+    /// Whether a warming of the template is due, pins aside.
+    fn warm_due(&self, now: Instant) -> bool {
+        !self.dormant
+            && now >= self.next_warm
+            && self.template.as_ref().is_some_and(|reader| {
+                reader.generation_state != crate::generation::GenerationState::WarmReady
+            })
+    }
+    /// When an idle loop must pass next: its next version check, unless
+    /// dormant; when it falls dormant; when a warming is due; when a retired
+    /// pin expires. `None`: only a request, a prewarm, a signal, a control
+    /// or room made wakes it.
+    fn timer(&self, now: Instant) -> Option<Instant> {
+        let template = self.template.as_ref();
+        let due = [
+            (!self.dormant).then_some(self.next_check),
+            (self.sleeps && !self.dormant).then_some(self.last_request + self.interval),
+            template
+                .is_some_and(|reader| {
+                    !self.dormant
+                        && reader.generation_state != crate::generation::GenerationState::WarmReady
+                })
+                .then_some(self.next_warm),
+            template
+                .and_then(PreparedReader::pin_expires_in)
+                .map(|left| now + left),
+        ];
+        due.into_iter().flatten().min()
+    }
     /// A process that did not run for a while missed its version checks: an
     /// environment frozen between requests runs only while it serves one, and
-    /// a suspended host does not run at all. The loop passes every 10 ms, so
-    /// a longer gap on either clock says so. When a check is due after such
-    /// a gap it starts in this pass, or again once a check the gap cut off
-    /// ends, and requests wait for it ([`VERSION_WAIT`] from the gap) rather
-    /// than answer from a version the check is about to replace.
+    /// a suspended host does not run at all. A busy loop passes every 10 ms;
+    /// an idle one is taken to have run until it woke or until its timer,
+    /// whichever came first. A longer gap on either clock says the process
+    /// did not run. When a check is due after such a gap it starts in this
+    /// pass, or again once a check the gap cut off ends, and requests wait for
+    /// it ([`VERSION_WAIT`] from the gap) rather than answer from a version
+    /// the check is about to replace.
     fn notice_stall(&mut self, now: Instant) {
+        if let Some(timer) = self.asleep.take() {
+            let ran = timer
+                .map_or(now, |timer| timer.min(now))
+                .saturating_duration_since(self.alive.0);
+            self.alive.0 += ran;
+            self.alive.1 += chrono::Duration::from_std(ran).unwrap_or_default();
+        }
         if self.stalled.is_some_and(|at| now >= at + VERSION_WAIT) {
             self.stalled = None;
         }

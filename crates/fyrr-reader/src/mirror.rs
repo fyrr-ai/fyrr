@@ -298,6 +298,9 @@ impl MirrorLease {
     pub(crate) fn expired(&self) -> bool {
         self.released.load(Ordering::SeqCst)
     }
+    pub(crate) fn retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
     pub(crate) fn expire(&self, age: std::time::Duration, horizon: std::time::Duration) {
         if self.retired.load(Ordering::SeqCst) && age >= horizon {
             self.release(true);

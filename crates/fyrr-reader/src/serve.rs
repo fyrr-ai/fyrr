@@ -133,6 +133,9 @@ struct RequestTiming {
 struct StdioAdmissionSlot {
     permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     cancellation: CancellationToken,
+    /// The call's entry in the cancellation registry, which goes with the
+    /// request: when the call ends, or when the SDK answers it without one.
+    _registration: Option<Arc<CancellationRegistration>>,
 }
 type CancellationRegistry =
     Arc<std::sync::Mutex<std::collections::HashMap<(String, RequestId), CancellationToken>>>;
