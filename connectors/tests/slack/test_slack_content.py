@@ -205,3 +205,171 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(slac
     limit = whole.get_total_buffer_size() - 1
     sizes = [changes.get_total_buffer_size() for changes in batches(limit)]
     assert len(sizes) == 2 and max(sizes) <= limit
+
+
+def test_slack_window_text_is_unescaped_once(slack, slack_index):
+    """Slack escapes `&`, `<` and `>` in text. A user who typed `&lt;` and a
+    literal `<@U001>` keeps both: neither is unescaped twice, nor read as a
+    mention."""
+    slack.post(text="&amp;lt; &lt;@U001&gt; &lt;b&gt; &amp; <@U001>")
+    texts = [section["text"] for section in next(iter(slack_index.sync().values()))["sections"]]
+    assert texts == ["&lt; <@U001> <b> & @Fixture author"]
+
+
+def calls(slack, start, method):
+    return sum(name == method for name, _ in slack.requests[start:])
+
+
+def test_bulk_history_holds_parsed_messages(slack, slack_index, monkeypatch):
+    from fyrr_connectors.slack import connector
+    from fyrr_connectors.slack.windows import Message
+
+    held = []
+    real = connector.history
+
+    def spy(client, channel, oldest, latest, *args, **kwargs):
+        result = real(client, channel, oldest, latest, *args, **kwargs)
+        if oldest != latest:
+            held.extend(result.values())
+        return result
+
+    monkeypatch.setattr(connector, "history", spy)
+    parent = slack.post(seconds=400)
+    slack.post(text="Reply.", thread=parent["ts"])
+    slack.post(seconds=400)
+    slack_index.sync()
+    assert held and all(isinstance(item, Message) for item in held)
+
+
+def test_a_channel_that_changes_after_its_last_thread_read_fails_the_listing(slack, slack_index):
+    """C001 turns private right after the listing read its last thread, and is
+    public again while C002 is read: only the read of C001 after its last
+    thread sees the change, and the listing fails before anything is handed
+    over."""
+    slack.channel("C002", "design")
+    parent = slack.post("C001", seconds=400)
+    slack.post("C001", "Reply.", thread=parent["ts"])
+    slack.post("C002", seconds=400)
+    slack_index.sync()
+    reads = []
+
+    def after_last_thread(method, params):
+        # A thread's second history read of its parent: its last read.
+        if (
+            method == "conversations.history"
+            and params.get("channel") == "C001"
+            and params["oldest"] == params["latest"]
+        ):
+            reads.append(1)
+            return len(reads) == 2
+        return False
+
+    slack.after(after_last_thread, lambda: slack.channels["C001"].update(is_private=True))
+    slack.after(
+        lambda method, params: (
+            method == "conversations.history" and params.get("channel") == "C002"
+        ),
+        lambda: slack.channels["C001"].update(is_private=False),
+    )
+    with pytest.raises(ValueError, match="changed_during"):
+        next(slack_index.run("reconcile"))
+
+
+def test_a_channel_named_by_id_lost_before_its_first_hand_over_is_published_and_recovers(
+    slack, slack_index
+):
+    """C002, named by ID and never published, becomes unreadable right after
+    the read that follows its last thread. The run publishes what it read, and
+    every later run of each kind succeeds."""
+    slack.page_size = 100
+    slack.channel("C002", "design")
+    for identity in ("C001", "C002"):
+        for _ in range(3):
+            slack.post(identity, seconds=400)
+    slack_index.mode = "sync"
+    slack_index.scope = {"include": ["C001", "C002"]}
+    slack_index.limits = replace(slack_index.limits, max_rows=2)
+    infos = []
+
+    def after_last_read(method, params):
+        if method == "conversations.info" and params.get("channel") == "C002":
+            infos.append(1)
+            return len(infos) == 2
+        return False
+
+    slack.after(after_last_read, lambda: slack.channels.pop("C002"))
+    slack_index.sync()
+    assert any(":C002:" in key for key in slack_index.revisions)
+    slack_index.sync()
+    for kind in ("permissions", "members", "reconcile"):
+        list(slack_index.run(kind))
+
+
+def test_a_channel_over_the_history_bound_is_read_window_by_window(slack, slack_index, monkeypatch):
+    """Thirty windows an hour apart, then more messages than one history read
+    may return: each due window is read alone and every poll succeeds."""
+    from fyrr_connectors.slack import feeds
+
+    slack.page_size = 100
+    for _ in range(30):
+        slack.post(seconds=3600)
+    slack_index.sync()
+    monkeypatch.setattr(feeds, "MAX_ENTRIES", 8)
+    for advance in (15 * 60, 12 * 3600, 12 * 3600, 15 * 60):
+        slack.clock += advance * 1_000_000
+        slack_index.sync()
+    assert len(slack_index.revisions) == 30
+
+
+def test_a_message_deleted_while_windows_are_read_deletes_no_other_window(slack, slack_index):
+    """Six windows 40 minutes apart, due after 12 hours, read two messages a
+    page; the run's recent history covers the newest two. The newest window's
+    message is deleted right after the first window read is answered: every
+    window that did not change stays published."""
+    stamps = [slack.post(text=f"Window {n}.", seconds=2400)["ts"] for n in range(6)]
+    slack_index.sync()
+    roots = sorted(slack_index.revisions)
+    assert len(roots) == 6
+    slack.clock += 12 * 3600 * 1_000_000
+    first = []
+
+    def first_window_read(method, params):
+        if method == "conversations.history" and params["oldest"] == stamps[0]:
+            first.append(1)
+            return len(first) == 1
+        return False
+
+    slack.after(first_window_read, lambda: slack.remove("C001", stamps[5]))
+    slack_index.sync()
+    for key in roots[:5]:
+        assert key in slack_index.revisions, key
+
+
+def test_content_reads_the_channel_after_each_thread_and_the_listing_after_the_last(
+    slack, slack_index
+):
+    """Three threads. Content reads the channel right after each thread's last
+    read, as on main; the listing only after the last one."""
+    slack.page_size = 100
+    for _ in range(3):
+        parent = slack.post(seconds=400)
+        slack.post(text="Reply.", thread=parent["ts"])
+
+    def after_thread_reads(start):
+        requests = slack.requests[start:]
+        seen, followed = {}, []
+        for index, (method, params) in enumerate(requests):
+            if method == "conversations.history" and params["oldest"] == params["latest"]:
+                seen[params["oldest"]] = seen.get(params["oldest"], 0) + 1
+                # A thread's second read of its parent is its last read.
+                if seen[params["oldest"]] == 2:
+                    following = requests[index + 1][0] if index + 1 < len(requests) else None
+                    followed.append(following == "conversations.info")
+        return followed
+
+    start = len(slack.requests)
+    slack_index.sync()
+    assert after_thread_reads(start) == [True, True, True]
+    start = len(slack.requests)
+    slack_index.listing()
+    assert after_thread_reads(start) == [False, False, True]
