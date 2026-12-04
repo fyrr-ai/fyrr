@@ -104,9 +104,10 @@ repositories or under rate limits a deleted comment can stay searchable
 longer. The feeds name each conversation once per run: it is read after the
 issue and comment feeds are paged, where its last mention is, and a change
 after that is named by the next run's overlap. A conversation due for refresh
-is read again. One that answers 404 is deleted only when it does so on every
-read its mentions would have made, at least two, and the repository is
-unchanged. A comment, review or inline-comment list on one page is read once; a
+is read again. A 404 means what it meant at the mention that read it: an issue
+the listing names, one a comment named whose parent was read, and a refresh
+are deleted when the repository is unchanged; a comment on a known
+conversation or a pull request the listing names fails the run. A comment, review or inline-comment list on one page is read once; a
 longer list is read until two reads agree, as its pages can shift between
 requests. Each repository with a change in a batch is read again right before
 the batch is handed over, and one that moved or changed name or visibility

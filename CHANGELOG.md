@@ -24,7 +24,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   still read again. A known conversation needs no read to resolve a comment, and the issue
   feed no longer reads `/pulls/N` for a pull request's ID. A child list on one page is read
   once. Each repository with a change in a batch is checked right before the batch is
-  handed over. Every batch after a finished repository carries a cursor past it. The
+  handed over, the last one read checked last. Every batch after a finished repository
+  carries a cursor past it. The
   revision view drained when a run opens answers every root, with no per-root lookup.
   Permissions and members are cut with `split_batches`, content packs with the SDK's
   `ContentBatcher`; the permission and member reads are unchanged. A review now takes its
@@ -32,6 +33,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   unchanged conversations 515 requests before, 315 after; 30 new comments on one issue 341
   before, 51 after; a permissions run 167 before and after
   ([#764](https://github.com/fyrr-ai/fyrr/issues/764)).
+
+- The SDK's `ContentBatcher` keeps a later change of a pending root in place of the
+  earlier one when neither carries `revision_order` or `expected_prior_revision`, as
+  [#761](https://github.com/fyrr-ai/fyrr/issues/761) specified; an ordered change of a
+  pending root still starts the next batch.
 
 - A Jira run reads each project, the application-role list, each group named by a holder or
   comment and each project's role catalog once, and once more before it hands anything over;

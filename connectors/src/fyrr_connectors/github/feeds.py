@@ -250,9 +250,10 @@ def comment_hints(
     since: str | None,
     known: dict[int, Hint],
 ):
-    """The conversations whose comments changed since `since`. A number in
-    `known` needs no read; any other comment on an issue or a pull request
-    reads its parent to learn which of the two it is."""
+    """The conversations whose comments changed since `since`, each with
+    whether its parent was read here. A number in `known` needs no read, nor
+    a comment on a pull request; a comment on an unknown issue number reads
+    its parent to learn which of the two it is."""
     if since is None:
         return
     start = instant(since)
@@ -280,11 +281,12 @@ def comment_hints(
                 if match is None:
                     raise ValueError("github_response_invalid")
                 kind, ordinal = match.groups()
-                hint = known.get(int(ordinal))
+                hint, read = known.get(int(ordinal)), False
                 if hint is None and kind == "pulls":
                     hint = Hint(FeedKind.PR, number(int(ordinal)), None)
                 elif hint is None:
                     parent = client.get(repo.path + f"/issues/{ordinal}")
+                    read = True
                     hint = (
                         Hint(FeedKind.PR, number(int(ordinal)), None)
                         if "pull_request" in parent
@@ -293,4 +295,4 @@ def comment_hints(
                 if (hint.kind == FeedKind.PR and scope.pull_requests) or (
                     hint.kind == FeedKind.ISSUE and scope.issues
                 ):
-                    yield hint
+                    yield hint, read

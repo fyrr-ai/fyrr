@@ -246,32 +246,28 @@ class GitHub(Connector[Settings, Scope]):
             readers=self.context.readers if self.context.permissions == "fixed" else (),
         )
 
-    def _read(self, repo: Repository, hint: Hint, reads: int = 2) -> Upsert | Delete | None:
-        """Read the conversation `hint` names. One that answers 404 is asked
-        again, up to `reads` times in all: the reads its feeds named it for
-        before a run read each conversation once. It is gone only when every
-        read answers 404 and the repository is unchanged; any other failure,
-        a repository check's included, fails the run."""
+    def _read(self, repo: Repository, hint: Hint, gone: bool = True) -> Upsert | Delete | None:
+        """Read the conversation `hint` names. `gone`: a 404 means it is gone,
+        as for an issue the listing names and a refresh; otherwise a 404 fails
+        the run, as the read a comment or the listing of a pull request made
+        before a run read each conversation once. A failed repository check
+        fails the run."""
         endpoint = "pulls" if hint.kind == FeedKind.PR else "issues"
-        for attempt in range(reads):
-            try:
-                before = self.client.get(repo.path + f"/{endpoint}/{hint.number}")
-            except ApiError as error:
-                if error.status != 404 and not error.moved:
-                    raise
-                if attempt + 1 < reads:
-                    continue
-                if Repository.read(self.client, repo.id) != repo:
-                    raise ValueError("github_repository_moved_during_read") from None
-                if hint.id is None:
-                    return None
-                root = ConversationRef(repo.id, hint.kind, hint.id, hint.number).root
-                if self.known.get(root):
-                    return Delete(root_id=root, source_revision="absent")
+        try:
+            before = self.client.get(repo.path + f"/{endpoint}/{hint.number}")
+        except ApiError as error:
+            if (error.status != 404 and not error.moved) or not gone:
+                raise
+            if Repository.read(self.client, repo.id) != repo:
+                raise ValueError("github_repository_moved_during_read") from None
+            if hint.id is None:
                 return None
-            repo.verify(self.client)
-            self._bind(repo, hint, before)
-            break
+            root = ConversationRef(repo.id, hint.kind, hint.id, hint.number).root
+            if self.known.get(root):
+                return Delete(root_id=root, source_revision="absent")
+            return None
+        repo.verify(self.client)
+        self._bind(repo, hint, before)
         ref = ConversationRef(repo.id, hint.kind, object_id(before), hint.number)
         try:
             rendered = self._conversation(repo, ref, before)
@@ -293,8 +289,10 @@ class GitHub(Connector[Settings, Scope]):
         def flush(frontier: str) -> ContentBatch:
             # Each repository is checked right before its changes are handed
             # over: one that moved, or changed name or visibility, fails the run.
-            for repo_id in sorted(pending):
-                self.repos[repo_id].verify(self.client)
+            # In the order they were read, so the last one read is checked last.
+            for item in self.scope.repositories:
+                if item.id in pending:
+                    self.repos[item.id].verify(self.client)
             pending.clear()
             return ContentBatch(changes=batcher.take()[1], cursor=frontier)
 
@@ -327,7 +325,7 @@ class GitHub(Connector[Settings, Scope]):
                 raise ValueError("github_batch_limit")
             # A full batch is handed over when the next change arrives, so a
             # failed read keeps the changes before it pending, as it did.
-            if batcher.full or not batcher.fits(encoded):
+            if not batcher.fits(encoded):
                 yield flush(durable)
             batcher.add(encoded)
             pending.add(int(change.root_id.split(":")[2]))
@@ -354,30 +352,22 @@ class GitHub(Connector[Settings, Scope]):
             }
             # Each conversation the feeds name is read once, after both are
             # paged, where its last mention would have read it: a change after
-            # `frontier` is named again by the next run. `reads` counts the
-            # reads of it the mentions made before: one per listing entry,
-            # two per comment (its parent, then the conversation).
+            # `frontier` is named again by the next run. A 404 means what it
+            # meant at that mention: gone for an issue the listing names, or
+            # one a comment named whose parent was read; a failure otherwise.
             hints: dict[int, Hint] = {}
-            reads: dict[int, int] = {}
-            mentions: list[tuple[Hint, int]] = []
-            # A pull request the listing names is resolved by its canonical
-            # read; the listing's kind wins over a published root, as an issue
-            # can become a pull request.
+            gone: dict[int, bool] = {}
+            mentions: list[tuple[Hint, bool]] = []
             for hint in listed:
-                mentions.append((hint, 1))
+                mentions.append((hint, hint.kind == FeedKind.ISSUE))
                 hints.setdefault(hint.number, hint)
-            mentions += (
-                (hint, 2)
-                for hint in comment_hints(
-                    self.client, repo, item, previous.since, {**numbers, **hints}
-                )
-            )
+            mentions += comment_hints(self.client, repo, item, previous.since, {**numbers, **hints})
             hints = {}
-            for hint, count in mentions:
+            for hint, read in mentions:
                 hints[hint.number] = hints.pop(hint.number, hint)
-                reads[hint.number] = reads.get(hint.number, 0) + count
+                gone[hint.number] = read
             for number, hint in hints.items():
-                yield from hand(self._read(repo, hint, max(2, reads[number])))
+                yield from hand(self._read(repo, hint, gone[number]))
             refresh = sorted(
                 (
                     ref

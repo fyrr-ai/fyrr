@@ -347,9 +347,11 @@ class ContentBatcher:
     """Packs document changes into content batches within `limits.max_rows`
     rows (or the fewer `max_rows`) and `limits.max_bytes` bytes. A change is
     encoded and checked once, by `encode`; a batch joins the encoded rows and
-    checks only their schema and nulls. A root appears once per batch: a
-    change of a root already pending starts the next batch, so every change
-    reaches fyrr in its order.
+    checks only their schema and nulls. A root appears once per batch. A
+    later change of a pending root replaces the earlier one in its place when
+    neither is ordered (`revision_order`, `expected_prior_revision`), so the
+    batch hands over the root's latest change. Otherwise it starts the next
+    batch, so every ordered change reaches fyrr in its order.
 
     For each change: `encode` it; when it is `oversized` alone, encode the
     connector's own quarantine marker instead; `take` the pending batch when
@@ -372,22 +374,40 @@ class ContentBatcher:
         """Whether a change's row alone is over a batch's bytes."""
         return encoded.rows.get_total_buffer_size() > self._max_bytes
 
+    @staticmethod
+    def _replaces(earlier: EncodedChange, later: EncodedChange) -> bool:
+        """Whether `later` takes the place of `earlier`, of the same root:
+        neither is ordered, so the later one alone is the root's state."""
+        return not any(
+            change.revision_order is not None or change.expected_prior_revision is not None
+            for change in (earlier.change, later.change)
+        )
+
     def fits(self, encoded: EncodedChange) -> bool:
-        """Whether the change can join the pending ones: its root is not
-        pending, and the sum of their weights, which bounds the joined batch,
-        stays within the bytes. Alone, its own row is the batch."""
-        if not self._pending:
-            return True
-        if encoded.root in self._pending:
+        """Whether the change can join the pending ones: a row is free, or it
+        replaces the pending change of its root; and the sum of their weights,
+        which bounds the joined batch, stays within the bytes. Alone, its own
+        row is the batch. An ordered change of a pending root does not fit."""
+        earlier = self._pending.get(encoded.root)
+        if earlier is not None and not self._replaces(earlier, encoded):
             return False
-        return self._bytes + encoded.weight <= self._max_bytes
+        if earlier is None and len(self._pending) >= self._max_rows:
+            return False
+        others = self._bytes - (earlier.weight if earlier else 0)
+        return others == 0 or others + encoded.weight <= self._max_bytes
 
     def add(self, encoded: EncodedChange) -> None:
-        """Adds the change to the pending ones."""
+        """Adds the change to the pending ones; one of a pending root replaces
+        it in its place."""
         if self.oversized(encoded):
             raise ContractViolation("a document change exceeds limits.max_bytes alone")
-        if encoded.root in self._pending:
-            raise ContractViolation("a root appears once per batch: take the pending batch first")
+        earlier = self._pending.get(encoded.root)
+        if earlier is not None:
+            if not self._replaces(earlier, encoded):
+                raise ContractViolation(
+                    "an ordered change of a pending root: take the pending batch first"
+                )
+            self._bytes -= earlier.weight
         self._pending[encoded.root] = encoded
         self._bytes += encoded.weight
 

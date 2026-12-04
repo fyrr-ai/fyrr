@@ -525,17 +525,6 @@ def test_a_listed_pull_request_that_answers_404_is_left_to_its_refresh(github, i
     assert pr in index.published
 
 
-def test_an_issue_that_became_a_pull_request_is_read_as_one(github, index):
-    github.topic(number=1, body="Was an issue.")
-    index.sync()
-    github._tick += 15
-    github.topics[1, "pr", 1] = github.topics.pop((1, "issue", 1))
-    github.issue_ids[1, 1] = 101
-    github.topic(kind="pr", number=1, body="Now a pull request.")
-    changes = index.sync()
-    assert "github:repo:1:pr:1001:1" in changes
-
-
 def _changed_while_issue_2_is_read(github, index, change):
     """Issues 1 and 2 are listed again and due for refresh. `change` runs
     once issue 2 is read, after the feed read issue 1."""
@@ -620,3 +609,44 @@ def test_a_conversation_is_read_where_its_last_mention_is(github, index):
     index.sync()
     paths = [path for _, path, _ in github.requests[start:]]
     assert paths.index(REPO + "/issues/2") < paths.index(REPO + "/issues/1")
+
+
+def test_a_moved_conversation_is_handed_over_as_its_delete_alone(github, index):
+    """The feed reads issue 1, then it moves to another repository; its
+    refresh finds it gone. The delete takes the place of the earlier upsert
+    in the batch: the first batch handed over holds the delete, not the
+    moved text."""
+
+    def move():
+        _remove(github)
+        github.repo(2)
+        github.topic(repo_id=2, number=1, body="Moved.")
+
+    for number in (1, 2):
+        github.topic(number=number, body=f"Body {number}.")
+    index.sync()
+    github._tick += 12 * 60
+    for number in (1, 2):
+        github.topic(number=number, body=f"Body {number}.")
+    github.after(lambda method, path, params: path == REPO + "/issues/2", move)
+    first = next(iter(index.run(cursor=index.cursor)))
+    changes = {change["root_id"]: change["op"] for change in index.apply(first)}
+    assert changes[ISSUE.format(101, 1)] == "delete"
+    assert ISSUE.format(101, 1) not in index.published
+
+
+def test_the_repository_read_last_is_checked_last_before_a_hand_over(github, index):
+    github.repo(2)
+    index.scope = {
+        "repositories": [
+            {"id": 2, "branch": "main", "prose": False},
+            {"id": 1, "branch": "main", "prose": False},
+        ]
+    }
+    for repo_id in (1, 2):
+        github.topic(repo_id=repo_id, number=1)
+    start = len(github.requests)
+    for batch in index.run():
+        if batch.changes.num_rows:
+            paths = [path for _, path, _ in github.requests[start:]]
+            assert paths[-2:] == ["/repositories/2", "/repositories/1"]

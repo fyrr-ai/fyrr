@@ -57,10 +57,11 @@ def test_the_view_answers_every_root(github, index):
 
 
 def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
-    """A run reads a conversation once, so a one-shot 404 is asked again
-    before it deletes. A delete would stand: the issue is then no longer
-    refreshed, nor listed once its update is older than the listing's
-    overlap. An issue that stays 404 is deleted."""
+    """A one-shot 404 deletes nothing. The issue is named by the listing and
+    by a comment; at the comment's mention a 404 fails the run, which keeps
+    the issue. A delete would stand: the issue is then no longer refreshed,
+    nor listed once its update is older than the listing's overlap. An issue
+    that stays 404 is deleted by its refresh."""
     github.topic(body="Issue body.")
     github.comment(body="A comment.")
     github.topic(number=2, body="Other issue.")
@@ -75,7 +76,9 @@ def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
         return index.sync()
 
     github.fail("/repos/synthetic/repo-1/issues/1", 404, times=1)
-    changes = later(1)
+    changes: dict = {}
+    with contextlib.suppress(ApiError):
+        changes = later(1)
     assert issue not in changes or changes[issue]["op"] == "upsert"
     assert index.published[issue] == published
     for run in (2, 3):
@@ -125,3 +128,49 @@ def test_404s_on_fewer_reads_than_its_mentions_made_keep_an_issue(github, index)
     with contextlib.suppress(ApiError):
         index.sync()
     assert issue in index.published
+
+
+@pytest.mark.parametrize(
+    ("path", "outcome"),
+    [
+        ("comment", "fails"),
+        ("listed-issue", "deleted"),
+        ("listed-pull-request", "fails"),
+        ("refresh", "deleted"),
+    ],
+)
+def test_a_404_means_at_each_read_path_what_it_did_before(github, index, path, outcome):
+    """A conversation that answers 404 from then on, named once in a run:
+    a comment on it, the listing (as an issue or a pull request), or only
+    its refresh. A run that read it at each mention fails or deletes it the
+    same way."""
+    for number in (1, 2, 3):
+        github.topic(number=number)
+    github.topic(kind="pr", number=4)
+    index.sync()
+    github._tick += 180
+    # The refresh reads issue 2 in the next run, and nothing else.
+    target = {
+        "comment": "/issues/1",
+        "listed-issue": "/issues/1",
+        "listed-pull-request": "/pulls/4",
+        "refresh": "/issues/2",
+    }[path]
+    root = {
+        "/issues/1": "github:repo:1:issue:101:1",
+        "/pulls/4": "github:repo:1:pr:1004:4",
+        "/issues/2": "github:repo:1:issue:102:2",
+    }[target]
+    if path == "comment":
+        github.comment(number=1, body="New.")
+    elif path == "listed-issue":
+        github.topic(number=1)
+    elif path == "listed-pull-request":
+        github.topic(kind="pr", number=4)
+    github.fail("/repos/synthetic/repo-1" + target, 404, times=1000)
+    if outcome == "fails":
+        with pytest.raises(ApiError):
+            index.sync()
+        assert root in index.published
+    else:
+        assert index.sync()[root]["op"] == "delete"

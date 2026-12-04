@@ -2,6 +2,7 @@
 
 import json
 import re
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -214,14 +215,14 @@ def test_a_batcher_keeps_rows_and_bytes() -> None:
         batcher.add(ContentBatcher.encode(upsert(root, "x" * 1000)))
     third = ContentBatcher.encode(upsert("c", "z" * 1000))
     assert not batcher.fits(third)
-    # A root appears once per batch.
+    # A later change of a pending root replaces it in its place.
     again = ContentBatcher.encode(upsert("a", "y" * 1000))
-    assert not batcher.fits(again)
-    with pytest.raises(ContractViolation, match="once per batch"):
-        batcher.add(again)
+    assert batcher.fits(again)
+    batcher.add(again)
+    assert len(batcher) == 2
     changes, rows = batcher.take()
     assert [change.root_id for change in changes] == ["a", "b"]
-    assert rows.column("source_revision").to_pylist() == ["x" * 8, "x" * 8]
+    assert rows.column("source_revision").to_pylist() == ["y" * 8, "x" * 8]
     assert rows.get_total_buffer_size() <= limits.max_bytes
     batcher.add(third)
     big = ContentBatcher.encode(upsert("d", "w" * limits.max_bytes))
@@ -231,6 +232,38 @@ def test_a_batcher_keeps_rows_and_bytes() -> None:
     small = ContentBatcher(Limits(max_rows=1, max_bytes=1 << 20, document_max_bytes=1 << 20))
     small.add(third)
     assert small.full
+    # A full batcher has no row for another root, but a change of its root
+    # replaces the pending one; a replacement over the bytes does not fit.
+    assert not small.fits(one)
+    assert small.fits(ContentBatcher.encode(upsert("c", "v" * 1000)))
+    tight = ContentBatcher(limits)
+    for root in "ab":
+        tight.add(ContentBatcher.encode(upsert(root, "x" * 1000)))
+    assert not tight.fits(ContentBatcher.encode(upsert("a", "u" * 3000)))
+
+
+def test_a_batcher_hands_over_a_roots_latest_change_once() -> None:
+    """An upsert and a later delete of one root: the batch holds the delete,
+    in the upsert's place, and one row for the root."""
+    from fyrr_connectors import ContentBatcher, Limits
+
+    batcher = ContentBatcher(Limits(max_rows=8, max_bytes=1 << 20, document_max_bytes=1 << 16))
+    first = Upsert(
+        root_id="a",
+        source_revision="1",
+        metadata=Metadata(source_uri="file:///a", source_type="test"),
+        sections=[Section(text="Old.")],
+    )
+    for change in (first, replace(first, root_id="b"), Delete(root_id="a", source_revision="gone")):
+        encoded = batcher.encode(change)
+        assert batcher.fits(encoded)
+        batcher.add(encoded)
+    changes, rows = batcher.take()
+    assert [(change.root_id, type(change).__name__) for change in changes] == [
+        ("a", "Delete"),
+        ("b", "Upsert"),
+    ]
+    assert rows.num_rows == 2
 
 
 def test_text_checks_refuse_exactly_the_control_characters() -> None:
@@ -296,10 +329,14 @@ def test_every_change_of_a_repeated_root_reaches_fyrr_in_its_order() -> None:
         limits = Limits(max_rows=256, max_bytes=max_bytes, document_max_bytes=1 << 20)
         return _pack(ContentBatcher(limits), changes)
 
-    # A delete of `a`, another root, then `a` again: the delete is not dropped
-    # or overtaken, and `a` starts the next batch.
+    # A delete of `a`, another root, then `a` again, none ordered: the later
+    # change of `a` replaces the delete in its place; `a` alone is too large to
+    # join `b`, so `b` goes first.
     a = _document("a", "v2", "x" * 1000)
     exact = ContentBatcher.encode(a).rows.get_total_buffer_size()
+    assert pack([Delete(root_id="a"), _document("b", "v1"), a], 1 << 20) == [
+        [("a", "Upsert"), ("b", "Upsert")],
+    ]
     assert pack([Delete(root_id="a"), _document("b", "v1"), a], exact) == [
         [("a", "Delete"), ("b", "Upsert")],
         [("a", "Upsert")],
@@ -343,4 +380,4 @@ def test_a_root_is_held_once_by_the_id_its_row_holds() -> None:
     # `b"a"` and `"a"` both become the row's root ID `a`.
     batcher = ContentBatcher(Limits(max_rows=256, max_bytes=1 << 20, document_max_bytes=1 << 20))
     first, second = Delete(root_id="a"), Delete(root_id=b"a")  # type: ignore[arg-type]
-    assert _pack(batcher, [first, second]) == [[("a", "Delete")], [(b"a", "Delete")]]
+    assert _pack(batcher, [first, second]) == [[(b"a", "Delete")]]

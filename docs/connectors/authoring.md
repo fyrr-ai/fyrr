@@ -244,9 +244,11 @@ if batcher:
     yield ContentBatch(changes=batcher.take()[1], cursor=cursor_now)
 ```
 
-A root appears once per batch: a change of a root that is already pending
-does not `fit`, so the pending batch goes first. `take()` returns the pending
-changes and their batch.
+A root appears once per batch. A later change of a pending root replaces the
+earlier one in its place when neither carries `revision_order` or
+`expected_prior_revision`; an ordered change of a pending root does not
+`fit`, so the pending batch goes first. `take()` returns the pending changes
+and their batch.
 
 ## Permissions and identity
 
