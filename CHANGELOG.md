@@ -19,13 +19,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   than before. Access facts and the listing are read as before
   ([#765](https://github.com/fyrr-ai/fyrr/issues/765)).
 
-- A GitHub content run reads a conversation its feeds name several times once, where its
-  last mention would have read it, after the issue and comment feeds are paged; the
-  refresh rotation reads as before. The revision view drained when a run opens answers
-  every root, with no per-root lookup. Permissions and members are cut with
-  `split_batches`, with the same reads in the same order. A review takes its place by its
-  submission time instead of opening the conversation. On the fake: 30 new comments on
-  one issue 341 requests before, 101 after; other runs unchanged
+- GitHub's permission and member reads are cut into batches with the SDK's `split_batches`,
+  with the same requests in the same order. A member snapshot over the header bytes of one
+  part is handed over in several parts of one snapshot, where it failed with
+  `github_member_batch_limit`; the worker uses it only once its last part arrives. A review
+  takes its place in a conversation by its submission time instead of opening it
   ([#764](https://github.com/fyrr-ai/fyrr/issues/764)).
 
 - A Jira run reads each project, the application-role list, each group named by a holder or

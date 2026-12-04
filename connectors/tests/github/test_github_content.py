@@ -394,78 +394,6 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(gith
 REPO = "/repos/synthetic/repo-1"
 
 
-def reads(github, start, path):
-    """GETs of `path` since request `start`."""
-    return sum(seen == path for _, seen, _ in github.requests[start:])
-
-
-def test_a_conversation_is_read_once_per_run(github, index):
-    """Thirty new comments name the issue thirty times in the comment feed,
-    and the listing names it once more: it is read once. Each comment still
-    reads its parent to learn its kind, and the read takes the comments twice,
-    until two reads agree. The rotation refreshes issue 2 in this run."""
-    github.page_size = 100
-    github.topic(number=1)
-    github.topic(number=2)
-    index.sync()
-    github._tick += 15
-    for n in range(30):
-        github.comment(number=1, body=f"New {n}.")
-    github.topic(number=1)
-    start = len(github.requests)
-    assert list(index.sync()) == [ISSUE.format(101, 1)]
-    assert reads(github, start, REPO + "/issues/1/comments") == 2
-    # Thirty parent reads of the comments, then the canonical read and one
-    # after each read of the comments.
-    assert reads(github, start, REPO + "/issues/1") == 30 + 3
-
-
-def test_the_feeds_are_paged_before_a_conversation_is_read(github, index):
-    github.topic(number=1)
-    index.sync()
-    github._tick += 15
-    github.topic(number=1)
-    github.comment(number=1, body="New.")
-    start = len(github.requests)
-    index.sync()
-    paths = [path for _, path, _ in github.requests[start:]]
-    assert paths.index(REPO + "/issues/1/comments") > paths.index(REPO + "/pulls/comments")
-
-
-def test_a_conversation_is_read_where_its_last_mention_is(github, index):
-    """The listing names issues 1 and 2; a comment names issue 1 again. Issue
-    1 is read after issue 2, where the comment would have read it."""
-    for number in (1, 2):
-        github.topic(number=number)
-    index.sync()
-    github._tick += 15
-    for number in (1, 2):
-        github.topic(number=number)
-    github.comment(number=1, body="New.")
-    start = len(github.requests)
-    index.sync()
-    paths = [path for _, path, _ in github.requests[start:]]
-    assert paths.index(REPO + "/issues/2/comments") < paths.index(REPO + "/issues/1/comments")
-
-
-def test_a_listed_pull_request_that_answers_404_is_left_to_its_refresh(github, index):
-    """The issue listing names a pull request by its number alone. One that
-    answers 404 fails the run, as the listing's read of `/pulls/N` did, and
-    stays published; its refresh, which knows its ID, deletes it once due."""
-    for number in (1, 2, 3):
-        github.topic(number=number)
-    github.topic(kind="pr", number=4)
-    index.sync()
-    pr = "github:repo:1:pr:1004:4"
-    github._tick += 15
-    github.topic(kind="pr", number=4)
-    github.fail(REPO + "/pulls/4", 404, times=2)
-    # The rotation refreshes issue 2 in this run, not the pull request.
-    with contextlib.suppress(ApiError):
-        index.sync()
-    assert pr in index.published
-
-
 def _changed_while_issue_2_is_read(github, index, change):
     """Issues 1 and 2 are listed again and due for refresh. `change` runs
     once issue 2 is read, after the feed read issue 1."""
@@ -501,6 +429,24 @@ def test_a_refresh_due_reads_a_conversation_a_feed_read_earlier(github, index, c
         assert index.published[root]["sections"][0]["text"].endswith("Edited.")
     else:
         assert root not in index.published
+
+
+def test_a_listed_pull_request_that_answers_404_is_left_to_its_refresh(github, index):
+    """The issue listing names a pull request by its number alone. One that
+    answers 404 fails the run, as the listing's read of `/pulls/N` did, and
+    stays published; its refresh, which knows its ID, deletes it once due."""
+    for number in (1, 2, 3):
+        github.topic(number=number)
+    github.topic(kind="pr", number=4)
+    index.sync()
+    pr = "github:repo:1:pr:1004:4"
+    github._tick += 15
+    github.topic(kind="pr", number=4)
+    github.fail(REPO + "/pulls/4", 404, times=2)
+    # The rotation refreshes issue 2 in this run, not the pull request.
+    with contextlib.suppress(ApiError):
+        index.sync()
+    assert pr in index.published
 
 
 def test_a_moved_conversation_is_handed_over_as_its_delete_alone(github, index):
@@ -623,3 +569,58 @@ def test_a_comment_deleted_during_a_read_is_not_handed_over(github, index):
     changes = index.sync()
     texts = [s["text"] for s in changes[ISSUE.format(102, 2)]["sections"]]
     assert not any("Soon deleted." in text for text in texts)
+
+
+def test_an_issue_converted_while_another_comment_is_resolved_stays_an_issue(github, index):
+    """With `pull_requests = false`, issue 1 becomes a pull request while the
+    parent of a comment on issue 2 is read. Issue 1 was read before that: its
+    issue text is what is handed over."""
+    index.scope["repositories"][0]["pull_requests"] = False
+    for number in (1, 2, 3):
+        github.topic(number=number, body=f"Issue {number}.")
+    index.sync()
+    # A run past the listing's overlap: the next one names only what changes.
+    github._tick += 180
+    index.sync()
+    github._tick += 180
+    github.topic(number=1, body="Issue 1, edited.")
+    github.comment(number=2, body="On issue 2.")
+
+    def convert():
+        github.topics[1, "pr", 1] = github.topics.pop((1, "issue", 1))
+        github.topic(kind="pr", number=1, body="Pull request only.")
+        github.issue_ids[1, 1] = 101
+
+    reads = []
+
+    def comment_parent(method, path, params):
+        if path == REPO + "/issues/2":
+            reads.append(1)
+        return path == REPO + "/issues/2" and len(reads) == 1
+
+    github.after(comment_parent, convert)
+    with contextlib.suppress(ValueError, ApiError):
+        index.sync()
+    texts = [s["text"] for s in index.published[ISSUE.format(101, 1)]["sections"]]
+    assert not any("Pull request only." in text for text in texts)
+
+
+def test_a_comment_gone_while_another_issue_is_read_is_not_handed_over(github, index):
+    """Issue 1 has two new comments, issue 2 one between them. The first of
+    issue 1's comments is deleted while issue 2's comments are read; the
+    comment that remains names issue 1 again, and its read is handed over."""
+    for number in (1, 2):
+        github.topic(number=number)
+    index.sync()
+    github._tick += 180
+    github.comment(number=1, body="Soon gone.")
+    github.comment(number=2, body="On issue 2.")
+    github.comment(number=1, body="Stays.")
+    github.after(
+        lambda method, path, params: path == REPO + "/issues/2/comments",
+        lambda: github.comments[1, "issue", 1].pop(0),
+    )
+    index.sync()
+    texts = [s["text"] for s in index.published[ISSUE.format(101, 1)]["sections"]]
+    assert any("Stays." in text for text in texts)
+    assert not any("Soon gone." in text for text in texts)

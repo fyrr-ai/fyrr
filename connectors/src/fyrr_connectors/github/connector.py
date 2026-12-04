@@ -76,11 +76,22 @@ class GitHub(Connector[Settings, Scope]):
         ):
             raise ValueError("github_sync_private_only")
         self.known: dict[str, str] = {}
+        # Roots without a revision: those the effective view lacks, until this
+        # run upserts one, and those this run deletes.
+        self.missed: set[str] = set()
         if self.context.next_revisions:
             while entries := self.context.next_revisions():
                 self.known.update(entries)
                 if len(self.known) > MAX_ENTRIES:
                     raise ValueError("github_revision_view_limit")
+
+    def _lookup(self, root: str) -> str | None:
+        if root not in self.known and root not in self.missed and self.context.lookup_revisions:
+            found = self.context.lookup_revisions([root])
+            self.known.update(found)
+            if root not in found:
+                self.missed.add(root)
+        return self.known.get(root)
 
     def _missing_roots(self, observed: set[int]):
         known_repos = {ref.repo_id for root in self.known if (ref := ConversationRef.decode(root))}
@@ -244,7 +255,7 @@ class GitHub(Connector[Settings, Scope]):
                 raise
             if Repository.read(self.client, repo.id) != repo:
                 raise ValueError("github_repository_moved_during_read") from None
-            if self.known.get(ref.root):
+            if self._lookup(ref.root):
                 return Delete(root_id=ref.root, source_revision="absent")
             return None
         try:
@@ -274,7 +285,7 @@ class GitHub(Connector[Settings, Scope]):
         def hand(change: Upsert | Delete | None):
             if change is None:
                 return
-            known = self.known.get(change.root_id)
+            known = self._lookup(change.root_id)
             if isinstance(change, Upsert) and change.source_revision == known:
                 return
             if isinstance(change, Upsert):
@@ -307,10 +318,12 @@ class GitHub(Connector[Settings, Scope]):
             weights[change.root_id] = weight
             if isinstance(change, Upsert):
                 self.known[change.root_id] = change.source_revision
+                self.missed.discard(change.root_id)
             else:
                 # Gone for the rest of the run: a later read that finds it again
                 # publishes it, though the view still holds the same revision.
                 self.known.pop(change.root_id, None)
+                self.missed.add(change.root_id)
 
         for item in self.scope.repositories:
             if item.id not in self.repos:
@@ -321,14 +334,11 @@ class GitHub(Connector[Settings, Scope]):
             refs = list(conversations(self.client, repo, item, previous.since))
             if len(refs) > MAX_ENTRIES:
                 raise ValueError("github_conversation_limit")
-            # A conversation the feeds name several times is read once, where
-            # its last mention would have read it: the feeds are paged first.
-            # An earlier read's change would only be replaced by the later one.
-            named = [*refs, *comment_hints(self.client, repo, item, previous.since)]
-            last = {ref: index for index, ref in enumerate(named)}
-            for index, ref in enumerate(named):
-                if last[ref] == index:
-                    yield from hand(self._read(repo, ref))
+            # Hints are not deduplicated: a later canonical read can contradict an earlier one.
+            for ref in refs:
+                yield from hand(self._read(repo, ref))
+            for ref in comment_hints(self.client, repo, item, previous.since):
+                yield from hand(self._read(repo, ref))
             refresh = sorted(
                 (
                     ref
@@ -370,7 +380,7 @@ class GitHub(Connector[Settings, Scope]):
                 acquired = []
                 for file in files:
                     stamp = f"{file.blob}:{repository_revision}:{file.commit}"
-                    known = self.known.get(file.root)
+                    known = self._lookup(file.root)
                     if known and re.fullmatch(r"[0-9a-f]{64}:" + re.escape(stamp), known):
                         continue
                     try:
@@ -568,6 +578,8 @@ class GitHub(Connector[Settings, Scope]):
         state.observed.update(self.repos)
         frontier = state.encode()
         snapshot_id = hashlib.sha256(f"{frontier}:{time.time_ns()}".encode()).hexdigest()
+        # Every part is cut and measured before the first is yielded. The worker
+        # uses a snapshot only once its last part arrives.
         try:
             batches = list(
                 self.split_batches(

@@ -101,8 +101,7 @@ Issue and pull-request feeds are read by `updated` timestamp with an
 overlap. Deleted comments do not update their parent, so the connector also
 rotates through published conversations with a target of 12 hours; on large
 repositories or under rate limits a deleted comment can stay searchable
-longer. A conversation the feeds name several times in a run is read once,
-where its last mention is. Files are enumerated each pass and reread when the branch head, blob,
+longer. Files are enumerated each pass and reread when the branch head, blob,
 repository name, visibility or archived flag changes; file URLs pin the commit.
 
 ## Permissions
