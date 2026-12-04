@@ -58,10 +58,11 @@ def test_the_view_answers_every_root(github, index):
 
 def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
     """A one-shot 404 deletes nothing. The issue is named by the listing and
-    by a comment; at the comment's mention a 404 fails the run, which keeps
-    the issue. A delete would stand: the issue is then no longer refreshed,
-    nor listed once its update is older than the listing's overlap. An issue
-    that stays 404 is deleted by its refresh."""
+    by a comment; the comment's read of its parent, made while the feeds are
+    paged, answers 404 and fails the run, which keeps the issue. A delete
+    would stand: the issue is then no longer refreshed, nor listed once its
+    update is older than the listing's overlap. An issue that stays 404 is
+    deleted by its refresh."""
     github.topic(body="Issue body.")
     github.comment(body="A comment.")
     github.topic(number=2, body="Other issue.")
@@ -114,9 +115,9 @@ def test_a_repository_check_that_answers_404_fails_the_run(github, index):
         assert issue in index.published
 
 
-def test_404s_on_fewer_reads_than_its_mentions_made_keep_an_issue(github, index):
-    """The listing and a comment name the issue: three reads before a run
-    read each conversation once. Two transient 404s do not delete it."""
+def test_two_transient_404s_keep_an_issue_the_listing_and_a_comment_name(github, index):
+    """The comment's read of its parent answers 404 and fails the run, as it
+    did before reads were merged: two transient 404s delete nothing."""
     github.topic(body="Issue body.")
     index.sync()
     issue = "github:repo:1:issue:101:1"
