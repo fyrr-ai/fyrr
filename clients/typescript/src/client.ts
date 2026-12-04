@@ -21,6 +21,9 @@ import type {
 // `408 deadline_exceeded` before the client gives up. A request with a longer `deadline_ms`
 // needs a longer `timeoutMs`.
 export const DEFAULT_TIMEOUT_MS = 30_000;
+// The writer answers a namespace deletion after it waited out the namespace lease twice
+// (`LEASE_TTL`, 60 s, in crates/fyrr-core/src/limits.rs): the request waits at least this long.
+const DELETE_TIMEOUT_MS = 150_000;
 // The longest timeout a Node.js timer keeps: `AbortSignal.timeout`, which `nodeTransport` uses,
 // refuses a fraction and a value above 2^32 - 1, and fires after 1 ms for one above 2^31 - 1
 // (Node.js 22 and 24).
@@ -29,9 +32,10 @@ const MAX_NODE_TIMEOUT_MS = 2 ** 31 - 1;
 const MAX_RETRY_AFTER_MS = 120_000;
 const MAX_BACKOFF_MS = 30_000;
 // A request that failed with one of these codes in one of these system calls never reached the
-// server. The code alone is not enough: Linux also reports EHOSTUNREACH and ENETUNREACH from
-// `read` on a live connection, after the request was written.
-const UNSENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"]);
+// server. The code alone is not enough: Linux also reports EHOSTUNREACH, ENETUNREACH and
+// ETIMEDOUT from `read` on a live connection, after the request was written. `nodeTransport`
+// reports a connection, TLS included, not made within the timeout as ETIMEDOUT from `connect`.
+const UNSENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT"]);
 const UNSENT_CALLS = new Set(["connect", "getaddrinfo"]);
 // A request that is wrong, not unlucky: a repeat fails the same way.
 const PERMANENT_CODES = new Set([
@@ -125,6 +129,8 @@ interface Route {
   path: string;
   body?: unknown;
   retry: Retry;
+  /** When the route needs another timeout than the client's. */
+  timeoutMs?: number;
 }
 
 /**
@@ -134,8 +140,9 @@ interface Route {
  * A read is retried on a connection error, a timeout and 408, 429 and 5xx, up to `maxRetries`
  * times, after `backoffMs` doubling each time (jittered), or after the server's `Retry-After`.
  * A write and a namespace deletion may have applied whatever the answer says, so they are
- * retried only when the connection could not be made (nothing was sent); a write with
- * `conditions` is never retried. Repeat those yourself when you know that it is safe.
+ * retried only when the connection, TLS included, could not be made (nothing was sent); a
+ * write with `conditions` is never retried. Repeat those yourself when you know that it is safe.
+ * A namespace deletion waits at least 150,000 ms.
  */
 export class Client {
   // Private fields stay out of `console.log`, `util.inspect` and `JSON.stringify`: the key too.
@@ -199,6 +206,7 @@ export class Client {
       path: namespacePath(namespace),
       body: { namespace },
       retry: "unsent",
+      timeoutMs: Math.max(this.#timeoutMs, DELETE_TIMEOUT_MS),
     });
   }
 
@@ -260,7 +268,7 @@ export class Client {
           method: route.method,
           headers,
           body,
-          timeoutMs: this.#timeoutMs,
+          timeoutMs: route.timeoutMs ?? this.#timeoutMs,
         });
       } catch (error) {
         failure = error;
@@ -433,8 +441,21 @@ export const nodeTransport: Transport = (request) =>
     const protocol = url.protocol === "https:" ? "https:" : "http:";
     const headers: Record<string, string> = { ...request.headers, "Accept-Encoding": "identity" };
     if (request.body !== undefined) headers["Content-Length"] = String(Buffer.byteLength(request.body));
-    // A timeout destroys the request with an `AbortError`; the caller gets the `TimeoutError`.
-    const fail = (error: unknown) => reject(signal.aborted ? signal.reason : error);
+    // Whether the connection is made, TLS included: until then nothing of the request is sent.
+    let connected = false;
+    // A timeout destroys the request with an `AbortError`; the caller gets the `TimeoutError`,
+    // or, before the connection was made, a connect timeout: the request was never sent.
+    const fail = (error: unknown) =>
+      reject(
+        !signal.aborted
+          ? error
+          : connected
+            ? signal.reason
+            : Object.assign(new Error(`connect ETIMEDOUT ${url.host}`, { cause: signal.reason }), {
+                code: "ETIMEDOUT",
+                syscall: "connect",
+              }),
+      );
     const refuse = (message: string) =>
       Object.assign(new Error(message), { code: "ERR_FYRR_UNSUPPORTED_ANSWER" });
     // The headers are set after the request is made: `NODE_DEBUG=http` prints its options,
@@ -459,6 +480,12 @@ export const nodeTransport: Transport = (request) =>
         });
       },
     );
+    outgoing.on("socket", (socket) => {
+      // A kept-alive socket is connected; a new one once its TCP connection, and for https its
+      // TLS handshake, is done.
+      if (outgoing.reusedSocket) connected = true;
+      else socket.once(protocol === "https:" ? "secureConnect" : "connect", () => (connected = true));
+    });
     for (const [name, value] of Object.entries(headers)) outgoing.setHeader(name, value);
     // A `101` hands the socket over: nothing here speaks another protocol, and a promise must not hang.
     outgoing.on("upgrade", (_response, socket) => {

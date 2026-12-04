@@ -1,5 +1,5 @@
 {
-  "about": "Shared by the Python and TypeScript client tests: how a write is retried. A write is repeated only when the connection failed, and never when it sets conditions; the server reads an empty conditions object as none. `answers` are what the server side sends in turn: `refused` is a failed connection, `429` and `503` are answers that may follow an applied write. `requests` is how many requests the client makes and `outcome` what the call ends with: `ok`, `connection refused`, or the status and code of the error answer.",
+  "about": "Shared by the Python and TypeScript client tests: how a write is retried. A write is repeated only when the connection failed, and never when it sets conditions; the server reads an empty conditions object as none. `answers` are what the server side sends in turn: `refused` is a failed connection, `connect timeout` a connection not made within the timeout (nothing was sent), `certificate` a server certificate that does not verify (permanent), and `429` and `503` are answers that may follow an applied write. `requests` is how many requests the client makes and `outcome` what the call ends with: `ok`, `connection refused`, `connect timeout`, `certificate`, or the status and code of the error answer.",
   "conditions": {
     "absent": null,
     "empty": {},
@@ -20,6 +20,11 @@
     {"conditions": "non_empty", "answers": ["429", "ok"], "requests": 1, "outcome": "429 rate_limited"},
     {"conditions": "absent", "answers": ["503 outcome_unknown", "ok"], "requests": 1, "outcome": "503 outcome_unknown"},
     {"conditions": "empty", "answers": ["503 outcome_unknown", "ok"], "requests": 1, "outcome": "503 outcome_unknown"},
-    {"conditions": "non_empty", "answers": ["503 outcome_unknown", "ok"], "requests": 1, "outcome": "503 outcome_unknown"}
+    {"conditions": "non_empty", "answers": ["503 outcome_unknown", "ok"], "requests": 1, "outcome": "503 outcome_unknown"},
+    {"conditions": "absent", "answers": ["connect timeout", "ok"], "requests": 2, "outcome": "ok"},
+    {"conditions": "empty", "answers": ["connect timeout", "ok"], "requests": 2, "outcome": "ok"},
+    {"conditions": "non_empty", "answers": ["connect timeout", "ok"], "requests": 1, "outcome": "connect timeout"},
+    {"conditions": "absent", "answers": ["certificate", "ok"], "requests": 1, "outcome": "certificate"},
+    {"conditions": "non_empty", "answers": ["certificate", "ok"], "requests": 1, "outcome": "certificate"}
   ]
 }

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import ssl
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -64,6 +67,12 @@ def connect_timeout(request: httpx.Request) -> httpx.Response:
 
 def refused(request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectError("refused", request=request)
+
+
+def certificate(request: httpx.Request) -> httpx.Response:
+    """What httpx raises for a server certificate that does not verify."""
+    cause = ssl.SSLCertVerificationError(1, "certificate verify failed: self-signed certificate")
+    raise httpx.ConnectError("certificate verify failed", request=request) from cause
 
 
 def client(script: Script, max_retries: int = 3, backoff: float = 0.5) -> Client:
@@ -183,6 +192,8 @@ Answer = httpx.Response | Callable[[httpx.Request], httpx.Response]
 def shared_answer(name: str) -> Answer:
     answers: dict[str, Answer] = {
         "refused": refused,
+        "connect timeout": connect_timeout,
+        "certificate": certificate,
         "ok": ok(),
         "429": httpx.Response(429, json={"error": "rate_limited"}),
         "503 outcome_unknown": httpx.Response(503, json={"error": "outcome_unknown"}),
@@ -205,8 +216,10 @@ def outcome_of(flavour: str, script: Script, request: WriteRequest) -> str:
             asyncio.run(write_async(script, request))
     except FyrrError as error:
         return f"{error.status} {error.code}"
-    except httpx.ConnectError:
-        return "connection refused"
+    except httpx.ConnectTimeout:
+        return "connect timeout"
+    except httpx.ConnectError as error:
+        return "certificate" if "certificate" in str(error) else "connection refused"
     return "ok"
 
 
@@ -351,3 +364,77 @@ def test_iter_documents_resumes_from_the_key_it_read_before_yielding() -> None:
 
     assert asyncio.run(scan()) == ["a/x", "b/x", "b/y"]
     assert _resumed_after(script) == [["b", "x"], ["b", "y"]]
+
+
+def test_a_read_is_not_retried_after_a_certificate_error(slept: list[float]) -> None:
+    script = Script(certificate, found())
+    with pytest.raises(httpx.ConnectError):
+        client(script).query("ns", {})
+    assert len(script.requests) == 1 and slept == []
+
+
+def timeouts(script: Script) -> Callable[[httpx.Request], httpx.Response]:
+    """Records the read timeout each request reaches the transport with."""
+    seen: list[float] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"]["read"])
+        return script(request)
+
+    record.seen = seen  # type: ignore[attr-defined]
+    return record
+
+
+def test_a_namespace_deletion_outlasts_a_default_timeout() -> None:
+    """The writer answers a deletion after waiting out the namespace lease
+    twice, two minutes: the request waits at least 150 s, other routes the
+    client's timeout."""
+    script = Script(httpx.Response(200, json={"deleted": True}), found())
+    record = timeouts(script)
+    with Client(READER, WRITER, api_key="k", transport=httpx.MockTransport(record)) as sync:
+        sync.delete_namespace("ns")
+        sync.query("ns", {})
+    assert record.seen == [150.0, 30.0]  # type: ignore[attr-defined]
+
+    script = Script(httpx.Response(200, json={"deleted": True}))
+    record = timeouts(script)
+    with Client(
+        READER, WRITER, api_key="k", timeout=200.0, transport=httpx.MockTransport(record)
+    ) as sync:
+        sync.delete_namespace("ns")
+    assert record.seen == [200.0]  # type: ignore[attr-defined]
+
+
+def test_the_async_namespace_deletion_outlasts_a_default_timeout() -> None:
+    script = Script(httpx.Response(200, json={"deleted": True}))
+    record = timeouts(script)
+
+    async def scenario() -> None:
+        async with AsyncClient(
+            READER, WRITER, api_key="k", transport=httpx.MockTransport(record)
+        ) as asynchronous:
+            await asynchronous.delete_namespace("ns")
+
+    asyncio.run(scenario())
+    assert record.seen == [150.0]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"timeout": 0},
+        {"timeout": -1.0},
+        {"timeout": math.inf},
+        {"timeout": math.nan},
+        {"max_retries": -1},
+        {"max_retries": 1.5},
+        {"max_retries": True},
+        {"backoff": -1},
+        {"backoff": math.inf},
+        {"backoff": math.nan},
+    ],
+)
+def test_a_number_that_is_wrong_is_refused_at_construction(options: dict[str, Any]) -> None:
+    for flavour in (Client, AsyncClient):
+        with pytest.raises(ValueError):
+            flavour(READER, WRITER, api_key="k", **options)

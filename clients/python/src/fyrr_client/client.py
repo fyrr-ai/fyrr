@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
+import ssl
 import time
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
@@ -31,11 +33,15 @@ from .models import (
 # answers `408 deadline_exceeded` before the client gives up. A request with a
 # longer `deadline_ms` needs a longer `timeout`.
 DEFAULT_TIMEOUT = 30.0
+# The writer answers a namespace deletion after it waited out the namespace lease twice
+# (`LEASE_TTL`, 60 s, in crates/fyrr-core/src/limits.rs): the request waits at least this long.
+DELETE_TIMEOUT = 150.0
 # The server asks for 60 s after a `429`; a larger `Retry-After` is raised, not waited for.
 MAX_RETRY_AFTER = 120.0
 MAX_BACKOFF = 30.0
 RETRY_STATUSES = frozenset({408, 429, *range(500, 600)})
-# A request that failed with one of these never reached the server.
+# A request that failed with one of these never reached the server: the connection, TLS
+# included, was not made.
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout)
 # A request that is wrong, not unlucky: a repeat fails the same way.
 PERMANENT = (httpx.UnsupportedProtocol, httpx.LocalProtocolError)
@@ -61,6 +67,8 @@ class _Request(NamedTuple):
     # "all": a read, repeated on every failure the policy names. "unsent": a change, repeated
     # only when it provably did not reach the server (a failed connect). "none": never repeated.
     retry: str
+    # Seconds, when the route needs another timeout than the client's.
+    timeout: float | None = None
 
 
 class _Base:
@@ -80,9 +88,10 @@ class _Base:
             "writer": writer_url and writer_url.rstrip("/"),
         }
         self._headers = {"Authorization": f"Bearer {_checked_key(api_key)}"}
-        self._timeout = httpx.Timeout(timeout)
-        self._max_retries = max_retries
-        self._backoff = backoff
+        self._seconds = _checked_number("timeout", timeout, positive=True)
+        self._timeout = httpx.Timeout(self._seconds)
+        self._max_retries = int(_checked_number("max_retries", max_retries, whole=True))
+        self._backoff = _checked_number("backoff", backoff)
 
     def _request(
         self,
@@ -92,11 +101,12 @@ class _Base:
         body: Any = None,
         params: dict[str, str] | None = None,
         retry: str = "all",
+        timeout: float | None = None,
     ) -> _Request:
         base = self._urls[service]
         if base is None:
             raise ValueError(f"this client has no {service}_url")
-        return _Request(method, base + path, body, params, retry)
+        return _Request(method, base + path, body, params, retry, timeout)
 
     def _list(self, prefix: str | None) -> _Request:
         params = {"prefix": prefix} if prefix else None
@@ -107,7 +117,9 @@ class _Base:
 
     def _delete(self, namespace: str) -> _Request:
         path = _namespace_path(namespace)
-        return self._request("writer", "DELETE", path, {"namespace": namespace}, retry="unsent")
+        timeout = max(self._seconds, DELETE_TIMEOUT)
+        body = {"namespace": namespace}
+        return self._request("writer", "DELETE", path, body, retry="unsent", timeout=timeout)
 
     def _query(self, namespace: str, request: QueryRequest) -> _Request:
         return self._request("reader", "POST", _namespace_path(namespace) + "/query", request)
@@ -131,7 +143,7 @@ class _Base:
         if request.retry == "none" or attempt >= self._max_retries:
             return None
         if response is None:
-            if isinstance(error, PERMANENT):
+            if isinstance(error, PERMANENT) or _certificate(error):
                 return None
             if request.retry == "unsent" and not isinstance(error, UNSENT):
                 return None
@@ -145,6 +157,9 @@ class _Base:
             return wait if wait <= MAX_RETRY_AFTER else None
         delay = min(self._backoff * (1 << attempt), MAX_BACKOFF)
         return delay / 2 + random.uniform(0, delay / 2)
+
+    def _route_timeout(self, request: _Request) -> httpx.Timeout:
+        return self._timeout if request.timeout is None else httpx.Timeout(request.timeout)
 
     @staticmethod
     def _decode(response: httpx.Response) -> Any:
@@ -160,6 +175,34 @@ class _Base:
         if isinstance(body, dict):
             code = body.get("error")
         raise FyrrError(response.status_code, code, _retry_after(response))
+
+
+def _checked_number(
+    name: str, value: float, *, positive: bool = False, whole: bool = False
+) -> float:
+    """A finite number of at least 0 (above 0 when `positive`), whole when `whole`."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value < 0
+        or (positive and value == 0)
+        or (whole and not isinstance(value, int))
+    ):
+        kind = "whole number" if whole else "number"
+        bound = "above 0" if positive else "of at least 0"
+        raise ValueError(f"{name} must be a finite {kind} {bound}")
+    return float(value)
+
+
+def _certificate(error: BaseException | None) -> bool:
+    """Whether the connection failed on a server certificate that does not verify: it does
+    not verify the next time either. httpx raises it as a `ConnectError` caused by it."""
+    while error is not None:
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 def _checked_key(api_key: str) -> str:
@@ -236,8 +279,9 @@ class Client(_Base):
     A read is retried on a connection error and on 408, 429 and 5xx, up to `max_retries` times,
     after `backoff` seconds doubling each time (jittered), or after the server's `Retry-After`.
     A write and a namespace deletion may have applied whatever the answer says, so they are
-    retried only when the connection failed (nothing was sent); a write with `conditions` is
-    never retried. Raise or repeat those yourself.
+    retried only when the connection, TLS included, could not be made (nothing was sent); a
+    write with `conditions` is never retried. Raise or repeat those yourself. A certificate
+    that does not verify is never retried. A namespace deletion waits at least 150 s.
     """
 
     def __init__(
@@ -269,7 +313,11 @@ class Client(_Base):
             response = error = None
             try:
                 response = self._http.request(
-                    request.method, request.url, json=request.body, params=request.params
+                    request.method,
+                    request.url,
+                    json=request.body,
+                    params=request.params,
+                    timeout=self._route_timeout(request),
                 )
             except httpx.TransportError as exc:
                 error = exc
@@ -372,7 +420,11 @@ class AsyncClient(_Base):
             response = error = None
             try:
                 response = await self._http.request(
-                    request.method, request.url, json=request.body, params=request.params
+                    request.method,
+                    request.url,
+                    json=request.body,
+                    params=request.params,
+                    timeout=self._route_timeout(request),
                 )
             except httpx.TransportError as exc:
                 error = exc

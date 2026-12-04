@@ -89,12 +89,14 @@ transport it is a whole number of milliseconds from 1 to 2,147,483,647 (about
 other value with a `RangeError`, and so does `nodeTransport` before it sends
 anything. Your own transport gets any `timeoutMs` of at least 1. A write is answered
 when readers serve it, and the server may take up to 10 minutes for that before
-it answers `503 busy` or `503 outcome_unknown`; and `deleteNamespace` waits two
-minutes by default
-([deleting a namespace](https://github.com/fyrr-ai/fyrr/blob/main/docs/http-api.md#deleting-a-namespace)).
-A client that writes
-large batches or deletes namespaces should set a larger `timeoutMs`. A timeout
-of a write is raised, not retried (below).
+it answers `503 busy` or `503 outcome_unknown`. A client that writes large batches should set
+a larger `timeoutMs`. `deleteNamespace` is answered after the writer waited two
+minutes
+([deleting a namespace](https://github.com/fyrr-ai/fyrr/blob/main/docs/http-api.md#deleting-a-namespace)),
+so it waits at least 150,000 milliseconds, or `timeoutMs` when that is longer. With
+the default transport, a connection (TLS included) not made within the timeout fails
+with `ETIMEDOUT` from `connect`, and a write is retried on it, as nothing was sent;
+any other timeout of a write is raised (below).
 
 ## Retries
 
@@ -113,15 +115,15 @@ evaluate `delete_where` against newer documents, or delete a namespace that was
 created again ([guarantees](https://github.com/fyrr-ai/fyrr/blob/main/docs/guarantees.md)).
 They are retried only when the request provably did not reach the server (the
 connection could not be made: `ECONNREFUSED`, `ENOTFOUND`, `EAI_AGAIN`,
-`EHOSTUNREACH` or `ENETUNREACH` from `connect` or `getaddrinfo`; the same codes
-from `read` come after the request was written and do not count): no answer, not even a `429` from a proxy, proves
-that it was not applied. A write that sets a non-empty `conditions` is **never** retried.
+`EHOSTUNREACH`, `ENETUNREACH` or `ETIMEDOUT` from `connect` or `getaddrinfo`; the
+same codes from `read` come after the request was written and do not count): no
+answer, not even a `429` from a proxy, proves that it was not applied. A write that sets a non-empty `conditions` is **never** retried.
 Every other failure, a timeout or `503 outcome_unknown` included, is raised for
 the caller to decide.
 
 The last answer is raised as `FyrrError` (`status`, `code`, `retryAfterMs`); a
-connection error or a timeout is raised as the error of `node:http`, or as the
-`TimeoutError` of the timeout.
+connection error or a timeout is raised as the error of `node:http`, as the
+connect timeout above, or as the `TimeoutError` of the timeout.
 
 ## Paging
 

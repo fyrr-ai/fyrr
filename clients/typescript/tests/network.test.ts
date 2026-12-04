@@ -275,3 +275,29 @@ test("a timeout the default transport cannot keep is refused before any request"
     server.close();
   }
 });
+
+test("a connection that is not made in time is a connect timeout: a write is retried", async () => {
+  // The server takes the TCP connection and never answers the TLS handshake, so no request is
+  // ever sent: the write is repeated, and fails as a connect timeout.
+  const received: Buffer[] = [];
+  const server = createSocketServer((socket) => socket.on("data", (chunk: Buffer) => received.push(chunk)));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const counter = counting();
+    const client = new Client({
+      readerUrl: url,
+      writerUrl: url,
+      apiKey: "k",
+      transport: counter.transport,
+      timeoutMs: 200,
+      maxRetries: 1,
+      backoffMs: 1,
+    });
+    await assert.rejects(client.write("ns", WRITE), { code: "ETIMEDOUT", syscall: "connect" });
+    assert.equal(counter.calls(), 2);
+    assert.ok(!Buffer.concat(received).includes("POST"));
+  } finally {
+    server.close();
+  }
+});
