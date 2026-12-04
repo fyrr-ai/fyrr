@@ -30,6 +30,7 @@ with `400 vector_invalid` after every row before the last was bound.
   scripts/bench-write --storage fixture; scripts/s3-fixture stop
   FYRR_BENCH_S3_URI=s3://bucket/prefix scripts/bench-write --storage s3
   scripts/bench-write --writes 400 --max-seconds 1380   # a capped run of single-row writes
+  scripts/bench-write --concurrent   # one large write beside others, see `concurrent`
 
 The S3 modes use the fixture's or the environment's credentials (`s3` reads
 the AWS credential chain; `FYRR_BENCH_S3_REGION` overrides the region). Output
@@ -38,7 +39,9 @@ is one JSON document on stdout and a table on stderr.
 
 import argparse
 import collections
+import http.server
 import json
+import math
 import os
 import random
 import secrets
@@ -47,6 +50,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -131,6 +135,215 @@ def storage_config(kind, work):
     )
 
 
+class Provider:
+    """An embedding provider on loopback that answers every call after
+    `delay` seconds, with a vector of each text. It counts the calls."""
+
+    def __init__(self, delay):
+        provider = self
+        self.calls = 0
+        self.lock = threading.Lock()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def reply(self, value):
+                body = json.dumps(value).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.reply({"data": [{"id": "caller-supplied"}]})
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with provider.lock:
+                    provider.calls += 1
+                time.sleep(delay)
+                data = []
+                for index, text in enumerate(request["input"]):
+                    seed = sum(text.encode()) % 997 + 1
+                    vector = [math.sin(seed * (d + 7)) for d in range(DIMENSIONS)]
+                    data.append({"index": index, "embedding": vector})
+                self.reply({"model": request["model"], "data": data})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.endpoint = "http://127.0.0.1:%d/v1" % self.server.server_port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+def peak_rss_mib(pid):
+    """The highest resident memory of a process so far (`VmHWM`)."""
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            return round(int(line.split()[1]) / 1024, 1)
+    return None
+
+
+def concurrent(args, binary):
+    """Two cases of one large write beside others, each on a writer of its own.
+
+    staging: a write of `--large-rows` rows without vectors, whose texts the
+    provider embeds slowly, and meanwhile one-row writes that carry their
+    vectors, one after the other until the large one is answered.
+    check: on a writer with one runtime thread, a write of `--large-rows` rows
+    with vectors, and meanwhile `GET /admin/status` every 50 ms."""
+    provider = Provider(args.provider_delay)
+    rows = Rows()
+    path = "/v1/namespaces/%s/documents"
+    result = {}
+    for case, threads in (("staging", 2), ("check", 1)):
+        work = Path(tempfile.mkdtemp(prefix="write-", dir=ROOT / "target")).resolve()
+        work.chmod(0o700)
+        write_key = "fyrr_key_" + secrets.token_hex(32)
+        operator = secrets.token_hex(16)
+        address = free_address()
+        config = work / "fyrr.toml"
+        config.write_text(
+            '[namespace]\nname = "bench-c"\n[storage]\n%s'
+            '[embedding]\nendpoint = "%s"\nmodel = "caller-supplied"\ndimensions = %d\n'
+            "local_cache = '%s'\n"
+            "[embedding.spend]\nlimit_microusd = 1000000000000\nmax_call_microusd = 1\n"
+            '[identity]\nhashing_key = { env = "FYRR_BENCH_HASHING_KEY" }\n'
+            'encryption_key = { env = "FYRR_BENCH_ENCRYPTION_KEY" }\n'
+            "[namespace.write_api]\nopen = true\n"
+            "[[identity.api_keys]]\nname = 'writer'\nkey = { env = 'FYRR_BENCH_WRITE_KEY' }\n"
+            "roles = ['write']\n"
+            "[writer]\nthreads = %d\n"
+            "[writer.serve.admin]\nlisten = '%s'\noperator_token = { env = 'FYRR_BENCH_OPERATOR' }\n"
+            % (
+                storage_config(args.storage, work),
+                provider.endpoint,
+                DIMENSIONS,
+                work / "embedding-cache",
+                threads,
+                address,
+            )
+        )
+        env = dict(
+            os.environ,
+            FYRR_BENCH_HASHING_KEY=secrets.token_hex(32),
+            FYRR_BENCH_ENCRYPTION_KEY=secrets.token_hex(32),
+            FYRR_BENCH_WRITE_KEY=write_key,
+            FYRR_BENCH_OPERATOR=operator,
+        )
+        env.pop("FYRR_OBJECT_STORE_DIAGNOSTICS", None)
+        base = [str(binary), "--config", str(config)]
+        writer = None
+        try:
+            keys = subprocess.run(
+                [*base, "writer", "keys"], env=env, capture_output=True, text=True
+            )
+            if keys.returncode:
+                raise SystemExit("writer keys failed: " + keys.stderr)
+            writer = subprocess.Popen(
+                base + ["writer", "serve", "--jobs", "1"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=(work / "writer-serve.stderr").open("w"),
+            )
+            write = Server(address)
+            for _ in range(600):
+                try:
+                    status, answer, _t = write.call(
+                        "POST", path % "bench-c", write_key, rows.body("warm", 1)
+                    )
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise SystemExit("the writer did not come up")
+            assert status == 200, (status, answer)
+
+            if case == "staging":
+                encoded = ",".join(
+                    '{"id":"large-%d","text":"large row %d"}' % (n, n)
+                    for n in range(args.large_rows)
+                )
+                large_body = ('{"upserts":[%s]}' % encoded).encode()
+            else:
+                large_body = rows.body("large", args.large_rows)
+
+            if case == "staging":
+
+                def probe(n):
+                    body = rows.body("small-%d" % n, 1)
+                    return write.call("POST", path % "bench-c", write_key, body)
+
+                pause = 0
+            else:
+
+                def probe(_n):
+                    return write.call("GET", "/admin/status", operator)
+
+                pause = 0.05
+            # Alone first: what the probe takes without the large write.
+            alone = []
+            for n in range(20):
+                status, answer, elapsed = probe(n)
+                assert status == 200, (status, answer)
+                alone.append(elapsed)
+                time.sleep(pause)
+
+            large = {}
+
+            def post_large():
+                large["answer"] = write.call("POST", path % "bench-c", write_key, large_body)
+
+            calls_before = provider.calls
+            thread = threading.Thread(target=post_large)
+            thread.start()
+            if case == "staging":
+                # The large write holds what it holds while its texts are embedded.
+                while provider.calls == calls_before and thread.is_alive():
+                    time.sleep(0.01)
+            beside, refused, n = [], collections.Counter(), 1000
+            # Every probe sent while the large write is not answered counts.
+            while thread.is_alive():
+                status, answer, elapsed = probe(n)
+                n += 1
+                if status != 200:
+                    refused["%s %s" % (status, answer)] += 1
+                else:
+                    beside.append(elapsed)
+                time.sleep(pause)
+            thread.join()
+            status, answer, large_elapsed = large["answer"]
+            assert status == 200 and answer["upserted"] == args.large_rows, (status, answer)
+            entry = {
+                "large_rows": args.large_rows,
+                "large_write_ms": round(large_elapsed * 1000, 2),
+                "alone": summary(alone),
+                "beside_large": summary(beside) if beside else None,
+                "answered_beside_large": len(beside),
+                "refused_beside_large": dict(refused),
+                "writer_peak_rss_mib": peak_rss_mib(writer.pid),
+            }
+            if case == "staging":
+                entry["provider_calls"] = provider.calls - calls_before
+            result[case] = entry
+            print("%s done" % case, file=sys.stderr, flush=True)
+        finally:
+            if sys.exc_info()[0] is not None and (work / "writer-serve.stderr").exists():
+                tail = (work / "writer-serve.stderr").read_text().splitlines()[-30:]
+                print("writer stderr, last lines:", *tail, sep="\n", file=sys.stderr)
+            if writer and writer.poll() is None:
+                writer.terminate()
+                try:
+                    writer.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    writer.kill()
+                    writer.wait()
+            shutil.rmtree(work, ignore_errors=True)
+    provider.server.shutdown()
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--binary", default=str(ROOT / "target/release/fyrr"))
@@ -139,7 +352,32 @@ def main():
     parser.add_argument(
         "--max-seconds", type=float, default=float("inf"), help="start no write of a size after"
     )
+    parser.add_argument(
+        "--concurrent", action="store_true", help="one large write beside others, instead"
+    )
+    parser.add_argument("--large-rows", type=int, default=50000, help="with --concurrent")
+    parser.add_argument(
+        "--provider-delay", type=float, default=0.02, help="seconds per embedding call"
+    )
     args = parser.parse_args()
+    if args.concurrent:
+        report = {
+            "storage": args.storage,
+            "dimensions": DIMENSIONS,
+            "provider_delay_s": args.provider_delay,
+            "version": subprocess.run(
+                [args.binary, "--version"], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "commit": subprocess.run(
+                ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+                capture_output=True,
+                text=True,
+            ).stdout.strip(),
+            "machine": machine(),
+            "concurrent": concurrent(args, Path(args.binary).resolve()),
+        }
+        print(json.dumps(report, indent=2))
+        return
     plan = ((1, args.writes),) if args.writes else PLAN
     binary = Path(args.binary).resolve()
 
