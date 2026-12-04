@@ -17,6 +17,7 @@ spec:
         checksum/config: {{ .Values.config | sha256sum }}
     spec:
       {{- include "fyrr.podSecurity" . | nindent 6 }}
+      terminationGracePeriodSeconds: {{ .Values.reader.terminationGracePeriodSeconds }}
       {{- with .Values.reader.serviceAccountName }}
       serviceAccountName: {{ . }}
       {{- end }}
@@ -49,6 +50,8 @@ spec:
             httpGet:
               path: /readyz
               port: http
+            # Each probe reads the serving head from storage.
+            timeoutSeconds: 5
           {{- with .Values.reader.resources }}
           resources:
             {{- toYaml . | nindent 12 }}

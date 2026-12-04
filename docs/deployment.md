@@ -230,7 +230,11 @@ helm install fyrr deploy/helm/fyrr --values my-values.yaml
 - **Readers.** `reader.replicas` pods of the `fyrr-reader` image run
   `fyrr reader serve`. Readiness is `GET /readyz` on `reader.port`, which
   must be the port of `reader.http.listen` in the configuration (bind
-  `0.0.0.0`). The `Service` forwards that port. The chart has no ingress
+  `0.0.0.0`); each probe reads the serving head and may take 5 s. The
+  `Service` forwards that port. On `SIGTERM` a reader drains its requests for
+  up to 302 s, within a grace period of 305 s
+  (`reader.terminationGracePeriodSeconds`). A memory limit in
+  `reader.resources` must stay above `reader.memory_max_bytes`. The chart has no ingress
   and no `LoadBalancer`: the reader speaks plain HTTP and refuses every
   request with an `Origin` header, so it must not be exposed raw to
   browsers. Put a TLS-terminating gateway in front that keeps the public
