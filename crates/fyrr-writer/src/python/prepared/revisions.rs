@@ -1,7 +1,6 @@
 //! Bounded published revisions, pending overlays and row counts for one source.
 use super::*;
 use arrow_array::StringArray;
-use futures::TryStreamExt;
 
 pub(super) type RevisionStream = futures::stream::BoxStream<'static, Result<Vec<(String, String)>>>;
 
@@ -38,8 +37,10 @@ pub(super) struct PendingRevisions {
     paths: Arc<Vec<Path>>,
     source: String,
     store: Arc<dyn ObjectStore>,
-    /// The envelopes the scan that listed `paths` read.
+    /// The command's index of envelope bodies.
     bodies: Arc<Index>,
+    /// The envelopes whose bodies this kind's scan listed and checked.
+    listed: Arc<std::collections::BTreeSet<String>>,
     config: fyrr_core::config::Config,
     summary: tokio::sync::OnceCell<Index>,
 }
@@ -49,6 +50,7 @@ impl PendingRevisions {
         source: String,
         store: Arc<dyn ObjectStore>,
         bodies: Arc<Index>,
+        listed: Arc<std::collections::BTreeSet<String>>,
         config: fyrr_core::config::Config,
     ) -> Self {
         Self {
@@ -56,21 +58,25 @@ impl PendingRevisions {
             source,
             store,
             bodies,
+            listed,
             config,
             summary: tokio::sync::OnceCell::new(),
         }
     }
 
-    /// The envelope at `path`: as the scan read it, once it checked the
-    /// listing's stamp, or read now, as a chain link no listing showed is.
+    /// The envelope at `path`: as this kind's scan listed it and read it, or
+    /// found it with the stamp of its listing. Any other is read now, as a
+    /// chain link no listing showed, or an envelope that only an earlier kind
+    /// listed: one that is gone fails as it does without the index.
     async fn body(&self, path: &Path) -> Result<PreparedEnvelope> {
-        match self
-            .bodies
-            .get::<(String, PreparedEnvelope)>(Evidence::Preparation, path.as_ref())
+        if self.listed.contains(path.as_ref())
+            && let Ok(Some((_, envelope))) = self
+                .bodies
+                .get::<(String, PreparedEnvelope)>(Evidence::Preparation, path.as_ref())
         {
-            Ok(Some((_, envelope))) => Ok(envelope),
-            _ => Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?),
+            return Ok(envelope);
         }
+        Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?)
     }
 
     async fn summary(&self) -> Result<&Index> {
@@ -86,36 +92,33 @@ impl PendingRevisions {
                         continue;
                     };
                     let sequence = envelope.sequence;
-                    index.with_transaction(|open| {
-                        for doc in &payload.documents {
-                            let old: Option<Summary> =
-                                open.get(Evidence::PendingRevision, &doc.root_id)?;
-                            let mut new = old.clone();
-                            if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
-                                let revision = if doc.intent == DocumentIntent::Delete {
-                                    None
-                                } else {
-                                    doc.source_revision.clone()
-                                };
-                                let rows = old.as_ref().and_then(|(.., rows)| *rows);
-                                new = Some((sequence, revision, rows));
-                            }
-                            if !presence_only(doc)
-                                && let Some((.., rows)) = &mut new
-                            {
-                                let item = rows.get_or_insert((0, 0));
-                                if sequence > item.0 {
-                                    *item = (sequence, doc.records as u64);
-                                }
-                            }
-                            if new != old
-                                && let Some(new) = &new
-                            {
-                                open.replace(Evidence::PendingRevision, &doc.root_id, new)?;
+                    for doc in &payload.documents {
+                        let old: Option<Summary> =
+                            index.get(Evidence::PendingRevision, &doc.root_id)?;
+                        let mut new = old.clone();
+                        if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
+                            let revision = if doc.intent == DocumentIntent::Delete {
+                                None
+                            } else {
+                                doc.source_revision.clone()
+                            };
+                            let rows = old.as_ref().and_then(|(.., rows)| *rows);
+                            new = Some((sequence, revision, rows));
+                        }
+                        if !presence_only(doc)
+                            && let Some((.., rows)) = &mut new
+                        {
+                            let item = rows.get_or_insert((0, 0));
+                            if sequence > item.0 {
+                                *item = (sequence, doc.records as u64);
                             }
                         }
-                        Ok(())
-                    })?;
+                        if new != old
+                            && let Some(new) = &new
+                        {
+                            index.replace(Evidence::PendingRevision, &doc.root_id, new)?;
+                        }
+                    }
                 }
                 Ok(index)
             })
@@ -273,6 +276,34 @@ pub(super) async fn source_counts(
     Ok(counts)
 }
 
+/// The published revisions of `source`, 256 roots a page. The scan is planned
+/// here, before the provider starts: a plan that fails ends the kind before
+/// anything of it is read or written.
+fn published_pages(
+    rt: &tokio::runtime::Runtime,
+    dataset: &lance::Dataset,
+    source: &str,
+) -> Result<RevisionStream> {
+    let mut scan = root_scan(
+        dataset,
+        source,
+        &["root_id", "source_revision"],
+        RootSelection::PublishedFirst,
+    )?;
+    scan.batch_size(256);
+    Ok(rt
+        .block_on(scan.try_into_stream())?
+        .map(|batch| {
+            let batch = batch?;
+            let roots = strings(&batch, "root_id")?;
+            let rev = strings(&batch, "source_revision")?;
+            Ok((0..batch.num_rows())
+                .map(|i| (roots.value(i).into(), rev.value(i).into()))
+                .collect())
+        })
+        .boxed())
+}
+
 impl Preparation<'_> {
     pub(super) fn revision_stream(
         &self,
@@ -281,26 +312,7 @@ impl Preparation<'_> {
     ) -> Result<RevisionStream> {
         let revision_paths = &pending.paths;
         let mut revision_batches: RevisionStream = if let Some(dataset) = dataset.clone() {
-            let scan = root_scan(
-                &dataset,
-                &self.source.id,
-                &["root_id", "source_revision"],
-                RootSelection::PublishedFirst,
-            )?;
-            // Planned when the provider first asks for the next revisions.
-            futures::stream::once(async move { scan.try_into_stream().await })
-                .map_ok(|batches| batches.map_err(WriterError::from))
-                .map_err(WriterError::from)
-                .try_flatten()
-                .map(|batch| {
-                    let batch = batch?;
-                    let roots = strings(&batch, "root_id")?;
-                    let rev = strings(&batch, "source_revision")?;
-                    Ok((0..batch.num_rows())
-                        .map(|i| (roots.value(i).into(), rev.value(i).into()))
-                        .collect())
-                })
-                .boxed()
+            published_pages(self.rt, &dataset, &self.source.id)?
         } else {
             futures::stream::empty().boxed()
         };
@@ -375,6 +387,37 @@ mod tests {
     use super::*;
     use fyrr_core::Contract;
     use object_store::ObjectStoreExt;
+
+    /// A published scan whose plan fails fails before it is returned: before
+    /// the provider starts and anything of the kind is written.
+    #[test]
+    fn a_published_scan_that_cannot_be_planned_fails_before_the_provider() {
+        use arrow_array::RecordBatchIterator;
+        use arrow_schema::{DataType, Field, Schema};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let directory = std::env::temp_dir().join(format!("fyrr-plan-{}", std::process::id()));
+        // Rows without `record_order` and `record_id`, which the scan's filter
+        // names: Lance refuses the filter when it plans the scan.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, false),
+            Field::new("source_revision", DataType::Utf8, false),
+        ]));
+        let column = |v: &str| Arc::new(StringArray::from(vec![v])) as arrow_array::ArrayRef;
+        let rows =
+            RecordBatch::try_new(schema.clone(), vec![column("s"), column("a"), column("r")])
+                .unwrap();
+        let dataset = rt
+            .block_on(lance::Dataset::write(
+                RecordBatchIterator::new([Ok(rows)], schema),
+                directory.join("rows").to_str().unwrap(),
+                None,
+            ))
+            .unwrap();
+        assert!(published_pages(&rt, &dataset, "s").is_err());
+        drop(dataset);
+        let _ = std::fs::remove_dir_all(directory);
+    }
 
     /// The rows of each root as the row budget overlaid them before the
     /// summary held them: one pass over the envelopes, in root order.
@@ -465,6 +508,7 @@ mod tests {
                         .join(format!("{round}-{n}.json"))
                 })
                 .collect();
+            let listed = paths.iter().map(|p| p.as_ref().to_owned()).collect();
             for (path, envelope) in paths.iter().zip(envelopes) {
                 bodies
                     .put(Evidence::Preparation, path.as_ref(), &("stamp", envelope))
@@ -475,6 +519,7 @@ mod tests {
                 template.source_id.clone(),
                 store.clone(),
                 bodies,
+                Arc::new(listed),
                 config.clone(),
             );
             assert_eq!(
@@ -627,6 +672,7 @@ mod tests {
             tail.source_id,
             store.clone(),
             bodies,
+            Arc::default(),
             config,
         );
         let roots: Vec<_> = (0..256).map(|row| format!("root-{row:05}")).collect();

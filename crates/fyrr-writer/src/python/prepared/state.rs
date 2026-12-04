@@ -167,8 +167,11 @@ pub(super) struct Pending {
     /// Whether no publication took the newest envelope the cursor confirmed.
     pub(super) confirmed_waits: bool,
     pub(super) store: Arc<dyn ObjectStore>,
-    /// The envelopes this scan read or checked against its listing.
+    /// The command's index of envelope bodies, by path and listing stamp.
     pub(super) bodies: Arc<crate::scratch::index::Index>,
+    /// The content envelopes this scan listed and read, or found in the index
+    /// with the stamp of this listing: only their bodies are taken from it.
+    pub(super) listed: Arc<std::collections::BTreeSet<String>>,
     content_count: u64,
     content_bytes: u64,
     rewind: Option<(String, u32)>,
@@ -213,6 +216,7 @@ impl Preparation<'_> {
         // The content of this source, decided once the chain its cursor
         // confirmed is known: (path, ID, previous, bytes).
         let mut own_content = Vec::new();
+        let mut listed = std::collections::BTreeSet::new();
         for object in objects {
             let path = object.location;
             // What is taken is none of what waits, and an ID states its source.
@@ -264,6 +268,7 @@ impl Preparation<'_> {
             }
             if let EnvelopePayload::Content(payload) = &envelope.payload {
                 let bytes = content_bytes_of(payload);
+                listed.insert(path.as_ref().to_owned());
                 own_content.push((path, envelope.envelope_id, envelope.previous, bytes));
             } else if envelope.kind != SyncKind::Members {
                 source_pending = true;
@@ -346,6 +351,7 @@ impl Preparation<'_> {
                 .is_some_and(|last| !published.contains(&last.id)),
             store,
             bodies: index.clone(),
+            listed: Arc::new(listed),
             content_count,
             content_bytes,
             rewind: rewind(published, &self.source.id, self.kind, &cursor),

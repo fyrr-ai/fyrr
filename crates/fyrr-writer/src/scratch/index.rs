@@ -97,6 +97,10 @@ impl Index {
         self.with_db(|db| Open { index: self, db }.put(kind, key, value))
     }
 
+    pub(crate) fn replace(&self, kind: Evidence, key: &str, value: &impl Serialize) -> Result<()> {
+        self.with_db(|db| Open { index: self, db }.replace(kind, key, value))
+    }
+
     /// Every entry of `kind`, in the order of their keys' bytes, which is the
     /// order of Rust strings.
     pub(crate) fn scan<T: DeserializeOwned>(&self, kind: Evidence) -> Result<Vec<(String, T)>> {
@@ -114,20 +118,6 @@ impl Index {
                 Ok((key, serde_json::from_slice(&bytes).map_err(|_| ERROR)?))
             })
             .collect()
-        })
-    }
-
-    /// `operation` as one transaction. With the journal off there is no
-    /// rollback: an error discards the index, as any SQL failure does.
-    pub(crate) fn with_transaction<T>(
-        &self,
-        operation: impl FnOnce(&Open<'_>) -> Result<T>,
-    ) -> Result<T> {
-        self.with_db(|db| {
-            db.execute_batch("BEGIN").map_err(|_| ERROR)?;
-            let result = operation(&Open { index: self, db })?;
-            db.execute_batch("COMMIT").map_err(|_| ERROR)?;
-            Ok(result)
         })
     }
 }
@@ -277,17 +267,13 @@ mod tests {
     }
 
     #[test]
-    fn a_transaction_commits_every_write_and_a_scan_reads_them_in_key_order() {
+    fn a_scan_reads_one_kind_in_key_order() {
         let (index, root) = index();
         let keys = ["é", "b", "B", "a", "a0"];
-        index
-            .with_transaction(|open| {
-                for (n, key) in keys.iter().enumerate() {
-                    open.replace(Evidence::PendingRevision, key, &n)?;
-                }
-                open.put(Evidence::Preparation, "other kind", &9)
-            })
-            .unwrap();
+        for (n, key) in keys.iter().enumerate() {
+            index.replace(Evidence::PendingRevision, key, &n).unwrap();
+        }
+        index.put(Evidence::Preparation, "other kind", &9).unwrap();
         let mut sorted: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
         sorted.sort();
         let scanned: Vec<(String, usize)> = index.scan(Evidence::PendingRevision).unwrap();
@@ -296,22 +282,6 @@ mod tests {
             sorted
         );
         assert_eq!(scanned[0], ("B".into(), 2));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn a_failure_inside_a_transaction_discards_the_index() {
-        let (index, root) = index();
-        index.put(Evidence::Preparation, "known", &()).unwrap();
-        assert_eq!(
-            index.with_transaction(|open| {
-                open.put(Evidence::Preparation, "new", &())?;
-                Err::<(), _>(ERROR)
-            }),
-            Err(ERROR)
-        );
-        assert!(!index.is_valid());
-        assert_eq!(index.get::<()>(Evidence::Preparation, "known"), Err(ERROR));
         let _ = std::fs::remove_dir_all(root);
     }
 

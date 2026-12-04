@@ -214,6 +214,13 @@ class Incremental(Connector):
 
     def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:
         data = self.data()
+        if data.get("gate") == "members":
+            # The read waits for the test, then asks for the revisions.
+            root = Path(self.context.scope.fixture).parent
+            (root / "gate-ready").touch()
+            while not (root / "gate-go").exists():
+                time.sleep(0.05)
+            self.record_revisions({"record_revisions": data["gate_revisions"]})
         self.catch_revision_failure(data)
         if data.get("contract_minor_ahead"):
             # A connector SDK of the next minor: its batches carry that version.

@@ -174,6 +174,7 @@ pub(super) fn prepared_kind(
             source.id.clone(),
             pending.store.clone(),
             pending.bodies.clone(),
+            pending.listed.clone(),
             config.clone(),
         ));
         let revision_batches = preparation.revision_stream(&dataset, &revisions)?;
