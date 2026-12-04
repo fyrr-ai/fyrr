@@ -17,13 +17,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   gets a 305 s grace period on `SIGTERM`, above its 302 s drain. `scripts/check-docs` checks
   the chart's `config` block and its reader port
   ([#755](https://github.com/fyrr-ai/fyrr/issues/755)).
-- The Python and TypeScript clients send a namespace deletion with a timeout of at least
-  150 seconds, as the writer answers it after waiting out the namespace lease twice. A
-  write is retried after a connect timeout in TypeScript too (the default transport reports
-  a connection, TLS included, not made in time as `ETIMEDOUT` from `connect`), and a TLS
-  certificate that does not verify is never retried in Python either. The Python client
-  refuses a `timeout`, `max_retries` or `backoff` out of range when it is made
-  ([#774](https://github.com/fyrr-ai/fyrr/issues/774)).
+- The Python and TypeScript clients wait at least 150 seconds for the answer to a namespace
+  deletion, as the writer answers it after waiting out the namespace lease twice; its
+  connection takes the client's timeout. A write is retried after a connect timeout in
+  TypeScript too (the default transport reports a connection, TLS included, not made in
+  time as `ETIMEDOUT` from `connect`), and a TLS certificate that does not verify is never
+  retried in Python either. The Python client refuses a number of seconds for `timeout`, or
+  a `max_retries` or `backoff`, out of range when it is made; `None` and an `httpx.Timeout`
+  are taken as before ([#774](https://github.com/fyrr-ai/fyrr/issues/774)).
 
 - Google Drive builds its service-account credentials once per API and derives them per
   user. A user's sessions close after the last content or permission feed read as that

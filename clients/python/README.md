@@ -41,10 +41,10 @@ async with AsyncClient(reader_url, writer_url, api_key=key) as client:
 
 The key is stripped of surrounding whitespace, so one read from a file works;
 a key with a space, a control character or a non-ASCII character is refused
-with a `ValueError` that does not show it. A `timeout` that is not a finite
-number above 0, and a `max_retries` or `backoff` that is not a finite number of at
-least 0 (`max_retries` a whole one), are refused with a `ValueError` when the client
-is made.
+with a `ValueError` that does not show it. `timeout` is seconds, an
+`httpx.Timeout`, or `None` for none; a number of seconds that is not finite and above
+0, and a `max_retries` or `backoff` that is not a finite number of at least 0
+(`max_retries` a whole one), are refused with a `ValueError` when the client is made.
 
 `writer_url` is optional: a client without it refuses the writer routes with a
 `ValueError`. The API key (or OIDC access token) needs the role of each route
@@ -78,7 +78,8 @@ serve it, and the server may take up to 10 minutes for that before it answers
 `503 busy` or `503 outcome_unknown`. A client that writes large batches should set a
 larger `timeout`. `delete_namespace` is answered after the writer waited two minutes
 ([deleting a namespace](https://github.com/fyrr-ai/fyrr/blob/main/docs/http-api.md#deleting-a-namespace)),
-so it waits at least 150 seconds, or `timeout` when that is longer. A connect timeout
+so its answer is waited for at least 150 seconds, or the read timeout when that is
+longer; its connection takes the client's connect timeout. A connect timeout
 of a write is retried, as nothing was sent; any other timeout of a write is raised
 (below).
 

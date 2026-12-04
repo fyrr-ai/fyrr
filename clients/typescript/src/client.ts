@@ -97,6 +97,11 @@ export interface TransportRequest {
   headers: Record<string, string>;
   body: string | undefined;
   timeoutMs: number;
+  /**
+   * The longest wait for the connection, TLS included, when it is shorter than `timeoutMs`:
+   * a namespace deletion waits long for its answer, not for its connection.
+   */
+  connectTimeoutMs?: number;
 }
 
 export interface TransportResponse {
@@ -269,6 +274,7 @@ export class Client {
           headers,
           body,
           timeoutMs: route.timeoutMs ?? this.#timeoutMs,
+          ...(route.timeoutMs === undefined ? {} : { connectTimeoutMs: this.#timeoutMs }),
         });
       } catch (error) {
         failure = error;
@@ -433,6 +439,13 @@ const agents = {
   "https:": new https.Agent({ keepAlive: true }),
 };
 
+/**
+ * The sockets whose connection, TLS included, was made. A keep-alive socket can be handed to a
+ * waiting request while it is busy, without `reusedSocket`, after its `connect` was emitted: it
+ * is connected whatever the request says.
+ */
+const connectedSockets = new WeakSet<object>();
+
 /** One request over `node:http` or `node:https`, with no redirect and no retry of its own. */
 export const nodeTransport: Transport = (request) =>
   new Promise((resolve, reject) => {
@@ -443,19 +456,22 @@ export const nodeTransport: Transport = (request) =>
     if (request.body !== undefined) headers["Content-Length"] = String(Buffer.byteLength(request.body));
     // Whether the connection is made, TLS included: until then nothing of the request is sent.
     let connected = false;
+    let connectTimer: NodeJS.Timeout | undefined;
+    const markConnected = () => {
+      connected = true;
+      clearTimeout(connectTimer);
+    };
+    const connectTimeout = (cause?: unknown) =>
+      Object.assign(new Error(`connect ETIMEDOUT ${url.host}`, { cause }), {
+        code: "ETIMEDOUT",
+        syscall: "connect",
+      });
     // A timeout destroys the request with an `AbortError`; the caller gets the `TimeoutError`,
     // or, before the connection was made, a connect timeout: the request was never sent.
-    const fail = (error: unknown) =>
-      reject(
-        !signal.aborted
-          ? error
-          : connected
-            ? signal.reason
-            : Object.assign(new Error(`connect ETIMEDOUT ${url.host}`, { cause: signal.reason }), {
-                code: "ETIMEDOUT",
-                syscall: "connect",
-              }),
-      );
+    const fail = (error: unknown) => {
+      clearTimeout(connectTimer);
+      reject(!signal.aborted ? error : connected ? signal.reason : connectTimeout(signal.reason));
+    };
     const refuse = (message: string) =>
       Object.assign(new Error(message), { code: "ERR_FYRR_UNSUPPORTED_ANSWER" });
     // The headers are set after the request is made: `NODE_DEBUG=http` prints its options,
@@ -480,11 +496,21 @@ export const nodeTransport: Transport = (request) =>
         });
       },
     );
+    const { connectTimeoutMs } = request;
+    if (connectTimeoutMs !== undefined && connectTimeoutMs < request.timeoutMs) {
+      connectTimer = setTimeout(() => {
+        if (!connected) outgoing.destroy(connectTimeout());
+      }, checkedNodeTimeout(connectTimeoutMs));
+      connectTimer.unref();
+    }
     outgoing.on("socket", (socket) => {
-      // A kept-alive socket is connected; a new one once its TCP connection, and for https its
-      // TLS handshake, is done.
-      if (outgoing.reusedSocket) connected = true;
-      else socket.once(protocol === "https:" ? "secureConnect" : "connect", () => (connected = true));
+      // A socket that made its connection before is connected; a new one once its TCP
+      // connection, and for https its TLS handshake, is done.
+      if (connectedSockets.has(socket) || outgoing.reusedSocket) return markConnected();
+      socket.once(protocol === "https:" ? "secureConnect" : "connect", () => {
+        connectedSockets.add(socket);
+        markConnected();
+      });
     });
     for (const [name, value] of Object.entries(headers)) outgoing.setHeader(name, value);
     // A `101` hands the socket over: nothing here speaks another protocol, and a promise must not hang.

@@ -172,7 +172,7 @@ test("a read is not retried after a certificate error", async (t) => {
   const waits = noSleep(t);
   for (const code of ["DEPTH_ZERO_SELF_SIGNED_CERT", "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"]) {
     const fake = script(withCode(code, "connect"), found());
-    await assert.rejects(client(fake).query("ns", {}), Error);
+    await assert.rejects(client(fake).query("ns", {}), { code });
     assert.equal(fake.seen.length, 1, code);
   }
   assert.deepEqual(waits, []);

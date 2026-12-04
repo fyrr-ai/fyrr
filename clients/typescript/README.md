@@ -93,7 +93,9 @@ it answers `503 busy` or `503 outcome_unknown`. A client that writes large batch
 a larger `timeoutMs`. `deleteNamespace` is answered after the writer waited two
 minutes
 ([deleting a namespace](https://github.com/fyrr-ai/fyrr/blob/main/docs/http-api.md#deleting-a-namespace)),
-so it waits at least 150,000 milliseconds, or `timeoutMs` when that is longer. With
+so its answer is waited for at least 150,000 milliseconds, or `timeoutMs` when that
+is longer; its connection, TLS included, is waited for `timeoutMs` (a transport of
+your own gets it as `connectTimeoutMs`). With
 the default transport, a connection (TLS included) not made within the timeout fails
 with `ETIMEDOUT` from `connect`, and a write is retried on it, as nothing was sent;
 any other timeout of a write is raised (below).

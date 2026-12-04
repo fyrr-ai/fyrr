@@ -438,3 +438,29 @@ def test_a_number_that_is_wrong_is_refused_at_construction(options: dict[str, An
     for flavour in (Client, AsyncClient):
         with pytest.raises(ValueError):
             flavour(READER, WRITER, api_key="k", **options)
+
+
+def test_a_namespace_deletion_waits_long_only_for_its_answer() -> None:
+    """The deletion's connection takes the client's connect timeout; with no timeout, or an
+    `httpx.Timeout` of the caller's, the deletion keeps what they set apart from the wait."""
+    for timeout, expected in [
+        (30.0, {"connect": 30.0, "read": 150.0, "write": 30.0, "pool": 30.0}),
+        (None, {"connect": None, "read": None, "write": None, "pool": None}),
+        (
+            httpx.Timeout(5.0, read=60.0),
+            {"connect": 5.0, "read": 150.0, "write": 5.0, "pool": 5.0},
+        ),
+    ]:
+        seen: list[dict[str, float | None]] = []
+
+        def record(
+            request: httpx.Request, seen: list[dict[str, float | None]] = seen
+        ) -> httpx.Response:
+            seen.append(request.extensions["timeout"])
+            return httpx.Response(200, json={"deleted": True})
+
+        with Client(
+            READER, WRITER, api_key="k", timeout=timeout, transport=httpx.MockTransport(record)
+        ) as sync:
+            sync.delete_namespace("ns")
+        assert seen == [expected], timeout

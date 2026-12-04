@@ -3,7 +3,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createTlsServer } from "node:https";
 import { createServer as createSocketServer } from "node:net";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import type { AddressInfo } from "node:net";
@@ -39,6 +43,41 @@ const answer = (response: ServerResponse, body: unknown) => {
 };
 
 const WRITE = { upserts: [{ id: "a", text: "t" }] };
+
+/** The content types of the TLS records in `data`, each record's 5-byte header read in turn. */
+function recordTypes(data: Buffer): number[] {
+  const types: number[] = [];
+  for (let offset = 0; offset + 5 <= data.length; offset += 5 + data.readUInt16BE(offset + 3)) {
+    types.push(data[offset]!);
+  }
+  return types;
+}
+
+/** An HTTPS server with a certificate made for the test; the client accepts any certificate. */
+async function serveTls(handler: Handler): Promise<{ url: string; server: Server; close: () => void }> {
+  const directory = await mkdtemp(join(tmpdir(), "fyrr-tls-"));
+  const key = join(directory, "key.pem");
+  const cert = join(directory, "cert.pem");
+  await promisify(execFile)("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
+    "-days", "1", "-subj", "/CN=127.0.0.1",
+  ]);
+  const server = createTlsServer({ key: await readFile(key), cert: await readFile(cert) }, handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+  return {
+    url: `https://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    server: server as unknown as Server,
+    close: () => {
+      if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+      server.closeAllConnections();
+      server.close();
+      void rm(directory, { recursive: true, force: true });
+    },
+  };
+}
 
 test("requests reuse one connection and carry no Origin header", async () => {
   const origins: (string | undefined)[] = [];
@@ -296,7 +335,91 @@ test("a connection that is not made in time is a connect timeout: a write is ret
     });
     await assert.rejects(client.write("ns", WRITE), { code: "ETIMEDOUT", syscall: "connect" });
     assert.equal(counter.calls(), 2);
-    assert.ok(!Buffer.concat(received).includes("POST"));
+    // Only handshake records reached the server, no application data (TLS record type 23).
+    assert.deepEqual(recordTypes(Buffer.concat(received)).filter((type) => type === 23), []);
+  } finally {
+    server.close();
+  }
+});
+
+test("a write over https that gets no answer after the handshake is not repeated", async () => {
+  let posts = 0;
+  const tls = await serveTls((request) => {
+    request.resume();
+    posts++;
+  });
+  try {
+    const counter = counting();
+    const client = new Client({
+      readerUrl: tls.url,
+      writerUrl: tls.url,
+      apiKey: "k",
+      transport: counter.transport,
+      timeoutMs: 300,
+      maxRetries: 2,
+      backoffMs: 1,
+    });
+    await assert.rejects(client.write("ns", WRITE), { name: "TimeoutError" });
+    assert.equal(counter.calls(), 1);
+    assert.equal(posts, 1);
+  } finally {
+    tls.close();
+  }
+});
+
+test("a write on a kept-alive socket that gets no answer is not repeated", async () => {
+  let posts = 0;
+  const { url, server, connections } = await serve((request, response) => {
+    request.resume();
+    if (request.method === "POST") {
+      posts++;
+      return;
+    }
+    answer(response, { namespaces: [] });
+  });
+  try {
+    const counter = counting();
+    const client = new Client({
+      readerUrl: url,
+      writerUrl: url,
+      apiKey: "k",
+      transport: counter.transport,
+      timeoutMs: 300,
+      maxRetries: 2,
+      backoffMs: 1,
+    });
+    await client.listNamespaces();
+    await assert.rejects(client.write("ns", WRITE), { name: "TimeoutError" });
+    assert.equal(counter.calls(), 2);
+    assert.equal(posts, 1);
+    assert.equal(connections(), 1);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("a namespace deletion waits for its connection no longer than the client timeout", { timeout: 10_000 }, async () => {
+  // The server never answers the TLS handshake: the deletion is not sent, and each attempt gives
+  // up after the client timeout, not after the deletion's long wait for its answer.
+  const server = createSocketServer(() => undefined);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const counter = counting();
+    const client = new Client({
+      readerUrl: url,
+      writerUrl: url,
+      apiKey: "k",
+      transport: counter.transport,
+      timeoutMs: 200,
+      maxRetries: 1,
+      backoffMs: 1,
+    });
+    const started = Date.now();
+    await assert.rejects(client.deleteNamespace("ns"), { code: "ETIMEDOUT", syscall: "connect" });
+    assert.equal(counter.calls(), 2);
+    assert.ok(Date.now() - started < 5_000);
   } finally {
     server.close();
   }

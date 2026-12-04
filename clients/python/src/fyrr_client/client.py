@@ -34,7 +34,8 @@ from .models import (
 # longer `deadline_ms` needs a longer `timeout`.
 DEFAULT_TIMEOUT = 30.0
 # The writer answers a namespace deletion after it waited out the namespace lease twice
-# (`LEASE_TTL`, 60 s, in crates/fyrr-core/src/limits.rs): the request waits at least this long.
+# (`LEASE_TTL`, 60 s, in crates/fyrr-core/src/limits.rs): the answer is waited for at least
+# this long. The connection is not: it takes the client's connect timeout.
 DELETE_TIMEOUT = 150.0
 # The server asks for 60 s after a `429`; a larger `Retry-After` is raised, not waited for.
 MAX_RETRY_AFTER = 120.0
@@ -67,8 +68,8 @@ class _Request(NamedTuple):
     # "all": a read, repeated on every failure the policy names. "unsent": a change, repeated
     # only when it provably did not reach the server (a failed connect). "none": never repeated.
     retry: str
-    # Seconds, when the route needs another timeout than the client's.
-    timeout: float | None = None
+    # When the route needs another timeout than the client's.
+    timeout: httpx.Timeout | None = None
 
 
 class _Base:
@@ -79,7 +80,7 @@ class _Base:
         reader_url: str,
         writer_url: str | None,
         api_key: str,
-        timeout: float,
+        timeout: float | httpx.Timeout | None,
         max_retries: int,
         backoff: float,
     ) -> None:
@@ -88,8 +89,9 @@ class _Base:
             "writer": writer_url and writer_url.rstrip("/"),
         }
         self._headers = {"Authorization": f"Bearer {_checked_key(api_key)}"}
-        self._seconds = _checked_number("timeout", timeout, positive=True)
-        self._timeout = httpx.Timeout(self._seconds)
+        if isinstance(timeout, int | float):
+            timeout = _checked_number("timeout", timeout, positive=True)
+        self._timeout = httpx.Timeout(timeout)
         self._max_retries = int(_checked_number("max_retries", max_retries, whole=True))
         self._backoff = _checked_number("backoff", backoff)
 
@@ -101,7 +103,7 @@ class _Base:
         body: Any = None,
         params: dict[str, str] | None = None,
         retry: str = "all",
-        timeout: float | None = None,
+        timeout: httpx.Timeout | None = None,
     ) -> _Request:
         base = self._urls[service]
         if base is None:
@@ -117,7 +119,13 @@ class _Base:
 
     def _delete(self, namespace: str) -> _Request:
         path = _namespace_path(namespace)
-        timeout = max(self._seconds, DELETE_TIMEOUT)
+        client = self._timeout
+        timeout = httpx.Timeout(
+            connect=client.connect,
+            read=None if client.read is None else max(client.read, DELETE_TIMEOUT),
+            write=client.write,
+            pool=client.pool,
+        )
         body = {"namespace": namespace}
         return self._request("writer", "DELETE", path, body, retry="unsent", timeout=timeout)
 
@@ -159,7 +167,7 @@ class _Base:
         return delay / 2 + random.uniform(0, delay / 2)
 
     def _route_timeout(self, request: _Request) -> httpx.Timeout:
-        return self._timeout if request.timeout is None else httpx.Timeout(request.timeout)
+        return self._timeout if request.timeout is None else request.timeout
 
     @staticmethod
     def _decode(response: httpx.Response) -> Any:
@@ -281,7 +289,10 @@ class Client(_Base):
     A write and a namespace deletion may have applied whatever the answer says, so they are
     retried only when the connection, TLS included, could not be made (nothing was sent); a
     write with `conditions` is never retried. Raise or repeat those yourself. A certificate
-    that does not verify is never retried. A namespace deletion waits at least 150 s.
+    that does not verify is never retried. A namespace deletion waits at least 150 s for its
+    answer.
+
+    `timeout` is seconds, an `httpx.Timeout`, or None for no timeout.
     """
 
     def __init__(
@@ -290,7 +301,7 @@ class Client(_Base):
         writer_url: str | None = None,
         *,
         api_key: str,
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: float | httpx.Timeout | None = DEFAULT_TIMEOUT,
         max_retries: int = 3,
         backoff: float = 0.5,
         transport: httpx.BaseTransport | None = None,
@@ -395,7 +406,7 @@ class AsyncClient(_Base):
         writer_url: str | None = None,
         *,
         api_key: str,
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: float | httpx.Timeout | None = DEFAULT_TIMEOUT,
         max_retries: int = 3,
         backoff: float = 0.5,
         transport: httpx.AsyncBaseTransport | None = None,
