@@ -633,7 +633,12 @@ impl<'a> Holders<'a> {
             std::collections::HashMap::new();
         for (n, tokens) in principals.iter().enumerate() {
             for token in tokens.iter() {
-                by_token.entry(token.clone()).or_default().push(n);
+                match by_token.get_mut(token.as_str()) {
+                    Some(holders) => holders.push(n),
+                    None => {
+                        by_token.insert(token.clone(), vec![n]);
+                    }
+                }
             }
         }
         Self {
@@ -650,11 +655,13 @@ impl<'a> Holders<'a> {
             .flatten()
             .copied()
             .collect();
-        for &n in &holders {
-            self.principals[n].insert(token.clone());
-        }
+        // A principal that held the token already is in the index under it.
+        let added: Vec<usize> = holders
+            .into_iter()
+            .filter(|&n| self.principals[n].insert(token.clone()))
+            .collect();
         // A later grant naming this container token finds its new holders.
-        self.by_token.entry(token).or_default().extend(holders);
+        self.by_token.entry(token).or_default().extend(added);
     }
 }
 
@@ -817,7 +824,8 @@ mod tests {
                 .map(|p| {
                     (
                         format!("key:{p}"),
-                        (0..next(6)).map(|_| token(next(pool))).collect(),
+                        // Some hold a container token before any grant.
+                        (0..next(6)).map(|_| token(next(pool + 8))).collect(),
                     )
                 })
                 .collect();
