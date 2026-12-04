@@ -17,16 +17,10 @@ on:
       - "examples/quickstart/**"
       - "examples/guides/**"
       - "docs/guides/**"
+  # Every pull request starts `select`, which decides from the whole git diff
+  # what runs: a `paths` filter sees only the first 3,000 files, and a run it
+  # skips cancels no older one.
   pull_request:
-    paths:
-      - "**"
-      - "!docs/**"
-      - "!site/**"
-      - "!**/*.md"
-      - "!.github/ISSUE_TEMPLATE/**"
-      - "examples/quickstart/**"
-      - "examples/guides/**"
-      - "docs/guides/**"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -54,17 +48,21 @@ env:
   MBX_SHARE_OUT_DIR: "0"
 
 jobs:
-  # The full-tier rows (scripts/ci-rows-for-paths) that a pull request's changes
-  # select, for the `rows` job, in seconds: only `scripts/` is checked out, and
-  # of the history only the trees the diff compares. The checkout is the merge of
-  # the pull request into its base, whose first parent is the base: the whole
-  # diff of the two is what merging changes, however many files it holds.
+  # What a pull request's changes run, in seconds: `quick`, whether the `ci` job
+  # runs (as main's `push` filter decides: not for docs, the site, Markdown and
+  # issue templates alone, except the quickstart and the guides), and `rows`,
+  # the full-tier rows (scripts/ci-rows-for-paths) for the `rows` job. Only
+  # `scripts/` is checked out, and of the history only the trees the diff
+  # compares. The checkout is the merge of the pull request into its base, whose
+  # first parent is the base: the whole diff of the two is what merging changes,
+  # however many files it holds.
   select:
     name: select full-tier rows
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      quick: ${{ steps.rows.outputs.quick }}
       rows: ${{ steps.rows.outputs.rows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,10 +74,21 @@ jobs:
 
       - name: Select the full-tier rows the changed paths name
         id: rows
+        # `bash` adds `-o pipefail`: a failing `git diff` fails the step.
+        shell: bash
         run: |
+          quick=false
+          if ! git diff --quiet --no-renames HEAD^1 HEAD -- . ':(exclude,glob)docs/**' \
+               ':(exclude,glob)site/**' ':(exclude,glob)**/*.md' ':(exclude,glob).github/ISSUE_TEMPLATE/**' ||
+             ! git diff --quiet --no-renames HEAD^1 HEAD -- ':(glob)examples/quickstart/**' \
+               ':(glob)examples/guides/**' ':(glob)docs/guides/**'; then
+            quick=true
+          fi
           # A rename lists its source path too.
           git diff --no-renames --name-only -z HEAD^1 HEAD | scripts/ci-rows-for-paths -z > "$RUNNER_TEMP/rows"
-          echo "rows=$(jq -Rsc 'split("\n") | map(select(. != ""))' < "$RUNNER_TEMP/rows")" >> "$GITHUB_OUTPUT"
+          rows="$(jq -Rsc 'split("\n") | map(select(. != ""))' < "$RUNNER_TEMP/rows")"
+          echo "quick=$quick" >> "$GITHUB_OUTPUT"
+          echo "rows=$rows" >> "$GITHUB_OUTPUT"
           {
             echo "### Full-tier rows for changed paths"
             if [[ -s "$RUNNER_TEMP/rows" ]]; then sed 's/^/- /' "$RUNNER_TEMP/rows"; else echo "No row selected."; fi
@@ -87,6 +96,10 @@ jobs:
 
   ci:
     name: scripts/ci
+    needs: select
+    # `select` runs on pull requests only; elsewhere this job runs as the
+    # triggers decide.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.select.outputs.quick == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -262,7 +275,14 @@ jobs:
           FYRR_CI_REVISION: ${{ github.sha }}
           CI_PRIVATE: ${{ github.event.repository.private }}
           ROWS: ${{ needs.select.outputs.rows }}
+        shell: bash
         run: |
+          # A selection that is no list of row names fails the job; it would
+          # otherwise run doctor alone.
+          if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and . != "")' <<< "$ROWS" > /dev/null; then
+            echo "::error::malformed row selection: $ROWS"
+            exit 1
+          fi
           # doctor prepares what a full run prepares before any case: the
           # uv-managed Python and connectors/.venv, which the cases run
           # providers in, and the pinned tools.

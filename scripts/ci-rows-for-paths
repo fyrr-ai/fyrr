@@ -84,11 +84,12 @@ def select(paths: list[str]) -> list[str]:
 
 def read(data: bytes, nul: bool) -> list[str]:
     """The paths in `data`: separated by NUL with `nul`, each record as it is
-    (a name may begin or end with a space), else one per line, stripped."""
+    (a name may begin or end with a space, or be one), else one per line,
+    stripped of whitespace as `str.strip` sees it."""
     if nul:
         return [part.decode("utf-8", "surrogateescape") for part in data.split(b"\0") if part]
-    lines = (line.strip() for line in data.splitlines())
-    return [line.decode("utf-8", "surrogateescape") for line in lines if line]
+    lines = (line.decode("utf-8", "surrogateescape").strip() for line in data.splitlines())
+    return [line for line in lines if line]
 
 
 def main() -> None:

@@ -134,9 +134,16 @@ def test_nul_records_are_kept_as_they_are():
     assert answer.stdout.decode() == "local: incremental\n"
 
 
+def test_a_nul_record_of_whitespace_is_a_path():
+    """A file name may be only spaces; NUL mode keeps it, line mode drops it."""
+    assert rows.read(b"  \0\0crates/a.rs\0", nul=True) == ["  ", "crates/a.rs"]
+    assert rows.read("  \n\u2003crates/a.rs\u2003\n".encode(), nul=False) == ["crates/a.rs"]
+
+
 def test_every_path_of_a_long_diff_selects():
-    """The selection reads the whole diff: a path after the first 3,000 still
-    selects its rows (GitHub's `paths` filter sees only the first 3,000)."""
+    """The script reads every path it is given, however many: one after 3,500
+    others still selects its rows. The workflow gives it the whole git diff,
+    which GitHub's `paths` filter would have cut at 3,000 files."""
     paths = [f"docs/page-{n}.md" for n in range(3500)] + ["crates/fyrr-writer/src/apply.rs"]
     answer = subprocess.run(
         [str(SCRIPT), "-z"],

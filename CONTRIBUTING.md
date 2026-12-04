@@ -142,9 +142,11 @@ Keycloak and long maintenance/history campaigns. Cases excluded by the tier
 are `n/e` in `case-plan.json` and row results; wholly excluded rows are `n/e`
 in `summary.txt`. A mixed row counts only its selected cases as passed.
 
-PRs and pushes to main run `--quick`. On a PR, the `select` job of
-`.github/workflows/ci.yml` names in seconds the full-tier rows the whole diff
-of the PR selects, and the `rows` job runs them beside the quick job. `scripts/ci-rows-for-paths` maps reader
+PRs and pushes to main run `--quick`. Every PR starts the `select` job of
+`.github/workflows/ci.yml`, which reads the whole diff of the PR in seconds:
+it skips the quick job when only docs, the site, Markdown or issue templates
+change (not the quickstart or the guides), as main's `push` filter does, and
+names the full-tier rows the `rows` job runs beside the quick job. `scripts/ci-rows-for-paths` maps reader
 sources to `local: retrieval-publication` and `local: tools`, the reader's
 authentication, HTTP and serving code also to `local: identity`, writer
 maintenance to `local: maintenance` and writer apply/listing code to
