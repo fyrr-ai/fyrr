@@ -39,16 +39,17 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/http/*", IDENTITY),
     ("crates/fyrr-reader/src/serve.rs", IDENTITY),
     ("crates/fyrr-reader/src/serve/*", IDENTITY),
-    # The reader's storage, its mirror, serving and opening a namespace: the
-    # `local storage` row runs their cases (`local_storage`, `storage_budget`,
-    # `mirror_identity`, `preparation_evidence`, the HTTP namespaces of `api_keys`).
+    # `local storage` alone also takes longer than the quick tier: only the code
+    # whose request and memory budgets and mirror only its cases check selects
+    # it (`storage_budget`, `mirror_identity`, `preparation_evidence`, the
+    # mirror and memory budgets of `api_keys`). `storage/*` has the LocalStore
+    # unit tests of the quick tier; `reader/open.rs`, `serve.rs` and the rest
+    # of `serve/` have the rows above.
     ("crates/fyrr-reader/src/mirror.rs", STORAGE),
     ("crates/fyrr-reader/src/mirror/*", STORAGE),
-    ("crates/fyrr-reader/src/serve.rs", STORAGE),
-    ("crates/fyrr-reader/src/serve/*", STORAGE),
+    ("crates/fyrr-reader/src/serve/scheduler.rs", STORAGE),
+    ("crates/fyrr-reader/src/serve/preparation.rs", STORAGE),
     ("crates/fyrr-reader/src/storage.rs", STORAGE),
-    ("crates/fyrr-reader/src/storage/*", STORAGE),
-    ("crates/fyrr-reader/src/reader/open.rs", STORAGE),
     ("crates/fyrr-writer/src/maintenance.rs", MAINTENANCE),
     ("crates/fyrr-writer/src/maintenance/*", MAINTENANCE),
     # Applying content and listing batches.

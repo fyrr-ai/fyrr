@@ -148,8 +148,8 @@ it skips the quick job when only docs, the site, Markdown or issue templates
 change (not the quickstart or the guides), as main's `push` filter does, and
 names the full-tier rows the `rows` job runs beside the quick job. `scripts/ci-rows-for-paths` maps reader
 sources to `local: retrieval-publication` and `local: tools`, the reader's
-authentication, HTTP and serving code also to `local: identity`, its storage,
-mirror, serving and namespace opening also to `local storage`, writer
+authentication, HTTP and serving code also to `local: identity`, its mirror,
+scheduler, preparation and `storage.rs` also to `local storage`, writer
 maintenance to `local: maintenance` and writer apply/listing code to
 `local: incremental`. The test modules `scripts/ci-cases.json` gives each of
 those rows select that row, and the shared harness

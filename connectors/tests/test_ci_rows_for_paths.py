@@ -39,6 +39,10 @@ loader.exec_module(rows)
         ),
         (["crates/fyrr/tests/dense_path/storage_budget.rs"], ["local storage"]),
         (
+            ["crates/fyrr-reader/src/storage/local.rs", "crates/fyrr-reader/src/reader/open.rs"],
+            ["local: retrieval-publication", "local: tools"],
+        ),
+        (
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
             ["local: maintenance", "local: incremental"],
         ),
@@ -79,6 +83,7 @@ loader.exec_module(rows)
         "reader-mirror",
         "reader-serve",
         "storage-tests",
+        "reader-storage-local",
         "writer",
         "maintenance-tests",
         "tools-tests",
