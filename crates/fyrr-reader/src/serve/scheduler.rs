@@ -307,7 +307,12 @@ impl Scheduler {
             if let Some(reader) = &mut self.template {
                 reader.expire_pin();
                 if reader.release_unreserved_roots() {
-                    *self.served.write().await = reader.readiness_state();
+                    // Only a version check sets or clears a failed check.
+                    let mut served = self.served.write().await;
+                    let failed = served.check_failed;
+                    *served = reader.readiness_state();
+                    served.check_failed = failed;
+                    drop(served);
                     self.warm_loss = Some("memory_budget");
                 }
             }
@@ -798,7 +803,12 @@ impl Scheduler {
                     self.idle = workers;
                     let reader = self.template.insert(new);
                     self.context.adopt(reader);
-                    *self.served.write().await = reader.readiness_state();
+                    // Warming never sets or clears a failed check.
+                    let mut served = self.served.write().await;
+                    let failed = served.check_failed;
+                    *served = reader.readiness_state();
+                    served.check_failed = failed;
+                    drop(served);
                     self.warm_loss = None;
                     self.room_made = false;
                     log_refresh("ready", reader.manifest.sequence);

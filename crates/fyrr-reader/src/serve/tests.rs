@@ -348,6 +348,45 @@ async fn warming_waits_for_a_pin_that_outlives_its_request() {
     let _ = std::fs::remove_dir_all(mirror);
 }
 
+/// Warming never clears a failed version check: a warm-up that ends after a
+/// check failed leaves readiness to the next check.
+#[tokio::test]
+#[ignore = "real S3 publication supplied by the sampler fixture"]
+async fn warming_keeps_a_failed_check() {
+    let mut config = fyrr_core::config::load(std::path::Path::new(
+        &std::env::var("FYRR_TEST_RECALL_CONFIG").unwrap(),
+    ))
+    .unwrap()
+    .config;
+    // An empty mirror, so that warming has files to download, and checks as
+    // rare as they get, so that no check ends while the warm-up does.
+    let mirror = std::env::temp_dir().join(format!("fyrr-warming-check-{}", std::process::id()));
+    config.reader.mirror_path = Some(mirror.to_string_lossy().into_owned());
+    config.reader.version_check_interval = fyrr_core::units::ConfigDuration::from_secs(30);
+    let reader = PreparedReader::open(&config).await.unwrap();
+    let hooks = reader.test_hooks.clone();
+    hooks.cache_warming.enabled.store(true, Ordering::SeqCst);
+    let service = start(reader).await.unwrap();
+    let exercise = async {
+        hooks.cache_warming.entered.notified().await;
+        // As a version check that failed meanwhile records it.
+        service.publication.write().await.check_failed = true;
+        hooks.cache_warming.enabled.store(false, Ordering::SeqCst);
+        hooks.cache_warming.release.add_permits(1);
+        while service.publication().await["warm_ready"] != true {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            service.check_failed().await,
+            "warming cleared a failed check"
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(45), exercise)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(mirror);
+}
+
 /// A request whose provider answers while its lexical lane still runs keeps
 /// its native slot and never parks: it needs no lexical answer of its own. One
 /// still waiting when the lane ends gives the slot up, and stays parked if the

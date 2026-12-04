@@ -601,6 +601,85 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
     }
 }
 
+/// A published one-document namespace with one API key, and its HTTP reader,
+/// which checks the head every second behind `hook`: the configuration of the
+/// writer, its text, the fixture root and the reader.
+async fn readiness_fixture(
+    hook: BoundaryHook,
+) -> (
+    PathBuf,
+    String,
+    FixtureRoot,
+    super::http_mcp::Reader,
+    super::corrections::ProxyGuard,
+) {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let text = format!(
+        "{}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nreaders=['usr:budget']\n",
+        checked_every(&config, "1s")
+    );
+    std::fs::write(&config, &text).unwrap();
+    publish_kept(&config, &root);
+    with_budget_key(&config, &["writer", "keys"], &format!("fyrr_key_{:064}", 6));
+    let (observed, _stop, observer) = behind(root.join("observed.toml"), &text, hook);
+    let reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    (config, text, root, reader, observer)
+}
+
+async fn readyz(reader: &super::http_mcp::Reader) -> u16 {
+    reader
+        .client
+        .get(format!("{}/readyz", reader.base))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// A commit that changes only the identity: the version check holds the new
+/// identity, so readiness follows it with no request of anyone.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn readiness_follows_an_identity_only_change() {
+    let (config, text, _root, reader, _observer) =
+        readiness_fixture(Arc::new(|_, _, _| false)).await;
+    assert_eq!(readyz(&reader).await, 200);
+    let before = super::coordination::publication(&config).await.0;
+    // Another reader of the key changes the identity, not the content.
+    std::fs::write(
+        &config,
+        text.replace(
+            "readers=['usr:budget']",
+            "readers=['usr:budget','usr:other']",
+        ),
+    )
+    .unwrap();
+    with_budget_key(
+        &config,
+        &["writer", "commit"],
+        &format!("fyrr_key_{:064}", 6),
+    );
+    let after = super::coordination::publication(&config).await.0;
+    assert!(after.identity.generation > before.identity.generation);
+    assert_eq!(
+        after.content.map(|content| content.sequence),
+        before.content.map(|content| content.sequence)
+    );
+    // Some checks read the new head; readiness answers 200 again.
+    tokio::time::sleep(3 * INTERVAL).await;
+    let started = std::time::Instant::now();
+    while readyz(&reader).await != 200 {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "not ready after an identity-only change"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// What a reader that declares API keys adds to the budgets above: one `GET`
 /// of the published keys when it starts and one per version check, and nothing
 /// per request.
