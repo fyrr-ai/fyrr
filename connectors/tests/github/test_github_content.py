@@ -1,5 +1,6 @@
 """Fixed content, aggregates, revisions, quarantine and acknowledged cursors."""
 
+import contextlib
 import hashlib
 import json
 from dataclasses import replace
@@ -388,3 +389,238 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(gith
         batch.changes.get_total_buffer_size() for batch in tight.run() if batch.changes.num_rows
     ]
     assert len(sizes) == 2 and max(sizes) <= limit
+
+
+REPO = "/repos/synthetic/repo-1"
+
+
+def _changed_while_issue_2_is_read(github, index, change):
+    """Issues 1 and 2 are listed again and due for refresh. `change` runs
+    once issue 2 is read, after the feed read issue 1."""
+    for number in (1, 2):
+        github.topic(number=number, body=f"Body {number}.")
+    index.sync()
+    github._tick += 12 * 60
+    for number in (1, 2):
+        github.topic(number=number, body=f"Body {number}.")
+    github.after(lambda method, path, params: path == REPO + "/issues/2", change)
+    return index.sync()
+
+
+def _remove(github, repo_id=1):
+    for collection in (github.topics, github.comments, github.reviews, github.inline):
+        collection.pop((repo_id, "issue", 1), None)
+
+
+@pytest.mark.parametrize("change", ["edit", "delete", "move"])
+def test_a_refresh_due_reads_a_conversation_a_feed_read_earlier(github, index, change):
+    def apply():
+        if change == "edit":
+            github.topic(number=1, body="Edited.")
+        else:
+            _remove(github)
+        if change == "move":
+            github.repo(2)
+            github.topic(repo_id=2, number=1, body="Body 1.")
+
+    _changed_while_issue_2_is_read(github, index, apply)
+    root = ISSUE.format(101, 1)
+    if change == "edit":
+        assert index.published[root]["sections"][0]["text"].endswith("Edited.")
+    else:
+        assert root not in index.published
+
+
+def test_a_listed_pull_request_that_answers_404_is_left_to_its_refresh(github, index):
+    """The issue listing names a pull request by its number alone. One that
+    answers 404 fails the run, as the listing's read of `/pulls/N` did, and
+    stays published; its refresh, which knows its ID, deletes it once due."""
+    for number in (1, 2, 3):
+        github.topic(number=number)
+    github.topic(kind="pr", number=4)
+    index.sync()
+    pr = "github:repo:1:pr:1004:4"
+    github._tick += 15
+    github.topic(kind="pr", number=4)
+    github.fail(REPO + "/pulls/4", 404, times=2)
+    # The rotation refreshes issue 2 in this run, not the pull request.
+    with contextlib.suppress(ApiError):
+        index.sync()
+    assert pr in index.published
+
+
+def test_a_moved_conversation_is_handed_over_as_its_delete_alone(github, index):
+    """The feed reads issue 1, then it moves to another repository; its
+    refresh finds it gone. The delete takes the place of the earlier upsert
+    in the batch: the first batch handed over holds the delete, not the
+    moved text."""
+
+    def move():
+        _remove(github)
+        github.repo(2)
+        github.topic(repo_id=2, number=1, body="Moved.")
+
+    for number in (1, 2):
+        github.topic(number=number, body=f"Body {number}.")
+    index.sync()
+    github._tick += 12 * 60
+    for number in (1, 2):
+        github.topic(number=number, body=f"Body {number}.")
+    github.after(lambda method, path, params: path == REPO + "/issues/2", move)
+    first = next(iter(index.run(cursor=index.cursor)))
+    changes = {change["root_id"]: change["op"] for change in index.apply(first)}
+    assert changes[ISSUE.format(101, 1)] == "delete"
+    assert ISSUE.format(101, 1) not in index.published
+
+
+def test_a_review_takes_its_place_by_submission(github, index):
+    github.topic(kind="pr", number=1, body="PR.")
+    github.comment(kind="pr", number=1, body="Before.")
+    github.comment(kind="pr", number=1, body="Review.", state="COMMENTED")
+    github.comment(kind="pr", number=1, body="After.")
+    sections = next(iter(index.sync().values()))["sections"]
+    assert [section["text"].split("\n")[-1] for section in sections[1:]] == [
+        "Before.",
+        "Review.",
+        "After.",
+    ]
+
+
+@pytest.mark.parametrize("change", ["transfer", "private", "rename"])
+def test_a_repository_that_changes_after_a_conversation_read_fails_the_run(github, index, change):
+    """The repository changes right after the check that follows the issue's
+    second canonical read. The reads after it see the change: the run fails
+    before anything is handed over."""
+    github.repo(1, visibility="public" if change == "private" else "private")
+    index.scope["repositories"][0]["prose"] = False
+    github.topic(number=1)
+    issue_reads = []
+
+    def after_second_read(method, path, params):
+        if path == REPO + "/issues/1":
+            issue_reads.append(1)
+        return path == "/repositories/1" and len(issue_reads) == 2
+
+    def apply():
+        repo = github.repos[1]
+        if change == "transfer":
+            repo["owner"] = {"id": github.account_id + 1, "type": "Organization"}
+        elif change == "private":
+            repo["visibility"] = "private"
+        else:
+            repo["full_name"] = "synthetic/renamed"
+
+    github.after(after_second_read, apply)
+    with pytest.raises((ValueError, ApiError)):
+        index.sync()
+    assert index.published == {} and index.cursor is None
+
+
+def test_twenty_large_issues_hand_a_moved_issues_delete_over_in_the_first_batch(github, index):
+    """Within a 1 MiB batch, issue 1's delete takes the place of its upsert:
+    the first batch handed over holds the delete."""
+    for number in range(1, 21):
+        github.topic(number=number, body="x" * 40_000)
+    index.sync()
+    github._tick += 12 * 60
+    for number in range(1, 21):
+        github.topic(number=number, body="x" * 40_000)
+
+    def move():
+        _remove(github)
+        github.repo(2)
+        github.topic(repo_id=2, number=1, body="Moved.")
+
+    github.after(lambda method, path, params: path == REPO + "/issues/2", move)
+    first = next(iter(index.run(cursor=index.cursor)))
+    changes = {change["root_id"]: change["op"] for change in index.apply(first)}
+    assert changes[ISSUE.format(101, 1)] == "delete"
+
+
+def test_a_converted_issue_is_not_published_without_pull_requests(github, index):
+    """With `pull_requests = false`, an issue that became a pull request is no
+    longer published under its issue key: a comment on it reads the parent,
+    which says it is a pull request."""
+    index.scope["repositories"][0]["pull_requests"] = False
+    github.topic(number=1, body="Was an issue.")
+    github.topic(number=2)
+    index.sync()
+    github._tick += 15
+    github.topics[1, "pr", 1] = github.topics.pop((1, "issue", 1))
+    github.topic(kind="pr", number=1, body="Pull request only.")
+    github.issue_ids[1, 1] = 101
+    github.comment(kind="pr", number=1, body="Pull request comment.")
+    index.sync()
+    texts = [s["text"] for s in index.published[ISSUE.format(101, 1)]["sections"]]
+    assert not any("Pull request" in text for text in texts)
+
+
+def test_a_comment_deleted_during_a_read_is_not_handed_over(github, index):
+    """The comment is deleted right after the first read of the comments; the
+    second read differs, and the read that agrees with it is handed over.
+    The rotation refreshes issue 1, not issue 2."""
+    github.topic(number=1)
+    github.topic(number=2)
+    github.comment(number=2, body="Soon deleted.")
+    github.after(
+        lambda method, path, params: path == REPO + "/issues/2/comments",
+        lambda: github.comments[1, "issue", 2].clear(),
+    )
+    changes = index.sync()
+    texts = [s["text"] for s in changes[ISSUE.format(102, 2)]["sections"]]
+    assert not any("Soon deleted." in text for text in texts)
+
+
+def test_an_issue_converted_while_another_comment_is_resolved_stays_an_issue(github, index):
+    """With `pull_requests = false`, issue 1 becomes a pull request while the
+    parent of a comment on issue 2 is read. Issue 1 was read before that: its
+    issue text is what is handed over."""
+    index.scope["repositories"][0]["pull_requests"] = False
+    for number in (1, 2, 3):
+        github.topic(number=number, body=f"Issue {number}.")
+    index.sync()
+    # A run past the listing's overlap: the next one names only what changes.
+    github._tick += 180
+    index.sync()
+    github._tick += 180
+    github.topic(number=1, body="Issue 1, edited.")
+    github.comment(number=2, body="On issue 2.")
+
+    def convert():
+        github.topics[1, "pr", 1] = github.topics.pop((1, "issue", 1))
+        github.topic(kind="pr", number=1, body="Pull request only.")
+        github.issue_ids[1, 1] = 101
+
+    reads = []
+
+    def comment_parent(method, path, params):
+        if path == REPO + "/issues/2":
+            reads.append(1)
+        return path == REPO + "/issues/2" and len(reads) == 1
+
+    github.after(comment_parent, convert)
+    with contextlib.suppress(ValueError, ApiError):
+        index.sync()
+    texts = [s["text"] for s in index.published[ISSUE.format(101, 1)]["sections"]]
+    assert not any("Pull request only." in text for text in texts)
+
+
+def test_a_comment_gone_while_another_issue_is_read_is_not_handed_over(github, index):
+    """Issue 1 has two new comments, issue 2 one between them. The first of
+    issue 1's comments is deleted while issue 2's comments are read; the
+    comment that remains names issue 1 again, and its read is handed over."""
+    for number in (1, 2):
+        github.topic(number=number)
+    index.sync()
+    github._tick += 180
+    github.comment(number=1, body="Soon gone.")
+    github.comment(number=2, body="On issue 2.")
+    github.comment(number=1, body="Stays.")
+    github.after(
+        lambda method, path, params: path == REPO + "/issues/2/comments",
+        lambda: github.comments[1, "issue", 1].pop(0),
+    )
+    index.sync()
+    texts = [s["text"] for s in index.published[ISSUE.format(101, 1)]["sections"]]
+    assert any("Stays." in text for text in texts)
+    assert not any("Soon gone." in text for text in texts)

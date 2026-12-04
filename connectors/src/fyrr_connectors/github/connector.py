@@ -6,9 +6,9 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator
 from dataclasses import replace
-from typing import Any, TypeVar
+from typing import Any
 
 from .._http import MAX_ENTRIES
 from ..arrow import (
@@ -50,7 +50,6 @@ from .permissions import AccessSnapshot, container
 from .tree import Tree
 
 QUARANTINE = (Section(text="\0"),)
-EntryT = TypeVar("EntryT")
 
 
 class GitHub(Connector[Settings, Scope]):
@@ -544,40 +543,29 @@ class GitHub(Connector[Settings, Scope]):
         ]
         state.observed.update(self.repos)
         frontier = state.encode()
+        # Every batch is cut and measured before the first is yielded: no
+        # provider call follows the first yield. Grants and documents go in
+        # batches of their own, grants first.
         batches: list[PermissionBatch] = []
-        # Seal all frames before yielding, including their serialization bounds.
-        # No provider call follows the first yield.
-        from ..runtime import header_bytes
-
-        width = min(256, self.context.limits.max_rows)
-        limit = self.context.limits.max_bytes
-
-        def measure(batch: PermissionBatch) -> int:
-            # The first batch starts at the cursor of the call, every later one at the end of
-            # the batch before it: the frontier.
-            start = frontier if batches else cursor
-            return header_bytes(self.context.source_id, SyncKind.PERMISSIONS, start, batch)
-
-        def seal(
-            collection: Sequence[EntryT], make: Callable[[Sequence[EntryT]], PermissionBatch]
-        ) -> None:
-            pending: list[EntryT] = []
-            for entry in collection:
-                candidate = make([*pending, entry])
-                if measure(candidate) > limit or len(pending) >= width:
-                    if not pending:
-                        raise ValueError("github_permission_batch_limit")
-                    batches.append(make(pending))
-                    pending = []
-                    candidate = make([entry])
-                    if measure(candidate) > limit:
-                        raise ValueError("github_permission_batch_limit")
-                pending.append(entry)
-            if pending:
-                batches.append(make(pending))
-
-        seal(grants, lambda rows: PermissionBatch(container_grants=rows, cursor=frontier))
-        seal(documents, lambda rows: PermissionBatch(documents=rows, cursor=frontier))
+        try:
+            if grants:
+                batches += self.split_batches(
+                    SyncKind.PERMISSIONS,
+                    cursor,
+                    grants,
+                    lambda part, _number, _last: PermissionBatch(
+                        container_grants=part, cursor=frontier
+                    ),
+                )
+            if documents:
+                batches += self.split_batches(
+                    SyncKind.PERMISSIONS,
+                    frontier if batches else cursor,
+                    documents,
+                    lambda part, _number, _last: PermissionBatch(documents=part, cursor=frontier),
+                )
+        except ContractViolation as error:
+            raise ValueError("github_permission_batch_limit") from error
         yield from batches or [PermissionBatch(cursor=frontier)]
 
     def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:
@@ -590,26 +578,23 @@ class GitHub(Connector[Settings, Scope]):
         state.observed.update(self.repos)
         frontier = state.encode()
         snapshot_id = hashlib.sha256(f"{frontier}:{time.time_ns()}".encode()).hexdigest()
-        width = min(256, self.context.limits.max_rows)
-        pages = [
-            access.users[start : start + width] for start in range(0, len(access.users), width)
-        ] or [()]
-        batches = [
-            PrincipalBatch(
-                snapshot_id=snapshot_id,
-                part=part,
-                last=part + 1 == len(pages),
-                users=users,
-                cursor=frontier,
+        # Every part is cut and measured before the first is yielded. The worker
+        # uses a snapshot only once its last part arrives.
+        try:
+            batches = list(
+                self.split_batches(
+                    SyncKind.MEMBERS,
+                    cursor,
+                    access.users,
+                    lambda users, part, last: PrincipalBatch(
+                        snapshot_id=snapshot_id,
+                        part=part,
+                        last=last,
+                        users=tuple(users),
+                        cursor=frontier,
+                    ),
+                )
             )
-            for part, users in enumerate(pages)
-        ]
-        from ..runtime import header_bytes
-
-        start = cursor
-        for batch in batches:
-            size = header_bytes(self.context.source_id, SyncKind.MEMBERS, start, batch)
-            if size > self.context.limits.max_bytes:
-                raise ValueError("github_member_batch_limit")
-            start = batch.cursor
+        except ContractViolation as error:
+            raise ValueError("github_member_batch_limit") from error
         yield from batches

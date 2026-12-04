@@ -279,3 +279,53 @@ def test_a_collaborator_list_that_never_holds_fails_the_read(github, index):
     _after_first_page(github, toggle)
     with pytest.raises(ValueError, match="github_acl_snapshot_unstable"):
         grants(index)
+
+
+def test_a_removed_collaborator_is_gone_from_the_next_run_read_as_before(github, index):
+    """The permission feed reads what it read before content reads were cut
+    (#764), in the same order: the requests of both runs are pinned from
+    that code. Rewrite with FYRR_UPDATE_GOLDEN=1 only for a reviewed change."""
+    import json
+    import os
+    from pathlib import Path
+
+    github.topic(number=1)
+    github.comment(number=1)
+    github.topic(kind="pr", number=2)
+    github.comment(kind="pr", number=2)
+    index.sync()
+    index.mode = "sync"
+    github.collaborator(1, 7)
+    github.collaborator(1, 8)
+    runs = []
+    for readers in (("usr:github.com:7", "usr:github.com:8"), ("usr:github.com:7",)):
+        start = len(github.requests)
+        assert grants(index)["github:repo:1"].readers == readers
+        runs.append([[method, path, params] for method, path, params in github.requests[start:]])
+        github.acls[1][:] = [entry for entry in github.acls[1] if entry["id"] != 8]
+    pinned = Path(__file__).parent / "golden/permission_requests.json"
+    if os.environ.get("FYRR_UPDATE_GOLDEN"):
+        pinned.write_text(json.dumps(runs, indent=1) + "\n")
+    assert runs == json.loads(pinned.read_text())
+
+
+def test_a_member_snapshot_in_parts_is_complete_only_with_its_last_part(github, index):
+    """Users whose part is over the header bytes are cut into several parts of
+    one snapshot. Only the final part is `last`: the worker uses a snapshot
+    once its last part arrives, never the parts before it. Every part is cut
+    before the first is yielded, so a failed read yields none."""
+    index.mode = "sync"
+    for user in range(1, 201):
+        github.collaborator(1, user)
+    index.limits = replace(index.limits, max_bytes=2048)
+    parts = list(index.run("members"))
+    assert len(parts) > 1
+    assert len({part.snapshot_id for part in parts}) == 1
+    assert [part.part for part in parts] == list(range(len(parts)))
+    assert [part.last for part in parts] == [False] * (len(parts) - 1) + [True]
+    users = [user for part in parts for user in part.users]
+    assert len(users) == len(set(users)) == 200
+    github.fail("/repos/synthetic/repo-1/collaborators", 503, times=100)
+    stream = index.run("members")
+    with pytest.raises((ValueError, ApiError)):
+        next(stream)

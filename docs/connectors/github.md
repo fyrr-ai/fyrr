@@ -69,7 +69,8 @@ listing.
 
 - **Conversations**: one document per issue or pull request with the title,
   body, issue comments, submitted review bodies and inline review comments,
-  in source creation order. The title is the first line of the first
+  in source creation order; a review, which has no creation time, takes its
+  place by the time it was submitted. The title is the first line of the first
   section, above the body, so a word that occurs only in a title is
   searchable and the title is part of the first chunk's embedding. It counts
   toward `document_max_bytes`. Pending reviews and their draft comments are

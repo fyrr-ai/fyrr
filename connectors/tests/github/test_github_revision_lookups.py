@@ -1,9 +1,12 @@
 """Revision callbacks of the content entry point: a root the effective view
 does not hold is asked for once, until the run changes it."""
 
+import contextlib
 from dataclasses import replace
 
 import pytest
+
+from fyrr_connectors.github.client import ApiError
 
 
 def counted(index, *, lookup_only=False):
@@ -91,3 +94,109 @@ def test_a_transient_404_does_not_delete_an_issue_read_again(github, index):
     deleted = [run for run in range(4, 12) if later(run).get(issue, {}).get("op") == "delete"]
     assert len(deleted) == 1
     assert issue not in index.published
+
+
+def test_a_repository_check_that_answers_404_fails_the_run(github, index):
+    """The issue answers; the repository checks after it answer 404. That
+    is no evidence the issue is gone: the run fails and keeps it."""
+    github.topic(body="Issue body.")
+    index.sync()
+    issue = "github:repo:1:issue:101:1"
+    github._tick += 15
+    github.topic(body="Issue body.")
+    github.after(
+        lambda method, path, params: path == "/repos/synthetic/repo-1/issues/1",
+        lambda: github.fail("/repositories/1", 404, times=2),
+    )
+    with pytest.raises(ApiError):
+        index.sync()
+    assert issue in index.published
+    github._faults.clear()
+    for _ in range(3):
+        github._tick += 15
+        index.sync()
+        assert issue in index.published
+
+
+def test_two_transient_404s_keep_an_issue_the_listing_and_a_comment_name(github, index):
+    """The comment's read of its parent answers 404 and fails the run: two
+    transient 404s delete nothing."""
+    github.topic(body="Issue body.")
+    index.sync()
+    issue = "github:repo:1:issue:101:1"
+    github._tick += 15
+    github.topic(body="Issue body.")
+    github.comment(body="New comment.")
+    github.fail("/repos/synthetic/repo-1/issues/1", 404, times=2)
+    # A run that fails keeps the issue too.
+    with contextlib.suppress(ApiError):
+        index.sync()
+    assert issue in index.published
+
+
+@pytest.mark.parametrize(
+    ("path", "outcome"),
+    [
+        ("comment", "fails"),
+        ("listed-issue", "deleted"),
+        ("listed-pull-request", "fails"),
+        ("refresh", "deleted"),
+    ],
+)
+def test_a_404_means_at_each_read_path_what_it_did_before(github, index, path, outcome):
+    """A conversation that answers 404 from then on, named once in a run:
+    a comment on it, the listing (as an issue or a pull request), or only
+    its refresh. A run that read it at each mention fails or deletes it the
+    same way."""
+    for number in (1, 2, 3):
+        github.topic(number=number)
+    github.topic(kind="pr", number=4)
+    index.sync()
+    github._tick += 180
+    # The refresh reads issue 2 in the next run, and nothing else.
+    target = {
+        "comment": "/issues/1",
+        "listed-issue": "/issues/1",
+        "listed-pull-request": "/pulls/4",
+        "refresh": "/issues/2",
+    }[path]
+    root = {
+        "/issues/1": "github:repo:1:issue:101:1",
+        "/pulls/4": "github:repo:1:pr:1004:4",
+        "/issues/2": "github:repo:1:issue:102:2",
+    }[target]
+    if path == "comment":
+        github.comment(number=1, body="New.")
+    elif path == "listed-issue":
+        github.topic(number=1)
+    elif path == "listed-pull-request":
+        github.topic(kind="pr", number=4)
+    github.fail("/repos/synthetic/repo-1" + target, 404, times=1000)
+    if outcome == "fails":
+        with pytest.raises(ApiError):
+            index.sync()
+        assert root in index.published
+    else:
+        assert index.sync()[root]["op"] == "delete"
+
+
+def test_a_404_on_the_check_after_the_comments_fails_the_run(github, index):
+    """The issue answers its first canonical read and then 404 on the read
+    after its comments: the run fails, and the issue stays through five
+    clean syncs."""
+    github.topic(body="Issue body.")
+    index.sync()
+    issue = "github:repo:1:issue:101:1"
+    github._tick += 180
+    github.topic(body="Issue body.")
+    github.after(
+        lambda method, path, params: path == "/repos/synthetic/repo-1/issues/1",
+        lambda: github.fail("/repos/synthetic/repo-1/issues/1", 404, times=1),
+    )
+    with pytest.raises(ApiError):
+        index.sync()
+    assert issue in index.published
+    for _ in range(5):
+        github._tick += 180
+        index.sync()
+        assert issue in index.published
