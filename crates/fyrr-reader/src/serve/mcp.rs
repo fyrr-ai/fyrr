@@ -208,6 +208,10 @@ pub(crate) fn search_answer(
 }
 
 impl McpService {
+    /// Whether the last version check failed.
+    pub(crate) async fn check_failed(&self) -> bool {
+        self.publication.read().await.check_failed
+    }
     /// Resolves once the scheduler has stopped taking requests: it failed.
     pub(crate) async fn closed(&self) {
         self.sender.closed().await;

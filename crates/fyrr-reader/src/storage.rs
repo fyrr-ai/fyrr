@@ -1167,6 +1167,17 @@ pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     read_artifact(store, root, pointer, key).await
 }
 
+/// The artifact `pointer` names if this process holds it; never a read.
+pub fn held_artifact_of<T: fyrr_core::Contract + Send + Sync + 'static>(
+    config: &Config,
+    root: &Path,
+    incarnation: &str,
+    pointer: &GenerationPointer,
+) -> Option<Arc<T>> {
+    let key = ArtifactKey::of::<T>(namespace_location(config).ok()?, root, incarnation, pointer);
+    held_artifact(&key).ok()??.downcast::<T>().ok()
+}
+
 /// [`artifact`] read from storage whatever this process holds, as a write that
 /// rewrites what it read does: an object damaged since it was held is found.
 pub async fn artifact_fresh<T: fyrr_core::Contract + Send + Sync + 'static>(

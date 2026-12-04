@@ -42,6 +42,22 @@ impl Admission {
             .await?;
         Ok(())
     }
+    /// The identity `pointer` names if this process holds it, for readiness:
+    /// never a read of storage.
+    pub(super) async fn held_identity(
+        &self,
+        config: &Config,
+        incarnation: &str,
+        pointer: &GenerationPointer,
+    ) -> Option<Arc<IdentityArtifact>> {
+        let cached = self.cached_identity.lock().await.clone();
+        let identity = match cached {
+            Some((bound, identity)) if bound == *pointer => identity,
+            _ => crate::storage::held_artifact_of(config, &self.root, incarnation, pointer)?,
+        };
+        (identity.namespace == config.namespace.name && identity.generation == pointer.generation)
+            .then_some(identity)
+    }
     /// Whether it holds a head that a check may use, with no read of storage.
     pub(super) async fn holds_head(&self) -> bool {
         self.heads

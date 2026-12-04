@@ -686,6 +686,11 @@ impl Scheduler {
         if matches!(prepared, Ok(Ok(_))) {
             self.checked = Some(self.check_started);
         }
+        // Readiness follows the last check that was not superseded.
+        if !superseded {
+            let failed = !matches!(prepared, Ok(Ok(_)) | Ok(Err(PreparationBudgetExhausted)));
+            self.served.write().await.check_failed = failed;
+        }
         if outdated || early {
             self.next_check = Instant::now();
         } else if matches!(prepared, Ok(Ok(_))) {

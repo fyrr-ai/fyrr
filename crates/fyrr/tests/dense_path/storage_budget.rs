@@ -454,10 +454,10 @@ async fn answered(send: impl Fn() -> reqwest::RequestBuilder) -> (u16, String) {
     answer
 }
 
-/// `/readyz` answers from the head the version checks hold: probes read no
-/// storage. While storage refuses every request it answers not-ready, at the
-/// latest once the held head is two check intervals old, and ready again after
-/// a check reads the head.
+/// `/readyz` answers from what the version checks hold: probes read no
+/// storage. It answers not-ready after a check that failed, here one that
+/// cannot read a new publication's manifest while the head stays readable, and
+/// while storage refuses every request; ready again after a check succeeds.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn readiness_reads_no_storage_and_follows_the_version_check() {
@@ -474,11 +474,18 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
     publish_kept(&config, &root);
     with_budget_key(&config, &["writer", "keys"], &format!("fyrr_key_{:064}", 6));
     let seen = Seen::default();
-    let outage = Arc::new(AtomicBool::new(false));
+    let [outage, manifests]: [Arc<AtomicBool>; 2] = Default::default();
     let hook: BoundaryHook = {
-        let (seen, outage) = (seen.hook(), outage.clone());
+        let (seen, outage, manifests) = (seen.hook(), outage.clone(), manifests.clone());
         Arc::new(move |request, body, after| {
-            seen(request, body, after) || (!after && outage.load(Ordering::SeqCst))
+            let manifest = request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .contains("/publications/");
+            seen(request, body, after)
+                || (!after && outage.load(Ordering::SeqCst))
+                || (!after && manifest && manifests.load(Ordering::SeqCst))
         })
     };
     let (observed, _stop, _observer) = behind(root.join("observed.toml"), &text, hook);
@@ -493,8 +500,31 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
             .status()
             .as_u16()
     };
-    // A probe read only the head: count its reads. Those of the version
-    // check, one per interval, are allowed.
+    // What the version check reads besides the head: the published keys.
+    let others = |mark: usize| -> Vec<String> {
+        seen.since(mark)
+            .1
+            .into_iter()
+            .filter(|read| !read.ends_with("/api-keys.json"))
+            .collect()
+    };
+    // Warming and the first reads end before probes are counted.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let mut quiet = 0;
+    while quiet < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "storage reads never settled"
+        );
+        let mark = seen.len();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        quiet = if others(mark).is_empty() {
+            quiet + 1
+        } else {
+            0
+        };
+    }
+    // Probes read nothing: the head reads are the version checks', one per interval.
     let (mark, started) = (seen.len(), std::time::Instant::now());
     for _ in 0..50 {
         assert_eq!(ready().await, 200);
@@ -505,6 +535,49 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
         heads <= allowed,
         "50 probes read the head {heads} times, the version checks {allowed} at most"
     );
+    assert_eq!(others(mark), Vec::<String>::new(), "50 probes read storage");
+
+    // A new publication whose manifest cannot be read, while the head can: the
+    // check fails, strong reads are refused, and readiness follows the check.
+    manifests.store(true, Ordering::SeqCst);
+    sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
+    // The commit binds the declared key to the namespace, so it reads the key.
+    with_budget_key(
+        &config,
+        &["writer", "commit"],
+        &format!("fyrr_key_{:064}", 6),
+    );
+    let started = std::time::Instant::now();
+    while ready().await == 200 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "still ready {:?} after the check failed",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let strong = reader
+        .client
+        .post(format!(
+            "{}/v1/namespaces/dense-fixture/aggregate",
+            reader.base
+        ))
+        .bearer_auth(format!("fyrr_key_{:064}", 6))
+        .json(&json!({"aggregations":[{"op":"count"}],"consistency":"strong"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(strong.status().as_u16(), 503);
+    assert_eq!(ready().await, 503, "ready after a refused strong read");
+    manifests.store(false, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while ready().await != 200 {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "not ready again after the manifest became readable"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     outage.store(true, Ordering::SeqCst);
     let started = std::time::Instant::now();

@@ -8,6 +8,7 @@ fn readiness_wire_preserves_states_degradation_and_nulls() {
     ] {
         for cache in [false, true] {
             let mut observed = Readiness {
+                check_failed: false,
                 ready: true,
                 state,
                 publication_id: "p".into(),

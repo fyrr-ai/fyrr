@@ -616,6 +616,7 @@ impl PreparedReader {
         let cache_degraded =
             needed.0 > self.native_session.capacity.0 || needed.1 > self.native_session.capacity.1;
         crate::readiness::Readiness {
+            check_failed: false,
             ready: true,
             state,
             publication_id: self.manifest.publication_id.clone(),

@@ -15,6 +15,9 @@ pub(crate) struct Readiness {
     pub(crate) native_cache_available_bytes: u64,
     pub(crate) cache_degraded: bool,
     pub(crate) rss_bytes: Option<u64>,
+    /// The last version check failed: it could not read the head, the
+    /// manifest or anything else it needed. A later check clears it.
+    pub(crate) check_failed: bool,
 }
 impl Readiness {
     pub(crate) fn into_wire(self) -> Value {
