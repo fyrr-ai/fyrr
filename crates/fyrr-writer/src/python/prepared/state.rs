@@ -158,6 +158,18 @@ fn content_bytes_of(payload: &fyrr_core::envelope::ContentPayload) -> u64 {
         .sum()
 }
 
+/// What identifies a stored object as listed: a body kept under this stamp is
+/// the object's as long as storage shows the same stamp.
+pub(super) fn stamp(object: &object_store::ObjectMeta) -> Result<String> {
+    serde_json::to_string(&(
+        object.e_tag.as_ref(),
+        object.version.as_ref(),
+        object.size,
+        object.last_modified,
+    ))
+    .map_err(|_| WriterError::PublicationInvalid)
+}
+
 pub(super) struct Pending {
     /// Whether an envelope of the source, of any kind but members, which change
     /// no row, is in the log and no publication applied or rejected it. A
@@ -218,6 +230,7 @@ impl Preparation<'_> {
         let mut own_content = Vec::new();
         let mut listed = std::collections::BTreeSet::new();
         for object in objects {
+            let stamp = stamp(&object)?;
             let path = object.location;
             // What is taken is none of what waits, and an ID states its source.
             if crate::commit::envelope_id_of(&path).is_some_and(|id| {
@@ -226,13 +239,6 @@ impl Preparation<'_> {
             }) {
                 continue;
             }
-            let stamp = serde_json::to_string(&(
-                object.e_tag.as_ref(),
-                object.version.as_ref(),
-                object.size,
-                object.last_modified,
-            ))
-            .map_err(|_| WriterError::PublicationInvalid)?;
             let cached: Option<(String, PreparedEnvelope)> =
                 index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
             let envelope = if let Some((old, envelope)) = cached {

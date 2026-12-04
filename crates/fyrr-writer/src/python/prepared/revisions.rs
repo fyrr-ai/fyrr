@@ -1,6 +1,7 @@
 //! Bounded published revisions, pending overlays and row counts for one source.
 use super::*;
 use arrow_array::StringArray;
+use object_store::ObjectStoreExt;
 
 pub(super) type RevisionStream = futures::stream::BoxStream<'static, Result<Vec<(String, String)>>>;
 
@@ -43,6 +44,9 @@ pub(super) struct PendingRevisions {
     listed: Arc<std::collections::BTreeSet<String>>,
     config: fyrr_core::config::Config,
     summary: tokio::sync::OnceCell<Index>,
+    /// Done once the revisions were first asked for: when the row budget had
+    /// built the summary before, each envelope was asked of storage again then.
+    asked: tokio::sync::OnceCell<()>,
 }
 impl PendingRevisions {
     pub(super) fn new(
@@ -61,22 +65,59 @@ impl PendingRevisions {
             listed,
             config,
             summary: tokio::sync::OnceCell::new(),
+            asked: tokio::sync::OnceCell::new(),
         }
     }
 
-    /// The envelope at `path`: as this kind's scan listed it and read it, or
-    /// found it with the stamp of its listing. Any other is read now, as a
-    /// chain link no listing showed, or an envelope that only an earlier kind
-    /// listed: one that is gone fails as it does without the index.
+    /// The envelope at `path`, asked of storage where it was read before: an
+    /// envelope this kind's scan listed and kept is taken from the index when
+    /// storage still shows it with the stamp of that listing, and one that is
+    /// gone fails as its read would. Any other envelope is read: a chain link
+    /// no listing showed, one only an earlier kind listed, one whose stamp
+    /// changed.
     async fn body(&self, path: &Path) -> Result<PreparedEnvelope> {
-        if self.listed.contains(path.as_ref())
-            && let Ok(Some((_, envelope))) = self
-                .bodies
-                .get::<(String, PreparedEnvelope)>(Evidence::Preparation, path.as_ref())
-        {
-            return Ok(envelope);
+        match self.kept(path).await? {
+            Some(envelope) => Ok(envelope),
+            None => Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?),
         }
-        Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?)
+    }
+
+    /// The kept body of `path` when this kind's scan listed it and storage
+    /// shows it now with that listing's stamp. A HEAD stands where the read
+    /// was: an envelope that is gone fails as the read does.
+    async fn kept(&self, path: &Path) -> Result<Option<PreparedEnvelope>> {
+        if !self.listed.contains(path.as_ref()) {
+            return Ok(None);
+        }
+        let Ok(Some((listed, envelope))) = self
+            .bodies
+            .get::<(String, PreparedEnvelope)>(Evidence::Preparation, path.as_ref())
+        else {
+            return Ok(None);
+        };
+        let meta = self
+            .store
+            .head(path)
+            .await
+            .map_err(|_| fyrr_reader::storage::StorageError::StorageUnavailable)?;
+        Ok((super::state::stamp(&meta)? == listed).then_some(envelope))
+    }
+
+    /// The summary, when the provider asks for revisions. The first time, if
+    /// the row budget built it before, each envelope is asked of storage again,
+    /// where the summary would have read it.
+    async fn revisions(&self) -> Result<&Index> {
+        self.asked
+            .get_or_try_init(|| async {
+                if self.summary.initialized() {
+                    for path in self.paths.iter() {
+                        self.body(path).await?;
+                    }
+                }
+                Ok::<_, WriterError>(())
+            })
+            .await?;
+        self.summary().await
     }
 
     async fn summary(&self) -> Result<&Index> {
@@ -237,7 +278,7 @@ async fn overlay_revisions(
     if pending.paths.is_empty() {
         return Ok(result);
     }
-    let index = pending.summary().await?;
+    let index = pending.revisions().await?;
     for root in roots {
         if let Some((sequence, revision, _)) =
             index.get::<Summary>(Evidence::PendingRevision, root)?
@@ -474,7 +515,8 @@ mod tests {
     /// The row budget's overlay and the revision overlay, from one summary, equal
     /// what each built on its own pass, on random envelopes: replacements,
     /// deletes and presence alone, of one root more than once in an envelope,
-    /// in any sequence order. Envelopes the scan kept are not read again.
+    /// in any sequence order. Envelopes the scan kept, whose stamp storage
+    /// still shows, are not read again.
     #[tokio::test]
     async fn one_summary_gives_the_rows_and_revisions_of_two_passes() {
         let (config, root) = crate::lease::tests::local_config("summary-oracle");
@@ -510,8 +552,18 @@ mod tests {
                 .collect();
             let listed = paths.iter().map(|p| p.as_ref().to_owned()).collect();
             for (path, envelope) in paths.iter().zip(envelopes) {
+                // Storage holds bytes that are no envelope under the listed
+                // stamp: a body read from it, not from the index, would fail.
+                store
+                    .put(
+                        path,
+                        object_store::PutPayload::from_static(b"not an envelope"),
+                    )
+                    .await
+                    .unwrap();
+                let listed = super::super::state::stamp(&store.head(path).await.unwrap()).unwrap();
                 bodies
-                    .put(Evidence::Preparation, path.as_ref(), &("stamp", envelope))
+                    .put(Evidence::Preparation, path.as_ref(), &(listed, envelope))
                     .unwrap();
             }
             let pending = PendingRevisions::new(
