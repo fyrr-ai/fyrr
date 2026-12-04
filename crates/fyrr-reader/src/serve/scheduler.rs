@@ -133,7 +133,6 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 selected_samples: 0,
                 completed_samples: 0,
                 pending: VecDeque::new(),
-                waiting: VecDeque::new(),
                 hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                     .unwrap_or_else(|error| panic!("signal: {error:?}")),
                 tick: {
@@ -247,10 +246,6 @@ struct Scheduler {
     selected_samples: u64,
     completed_samples: u64,
     pending: VecDeque<Job>,
-    /// Jobs beyond the concurrency, in arrival order: those main leaves in
-    /// the channel. Only their deadline and cancellation are seen; each
-    /// enters `pending` through [`Self::on_job`] once `pending` has room.
-    waiting: VecDeque<Job>,
     hup: tokio::signal::unix::Signal,
     tick: tokio::time::Interval,
     /// Set when the loop last waited idle: until its next timer, if any.
@@ -278,14 +273,12 @@ impl Scheduler {
         loop {
             let now = Instant::now();
             self.notice_stall(now);
-            self.admit_waiting();
             let sampling_idle = sampling.is_empty();
             self.end_prewarm(now);
             if self.sleeps
                 && !self.dormant
                 && now >= self.last_request + self.interval
                 && self.pending.is_empty()
-                && self.waiting.is_empty()
                 && self.input.is_empty()
                 && self.running.is_empty()
                 && sampling_idle
@@ -360,7 +353,6 @@ impl Scheduler {
             }
             if self.eof
                 || !self.pending.is_empty()
-                || !self.waiting.is_empty()
                 || !self.input.is_empty()
                 || self.handover
                 || self.preparation.is_some()
@@ -368,37 +360,31 @@ impl Scheduler {
             {
                 self.sample_cancel.cancel();
             }
-            let handover = self.handover;
-            let sweep = |queue: &mut VecDeque<Job>| {
-                let mut retained = VecDeque::new();
-                while let Some(job) = queue.pop_front() {
-                    let code = if job.timing.cancelled.is_cancelled() {
-                        Some(Cancelled)
-                    } else if now >= job.timing.deadline {
-                        Some(if handover { Busy } else { DeadlineExceeded })
+            let mut retained = VecDeque::new();
+            while let Some(job) = self.pending.pop_front() {
+                let code = if job.timing.cancelled.is_cancelled() {
+                    Some(Cancelled)
+                } else if now >= job.timing.deadline {
+                    Some(if self.handover {
+                        Busy
                     } else {
-                        None
-                    };
-                    if let Some(code) = code {
-                        let _ = job.reply.send(Err(code));
-                    } else {
-                        retained.push_back(job);
-                    }
+                        DeadlineExceeded
+                    })
+                } else {
+                    None
+                };
+                if let Some(code) = code {
+                    let _ = job.reply.send(Err(code));
+                } else {
+                    retained.push_back(job);
                 }
-                *queue = retained;
-            };
-            sweep(&mut self.pending);
-            sweep(&mut self.waiting);
+            }
+            self.pending = retained;
             for reader in &mut self.idle {
                 reader.release_unreserved_roots();
             }
             self.dispatch(now);
-            self.admit_waiting();
-            if self.eof
-                && self.pending.is_empty()
-                && self.waiting.is_empty()
-                && self.running.is_empty()
-                && sampling.is_empty()
+            if self.eof && self.pending.is_empty() && self.running.is_empty() && sampling.is_empty()
             {
                 break;
             }
@@ -450,15 +436,8 @@ impl Scheduler {
                 Some(result) = sampling.next(), if !sampling.is_empty() => {
                     self.on_sample(result);
                 },
-                // Admission bounds the queue: a job beyond the concurrency is
-                // taken too, so that its deadline and cancellation are seen.
-                job = self.input.recv(), if !self.eof => {
-                    match job {
-                        Some(job) if self.pending.len() >= self.cap || !self.waiting.is_empty() => {
-                            self.waiting.push_back(job);
-                        }
-                        job => self.on_job(job),
-                    }
+                job = self.input.recv(), if !self.eof && self.pending.len() < self.cap => {
+                    self.on_job(job);
                 },
             }
         }
@@ -468,7 +447,6 @@ impl Scheduler {
     /// handover, or a warming that is due but waits for the requests' pins.
     fn busy(&self, now: Instant, sampling_idle: bool) -> bool {
         !self.pending.is_empty()
-            || !self.waiting.is_empty()
             || !self.running.is_empty()
             || !sampling_idle
             || self.preparation.is_some()
@@ -509,11 +487,11 @@ impl Scheduler {
     }
     /// A process that did not run for a while missed its version checks: an
     /// environment frozen between requests runs only while it serves one, and
-    /// a suspended host does not run at all. A busy loop passes every 10 ms,
-    /// an idle one at least every [`IDLE_TICK`] unless dormant, and an idle
-    /// loop is taken to have run until it woke or until its timer, whichever
-    /// came first. A longer gap on either clock says the process
-    /// did not run. When a check is due after such a gap it starts in this
+    /// a suspended host does not run at all. A busy loop passes every 10 ms
+    /// and an idle one at least every [`IDLE_TICK`], so a longer gap from the
+    /// last pass, on either clock, says the process did not run. A dormant
+    /// loop has no tick: it is taken to have run until it woke or until its
+    /// timer, whichever came first. When a check is due after such a gap it starts in this
     /// pass, or again once a check the gap cut off ends, and requests wait for
     /// it ([`VERSION_WAIT`] from the gap) rather than answer from a version
     /// the check is about to replace.
@@ -910,7 +888,6 @@ impl Scheduler {
                 let skip = if !sampling_idle {
                     Some(SampleSkip::InFlight)
                 } else if !self.pending.is_empty()
-                    || !self.waiting.is_empty()
                     || !self.input.is_empty()
                     || (self.config.embedding.reader_live && !self.running.is_empty())
                 {
@@ -965,7 +942,6 @@ impl Scheduler {
         let result = if self.sample_cancel.is_cancelled()
             || self.eof
             || !self.pending.is_empty()
-            || !self.waiting.is_empty()
             || !self.input.is_empty()
             || self.handover
             || self.preparation.is_some()
@@ -1006,15 +982,6 @@ impl Scheduler {
         if self.dormant {
             self.next_check = self.last_request;
             self.woke = Some(self.last_request);
-        }
-    }
-    /// Jobs beyond the concurrency enter the window as main takes them from
-    /// the channel: as soon as it has room, in arrival order.
-    fn admit_waiting(&mut self) {
-        while self.pending.len() < self.cap
-            && let Some(job) = self.waiting.pop_front()
-        {
-            self.on_job(Some(job));
         }
     }
     fn on_job(&mut self, job: Option<Job>) {

@@ -3599,13 +3599,10 @@ fn held_head_reads(
     (hook, entered, release)
 }
 
-/// With two requests at a time, four strong reads: the first starts a check
-/// that is held, the other three arrive behind it; the first check passes,
-/// the second fails and the third passes. The failed check fails only the two
-/// requests that main holds then; the fourth waits for the third check.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "real executable and local storage; scripts/ci"]
-async fn a_failed_check_fails_only_the_requests_main_holds() {
+/// The answers, in order, to reads of the `kinds` of consistency with two
+/// requests at a time: the first starts a check that is held while the others
+/// arrive behind it, 200 ms apart; the first check passes and the second fails.
+async fn answers_around_a_held_check(kinds: &[&str]) -> Vec<u16> {
     use std::sync::atomic::Ordering;
     let (_config, root, text, namespace, key) = keyed("readers=['usr:budget']");
     let armed = Arc::new(AtomicBool::new(false));
@@ -3622,12 +3619,31 @@ async fn a_failed_check_fails_only_the_requests_main_holds() {
             .send()
     };
     assert_eq!(ask("cached").await.unwrap().status(), 200);
+    // Warming reads the head in the background: the reads counted are the
+    // requests' ones, once the reader is warm.
+    let warm = std::time::Instant::now();
+    loop {
+        let ready: Value = reader
+            .client
+            .get(format!("{}/readyz", reader.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if ready["warm_ready"] == true {
+            break;
+        }
+        assert!(warm.elapsed() < Duration::from_secs(120), "never warm");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     armed.store(true, Ordering::SeqCst);
-    let mut calls = vec![tokio::spawn(ask("strong"))];
+    let mut calls = vec![tokio::spawn(ask(kinds[0]))];
     entered.recv_timeout(Duration::from_secs(60)).unwrap();
-    for _ in 0..3 {
+    for kind in &kinds[1..] {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        calls.push(tokio::spawn(ask("strong")));
+        calls.push(tokio::spawn(ask(kind)));
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     release.send(()).unwrap();
@@ -3637,5 +3653,30 @@ async fn a_failed_check_fails_only_the_requests_main_holds() {
     }
     stop.store(true, Ordering::SeqCst);
     reader.stop().await;
-    assert_eq!(statuses, [200, 503, 503, 200]);
+    statuses
+}
+
+/// Four strong reads with two requests at a time: the failed check fails the
+/// two requests main holds then, and the fourth waits for the next check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_failed_check_fails_only_the_requests_main_holds() {
+    let kinds = ["strong", "strong", "strong", "strong"];
+    assert_eq!(
+        answers_around_a_held_check(&kinds).await,
+        [200, 503, 503, 200]
+    );
+}
+
+/// Strong, strong, cached and strong reads with two requests at a time: main
+/// holds the cached read and the fourth one when the second check fails, so
+/// the cached one is answered and the strong one fails with the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_failed_check_fails_the_strong_reads_main_holds_beside_a_cached_one() {
+    let kinds = ["strong", "strong", "cached", "strong"];
+    assert_eq!(
+        answers_around_a_held_check(&kinds).await,
+        [200, 503, 200, 503]
+    );
 }

@@ -249,52 +249,6 @@ impl ParkedEmbedding {
     }
 }
 
-/// A request queued behind as many pending ones as the concurrency allows is
-/// answered at its own deadline, not when the one in front of it leaves.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "real publication and native scheduler"]
-async fn a_request_queued_behind_the_pending_ones_ends_at_its_deadline_on_storage() {
-    let fixture = ParkedEmbedding::open("10s").await;
-    // The only native slot is taken: nothing is dispatched.
-    let taken = fixture
-        .service
-        .native_slots
-        .clone()
-        .acquire_owned()
-        .await
-        .unwrap();
-    let count = || ToolCall::parse("aggregate", json!({"aggregations":[{"op":"count"}]})).unwrap();
-    let token = CancellationToken::new();
-    let front = submit(&fixture.service, count(), Duration::from_secs(30), &token).await;
-    let behind = submit(&fixture.service, count(), Duration::from_secs(1), &token).await;
-    let started = Instant::now();
-    let late = tokio::time::timeout(Duration::from_secs(5), behind)
-        .await
-        .expect("answered at its own deadline")
-        .unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
-    );
-    assert_eq!(
-        late.structured_content.unwrap()["code"],
-        "deadline_exceeded"
-    );
-    drop(taken);
-    let answered = tokio::time::timeout(Duration::from_secs(10), front)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(
-        answered.is_error,
-        Some(true),
-        "{:?}",
-        answered.structured_content
-    );
-    fixture.close().await;
-}
-
 /// A stdio call that the SDK answers before it reaches the tool, as one sent
 /// before `initialize` without the protocol metadata, keeps nothing under its
 /// ID: a later call with that ID runs.
