@@ -77,11 +77,21 @@ jobs:
         # `bash` adds `-o pipefail`: a failing `git diff` fails the step.
         shell: bash
         run: |
+          # Whether the merge changes a path the pathspecs name: `git diff --quiet`
+          # exits 1 for changes and 0 for none; any other code is an error.
+          changed() {
+            local code=0
+            git diff --quiet --no-renames HEAD^1 HEAD -- "$@" || code=$?
+            case "$code" in
+              0) return 1 ;;
+              1) return 0 ;;
+              *) echo "::error::git diff failed with $code"; exit "$code" ;;
+            esac
+          }
           quick=false
-          if ! git diff --quiet --no-renames HEAD^1 HEAD -- . ':(exclude,glob)docs/**' \
-               ':(exclude,glob)site/**' ':(exclude,glob)**/*.md' ':(exclude,glob).github/ISSUE_TEMPLATE/**' ||
-             ! git diff --quiet --no-renames HEAD^1 HEAD -- ':(glob)examples/quickstart/**' \
-               ':(glob)examples/guides/**' ':(glob)docs/guides/**'; then
+          if changed . ':(exclude,glob)docs/**' ':(exclude,glob)site/**' ':(exclude,glob)**/*.md' \
+               ':(exclude,glob).github/ISSUE_TEMPLATE/**' ||
+             changed ':(glob)examples/quickstart/**' ':(glob)examples/guides/**' ':(glob)docs/guides/**'; then
             quick=true
           fi
           # A rename lists its source path too.
@@ -167,6 +177,7 @@ jobs:
           CI_FULL: ${{ inputs.full || startsWith(github.ref, 'refs/tags/v') }}
           CI_PRIVATE: ${{ github.event.repository.private }}
           CI_QUICKSTART_BINARY: ${{ steps.quickstart-binary.outputs.cache-hit }}
+        shell: bash
         run: |
           args=()
           # Tags and release.yml run the full tier; everything else runs the quick tier.
@@ -181,6 +192,7 @@ jobs:
           fi
           mkdir -p target/ci-measurements
           /usr/bin/time -v -o target/ci-measurements/ci.time scripts/ci "${args[@]}"
+          # `shell: bash` gives this pipe `-o pipefail`.
           du -sh target | tee target/ci-measurements/size.txt
           if [[ "$CI_QUICKSTART_BINARY" != true ]]; then
             mbx stats > target/ci-measurements/cache.txt
@@ -277,17 +289,21 @@ jobs:
           ROWS: ${{ needs.select.outputs.rows }}
         shell: bash
         run: |
-          # A selection that is no list of row names fails the job; it would
-          # otherwise run doctor alone.
-          if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and . != "")' <<< "$ROWS" > /dev/null; then
-            echo "::error::malformed row selection: $ROWS"
-            exit 1
-          fi
+          # The selection is one non-empty JSON list of row names, read by the one
+          # `jq` call that checks it. Anything else, or a failing `jq`, fails the
+          # job: it would otherwise run doctor alone.
+          malformed() { echo "::error::malformed row selection: $ROWS"; exit 1; }
+          list="$(jq -er --slurp 'if length == 1 and (.[0] | type == "array" and length > 0
+              and all(.[]; type == "string" and . != "" and (contains("\n") | not)))
+            then .[0][] else error("malformed row selection") end' <<< "$ROWS")" || malformed
+          mapfile -t rows <<< "$list"
+          count="$(jq -r --slurp '.[0] | length' <<< "$ROWS")" || malformed
+          (( ${#rows[@]} == count )) || malformed
           # doctor prepares what a full run prepares before any case: the
           # uv-managed Python and connectors/.venv, which the cases run
           # providers in, and the pinned tools.
           args=(--step=doctor)
-          while IFS= read -r row; do args+=("--step=$row"); done < <(jq -r '.[]' <<< "$ROWS")
+          for row in "${rows[@]}"; do args+=("--step=$row"); done
           if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
           scripts/ci "${args[@]}"
 
