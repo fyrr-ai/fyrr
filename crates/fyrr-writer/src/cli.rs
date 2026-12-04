@@ -471,7 +471,7 @@ fn take_namespace_settings(
 
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 fn providers() -> ExitCode {
-    match sync::discover(crate::worker::DEFAULT_MEMORY) {
+    match sync::discover(crate::worker::DEFAULT_MEMORY, sync::DISCOVERY_JOBS) {
         Ok(discovery) => {
             print!("{}", discovery.render());
             if discovery.refused() > 0 {

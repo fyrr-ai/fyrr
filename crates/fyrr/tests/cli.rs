@@ -588,6 +588,23 @@ mod providers {
             !stderr.contains("provider stdout line"),
             "provider stdout must be suppressed: {stderr}"
         );
+        // One metadata worker and one source worker at a time: the same report.
+        let one = fyrr(
+            &[
+                "--config",
+                &path,
+                "writer",
+                "sync",
+                "--dry-run",
+                "--timeout",
+                "5s",
+                "--jobs",
+                "1",
+            ],
+            false,
+        );
+        assert_eq!(one.status.code(), output.status.code());
+        assert_eq!(text(&one).0, stdout);
 
         let output = fyrr(
             &[

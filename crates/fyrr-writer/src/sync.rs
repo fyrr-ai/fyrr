@@ -109,20 +109,30 @@ pub fn inventory(memory: u64) -> Result<serde_json::Value, String> {
         .map_err(|_| "the provider inventory is unreadable".to_owned())
 }
 
-/// Discovers every installed provider in worker processes.
-pub fn discover(memory: u64) -> Result<Discovery, String> {
-    discover_matching(memory, |_| true)
+/// How many metadata workers run at once where no `--jobs` is given: the
+/// default of `--jobs`.
+pub const DISCOVERY_JOBS: usize = 4;
+
+/// Discovers every installed provider in worker processes, at most `jobs` at once.
+pub fn discover(memory: u64, jobs: usize) -> Result<Discovery, String> {
+    discover_matching(memory, jobs, |_| true)
 }
 
 /// Discovers only the installed providers that `config`'s sources name, selected
 /// or not; every registration of such a name is kept, so duplicates still fail.
-pub fn discover_configured(config: &Config) -> Result<Discovery, String> {
-    discover_matching(config.writer.worker_memory_max_bytes.as_u64(), |name| {
-        config.sources.iter().any(|source| source.provider == name)
-    })
+pub fn discover_configured(config: &Config, jobs: usize) -> Result<Discovery, String> {
+    discover_matching(
+        config.writer.worker_memory_max_bytes.as_u64(),
+        jobs,
+        |name| config.sources.iter().any(|source| source.provider == name),
+    )
 }
 
-fn discover_matching(memory: u64, wanted: impl Fn(&str) -> bool) -> Result<Discovery, String> {
+fn discover_matching(
+    memory: u64,
+    jobs: usize,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Discovery, String> {
     let mut inventory = inventory(memory)?;
     let entries = inventory
         .get_mut("providers")
@@ -135,38 +145,49 @@ fn discover_matching(memory: u64, wanted: impl Fn(&str) -> bool) -> Result<Disco
             .and_then(serde_json::Value::as_str)
             .is_none_or(&wanted)
     });
-    // Sequential: a provider crash/hang affects only its metadata record.
-    for entry in entries {
-        let Some(name) = entry.get("entry_point").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let outcome = Running::spawn_with_memory(
-            &Job::Metadata {
-                provider: name.to_owned(),
-            },
-            worker::DISCOVERY_TIMEOUT,
-            memory,
-        )
-        .and_then(Running::wait);
-        let info = outcome
-            .ok()
-            .filter(|outcome| outcome.failure().is_none())
-            .and_then(|outcome| {
-                serde_json::from_slice::<serde_json::Value>(outcome.result_line()?).ok()
-            })
-            .and_then(|value| value.get("providers")?.as_array()?.first().cloned());
-        if let Some(info) = info {
-            if let Some(object) = entry.as_object_mut() {
-                for key in ["info", "error"] {
-                    if let Some(value) = info.get(key) {
-                        object.insert(key.into(), value.clone());
+    // One worker per provider: a provider crash/hang affects only its
+    // metadata record.
+    let named: Vec<(usize, String)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let name = entry.get("entry_point")?.as_str()?;
+            Some((index, name.to_owned()))
+        })
+        .collect();
+    let workers = named
+        .iter()
+        .map(|(_, name)| Job::Metadata {
+            provider: name.clone(),
+        })
+        .collect();
+    worker_pool(
+        jobs,
+        worker::DISCOVERY_TIMEOUT,
+        memory,
+        workers,
+        |worker, outcome| {
+            let entry = &mut entries[named[worker].0];
+            let info = outcome
+                .ok()
+                .filter(|outcome| outcome.failure().is_none())
+                .and_then(|outcome| {
+                    serde_json::from_slice::<serde_json::Value>(outcome.result_line()?).ok()
+                })
+                .and_then(|value| value.get("providers")?.as_array()?.first().cloned());
+            if let Some(info) = info {
+                if let Some(object) = entry.as_object_mut() {
+                    for key in ["info", "error"] {
+                        if let Some(value) = info.get(key) {
+                            object.insert(key.into(), value.clone());
+                        }
                     }
                 }
+            } else {
+                entry["error"] = serde_json::json!({"type": "metadata_worker_failure"});
             }
-        } else {
-            entry["error"] = serde_json::json!({"type": "metadata_worker_failure"});
-        }
-    }
+        },
+    );
     providers::parse_discovery(
         &serde_json::to_vec(&inventory).map_err(|_| "invalid provider inventory")?,
     )
@@ -272,7 +293,7 @@ pub fn dry_run(loaded: &LoadedConfig, options: &SyncOptions<'_>) -> ExitCode {
             return ExitCode::from(exit::USAGE);
         }
     };
-    let discovery = match checked_discovery(config) {
+    let discovery = match checked_discovery(config, options.jobs) {
         Ok(discovery) => discovery,
         Err(code) => return code,
     };
@@ -302,7 +323,10 @@ pub fn dry_run(loaded: &LoadedConfig, options: &SyncOptions<'_>) -> ExitCode {
 
 /// Validate all configured sources before dispatch, in both sync modes.
 #[allow(clippy::print_stderr)]
-fn checked_discovery(config: &fyrr_core::config::Config) -> Result<Discovery, ExitCode> {
+fn checked_discovery(
+    config: &fyrr_core::config::Config,
+    jobs: usize,
+) -> Result<Discovery, ExitCode> {
     // No sources, no providers, no Python.
     if config.sources.is_empty() {
         return Ok(Discovery {
@@ -310,7 +334,7 @@ fn checked_discovery(config: &fyrr_core::config::Config) -> Result<Discovery, Ex
             providers: Vec::new(),
         });
     }
-    let discovery = match discover_configured(config) {
+    let discovery = match discover_configured(config, jobs) {
         Ok(discovery) => discovery,
         Err(error) => {
             eprintln!("error: {error}");
@@ -355,18 +379,20 @@ fn plan<'a>(source: &'a SourceConfig, discovery: &Discovery, requested: &[SyncKi
 }
 
 fn worker_pool(
-    options: &SyncOptions<'_>,
+    limit: usize,
+    timeout: Duration,
+    memory: u64,
     jobs: Vec<Job>,
     mut finish: impl FnMut(usize, Result<Outcome, String>),
 ) {
     let mut pending: VecDeque<_> = jobs.into_iter().enumerate().collect();
     let mut running = Vec::new();
     while !pending.is_empty() || !running.is_empty() {
-        while running.len() < options.jobs.max(1) {
+        while running.len() < limit.max(1) {
             let Some((index, job)) = pending.pop_front() else {
                 break;
             };
-            match Running::spawn_with_memory(&job, options.timeout, options.memory) {
+            match Running::spawn_with_memory(&job, timeout, memory) {
                 Ok(worker) => running.push((index, worker)),
                 Err(_) => finish(index, Err(WriterError::WorkerFailure.into())),
             }
@@ -377,7 +403,7 @@ fn worker_pool(
                 Ok(None) => still.push((index, worker)),
                 Ok(Some(outcome)) => finish(index, Ok(outcome)),
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                    finish(index, Ok(Outcome::TimedOut(options.timeout)));
+                    finish(index, Ok(Outcome::TimedOut(timeout)));
                 }
                 Err(_) => finish(index, Err(WriterError::WorkerFailure.into())),
             }
@@ -394,15 +420,21 @@ fn run_workers(plans: &[Plan<'_>], options: &SyncOptions<'_>) -> Vec<SourceRepor
         .iter()
         .map(|plan| sync_job(options, plan.source, &plan.kinds, JobMode::Validate))
         .collect();
-    worker_pool(options, jobs, |index, outcome| {
-        reports[index] = match outcome {
-            Ok(outcome) => report_from(&outcome, &plans[index].kinds),
-            Err(_) => SourceReport {
-                kinds: Vec::new(),
-                error: Some(Diagnostic::WorkerFailure),
-            },
-        };
-    });
+    worker_pool(
+        options.jobs,
+        options.timeout,
+        options.memory,
+        jobs,
+        |index, outcome| {
+            reports[index] = match outcome {
+                Ok(outcome) => report_from(&outcome, &plans[index].kinds),
+                Err(_) => SourceReport {
+                    kinds: Vec::new(),
+                    error: Some(Diagnostic::WorkerFailure),
+                },
+            };
+        },
+    );
     reports
 }
 
@@ -567,7 +599,7 @@ pub fn prepared(
         eprintln!("error: source_invalid");
         return ExitCode::from(exit::USAGE);
     };
-    if let Err(code) = checked_discovery(&loaded.config) {
+    if let Err(code) = checked_discovery(&loaded.config, options.jobs) {
         return code;
     }
     let sources: Vec<_> = selected.collect();
@@ -592,33 +624,39 @@ pub fn prepared(
         })
         .collect();
     let mut failed = false;
-    worker_pool(options, jobs, |index, outcome| {
-        let Ok(outcome) = outcome else {
-            failed = true;
-            eprintln!("error: worker_failure");
-            return;
-        };
-        if let Outcome::TimedOut(timeout) = &outcome {
-            failed = true;
-            eprintln!(
-                "error: worker_failure: timeout after {}ms; increase --timeout",
-                timeout.as_millis()
-            );
-            return;
-        }
-        failed |= outcome.failure().is_some();
-        if let Some(report) = outcome
-            .result_line()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-            .and_then(|value| prepared_report(&sources[index].id, &value))
-        {
-            failed |= report["failed"] == true;
-            println!("{report}");
-        } else {
-            failed = true;
-            eprintln!("error: worker_failure");
-        }
-    });
+    worker_pool(
+        options.jobs,
+        options.timeout,
+        options.memory,
+        jobs,
+        |index, outcome| {
+            let Ok(outcome) = outcome else {
+                failed = true;
+                eprintln!("error: worker_failure");
+                return;
+            };
+            if let Outcome::TimedOut(timeout) = &outcome {
+                failed = true;
+                eprintln!(
+                    "error: worker_failure: timeout after {}ms; increase --timeout",
+                    timeout.as_millis()
+                );
+                return;
+            }
+            failed |= outcome.failure().is_some();
+            if let Some(report) = outcome
+                .result_line()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                .and_then(|value| prepared_report(&sources[index].id, &value))
+            {
+                failed |= report["failed"] == true;
+                println!("{report}");
+            } else {
+                failed = true;
+                eprintln!("error: worker_failure");
+            }
+        },
+    );
     if failed {
         ExitCode::from(exit::FAILURE)
     } else {
