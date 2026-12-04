@@ -1007,10 +1007,12 @@ async fn maintenance_at_the_timer_lets_a_write_pass_on_storage() {
     let (arm, held, go) = (flag(), flag(), flag());
     let watch = {
         let (arm, held, go) = (arm.clone(), held.clone(), go.clone());
-        // The round of the timer reads the policy, and so does no other one that comes.
+        // The round of the timer lists the envelopes that wait, before it takes the lease, and no
+        // other request lists them before it. (It was held at its policy read before the policy
+        // was kept by digest: the round no longer reads it there.)
         Watch::also(fixture.pending, move |_, request| {
-            if request.starts_with("GET ")
-                && request.contains("/policy/")
+            if request.contains("list-type=2")
+                && request.contains("/envelopes/")
                 && arm.load(Ordering::SeqCst)
                 && !held.swap(true, Ordering::SeqCst)
             {
