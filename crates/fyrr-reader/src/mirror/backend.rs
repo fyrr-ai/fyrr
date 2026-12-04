@@ -101,11 +101,96 @@ impl MirrorStore {
         self.get_immutable(location, options, false, Some(Fill { size, evict }))
             .await
     }
-    /// A read through the mirror. With `paged`, a head of a pinned `data/`
-    /// or `_indices/` file is answered from the manifest and a ranged read of one is served
-    /// in pages, or downloads a small file whole when it fits; without it, a
-    /// miss downloads the complete file.
+    /// A read through the mirror, by any path, and its one exit: of a file
+    /// whose pinned manifest states its size, it serves exactly those bytes or
+    /// fails. A range must lie within that size (one past it is refused, not
+    /// clipped), the answer must state that size and the requested range, and
+    /// a streamed body must end at exactly the requested length.
     async fn get_immutable(
+        &self,
+        location: &Path,
+        options: GetOptions,
+        paged: bool,
+        fill: Option<Fill>,
+    ) -> Result<GetResult> {
+        let stated = self
+            .blob_name(&self.prefix, location.as_ref())
+            .and_then(|name| self.manifest_size(&self.directory.join(name)));
+        let Some(size) = stated else {
+            return self.answer(location, options, paged, fill).await;
+        };
+        let range = match &options.range {
+            Some(range) => Self::within(range, size)?,
+            None => 0..size,
+        };
+        let head = options.head;
+        let result = self.answer(location, options, paged, fill).await?;
+        Self::exact(result, size, range, head)
+    }
+    /// `range` of an object of `size` bytes, refused when it reaches past the end.
+    fn within(range: &GetRange, size: u64) -> Result<std::ops::Range<u64>> {
+        let inside = match range {
+            GetRange::Bounded(range) => range.end <= size,
+            GetRange::Offset(_) => true,
+            GetRange::Suffix(length) => *length <= size,
+        };
+        range
+            .as_range(size)
+            .ok()
+            .filter(|_| inside)
+            .ok_or_else(|| Error::Generic {
+                store: "fyrr immutable mirror",
+                source: "the range reaches past the end of the object".into(),
+            })
+    }
+    /// `result`, if it is the object of `size` bytes and, unless a head, of
+    /// `range`. A streamed body fails when it ends before or past the range's
+    /// length; a file of the mirror is read with `read_range`, which fails on
+    /// a short file.
+    fn exact(
+        mut result: GetResult,
+        size: u64,
+        range: std::ops::Range<u64>,
+        head: bool,
+    ) -> Result<GetResult> {
+        if result.meta.size != size || (!head && result.range != range) {
+            return Err(Self::failure());
+        }
+        if head || !matches!(result.payload, GetResultPayload::Stream(_)) {
+            return Ok(result);
+        }
+        let GetResultPayload::Stream(body) = std::mem::replace(
+            &mut result.payload,
+            GetResultPayload::Stream(futures::stream::empty().boxed()),
+        ) else {
+            unreachable!("a streamed payload was matched");
+        };
+        let length = range.end - range.start;
+        let exact = futures::stream::unfold(Some((body, 0_u64)), move |state| async move {
+            let (mut body, seen) = state?;
+            match body.next().await {
+                Some(Ok(chunk)) => {
+                    let seen = seen.saturating_add(chunk.len() as u64);
+                    if seen > length {
+                        Some((Err(Self::failure()), None))
+                    } else {
+                        Some((Ok(chunk), Some((body, seen))))
+                    }
+                }
+                Some(Err(error)) => Some((Err(error), None)),
+                None if seen != length => Some((Err(Self::failure()), None)),
+                None => None,
+            }
+        });
+        result.payload = GetResultPayload::Stream(exact.boxed());
+        Ok(result)
+    }
+    /// The answer of [`Self::get_immutable`], checked there. With `paged`, a
+    /// head of a pinned `data/` or `_indices/` file is answered from the
+    /// manifest and a ranged read of one is served in pages, or downloads a
+    /// small file whole when it fits; without it, a miss downloads the
+    /// complete file.
+    async fn answer(
         &self,
         location: &Path,
         options: GetOptions,
@@ -147,7 +232,7 @@ impl MirrorStore {
         }
         // A fill is answered without a request instead.
         if crate::sync::lock(&self.oversized).contains(&file) && fill.is_none() {
-            return self.bypass(location, options, &counters, size).await;
+            return self.pass_through(location, options, &counters).await;
         }
         if let Some((opened, metadata)) = self
             .open_verified_blob(&file)
@@ -173,7 +258,7 @@ impl MirrorStore {
         {
             if size > self.max_bytes {
                 Self::remember_oversized(&self.oversized, file);
-                return self.bypass(location, options, &counters, Some(size)).await;
+                return self.pass_through(location, options, &counters).await;
             }
             // An object that fits the mirror whole but not with its page map
             // is downloaded whole below: pages could not keep it.
@@ -257,7 +342,7 @@ impl MirrorStore {
                 }
                 drop(_host);
                 drop(_lock);
-                return self.bypass(location, options, counters, Some(size)).await;
+                return self.pass_through(location, options, counters).await;
             }
             let output = std::fs::OpenOptions::new()
                 .write(true)
@@ -281,7 +366,7 @@ impl MirrorStore {
         }
         if metadata.size > self.max_bytes {
             Self::remember_oversized(&self.oversized, file);
-            return self.bypass(location, options, counters, expected).await;
+            return self.pass_through(location, options, counters).await;
         }
         let mut output = if let Some(reserved) = reserved {
             reserved
@@ -295,7 +380,7 @@ impl MirrorStore {
             if !self.make_room(metadata.size)? {
                 drop(_host);
                 drop(_lock);
-                return self.bypass(location, options, counters, expected).await;
+                return self.pass_through(location, options, counters).await;
             }
             let output = std::fs::OpenOptions::new()
                 .write(true)
@@ -355,70 +440,6 @@ impl MirrorStore {
         Self::blob_result(location, file, options, opened, metadata)
     }
 
-    /// A read past the mirror. Of a file whose manifest states `size`, it
-    /// serves exactly the manifest's bytes or fails: a range lies within
-    /// `size`, the object has that size, and the body ends at the requested
-    /// length, neither short nor long.
-    async fn bypass(
-        &self,
-        location: &Path,
-        mut options: GetOptions,
-        counters: &IoCounters,
-        size: Option<u64>,
-    ) -> Result<GetResult> {
-        let Some(size) = size else {
-            return self.pass_through(location, options, counters).await;
-        };
-        let range = match &options.range {
-            Some(range) => range.as_range(size).map_err(|source| Error::Generic {
-                store: "fyrr immutable mirror",
-                source: Box::new(source),
-            })?,
-            None => 0..size,
-        };
-        if options.range.is_some() {
-            options.range = Some(GetRange::Bounded(range.clone()));
-        }
-        let head = options.head;
-        let mut result = self.pass_through(location, options, counters).await?;
-        if result.meta.size != size || (!head && result.range != range) {
-            return Err(Self::failure());
-        }
-        if head {
-            return Ok(result);
-        }
-        let payload = std::mem::replace(
-            &mut result.payload,
-            GetResultPayload::Stream(futures::stream::empty().boxed()),
-        );
-        let body = GetResult {
-            payload,
-            meta: result.meta.clone(),
-            range: result.range.clone(),
-            attributes: Default::default(),
-            extensions: Default::default(),
-        }
-        .into_stream();
-        let length = range.end - range.start;
-        let exact = futures::stream::unfold(Some((body, 0_u64)), move |state| async move {
-            let (mut body, seen) = state?;
-            match body.next().await {
-                Some(Ok(chunk)) => {
-                    let seen = seen.saturating_add(chunk.len() as u64);
-                    if seen > length {
-                        Some((Err(Self::failure()), None))
-                    } else {
-                        Some((Ok(chunk), Some((body, seen))))
-                    }
-                }
-                Some(Err(error)) => Some((Err(error), None)),
-                None if seen != length => Some((Err(Self::failure()), None)),
-                None => None,
-            }
-        });
-        result.payload = GetResultPayload::Stream(exact.boxed());
-        Ok(result)
-    }
     fn remember_oversized(
         oversized: &std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
         file: PathBuf,

@@ -1892,6 +1892,62 @@ async fn a_short_body_past_the_mirror_is_an_error() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A conditional read of a pinned file is checked like any other: an object
+/// replaced by one of another size is refused, whatever its entity tag.
+#[tokio::test]
+async fn a_conditional_read_of_a_replaced_file_is_refused() {
+    let (directory, mirror, source, files) = past_the_mirror("conditional", 100_000).await;
+    let _lease = mirror.pin(&files).await.unwrap();
+    let store = mirror.wrap("s3$bucket", source.clone());
+    let path = Path::from("dataset.lance/data/f.lance");
+    source.put(&path, content(90_000).into()).await.unwrap();
+    let tag = source.head(&path).await.unwrap().e_tag.unwrap();
+    let options = object_store::GetOptions {
+        if_match: Some(tag),
+        ..Default::default()
+    };
+    let read = async { store.get_opts(&path, options).await?.bytes().await };
+    assert!(read.await.is_err());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A pinned file outside `data/` and `_indices/` has the size its manifest
+/// states too: after a prewarm, an object of another size is refused.
+#[tokio::test]
+async fn a_pinned_transaction_of_another_size_is_refused() {
+    let directory = temporary_directory("transaction-size");
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/_transactions/0-a.txn");
+    source.put(&path, content(90_000).into()).await.unwrap();
+    let files = vec![fyrr_core::envelope::FileRef {
+        path: "_transactions/0-a.txn".into(),
+        size_bytes: 100_000,
+    }];
+    let _lease = mirror.pin(&files).await.unwrap();
+    let _ = mirror.prewarm(source.clone(), &files).await;
+    let store = mirror.wrap("s3$bucket", source);
+    let read = async { store.get(&path).await?.bytes().await };
+    assert!(read.await.is_err());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A range that reaches past the manifest's end is refused, not clipped to
+/// the bytes before it.
+#[tokio::test]
+async fn a_range_past_the_end_is_refused_not_clipped() {
+    let (directory, mirror, source, files) = past_the_mirror("past-end", 100_000).await;
+    let _lease = mirror.pin(&files).await.unwrap();
+    let store = mirror.wrap("s3$bucket", source);
+    let path = Path::from("dataset.lance/data/f.lance");
+    assert!(store.get_range(&path, 99_990..100_010).await.is_err());
+    assert_eq!(
+        store.get_range(&path, 99_990..100_000).await.unwrap(),
+        content(100_000)[99_990..]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// A checksum proof that cannot be read fails the read and leaves the
 /// complete file in place; only a digest that differs replaces it.
 #[tokio::test]
