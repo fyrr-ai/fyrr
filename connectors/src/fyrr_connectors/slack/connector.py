@@ -395,8 +395,6 @@ class Slack(Connector[Settings, Scope]):
         roots = {
             root(self.identity.workspace, channel.id, "window", item.start) for item in windows
         }
-        # The channel is read after the last thread, before anything is handed
-        # over: a thread read need not read it too.
         for stamp in sorted(
             {item.thread for item in messages if item.thread is not None} | known_threads
         ):
@@ -406,7 +404,6 @@ class Slack(Connector[Settings, Scope]):
                 stamp,
                 self.scope.bots,
                 self.context.limits.document_max_bytes,
-                check_channel=False,
             )
             if thread and any(item.eligible for item in thread.messages):
                 roots.add(root(self.identity.workspace, channel.id, "thread", stamp))
@@ -448,7 +445,6 @@ class Slack(Connector[Settings, Scope]):
                     stamp,
                     self.scope.bots,
                     self.context.limits.document_max_bytes,
-                    check_channel=False,
                 )
                 target = root(self.identity.workspace, channel.id, "thread", stamp)
                 if thread:

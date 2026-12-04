@@ -345,31 +345,12 @@ def test_a_message_deleted_while_windows_are_read_deletes_no_other_window(slack,
         assert key in slack_index.revisions, key
 
 
-def test_content_reads_the_channel_after_each_thread_and_the_listing_after_the_last(
-    slack, slack_index
-):
-    """Three threads. Content reads the channel right after each thread's last
-    read, as on main; the listing only after the last one."""
-    slack.page_size = 100
-    for _ in range(3):
-        parent = slack.post(seconds=400)
-        slack.post(text="Reply.", thread=parent["ts"])
-
-    def after_thread_reads(start):
-        requests = slack.requests[start:]
-        seen, followed = {}, []
-        for index, (method, params) in enumerate(requests):
-            if method == "conversations.history" and params["oldest"] == params["latest"]:
-                seen[params["oldest"]] = seen.get(params["oldest"], 0) + 1
-                # A thread's second read of its parent is its last read.
-                if seen[params["oldest"]] == 2:
-                    following = requests[index + 1][0] if index + 1 < len(requests) else None
-                    followed.append(following == "conversations.info")
-        return followed
-
-    start = len(slack.requests)
-    slack_index.sync()
-    assert after_thread_reads(start) == [True, True, True]
-    start = len(slack.requests)
-    slack_index.listing()
-    assert after_thread_reads(start) == [False, False, True]
+def test_a_valid_history_entry_after_an_invalid_one_of_the_same_ts_counts(slack, slack_index):
+    """History holds an entry the parser refuses, then a valid one with the
+    same timestamp: the last one counts, as for a raw body."""
+    body = slack.post(text="Valid.")
+    slack.messages["C001"].insert(0, {**body, "text": "Invalid.", "reply_count": -1})
+    changes = slack_index.sync()
+    assert [section["text"] for change in changes.values() for section in change["sections"]] == [
+        "Valid."
+    ]

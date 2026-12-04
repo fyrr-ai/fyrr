@@ -9,6 +9,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A Slack listing, and so a permission read, reads the channel after each thread again, as
+  before [#818](https://github.com/fyrr-ai/fyrr/pull/818); a permission read makes 435
+  requests on the fake again instead of 335. A history entry the parser refuses no longer
+  fails the run when a later entry of the same timestamp is valid: the last one counts, as
+  before #818. A mention inside a display name, such as `Renée <@U003>`, stays as written
+  since #818, where it was expanded with one more `users.info` read
+  ([#763](https://github.com/fyrr-ai/fyrr/issues/763)).
+
 - A stored contract is read from its bytes without a tree of the whole document. A field
   written twice is refused, and a data error reports its line and column in the stored
   document ([#739](https://github.com/fyrr-ai/fyrr/issues/739)).
