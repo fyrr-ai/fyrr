@@ -558,7 +558,7 @@ of the CLI report the code:
 | --- | --- |
 | `namespace_layout_old` | A serving head, policy, identity or content manifest is of an older major: neither readers nor the writer use the namespace. Or an envelope is: then readers go on serving and only the writer stops. |
 | `storage_root_old` | The local storage root holds `.fyrr-storage.lock` or `.fyrr-storage.stage`, which v0.1.x and earlier builds wrote. |
-| `newer_release_required` | A stored document is of a newer minor, or the `inputs` of an identity are absent or of a form this build does not know: a newer release wrote it, and this build leaves it as it is. Readers go on serving; run the newer release. |
+| `newer_release_required` | A stored document is of a newer minor, or the `inputs` of an identity are absent or of a form this build does not know: a newer release wrote it, and this build leaves it as it is. A batch of a connector of a newer minor of the same major does not cause it: it is read, without the fields this build does not know. Readers go on serving; run the newer release. |
 | `cursor_invalid` | A stored cursor is of another major, or damaged: the reads of its source fail, and readers go on serving. |
 | `publication_invalid`, or `authorization_unavailable` for a policy or identity | The document is of a newer major, or damaged: for example, a process of the older release still runs after an upgrade. |
 

@@ -215,6 +215,12 @@ class Incremental(Connector):
     def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:
         data = self.data()
         self.catch_revision_failure(data)
+        if data.get("contract_minor_ahead"):
+            # A connector SDK of the next minor: its batches carry that version.
+            from fyrr_connectors import runtime
+
+            major, minor = runtime.CONNECTOR_CONTRACT_VERSION.split(".")
+            runtime.CONNECTOR_CONTRACT_VERSION = f"{major}.{int(minor) + 1}"
         for index, part in enumerate(data.get("members", [])):
             yield PrincipalBatch(
                 snapshot_id=str(data["epoch"]),

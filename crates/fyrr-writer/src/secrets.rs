@@ -11,13 +11,29 @@ use ring::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
+/// The environment the encryption key is read from: the process's. A unit
+/// test may set a key for its own thread instead of the process environment,
+/// which other tests read concurrently.
+#[cfg(not(test))]
+fn environment() -> ProcessEnvironment {
+    ProcessEnvironment
+}
+#[cfg(test)]
+fn environment() -> impl fyrr_core::config::Environment {
+    |name: &str| {
+        tests::THREAD_KEYS
+            .with_borrow(|keys| keys.get(name).cloned())
+            .or_else(|| std::env::var(name).ok())
+    }
+}
+
 fn key(config: &Config) -> Result<(aead::LessSafeKey, String)> {
     let secret = config
         .identity
         .encryption_key
         .as_ref()
         .ok_or(WriterError::EncryptionKeyMissing)?
-        .resolve(&ProcessEnvironment)
+        .resolve(&environment())
         .map_err(|_| WriterError::EncryptionKeyMissing)?;
     let mut bytes = hex::decode(secret.expose()).map_err(|_| WriterError::EncryptionKeyInvalid)?;
     if bytes.len() != 32 {
@@ -323,8 +339,15 @@ pub fn worker_credentials(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Environment variables that this thread's encryption key is read
+        /// from before the process environment.
+        pub(crate) static THREAD_KEYS: std::cell::RefCell<std::collections::BTreeMap<String, String>> =
+            const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    }
 
     /// A sealed object whose metadata is over its bound is refused from the
     /// metadata alone: its body is never read.
