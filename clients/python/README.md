@@ -41,7 +41,10 @@ async with AsyncClient(reader_url, writer_url, api_key=key) as client:
 
 The key is stripped of surrounding whitespace, so one read from a file works;
 a key with a space, a control character or a non-ASCII character is refused
-with a `ValueError` that does not show it.
+with a `ValueError` that does not show it. `timeout` is seconds, an
+`httpx.Timeout`, or `None` for none; a number of seconds that is not finite and above
+0, and a `max_retries` or `backoff` that is not a finite number of at least 0
+(`max_retries` a whole one), are refused with a `ValueError` when the client is made.
 
 `writer_url` is optional: a client without it refuses the writer routes with a
 `ValueError`. The API key (or OIDC access token) needs the role of each route
@@ -72,11 +75,13 @@ use it in a `with` block. The default `timeout` is **30 seconds**, above the
 `408 deadline_exceeded` (`deadline_ms`). A request with a longer `deadline_ms`
 (at most 300,000) needs a larger `timeout`. A write is answered when readers
 serve it, and the server may take up to 10 minutes for that before it answers
-`503 busy` or `503 outcome_unknown`; and
-`delete_namespace` waits two minutes by default
-([deleting a namespace](https://github.com/fyrr-ai/fyrr/blob/main/docs/http-api.md#deleting-a-namespace)).
-A client that writes large batches or deletes namespaces should set a larger
-`timeout`. A timeout of a write is raised, not retried (below).
+`503 busy` or `503 outcome_unknown`. A client that writes large batches should set a
+larger `timeout`. `delete_namespace` is answered after the writer waited two minutes
+([deleting a namespace](https://github.com/fyrr-ai/fyrr/blob/main/docs/http-api.md#deleting-a-namespace)),
+so its answer is waited for at least 150 seconds, or the read timeout when that is
+longer; its connection takes the client's connect timeout. A connect timeout
+of a write is retried, as nothing was sent; any other timeout of a write is raised
+(below).
 
 ## Retries
 
@@ -87,15 +92,16 @@ seconds (default 0.5) doubling with each attempt, at most 30 seconds, with
 jitter. When the answer has `Retry-After`, the client waits that long instead
 (at most 120 seconds; a longer `Retry-After` is raised with `retry_after` set,
 not waited for). A request that is wrong, such as an unsupported URL
-scheme, is not retried.
+scheme, and a TLS certificate that does not verify are not retried.
 
 A **write** and `delete_namespace` change data, and a lost answer does not say
 whether they applied. A repeat could overwrite a later change to the same ids,
 evaluate `delete_where` against newer documents, or delete a namespace that was
 created again ([guarantees](https://github.com/fyrr-ai/fyrr/blob/main/docs/guarantees.md)).
 They are retried only when the request provably did not reach the server (the
-connection could not be made): no answer, not even a `429` from a proxy, proves
-that it was not applied. A write
+connection, TLS included, could not be made: `httpx.ConnectError` or
+`httpx.ConnectTimeout`, except a certificate that does not verify): no answer, not
+even a `429` from a proxy, proves that it was not applied. A write
 that sets a non-empty `conditions` is **never** retried. Every other failure, a timeout or
 `503 outcome_unknown` included, is raised for the caller to decide.
 

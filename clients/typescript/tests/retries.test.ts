@@ -56,6 +56,9 @@ const withCode = (code: string, syscall = "connect") => () => {
   throw Object.assign(new Error(code), { code, syscall });
 };
 const refused = withCode("ECONNREFUSED");
+// What `nodeTransport` throws when the connection is not made within the timeout.
+const connectTimeout = withCode("ETIMEDOUT");
+const certificate = withCode("DEPTH_ZERO_SELF_SIGNED_CERT");
 const noRoute = withCode("EHOSTUNREACH");
 const reset = withCode("ECONNRESET");
 const timedOut = () => {
@@ -107,10 +110,10 @@ for (const [name, send] of changes) {
         ),
       });
     };
-    const fake = script(refused, noRoute, unreachable, ok());
-    await send(client(fake, { maxRetries: 3 }));
-    assert.equal(fake.seen.length, 4);
-    assert.equal(waits.length, 3);
+    const fake = script(refused, noRoute, unreachable, connectTimeout, ok());
+    await send(client(fake, { maxRetries: 4 }));
+    assert.equal(fake.seen.length, 5);
+    assert.equal(waits.length, 4);
   });
 
   const mayHaveApplied: [string, Answer][] = [
@@ -120,6 +123,7 @@ for (const [name, send] of changes) {
     ["a reset connection", reset],
     // Linux reports these from `read` on a live connection, after the request was written.
     ["EHOSTUNREACH from read", withCode("EHOSTUNREACH", "read")],
+    ["ETIMEDOUT from read", withCode("ETIMEDOUT", "read")],
     ["ENETUNREACH from read", withCode("ENETUNREACH", "read")],
   ];
   for (const [what, answer] of mayHaveApplied) {
@@ -168,7 +172,7 @@ test("a read is not retried after a certificate error", async (t) => {
   const waits = noSleep(t);
   for (const code of ["DEPTH_ZERO_SELF_SIGNED_CERT", "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"]) {
     const fake = script(withCode(code, "connect"), found());
-    await assert.rejects(client(fake).query("ns", {}), Error);
+    await assert.rejects(client(fake).query("ns", {}), { code });
     assert.equal(fake.seen.length, 1, code);
   }
   assert.deepEqual(waits, []);
@@ -181,6 +185,8 @@ const shared = JSON.parse(readFileSync(new URL("../../retry-cases.json", import.
 };
 const sharedAnswers: Record<string, () => Answer> = {
   refused: () => refused,
+  "connect timeout": () => connectTimeout,
+  certificate: () => certificate,
   ok,
   "429": () => json({ error: "rate_limited" }, 429),
   "503 outcome_unknown": () => json({ error: "outcome_unknown" }, 503),
@@ -196,9 +202,11 @@ test("a write is retried as the shared cases say", async (t) => {
     const outcome = await client(fake)
       .write("ns", request)
       .then(() => "ok")
-      .catch((error: unknown) =>
-        error instanceof FyrrError ? `${error.status} ${error.code}` : "connection refused",
-      );
+      .catch((error: unknown) => {
+        if (error instanceof FyrrError) return `${error.status} ${error.code}`;
+        const code = (error as { code?: unknown }).code;
+        return code === "ETIMEDOUT" ? "connect timeout" : code === "ECONNREFUSED" ? "connection refused" : "certificate";
+      });
     assert.equal(fake.seen.length, sharedCase.requests, JSON.stringify(sharedCase));
     assert.equal(outcome, sharedCase.outcome, JSON.stringify(sharedCase));
   }
@@ -472,4 +480,16 @@ test("iterDocuments resumes from each page's last key, also when the caller edit
     ["b", "x"],
     ["b", "y"],
   ]);
+});
+
+test("a namespace deletion outlasts a default timeout", async () => {
+  // The writer answers a deletion after waiting out the namespace lease twice, two minutes.
+  const fake = script(json({ deleted: true }), found(), json({ deleted: true }));
+  await client(fake).deleteNamespace("ns");
+  await client(fake).query("ns", {});
+  await client(fake, { timeoutMs: 200_000 }).deleteNamespace("ns");
+  assert.deepEqual(
+    fake.seen.map((request) => request.timeoutMs),
+    [150_000, 30_000, 200_000],
+  );
 });
