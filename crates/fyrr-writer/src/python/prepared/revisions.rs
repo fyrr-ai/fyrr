@@ -1,6 +1,7 @@
 //! Bounded published revisions, pending overlays and row counts for one source.
 use super::*;
 use arrow_array::StringArray;
+use futures::TryStreamExt;
 
 pub(super) type RevisionStream = futures::stream::BoxStream<'static, Result<Vec<(String, String)>>>;
 
@@ -15,12 +16,30 @@ pub(super) struct RevisionView<'a> {
 
 use crate::scratch::index::{Evidence, Index};
 
+/// What the pending envelopes give one root: the sequence and revision of the
+/// newest envelope that names it (no revision for a delete), and the sequence
+/// and records of the newest that does more than keep a published document
+/// present. Unsigned sequences are stored as JSON, never narrowed to a signed
+/// SQL integer.
+type Summary = (u64, Option<String>, Option<(u64, u64)>);
+
+/// Whether `doc` is a same-revision zero-record intent: only presence, as the
+/// committer preserves its published records.
+fn presence_only(doc: &fyrr_core::envelope::EnvelopeDocument) -> bool {
+    doc.intent == DocumentIntent::Replace
+        && doc.records == 0
+        && doc.source_revision.is_some()
+        && doc.source_revision == doc.expected_prior_revision
+}
+
 /// The pending envelopes of one source, read once into a summary, with the
 /// store they are read from and the configuration the summary is built under.
 pub(super) struct PendingRevisions {
     paths: Arc<Vec<Path>>,
     source: String,
     store: Arc<dyn ObjectStore>,
+    /// The envelopes the scan that listed `paths` read.
+    bodies: Arc<Index>,
     config: fyrr_core::config::Config,
     summary: tokio::sync::OnceCell<Index>,
 }
@@ -29,14 +48,28 @@ impl PendingRevisions {
         paths: Arc<Vec<Path>>,
         source: String,
         store: Arc<dyn ObjectStore>,
+        bodies: Arc<Index>,
         config: fyrr_core::config::Config,
     ) -> Self {
         Self {
             paths,
             source,
             store,
+            bodies,
             config,
             summary: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The envelope at `path`: as the scan read it, once it checked the
+    /// listing's stamp, or read now, as a chain link no listing showed is.
+    async fn body(&self, path: &Path) -> Result<PreparedEnvelope> {
+        match self
+            .bodies
+            .get::<(String, PreparedEnvelope)>(Evidence::Preparation, path.as_ref())
+        {
+            Ok(Some((_, envelope))) => Ok(envelope),
+            _ => Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?),
         }
     }
 
@@ -45,36 +78,64 @@ impl PendingRevisions {
             .get_or_try_init(|| async {
                 let index = Index::command(&self.config)?;
                 for path in self.paths.iter() {
-                    let envelope: PreparedEnvelope =
-                        fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?;
+                    let envelope = self.body(path).await?;
                     if envelope.source_id != self.source {
                         continue;
                     }
                     let EnvelopePayload::Content(payload) = envelope.payload else {
                         continue;
                     };
-                    for doc in payload.documents {
-                        let old: Option<(u64, Option<String>)> =
-                            index.get(Evidence::PendingRevision, &doc.root_id)?;
-                        if old.is_some_and(|(sequence, _)| sequence >= envelope.sequence) {
-                            continue;
+                    let sequence = envelope.sequence;
+                    index.with_transaction(|open| {
+                        for doc in &payload.documents {
+                            let old: Option<Summary> =
+                                open.get(Evidence::PendingRevision, &doc.root_id)?;
+                            let mut new = old.clone();
+                            if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
+                                let revision = if doc.intent == DocumentIntent::Delete {
+                                    None
+                                } else {
+                                    doc.source_revision.clone()
+                                };
+                                let rows = old.as_ref().and_then(|(.., rows)| *rows);
+                                new = Some((sequence, revision, rows));
+                            }
+                            if !presence_only(doc)
+                                && let Some((.., rows)) = &mut new
+                            {
+                                let item = rows.get_or_insert((0, 0));
+                                if sequence > item.0 {
+                                    *item = (sequence, doc.records as u64);
+                                }
+                            }
+                            if new != old
+                                && let Some(new) = &new
+                            {
+                                open.replace(Evidence::PendingRevision, &doc.root_id, new)?;
+                            }
                         }
-                        let revision = if doc.intent == DocumentIntent::Delete {
-                            None
-                        } else {
-                            doc.source_revision
-                        };
-                        // Store unsigned sequences as JSON, never narrowed to a signed SQL integer.
-                        index.replace(
-                            Evidence::PendingRevision,
-                            &doc.root_id,
-                            &(envelope.sequence, revision),
-                        )?;
-                    }
+                        Ok(())
+                    })?;
                 }
                 Ok(index)
             })
             .await
+    }
+
+    /// The rows the pending envelopes give each root, in root order: those of
+    /// the newest envelope that does more than keep it present. A root that
+    /// only such envelopes name is not in it.
+    pub(super) async fn pending_rows(&self) -> Result<Vec<(String, u64)>> {
+        if self.paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .summary()
+            .await?
+            .scan::<Summary>(Evidence::PendingRevision)?
+            .into_iter()
+            .filter_map(|(root, (.., rows))| rows.map(|(_, rows)| (root, rows)))
+            .collect())
     }
 }
 
@@ -175,8 +236,8 @@ async fn overlay_revisions(
     }
     let index = pending.summary().await?;
     for root in roots {
-        if let Some((sequence, revision)) =
-            index.get::<(u64, Option<String>)>(Evidence::PendingRevision, root)?
+        if let Some((sequence, revision, _)) =
+            index.get::<Summary>(Evidence::PendingRevision, root)?
         {
             if let Some(revision) = revision {
                 result.insert(root.clone(), (revision, sequence));
@@ -220,15 +281,17 @@ impl Preparation<'_> {
     ) -> Result<RevisionStream> {
         let revision_paths = &pending.paths;
         let mut revision_batches: RevisionStream = if let Some(dataset) = dataset.clone() {
-            let mut scan = root_scan(
+            let scan = root_scan(
                 &dataset,
                 &self.source.id,
                 &["root_id", "source_revision"],
                 RootSelection::PublishedFirst,
             )?;
-            scan.batch_size(256);
-            self.rt
-                .block_on(scan.try_into_stream())?
+            // Planned when the provider first asks for the next revisions.
+            futures::stream::once(async move { scan.try_into_stream().await })
+                .map_ok(|batches| batches.map_err(WriterError::from))
+                .map_err(WriterError::from)
+                .try_flatten()
                 .map(|batch| {
                     let batch = batch?;
                     let roots = strings(&batch, "root_id")?;
@@ -275,8 +338,7 @@ impl Preparation<'_> {
             let dataset = dataset_pending.clone();
             let pending = effective_pending.clone();
             async move {
-                let envelope: PreparedEnvelope =
-                    fyrr_reader::storage::read_contract(pending.store.as_ref(), &path).await?;
+                let envelope = pending.body(&path).await?;
                 if envelope.source_id != source {
                     return Ok(Vec::new());
                 }
@@ -313,6 +375,179 @@ mod tests {
     use super::*;
     use fyrr_core::Contract;
     use object_store::ObjectStoreExt;
+
+    /// The rows of each root as the row budget overlaid them before the
+    /// summary held them: one pass over the envelopes, in root order.
+    fn rows_oracle(envelopes: &[PreparedEnvelope]) -> Vec<(String, u64)> {
+        let mut overlay = std::collections::BTreeMap::new();
+        for envelope in envelopes {
+            if let EnvelopePayload::Content(payload) = &envelope.payload {
+                for doc in &payload.documents {
+                    if doc.intent == DocumentIntent::Replace
+                        && doc.records == 0
+                        && doc.source_revision.is_some()
+                        && doc.source_revision == doc.expected_prior_revision
+                    {
+                        continue;
+                    }
+                    let item = overlay.entry(doc.root_id.clone()).or_insert((0, 0));
+                    if envelope.sequence > item.0 {
+                        *item = (envelope.sequence, doc.records as u64);
+                    }
+                }
+            }
+        }
+        overlay
+            .into_iter()
+            .map(|(root, (_, rows))| (root, rows))
+            .collect()
+    }
+
+    /// The revisions the summary gave before it held rows too.
+    fn revisions_oracle(envelopes: &[PreparedEnvelope]) -> BTreeMap<String, (u64, Option<String>)> {
+        let mut summary: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
+        for envelope in envelopes {
+            let EnvelopePayload::Content(payload) = &envelope.payload else {
+                continue;
+            };
+            for doc in &payload.documents {
+                if summary
+                    .get(&doc.root_id)
+                    .is_some_and(|(sequence, _)| *sequence >= envelope.sequence)
+                {
+                    continue;
+                }
+                let revision = if doc.intent == DocumentIntent::Delete {
+                    None
+                } else {
+                    doc.source_revision.clone()
+                };
+                summary.insert(doc.root_id.clone(), (envelope.sequence, revision));
+            }
+        }
+        summary
+    }
+
+    /// The row budget's overlay and the revision overlay, from one summary, equal
+    /// what each built on its own pass, on random envelopes: replacements,
+    /// deletes and presence alone, of one root more than once in an envelope,
+    /// in any sequence order. Envelopes the scan kept are not read again.
+    #[tokio::test]
+    async fn one_summary_gives_the_rows_and_revisions_of_two_passes() {
+        let (config, root) = crate::lease::tests::local_config("summary-oracle");
+        let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let template: PreparedEnvelope = serde_json::from_str(include_str!(
+            "../../../../../fixtures/contracts/prepared-envelope/content.json"
+        ))
+        .unwrap();
+        let EnvelopePayload::Content(payload) = &template.payload else {
+            unreachable!()
+        };
+        let document = payload.documents[0].clone();
+        let roots = ["é", "b", "B", "a", "a0", "root"];
+        let revisions = [None, Some("r1"), Some("r2")];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let check = async |round: usize, envelopes: &[PreparedEnvelope]| {
+            // Kept by the scan, as listed bodies are; none is in storage, so a
+            // read of one would fail.
+            let bodies = Arc::new(Index::command(&config).unwrap());
+            let paths: Vec<_> = (0..envelopes.len())
+                .map(|n| {
+                    namespace
+                        .clone()
+                        .join("envelopes")
+                        .join(format!("{round}-{n}.json"))
+                })
+                .collect();
+            for (path, envelope) in paths.iter().zip(envelopes) {
+                bodies
+                    .put(Evidence::Preparation, path.as_ref(), &("stamp", envelope))
+                    .unwrap();
+            }
+            let pending = PendingRevisions::new(
+                Arc::new(paths),
+                template.source_id.clone(),
+                store.clone(),
+                bodies,
+                config.clone(),
+            );
+            assert_eq!(
+                pending.pending_rows().await.unwrap(),
+                rows_oracle(envelopes),
+                "round {round}"
+            );
+            let all: Vec<String> = roots.iter().map(|r| (*r).to_owned()).collect();
+            let expected: BTreeMap<_, _> = revisions_oracle(envelopes)
+                .into_iter()
+                .filter_map(|(root, (sequence, revision))| {
+                    revision.map(|revision| (root, (revision, sequence)))
+                })
+                .collect();
+            assert_eq!(
+                lookup_revisions(None, &pending, &all).await.unwrap(),
+                expected,
+                "round {round}"
+            );
+        };
+        // A replacement of ten rows, then presence alone of the same revision:
+        // the ten rows count, not none.
+        let r4 = |sequence, records, expected: Option<&str>| {
+            let mut envelope = template.clone();
+            envelope.sequence = sequence;
+            let EnvelopePayload::Content(payload) = &mut envelope.payload else {
+                unreachable!()
+            };
+            let mut doc = document.clone();
+            doc.root_id = "a".into();
+            doc.records = records;
+            doc.source_revision = Some("A".into());
+            doc.expected_prior_revision = expected.map(Into::into);
+            payload.documents = vec![doc];
+            envelope
+        };
+        let presence = [r4(5, 10, None), r4(6, 0, Some("A"))];
+        assert_eq!(rows_oracle(&presence), [("a".to_owned(), 10)]);
+        check(usize::MAX, &presence[..]).await;
+        for round in 0..200 {
+            let mut envelopes = Vec::new();
+            for _ in 0..1 + next(8) {
+                let mut envelope = template.clone();
+                envelope.sequence = match next(10) {
+                    0 => 0,
+                    1 => u64::MAX,
+                    n => n,
+                };
+                let EnvelopePayload::Content(payload) = &mut envelope.payload else {
+                    unreachable!()
+                };
+                payload.documents = (0..1 + next(6))
+                    .map(|_| {
+                        let mut doc = document.clone();
+                        doc.root_id = roots[next(roots.len() as u64) as usize].into();
+                        doc.intent = if next(4) == 0 {
+                            DocumentIntent::Delete
+                        } else {
+                            DocumentIntent::Replace
+                        };
+                        doc.records = [0, 0, 3, 10][next(4) as usize];
+                        doc.source_revision = revisions[next(3) as usize].map(Into::into);
+                        doc.expected_prior_revision = revisions[next(3) as usize].map(Into::into);
+                        doc
+                    })
+                    .collect();
+                envelopes.push(envelope);
+            }
+            check(round, &envelopes[..]).await;
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[tokio::test]
     async fn pending_revision_overflow_keeps_exact_unsigned_overlays_without_rescans() {
@@ -386,10 +621,12 @@ mod tests {
         seed.push((path.clone(), fyrr_core::write_contract(&tail)));
         paths.push(path);
         fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
+        let bodies = Arc::new(Index::command(&config).unwrap());
         let pending = PendingRevisions::new(
             Arc::new(paths.clone()),
             tail.source_id,
             store.clone(),
+            bodies,
             config,
         );
         let roots: Vec<_> = (0..256).map(|row| format!("root-{row:05}")).collect();

@@ -12,7 +12,8 @@ pub(crate) struct CommandCache {
 struct Snapshot {
     identity: ServingHead,
     published: Arc<crate::commit::Taken>,
-    index: crate::scratch::index::Index,
+    /// The envelopes this command read, by path and listing stamp.
+    index: Arc<crate::scratch::index::Index>,
 }
 
 /// The head without what does not change what is served: the lease and
@@ -41,7 +42,7 @@ impl CommandCache {
         }
         self.snapshot = None;
         let published = rt.block_on(crate::commit::taken(config, head))?;
-        let index = crate::scratch::index::Index::command(config)?;
+        let index = Arc::new(crate::scratch::index::Index::command(config)?);
         self.snapshot = Some(Snapshot {
             identity,
             published,
@@ -158,7 +159,6 @@ fn content_bytes_of(payload: &fyrr_core::envelope::ContentPayload) -> u64 {
 }
 
 pub(super) struct Pending {
-    pub(super) paths: Vec<Path>,
     /// Whether an envelope of the source, of any kind but members, which change
     /// no row, is in the log and no publication applied or rejected it. A
     /// members read or a listing reads no log to tell.
@@ -167,6 +167,8 @@ pub(super) struct Pending {
     /// Whether no publication took the newest envelope the cursor confirmed.
     pub(super) confirmed_waits: bool,
     pub(super) store: Arc<dyn ObjectStore>,
+    /// The envelopes this scan read or checked against its listing.
+    pub(super) bodies: Arc<crate::scratch::index::Index>,
     content_count: u64,
     content_bytes: u64,
     rewind: Option<(String, u32)>,
@@ -174,7 +176,6 @@ pub(super) struct Pending {
 
 impl Preparation<'_> {
     pub(super) fn scan(&self, cache: &mut CommandCache, head: &ServingHead) -> Result<Pending> {
-        let mut paths = Vec::new();
         let mut content_paths = Vec::new();
         let mut source_pending = false;
         cache.refresh(self.config, self.rt, head)?;
@@ -335,19 +336,16 @@ impl Preparation<'_> {
                 source_pending = true;
                 content_count += 1;
                 content_bytes += bytes;
-                content_paths.push(path.clone());
-                if self.kind == SyncKind::Content {
-                    paths.push(path);
-                }
+                content_paths.push(path);
             }
         }
         Ok(Pending {
-            paths,
             source_pending,
             content_paths,
             confirmed_waits: (cursor.last.as_ref())
                 .is_some_and(|last| !published.contains(&last.id)),
             store,
+            bodies: index.clone(),
             content_count,
             content_bytes,
             rewind: rewind(published, &self.source.id, self.kind, &cursor),

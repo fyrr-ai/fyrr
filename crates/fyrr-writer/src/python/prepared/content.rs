@@ -11,10 +11,8 @@ impl Preparation<'_> {
     pub(super) fn row_budget(
         &self,
         dataset: &Option<Arc<lance::Dataset>>,
-        pending: &state::Pending,
+        pending: &PendingRevisions,
     ) -> Result<RowBudget> {
-        let paths = &pending.paths;
-        let store = &pending.store;
         let limited = self.source.row_error.is_some();
         let mut source_rows = if limited {
             if let Some(ds) = dataset.as_deref() {
@@ -30,34 +28,13 @@ impl Preparation<'_> {
         };
         let mut known_counts = std::collections::BTreeMap::new();
         if limited {
-            let mut overlay = std::collections::BTreeMap::new();
-            for path in paths.iter() {
-                let envelope: PreparedEnvelope = self
-                    .rt
-                    .block_on(fyrr_reader::storage::read_contract(store.as_ref(), path))?;
-                if let EnvelopePayload::Content(payload) = envelope.payload {
-                    for doc in payload.documents {
-                        // A same-revision zero-record intent is only presence;
-                        // the committer preserves its published records.
-                        if doc.intent == DocumentIntent::Replace
-                            && doc.records == 0
-                            && doc.source_revision.is_some()
-                            && doc.source_revision == doc.expected_prior_revision
-                        {
-                            continue;
-                        }
-                        let item = overlay.entry(doc.root_id).or_insert((0, 0));
-                        if envelope.sequence > item.0 {
-                            *item = (envelope.sequence, doc.records as u64);
-                        }
-                    }
-                }
-            }
-            let roots: Vec<_> = overlay.keys().cloned().collect();
+            // In root order: a count that underflows midway fails as it did.
+            let overlay = self.rt.block_on(pending.pending_rows())?;
+            let roots: Vec<_> = overlay.iter().map(|(root, _)| root.clone()).collect();
             known_counts =
                 self.rt
                     .block_on(source_counts(dataset.as_deref(), &self.source.id, &roots))?;
-            for (root, (_, rows)) in overlay {
+            for (root, rows) in overlay {
                 let previous = known_counts.insert(root, rows).unwrap_or(0);
                 source_rows = source_rows
                     .checked_sub(previous)

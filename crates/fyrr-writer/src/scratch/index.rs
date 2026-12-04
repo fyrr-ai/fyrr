@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Evidence {
@@ -17,6 +18,8 @@ pub(crate) enum Evidence {
 #[derive(Debug)]
 pub(crate) struct Index {
     db: Mutex<Option<Connection>>,
+    /// What `max_page_count` was last set to: a write reads only `page_count`.
+    cap: AtomicU32,
     scratch: PathBuf,
     remove_directory: bool,
 }
@@ -53,19 +56,21 @@ impl Index {
     }
 
     fn open_inner(scratch: PathBuf, remove_directory: bool) -> Result<Self> {
+        const CAP: u32 = 2048;
         check_space(&scratch, 8 * 1024 * 1024)?;
         let db = super::open(&scratch)?;
-        db.execute_batch(
+        db.execute_batch(&format!(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
              PRAGMA locking_mode=EXCLUSIVE; PRAGMA page_size=4096;
              PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;
-             PRAGMA max_page_count=2048;
+             PRAGMA max_page_count={CAP};
              CREATE TABLE evidence(kind INTEGER, key TEXT, value BLOB,
-                 PRIMARY KEY(kind,key)) WITHOUT ROWID;",
-        )
+                 PRIMARY KEY(kind,key)) WITHOUT ROWID;"
+        ))
         .map_err(|_| ERROR)?;
         Ok(Self {
             db: Mutex::new(Some(db)),
+            cap: AtomicU32::new(CAP),
             scratch,
             remove_directory,
         })
@@ -84,13 +89,62 @@ impl Index {
         result
     }
 
-    fn reserve(&self, db: &Connection, bytes: usize) -> Result<()> {
+    pub(crate) fn get<T: DeserializeOwned>(&self, kind: Evidence, key: &str) -> Result<Option<T>> {
+        self.with_db(|db| Open { index: self, db }.get(kind, key))
+    }
+
+    pub(crate) fn put(&self, kind: Evidence, key: &str, value: &impl Serialize) -> Result<()> {
+        self.with_db(|db| Open { index: self, db }.put(kind, key, value))
+    }
+
+    /// Every entry of `kind`, in the order of their keys' bytes, which is the
+    /// order of Rust strings.
+    pub(crate) fn scan<T: DeserializeOwned>(&self, kind: Evidence) -> Result<Vec<(String, T)>> {
+        self.with_db(|db| {
+            let mut statement = db
+                .prepare_cached("SELECT key, value FROM evidence WHERE kind=?1 ORDER BY key")
+                .map_err(|_| ERROR)?;
+            let rows = statement
+                .query_map(params![kind as i64], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|_| ERROR)?;
+            rows.map(|row| {
+                let (key, bytes) = row.map_err(|_| ERROR)?;
+                Ok((key, serde_json::from_slice(&bytes).map_err(|_| ERROR)?))
+            })
+            .collect()
+        })
+    }
+
+    /// `operation` as one transaction. With the journal off there is no
+    /// rollback: an error discards the index, as any SQL failure does.
+    pub(crate) fn with_transaction<T>(
+        &self,
+        operation: impl FnOnce(&Open<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_db(|db| {
+            db.execute_batch("BEGIN").map_err(|_| ERROR)?;
+            let result = operation(&Open { index: self, db })?;
+            db.execute_batch("COMMIT").map_err(|_| ERROR)?;
+            Ok(result)
+        })
+    }
+}
+
+/// The index's connection, for the operations of one `with_db` call.
+pub(crate) struct Open<'a> {
+    index: &'a Index,
+    db: &'a Connection,
+}
+
+impl Open<'_> {
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        let db = self.db;
         let pages: u32 = db
             .pragma_query_value(None, "page_count", |row| row.get(0))
             .map_err(|_| ERROR)?;
-        let cap: u32 = db
-            .pragma_query_value(None, "max_page_count", |row| row.get(0))
-            .map_err(|_| ERROR)?;
+        let cap = self.index.cap.load(Ordering::Relaxed);
         let needed = u32::try_from(bytes / 4096 + 1)
             .map_err(|_| ERROR)?
             .checked_mul(2)
@@ -102,49 +156,55 @@ impl Index {
                 .checked_add(2048)
                 .filter(|n| *n < u32::MAX)
                 .ok_or(ERROR)?;
-            check_space(&self.scratch, u64::from(next - cap) * 4096)?;
+            check_space(&self.index.scratch, u64::from(next - cap) * 4096)?;
             db.pragma_update(None, "max_page_count", next)
                 .map_err(|_| ERROR)?;
+            self.index.cap.store(next, Ordering::Relaxed);
         }
         Ok(())
     }
 
     pub(crate) fn get<T: DeserializeOwned>(&self, kind: Evidence, key: &str) -> Result<Option<T>> {
-        self.with_db(|db| {
-            let value: Option<Vec<u8>> = db
-                .query_row(
-                    "SELECT value FROM evidence WHERE kind=?1 AND key=?2",
-                    params![kind as i64, key],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ERROR)?;
-            value
-                .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| ERROR))
-                .transpose()
-        })
+        let value: Option<Vec<u8>> = self
+            .db
+            .prepare_cached("SELECT value FROM evidence WHERE kind=?1 AND key=?2")
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![kind as i64, key], |row| row.get(0))
+                    .optional()
+            })
+            .map_err(|_| ERROR)?;
+        value
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| ERROR))
+            .transpose()
     }
 
     pub(crate) fn put(&self, kind: Evidence, key: &str, value: &impl Serialize) -> Result<()> {
-        let bytes = serde_json::to_vec(value).map_err(|_| ERROR)?;
-        self.with_db(|db| {
-            self.reserve(db, key.len().checked_add(bytes.len()).ok_or(ERROR)?)?;
-            db.execute(
-                "INSERT OR IGNORE INTO evidence VALUES (?1,?2,?3)",
-                params![kind as i64, key, bytes],
-            )
-            .map_err(|_| ERROR)?;
-            Ok(())
-        })
+        self.write(
+            "INSERT OR IGNORE INTO evidence VALUES (?1,?2,?3)",
+            kind,
+            key,
+            value,
+        )
     }
 
     pub(crate) fn replace(&self, kind: Evidence, key: &str, value: &impl Serialize) -> Result<()> {
+        self.write(
+            "INSERT INTO evidence VALUES (?1,?2,?3) ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value",
+            kind,
+            key,
+            value,
+        )
+    }
+
+    fn write(&self, sql: &str, kind: Evidence, key: &str, value: &impl Serialize) -> Result<()> {
         let bytes = serde_json::to_vec(value).map_err(|_| ERROR)?;
-        self.with_db(|db| {
-            self.reserve(db, key.len().checked_add(bytes.len()).ok_or(ERROR)?)?;
-            db.execute("INSERT INTO evidence VALUES (?1,?2,?3) ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value", params![kind as i64, key, bytes]).map_err(|_| ERROR)?;
-            Ok(())
-        })
+        self.reserve(key.len().checked_add(bytes.len()).ok_or(ERROR)?)?;
+        self.db
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.execute(params![kind as i64, key, bytes]))
+            .map_err(|_| ERROR)?;
+        Ok(())
     }
 }
 
@@ -169,18 +229,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn unavailable_working_space_refuses_growth_and_poisons_the_index() {
-        let (index, root) = index();
+    /// Sets the page allowance to `extra` pages above those in use, as the
+    /// index would have set it.
+    fn allow(index: &Index, extra: u32) {
         index
             .with_db(|db| {
                 let pages: u32 = db
                     .pragma_query_value(None, "page_count", |r| r.get(0))
                     .map_err(|_| ERROR)?;
-                db.pragma_update(None, "max_page_count", pages)
-                    .map_err(|_| ERROR)
+                db.pragma_update(None, "max_page_count", pages + extra)
+                    .map_err(|_| ERROR)?;
+                index.cap.store(pages + extra, Ordering::Relaxed);
+                Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn unavailable_working_space_refuses_growth_and_poisons_the_index() {
+        let (index, root) = index();
+        allow(&index, 0);
         std::fs::remove_dir(&index.scratch).unwrap();
         assert_eq!(index.put(Evidence::Preparation, "new", &()), Err(ERROR));
         assert_eq!(index.get::<()>(Evidence::Preparation, "new"), Err(ERROR));
@@ -190,21 +258,60 @@ mod tests {
     #[test]
     fn large_metadata_grows_the_page_allowance_before_insertion() {
         let (index, root) = index();
-        index
-            .with_db(|db| {
-                let pages: u32 = db
-                    .pragma_query_value(None, "page_count", |r| r.get(0))
-                    .map_err(|_| ERROR)?;
-                db.pragma_update(None, "max_page_count", pages + 20)
-                    .map_err(|_| ERROR)
-            })
-            .unwrap();
+        allow(&index, 20);
         let value = "x".repeat(128 * 1024);
         index.put(Evidence::Preparation, "large", &value).unwrap();
         assert_eq!(
             index.get::<String>(Evidence::Preparation, "large").unwrap(),
             Some(value)
         );
+        // The allowance the index keeps is the one SQLite enforces.
+        let cap: u32 = index
+            .with_db(|db| {
+                db.pragma_query_value(None, "max_page_count", |r| r.get(0))
+                    .map_err(|_| ERROR)
+            })
+            .unwrap();
+        assert_eq!(cap, index.cap.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_transaction_commits_every_write_and_a_scan_reads_them_in_key_order() {
+        let (index, root) = index();
+        let keys = ["é", "b", "B", "a", "a0"];
+        index
+            .with_transaction(|open| {
+                for (n, key) in keys.iter().enumerate() {
+                    open.replace(Evidence::PendingRevision, key, &n)?;
+                }
+                open.put(Evidence::Preparation, "other kind", &9)
+            })
+            .unwrap();
+        let mut sorted: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+        sorted.sort();
+        let scanned: Vec<(String, usize)> = index.scan(Evidence::PendingRevision).unwrap();
+        assert_eq!(
+            scanned.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+            sorted
+        );
+        assert_eq!(scanned[0], ("B".into(), 2));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failure_inside_a_transaction_discards_the_index() {
+        let (index, root) = index();
+        index.put(Evidence::Preparation, "known", &()).unwrap();
+        assert_eq!(
+            index.with_transaction(|open| {
+                open.put(Evidence::Preparation, "new", &())?;
+                Err::<(), _>(ERROR)
+            }),
+            Err(ERROR)
+        );
+        assert!(!index.is_valid());
+        assert_eq!(index.get::<()>(Evidence::Preparation, "known"), Err(ERROR));
         let _ = std::fs::remove_dir_all(root);
     }
 

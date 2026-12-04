@@ -2948,11 +2948,12 @@ async fn incremental_caught_revision_failure_fails_the_read_on_storage() {
             let faults = Arc::new(AtomicUsize::new(0));
             let hook_faults = faults.clone();
             // Arm only when the provider calls the revision view, after admission
-            // and recovery reads. The pending content envelope is part of that view.
+            // and recovery reads. The view reads the published rows, and a pending
+            // content envelope that the kind's scan did not keep.
             let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
                 if !after
                     && request.starts_with("GET ")
-                    && request.contains("/envelopes/")
+                    && (request.contains("/envelopes/") || request.contains("/data/"))
                     && marker_hook.exists()
                 {
                     hook_faults.fetch_add(1, Ordering::SeqCst);
