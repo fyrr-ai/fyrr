@@ -11,12 +11,19 @@ from dataclasses import replace
 from typing import Any
 
 from .._http import MAX_ENTRIES
-from ..arrow import Delete, Metadata, Section, Upsert
+from ..arrow import (
+    Delete,
+    Metadata,
+    Section,
+    Upsert,
+    batch_bytes,
+    batch_weight,
+    document_changes,
+)
 from ..connector import (
     Connector,
     ContainerGrant,
     ContentBatch,
-    ContentBatcher,
     DocumentPermission,
     ListingBatch,
     PermissionBatch,
@@ -32,7 +39,6 @@ from .feeds import (
     ConversationRef,
     Cursor,
     FeedKind,
-    Hint,
     RepoCursor,
     Repository,
     comment_hints,
@@ -85,18 +91,11 @@ class GitHub(Connector[Settings, Scope]):
                 if not any(root.startswith(prefix) for root in self.known):
                     raise ValueError("github_repository_not_installed")
 
-    def _parent(self, repo: Repository, ref: ConversationRef | Hint) -> dict[str, Any]:
+    def _parent(self, repo: Repository, ref: ConversationRef) -> dict[str, Any]:
         endpoint = "pulls" if ref.kind == FeedKind.PR else "issues"
         parent = self.client.get(repo.path + f"/{endpoint}/{ref.number}")
         repo.verify(self.client)
-        self._bind(repo, ref, parent)
-        return parent
-
-    def _bind(self, repo: Repository, ref: ConversationRef | Hint, parent: dict[str, Any]):
-        """The read conversation is the one named, in the repository read."""
-        if (ref.id is not None and object_id(parent) != ref.id) or parent.get(
-            "number"
-        ) != ref.number:
+        if object_id(parent) != ref.id or parent.get("number") != ref.number:
             raise ValueError("github_object_identity_changed")
         # GitHub list payloads are hints. The fetched resource's repository
         # binding is mandatory before any body is ingested.
@@ -107,6 +106,7 @@ class GitHub(Connector[Settings, Scope]):
                 raise ValueError("github_object_parent_changed")
         elif parent.get("repository_url") != self.client.origin + repo.path:
             raise ValueError("github_object_parent_changed")
+        return parent
 
     def _part(self, repo: Repository, ref: ConversationRef, entry: dict[str, Any], kind: str):
         object_id(entry)
@@ -138,20 +138,16 @@ class GitHub(Connector[Settings, Scope]):
     ) -> render.Rendered:
         previous = None
         for _ in range(3):
-            current, paged = self._conversation_once(repo, ref, before)
-            # A list on one page is one response; a list over several pages
-            # can shift between them, so two reads must agree.
-            if not paged or (previous is not None and current.revision == previous.revision):
+            current = self._conversation_once(repo, ref, before)
+            if previous is not None and current.revision == previous.revision:
                 return current
             previous = current
         raise ValueError("github_children_changed_during_read")
 
     def _conversation_once(
         self, repo: Repository, ref: ConversationRef, before: dict[str, Any]
-    ) -> tuple[render.Rendered, bool]:
-        """The conversation, and whether a child list took more than one page."""
+    ) -> render.Rendered:
         parts: list[dict[str, Any]] = []
-        pages = 0
         text_bytes = len(render.opening(before, self.context.limits.document_max_bytes).encode())
         metadata_bytes = 0
 
@@ -169,18 +165,16 @@ class GitHub(Connector[Settings, Scope]):
                 raise render.InvalidDocument
             parts.append(part)
 
-        for page, entries in enumerate(
-            self.client.pages(repo.path + f"/issues/{ref.number}/comments", repository=repo.id)
+        for entries in self.client.pages(
+            repo.path + f"/issues/{ref.number}/comments", repository=repo.id
         ):
-            pages = max(pages, page + 1)
             for entry in entries:
                 keep(self._part(repo, ref, entry, "comment"))
         if ref.kind == FeedKind.PR:
             submitted: set[int] = set()
-            for page, entries in enumerate(
-                self.client.pages(repo.path + f"/pulls/{ref.number}/reviews", repository=repo.id)
+            for entries in self.client.pages(
+                repo.path + f"/pulls/{ref.number}/reviews", repository=repo.id
             ):
-                pages = max(pages, page + 1)
                 for entry in entries:
                     review_id = object_id(entry)
                     if entry.get("state") == "PENDING":
@@ -198,10 +192,9 @@ class GitHub(Connector[Settings, Scope]):
                         raise ValueError("github_review_invalid")
                     submitted.add(review_id)
                     keep(self._part(repo, ref, entry, "review"))
-            for page, entries in enumerate(
-                self.client.pages(repo.path + f"/pulls/{ref.number}/comments", repository=repo.id)
+            for entries in self.client.pages(
+                repo.path + f"/pulls/{ref.number}/comments", repository=repo.id
             ):
-                pages = max(pages, page + 1)
                 for entry in entries:
                     object_id(entry)
                     comment_review_id = entry.get("pull_request_review_id")
@@ -220,10 +213,7 @@ class GitHub(Connector[Settings, Scope]):
         after = self._parent(repo, ref)
         if before != after:
             raise ValueError("github_object_changed_during_read")
-        rendered = render.conversation(
-            repo, ref, after, parts, self.context.limits.document_max_bytes
-        )
-        return rendered, pages > 1
+        return render.conversation(repo, ref, after, parts, self.context.limits.document_max_bytes)
 
     def _upsert(self, root: str, rendered: render.Rendered) -> Upsert:
         return Upsert(
@@ -246,29 +236,17 @@ class GitHub(Connector[Settings, Scope]):
             readers=self.context.readers if self.context.permissions == "fixed" else (),
         )
 
-    def _read(self, repo: Repository, hint: Hint, gone: bool = True) -> Upsert | Delete | None:
-        """Read the conversation `hint` names. `gone`: a 404 means it is gone,
-        as for an issue the listing names and a refresh; otherwise a 404 fails
-        the run, as the read a comment or the listing of a pull request made
-        before a run read each conversation once. A failed repository check
-        fails the run."""
-        endpoint = "pulls" if hint.kind == FeedKind.PR else "issues"
+    def _read(self, repo: Repository, ref: ConversationRef) -> Upsert | Delete | None:
         try:
-            before = self.client.get(repo.path + f"/{endpoint}/{hint.number}")
+            before = self._parent(repo, ref)
         except ApiError as error:
-            if (error.status != 404 and not error.moved) or not gone:
+            if error.status != 404 and not error.moved:
                 raise
             if Repository.read(self.client, repo.id) != repo:
                 raise ValueError("github_repository_moved_during_read") from None
-            if hint.id is None:
-                return None
-            root = ConversationRef(repo.id, hint.kind, hint.id, hint.number).root
-            if self.known.get(root):
-                return Delete(root_id=root, source_revision="absent")
+            if self.known.get(ref.root):
+                return Delete(root_id=ref.root, source_revision="absent")
             return None
-        repo.verify(self.client)
-        self._bind(repo, hint, before)
-        ref = ConversationRef(repo.id, hint.kind, object_id(before), hint.number)
         try:
             rendered = self._conversation(repo, ref, before)
         except (render.InvalidDocument, ResponseLimit):
@@ -281,20 +259,17 @@ class GitHub(Connector[Settings, Scope]):
         self._missing_roots(state.observed)
         state.repos = {key: value for key, value in state.repos.items() if key in self.installed}
         durable = cursor or Cursor(state.fingerprint).encode()
+        pending: dict[str, Upsert | Delete] = {}
         limits = self.context.limits
-        batcher = ContentBatcher(limits)
-        # The repositories of the changes pending in `batcher`.
-        pending: set[int] = set()
+
+        # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
+        weights: dict[str, int] = {}
 
         def flush(frontier: str) -> ContentBatch:
-            # Each repository is checked right before its changes are handed
-            # over: one that moved, or changed name or visibility, fails the run.
-            # In the order they were read, so the last one read is checked last.
-            for item in self.scope.repositories:
-                if item.id in pending:
-                    self.repos[item.id].verify(self.client)
+            batch = ContentBatch(changes=document_changes(pending.values()), cursor=frontier)
             pending.clear()
-            return ContentBatch(changes=batcher.take()[1], cursor=frontier)
+            weights.clear()
+            return batch
 
         def hand(change: Upsert | Delete | None):
             if change is None:
@@ -302,33 +277,34 @@ class GitHub(Connector[Settings, Scope]):
             known = self.known.get(change.root_id)
             if isinstance(change, Upsert) and change.source_revision == known:
                 return
-            try:
-                encoded = ContentBatcher.encode(change)
-                rejected = isinstance(change, Upsert) and batcher.oversized(encoded)
-            except ContractViolation:
-                if not isinstance(change, Upsert):
-                    raise
-                rejected = True
-            if rejected and isinstance(change, Upsert):
+            if isinstance(change, Upsert):
                 # A document the contract rejects, or that is too large, is
                 # replaced by the quarantine marker and keeps its revision.
-                encoded = ContentBatcher.encode(
-                    replace(
+                try:
+                    rejected = document_changes([change]).get_total_buffer_size() > limits.max_bytes
+                except ContractViolation:
+                    rejected = True
+                if rejected:
+                    change = replace(
                         change,
                         sections=QUARANTINE,
                         metadata=Metadata(
                             source_uri="https://github.com", source_type="github-document"
                         ),
                     )
-                )
-            if batcher.oversized(encoded):
+            encoded = document_changes([change])
+            if encoded.get_total_buffer_size() > limits.max_bytes:
                 raise ValueError("github_batch_limit")
-            # A full batch is handed over when the next change arrives, so a
-            # failed read keeps the changes before it pending, as it did.
-            if not batcher.fits(encoded):
+            weight = batch_weight(encoded)
+            candidate = {**pending, change.root_id: change}
+            bound = sum(weights.values()) - weights.get(change.root_id, 0) + weight
+            if pending and (
+                len(candidate) > limits.max_rows
+                or batch_bytes(candidate.values(), bound, limits.max_bytes) > limits.max_bytes
+            ):
                 yield flush(durable)
-            batcher.add(encoded)
-            pending.add(int(change.root_id.split(":")[2]))
+            pending[change.root_id] = change
+            weights[change.root_id] = weight
             if isinstance(change, Upsert):
                 self.known[change.root_id] = change.source_revision
             else:
@@ -342,32 +318,17 @@ class GitHub(Connector[Settings, Scope]):
             repo = self.repos[item.id]
             previous = state.repos.get(item.id, RepoCursor())
             frontier = self.client.server_time.isoformat()
-            listed = list(conversations(self.client, repo, item, previous.since))
-            if len(listed) > MAX_ENTRIES:
+            refs = list(conversations(self.client, repo, item, previous.since))
+            if len(refs) > MAX_ENTRIES:
                 raise ValueError("github_conversation_limit")
-            numbers = {
-                ref.number: Hint(ref.kind, ref.number, ref.id)
-                for root in self.known
-                if (ref := ConversationRef.decode(root)) is not None and ref.repo_id == item.id
-            }
-            # Each conversation the feeds name is read once, after both are
-            # paged, where its last mention would have read it: a change after
-            # `frontier` is named again by the next run. A 404 means what it
-            # meant at that mention: gone for an issue the listing names, or
-            # one a comment named whose parent was read; a failure otherwise.
-            hints: dict[int, Hint] = {}
-            gone: dict[int, bool] = {}
-            mentions: list[tuple[Hint, bool]] = []
-            for hint in listed:
-                mentions.append((hint, hint.kind == FeedKind.ISSUE))
-                hints.setdefault(hint.number, hint)
-            mentions += comment_hints(self.client, repo, item, previous.since, {**numbers, **hints})
-            hints = {}
-            for hint, read in mentions:
-                hints[hint.number] = hints.pop(hint.number, hint)
-                gone[hint.number] = read
-            for number, hint in hints.items():
-                yield from hand(self._read(repo, hint, gone[number]))
+            # A conversation the feeds name several times is read once, where
+            # its last mention would have read it: the feeds are paged first.
+            # An earlier read's change would only be replaced by the later one.
+            named = [*refs, *comment_hints(self.client, repo, item, previous.since)]
+            last = {ref: index for index, ref in enumerate(named)}
+            for index, ref in enumerate(named):
+                if last[ref] == index:
+                    yield from hand(self._read(repo, ref))
             refresh = sorted(
                 (
                     ref
@@ -390,10 +351,8 @@ class GitHub(Connector[Settings, Scope]):
             remaining = [ref for ref in refresh if (ref.id, int(ref.kind == FeedKind.PR)) > rotate]
             # Fill the budget across the wrap: a short tail must not add a poll.
             candidates = (remaining + refresh[: max(0, budget - len(remaining))])[:budget]
-            # A scheduled refresh is read even when a feed named it earlier in
-            # the run: it is the run's latest read of that conversation.
             for ref in candidates:
-                yield from hand(self._read(repo, Hint(ref.kind, ref.number, ref.id)))
+                yield from hand(self._read(repo, ref))
             completed = budget >= len(remaining)
             next_rotate = (
                 (candidates[-1].id, int(candidates[-1].kind == FeedKind.PR))
@@ -471,20 +430,10 @@ class GitHub(Connector[Settings, Scope]):
                 else (previous.rotation_start if previous.rotation_start is not None else now),
             )
             state.observed.add(item.id)
-            # Batches after this one start past the repository just read.
-            durable = state.encode()
         yield flush(state.encode())
 
     def _ids(self, repo: Repository, item: RepositoryScope):
-        for hint in conversations(self.client, repo, item, None):
-            # The listing feeds `permissions`, whose reads stay as they were:
-            # a pull request's ID is read, and its repository checked, before
-            # the canonical read.
-            ref_id = hint.id
-            if ref_id is None:
-                ref_id = object_id(self.client.get(repo.path + f"/pulls/{hint.number}"))
-                repo.verify(self.client)
-            ref = ConversationRef(repo.id, hint.kind, ref_id, hint.number)
+        for ref in conversations(self.client, repo, item, None):
             # Canonical binding is checked even when no body is needed.
             try:
                 self._parent(repo, ref)
