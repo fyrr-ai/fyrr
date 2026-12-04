@@ -83,22 +83,27 @@ pub async fn build(
     }
     let directory =
         read_directory(config, store.as_ref(), &root, &inputs, &configured.hashing).await?;
+    // The keys of the directory's active users, read by every step below.
+    let active: BTreeSet<&str> = directory
+        .iter()
+        .flat_map(|snapshot| &snapshot.users)
+        .filter(|u| u.active)
+        .map(|u| u.key.as_str())
+        .collect();
+    let sourced = inputs.iter().any(|input| {
+        input.kind != IdentityInputKind::Directory && !input.id.starts_with("permissions:")
+    });
     let resolver = directory
         .as_ref()
-        .map(crate::directory::DirectoryResolver::new);
+        .filter(|_| sourced)
+        .map(|snapshot| crate::directory::DirectoryResolver::new(snapshot, &active));
     let mut grants: UserTokens = BTreeMap::new();
     let mut memberships = BTreeMap::new();
     if let Some(snapshot) = &directory {
-        let active: BTreeSet<_> = snapshot
-            .users
-            .iter()
-            .filter(|u| u.active)
-            .map(|u| u.key.clone())
-            .collect();
         let groups = snapshot
             .groups
             .iter()
-            .map(|g| (g.token.clone(), g.members.clone()))
+            .map(|g| (g.token.as_str(), g.members.as_slice()))
             .collect();
         memberships = crate::directory::expand(&groups, &active)?;
         for user in snapshot.users.iter().filter(|u| u.active) {
@@ -106,7 +111,7 @@ pub async fn build(
             tokens.insert(user.token.clone());
             tokens.extend(memberships.get(&user.key).into_iter().flatten().cloned());
         }
-        configured.subjects = crate::directory::bindings(snapshot);
+        configured.subjects = crate::directory::bindings(snapshot, &active);
     }
     if let Some(subject) = config.identity.stdio_user.as_deref() {
         let key = hash_principal(config, "key", subject)?;
@@ -138,8 +143,8 @@ pub async fn build(
         .await?;
     }
     container_grants(config, store.as_ref(), &root, &inputs, &mut grants).await?;
-    let tokens: BTreeSet<_> = grants.values().flat_map(|v| v.iter().cloned()).collect();
-    configured.tokens = tokens.into_iter().collect();
+    let tokens: BTreeSet<&String> = grants.values().flatten().collect();
+    configured.tokens = tokens.into_iter().cloned().collect();
     configured.principals =
         grants
             .into_iter()
@@ -425,7 +430,7 @@ async fn source_grants(
     store: &dyn ObjectStore,
     root: &Path,
     input: &IdentityInput,
-    resolver: Option<&crate::directory::DirectoryResolver>,
+    resolver: Option<&crate::directory::DirectoryResolver<'_>>,
     grants: &mut UserTokens,
     memberships: &mut UserTokens,
 ) -> Result<()> {
@@ -500,11 +505,16 @@ async fn source_grants(
                 &format!("usr:{id}"),
             )?);
     }
-    let groups = groups
+    let groups: BTreeMap<String, Vec<String>> = groups
         .into_iter()
         .map(|(id, members)| (format!("grp:{id}"), members))
         .collect();
-    let user_ids = users.keys().map(|id| format!("usr:{id}")).collect();
+    let groups = groups
+        .iter()
+        .map(|(id, members)| (id.as_str(), members.as_slice()))
+        .collect();
+    let user_ids: BTreeSet<String> = users.keys().map(|id| format!("usr:{id}")).collect();
+    let user_ids = user_ids.iter().map(String::as_str).collect();
     for (member, groups) in crate::directory::expand(&groups, &user_ids)? {
         let key = &users[member
             .strip_prefix("usr:")
@@ -525,10 +535,20 @@ async fn container_grants(
     inputs: &[IdentityInput],
     grants: &mut UserTokens,
 ) -> Result<()> {
+    // The principals that hold each token, kept current as grants add
+    // container tokens: a principal gets a container's token when it holds one
+    // of its readers, as a set comparison with every principal found.
+    let mut holders = inputs
+        .iter()
+        .any(|input| input.id.starts_with("permissions:"))
+        .then(|| Holders::new(grants));
     for input in inputs {
-        if !input.id.starts_with("permissions:") {
+        let Some(holders) = holders
+            .as_mut()
+            .filter(|_| input.id.starts_with("permissions:"))
+        else {
             continue;
-        }
+        };
         let snapshot: PreparedEnvelope = fyrr_reader::storage::read_contract(
             store,
             &object_store::path::Path::from(format!("{root}/{}", input.object)),
@@ -542,17 +562,50 @@ async fn container_grants(
             return Err(WriterError::PermissionSnapshotInvalid);
         };
         for grant in payload.container_grants {
-            let allowed = grant.readers.iter().cloned().collect::<BTreeSet<_>>();
             let token =
                 crate::apply::container_token(config, &snapshot.source_id, &grant.container_id)?;
-            for user in grants.values_mut() {
-                if !user.is_disjoint(&allowed) {
-                    user.insert(token.clone());
-                }
-            }
+            holders.grant(&grant.readers, token);
         }
     }
     Ok(())
+}
+
+/// The principals of a build and, for each token, those that hold it.
+struct Holders<'a> {
+    principals: Vec<&'a mut BTreeSet<String>>,
+    by_token: std::collections::HashMap<String, Vec<usize>>,
+}
+
+impl<'a> Holders<'a> {
+    fn new(grants: &'a mut UserTokens) -> Self {
+        let principals: Vec<_> = grants.values_mut().collect();
+        let mut by_token: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (n, tokens) in principals.iter().enumerate() {
+            for token in tokens.iter() {
+                by_token.entry(token.clone()).or_default().push(n);
+            }
+        }
+        Self {
+            principals,
+            by_token,
+        }
+    }
+
+    /// `token` to every principal that holds one of `readers`.
+    fn grant(&mut self, readers: &[String], token: String) {
+        let holders: BTreeSet<usize> = readers
+            .iter()
+            .filter_map(|reader| self.by_token.get(reader))
+            .flatten()
+            .copied()
+            .collect();
+        for &n in &holders {
+            self.principals[n].insert(token.clone());
+        }
+        // A later grant naming this container token finds its new holders.
+        self.by_token.entry(token).or_default().extend(holders);
+    }
 }
 
 /// Whether the snapshot held in `parts` equals, as a set, the principal snapshot
@@ -674,6 +727,61 @@ pub(crate) async fn published_container_grants(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The set comparison with every principal that container grants made
+    /// before the index: the reference for `Holders`.
+    fn compared(grants: &mut UserTokens, containers: &[(Vec<String>, String)]) {
+        for (readers, token) in containers {
+            let allowed = readers.iter().cloned().collect::<BTreeSet<_>>();
+            for user in grants.values_mut() {
+                if !user.is_disjoint(&allowed) {
+                    user.insert(token.clone());
+                }
+            }
+        }
+    }
+
+    /// Random principals and container grants, with repeated containers and
+    /// container tokens among the readers of later grants: the index grants
+    /// what comparing every principal granted.
+    #[test]
+    fn container_grants_through_the_index_equal_a_comparison_with_every_principal() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n.max(1) as u64) as usize
+        };
+        let token = |n: usize| format!("tok:{n:064x}");
+        for _ in 0..500 {
+            let pool = 1 + next(30);
+            let mut grants: UserTokens = (0..next(20))
+                .map(|p| {
+                    (
+                        format!("key:{p}"),
+                        (0..next(6)).map(|_| token(next(pool))).collect(),
+                    )
+                })
+                .collect();
+            let containers: Vec<_> = (0..next(15))
+                .map(|_| {
+                    // A container token may be one a principal already holds,
+                    // or the reader of a later grant.
+                    let container = token(pool + next(8));
+                    let readers = (0..next(5)).map(|_| token(next(pool + 8))).collect();
+                    (readers, container)
+                })
+                .collect();
+            let mut expected = grants.clone();
+            compared(&mut expected, &containers);
+            let mut holders = Holders::new(&mut grants);
+            for (readers, container) in &containers {
+                holders.grant(readers, container.clone());
+            }
+            assert_eq!(grants, expected);
+        }
+    }
 
     /// Container grants are stored as an envelope that replaces the one before it:
     /// neither of a newer minor loses the fields this build does not know.
