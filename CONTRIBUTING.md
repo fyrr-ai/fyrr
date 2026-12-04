@@ -142,9 +142,9 @@ Keycloak and long maintenance/history campaigns. Cases excluded by the tier
 are `n/e` in `case-plan.json` and row results; wholly excluded rows are `n/e`
 in `summary.txt`. A mixed row counts only its selected cases as passed.
 
-PRs and pushes to main run `--quick`. On a PR, the quick job also selects
-the full-tier rows the whole diff of the PR names, and the `rows` job of
-`.github/workflows/ci.yml` runs them after it. `scripts/ci-rows-for-paths` maps reader
+PRs and pushes to main run `--quick`. On a PR, the `select` job of
+`.github/workflows/ci.yml` names in seconds the full-tier rows the whole diff
+of the PR selects, and the `rows` job runs them beside the quick job. `scripts/ci-rows-for-paths` maps reader
 sources to `local: retrieval-publication` and `local: tools`, the reader's
 authentication, HTTP and serving code also to `local: identity`, writer
 maintenance to `local: maintenance` and writer apply/listing code to
@@ -152,8 +152,8 @@ maintenance to `local: maintenance` and writer apply/listing code to
 those rows select that row, and the shared harness
 `crates/fyrr/tests/dense_path.rs` selects every row that runs cases from it.
 A path the map does not name selects nothing, and a PR that selects no row
-starts no `rows` job. A newer revision of the PR cancels it with the quick
-job. The job's wall time is a notice on the PR's checks. When a selected set
+starts no `rows` job. A newer revision of the PR cancels it with the other
+jobs. The job's wall time is a notice on the PR's checks. When a selected set
 takes longer than the quick tier, narrow the map.
 
 Changes confined to `examples/quickstart/` run the local quickstart row when
