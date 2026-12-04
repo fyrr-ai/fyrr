@@ -1361,6 +1361,30 @@ mod fences_tests {
         assert!(!format!("{key:?}").contains("value-of-"));
     }
 
+    /// Only a members snapshot or container grants change the inputs of the
+    /// identity; a build is skipped for any other envelope.
+    #[test]
+    fn only_members_and_container_grants_change_the_identity_inputs() {
+        let mut grants = envelope("permissions");
+        let EnvelopePayload::Permissions(payload) = &mut grants.payload else {
+            panic!("a permissions envelope");
+        };
+        let granted = !payload.container_grants.is_empty();
+        let mut bare = grants.clone();
+        if let EnvelopePayload::Permissions(payload) = &mut bare.payload {
+            payload.container_grants.clear();
+        }
+        assert!(keeps_inputs(&[]));
+        assert!(keeps_inputs(&[
+            envelope("content"),
+            envelope("reconcile"),
+            bare.clone()
+        ]));
+        assert!(!keeps_inputs(&[envelope("content"), envelope("members")]));
+        assert!(granted, "the fixture has container grants");
+        assert!(!keeps_inputs(&[bare, grants]));
+    }
+
     fn envelope(kind: &str) -> PreparedEnvelope {
         let path = crate::repo().join(format!("fixtures/contracts/prepared-envelope/{kind}.json"));
         let mut envelope: PreparedEnvelope =

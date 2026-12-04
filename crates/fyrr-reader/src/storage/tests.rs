@@ -916,3 +916,137 @@ fn a_root_that_is_no_utf8_has_a_location() {
     let at = |uri| location_in(&located(uri, None), &none, Vec::new()).unwrap();
     assert_ne!(at("file:///srv/%FF"), at("file:///srv/%FE"));
 }
+
+/// The proxy variables the store's HTTP client reads are among its inputs,
+/// beside the `AWS_` ones; others are not.
+#[test]
+fn the_proxy_variables_are_inputs_of_the_store_client() {
+    let vars = [
+        "PATH",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "AWS_REGION",
+        "HOME",
+    ]
+    .map(|name| (name.into(), "value".into()));
+    let kept: Vec<String> = client_variables(vars.into_iter())
+        .into_iter()
+        .map(|(name, _)| name.into_string().unwrap())
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "ALL_PROXY",
+            "AWS_REGION",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "all_proxy",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+        ]
+    );
+    // A proxy variable is not given to the S3 builder, which reads `AWS_` ones.
+    let inputs = StoreInputs {
+        bucket: "bucket".into(),
+        options: Default::default(),
+        env: vec![("HTTPS_PROXY".into(), "http://proxy.example:3128".into())],
+    };
+    assert!(s3_builder(&inputs).is_ok());
+}
+
+/// The key of an S3 store is the digest of its inputs: each field of
+/// `StoreInputs` changes it, and the location follows it.
+#[test]
+fn the_location_is_bound_to_the_store_inputs() {
+    let inputs = StoreInputs {
+        bucket: "bucket".into(),
+        options: [("aws_region".to_owned(), "eu-central-1".to_owned())].into(),
+        env: vec![("AWS_PROFILE".into(), "one".into())],
+    };
+    let base = inputs.digest();
+    let mut bucket = inputs.clone();
+    bucket.bucket = "other".into();
+    let mut options = inputs.clone();
+    options.options.insert("allow_http".into(), "true".into());
+    let mut env = inputs.clone();
+    env.env
+        .push(("HTTPS_PROXY".into(), "http://proxy.example".into()));
+    for changed in [bucket, options, env] {
+        assert_ne!(base, changed.digest());
+    }
+    // The location of a configuration is that of its store inputs.
+    let config = located("s3://bucket/prefix", None);
+    let none = |_: &str| None;
+    let at = |aws: Vec<(std::ffi::OsString, std::ffi::OsString)>| {
+        (
+            location_in(&config, &none, aws.clone()).unwrap(),
+            s3_inputs(&config, &none, aws).unwrap().digest(),
+        )
+    };
+    let (one, one_inputs) = at(Vec::new());
+    let (two, two_inputs) = at(vec![("HTTPS_PROXY".into(), "http://proxy.example".into())]);
+    assert_ne!(one_inputs, two_inputs);
+    assert_ne!(one, two);
+}
+
+/// Two namespaces of one store are two locations.
+#[test]
+fn the_namespace_is_part_of_the_location() {
+    let none = |_: &str| None;
+    let named = |name: &str| {
+        let mut config = located("s3://bucket/prefix", None);
+        config.namespace.name = name.into();
+        location_in(&config, &none, Vec::new()).unwrap()
+    };
+    assert_ne!(named("one"), named("two"));
+}
+
+/// What is held is bounded: two generations of a kind of a namespace, one too
+/// large is not held, and the total within its count and bytes.
+#[test]
+fn held_artifacts_are_bounded() {
+    let entry = |root: &str, object: &str| ArtifactKey {
+        kind: std::any::TypeId::of::<u8>(),
+        location: "location".into(),
+        root: root.into(),
+        incarnation: "i".into(),
+        object: object.into(),
+        digest: "d".into(),
+    };
+    let value = || Arc::new(0u8) as Arc<dyn std::any::Any + Send + Sync>;
+    let mut held = Vec::new();
+    for object in ["one", "two", "three"] {
+        hold_in(&mut held, entry("ns", object), 1, value());
+    }
+    let objects: Vec<_> = held.iter().map(|(key, ..)| key.object.as_str()).collect();
+    assert_eq!(objects, ["two", "three"]);
+    hold_in(
+        &mut held,
+        entry("large", "x"),
+        ARTIFACT_BYTES_KEPT + 1,
+        value(),
+    );
+    assert_eq!(held.len(), 2);
+    for at in 0..ARTIFACTS_MAX + 10 {
+        hold_in(&mut held, entry(&format!("ns-{at}"), "x"), 1, value());
+    }
+    assert_eq!(held.len(), ARTIFACTS_MAX);
+    for at in 0..4 {
+        hold_in(
+            &mut held,
+            entry(&format!("big-{at}"), "x"),
+            ARTIFACT_BYTES_KEPT,
+            value(),
+        );
+    }
+    let bytes: u64 = held.iter().map(|(_, size, _)| size).sum();
+    assert!(bytes <= ARTIFACT_BYTES_MAX, "{bytes}");
+}

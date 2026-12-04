@@ -267,10 +267,8 @@ struct Store {
     scope: Path,
 }
 impl std::fmt::Display for Store {
-    /// As the store it observes names itself: what is held of a store is keyed
-    /// by its name.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.inner, f)
+        f.write_str("diagnostic object store")
     }
 }
 impl Store {

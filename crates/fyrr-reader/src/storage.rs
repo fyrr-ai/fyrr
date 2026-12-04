@@ -557,17 +557,41 @@ type BuiltStore = Arc<(
     object_store::client::HttpClient,
 )>;
 
-/// The `AWS_` variables of the process, which an S3 store reads.
-fn aws_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    let mut env: Vec<_> = std::env::vars_os()
-        .filter(|(key, _)| key.to_str().is_some_and(|key| key.starts_with("AWS_")))
+/// The proxy variables the HTTP client of an S3 store reads when it is built,
+/// unless `AWS_PROXY_URL` is set.
+const PROXY_VARIABLES: [&str; 8] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// The variables of `vars` that an S3 store client reads, sorted: the `AWS_`
+/// ones its builder reads and the proxy ones its HTTP client reads.
+fn client_variables(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env: Vec<_> = vars
+        .filter(|(key, _)| {
+            key.to_str()
+                .is_some_and(|key| key.starts_with("AWS_") || PROXY_VARIABLES.contains(&key))
+        })
         .collect();
     env.sort();
     env
 }
 
+/// [`client_variables`] of the process.
+fn client_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    client_variables(std::env::vars_os())
+}
+
 /// What the S3 store of `config` is built from, its secrets resolved from `env`
-/// and `aws` the `AWS_` variables it reads.
+/// and `aws` the variables of [`client_variables`].
 fn s3_inputs(
     config: &Config,
     env: &dyn fyrr_core::config::Environment,
@@ -595,6 +619,7 @@ fn s3_builder(inputs: &StoreInputs) -> Result<AmazonS3Builder, StorageError> {
     let mut builder = AmazonS3Builder::new();
     for (key, value) in &inputs.env {
         if let (Some(key), Some(value)) = (key.to_str(), value.to_str())
+            && key.starts_with("AWS_")
             && let Ok(key) = key.to_ascii_lowercase().parse()
         {
             builder = builder.with_config(key, value);
@@ -618,7 +643,7 @@ fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
     let root = Path::from(prefix)
         .join("namespaces")
         .join(config.namespace.name.as_str());
-    let inputs = s3_inputs(config, &ProcessEnvironment, aws_environment())?;
+    let inputs = s3_inputs(config, &ProcessEnvironment, client_environment())?;
     let hold = HOLDING.get().is_some_and(|holding| {
         tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
     });
@@ -649,12 +674,47 @@ fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
 }
 
 /// Everything an S3 store is built from: the bucket, the resolved options with
-/// their secrets, and the `AWS_` environment. A changed secret is another store.
-#[derive(PartialEq)]
+/// their secrets, and the variables of [`client_variables`]. A changed secret
+/// is another store.
+#[derive(Clone, PartialEq)]
 struct StoreInputs {
     bucket: String,
     options: std::collections::BTreeMap<String, String>,
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl StoreInputs {
+    /// A digest of every input, each with its length, in a fixed order: any
+    /// difference is another digest, and no input is kept.
+    fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let Self {
+            bucket,
+            options,
+            env,
+        } = self;
+        let mut hash = Sha256::new();
+        hash_field(&mut hash, bucket.as_bytes());
+        hash_field(&mut hash, &(options.len() as u64).to_le_bytes());
+        for (key, value) in options {
+            hash_field(&mut hash, key.as_bytes());
+            hash_field(&mut hash, value.as_bytes());
+        }
+        hash_field(&mut hash, &(env.len() as u64).to_le_bytes());
+        for (key, value) in env {
+            hash_field(&mut hash, key.as_encoded_bytes());
+            hash_field(&mut hash, value.as_encoded_bytes());
+        }
+        format!("sha256:{}", hex::encode(hash.finalize()))
+    }
+}
+
+/// Feeds `bytes` to `hash` after their length, so that no two sequences of
+/// fields give the same input.
+fn hash_field(hash: &mut sha2::Sha256, bytes: &[u8]) {
+    use sha2::Digest;
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
 }
 
 /// The S3 stores this process built on the runtime of [`hold_stores`], least
@@ -1050,15 +1110,16 @@ pub(crate) async fn read_through(
 /// input its store client is built from, and the namespace. What a process
 /// keeps of a namespace is keyed by it, never by how a store names itself.
 pub fn namespace_location(config: &Config) -> Result<String, StorageError> {
-    location_in(config, &ProcessEnvironment, aws_environment())
+    location_in(config, &ProcessEnvironment, client_environment())
 }
 
-/// [`namespace_location`] with secrets from `env` and `aws` the `AWS_`
-/// variables: a digest of every input the store client of `config` is built
-/// from, and of the namespace. For S3 that is the URI, the bucket, every option
-/// fyrr sets from the configuration (client options among them) and every
-/// `AWS_` variable, name and value; for local storage the URI and the bytes of
-/// the root directory. Each input is fed in a fixed order with its length, so
+/// [`namespace_location`] with secrets from `env` and `aws` the variables of
+/// [`client_variables`]: a digest of every input the store client of `config`
+/// is built from, and of the namespace. For S3 that is the URI and
+/// [`StoreInputs::digest`] (the bucket, every option fyrr sets from the
+/// configuration, client options among them, and every variable the client
+/// reads, name and value); for local storage the URI and the bytes of the root
+/// directory. Each input is fed in a fixed order with its length, so
 /// any difference in any of them is another key, and none is kept.
 fn location_in(
     config: &Config,
@@ -1066,32 +1127,17 @@ fn location_in(
     aws: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<String, StorageError> {
     use sha2::{Digest, Sha256};
-    fn field(hash: &mut Sha256, bytes: &[u8]) {
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(bytes);
-    }
     let mut hash = Sha256::new();
-    field(&mut hash, config.namespace.name.as_bytes());
-    field(&mut hash, config.storage.uri.as_bytes());
+    hash_field(&mut hash, config.namespace.name.as_bytes());
+    hash_field(&mut hash, config.storage.uri.as_bytes());
     match config.storage.backend() {
         Some(StorageBackend::Local { root }) => {
-            field(&mut hash, b"local");
-            field(&mut hash, root.as_os_str().as_encoded_bytes());
+            hash_field(&mut hash, b"local");
+            hash_field(&mut hash, root.as_os_str().as_encoded_bytes());
         }
         Some(StorageBackend::S3 { .. }) => {
-            let inputs = s3_inputs(config, env, aws)?;
-            field(&mut hash, b"s3");
-            field(&mut hash, inputs.bucket.as_bytes());
-            field(&mut hash, &(inputs.options.len() as u64).to_le_bytes());
-            for (key, value) in &inputs.options {
-                field(&mut hash, key.as_bytes());
-                field(&mut hash, value.as_bytes());
-            }
-            field(&mut hash, &(inputs.env.len() as u64).to_le_bytes());
-            for (key, value) in &inputs.env {
-                field(&mut hash, key.as_encoded_bytes());
-                field(&mut hash, value.as_encoded_bytes());
-            }
+            hash_field(&mut hash, b"s3");
+            hash_field(&mut hash, s3_inputs(config, env, aws)?.digest().as_bytes());
         }
         None => return Err(StorageError::StorageConfigurationInvalid),
     }
@@ -1226,9 +1272,22 @@ fn hold_artifact(
     let mut held = ARTIFACTS
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
+    hold_in(&mut held, key, bytes, value);
+    Ok(())
+}
+
+/// Holds `value` in `held` within `ARTIFACT_GENERATIONS` of its kind and
+/// namespace, `ARTIFACTS_MAX` and `ARTIFACT_BYTES_MAX`, least recently used out
+/// first; one over `ARTIFACT_BYTES_KEPT` is not held.
+fn hold_in(
+    held: &mut Vec<HeldArtifact>,
+    key: ArtifactKey,
+    bytes: u64,
+    value: Arc<dyn std::any::Any + Send + Sync>,
+) {
     held.retain(|(of, ..)| *of != key);
     if bytes > ARTIFACT_BYTES_KEPT {
-        return Ok(());
+        return;
     }
     let same = |of: &ArtifactKey| {
         of.kind == key.kind && of.location == key.location && of.root == key.root
@@ -1247,7 +1306,6 @@ fn hold_artifact(
         held.remove(0);
     }
     held.push((key, bytes, value));
-    Ok(())
 }
 
 /// Parses a stored contract. One written by an earlier fyrr is refused with

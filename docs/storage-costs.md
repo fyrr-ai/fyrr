@@ -107,7 +107,7 @@ envelope listing.
 
 | Per worker, estimated from the code | Requests |
 | --- | --- |
-| Each kind not due | 2 `GET` outside the history: the head and the cursor; the policy once per worker (measured: 4 kinds, 10 `GET` with the manifest) |
+| Each kind not due | 3 `GET` outside the history: the cursor, and the head before and after it; the policy once per worker (measured: 4 kinds, 14 `GET` with the manifest) |
 | Each kind due, nothing changed | at least 3 `PUT` (lease take, cursor write, lease release), 1 `LIST`, about 9 `GET`; a members read and a listing (`reconcile`) make no `LIST`, read no retained envelope, and read the content cursor and the content that waits |
 | History, once per worker | 1 `GET` per publication of the namespace, plus the rejection records they carry |
 | Envelopes of the source that wait | also 1 `GET` each, once by the content and permissions kinds of a pass; none of another source |

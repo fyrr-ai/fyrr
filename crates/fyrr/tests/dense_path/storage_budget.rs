@@ -1561,20 +1561,9 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
 
 /// The idle window of a committer without workers.
 fn idle_committer(commit: &Path, root: &Path) -> (Vec<String>, usize, usize) {
-    idle_service(commit, root, false)
-}
-
-/// The idle window of a writer service, with the workers of its sources when
-/// `sources`.
-fn idle_service(commit: &Path, root: &Path, sources: bool) -> (Vec<String>, usize, usize) {
     let seen = Seen::default();
     let text = std::fs::read_to_string(commit).unwrap();
-    let text = if sources {
-        text.as_str()
-    } else {
-        text.split("[[sources]]").next().unwrap()
-    };
-    let text = text.replace(
+    let text = text.split("[[sources]]").next().unwrap().replace(
         "[writer.commit]\n",
         "[writer.serve]\nmaintenance=false\n[writer.commit]\ncoalescing_timer='1s'\n",
     );
@@ -1585,10 +1574,6 @@ fn idle_service(commit: &Path, root: &Path, sources: bool) -> (Vec<String>, usiz
             .arg("--config")
             .arg(&service)
             .args(["writer", "serve", "--jobs", "1"])
-            .env(
-                "VIRTUAL_ENV",
-                crate::common::repo().join("connectors/.venv"),
-            )
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
@@ -1779,7 +1764,7 @@ async fn an_idle_writer_service_with_a_directory_reads_no_identity_input() {
     let identity = super::identity::artifact(&commit).await.1;
     let inputs = identity.inputs.unwrap_or_default();
     assert!(inputs.len() >= 2, "{inputs:?}");
-    let (requests, ticks, published) = idle_service(&commit, &root, false);
+    let (requests, ticks, published) = idle_committer(&commit, &root);
     let kinds = by_kind(&requests);
     let read: Vec<_> = IDLE_IDENTITY_READS
         .iter()
