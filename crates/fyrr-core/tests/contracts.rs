@@ -999,6 +999,22 @@ fn a_repeated_key_is_refused() {
     );
 }
 
+/// Settings that cannot be read are refused with the reason, not as missing.
+#[test]
+fn unreadable_settings_report_why() {
+    let text = common::read("fixtures/contracts/policy-artifact/valid.json");
+    let unreadable = text.replacen("\"dimensions\": 1024", "\"dimensions\": 1e999", 1);
+    assert_ne!(unreadable, text);
+    let error = parse_contract::<PolicyArtifact>(unreadable.as_bytes()).expect_err("1e999");
+    assert_eq!(
+        error,
+        ContractError::Invalid {
+            contract: PolicyArtifact::NAME,
+            message: "settings cannot be read: number out of range".into(),
+        }
+    );
+}
+
 /// A field of the wrong type is reported at its line and column in the
 /// stored document.
 #[test]

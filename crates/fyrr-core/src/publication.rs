@@ -149,7 +149,14 @@ impl NamespaceSettings {
         // The settings alone are read as a tree, to see which keys they write.
         let settings: Option<serde_json::Value> = members
             .get("settings")
-            .and_then(|raw| serde_json::from_str(raw.get()).ok());
+            .map(|raw| serde_json::from_str(raw.get()))
+            .transpose()
+            .map_err(|error| {
+                // The reason alone: its position is within the settings.
+                let reason = error.to_string();
+                let reason = reason.split(" at line ").next().unwrap_or_default();
+                format!("settings cannot be read: {reason}")
+            })?;
         let stored = settings.as_ref().and_then(|s| s.as_object());
         let defaults = PersistedSettings::defaults();
         let missing =
