@@ -111,3 +111,37 @@ def test_paths_separated_by_nul_may_hold_any_character():
         capture_output=True,
     )
     assert answer.stdout.decode() == "local: retrieval-publication\nlocal: tools\n"
+
+
+def test_nul_records_are_kept_as_they_are():
+    """With `-z` a record is a whole file name: spaces around it are part of
+    the name, and only empty records are dropped."""
+    answer = subprocess.run(
+        [str(SCRIPT), "-z"],
+        input=b"\0 crates/fyrr-writer/src/apply.rs\0\0crates/fyrr-writer/src/maintenance.rs \0",
+        check=True,
+        capture_output=True,
+    )
+    # ` crates/...` is no path below `crates/`; `maintenance.rs ` is another file
+    # than `maintenance.rs`, and no pattern names it.
+    assert answer.stdout == b""
+    answer = subprocess.run(
+        [str(SCRIPT), "-z"],
+        input=b"\0\0crates/fyrr-writer/src/apply/row state.rs\0",
+        check=True,
+        capture_output=True,
+    )
+    assert answer.stdout.decode() == "local: incremental\n"
+
+
+def test_every_path_of_a_long_diff_selects():
+    """The selection reads the whole diff: a path after the first 3,000 still
+    selects its rows (GitHub's `paths` filter sees only the first 3,000)."""
+    paths = [f"docs/page-{n}.md" for n in range(3500)] + ["crates/fyrr-writer/src/apply.rs"]
+    answer = subprocess.run(
+        [str(SCRIPT), "-z"],
+        input="\0".join(paths).encode(),
+        check=True,
+        capture_output=True,
+    )
+    assert answer.stdout.decode() == "local: incremental\n"
