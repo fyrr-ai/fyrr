@@ -35,18 +35,24 @@ struct Preparation<'a> {
     credentials: &'a Credentials,
 }
 
-#[allow(clippy::print_stdout, clippy::too_many_arguments)]
-pub(super) fn prepared_kind(
+/// What a kind's prologue decides before any lease: that it is not due, with
+/// its report, or the namespace's configuration and the source to prepare it
+/// under.
+pub(super) enum Gate {
+    NotDue(serde_json::Value),
+    Go(Box<(fyrr_core::config::Config, fyrr_core::config::SourceConfig)>),
+}
+
+/// The prologue of `kind`: the head, the namespace's settings, the errors that
+/// refuse the kind, and, when `due`, whether its schedule makes it not due.
+pub(super) fn gate(
     loaded: &fyrr_core::config::LoadedConfig,
     source_id: &str,
     kind: fyrr_core::connector::SyncKind,
-    full: bool,
     due: bool,
-    permission_stream: bool,
     cache: &mut CommandCache,
-    credentials: &Credentials,
     rt: &Arc<tokio::runtime::Runtime>,
-) -> Result<serde_json::Value> {
+) -> Result<Gate> {
     // One head and its policy give the namespace's own settings, not this
     // file's, which define what is prepared, a retirement and the read-only
     // switch.
@@ -103,11 +109,66 @@ pub(super) fn prepared_kind(
     // A kind that is not due takes no lease and lists no envelopes: the head
     // and its cursor, which are read, show it. The lease decides the rest.
     if due && let Some(next) = state::idle_until(&config, &source, kind, rt, cache)? {
-        return Ok(scheduled(
+        return Ok(Gate::NotDue(scheduled(
             default_report(ReportDefaults::NotDue(kind)),
             Some(next),
-        ));
+        )));
     }
+    Ok(Gate::Go(Box::new((config, source))))
+}
+
+/// The not-due reports of every kind that `source`'s configuration and
+/// `requested` let it run, when each is not due at its turn of this pass. None
+/// when one may be due, fails or is refused: the kinds then run as they would
+/// without this pass, each gated again at its own turn. The provider is not
+/// asked which kinds it offers, so a kind it does not offer, which has no
+/// cursor, ends this pass too.
+pub(super) fn idle(
+    loaded: &fyrr_core::config::LoadedConfig,
+    source: &fyrr_core::config::SourceConfig,
+    requested: &[SyncKind],
+    cache: &mut CommandCache,
+    rt: &Arc<tokio::runtime::Runtime>,
+) -> Option<Vec<serde_json::Value>> {
+    let kinds: Vec<_> = [
+        SyncKind::Content,
+        SyncKind::Permissions,
+        SyncKind::Members,
+        SyncKind::Reconcile,
+    ]
+    .into_iter()
+    .filter(|kind| crate::providers::configured(source, *kind))
+    .collect();
+    let kinds = crate::providers::select_kinds(kinds, requested).0;
+    if kinds.is_empty() {
+        return None;
+    }
+    let mut reports = Vec::new();
+    for kind in kinds {
+        match gate(loaded, &source.id, kind, true, cache, rt) {
+            Ok(Gate::NotDue(report)) => reports.push(report),
+            Ok(Gate::Go(_)) | Err(_) => return None,
+        }
+    }
+    Some(reports)
+}
+
+#[allow(clippy::print_stdout, clippy::too_many_arguments)]
+pub(super) fn prepared_kind(
+    loaded: &fyrr_core::config::LoadedConfig,
+    source_id: &str,
+    kind: fyrr_core::connector::SyncKind,
+    full: bool,
+    due: bool,
+    permission_stream: bool,
+    cache: &mut CommandCache,
+    credentials: &Credentials,
+    rt: &Arc<tokio::runtime::Runtime>,
+) -> Result<serde_json::Value> {
+    let (config, source) = match gate(loaded, source_id, kind, due, cache, rt)? {
+        Gate::NotDue(report) => return Ok(report),
+        Gate::Go(go) => *go,
+    };
     let mut embedding = None;
     let mut next_due = None;
     let result = crate::sync_lease::CursorLease::with(rt, &config, &source.id, kind, |lease| {

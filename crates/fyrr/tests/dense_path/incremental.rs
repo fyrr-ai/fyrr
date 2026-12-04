@@ -9825,3 +9825,158 @@ async fn incremental_waiting_envelopes_are_read_conditionally_on_real_s3() {
         );
     }
 }
+
+/// A kind whose interval ends while an earlier kind of the same worker reads
+/// runs at its turn: what the worker found before any Python started does not
+/// decide it.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_kind_due_during_an_earlier_kind_runs_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let text = std::fs::read_to_string(&worker).unwrap();
+    assert!(text.contains("[sources.intervals]\npermissions='5m'"));
+    std::fs::write(
+        &worker,
+        text.replace(
+            "[sources.intervals]\npermissions='5m'",
+            "[sources.intervals]\ncontent='1s'\npermissions='10s'",
+        ),
+    )
+    .unwrap();
+    let due = || {
+        let mut command = worker_command(&worker);
+        command
+            .args(["writer", "sync", "incremental", "--due"])
+            .stdout(std::process::Stdio::piped());
+        command
+    };
+    // Everything due since the fixture is read: each kind is fresh.
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("a","r2","fixture document 2")]],
+            "permissions":[[{"id":"b","revision":"p2","readers":["grp:group"]}]]}),
+    );
+    let fresh = due().output().unwrap();
+    assert!(fresh.status.success());
+    let read_at = std::time::Instant::now();
+    // Content is due again, permissions not yet: the read of content pauses
+    // until permissions is due too.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    input(
+        &root,
+        json!({"epoch":3,"pause_content_at":1,
+            "content":[[doc("a","r3","fixture document 3")],[doc("c","r3","fixture document 4")]],
+            "permissions":[[{"id":"b","revision":"p3","readers":["grp:group"]}]]}),
+    );
+    let reading = due().spawn().unwrap();
+    let paused = root.join("paused");
+    let started = std::time::Instant::now();
+    while !paused.exists() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "the content read did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(
+        (read_at + std::time::Duration::from_secs(12))
+            .saturating_duration_since(std::time::Instant::now()),
+    );
+    std::fs::remove_file(&paused).unwrap();
+    let output = reading.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ran =
+        |kind: &str| {
+            report["kinds"].as_array().unwrap().iter().any(|k| {
+                k["kind"] == kind && k.get("skipped").is_none() && k.get("error").is_none()
+            })
+        };
+    assert!(ran("content"), "{report}");
+    assert!(ran("permissions"), "{report}");
+    assert!(!ran("members"), "{report}");
+}
+
+/// A frozen namespace and a retired source refuse their kinds with nothing due
+/// as they do with something due: the errors are reported, not "not due".
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_refusals_are_reported_with_nothing_due_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let due = || {
+        let output = worker_command(&worker)
+            .args(["writer", "sync", "incremental", "--due"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), report)
+    };
+    let (fresh, report) = due();
+    assert!(fresh, "{report}");
+    let (idle, report) = due();
+    assert!(idle, "{report}");
+    let errors = |report: &Value| -> Vec<(String, Value)> {
+        report["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| (k["kind"].as_str().unwrap().to_owned(), k["error"].clone()))
+            .collect()
+    };
+    command(&commit, &["writer", "namespace", "read-only", "true"]);
+    let (ok, frozen) = due();
+    assert!(!ok, "{frozen}");
+    assert_eq!(
+        errors(&frozen),
+        [
+            ("content".to_owned(), json!("namespace_read_only")),
+            ("permissions".to_owned(), Value::Null),
+            ("members".to_owned(), Value::Null),
+            ("reconcile".to_owned(), json!("namespace_read_only")),
+        ],
+        "{frozen}"
+    );
+    command(&commit, &["writer", "namespace", "read-only", "false"]);
+    command(&commit, &["writer", "source", "retire", "incremental"]);
+    let (ok, retired) = due();
+    assert!(!ok, "{retired}");
+    for (kind, error) in errors(&retired) {
+        assert_eq!(error, json!("source_retired"), "{kind}: {retired}");
+    }
+}
+
+/// A provider that no longer matches its source is found when a kind is to run,
+/// as before; with nothing due the worker starts no provider, so it reports the
+/// kinds not due and finds the mismatch at the next due read.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_provider_that_no_longer_matches_is_found_when_a_kind_runs_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let drift = root.join("drift");
+    let sync = |args: &[&str], drifts: bool| {
+        let mut command = worker_command(&worker);
+        command.args(["writer", "sync", "incremental"]).args(args);
+        if drifts {
+            // The parent's discovery sees the provider as it was; the worker's
+            // sees it changed.
+            command.env("FYRR_TEST_DRIFT_FILE", &drift);
+        }
+        let output = command.output().unwrap();
+        let _ = std::fs::remove_file(&drift);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), report)
+    };
+    let (fresh, report) = sync(&["--due"], false);
+    assert!(fresh, "{report}");
+    let (idle, report) = sync(&["--due"], true);
+    assert!(idle, "{report}");
+    for kind in report["kinds"].as_array().unwrap() {
+        assert_eq!(kind["skipped"], "interval_not_due", "{report}");
+    }
+    let (read, report) = sync(&["--kind", "content"], true);
+    assert!(!read, "{report}");
+    assert_eq!(report["error"], "provider_invalid", "{report}");
+}

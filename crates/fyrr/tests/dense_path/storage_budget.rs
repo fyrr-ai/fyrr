@@ -2129,17 +2129,39 @@ async fn a_sync_with_nothing_due_reads_the_policy_once() {
     use super::incremental::{fixture, publish_initial};
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    // The first run reads what is due since the fixture, its listing too.
+    let imports = root.join("imports.log");
+    let started = || {
+        std::fs::read_to_string(&imports)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    // The first run reads what is due since the fixture, its listing too, which
+    // never ran: its worker starts the provider to check it and to read.
     let first = worker_command(&worker)
         .args(["writer", "sync", "incremental", "--due"])
+        .env("FYRR_TEST_IMPORT_LOG", &imports)
         .output()
         .unwrap();
     assert!(first.status.success(), "{}", report(&first));
+    let read: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert!(
+        read["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|kind| kind["kind"] == "reconcile" && kind.get("skipped").is_none()),
+        "{read}"
+    );
+    // The parent's discovery, the worker's check and the listing's host.
+    assert!(started() >= 3, "{}", started());
+    let before = started();
     let seen = Seen::default();
     let text = std::fs::read_to_string(&worker).unwrap();
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let output = worker_command(&observed)
         .args(["writer", "sync", "incremental", "--due"])
+        .env("FYRR_TEST_IMPORT_LOG", &imports)
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", report(&output));
@@ -2147,6 +2169,9 @@ async fn a_sync_with_nothing_due_reads_the_policy_once() {
     for kind in report["kinds"].as_array().unwrap() {
         assert_eq!(kind["skipped"], "interval_not_due", "{report}");
     }
+    // With nothing due, only the parent's discovery starts Python: the worker
+    // starts none.
+    assert_eq!(started() - before, 1, "{report}");
     // Each kind reads its head after its cursor: a rejection published in
     // between, which rewinds the cursor, is seen.
     let requests = seen.all(0);
@@ -2176,6 +2201,79 @@ async fn a_sync_with_nothing_due_reads_the_policy_once() {
         "{report}"
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A new head wakes the writer service's worker of a source with nothing due:
+/// the worker decides that before it starts any Python.
+#[tokio::test]
+#[ignore = "real worker and local storage; scripts/ci"]
+async fn a_head_that_wakes_a_source_with_nothing_due_starts_no_python() {
+    use super::coordination::{worker_command, worker_sync};
+    use super::incremental::{doc, fixture, input, publish, publish_initial};
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let due = worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--due"])
+        .output()
+        .unwrap();
+    assert!(due.status.success(), "{}", report(&due));
+    let imports = root.join("imports.log");
+    let started = || {
+        std::fs::read_to_string(&imports)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let seen = Seen::default();
+    let text = std::fs::read_to_string(&worker).unwrap()
+        + "\n[writer.serve]\ncommitter = false\nmaintenance = false\n";
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
+    let log = root.join("service.log");
+    let _service = Service(
+        worker_command(&service)
+            .args(["writer", "serve", "--jobs", "1"])
+            .env("FYRR_TEST_IMPORT_LOG", &imports)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        stop.clone(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("writer_service event=started")
+    {
+        assert!(std::time::Instant::now() < deadline, "not started");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The first pass wakes the source; it ends once only head reads remain.
+    seen.settle();
+    let before = started();
+    // Another process reads and publishes: the head changes, nothing is due.
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("a","r2","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let mark = seen.len();
+    publish(&commit);
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while !seen.all(mark).iter().any(|r| r.contains(" cursors/")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the new head woke no worker"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    seen.settle();
+    assert_eq!(
+        started(),
+        before,
+        "{}",
+        std::fs::read_to_string(&log).unwrap()
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

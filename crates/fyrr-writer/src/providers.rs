@@ -634,12 +634,16 @@ pub fn default_kinds(info: &ProviderInfo, source: &SourceConfig) -> Vec<SyncKind
     info.sync_kinds
         .iter()
         .copied()
-        .filter(|kind| {
-            (source.permissions == PermissionsMode::Sync
-                || !matches!(kind, SyncKind::Permissions | SyncKind::Members))
-                && (*kind != SyncKind::Members || source.intervals.members.is_some())
-        })
+        .filter(|kind| configured(source, *kind))
         .collect()
+}
+
+/// Whether the source's configuration lets it run `kind`, whatever its
+/// provider offers.
+pub(crate) fn configured(source: &SourceConfig, kind: SyncKind) -> bool {
+    (source.permissions == PermissionsMode::Sync
+        || !matches!(kind, SyncKind::Permissions | SyncKind::Members))
+        && (kind != SyncKind::Members || source.intervals.members.is_some())
 }
 
 pub(crate) fn select_kinds(

@@ -104,6 +104,35 @@ mod prepared;
 mod wire;
 use prepared::prepared_kind;
 
+/// The worker's report of its kinds: the content kind's, or the source's
+/// default, with when a kind is next due.
+fn source_report(
+    source_id: &str,
+    reports: Vec<serde_json::Value>,
+    failed: bool,
+) -> serde_json::Value {
+    use fyrr_core::connector::SyncKind;
+    let mut report = reports
+        .iter()
+        .find(|r| r["kind"] == serde_json::json!(SyncKind::Content))
+        .cloned()
+        .unwrap_or_else(|| default_report(ReportDefaults::Source));
+    // The earliest time a kind of the source is due again.
+    let next_due = reports
+        .iter()
+        .filter_map(|r| {
+            serde_json::from_value::<chrono::DateTime<chrono::Utc>>(r["next_due"].clone()).ok()
+        })
+        .min();
+    if let Some(next_due) = next_due {
+        report["next_due"] = serde_json::json!(next_due);
+    }
+    report["source_id"] = serde_json::json!(source_id);
+    report["kinds"] = serde_json::json!(reports);
+    report["failed"] = serde_json::json!(failed);
+    report
+}
+
 /// One process loads only its own provider and runs independent leased kinds.
 pub fn prepared_sync(
     loaded: &fyrr_core::config::LoadedConfig,
@@ -123,6 +152,15 @@ pub fn prepared_sync(
             .enumerate()
             .find(|(_, s)| s.id == source_id)
             .ok_or(WriterError::SourceInvalid)?;
+        let mut cache = prepared::CommandCache::default();
+        // A worker with nothing due starts no Python. This pass only ends the
+        // worker when every kind is not due at its turn; otherwise its verdicts
+        // are dropped, and each kind is gated again at its own turn below,
+        // after the kinds before it ran.
+        if due && let Some(reports) = prepared::idle(loaded, source, requested, &mut cache, runtime)
+        {
+            return Ok(source_report(source_id, reports, false));
+        }
         // Whether the provider delivers permissions through its own stream.
         let (kinds, permission_stream) = with_host(credentials, |host| {
             let discovery = crate::providers::parse_discovery(
@@ -150,7 +188,6 @@ pub fn prepared_sync(
         })
         .map_err(|_| WriterError::ProviderInvalid)?;
         let mut reports = Vec::new();
-        let mut cache = prepared::CommandCache::default();
         let mut failed = false;
         for kind in kinds {
             match prepared_kind(
@@ -174,26 +211,7 @@ pub fn prepared_sync(
                 }
             }
         }
-        let content = reports
-            .iter()
-            .find(|r| r["kind"] == serde_json::json!(SyncKind::Content))
-            .cloned()
-            .unwrap_or_else(|| default_report(ReportDefaults::Source));
-        let mut report = content;
-        // The earliest time a kind of the source is due again.
-        let next_due = reports
-            .iter()
-            .filter_map(|r| {
-                serde_json::from_value::<chrono::DateTime<chrono::Utc>>(r["next_due"].clone()).ok()
-            })
-            .min();
-        if let Some(next_due) = next_due {
-            report["next_due"] = serde_json::json!(next_due);
-        }
-        report["source_id"] = serde_json::json!(source_id);
-        report["kinds"] = serde_json::json!(reports);
-        report["failed"] = serde_json::json!(failed);
-        Ok(report)
+        Ok(source_report(source_id, reports, failed))
     })();
     let (report, success) = match result {
         Ok(report) => {

@@ -24,10 +24,16 @@ from fyrr_connectors import (
     Upsert,
     document_changes,
     provider_info,
+    setting,
 )
 from fyrr_connectors.host import MAX_LOOKUP_ROOTS
 
 from . import FixtureScope
+
+# Each process that loads this provider, for tests that count Python starts.
+if _imports := os.environ.get("FYRR_TEST_IMPORT_LOG"):
+    with open(_imports, "a") as _log:
+        _log.write(f"{os.getpid()}\n")
 
 
 class Incremental(Connector):
@@ -286,7 +292,25 @@ class ContentOnly(Connector):
     content = Incremental.content
 
 
+class DriftedScope(FixtureScope):
+    """A scope the configured source does not match."""
+
+    drifted: str = setting(description="A field the source does not set.")
+
+
+class Drifted(Incremental):
+    Scope = DriftedScope
+
+
 def info() -> dict:
+    # A provider that changes after its first discovery, when the test names a
+    # file: the first discovery creates it, every later one sees another scope.
+    if drift := os.environ.get("FYRR_TEST_DRIFT_FILE"):
+        if Path(drift).exists():
+            return provider_info(
+                name="incremental-test", connector=Drifted, min_sdk_version="0.1.0"
+            )
+        Path(drift).touch()
     return provider_info(name="incremental-test", connector=Incremental, min_sdk_version="0.1.0")
 
 
