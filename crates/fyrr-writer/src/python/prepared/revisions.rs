@@ -43,10 +43,12 @@ pub(super) struct PendingRevisions {
     /// The envelopes whose bodies this kind's scan listed and checked.
     listed: Arc<std::collections::BTreeSet<String>>,
     config: fyrr_core::config::Config,
+    /// The summary the revisions are read from, built when they are first
+    /// asked for, from the envelopes as storage shows them then.
     summary: tokio::sync::OnceCell<Index>,
-    /// Done once the revisions were first asked for: when the row budget had
-    /// built the summary before, each envelope was asked of storage again then.
-    asked: tokio::sync::OnceCell<()>,
+    /// The summary the row budget reads, built from the envelopes as storage
+    /// shows them before the provider starts.
+    budget: tokio::sync::OnceCell<Index>,
 }
 impl PendingRevisions {
     pub(super) fn new(
@@ -65,7 +67,7 @@ impl PendingRevisions {
             listed,
             config,
             summary: tokio::sync::OnceCell::new(),
-            asked: tokio::sync::OnceCell::new(),
+            budget: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -103,67 +105,52 @@ impl PendingRevisions {
         Ok((super::state::stamp(&meta)? == listed).then_some(envelope))
     }
 
-    /// The summary, when the provider asks for revisions. The first time, if
-    /// the row budget built it before, each envelope is asked of storage again,
-    /// where the summary would have read it.
-    async fn revisions(&self) -> Result<&Index> {
-        self.asked
-            .get_or_try_init(|| async {
-                if self.summary.initialized() {
-                    for path in self.paths.iter() {
-                        self.body(path).await?;
-                    }
-                }
-                Ok::<_, WriterError>(())
-            })
-            .await?;
-        self.summary().await
+    async fn summary(&self) -> Result<&Index> {
+        self.summary.get_or_try_init(|| self.summarized()).await
     }
 
-    async fn summary(&self) -> Result<&Index> {
-        self.summary
-            .get_or_try_init(|| async {
-                let index = Index::command(&self.config)?;
-                for path in self.paths.iter() {
-                    let envelope = self.body(path).await?;
-                    if envelope.source_id != self.source {
-                        continue;
-                    }
-                    let EnvelopePayload::Content(payload) = envelope.payload else {
-                        continue;
+    /// A summary of the pending envelopes, each asked of storage now: one
+    /// whose stamp changed is read again, so a summary never mixes versions of
+    /// an object read at different moments.
+    async fn summarized(&self) -> Result<Index> {
+        let index = Index::command(&self.config)?;
+        for path in self.paths.iter() {
+            let envelope = self.body(path).await?;
+            if envelope.source_id != self.source {
+                continue;
+            }
+            let EnvelopePayload::Content(payload) = envelope.payload else {
+                continue;
+            };
+            let sequence = envelope.sequence;
+            for doc in &payload.documents {
+                let old: Option<Summary> = index.get(Evidence::PendingRevision, &doc.root_id)?;
+                let mut new = old.clone();
+                if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
+                    let revision = if doc.intent == DocumentIntent::Delete {
+                        None
+                    } else {
+                        doc.source_revision.clone()
                     };
-                    let sequence = envelope.sequence;
-                    for doc in &payload.documents {
-                        let old: Option<Summary> =
-                            index.get(Evidence::PendingRevision, &doc.root_id)?;
-                        let mut new = old.clone();
-                        if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
-                            let revision = if doc.intent == DocumentIntent::Delete {
-                                None
-                            } else {
-                                doc.source_revision.clone()
-                            };
-                            let rows = old.as_ref().and_then(|(.., rows)| *rows);
-                            new = Some((sequence, revision, rows));
-                        }
-                        if !presence_only(doc)
-                            && let Some((.., rows)) = &mut new
-                        {
-                            let item = rows.get_or_insert((0, 0));
-                            if sequence > item.0 {
-                                *item = (sequence, doc.records as u64);
-                            }
-                        }
-                        if new != old
-                            && let Some(new) = &new
-                        {
-                            index.replace(Evidence::PendingRevision, &doc.root_id, new)?;
-                        }
+                    let rows = old.as_ref().and_then(|(.., rows)| *rows);
+                    new = Some((sequence, revision, rows));
+                }
+                if !presence_only(doc)
+                    && let Some((.., rows)) = &mut new
+                {
+                    let item = rows.get_or_insert((0, 0));
+                    if sequence > item.0 {
+                        *item = (sequence, doc.records as u64);
                     }
                 }
-                Ok(index)
-            })
-            .await
+                if new != old
+                    && let Some(new) = &new
+                {
+                    index.replace(Evidence::PendingRevision, &doc.root_id, new)?;
+                }
+            }
+        }
+        Ok(index)
     }
 
     /// The rows the pending envelopes give each root, in root order: those of
@@ -174,7 +161,8 @@ impl PendingRevisions {
             return Ok(Vec::new());
         }
         Ok(self
-            .summary()
+            .budget
+            .get_or_try_init(|| self.summarized())
             .await?
             .scan::<Summary>(Evidence::PendingRevision)?
             .into_iter()
@@ -278,7 +266,7 @@ async fn overlay_revisions(
     if pending.paths.is_empty() {
         return Ok(result);
     }
-    let index = pending.revisions().await?;
+    let index = pending.summary().await?;
     for root in roots {
         if let Some((sequence, revision, _)) =
             index.get::<Summary>(Evidence::PendingRevision, root)?
@@ -512,7 +500,7 @@ mod tests {
         summary
     }
 
-    /// The row budget's overlay and the revision overlay, from one summary, equal
+    /// The row budget's overlay and the revision overlay, from the summary, equal
     /// what each built on its own pass, on random envelopes: replacements,
     /// deletes and presence alone, of one root more than once in an envelope,
     /// in any sequence order. Envelopes the scan kept, whose stamp storage

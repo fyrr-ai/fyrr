@@ -9562,3 +9562,75 @@ async fn incremental_an_envelope_gone_before_the_next_revisions_fails_that_kind_
         before.last
     );
 }
+
+/// With a row limit, the row budget reads the pending envelopes before the
+/// provider starts. One replaced under its key after that, before the provider
+/// looks its revisions up, is seen in its new version by the lookup and by the
+/// next revisions alike, as it is without the index.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_an_envelope_replaced_after_the_row_budget_is_seen_as_replaced_on_storage() {
+    let (worker, _commit, root) = fixture();
+    input(
+        &root,
+        json!({"epoch":1,"content":[[doc("pending","r2","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let (path, _) = envelopes(&worker)
+        .await
+        .into_iter()
+        .find(|(_, e)| e.kind == SyncKind::Content && e.source_id == "incremental")
+        .unwrap();
+    let text = std::fs::read_to_string(&worker).unwrap();
+    assert!(text.contains("id='incremental'\n"));
+    std::fs::write(
+        &worker,
+        text.replace("id='incremental'\n", "id='incremental'\nrow_error=100\n"),
+    )
+    .unwrap();
+    input(
+        &root,
+        json!({"epoch":2,"gate":"content","gate_revisions":["pending"],"content":[]}),
+    );
+    let mut child = worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = root.join("gate-ready");
+    let started = std::time::Instant::now();
+    while !ready.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the worker ended early"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    // The same envelope, its document at r3: another object under the key.
+    let (store, _) =
+        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
+            .unwrap();
+    let mut envelope: Value =
+        serde_json::from_slice(&store.get(&path).await.unwrap().bytes().await.unwrap()).unwrap();
+    for document in envelope["payload"]["documents"].as_array_mut().unwrap() {
+        if document["root_id"] == "pending" {
+            document["source_revision"] = json!("r3");
+        }
+    }
+    store
+        .put(&path, serde_json::to_vec(&envelope).unwrap().into())
+        .await
+        .unwrap();
+    std::fs::write(root.join("gate-go"), "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{report}");
+    let seen: Value =
+        serde_json::from_slice(&std::fs::read(root.join("revisions-seen.json")).unwrap()).unwrap();
+    assert_eq!(
+        seen,
+        json!({"lookup": {"pending": "r3"}, "next": [["pending", "r3"]]}),
+        "{report}"
+    );
+}
