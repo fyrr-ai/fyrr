@@ -75,20 +75,23 @@ jobs:
           filter: blob:none
           sparse-checkout: scripts
 
-      # A queue entry may hold several pull requests: compare with the queue's
-      # base, not with the first parent.
-      - name: Fetch the merge queue's base
+      # A queue entry builds on the entries ahead of it, and its `base_sha` may be
+      # the previous entry's commit. Compare with the target branch's tip instead:
+      # every entry ahead is merged onto it or still in this entry's history, so
+      # the diff holds every change not yet on main.
+      - name: Fetch the target branch of the merge queue
         if: github.event_name == 'merge_group'
         env:
-          BASE_SHA: ${{ github.event.merge_group.base_sha }}
-        run: git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_SHA"
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 --filter=blob:none origin "+$BASE_REF:refs/remotes/origin/queue-base"
 
       - name: Select the full-tier rows the changed paths name
         id: rows
         # `bash` adds `-o pipefail`: a failing `git diff` fails the step.
         shell: bash
         env:
-          BASE: ${{ github.event.merge_group.base_sha || 'HEAD^1' }}
+          BASE: ${{ github.event_name == 'merge_group' && 'refs/remotes/origin/queue-base' || 'HEAD^1' }}
         run: |
           # Whether the merge changes a path the pathspecs name: `git diff --quiet`
           # exits 1 for changes and 0 for none; any other code is an error.
