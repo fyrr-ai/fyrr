@@ -97,6 +97,10 @@ ENVELOPE = re.compile(
     r"-(?P<sequence>\d{16})-(?P<rejection>\d{8})-[0-9a-f]{32}"
 )
 RUN_DIRECTORY = re.compile(r"/[^\s\"']*/fyrr-dvm-\d+/[^/\s\"']+")
+# Requests compared by whether they were made, not how often: Lance loads a vector
+# index's auxiliary file into its cache from concurrent tasks, so one command
+# reads it a varying number of times.
+PRESENCE_ONLY = re.compile(r"^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$")
 # Report fields that measure time or bytes of a run, not what it did.
 VOLATILE_KEYS = re.compile(
     r"(_ms|_us|_micros|_millis|_seconds|_secs|elapsed|duration|latency|_at|"
@@ -954,17 +958,25 @@ fixture = "{self.root / "input.json"}"
                     f"{e.get('method', '.*')} {e.get('path', '')}"
                     for e in unfired
                 ]
-        if "ignore_messages" in step and "messages" in result:
+        # `writer maintain` works in turns that end by the clock (10 s): how many
+        # it takes depends on the host and the storage, and with them its
+        # requests and its `telemetry chain=blocked` line of each turn. Its
+        # results are compared; its requests only with `requests = true`.
+        maintain = step.get("run", [])[:2] == ["writer", "maintain"]
+        ignored = step.get("ignore_messages", []) + (
+            ["^telemetry chain=blocked "] if maintain else []
+        )
+        if ignored and "messages" in result:
             # Lines whose number depends on timing, such as busy writers.
             result["messages"] = [
                 line
                 for line in result["messages"]
-                if not any(re.search(pattern, line) for pattern in step["ignore_messages"])
+                if not any(re.search(pattern, line) for pattern in ignored)
             ]
         # A process that stops ends a life of background work (prewarm, version
         # checks, ticks) that runs by the clock: its requests are compared only
         # with `requests = true`; those of its HTTP steps are compared anyway.
-        compared = step.get("requests", "stop" not in step)
+        compared = step.get("requests", "stop" not in step and not maintain)
         if "ignore_requests" in step and "requests" in result:
             # Objects that background work reads at any moment, such as the
             # files a reader warms up while a request runs.
@@ -1267,6 +1279,9 @@ fixture = "{self.root / "input.json"}"
             target = text(self.object_name(raw)) if raw is not None else "{unresolved}"
             target = target.replace(f"namespaces/{self.namespace}/", "")
             counts[f"{entry['method']} {entry['error_code']} {target}"] += 1
+        for key in counts:
+            if PRESENCE_ONLY.search(key):
+                counts[key] = 1
         return dict(sorted(counts.items()))
 
     def read(self, name):
@@ -1732,6 +1747,8 @@ def checkout(rev, name):
     directory = WORK / name
     if not (directory / ".git").exists():
         WORK.mkdir(parents=True, exist_ok=True)
+        # A worktree whose directory was deleted stays registered until pruned.
+        git("worktree", "prune")
         git("worktree", "add", "--detach", str(directory), sha)
     else:
         if git("status", "--porcelain", cwd=directory):

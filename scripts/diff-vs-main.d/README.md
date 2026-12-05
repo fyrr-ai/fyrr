@@ -65,7 +65,9 @@ working tree is never cached; it is built in its own `target/` as before.
 - `request METHOD OUTCOME OBJECT`: the storage requests of the step's process
   tree from `FYRR_OBJECT_STORE_DIAGNOSTICS`, by method, outcome (`ok`,
   `not_found`, `not_modified`, …) and object, and their sum by kind
-  (`requests by kind GET envelopes`).
+  (`requests by kind GET envelopes`). The GETs of a vector index's
+  `auxiliary.idx` count as made or not: Lance loads it from concurrent tasks, so
+  their number varies from run to run.
 
 `state.*` is read with main's binary on both sides, so one reader judges both.
 Run identifiers (UUIDs, publication and holder IDs, random hex such as data file
@@ -116,7 +118,9 @@ record = ["revisions-seen.json"]         # fixture files the provider writes
 snapshot = true               # false skips state.*
 snapshot_parts = ["history", "settings", "objects", "rows", "status"]  # parts of state.* (default all)
 timeout = 600                 # seconds before the step's process is killed
-requests = true               # false: requests depend on time; "local": only on local storage
+requests = true               # false: requests depend on time; "local": only on local storage.
+                              # `stop` and `writer maintain` steps default to false: background
+                              # work and maintenance turns run by the clock
 ignore_messages = ["^writer_busy "]      # lines whose number depends on timing
 ignore_requests = ['auxiliary\.idx$']   # request lines that background work makes at any moment
 gate = { storage = [...] }    # at the provider's gate-ready: change storage, then gate-go
