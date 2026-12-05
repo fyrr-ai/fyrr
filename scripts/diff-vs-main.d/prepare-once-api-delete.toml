@@ -1,0 +1,99 @@
+# From the review of #871 (Astra): a write API delete is checked without a
+# revision and gets one, 41 bytes more of it, once its request is ordered. Under
+# a commit group of exactly what the delete weighs without its revision (large
+# vectors make each record weigh much), main judges it again as it is written
+# and quarantines it: the document stays readable. #871 had skipped that
+# judgment and deleted it. Rows, versions and requests must be main's.
+
+[origin]
+pr = 871
+base = "93503247"
+head = "36db91b4"
+finds = [
+  { match = '^stop writer \| state\.rows\._api/first', why = "the delete is applied where main quarantines it" },
+]
+
+[fixture]
+sources = false
+config = { commit = "[writer.commit]\ngroup_max_bytes='217217B'\n" }
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = false
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write", "admin"]
+[namespace.vectors.v0]
+dimensions = 8192
+[namespace.vectors.v1]
+dimensions = 8192
+[namespace.vectors.v2]
+dimensions = 8192
+[namespace.vectors.v3]
+dimensions = 8192
+[namespace.vectors.v4]
+dimensions = 8192
+[namespace.vectors.v5]
+dimensions = 8192
+[namespace.vectors.v6]
+dimensions = 8192
+[namespace.vectors.v7]
+dimensions = 8192
+[namespace.vectors.v8]
+dimensions = 8192
+[namespace.vectors.v9]
+dimensions = 8192
+[namespace.vectors.v10]
+dimensions = 8192
+[namespace.vectors.v11]
+dimensions = 8192
+[writer]
+threads = 2
+document_max_bytes = '64KiB'
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "first"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "first", text = "first", vector = { "$vector" = 0 }, readers = ["grp:allow"] }] } }
+
+
+[[step]]
+name = "stop seed writer"
+stop = "writer"
+snapshot = false
+
+[[step]]
+name = "start writer with smaller groups"
+host = "commit"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "delete existing first at size limit"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { deletes = ["first"] } }
+
+[[step]]
+name = "stop writer"
+stop = "writer"
+requests = false
+snapshot_parts = ["rows", "history", "status"]

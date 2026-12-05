@@ -31,7 +31,6 @@ pub(super) async fn content_page(
         permission_stream,
         &[],
         &Arc::default(),
-        false,
     )
     .await?;
     let quarantined_count = payload.quarantined.len() as u64;
@@ -81,7 +80,6 @@ pub(super) async fn stage(
     permission_stream: bool,
     attributes: &[(String, ArrayRef)],
     staged: &Arc<Staged>,
-    admitted: bool,
 ) -> Result<ContentPayload> {
     let (store, root) = namespace_store(config)?;
     for change in &changes {
@@ -100,16 +98,13 @@ pub(super) async fn stage(
             return Err(WriterError::LocalFilesReadersInvalid);
         }
     }
-    // Each change is judged once: the texts it sends to embed and the rows it
-    // writes follow the same verdict. The caller has judged and admitted every
-    // change it passes as `admitted`.
+    // Each change is judged once, as it is written: the texts it sends to embed
+    // and the rows it writes follow the same verdict.
     let verdicts: Vec<_> = changes
         .iter()
         .map(|change| match change {
-            ContentChange::Write(change, _) if !admitted => {
-                quarantine_reason(config, source, change)
-            }
-            ContentChange::Write(..) | ContentChange::Present(_) | ContentChange::Where(_) => None,
+            ContentChange::Write(change, _) => quarantine_reason(config, source, change),
+            ContentChange::Present(_) | ContentChange::Where(_) => None,
         })
         .collect();
     let embedding_texts = changes

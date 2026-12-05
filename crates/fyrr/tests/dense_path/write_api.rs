@@ -4469,3 +4469,104 @@ async fn identity_write_api_patches_many_documents_in_pages_on_storage() {
         "{of:?}"
     );
 }
+
+/// A delete is judged as it is written: with the revision of its request, which
+/// it gets only once the request is ordered, not as it was checked without one.
+/// Under a commit group that holds the delete without its revision but not with
+/// it, the delete is quarantined and the document stays, as before.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_delete_is_judged_with_its_revision_on_storage() {
+    // Large vectors make each record weigh much, so the smallest group that
+    // holds a delete is above the least a group may be configured to hold.
+    let vectors: String = (0..12)
+        .map(|n| format!("[namespace.vectors.v{n}]\ndimensions = 8192\n"))
+        .collect();
+    let (config, root, writer) = started(&format!("open = false\n{vectors}")).await;
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replacen(
+            "[writer]\nthreads=2\n",
+            "[writer]\nthreads=2\ndocument_max_bytes='64KiB'\n",
+            1,
+        ),
+    )
+    .unwrap();
+    embed(&root, &["first"]);
+    let readers = json!({"upserts": [{"id": "first", "text": "first", "readers": ["usr:x"]}]});
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &readers).await,
+        (200, json!({"upserted": 1, "deleted": 0}))
+    );
+    drop(writer);
+
+    // The delete as the request checks it, and as it is written.
+    let delete = |revision: Option<&str>| fyrr_core::connector::DocumentChange {
+        op: fyrr_core::connector::ChangeOp::Delete,
+        root_id: "first".into(),
+        source_revision: revision.map(Into::into),
+        revision_order: Some(i64::MAX),
+        expected_prior_revision: None,
+        permission_revision: None,
+        readers: Vec::new(),
+        containers: Vec::new(),
+        metadata: None,
+        attributes: Vec::new(),
+        sections: Vec::new(),
+    };
+    let source: fyrr_core::config::SourceConfig =
+        serde_json::from_value(json!({"id": "_api", "type": "api", "permissions": "sync"}))
+            .unwrap();
+    let mut loaded = fyrr_core::config::load(&config).unwrap().config;
+    let judged = |config: &fyrr_core::config::Config, revision| {
+        fyrr_writer::prepare::quarantine_reason(config, &source, &delete(revision))
+    };
+    // The least group that holds the delete as it is checked.
+    let (mut low, mut high) = (0u64, 1 << 30);
+    while low < high {
+        let mid = (low + high) / 2;
+        loaded.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(mid);
+        if judged(&loaded, None).is_none() {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    loaded.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(low);
+    let revision = format!("rev-{}", "0".repeat(16));
+    assert_eq!(judged(&loaded, Some(&revision)), Some("document_oversized"));
+
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replacen(
+            "[writer.commit]\n",
+            &format!("[writer.commit]\ngroup_max_bytes='{low}B'\n"),
+            1,
+        ),
+    )
+    .unwrap();
+    let address = free_address();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let listen = text
+        .lines()
+        .find(|line| line.starts_with("listen='"))
+        .unwrap()
+        .to_owned();
+    std::fs::write(
+        &config,
+        text.replacen(&listen, &format!("listen='{address}'"), 1),
+    )
+    .unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    let (status, _) = writer
+        .post(WRITE_KEY, "dense-fixture", &json!({"deletes": ["first"]}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        stored(&config, "root_id = 'first'").await.num_rows(),
+        1,
+        "the delete, too large with its revision, is quarantined"
+    );
+}

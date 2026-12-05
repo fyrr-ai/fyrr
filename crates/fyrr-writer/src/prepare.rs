@@ -581,9 +581,8 @@ pub(crate) async fn atomic(
     attributes: &[(String, ArrayRef)],
     staged: &Arc<Staged>,
 ) -> Result<PreparedEnvelope> {
-    // The write API judged and admitted every change before it was ordered.
     let payload = page::stage(
-        config, source, changes, &None, cache, false, attributes, staged, true,
+        config, source, changes, &None, cache, false, attributes, staged,
     )
     .await?;
     Ok(PreparedEnvelope {
