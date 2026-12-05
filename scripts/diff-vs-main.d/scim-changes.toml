@@ -3,6 +3,11 @@
 # the lease, between its reads; another process takes the lease from a third
 # change between its reads and publishes, so the third change's publication must
 # fail on its head as on main.
+#
+# A published change wakes the source workers of `writer serve`, which read
+# the head, cursors, policy, publications, envelopes and the dataset while a
+# later call runs: those requests are not compared. The identity, directory
+# and members objects a call reads are.
 
 [fixture]
 documents = 2
@@ -83,38 +88,47 @@ events = [
 [[step]]
 name = "first user"
 http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN", "Idempotency-Key" = "first" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "fixture@example.test", active = true, emails = [{ value = "fixture@example.test", primary = true }] }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
 
 [[step]]
 name = "second user, with a change while it holds the lease"
 http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "second@example.test", active = true, emails = [{ value = "second@example.test", primary = true }] }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
 
 [[step]]
 name = "first user again, replayed"
 http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN", "Idempotency-Key" = "first" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "fixture@example.test", active = true, emails = [{ value = "fixture@example.test", primary = true }] }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
 
 [[step]]
 name = "third user, its lease taken"
 http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "third@example.test", active = true, emails = [{ value = "third@example.test", primary = true }] }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
 
 [[step]]
 name = "third user again"
 http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "third@example.test", active = true, emails = [{ value = "third@example.test", primary = true }] }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
 
 [[step]]
 name = "a group"
 http = { method = "POST", path = "/scim/v2/Groups", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:Group"], displayName = "staff" }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
 
 [[step]]
 name = "list users"
 http = { method = "GET", path = "/scim/v2/Users?filter=userName%20eq%20%22third@example.test%22", headers = { Authorization = "Bearer $SCIM_TOKEN" }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
 
 [[step]]
 name = "list groups"
 http = { method = "GET", path = "/scim/v2/Groups", headers = { Authorization = "Bearer $SCIM_TOKEN" }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
 
 [[step]]
 name = "unknown user"
 http = { method = "GET", path = "/scim/v2/Users/unknown", headers = { Authorization = "Bearer $SCIM_TOKEN" }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
 
 [[step]]
 name = "stop the service"

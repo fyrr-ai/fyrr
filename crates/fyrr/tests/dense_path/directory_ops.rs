@@ -1188,7 +1188,7 @@ fn scim_budget(call: &str, requests: &[String], budget: &[(&str, usize)]) {
 /// (db916e65) made 8 `GET` and 6 `PUT`, 5 and 2, and 3 `GET`: the changed
 /// `PATCH` read the directory snapshot three times, twice the one it had read,
 /// then the one it had just written. A failed call logs its closed code and the
-/// kind of resource, nothing that names a user.
+/// kind of resource, nothing that names a user; a refused token logs nothing.
 async fn scim_requests_on(backend: Option<Backend>) {
     let (worker, commit, root) = match backend {
         Some(backend) => super::incremental::fixture_on(backend),
@@ -1271,15 +1271,18 @@ async fn scim_requests_on(backend: Option<Backend>) {
             404,
         )
         .await;
-    // An operator route refused is no SCIM failure: it logs nothing.
-    let refused = service
-        .client
-        .get(format!("{}/admin/status", service.endpoint))
-        .bearer_auth(SCIM_TOKEN)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), 401);
+    // A refused token logs nothing, on an operator route or a SCIM one: a
+    // caller without a token cannot fill the log.
+    for (path, token) in [("/admin/status", SCIM_TOKEN), ("/scim/v2/Users", OP_TOKEN)] {
+        let refused = service
+            .client
+            .get(format!("{}{path}", service.endpoint))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 401, "{path}");
+    }
     drop(service);
     let logs = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     let failed: Vec<&str> = logs

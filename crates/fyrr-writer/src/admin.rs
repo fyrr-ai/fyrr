@@ -55,7 +55,8 @@ fn failed(resource: Option<&str>, error: ScimError) -> Response {
     );
     self::error(error)
 }
-/// [`failed`] on a SCIM route, the answer alone on any other.
+/// [`failed`] on a SCIM route, the answer alone on any other. Only an
+/// authenticated request gets here.
 fn failed_on(path: &str, error: ScimError) -> Response {
     if path.starts_with("/scim/v2/") {
         failed(None, error)
@@ -292,7 +293,9 @@ async fn handle(State(state): State<Arc<AdminState>>, request: Request) -> Respo
         .and_then(|s| s.strip_prefix("Bearer "));
     if !matches!((expected,supplied),(Some(tag),Some(value)) if value.len()<=8192 && hmac::verify(&token_key(),value.as_bytes(),tag.as_ref()).is_ok())
     {
-        return failed_on(&path, ScimError::new(401, "unauthorized"));
+        // Unauthenticated, it is no SCIM request: nothing is logged, so that
+        // a caller without a token cannot fill the log.
+        return error(ScimError::new(401, "unauthorized"));
     }
     let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
         return failed_on(&path, ScimError::new(503, "temporarilyUnavailable"));

@@ -41,18 +41,14 @@ impl From<fyrr_reader::storage::StorageError> for ScimError {
         WriterError::from(code).into()
     }
 }
-/// A writer error answers `503`, which a provider retries, except a bound the
-/// change would exceed: `413`, which it does not.
+/// A writer error answers `503`, which a provider retries. A change over a
+/// bound is refused with `413` before anything is written (`mutate`), so no
+/// writer error of a size reaches here from SCIM.
 impl From<WriterError> for ScimError {
     fn from(error: WriterError) -> Self {
-        let (status, kind) = match error {
-            WriterError::SecretInputTooLarge | WriterError::DirectoryPullLimit => (413, "tooLarge"),
-            _ => (503, "temporarilyUnavailable"),
-        };
         Self {
-            status,
-            kind,
             code: Some(error.as_str()),
+            ..Self::new(503, "temporarilyUnavailable")
         }
     }
 }
