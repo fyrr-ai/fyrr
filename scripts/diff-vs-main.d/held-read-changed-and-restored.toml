@@ -1,0 +1,31 @@
+# An envelope that changes between the listing that shows it and the content
+# kind's read of it, then goes back to its first bytes before the revisions are
+# asked for (Fable's case `sync-limit-1-aba`, #852). The kept body is the one
+# the read returned; a later read asks with that read's e-tag, so it sees the
+# envelope as it is then. Both builds give the same results, on local storage
+# and on S3: the restore writes the JSON again, so its e-tag is not the first
+# one either. The case where it is, which `main` reads as r2x, is the real-S3
+# test `incremental_an_envelope_changed_and_restored_around_its_read_is_seen_restored_on_real_s3`.
+[fixture]
+documents = 8
+incremental = "row_error = 100\n"
+
+[[step]]
+name = "one content envelope waits"
+input = { epoch = 1, content = [[{ id = "pending", revision = "r2", texts = ["fixture document 2"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+
+[[step]]
+name = "probed sync"
+input = { epoch = 2, record_revisions = ["pending"], content = [] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+record = ["revisions-seen.json"]
+events = [
+  { phase = "before", method = "GET", path = "envelopes/env:incremental/content/1/", nth = 1, do = "replace", set = { "payload.documents.*.source_revision" = "r2x" } },
+  { phase = "after", method = "GET", path = "envelopes/env:incremental/content/1/", nth = 1, do = "replace", set = { "payload.documents.*.source_revision" = "r2" } },
+]
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]

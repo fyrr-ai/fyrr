@@ -1,0 +1,45 @@
+# An envelope deleted and written again with the same bytes just before a
+# commit's first read of it (Fable's case `commit-recreate-b`, #852). The
+# commit lists the log more than once; a listing that shows the e-tag of the
+# read does not read the envelope again.
+[[expect]]
+match = '^probed commit \| (request GET ok envelopes/env:incremental/content/2/0\.json: 2 -> 1|requests by kind GET envelopes: 4 -> 3)$'
+why = "the next listing shows the e-tag of the read, so the re-created envelope is not read again; main compared it with the listing it was read under"
+
+[[expect]]
+match = '^probed commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx|requests by kind GET dataset\.lance): \d+ -> \d+$'
+why = "Lance reads the index's auxiliary file 3 or 4 times in a commit, whichever build runs it: 4 -> 3, 3 -> 4 and no difference in four runs of the same two builds"
+
+[fixture]
+documents = 8
+
+[[step]]
+name = "sync 1"
+input = { epoch = 1, content = [[{ id = "d1", revision = "r2", texts = ["fixture document 1"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "sync 2"
+input = { epoch = 2, content = [[{ id = "d2", revision = "r2", texts = ["fixture document 2"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "sync 3"
+input = { epoch = 3, content = [[{ id = "d3", revision = "r2", texts = ["fixture document 3"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "probed commit"
+host = "commit"
+run = ["writer", "commit"]
+events = [
+  { phase = "before", method = "GET", path = "envelopes/env:incremental/content/2/", nth = 1, do = "recreate" },
+]
+
+[[step]]
+name = "commit after"
+host = "commit"
+run = ["writer", "commit"]
