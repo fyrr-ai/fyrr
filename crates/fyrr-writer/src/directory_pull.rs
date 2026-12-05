@@ -132,7 +132,10 @@ impl KeycloakRead {
             .and_then(|n| usize::try_from(n).ok())
             .ok_or(WriterError::DirectoryPullFailed)
     }
-    async fn pages(&self, parts: &[&str]) -> Result<Vec<Value>> {
+    /// Every page of `parts`, each entry kept with the fields in `keep` only:
+    /// the pull reads no other, and a realm's full representations would be
+    /// held for the whole pull.
+    async fn pages(&self, parts: &[&str], keep: &[&str]) -> Result<Vec<Value>> {
         let url = append(&self.base, parts)?;
         let mut result = Vec::new();
         loop {
@@ -149,9 +152,12 @@ impl KeycloakRead {
                 .send()
                 .await
                 .map_err(|_| WriterError::DirectoryPullFailed)?;
-            let Value::Array(page) = response_json(response).await? else {
+            let Value::Array(mut page) = response_json(response).await? else {
                 return Err(WriterError::DirectoryPullFailed);
             };
+            for entry in &mut page {
+                kept(entry, keep);
+            }
             if page.len() > 100 {
                 return Err(WriterError::DirectoryPullFailed);
             }
@@ -172,7 +178,7 @@ const MEMBERSHIP_READS: usize = 16;
 /// The groups of user `id`: its paged membership read, checked against the
 /// `count` read before it and a second count read after it.
 async fn memberships(api: &KeycloakRead, id: &str, count: usize) -> Result<Vec<String>> {
-    let memberships = api.pages(&["users", id, "groups"]).await?;
+    let memberships = api.pages(&["users", id, "groups"], GROUP_FIELDS).await?;
     let ids = memberships
         .iter()
         .map(|g| text(g, "id").map(str::to_owned))
@@ -185,6 +191,17 @@ async fn memberships(api: &KeycloakRead, id: &str, count: usize) -> Result<Vec<S
     }
     Ok(ids)
 }
+/// `entry` with the fields in `keep` alone, if it is an object; anything else as
+/// it is, so that it fails where it failed before.
+fn kept(entry: &mut Value, keep: &[&str]) {
+    if let Value::Object(fields) = entry {
+        fields.retain(|key, _| keep.contains(&key.as_str()));
+    }
+}
+/// The fields of a Keycloak user that the pull reads.
+const USER_FIELDS: &[&str] = &["id", "email", "enabled", "emailVerified"];
+/// The field of a Keycloak group that the pull reads.
+const GROUP_FIELDS: &[&str] = &["id"];
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value
         .get(key)
@@ -262,13 +279,14 @@ async fn keycloak(
     {
         return Err(WriterError::DirectoryPullLimit);
     }
-    let users = api.pages(&["users"]).await?;
+    let users = api.pages(&["users"], USER_FIELDS).await?;
     if users.len() != user_count {
         return Err(WriterError::DirectoryPullIncomplete);
     }
     let mut snapshot = base(config, "keycloak");
     let user_keys = keycloak_users(config, &issuer, &users, &mut snapshot)?;
-    let mut pending = api.pages(&["groups"]).await?;
+    drop(users);
+    let mut pending = api.pages(&["groups"], GROUP_FIELDS).await?;
     let mut groups = BTreeMap::<String, DirectoryGroup>::new();
     let mut membership_count = 0usize;
     while let Some(raw) = pending.pop() {
@@ -276,7 +294,9 @@ async fn keycloak(
         if groups.contains_key(&id) || groups.len() >= 100_000 {
             return Err(WriterError::DirectoryPullFailed);
         }
-        let children = api.pages(&["groups", &id, "children"]).await?;
+        let children = api
+            .pages(&["groups", &id, "children"], GROUP_FIELDS)
+            .await?;
         membership_count += children.len();
         if membership_count > 1_000_000 {
             return Err(WriterError::DirectoryPullLimit);
@@ -543,6 +563,55 @@ fn keycloak_users(
 mod tests {
     use super::*;
 
+    /// `USER_FIELDS` are the fields `keycloak_users` reads: a user in Keycloak's
+    /// full representation gives the same directory user with the other fields
+    /// dropped, and one that is not active, disabled or unverified, too.
+    #[test]
+    fn a_user_with_the_kept_fields_alone_is_the_same_user() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='kc'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n\
+             [identity]\nhashing_key={env='PATH'}\n",
+        )
+        .unwrap()
+        .config;
+        let mut config = config;
+        config.identity.directory.verified_domains = vec!["example.test".into()];
+        let issuer = "https://keycloak.example.test/realms/r";
+        let full = |enabled: bool, verified: bool| {
+            serde_json::json!({
+                "id": "0b5c1b4e-0000-4000-8000-000000000001",
+                "username": "ada@example.test",
+                "firstName": "Ada",
+                "lastName": "Lovelace",
+                "email": "Ada@Example.test",
+                "emailVerified": verified,
+                "enabled": enabled,
+                "attributes": {"department": ["math"], "locale": ["en"]},
+                "createdTimestamp": 1_764_900_000_000_u64,
+                "totp": false,
+                "disableableCredentialTypes": [],
+                "requiredActions": [],
+                "notBefore": 0,
+                "access": {"view": true, "manage": true},
+            })
+        };
+        for (enabled, verified) in [(true, true), (false, true), (true, false)] {
+            let whole = full(enabled, verified);
+            let mut filtered = whole.clone();
+            kept(&mut filtered, USER_FIELDS);
+            assert!(filtered.as_object().unwrap().len() < whole.as_object().unwrap().len());
+            let read = |user: Value| {
+                let mut snapshot = base(&config, "keycloak");
+                let keys = keycloak_users(&config, issuer, &[user], &mut snapshot).unwrap();
+                (keys, snapshot.users)
+            };
+            let (keys, users) = read(filtered);
+            assert_eq!((&keys, &users), (&read(whole.clone()).0, &read(whole).1));
+            assert_eq!(users[0].active, enabled && verified);
+        }
+    }
+
     /// The least size of a directory of enabled users and empty groups is not
     /// over what it takes: one that fits exactly is not refused.
     #[test]
@@ -614,7 +683,7 @@ mod tests {
                 base: format!("http://{address}").parse().unwrap(),
                 token: "fixture-token".into(),
             };
-            let result = api.pages(&[]).await;
+            let result = api.pages(&[], &[]).await;
             server.abort();
             let _ = server.await;
             if capacity == 100_000 {
@@ -624,8 +693,9 @@ mod tests {
             }
         }
     }
-    /// Pages are accumulated whole and in order, a partial final page ends
-    /// the pull, and a page that is not an array of at most 100 fails it.
+    /// Pages are accumulated in order with the kept fields only, a partial
+    /// final page ends the pull, and a page that is not an array of at most 100
+    /// fails it.
     #[tokio::test]
     async fn pages_keep_order_across_a_final_partial_page() {
         use axum::{Json, Router, http::Uri, routing::get};
@@ -660,13 +730,14 @@ mod tests {
                 base: format!("http://{address}").parse().unwrap(),
                 token: "fixture-token".into(),
             };
-            let result = api.pages(&[]).await;
+            let result = api.pages(&[], &["id"]).await;
             server.abort();
             let _ = server.await;
             match expected {
                 Ok(count) => {
+                    let result = result.unwrap();
+                    assert!(result.iter().all(|v| v.as_object().unwrap().len() == 1));
                     let ids: Vec<String> = result
-                        .unwrap()
                         .iter()
                         .map(|v| v["id"].as_str().unwrap().to_owned())
                         .collect();
