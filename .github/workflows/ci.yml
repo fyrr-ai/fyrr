@@ -21,6 +21,9 @@ on:
   # what runs: a `paths` filter sees only the first 3,000 files, and a run it
   # skips cancels no older one.
   pull_request:
+  # The merge queue tests each pull request merged onto the newest main before it
+  # lands; `select` picks the rows from the queue's whole diff to its base.
+  merge_group:
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -58,7 +61,7 @@ jobs:
   # however many files it holds.
   select:
     name: select full-tier rows
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -72,16 +75,26 @@ jobs:
           filter: blob:none
           sparse-checkout: scripts
 
+      # A queue entry may hold several pull requests: compare with the queue's
+      # base, not with the first parent.
+      - name: Fetch the merge queue's base
+        if: github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_SHA"
+
       - name: Select the full-tier rows the changed paths name
         id: rows
         # `bash` adds `-o pipefail`: a failing `git diff` fails the step.
         shell: bash
+        env:
+          BASE: ${{ github.event.merge_group.base_sha || 'HEAD^1' }}
         run: |
           # Whether the merge changes a path the pathspecs name: `git diff --quiet`
           # exits 1 for changes and 0 for none; any other code is an error.
           changed() {
             local code=0
-            git diff --quiet --no-renames HEAD^1 HEAD -- "$@" || code=$?
+            git diff --quiet --no-renames "$BASE" HEAD -- "$@" || code=$?
             case "$code" in
               0) return 1 ;;
               1) return 0 ;;
@@ -95,7 +108,7 @@ jobs:
             quick=true
           fi
           # A rename lists its source path too.
-          git diff --no-renames --name-only -z HEAD^1 HEAD | scripts/ci-rows-for-paths -z > "$RUNNER_TEMP/rows"
+          git diff --no-renames --name-only -z "$BASE" HEAD | scripts/ci-rows-for-paths -z > "$RUNNER_TEMP/rows"
           rows="$(jq -Rsc 'split("\n") | map(select(. != ""))' < "$RUNNER_TEMP/rows")"
           echo "quick=$quick" >> "$GITHUB_OUTPUT"
           echo "rows=$rows" >> "$GITHUB_OUTPUT"
@@ -107,9 +120,9 @@ jobs:
   ci:
     name: scripts/ci
     needs: select
-    # `select` runs on pull requests only; elsewhere this job runs as the
-    # triggers decide.
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.select.outputs.quick == 'true') }}
+    # `select` runs on pull requests and the merge queue only; elsewhere this job
+    # runs as the triggers decide.
+    if: ${{ !cancelled() && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.select.outputs.quick == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
