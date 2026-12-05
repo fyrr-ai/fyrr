@@ -3048,6 +3048,151 @@ async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_stor
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A Keycloak admin API that holds every request until it is opened, then
+/// answers 500: a directory pull that holds the namespace lease while it reads.
+struct HeldKeycloak {
+    endpoint: String,
+    state: std::sync::Arc<(std::sync::Mutex<(usize, bool)>, std::sync::Condvar)>,
+}
+impl HeldKeycloak {
+    fn start() -> Self {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let state =
+            std::sync::Arc::new((std::sync::Mutex::new((0, false)), std::sync::Condvar::new()));
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buffer[..n]),
+                        }
+                    }
+                    let (lock, changed) = &*shared;
+                    let mut state = lock.lock().unwrap();
+                    state.0 += 1;
+                    changed.notify_all();
+                    while !state.1 {
+                        state = changed.wait(state).unwrap();
+                    }
+                    drop(state);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                });
+            }
+        });
+        Self { endpoint, state }
+    }
+
+    /// Waits until `n` requests arrived in all.
+    fn arrived(&self, n: usize) {
+        let (lock, changed) = &*self.state;
+        let state = lock.lock().unwrap();
+        let (state, wait) = changed
+            .wait_timeout_while(state, Duration::from_secs(120), |state| state.0 < n)
+            .unwrap();
+        assert!(!wait.timed_out(), "{} Keycloak requests", state.0);
+    }
+
+    fn open(&self, open: bool) {
+        let (lock, changed) = &*self.state;
+        lock.lock().unwrap().1 = open;
+        changed.notify_all();
+    }
+}
+
+/// `writer serve` pulls its directory beside its loop: while Keycloak keeps the
+/// pull waiting, the pull holds the namespace lease, so the configured
+/// namespace's writes wait for it as for any holder and the other namespaces
+/// are served. A stop ends the read and releases the lease.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_serves_other_namespaces_while_the_directory_is_read_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let keycloak = HeldKeycloak::start();
+    let text = std::fs::read_to_string(&config).unwrap()
+        + &format!(
+            "\n[identity.directory]\nprovider = 'keycloak'\nendpoint = '{}'\nrealm = 'held'\n\
+             verified_domains = ['example.test']\ncredentials = {{ env = 'KEYCLOAK_TOKEN' }}\n\
+             sync_interval = '15m'\n",
+            keycloak.endpoint
+        );
+    std::fs::write(&config, text).unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    let token = [("KEYCLOAK_TOKEN", "held-fixture-token")];
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+
+    // The first tick of the directory timer starts a pull, which waits for Keycloak.
+    let writer = Writer::start_with(&config, &root, address, &token).await;
+    keycloak.arrived(1);
+    let waiting = {
+        let request = writer
+            .documents("dense-fixture")
+            .bearer_auth(secret(WRITE_KEY))
+            .json(&row("held"))
+            .send();
+        tokio::spawn(request)
+    };
+    let other = tokio::time::timeout(
+        Duration::from_secs(10),
+        writer.post(WRITE_KEY, "shop-a", &row("a")),
+    )
+    .await
+    .expect("another namespace is served while the pull reads");
+    assert_eq!(other, one);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !waiting.is_finished(),
+        "a write took the lease the pull holds"
+    );
+    // Keycloak fails the read: the pull publishes nothing, gives the lease back,
+    // and the write that waited is published.
+    keycloak.open(true);
+    let answer = waiting.await.unwrap().unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.json::<Value>().await.unwrap(), one.1);
+    drop(writer);
+    let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    assert!(
+        log.contains("writer_service event=directory_pull_failed code=directory_pull_failed"),
+        "{log}"
+    );
+
+    // A stop during the read ends it well before the read's own 15 s timeout,
+    // and leaves the lease free.
+    keycloak.open(false);
+    let mut writer = Writer::start_with(&config, &root, address, &token).await;
+    keycloak.arrived(2);
+    let stopping = Instant::now();
+    Command::new("kill")
+        .args(["-TERM", &writer.child.id().to_string()])
+        .status()
+        .unwrap();
+    while writer.child.try_wait().unwrap().is_none() {
+        assert!(stopping.elapsed() < Duration::from_secs(10), "it stops");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let lease = fyrr_writer::lease::LeaseGuard::acquire(&loaded.config)
+        .await
+        .expect("the stopped pull released the lease");
+    lease.release().await.unwrap();
+    keycloak.open(true);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A process whose clients never pause leaves the lease to another process that
 /// waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

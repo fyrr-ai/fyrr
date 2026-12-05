@@ -208,7 +208,9 @@ Other costs to add when they apply:
 - **Directory pulls:** Keycloak and snapshot directories are pulled every
   `identity.directory.sync_interval` (15 min). A pull holds the namespace
   lease, so it writes at least the lease twice (about 5,800 `PUT` a month,
-  $0.03, an estimate), plus the provider's own requests.
+  $0.03, an estimate), plus the provider's own requests. While it reads, each
+  commit tick and each waiting write of the configured namespace reads the
+  head once and finds the lease taken (a write every 0.5 s).
 - **Maintenance:** `writer maintenance` lists and reads the envelopes and
   dataset files it cleans up, and keeps the envelope listings short.
 - **Namespaces nobody writes to:** once an hour `writer serve` with the write

@@ -166,7 +166,11 @@ fyrr writer serve                 # keeps running: sources and the directory on 
 
 `writer serve` pulls the directory every `identity.directory.sync_interval`
 (15 minutes) and publishes changes by the next successful pull and commit;
-a membership change made during a pull may wait for the following pull.
+a membership change made during a pull may wait for the following pull. The
+pull runs beside the service's other work: it holds the namespace lease, so
+writes of the configured namespace wait for it as for any lease holder, while
+commits and writes of other namespaces go on. A stop ends the pull's read and
+releases the lease.
 [Scheduling](deployment.md#scheduling) shows the cron alternative. Every enabled
 user with a verified e-mail in `verified_domains` becomes a
 [canonical user](architecture.md#terms).

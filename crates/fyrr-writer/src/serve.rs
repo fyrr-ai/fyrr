@@ -227,6 +227,11 @@ pub async fn run(
     let mut runs = Runs::new();
     // The pinned dataset of each namespace's served version, between ticks.
     let pins = crate::commit::Pins::default();
+    // The directory pull reads beside the loop. It takes the lease where its
+    // timer fires, as it did inside the loop: the commits and writes of other
+    // namespaces go on while it reads, and those of the configured namespace wait
+    // for the lease as they do for any holder.
+    let mut pull: Option<tokio::task::JoinHandle<Result<serde_json::Value>>> = None;
     'serving: loop {
         // Between two rounds no turn or commit of this loop holds a lease (admin
         // paths and sync workers take theirs outside it): a test moves the clock
@@ -236,8 +241,20 @@ pub async fn run(
         }
         tokio::select! {
             _ = &mut shutdown => break,
-            _ = directory_timer.tick(), if matches!(loaded.config.identity.directory.provider, DirectoryProvider::Keycloak|DirectoryProvider::Snapshot) => {
-                if let Err(error) = crate::directory_pull::pull(&loaded.config, timeout).await {
+            _ = directory_timer.tick(), if pull.is_none() && matches!(loaded.config.identity.directory.provider, DirectoryProvider::Keycloak|DirectoryProvider::Snapshot) => {
+                match crate::lease::Held::acquire(&loaded.config).await {
+                    Ok(lease) => {
+                        let (config, stop) = (loaded.config.clone(), stop_admin.clone());
+                        pull = Some(tokio::spawn(async move {
+                            crate::directory_pull::pull_held(&config, timeout, lease, Some(stop)).await
+                        }));
+                    }
+                    Err(error) => eprintln!("writer_service event=directory_pull_failed code={}", error.as_str()),
+                }
+            },
+            pulled = pulled(&mut pull), if pull.is_some() => {
+                pull = None;
+                if let Err(error) = pulled {
                     eprintln!("writer_service event=directory_pull_failed code={}", error.as_str());
                 }
             },
@@ -318,6 +335,10 @@ pub async fn run(
     queue.close().await;
     stop.store(true, Ordering::Release);
     stop_admin.cancel();
+    // A pull ends its read at the stop and releases the lease.
+    if let Some(pull) = pull {
+        let _ = pull.await;
+    }
     if let Some(metrics) = metrics {
         metrics.abort();
     }
@@ -340,6 +361,16 @@ pub async fn run(
         task.await.map_err(|_| WriterError::AdminServiceFailed)??;
     }
     Ok(serde_json::json!({"stopped":true}))
+}
+
+/// The end of the running directory pull; never, without one.
+async fn pulled(
+    pull: &mut Option<tokio::task::JoinHandle<Result<serde_json::Value>>>,
+) -> Result<serde_json::Value> {
+    match pull {
+        Some(task) => task.await.unwrap_or(Err(WriterError::DirectoryPullFailed)),
+        None => std::future::pending().await,
+    }
 }
 
 enum Round {

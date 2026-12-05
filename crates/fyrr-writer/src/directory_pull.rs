@@ -386,39 +386,56 @@ async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
     Ok(snapshot)
 }
 pub async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value> {
-    // The namespace lease is held from before the read until its publication, so
-    // an older read can never publish after a newer one and restore a grant that
-    // the newer one revoked.
-    crate::lease::LeaseGuard::with(config, |lease| async move {
-        let read_started = fyrr_core::clock::now();
-        let read = async {
-            match config.identity.directory.provider {
-                DirectoryProvider::Keycloak => keycloak(config, read_started).await,
-                DirectoryProvider::Snapshot => read_snapshot(config).await,
-                _ => Err(WriterError::DirectoryPullUnsupported),
-            }
-        };
-        let mut snapshot = tokio::time::timeout(timeout, read)
-            .await
-            .map_err(|_| WriterError::DirectoryPullTimeout)??;
-        // The directory input carries the instant the read started.
-        snapshot.built_at = read_started;
-        // Keycloak links are kept from the snapshot published before: what is read
-        // for them is what the publication compares with.
-        let prior = if config.identity.directory.provider == DirectoryProvider::Keycloak {
-            let prior = crate::directory::Prior::read(config, &lease.head().await?).await?;
-            if let Some(stored) = &prior.snapshot {
-                snapshot.links.clone_from(&stored.links);
-            }
-            Some(prior)
-        } else {
-            None
-        };
-        crate::directory::publish_read(config, &snapshot, &lease, prior)
-            .await
-            .map(|published| published.report(config))
-    })
-    .await
+    let lease = crate::lease::Held::acquire(config).await?;
+    pull_held(config, timeout, lease, None).await
+}
+/// A pull under `lease`, which the caller took. The namespace lease is held from
+/// before the read until its publication, so an older read can never publish
+/// after a newer one and restore a grant that the newer one revoked. `stop`
+/// ends the read, never the publication; the lease is released either way.
+pub(crate) async fn pull_held(
+    config: &Config,
+    timeout: std::time::Duration,
+    lease: crate::lease::Held,
+    stop: Option<tokio_util::sync::CancellationToken>,
+) -> Result<Value> {
+    lease
+        .with(|lease| async move {
+            let read_started = fyrr_core::clock::now();
+            let read = async {
+                match config.identity.directory.provider {
+                    DirectoryProvider::Keycloak => keycloak(config, read_started).await,
+                    DirectoryProvider::Snapshot => read_snapshot(config).await,
+                    _ => Err(WriterError::DirectoryPullUnsupported),
+                }
+            };
+            let read = tokio::time::timeout(timeout, read);
+            let read = match &stop {
+                Some(stop) => tokio::select! {
+                    read = read => read,
+                    () = stop.cancelled() => return Err(WriterError::DirectoryPullFailed),
+                },
+                None => read.await,
+            };
+            let mut snapshot = read.map_err(|_| WriterError::DirectoryPullTimeout)??;
+            // The directory input carries the instant the read started.
+            snapshot.built_at = read_started;
+            // Keycloak links are kept from the snapshot published before: what is read
+            // for them is what the publication compares with.
+            let prior = if config.identity.directory.provider == DirectoryProvider::Keycloak {
+                let prior = crate::directory::Prior::read(config, &lease.head().await?).await?;
+                if let Some(stored) = &prior.snapshot {
+                    snapshot.links.clone_from(&stored.links);
+                }
+                Some(prior)
+            } else {
+                None
+            };
+            crate::directory::publish_read(config, &snapshot, &lease, prior)
+                .await
+                .map(|published| published.report(config))
+        })
+        .await
 }
 
 pub(crate) fn corporate(config: &Config, email: &str) -> bool {
