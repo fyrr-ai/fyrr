@@ -1,5 +1,5 @@
 //! Per-source/per-kind cursor CAS: the lease fences cursor writes, not content publication.
-use crate::lease::{cas_put, new_lease, rewritten, version_of};
+use crate::lease::{HeldLease, new_lease, rewritten, version_of};
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::connector::{CursorState, SyncKind};
@@ -9,9 +9,6 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Pa
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-// The guard's clock is the runtime's, which a test can pause; the same clock
-// as `std::time::Instant` otherwise.
-use tokio::time::Instant;
 
 /// Keep lease failures separate from operation errors with paid-call accounting.
 #[derive(Debug, PartialEq)]
@@ -24,7 +21,7 @@ pub(crate) enum ScopeError<E> {
 pub struct CursorLease {
     store: Arc<dyn ObjectStore>,
     path: Path,
-    held: Mutex<(CursorState, UpdateVersion, Instant)>,
+    held: Mutex<HeldLease<CursorState>>,
     ttl: Duration,
     observed: fyrr_reader::storage::ObservedDurability,
 }
@@ -79,15 +76,6 @@ impl CursorLease {
             release.map_err(ScopeError::Lease)?;
         }
         result.map_err(ScopeError::Operation)
-    }
-
-    fn live(&self, held: &(CursorState, UpdateVersion, Instant)) -> bool {
-        held.2.elapsed() < self.ttl
-            && held
-                .0
-                .lease
-                .as_ref()
-                .is_some_and(|l| l.expires_at > fyrr_core::clock::now())
     }
 
     /// The stored cursor and its version; `None` before the first read.
@@ -219,6 +207,8 @@ impl CursorLease {
     }
 
     pub async fn acquire(config: &Config, source: &str, kind: SyncKind) -> Result<Arc<Self>> {
+        // Before the lease is taken: a failure after it would leave it held.
+        let observed = fyrr_reader::storage::observed_durability(config)?;
         let (store, root) = namespace_store(config)?;
         crate::commit::sources_allowed(config, store.as_ref(), &root).await?;
         let path = cursor_path(&root, source, kind);
@@ -238,9 +228,6 @@ impl CursorLease {
             };
         let created = matches!(mode, PutMode::Create);
         state.schema_version = rewritten::<CursorState>(state.schema_version)?;
-        // The local guard runs from the instant the stored expiry is counted
-        // from, not from the answer: it never outlives the lease it wrote.
-        let started = Instant::now();
         let now = fyrr_core::clock::now();
         if state.lease.as_ref().is_some_and(|l| l.expires_at > now) {
             return Err(WriterError::SyncBusy);
@@ -252,7 +239,7 @@ impl CursorLease {
             ttl,
             format!("{source}:{}:{}:{now}", kind.as_str(), std::process::id()).as_bytes(),
         )?);
-        let result = cas_put(store.as_ref(), &path, &state, mode)
+        let result = HeldLease::take(store.as_ref(), &path, state, mode, Some(ttl))
             .await
             .map_err(|e| match e {
                 object_store::Error::Precondition { .. }
@@ -260,24 +247,32 @@ impl CursorLease {
                 _ => WriterError::StorageUnavailable,
             });
         // A replaced cursor is written before publication may move again.
-        if let Some(namespace) = namespace {
-            namespace.release().await?;
-        }
-        let result = result?;
+        let released = match namespace {
+            Some(namespace) => namespace.release().await,
+            None => Ok(()),
+        };
+        // A failed release is answered before a failed cursor write, as before.
+        let held = result.map_err(|error| released.err().unwrap_or(error))?;
+        let version = held.version.clone();
         let lease = Arc::new(Self {
-            observed: fyrr_reader::storage::observed_durability(config)?,
+            observed,
             store: store.clone(),
             path,
-            held: Mutex::new((state, result.clone(), started)),
+            held: Mutex::new(held),
             ttl,
         });
-        if let Err(error) = crate::commit::sources_allowed(config, store.as_ref(), &root).await {
+        // A failed release gives back the cursor lease taken, as a refusal does.
+        let allowed = match released {
+            Ok(()) => crate::commit::sources_allowed(config, store.as_ref(), &root).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = allowed {
             // A cursor created in a namespace that was deleted meanwhile would
             // outlive it and be taken for the state of a new one. Only this
             // cursor goes: a new incarnation may have written its own.
             if created && error == WriterError::NamespaceUnavailable {
                 let file = fyrr_reader::storage::relative_path(&lease.path, &root);
-                let _ = fyrr_reader::storage::delete_if_match(config, &file, &result).await;
+                let _ = fyrr_reader::storage::delete_if_match(config, &file, &version).await;
             } else {
                 let _ = lease.release().await;
             }
@@ -285,12 +280,15 @@ impl CursorLease {
         }
         Ok(lease)
     }
+    /// The held cursor, while its lease is live.
+    async fn live(&self) -> Result<tokio::sync::MutexGuard<'_, HeldLease<CursorState>>> {
+        let mut held = self.held.lock().await;
+        held.live(self.ttl)
+            .then_some(held)
+            .ok_or(WriterError::SyncLeaseLost)
+    }
     pub async fn state(&self) -> Result<CursorState> {
-        let held = self.held.lock().await;
-        if !self.live(&held) {
-            return Err(WriterError::SyncLeaseLost);
-        }
-        Ok(held.0.clone())
+        Ok(self.live().await?.document.clone())
     }
     /// Before this worker publishes an envelope: the envelope records the
     /// head it was based on and builds on pending envelopes and shared
@@ -302,48 +300,23 @@ impl CursorLease {
         // A cursor advances because an envelope exists, possibly one that an
         // earlier worker published without living to flush its name.
         self.persist_observed().await?;
-        let mut held = self.held.lock().await;
-        if !self.live(&held) {
-            return Err(WriterError::SyncLeaseLost);
-        }
-        state.lease = held.0.lease.clone();
-        let started = Instant::now();
-        state
-            .lease
-            .as_mut()
-            .unwrap_or_else(|| unreachable!("live cursor lease"))
-            .expires_at = fyrr_core::clock::now() + self.ttl;
-        let result = cas_put(
-            self.store.as_ref(),
-            &self.path,
-            &state,
-            PutMode::Update(held.1.clone()),
-        )
-        .await
-        .map_err(|_| WriterError::SyncLeaseLost)?;
-        *held = (state, result, started);
-        Ok(())
+        let mut held = self.live().await?;
+        state.lease = held.document.lease.clone();
+        (held.write(self.store.as_ref(), &self.path, state, Some(self.ttl)))
+            .await
+            .map_err(|_| WriterError::SyncLeaseLost)
     }
     pub async fn release(&self) -> Result<()> {
-        let held = self.held.lock().await;
-        if held.2.elapsed() >= self.ttl {
+        let mut held = self.held.lock().await;
+        if held.since.elapsed() >= self.ttl {
             return Err(WriterError::SyncLeaseLost);
         }
-        let mut state = held.0.clone();
-        state
-            .lease
-            .as_mut()
-            .ok_or(WriterError::SyncLeaseLost)?
-            .expires_at = fyrr_core::clock::now();
-        cas_put(
-            self.store.as_ref(),
-            &self.path,
-            &state,
-            PutMode::Update(held.1.clone()),
-        )
-        .await
-        .map_err(|_| WriterError::SyncLeaseLost)?;
-        Ok(())
+        let mut state = held.document.clone();
+        let lease = state.lease.as_mut().ok_or(WriterError::SyncLeaseLost)?;
+        lease.expires_at = fyrr_core::clock::now();
+        (held.write(self.store.as_ref(), &self.path, state, None))
+            .await
+            .map_err(|_| WriterError::SyncLeaseLost)
     }
     pub(crate) fn keepalive(self: &Arc<Self>) -> crate::lease::Renewal {
         let lease = self.clone();
@@ -351,35 +324,8 @@ impl CursorLease {
             let lease = lease.clone();
             async move {
                 let mut held = lease.held.lock().await;
-                if !lease.live(&held) {
-                    return false;
-                }
-                let mut state = held.0.clone();
-                let started = Instant::now();
-                state
-                    .lease
-                    .as_mut()
-                    .unwrap_or_else(|| unreachable!("live cursor lease"))
-                    .expires_at = fyrr_core::clock::now() + lease.ttl;
-                match cas_put(
-                    lease.store.as_ref(),
-                    &lease.path,
-                    &state,
-                    PutMode::Update(held.1.clone()),
-                )
-                .await
-                {
-                    Ok(result) => *held = (state, result, started),
-                    Err(_) => {
-                        held.0
-                            .lease
-                            .as_mut()
-                            .unwrap_or_else(|| unreachable!("live cursor lease"))
-                            .expires_at = fyrr_core::clock::now();
-                        return false;
-                    }
-                }
-                true
+                let (store, ttl) = (lease.store.as_ref(), lease.ttl);
+                held.live(ttl) && held.renew(store, &lease.path, ttl).await.is_ok()
             }
         })
     }
@@ -388,6 +334,7 @@ impl CursorLease {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use tokio::time::Instant;
 
     pub(crate) async fn renewal_finishes_before_release(config: &Config) {
         let mut lease = CursorLease::acquire(config, "renewal", SyncKind::Members)

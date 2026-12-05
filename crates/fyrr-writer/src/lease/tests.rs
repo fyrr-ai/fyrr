@@ -187,8 +187,9 @@ async fn slow_observed_flush_does_not_block_renewal_on_local_storage() {
         let (guard, renewed) = (lease.clone(), renewed.clone());
         tokio::spawn(async move {
             let mut state = guard.state.lock().await;
-            let head = state.head.clone();
-            let written = guard.write(&mut state, head, HeadWriteStage::Renew).await;
+            let written = (state.held)
+                .renew(guard.store.as_ref(), &guard.path, guard.ttl)
+                .await;
             renewed.store(written.is_ok(), Ordering::SeqCst);
         })
     };
@@ -465,4 +466,170 @@ async fn renewals_finish_before_release_on_real_s3() {
     });
     namespace_renewal(&config).await;
     crate::sync_lease::tests::renewal_finishes_before_release(&config).await;
+}
+
+/// Sets the stored lease of the document at `file` to have run out a second ago, as
+/// a process whose clock is ahead finds it.
+async fn lapse(config: &Config, file: &str) {
+    let (store, root) = namespace_store(config).unwrap();
+    let path = Path::from(format!("{root}/{file}"));
+    let object = store.get(&path).await.unwrap();
+    let version = version_of(&object.meta);
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&object.bytes().await.unwrap()).unwrap();
+    document["lease"]["expires_at"] =
+        serde_json::to_value(fyrr_core::clock::now() - chrono::TimeDelta::seconds(1)).unwrap();
+    store
+        .put_opts(
+            &path,
+            serde_json::to_vec_pretty(&document).unwrap().into(),
+            object_store::PutOptions {
+                mode: PutMode::Update(version),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// The namespace lease where it must be refused or kept: of two that race for it one
+/// wins; a holder paused past its TTL is refused, though storage still names it;
+/// once its stored expiry has passed another takes it over, with the next epoch; and
+/// a write of a holder whose lease another took is refused.
+#[tokio::test(start_paused = true)]
+async fn the_namespace_lease_is_refused_where_it_lapsed_on_local_storage() {
+    let (config, root) = local_config("lease-edges");
+    let head = put_head(&config).await;
+    let (a, b) = tokio::join!(LeaseGuard::acquire(&config), LeaseGuard::acquire(&config));
+    let (first, refused) = match (a, b) {
+        (Ok(won), Err(error)) | (Err(error), Ok(won)) => (won, error),
+        _ => panic!("two holders"),
+    };
+    assert_eq!(refused, WriterError::CommitterBusy);
+    tokio::time::sleep(first.ttl).await;
+    assert_eq!(first.head().await.err(), Some(WriterError::LeaseLost));
+    assert_eq!(
+        first.publish(head.clone()).await.err(),
+        Some(WriterError::LeaseLost)
+    );
+    lapse(&config, "head.json").await;
+    let second = LeaseGuard::acquire(&config).await.unwrap();
+    assert_eq!(second.holder().epoch, first.holder().epoch + 1);
+    lapse(&config, "head.json").await;
+    let third = LeaseGuard::acquire(&config).await.unwrap();
+    // The second still holds it here, but storage holds the third.
+    assert!(second.head().await.is_ok());
+    assert_eq!(
+        second.publish(head).await.err(),
+        Some(WriterError::HeadCasFailed)
+    );
+    assert_eq!(second.head().await.err(), Some(WriterError::LeaseLost));
+    third.release().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The cursor lease where it must be refused or kept, as the namespace lease above.
+#[tokio::test(start_paused = true)]
+async fn the_cursor_lease_is_refused_where_it_lapsed_on_local_storage() {
+    use crate::sync_lease::CursorLease;
+    use fyrr_core::connector::{CursorState, SyncKind};
+    let (config, root) = local_config("cursor-edges");
+    put_head(&config).await;
+    let file = "cursors/edges-members.json";
+    let acquire = || CursorLease::acquire(&config, "edges", SyncKind::Members);
+    let (a, b) = tokio::join!(acquire(), acquire());
+    let (first, refused) = match (a, b) {
+        (Ok(won), Err(error)) | (Err(error), Ok(won)) => (won, error),
+        _ => panic!("two holders"),
+    };
+    assert_eq!(refused, WriterError::SyncBusy);
+    let state = first.state().await.unwrap();
+    tokio::time::sleep(fyrr_reader::storage::lease_ttl()).await;
+    assert_eq!(first.state().await.err(), Some(WriterError::SyncLeaseLost));
+    assert_eq!(
+        first.write(state.clone()).await.err(),
+        Some(WriterError::SyncLeaseLost)
+    );
+    lapse(&config, file).await;
+    let second = acquire().await.unwrap();
+    let epoch = |lease: &CursorState| lease.lease.as_ref().unwrap().epoch;
+    assert_eq!(epoch(&second.state().await.unwrap()), epoch(&state) + 1);
+    lapse(&config, file).await;
+    let third = acquire().await.unwrap();
+    assert!(second.state().await.is_ok());
+    assert_eq!(
+        second.write(state).await.err(),
+        Some(WriterError::SyncLeaseLost)
+    );
+    third.release().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// When a held lease is renewed and when its holder stops counting it as held, in
+/// paused time from `begun`, its acquisition: renewals start a third of the TTL
+/// apart, and the lease is live until a TTL after the start of the last one.
+async fn renewal_schedule(
+    begun: tokio::time::Instant,
+    ttl: Duration,
+    renewal: Renewal,
+    version: impl AsyncFn() -> Option<String>,
+    live: impl AsyncFn() -> bool,
+) {
+    let moment = Duration::from_millis(1);
+    let mut last = version().await;
+    for third in 1..=3 {
+        let at = begun + ttl * third / 3;
+        tokio::time::sleep_until(at - moment).await;
+        assert_eq!(version().await, last, "renewed before {third}/3 of the TTL");
+        tokio::time::sleep_until(at + moment).await;
+        let now = version().await;
+        assert_ne!(now, last, "not renewed at {third}/3 of the TTL");
+        last = now;
+    }
+    renewal.stop().await.unwrap();
+    tokio::time::sleep_until(begun + ttl * 2 - moment).await;
+    assert!(
+        live().await,
+        "lost before a TTL after the last renewal began"
+    );
+    tokio::time::sleep_until(begun + ttl * 2).await;
+    assert!(
+        !live().await,
+        "held past a TTL after the last renewal began"
+    );
+}
+
+/// Both leases on the same schedule (the namespace lease with its own TTL, the
+/// cursor lease with the configured one).
+#[tokio::test(start_paused = true)]
+async fn both_leases_renew_on_the_same_schedule_on_local_storage() {
+    use crate::sync_lease::CursorLease;
+    use fyrr_core::connector::SyncKind;
+    let (config, root) = local_config("lease-schedule");
+    put_head(&config).await;
+    let (store, root_path) = namespace_store(&config).unwrap();
+    let version = |file: &str| {
+        let (store, path) = (store.clone(), Path::from(format!("{root_path}/{file}")));
+        async move || store.head(&path).await.unwrap().e_tag
+    };
+    let namespace = LeaseGuard::acquire(&config).await.unwrap();
+    let begun = tokio::time::Instant::now();
+    let live = async || namespace.head().await.is_ok();
+    renewal_schedule(
+        begun,
+        namespace.ttl,
+        namespace.keepalive(),
+        version("head.json"),
+        live,
+    )
+    .await;
+    let cursor = CursorLease::acquire(&config, "schedule", SyncKind::Members)
+        .await
+        .unwrap();
+    let begun = tokio::time::Instant::now();
+    let live = async || cursor.state().await.is_ok();
+    let file = "cursors/schedule-members.json";
+    let ttl = fyrr_reader::storage::lease_ttl();
+    renewal_schedule(begun, ttl, cursor.keepalive(), version(file), live).await;
+    std::fs::remove_dir_all(root).unwrap();
 }
