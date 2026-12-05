@@ -1608,9 +1608,14 @@ pub(crate) async fn apply_staged(
         updated_fragment_offsets: None,
     };
     // Against the dataset checked out at `before`: Lance commits on its
-    // object store and manifest. A URI destination would first load the
-    // latest version, which only repeats what `before` holds under the lease;
-    // a version that is not `before`'s successor still fails as foreign below.
+    // object store and manifest. A URI destination first loaded the latest
+    // version, and so failed when the namespace had been deleted or created
+    // again meanwhile (the dataset's path does not name its incarnation). The
+    // stored head, read here right before the version is written, still names
+    // this holder in both of those cases only if neither happened: one GET
+    // instead of the reload's reads. A version that is not `before`'s
+    // successor still fails as foreign below.
+    lease.held_in_storage().await?;
     *dataset = native_step(
         lease,
         Dataset::commit(

@@ -7,16 +7,20 @@
 [fixture]
 documents = 4
 
-# Lance no longer loads the latest version before each staged commit.
+# Lance no longer loads the latest version before each staged commit; the
+# stored head is read once instead, right before the version is written.
 [[expect]]
-match = '^commit [^|]*\| request (GET|HEAD) \S+ dataset\.lance/_versions/'
+match = '^commit [^|]*\| request (GET|HEAD) \S+ dataset\.lance/_versions/[^:]*: (\d+) -> (\d+)$'
 why = "a staged change is committed on the dataset checked out at its read version"
 [[expect]]
 match = '^commit [^|]*\| requests by kind (GET|HEAD) dataset\.lance:'
 why = "the same reads, summed by kind"
 [[expect]]
-match = '^commit [^|]*\| requests? (by kind )?LIST ok \{unresolved\}'
+match = '^commit [^|]*\| (request LIST ok dataset\.lance/_versions|requests by kind LIST dataset\.lance):'
 why = "on S3, the listing of the versions that found the latest one"
+[[expect]]
+match = '^commit [^|]*\| (request GET ok head\.json|requests by kind GET head\.json):'
+why = "the stored head, read before each staged version is written"
 
 [[step]]
 name = "initial"
