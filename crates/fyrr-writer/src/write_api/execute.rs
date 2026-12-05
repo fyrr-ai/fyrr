@@ -503,4 +503,81 @@ mod tests {
             assert_eq!(store.head(&file).await.is_ok(), begun);
         }
     }
+
+    /// The rows of a large body are checked off the runtime: a task beside the
+    /// check, on a runtime of one worker, is not held up by it.
+    #[test]
+    fn a_large_body_is_checked_without_holding_up_the_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_, root) = crate::lease::tests::local_config("stall");
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='stall'\n[namespace.write_api]\nopen=true\n\
+             [namespace.attributes]\ntitle='string'\nprice='int'\n\
+             [storage]\nuri='file://{}'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        let settings = crate::commit::namespace_settings(&config);
+        const ROWS: usize = 20_000;
+        let rows = (0..ROWS)
+            .map(|n| {
+                format!(
+                    r#"{{"id":"d{n}","text":"text {n} {}","title":"t{n}","price":{n}}}"#,
+                    "w ".repeat(50)
+                )
+            })
+            .collect::<Vec<_>>();
+        ROWS_LEFT.set(MAX_ROWS);
+        let body: Payload =
+            serde_json::from_str(&format!(r#"{{"upserts":[{}]}}"#, rows.join(","))).unwrap();
+        // A namespace with no publication yet: nothing is inferred and no
+        // table is read, so the time is the check's.
+        let mut head: ServingHead = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/serving-head/head.json"
+        ))
+        .unwrap();
+        head.namespace = "stall".into();
+        head.content = None;
+        let (gap, checked) = runtime.block_on(async move {
+            let stop = Arc::new(AtomicBool::new(false));
+            let ticker = tokio::spawn({
+                let stop = stop.clone();
+                async move {
+                    let mut longest = Duration::ZERO;
+                    let mut last = std::time::Instant::now();
+                    while !stop.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        let now = std::time::Instant::now();
+                        longest = longest.max(now - last);
+                        last = now;
+                    }
+                    longest
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let checked = tokio::spawn(async move {
+                check(&config, Some(&head), settings, body)
+                    .await
+                    .map(|request| request.upserted)
+                    .map_err(|ApiError(status, code)| (status, code))
+            })
+            .await
+            .unwrap();
+            stop.store(true, Ordering::Release);
+            (ticker.await.unwrap(), checked)
+        });
+        assert_eq!(checked, Ok(ROWS as u64));
+        // Unloaded, the longest gap is about 13 ms with the check off the
+        // runtime and 0.56 to 1.2 s on it; the bound leaves room for a
+        // loaded host.
+        assert!(
+            gap < Duration::from_millis(250),
+            "the runtime stalled {gap:?}"
+        );
+    }
 }
