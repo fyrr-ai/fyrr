@@ -351,21 +351,37 @@ fn grant(seed: u64, rng: &mut Rng, ns: &Namespace, density: f64) {
     assert_eq!(counted, granted.count() as u64, "fetch rows, {context}");
 
     // Vector segments: each answers for some fragments (one does not know
-    // which); its files hold their rows, deleted ones included, and those of a
-    // fragment it was encoded from before (foreign). The fragments of none
-    // are the unindexed tail.
-    for segment in 0..rng.between(2, 3) {
-        let covered: BTreeSet<u32> = ns
+    // which); its files hold their rows, deleted ones included, those of a
+    // fragment it was encoded from before (foreign) and, at times, those of a
+    // fragment the dataset no longer has, or one row twice. The fragments of
+    // none are the unindexed tail. The partition table must give main's
+    // counts, or refuse.
+    let mut physical = BTreeMap::<u32, u64>::new();
+    for row in &ns.rows {
+        *physical.entry((row >> 32) as u32).or_default() += 1;
+    }
+    let gone = ns.fragments.last().unwrap() + 7;
+    // A fragment is answered for by one segment at most, as in Lance.
+    let segments = rng.between(2, 3);
+    // The production budget, shared by the segments of the generation.
+    let mut budget =
+        PreparationReservation::partition_table_bytes(physical.values().copied(), segments);
+    let owner: BTreeMap<u32, u64> = ns
+        .fragments
+        .iter()
+        .map(|fragment| (*fragment, rng.below(segments + 1)))
+        .collect();
+    for segment in 0..segments {
+        let mut covered: BTreeSet<u32> = ns
             .fragments
             .iter()
             .copied()
-            .filter(|_| rng.chance(0.4))
+            .filter(|fragment| owner[fragment] == segment)
             .collect();
         let mut files: BTreeSet<u32> = covered.clone();
         if segment == 0 {
             files.extend(ns.fragments.iter().copied().filter(|_| rng.chance(0.2)));
         }
-        let bitmap = (segment != 2).then_some(&covered);
         let partitions = rng.between(50, 200) as usize;
         let mut files_rows = vec![Vec::new(); partitions];
         for row in &ns.rows {
@@ -373,6 +389,31 @@ fn grant(seed: u64, rng: &mut Rng, ns: &Namespace, density: f64) {
                 files_rows[rng.below(partitions as u64) as usize].push(*row);
             }
         }
+        if rng.chance(0.3) {
+            covered.insert(gone);
+            for offset in 0..rng.between(1, 300) {
+                files_rows[rng.below(partitions as u64) as usize]
+                    .push(u64::from(gone) << 32 | offset);
+            }
+        }
+        // One row of a fragment the segment answers for, listed a second time.
+        let listed: Vec<u64> = files_rows
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|row| {
+                let fragment = (row >> 32) as u32;
+                fragment != gone && segment != 2 && covered.contains(&fragment)
+            })
+            .collect();
+        let twice = rng.chance(0.1) && !listed.is_empty();
+        if twice {
+            let row = listed[rng.below(listed.len() as u64) as usize];
+            files_rows[rng.below(partitions as u64) as usize].push(row);
+        }
+        let bitmap = (segment != 2).then_some(&covered);
+        let (mut table, mut complete) = (row_masks::SegmentTable::new(partitions), true);
+        let (mut admitted_main, mut indexed_main, mut foreign_main) = (Vec::new(), 0, false);
         for (n, rows) in files_rows.into_iter().enumerate() {
             let rows = batches(rng, rows, order, 1_024);
             let got = partition(&rows, bitmap, &eligible);
@@ -386,8 +427,135 @@ fn grant(seed: u64, rng: &mut Rng, ns: &Namespace, density: f64) {
                 },
                 "segment {segment} partition {n}, {context}"
             );
+            admitted_main.push(admitted);
+            indexed_main += indexed;
+            foreign_main |= foreign;
+            for batch in &rows {
+                complete &= table.add(
+                    n,
+                    batch,
+                    |fragment| bitmap.is_some_and(|b| b.contains(&fragment)),
+                    |fragment| physical.get(&fragment).copied(),
+                    &mut budget,
+                );
+            }
         }
+        // A row twice in one segment's files is counted twice by the walk by
+        // row; the table refuses, and the grant walks by row.
+        if twice {
+            assert!(!complete, "a row twice was taken, {context}");
+            continue;
+        }
+        assert!(complete, "segment {segment} refused, {context}");
+        assert!(
+            table.finish(&mut budget),
+            "segment {segment} past its budget, {context}"
+        );
+        assert_eq!(table.indexed_rows(), indexed_main, "indexed, {context}");
+        assert_eq!(
+            table.count(&eligible),
+            Some((admitted_main, foreign_main)),
+            "segment {segment} table, {context}"
+        );
     }
+}
+
+/// Between two models: an old segment holds two fragments and answers for one,
+/// a new one answers for the other. The rows the old one no longer answers for
+/// take no slots, so the table of both fits the budget of the dataset's rows.
+#[test]
+fn a_fragment_in_two_segments_fits_the_budget() {
+    let (a, b): (Vec<u64>, Vec<u64>) =
+        ((0..100).collect(), (0..100).map(|r| 1 << 32 | r).collect());
+    let physical = |fragment: u32| (fragment < 2).then_some(100);
+    let mut budget = PreparationReservation::partition_table_bytes([100, 100], 2);
+    let (mut old, mut new) = (
+        row_masks::SegmentTable::new(2),
+        row_masks::SegmentTable::new(1),
+    );
+    assert!(old.add(0, &a, |f| f == 0, physical, &mut budget));
+    assert!(old.add(1, &b, |f| f == 0, physical, &mut budget));
+    assert!(old.finish(&mut budget));
+    assert!(
+        new.add(0, &b, |f| f == 1, physical, &mut budget),
+        "budget left {budget}"
+    );
+    assert!(new.finish(&mut budget), "budget left {budget}");
+    // A grant of every row of the second fragment: the new segment counts it,
+    // the old one holds it as foreign.
+    let eligible = RowAddrMask::from_allowed(b.iter().copied().collect());
+    assert_eq!(old.count(&eligible), Some((vec![0, 0], true)));
+    assert_eq!(new.count(&eligible), Some((vec![100], false)));
+}
+
+/// Foreign fragments with holes: an old segment holds every second row of
+/// 20 fragments of 2,000 rows and answers for the last one, and a new segment
+/// answers for each other fragment. Their roaring sets take 2 bytes a row, and
+/// the production budget holds them.
+#[test]
+fn foreign_fragments_with_holes_fit_the_budget() {
+    let (fragments, rows) = (20u32, 2_000u64);
+    let physical = |f: u32| (f < fragments).then_some(rows);
+    let mut budget = PreparationReservation::partition_table_bytes(
+        (0..fragments).map(|_| rows),
+        u64::from(fragments),
+    );
+    let held: Vec<u64> = (0..fragments)
+        .flat_map(|f| (0..rows).step_by(2).map(move |o| u64::from(f) << 32 | o))
+        .collect();
+    let mut old = row_masks::SegmentTable::new(1);
+    assert!(old.add(0, &held, |f| f == fragments - 1, physical, &mut budget));
+    assert!(
+        old.finish(&mut budget),
+        "foreign rows past the budget: left {budget}"
+    );
+    for f in 0..fragments - 1 {
+        let all: Vec<u64> = (0..rows).map(|o| u64::from(f) << 32 | o).collect();
+        let mut new = row_masks::SegmentTable::new(1);
+        assert!(
+            new.add(0, &all, |g| g == f, physical, &mut budget),
+            "segment {f}: left {budget}"
+        );
+        assert!(new.finish(&mut budget), "segment {f}: left {budget}");
+    }
+    // Every second row of fragment 0 is foreign to the old segment.
+    let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1u64, 2]));
+    assert_eq!(old.count(&eligible), Some((vec![0], true)));
+    let odd = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1u64, 3]));
+    assert_eq!(old.count(&odd), Some((vec![0], false)));
+}
+
+/// A segment's foreign rows are taken from the budget when it ends: past it,
+/// the table refuses and the budget is left as it was.
+#[test]
+fn foreign_rows_past_the_budget_refuse_the_table() {
+    let physical = |f: u32| (f < 2).then_some(2_000);
+    let held: Vec<u64> = (0..2_000).step_by(2).map(|o| 1 << 32 | o).collect();
+    let mut table = row_masks::SegmentTable::new(1);
+    let mut budget = 1_000;
+    assert!(table.add(0, &held, |f| f == 0, physical, &mut budget));
+    assert_eq!(budget, 1_000, "foreign rows take no slots");
+    assert!(!table.finish(&mut budget));
+    assert_eq!(budget, 1_000);
+}
+
+/// A table past its budget refuses, before it allocates: the grant walks by row.
+#[test]
+fn a_partition_table_past_its_budget_refuses() {
+    let rows: Vec<u64> = (0..100).collect();
+    let physical = |_| Some(100);
+    let mut table = row_masks::SegmentTable::new(1);
+    let mut budget = 527;
+    assert!(!table.add(0, &rows, |_| true, physical, &mut budget));
+    assert_eq!(budget, 527);
+    let mut table = row_masks::SegmentTable::new(1);
+    let mut budget = 528;
+    assert!(table.add(0, &rows, |_| true, physical, &mut budget));
+    assert_eq!(budget, 0);
+    // A row past its fragment's physical rows.
+    let mut budget = 528;
+    let mut table = row_masks::SegmentTable::new(1);
+    assert!(!table.add(0, &[100], |_| true, physical, &mut budget));
 }
 
 #[test]

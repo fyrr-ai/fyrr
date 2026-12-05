@@ -236,7 +236,8 @@ pub(crate) static PARTITION_WALK: Metric = Metric::histogram(
     "fyrr_reader_partition_walk_seconds",
     "Walks of the vector index for the partition maps of a grant, by phase: `roots` takes \
      the roots the generation opened at its first binding (and their files' mirror copy), \
-     `partitions` reads every partition and counts its admitted rows.",
+     `table` reads every partition once per generation, `count` counts a grant's rows from \
+     that table, `partitions` reads and counts by row where the table cannot be used.",
 );
 pub(crate) static PARTITION_WALK_PARTITIONS: Metric = Metric::counter(
     "fyrr_reader_partition_walk_partitions_total",

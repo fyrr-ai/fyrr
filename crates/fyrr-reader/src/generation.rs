@@ -44,6 +44,8 @@ pub(crate) struct PreparationReservation {
     estimate_valid: std::sync::atomic::AtomicBool,
     /// The first settlement decided; later ones keep its outcome.
     settled: std::sync::atomic::AtomicBool,
+    /// Whether the settlement kept room for the partition table.
+    table_room: std::sync::atomic::AtomicBool,
     cold_bytes: u64,
     scratch_bytes: u64,
     warm_bytes: u64,
@@ -288,6 +290,38 @@ impl PreparationReservation {
         let warm = cold.saturating_add(index_bytes).saturating_add(scratch);
         (warm, scratch)
     }
+    /// The partition table of a generation's vector segments
+    /// (`row_masks::SegmentTable`), from the physical rows of each fragment
+    /// and the number of segments. A fragment costs 4 bytes a row and 128 for
+    /// its entry in the segment that answers for it (it has one such segment),
+    /// and, in one segment whose files hold its rows without answering for
+    /// them, the largest a roaring set of them can take, holes included: 2
+    /// bytes a row up to 8 KiB for each 65,536 rows, 8 bytes of header a
+    /// container and 256 a fragment. A segment's foreign set costs 128 more.
+    /// It is optional: the settlement keeps it only out of what the warm
+    /// claim holds beyond the roots (`settle`), and a table that would need
+    /// more is not built; every grant then walks the partitions by row.
+    pub(crate) fn partition_table_bytes(
+        fragments: impl IntoIterator<Item = u64>,
+        segments: u64,
+    ) -> u64 {
+        let fragment = |rows: u64| {
+            let containers = rows.div_ceil(65_536).max(1);
+            let foreign = rows
+                .saturating_mul(2)
+                .min(containers.saturating_mul(8 * 1024))
+                .saturating_add(containers.saturating_mul(8))
+                .saturating_add(256);
+            rows.saturating_mul(4)
+                .saturating_add(128)
+                .saturating_add(foreign)
+        };
+        fragments
+            .into_iter()
+            .fold(segments.saturating_mul(128), |sum, rows| {
+                sum.saturating_add(fragment(rows))
+            })
+    }
     pub(crate) fn acquire(
         config: &Config,
         manifest: &ContentManifest,
@@ -311,6 +345,7 @@ impl PreparationReservation {
                     warm: std::sync::atomic::AtomicBool::new(warm),
                     estimate_valid: std::sync::atomic::AtomicBool::new(true),
                     settled: std::sync::atomic::AtomicBool::new(false),
+                    table_room: std::sync::atomic::AtomicBool::new(false),
                     cold_bytes: cold,
                     scratch_bytes: scratch,
                     warm_bytes,
@@ -327,6 +362,28 @@ impl PreparationReservation {
     /// Whether the claim for opening the vector index is still held.
     pub(crate) fn unsettled(&self) -> bool {
         self.warm() && !self.settled.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Whether the settlement kept room for the partition table.
+    pub(crate) fn table_room(&self) -> bool {
+        self.warm() && self.table_room.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// A warm, settled reservation, with or without room for the partition table.
+    #[cfg(test)]
+    pub(crate) fn settled_for_test(&self, table_room: bool) -> Arc<Self> {
+        let permit = Arc::new(tokio::sync::Semaphore::new(0))
+            .try_acquire_many_owned(0)
+            .unwrap();
+        Arc::new(Self {
+            permit: std::sync::Mutex::new(permit),
+            warm: std::sync::atomic::AtomicBool::new(true),
+            estimate_valid: std::sync::atomic::AtomicBool::new(true),
+            settled: std::sync::atomic::AtomicBool::new(true),
+            table_room: std::sync::atomic::AtomicBool::new(table_room),
+            cold_bytes: self.cold_bytes,
+            scratch_bytes: self.scratch_bytes,
+            warm_bytes: self.warm_bytes,
+            base: None,
+        })
     }
     pub(crate) fn warm_bytes(&self) -> u64 {
         self.warm_bytes
@@ -364,6 +421,7 @@ impl PreparationReservation {
             warm: std::sync::atomic::AtomicBool::new(true),
             estimate_valid: std::sync::atomic::AtomicBool::new(true),
             settled: std::sync::atomic::AtomicBool::new(false),
+            table_room: std::sync::atomic::AtomicBool::new(false),
             cold_bytes: self.cold_bytes,
             scratch_bytes: self.scratch_bytes,
             warm_bytes: self.warm_bytes,
@@ -376,8 +434,17 @@ impl PreparationReservation {
     /// Only the first call settles. The roots' own size grows after it, as
     /// their per-thread search scratch takes the capacity of the largest
     /// search; that growth is bounded and does not undo the settlement.
+    ///
+    /// It keeps `table` bytes for the partition table besides when the claim
+    /// holds them after the roots, their scratch and the cold envelope: what
+    /// main returned to the pool. The table takes nothing the generation did
+    /// not hold, so a reader admits a generation as main does; but the shared
+    /// pool keeps up to `partition_table_bytes` (about 4.1 bytes a row, up to
+    /// 6 for small data files) less headroom than on main for as long as the
+    /// generation serves: less for the other namespaces of an HTTP reader and
+    /// for the next generation of a handover.
     // Bounded numeric accounting at the loss site.
-    pub(crate) fn settle(&self, roots: u64) -> Result<bool> {
+    pub(crate) fn settle(&self, roots: u64, table: u64) -> Result<bool> {
         let mut permit = self.permit.lock().map_err(|_| StorageUnavailable)?;
         if self.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return Ok(self.warm());
@@ -410,6 +477,20 @@ impl PreparationReservation {
             .div_ceil(PAGE_BYTES)
             .saturating_sub(base)
             .min(claimed as u64);
+        let with_table = self
+            .cold_bytes
+            .saturating_add(roots)
+            .saturating_add(self.scratch_bytes)
+            .saturating_add(table)
+            .div_ceil(PAGE_BYTES)
+            .saturating_sub(base);
+        let retained = if table > 0 && with_table <= claimed as u64 {
+            self.table_room
+                .store(true, std::sync::atomic::Ordering::Release);
+            with_table
+        } else {
+            retained
+        };
         let retained = usize::try_from(retained).map_err(|_| StorageUnavailable)?;
         drop(permit.split(claimed - retained));
         Ok(true)

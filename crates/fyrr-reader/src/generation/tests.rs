@@ -99,7 +99,7 @@ fn underestimated_roots_degrade_and_do_not_retry_the_bad_estimate() {
     let reservation = PreparationReservation::acquire(&config, &manifest, 1, pool.clone()).unwrap();
     assert!(reservation.warm());
     let held = reservation.clone();
-    assert!(!reservation.settle(reservation.bytes() + 1).unwrap());
+    assert!(!reservation.settle(reservation.bytes() + 1, 0).unwrap());
     assert!(!held.warm(), "all workers observe cold degradation");
     assert!(
         held.upgrade(pool).is_err(),
@@ -145,12 +145,38 @@ fn settling_returns_the_claim_beyond_the_roots() {
     assert_eq!(reservation.bytes(), pages(warm) * PAGE_BYTES);
     let cold = PreparationReservation::cold_bytes(&config, &manifest, rows);
     let roots = 1024 * 1024;
-    assert!(reservation.settle(roots).unwrap());
+    assert!(reservation.settle(roots, 0).unwrap());
     assert!(reservation.warm() && !reservation.unsettled());
     let kept = pages(cold + roots + scratch);
     assert!(kept < pages(warm));
     assert_eq!(reservation.bytes(), kept * PAGE_BYTES);
     assert_eq!(pool.available_permits() as u64, total as u64 - kept);
+    assert!(!reservation.table_room(), "settle keeps no table");
+
+    // The partition table is kept out of what the claim holds beyond the
+    // roots, never claimed from the pool: with room, the settlement keeps it;
+    // without, the generation settles as main does and has no table. The
+    // estimate, and so the admission of a generation, is main's either way.
+    let settle = |roots: u64, table: u64| {
+        let pool = Arc::new(tokio::sync::Semaphore::new(total));
+        let reservation =
+            PreparationReservation::acquire(&config, &manifest, rows, pool.clone()).unwrap();
+        assert_eq!(reservation.bytes(), pages(warm) * PAGE_BYTES);
+        assert!(reservation.settle(roots, table).unwrap());
+        (reservation.table_room(), reservation.bytes() / PAGE_BYTES)
+    };
+    // Fragments of 2,000 and 8,000 rows and one past a container, 2 segments.
+    let table = PreparationReservation::partition_table_bytes([2_000, 8_000, 70_000], 2);
+    let foreign = 2 * 2_000 + 8 + 256 + 8 * 1024 + 8 + 256 + 2 * 8 * 1024 + 2 * 8 + 256;
+    assert_eq!(table, 4 * 80_000 + 3 * 128 + foreign + 2 * 128);
+    assert_eq!(
+        settle(roots, table),
+        (true, pages(cold + roots + scratch + table))
+    );
+    // Roots that leave less than the table: no table, main's settlement.
+    let full = pages(warm) * PAGE_BYTES - cold - scratch - table + 1;
+    assert_eq!(settle(full, table), (false, pages(cold + full + scratch)));
+    assert_eq!(settle(roots, 0), (false, kept));
 }
 
 /// turn the serving generation cold.
@@ -168,10 +194,10 @@ fn only_the_first_settlement_decides() {
     .unwrap();
     let pool = Arc::new(tokio::sync::Semaphore::new(1024 * 1024));
     let reservation = PreparationReservation::acquire(&config, &manifest, 1, pool).unwrap();
-    assert!(reservation.settle(0).unwrap());
+    assert!(reservation.settle(0, 0).unwrap());
     let settled = reservation.bytes();
     // Alone, this size degrades (see the test above).
-    assert!(reservation.settle(settled + 1).unwrap());
+    assert!(reservation.settle(settled + 1, 0).unwrap());
     assert!(reservation.warm());
     assert_eq!(
         reservation.bytes(),
