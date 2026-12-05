@@ -1659,6 +1659,11 @@ pub(crate) async fn record_transaction(
     if version != before.checked_add(1).ok_or(WriterError::LineageInvalid)? {
         return Err(WriterError::ForeignLineage);
     }
+    // The transaction this commit wrote, read through the manifest in hand:
+    // its UUID is what `verify_lineage` finds again at publication. Without
+    // it, a version replaced after this commit by one with the same read
+    // version (a namespace deleted and written again) would pass there, so
+    // both reads stay.
     let tx = dataset
         .read_version_transaction(version)
         .await?

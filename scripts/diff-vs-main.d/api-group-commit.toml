@@ -1,0 +1,140 @@
+# Concurrent writes of the API published together (#743): eight one-row
+# upserts of distinct ids; four writes whose writer is killed after the first
+# Lance version of their publication, and a write once its lease has expired;
+# then eight writes that mix plain upserts with a write under a condition that
+# is not met, a patch, a delete and an upsert of what is stored. What each
+# write answers and what is published must stay main's.
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write", "admin"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "2s"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[expect]]
+match = '^.* \| (request GET ok api-keys\.json|requests by kind GET api-keys\.json): \d+ -> \d+$'
+why = "the writer reads its API keys again on a timer: how many of those reads fall in a step is timing, also from main to main"
+
+[[expect]]
+match = '^eight writes at once \| state\.history: '
+why = "the eight writes are one Lance version per run of plain writes in their publication, not one per write: the same publications, fewer versions"
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "first"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "first", text = "first", vector = { "$vector" = 0 } }] } , want = 200 }
+
+[[step]]
+name = "eight writes at once"
+parallel = [
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d0", text = "d0", vector = { "$vector" = 0 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d1", text = "d1", vector = { "$vector" = 1 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d2", text = "d2", vector = { "$vector" = 2 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d3", text = "d3", vector = { "$vector" = 3 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d4", text = "d4", vector = { "$vector" = 4 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d5", text = "d5", vector = { "$vector" = 5 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d6", text = "d6", vector = { "$vector" = 6 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d7", text = "d7", vector = { "$vector" = 7 } }] } },
+]
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+# Whether the writer went idle before it stopped is timing.
+ignore_messages = ["^writer_service event=idle$"]
+snapshot_parts = ["settings", "rows"]
+
+# A new writer is killed after Lance wrote the first version of the four
+# writes' publication: none of them is published, and each answers an error.
+[[step]]
+name = "start a writer that dies"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+events = [{ phase = "after", method = "PUT", path = "/_versions/", do = "crash" }]
+snapshot = false
+
+[[step]]
+name = "four writes, killed after a version"
+# What the dying process reads before the kill is timing.
+requests = false
+snapshot_parts = ["settings", "rows"]
+parallel = [
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k0", text = "k0", vector = { "$vector" = 20 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k1", text = "k1", vector = { "$vector" = 21 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k2", text = "k2", vector = { "$vector" = 22 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k3", text = "k3", vector = { "$vector" = 23 } }] } },
+]
+
+[[step]]
+name = "the dead writer"
+stop = "writer"
+snapshot = false
+
+[[step]]
+name = "the dead writer's lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "start the writer again"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "a write after the crash"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k0", text = "k0 again", vector = { "$vector" = 30 } }] }, want = 200 }
+snapshot_parts = ["settings", "rows"]
+
+[[step]]
+name = "a mixed run"
+# Eight at most: the ninth unpublished write of a namespace is `503 busy`.
+# How the eight fall into publications is timing, also from main to main:
+# their answers and the rows they leave are compared.
+requests = false
+snapshot_parts = ["settings", "rows"]
+parallel = [
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "m0", text = "m0", vector = { "$vector" = 10 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "m1", text = "m1", vector = { "$vector" = 11 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d0", text = "d0 if it is d0", vector = { "$vector" = 12 } }], conditions = { d0 = { field = "root_id", op = "eq", value = "nope" } } } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "m2", text = "m2", vector = { "$vector" = 13 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patches = [{ id = "d2", text = "d2 patched", vector = { "$vector" = 17 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d3", text = "d3", vector = { "$vector" = 3 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d1", text = "d1", vector = { "$vector" = 14 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { deletes = ["d4"] } },
+]
+
+[[step]]
+name = "stop the writer at the end"
+stop = "writer"
+# Whether the writer went idle before it stopped is timing.
+ignore_messages = ["^writer_service event=idle$"]
+snapshot_parts = ["settings", "rows"]

@@ -112,11 +112,14 @@ impl<'a> ContentWork<'a> {
                 created = true;
             }
             if let Some(ds) = &mut self.dataset {
-                // No two connector envelopes of a group name one root: each is applied to
-                // what the group found, and the group is one change of the dataset. A
-                // write of the API may depend on those before it.
+                // No two envelopes of a group name one root: each is applied to
+                // what the group found, and the group is one change of the dataset.
+                // A write of the API that reads what is stored (a condition, a
+                // patch, a filter write, an expected prior revision) depends on the
+                // writes before it: it is a change of its own, and so is each run
+                // of the others between such writes.
                 let api = config.namespace.settings.write_api.is_some();
-                for step in group.chunks(if api { 1 } else { group.len() }) {
+                for step in api_steps(&group, api) {
                     let mut roots = BTreeMap::<&str, Vec<String>>::new();
                     let mut fragments = Vec::new();
                     for envelope in step {
@@ -397,5 +400,47 @@ mod tests {
             assert!(!latest.has_successor_version().await.unwrap(), "v2={v2}");
             let _ = std::fs::remove_dir_all(&directory);
         }
+    }
+}
+
+/// The changes of a group: one for a connector group; for the API, one for
+/// each write that reads what is stored, and one for each run of the others.
+fn api_steps<'a>(
+    group: &'a [&'a PreparedEnvelope],
+    api: bool,
+) -> Vec<&'a [&'a PreparedEnvelope]> {
+    if !api {
+        return vec![group];
+    }
+    let mut steps = Vec::new();
+    let mut start = 0;
+    for (at, envelope) in group.iter().enumerate() {
+        if !reads_stored(envelope) {
+            continue;
+        }
+        if start < at {
+            steps.push(&group[start..at]);
+        }
+        steps.push(&group[at..=at]);
+        start = at + 1;
+    }
+    if start < group.len() {
+        steps.push(&group[start..]);
+    }
+    steps
+}
+
+/// Whether a write of the API reads what is stored when it is applied.
+fn reads_stored(envelope: &PreparedEnvelope) -> bool {
+    match &envelope.payload {
+        EnvelopePayload::Content(payload) => {
+            payload.filter_writes.is_some()
+                || payload.documents.iter().any(|document| {
+                    document.patch.is_some()
+                        || document.condition.is_some()
+                        || document.expected_prior_revision.is_some()
+                })
+        }
+        _ => true,
     }
 }

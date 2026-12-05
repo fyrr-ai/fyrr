@@ -1321,6 +1321,9 @@ fixture = "{self.root / "input.json"}"
                 )
             except TimeoutError:
                 return None, "timed out"
+            except (ConnectionError, http.client.RemoteDisconnected):
+                # The server died with the request (a `crash` event).
+                return None, "disconnected"
             if status != 503 or b'"busy"' not in body or attempt == request.get("retry", 0):
                 break
             time.sleep(0.2)
