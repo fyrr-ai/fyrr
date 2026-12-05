@@ -7,8 +7,9 @@
 Builds the writer and reader of `--base` (default `origin/main`) and of `--head`
 (default the working tree) with `scripts/ci`, then runs every scenario of
 `scripts/diff-vs-main.d/` (or the named ones) on a fresh fixture for each.
-The base checkout is a worktree under `target/diff-vs-main/` whose `target/debug`
-is this checkout's, so both builds share one warm `target/`.
+The base checkout (and `--head REV`) is a worktree under `target/diff-vs-main/`
+with its own `target/`: mbx shares the compiled dependencies between them, and
+this checkout's test binaries stay its own.
 
 A scenario is a TOML file: a fixture, then steps. A step runs the CLI on a host
 (`worker` or `commit`), changes an object in storage, or both; events attached to
@@ -20,12 +21,13 @@ Per step it records the exit code and report, the published history (each
 publication's envelopes, rows and Lance version), the rows a reader may read per
 key, `writer status`, the control objects in storage, and the storage requests by
 method, outcome and object (`FYRR_OBJECT_STORE_DIAGNOSTICS`), with run identifiers
-(UUIDs, publication IDs, random hex) normalized. It prints the differences and
+(UUIDs, publication IDs, random hex) normalized; `sha256:` digests of content, such
+as revisions, are compared as they are. It prints the differences and
 exits 1 when one is not declared in the scenario's `expect`.
 
-`--reproduce` runs each scenario on the pair in its `[origin]` table instead (the
-older PR head its review probe ran on, and that head's main) and exits 1 unless
-every difference listed in `origin.finds` shows up.
+`--reproduce` runs each scenario that has an `[origin]` table on that pair instead
+(the older PR head its review probe ran on, and that head's main) and exits 1
+unless every difference listed in `origin.finds` shows up.
 
 Events need the local store's observer, so `--storage s3` (the RustFS fixture of
 `scripts/s3-fixture`) runs only scenarios without events and storage steps.
@@ -84,7 +86,9 @@ def git(*args, cwd=ROOT):
 # ---------------------------------------------------------------- normalization
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-HEX = re.compile(r"(?<![0-9a-zA-Z])[0-9a-f]{16,}(?![0-9a-zA-Z])")
+# Random hex: publication and holder IDs, data file names, digests in object
+# names. A `sha256:` digest of content, such as a revision, is kept.
+HEX = re.compile(r"(?<![0-9a-zA-Z])(?<!sha256:)[0-9a-f]{16,}(?![0-9a-zA-Z])")
 TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)")
 ENVELOPE = re.compile(
     r"env-(?P<source>.+)-(?P<kind>content|permissions|members|reconcile)"
@@ -145,7 +149,7 @@ def messages_of(stderr):
         ):
             continue
         kept.append(re.sub(r"\d+(\.\d+)?(ms|s|µs)\b", "{d}", text(line)))
-    return sorted(set(kept))
+    return sorted(kept)
 
 
 # ---------------------------------------------------------------- embeddings
@@ -1077,7 +1081,11 @@ class Snapshot:
                         f"{hit.get('revision')} {hashlib.sha256(content).hexdigest()[:12]}"
                     )
                 offset += len(hits)
-                if len(hits) < 200 or offset >= 800:
+                if len(hits) < 200:
+                    return {key: sorted(value) for key, value in sorted(rows.items())}
+                if offset + 200 > 1000:
+                    # A listing reaches 1000 documents at most.
+                    rows["{more}"] = ["more than 1000 documents: the rest is not compared"]
                     return {key: sorted(value) for key, value in sorted(rows.items())}
         finally:
             child.stdin.close()
@@ -1163,7 +1171,13 @@ def differences(base, head):
     found = []
 
     def by_name(results):
-        return collections.OrderedDict((r["step"], r) for r in results)
+        """Steps by name; a name used again is `name (2)`, `name (3)`, …"""
+        seen, keyed = collections.Counter(), collections.OrderedDict()
+        for result in results:
+            seen[result["step"]] += 1
+            n = seen[result["step"]]
+            keyed[result["step"] if n == 1 else f"{result['step']} ({n})"] = result
+        return keyed
 
     base, head = by_name(base), by_name(head)
     for name in list(base) + [n for n in head if n not in base]:
@@ -1230,8 +1244,8 @@ def has_events(scenario):
 
 
 def checkout(rev, name):
-    """A worktree under target/diff-vs-main at `rev`, sharing this checkout's
-    target/debug; None for this working tree."""
+    """A worktree under target/diff-vs-main at `rev`, with its own `target/`;
+    None for this working tree."""
     if rev is None:
         return ROOT
     if rev.startswith("origin/"):
@@ -1245,13 +1259,10 @@ def checkout(rev, name):
         if git("status", "--porcelain", cwd=directory):
             die(f"{directory} has local changes")
         git("checkout", "--quiet", "--detach", sha, cwd=directory)
-    (ROOT / "target/debug").mkdir(parents=True, exist_ok=True)
-    (directory / "target").mkdir(exist_ok=True)
     debug = directory / "target/debug"
-    if not debug.is_symlink():
-        if debug.exists():
-            shutil.rmtree(debug)
-        debug.symlink_to(ROOT / "target/debug")
+    if debug.is_symlink():
+        # An earlier version shared this checkout's target/debug.
+        debug.unlink()
     # The connector SDK of that revision, for its embedded interpreter.
     subprocess.run(
         ["mise", "exec", "--", "uv", "sync", "--locked", "--quiet"],
@@ -1332,14 +1343,18 @@ def main():
         if skipped:
             log(f"S3 runs no scenario with events or storage steps: skipping {', '.join(skipped)}")
         scenarios = [s for s in scenarios if not has_events(s)]
+    if arguments.reproduce:
+        plain = [sc["name"] for sc in scenarios if "origin" not in sc]
+        if plain:
+            log(f"no [origin], not reproduced: {', '.join(plain)}")
+        scenarios = [sc for sc in scenarios if "origin" in sc]
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     failed = False
+    used = set()
     pairs = collections.OrderedDict()
     for scenario in scenarios:
         if arguments.reproduce:
-            origin = scenario.get("origin")
-            if not origin:
-                die(f"{scenario['name']} has no [origin]")
-            pair = (origin["base"], origin["head"])
+            pair = (scenario["origin"]["base"], scenario["origin"]["head"])
         else:
             pair = (arguments.base, arguments.head)
         pairs.setdefault(pair, []).append(scenario)
@@ -1349,7 +1364,9 @@ def main():
         for name, rev in (("base", base_rev), ("head", head_rev)):
             directory = checkout(rev, name)
             label = describe(directory)
-            bins = build(directory, "worktree" if rev is None else label, arguments.no_build)
+            kept = "worktree" if rev is None else label
+            used.add(kept)
+            bins = build(directory, kept, arguments.no_build)
             built[name] = {"checkout": directory, "bins": bins, "label": label}
         pair = f"base {built['base']['label']} vs head {built['head']['label']}"
         log(f"{pair}, {arguments.storage} storage")
@@ -1397,6 +1414,10 @@ def main():
                 else "no differences"
             )
             failed |= undeclared > 0 or bool(unfired)
+    # Binaries of revisions this run did not use: each is about 1 GB.
+    for old in (WORK / "bin").glob("*"):
+        if old.name not in used and not arguments.no_build:
+            shutil.rmtree(old)
     if arguments.json:
         arguments.json.write_text(json.dumps(records, indent=1))
     sys.exit(1 if failed else 0)

@@ -8,15 +8,21 @@ request that changes a commit, lease, rights, sync or read path:
 scripts/diff-vs-main                        # every scenario, origin/main vs the working tree
 scripts/diff-vs-main kept-envelope-read     # one scenario
 scripts/diff-vs-main --head some-branch     # a revision instead of the working tree
-scripts/diff-vs-main --reproduce            # each scenario on the older PR head it came from
+scripts/diff-vs-main --reproduce            # each scenario with an [origin] on the older PR head it came from
 eval "$(scripts/s3-fixture env)" && scripts/diff-vs-main --storage s3   # RustFS, scenarios without events
 ```
 
 It exits 1 on a difference that the scenario does not declare in `expect`, and on
 an event that never fired. `--keep` keeps the fixtures (under
 `/dev/shm/fyrr-dvm-<uid>/`), `--json FILE` writes every record, `--no-build` reuses
-the last binaries. The base checkout is `target/diff-vs-main/base`; its
-`target/debug` is this checkout's, so the two builds share one `target/`.
+the last binaries. A default run takes about 20 minutes, most of it the two
+builds.
+
+The base checkout is `target/diff-vs-main/base` (and `--head REV`'s is
+`target/diff-vs-main/head`), each with its own `target/` of several GB; mbx shares
+the compiled dependencies, so a rebuild there is quick. `target/diff-vs-main/bin`
+keeps links to the binaries of the revisions the last run used. Delete
+`target/diff-vs-main` to reclaim the space; it holds nothing else.
 
 ## What it compares, per step
 
@@ -36,8 +42,11 @@ the last binaries. The base checkout is `target/diff-vs-main/base`; its
   (`requests by kind GET envelopes`).
 
 `state.*` is read with main's binary on both sides, so one reader judges both.
-Run identifiers (UUIDs, publication IDs, hex digests, times, Lance's full-text
-part numbers) are normalized; durations and byte counts of reports are `{n}`.
+Run identifiers (UUIDs, publication and holder IDs, random hex such as data file
+names and digests in object names, times, Lance's full-text part numbers) are
+normalized; durations and byte counts of reports are `{n}`. A `sha256:` digest of
+content, such as a revision, is compared as it is. A step name used twice is
+compared as `name (2)` the second time.
 The test providers of the head checkout run on both sides: they are part of the
 scenario.
 
@@ -67,11 +76,14 @@ why = "the branch reads each envelope once"
 name = "writer maintain"
 host = "commit"               # worker (default: has the source files) or commit
 run = ["writer", "maintain"]  # the CLI; `bin = "reader"` for the reader-only build
-input = { epoch = 1, content = [...] }   # input.json of the `incremental` test provider
+input = { epoch = 1, content = [...] }   # input.json of the `incremental` test provider:
+                              # keys in crates/fyrr/tests/providers/fyrr_test_providers/incremental.py
 files = { "sources/0.txt" = false }      # write (a string) or delete (false) fixture files
 storage = [{ do = "replace", target = "envelopes/env:allowed/content/", pick = "last", bytes = "half" }]
 record = ["revisions-seen.json"]         # fixture files the provider writes
 snapshot = true               # false skips state.*
+snapshot_parts = ["history", "objects", "rows", "status"]  # the parts of state.* (default all)
+timeout = 600                 # seconds before the step's process is killed
 requests = true               # false: a step whose requests depend on time
 gate = { storage = [...] }    # at the provider's gate-ready: change storage, then gate-go
 events = [
@@ -102,4 +114,6 @@ Storage changes are made the way fyrr's local store makes them (a staged file wi
 a new version tag, renamed under the object's lock), so events need local
 storage. An HTTP scenario starts a process with `background = "name"` (`run`,
 `ready = "/readyz"`), sends `http = { method, path, body, headers }` steps to it
-(`$VAR` in headers expands), and ends it with `stop = "name"`.
+(`$VAR` in headers expands; `server = "name"` picks one of several, `settle =
+seconds` counts storage requests that long after the answer), and ends it with
+`stop = "name"`.

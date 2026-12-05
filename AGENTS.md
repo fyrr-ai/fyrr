@@ -44,8 +44,10 @@ Show these in the pull request; reviewers check them first.
   budget tests, or a counted run).
 - A change to a commit, lease, rights, sync or read path gives the same
   results and makes no more storage requests than main: run
-  `scripts/diff-vs-main` and show its output, adding a scenario to
-  `scripts/diff-vs-main.d/` when none covers the path.
+  `scripts/diff-vs-main` and show its output, with no differences or with each
+  one declared in the scenario's `expect`. Add a scenario to
+  `scripts/diff-vs-main.d/` when none covers the path. Its `state.*` is read by
+  main's binary, so a reader change needs an `http` step or `bin = "reader"`.
 - Code that splits, matches or highlights text handles non-ASCII input and
   window or token boundaries: run it on such inputs.
 
