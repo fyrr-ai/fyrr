@@ -1,0 +1,130 @@
+# Fable's variant of `scim-changes` (#858 review): the process that takes the
+# lease from the third change between its reads syncs and commits a members
+# change, so the identity the third change read is no longer the published
+# one; its publication fails on the head as on main. Requests of the source
+# workers that a publication wakes are not compared, as in `scim-changes`.
+
+[fixture]
+documents = 2
+# No documents are published before the directory: the snapshot's reader, which
+# has the directory configured, answers only once the directory holds its user,
+# the first one created.
+publish = false
+config = { snapshot = """
+[identity.directory]
+provider = "scim"
+issuer = "https://issuer.one"
+verified_domains = ["example.test"]
+credentials = { env = "SCIM_TOKEN" }
+sync_interval = "5m"
+""" }
+env = { SCIM_TOKEN = "owned-fixture-scim-token-only", OP_TOKEN = "owned-fixture-operator-token-only" }
+append = """
+[identity.directory]
+provider = "scim"
+issuer = "https://issuer.one"
+verified_domains = ["example.test"]
+credentials = { env = "SCIM_TOKEN" }
+sync_interval = "5m"
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "OP_TOKEN" }
+"""
+
+[[expect]]
+match = '\| (request GET ok directory/\d+-\{hex\}\.json|requests by kind GET directory): \d+ -> \d+$'
+why = "a changed SCIM call reads the published snapshot once, and does not read back the one it has just written"
+
+[[expect]]
+match = '^stop the service \| messages\[\d+\]: '
+why = "each failed SCIM call logs one line with its closed code (scim_failed); the lines after them shift, and writer_busy shows the time it was logged"
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "start the service"
+background = "writer"
+host = "worker"
+run = ["writer", "serve", "--jobs", "1"]
+# Every path needs a token: unasked, the server answers 401 once it is up.
+ready = { path = "/scim/v2/ServiceProviderConfig", status = 401 }
+snapshot = false
+events = [
+  # The second change has read the published identity, snapshot and state.
+  { phase = "after", method = "GET", path = "directory/state-", nth = 1, do = "run", steps = [
+    { name = "a change while the lease is held", http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "busy@example.test", active = true, emails = [{ value = "busy@example.test", primary = true }] } }, snapshot = false },
+  ] },
+  # The third change (the replay of the first reads the state too) has read
+  # them: its lease expires and another process takes the lease and publishes.
+  { phase = "after", method = "GET", path = "directory/state-", nth = 3, do = ["replace", "run"], target = "head.json", set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [
+    { name = "members change", input = { epoch = 2, members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }, { id = "v", email = "other@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:v"] }] }] }, run = ["writer", "sync", "incremental", "--kind", "members"], snapshot = false },
+    { name = "commit the members", host = "commit", run = ["writer", "commit"], snapshot = false },
+  ] },
+]
+
+[[step]]
+name = "first user"
+http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN", "Idempotency-Key" = "first" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "fixture@example.test", active = true, emails = [{ value = "fixture@example.test", primary = true }] }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "second user, with a change while it holds the lease"
+http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "second@example.test", active = true, emails = [{ value = "second@example.test", primary = true }] }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "first user again, replayed"
+http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN", "Idempotency-Key" = "first" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "fixture@example.test", active = true, emails = [{ value = "fixture@example.test", primary = true }] }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "third user, its lease taken"
+http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "third@example.test", active = true, emails = [{ value = "third@example.test", primary = true }] }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "third user again"
+http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "third@example.test", active = true, emails = [{ value = "third@example.test", primary = true }] }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "a group"
+http = { method = "POST", path = "/scim/v2/Groups", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:Group"], displayName = "staff" }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "list users"
+http = { method = "GET", path = "/scim/v2/Users?filter=userName%20eq%20%22third@example.test%22", headers = { Authorization = "Bearer $SCIM_TOKEN" }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "list groups"
+http = { method = "GET", path = "/scim/v2/Groups", headers = { Authorization = "Bearer $SCIM_TOKEN" }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "unknown user"
+http = { method = "GET", path = "/scim/v2/Users/unknown", headers = { Authorization = "Bearer $SCIM_TOKEN" }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "stop the service"
+stop = "writer"

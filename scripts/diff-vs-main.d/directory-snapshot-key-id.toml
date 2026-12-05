@@ -1,0 +1,37 @@
+# A directory snapshot whose hashing key differs from the identity's (Astra's
+# case, #858): refused as `directory_snapshot_invalid` before the stored
+# snapshot is read, as on main, and so also with a rotated encryption key.
+
+[[expect]]
+match = '^valid initial snapshot \| (request GET ok directory/\d+-\{hex\}\.json|requests by kind GET directory): 1 -> 0$'
+why = "a pull that publishes builds the identity from the snapshot it has just written, not from a read of it"
+
+[fixture]
+sources = false
+append = """
+[identity.directory]
+provider = "snapshot"
+snapshot_file = "snapshot.json"
+"""
+[[step]]
+name = "create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "valid initial snapshot"
+run = ["writer","sync","--directory"]
+snapshot = false
+files = { "snapshot.json" = "{\"schema_version\": \"1.1\", \"namespace\": \"diff-fixture\", \"provider\": \"snapshot\", \"built_at\": \"2026-10-04T00:00:00Z\", \"hashing\": {\"algorithm\": \"hmac-sha256\", \"key_id\": \"namespace-v1\"}, \"users\": [{\"key\": \"key:1111111111111111111111111111111111111111111111111111111111111111\", \"token\": \"tok:2222222222222222222222222222222222222222222222222222222222222222\", \"active\": true, \"aliases\": [\"key:3333333333333333333333333333333333333333333333333333333333333333\"], \"subjects\": [\"key:4444444444444444444444444444444444444444444444444444444444444444\"]}], \"groups\": [{\"token\": \"tok:5555555555555555555555555555555555555555555555555555555555555555\", \"members\": [\"key:1111111111111111111111111111111111111111111111111111111111111111\"]}], \"links\": []}" }
+
+[[step]]
+name = "different hashing key id"
+run = ["writer","sync","--directory"]
+snapshot = false
+files = { "snapshot.json" = "{\"schema_version\": \"1.1\", \"namespace\": \"diff-fixture\", \"provider\": \"snapshot\", \"built_at\": \"2026-10-04T00:00:00Z\", \"hashing\": {\"algorithm\": \"hmac-sha256\", \"key_id\": \"namespace-v2\"}, \"users\": [{\"key\": \"key:1111111111111111111111111111111111111111111111111111111111111111\", \"token\": \"tok:2222222222222222222222222222222222222222222222222222222222222222\", \"active\": true, \"aliases\": [\"key:3333333333333333333333333333333333333333333333333333333333333333\"], \"subjects\": [\"key:4444444444444444444444444444444444444444444444444444444444444444\"]}], \"groups\": [{\"token\": \"tok:5555555555555555555555555555555555555555555555555555555555555555\", \"members\": [\"key:1111111111111111111111111111111111111111111111111111111111111111\"]}], \"links\": []}" }
+
+[[step]]
+name = "different hashing key id and rotated encryption key"
+run = ["writer","sync","--directory"]
+snapshot = false
+env = { FYRR_TEST_ENCRYPTION_KEY = "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4" }

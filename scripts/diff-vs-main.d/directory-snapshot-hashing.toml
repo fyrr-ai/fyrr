@@ -1,0 +1,37 @@
+# Fable's probe (#858 review): a directory pull of the `snapshot` provider that is
+# refused because the file's hashing differs from the published identity's.
+
+[[expect]]
+match = '^(first pull|changed pull) \| (request GET ok directory/\d+-\{hex\}\.json|requests by kind GET directory): \d+ -> \d+$'
+why = "a pull that publishes builds the identity from the snapshot it has just written, not from a read of it"
+
+[fixture]
+documents = 2
+append = """
+[identity.directory]
+provider = "snapshot"
+snapshot_file = "directory.json"
+"""
+
+[[step]]
+name = "first pull"
+files = { "directory.json" = '{"schema_version":"1.1","namespace":"diff-fixture","provider":"file","built_at":"2026-10-04T00:00:00Z","hashing":{"algorithm":"hmac-sha256","key_id":"namespace-v1"},"users":[{"key":"key:1111111111111111111111111111111111111111111111111111111111111111","token":"tok:2222222222222222222222222222222222222222222222222222222222222222","active":true,"aliases":[],"subjects":[]}],"groups":[],"links":[]}' }
+run = ["writer", "sync", "--directory"]
+snapshot_parts = ["history", "objects", "status"]
+
+[[step]]
+name = "same pull again"
+run = ["writer", "sync", "--directory"]
+snapshot_parts = ["history", "objects", "status"]
+
+[[step]]
+name = "pull with another hashing key"
+files = { "directory.json" = '{"schema_version":"1.1","namespace":"diff-fixture","provider":"file","built_at":"2026-10-04T00:00:00Z","hashing":{"algorithm":"hmac-sha256","key_id":"namespace-v2"},"users":[{"key":"key:1111111111111111111111111111111111111111111111111111111111111111","token":"tok:2222222222222222222222222222222222222222222222222222222222222222","active":false,"aliases":[],"subjects":[]}],"groups":[],"links":[]}' }
+run = ["writer", "sync", "--directory"]
+snapshot_parts = ["history", "objects", "status"]
+
+[[step]]
+name = "changed pull"
+files = { "directory.json" = '{"schema_version":"1.1","namespace":"diff-fixture","provider":"file","built_at":"2026-10-04T00:00:00Z","hashing":{"algorithm":"hmac-sha256","key_id":"namespace-v1"},"users":[{"key":"key:1111111111111111111111111111111111111111111111111111111111111111","token":"tok:2222222222222222222222222222222222222222222222222222222222222222","active":false,"aliases":[],"subjects":[]}],"groups":[],"links":[]}' }
+run = ["writer", "sync", "--directory"]
+snapshot_parts = ["history", "objects", "status"]

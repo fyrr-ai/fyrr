@@ -142,12 +142,91 @@ pub(crate) fn bindings(
         .collect()
 }
 
+/// What a directory publication reads before it writes: the identity that the
+/// head the lease holds names, and the directory snapshot that identity holds.
+/// Both are immutable objects under their names, and only this holder moves the
+/// head, so what was read under the lease stays what the head names.
+pub(crate) struct Prior {
+    /// The identity pointer of the head it was read from.
+    pointer: fyrr_core::publication::GenerationPointer,
+    identity: std::sync::Arc<IdentityArtifact>,
+    pub(crate) snapshot: Option<DirectorySnapshot>,
+}
+impl Prior {
+    pub(crate) async fn read(
+        config: &Config,
+        head: &fyrr_core::publication::ServingHead,
+    ) -> Result<Self> {
+        let identity = Self::identity(config, head).await?;
+        let snapshot = crate::directory_pull::stored(config, &identity).await?;
+        Ok(Self {
+            pointer: head.identity.clone(),
+            identity,
+            snapshot,
+        })
+    }
+
+    async fn identity(
+        config: &Config,
+        head: &fyrr_core::publication::ServingHead,
+    ) -> Result<std::sync::Arc<IdentityArtifact>> {
+        let (store, root) = namespace_store(config)?;
+        Ok(fyrr_reader::storage::artifact(
+            config,
+            store.as_ref(),
+            &root,
+            &head.incarnation,
+            &head.identity,
+        )
+        .await?)
+    }
+}
+
+/// What [`publish_held`] did.
+pub(crate) enum Published {
+    /// The snapshot equals the one published: nothing was written.
+    Unchanged { generation: u64 },
+    Changed {
+        generation: u64,
+        identity: IdentityArtifact,
+    },
+}
+impl Published {
+    /// The report `writer sync` prints of a directory pull.
+    pub(crate) fn report(&self, config: &Config) -> serde_json::Value {
+        match self {
+            Self::Unchanged { generation } => {
+                serde_json::json!({"identity_generation": generation, "changed": false})
+            }
+            Self::Changed {
+                generation,
+                identity,
+            } => {
+                serde_json::json!({"identity_generation": generation, "changed": true, "principals": identity.principals.len(), "over_limit_subjects": identity.principals.iter().filter(|p| p.tokens.len() > config.identity.max_tokens_per_user as usize).count(), "artifact_bytes": json_len(identity, Json::Contract)})
+            }
+        }
+    }
+}
+
 /// The pull and SCIM adapters publish through the same holder.
 pub async fn publish_held(
     config: &Config,
     snapshot: &DirectorySnapshot,
     lease: &crate::lease::LeaseGuard,
 ) -> Result<serde_json::Value> {
+    publish_read(config, snapshot, lease, None)
+        .await
+        .map(|published| published.report(config))
+}
+
+/// [`publish_held`], with `prior` when the caller read it under this lease: it
+/// is not read again.
+pub(crate) async fn publish_read(
+    config: &Config,
+    snapshot: &DirectorySnapshot,
+    lease: &crate::lease::LeaseGuard,
+    prior: Option<Prior>,
+) -> Result<Published> {
     snapshot
         .validate()
         .map_err(|_| WriterError::DirectorySnapshotInvalid)?;
@@ -157,29 +236,35 @@ pub async fn publish_held(
 
     let (store, root) = namespace_store(config)?;
     let mut head = lease.head().await?;
-    let current: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.identity,
-    )
-    .await?;
+    // Read from another head, which only a publication of this holder makes,
+    // it is read again. Not read, it is read as `main` read it: the identity,
+    // the hashing it names, and only then the stored snapshot.
+    let (current, stored) = match prior {
+        Some(prior) if prior.pointer == head.identity => (prior.identity, prior.snapshot),
+        _ => {
+            let identity = Prior::identity(config, &head).await?;
+            if snapshot.hashing != identity.hashing {
+                return Err(WriterError::DirectorySnapshotInvalid);
+            }
+            let stored = crate::directory_pull::stored(config, &identity).await?;
+            (identity, stored)
+        }
+    };
     if snapshot.hashing != current.hashing {
         return Err(WriterError::DirectorySnapshotInvalid);
     }
     // Directory timestamps are not identity: compare the canonical resource
     // content at the prior instant before deriving a new immutable input.
-    if let Some(mut prior) = crate::directory_pull::current(config, &head).await? {
+    if let Some(mut prior) = stored {
         let prior_at = prior.built_at;
         prior.built_at = snapshot.built_at;
         if &prior == snapshot {
             if snapshot.built_at < prior_at {
                 return Err(WriterError::DirectorySnapshotStale);
             }
-            return Ok(
-                serde_json::json!({"identity_generation":head.identity.generation,"changed":false}),
-            );
+            return Ok(Published::Unchanged {
+                generation: head.identity.generation,
+            });
         }
     }
     let bytes = write_contract(snapshot);
@@ -211,7 +296,7 @@ pub async fn publish_held(
         kind: IdentityInputKind::Directory,
         id: snapshot.provider.clone(),
         object,
-        digest: hash,
+        digest: hash.clone(),
         read_at: snapshot.built_at,
     });
     let generation = head
@@ -229,16 +314,27 @@ pub async fn publish_held(
     )
     .await?;
     // Equal content returned above: `inputs` hold the new directory object, so
-    // the identity differs from the current one.
-    let next = crate::membership::build(config, &inputs, &policy, &[], configured, epoch).await?;
+    // the identity differs from the current one. Its snapshot is the one just
+    // written, which is not read back.
+    let next = crate::membership::build(
+        config,
+        &inputs,
+        &policy,
+        &[],
+        configured,
+        epoch,
+        Some((snapshot, &hash)),
+    )
+    .await?;
     head.identity =
         crate::prepare::put_generation(store.as_ref(), &root, "identity", generation, &next)
             .await?;
     head.updated_at = fyrr_core::clock::now();
     lease.publish(head).await?;
-    Ok(
-        serde_json::json!({"identity_generation": generation, "changed": true, "principals": next.principals.len(), "over_limit_subjects": next.principals.iter().filter(|p| p.tokens.len() > config.identity.max_tokens_per_user as usize).count(), "artifact_bytes": json_len(&next, Json::Contract)}),
-    )
+    Ok(Published::Changed {
+        generation,
+        identity: next,
+    })
 }
 
 #[cfg(test)]
