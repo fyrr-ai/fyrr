@@ -438,7 +438,11 @@ impl PreparationReservation {
     /// It keeps `table` bytes for the partition table besides when the claim
     /// holds them after the roots, their scratch and the cold envelope: what
     /// main returned to the pool. The table takes nothing the generation did
-    /// not hold, so a reader admits and warms what main does.
+    /// not hold, so a reader admits a generation as main does; but the shared
+    /// pool keeps up to `partition_table_bytes` (about 4.1 bytes a row, up to
+    /// 6 for small data files) less headroom than on main for as long as the
+    /// generation serves: less for the other namespaces of an HTTP reader and
+    /// for the next generation of a handover.
     // Bounded numeric accounting at the loss site.
     pub(crate) fn settle(&self, roots: u64, table: u64) -> Result<bool> {
         let mut permit = self.permit.lock().map_err(|_| StorageUnavailable)?;

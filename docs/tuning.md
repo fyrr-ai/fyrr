@@ -585,9 +585,12 @@ handover reserves two warm claims and native cache capacity. Once the roots
 are open the warm claim returns what it holds beyond them, but keeps 4 bytes
 per physical row, and up to 2 more for data files below 65,536 rows (at most
 8 KiB for every 65,536 rows of a larger one), for the partition table that the
-first dense search of a generation reads, when the claim has that room; a generation without it serves the same answers and
-reads the partitions for each subject instead. The claim itself, and so what
-a reader needs to open a namespace, does not grow.
+first dense search of a generation reads, when the claim has that room; a
+generation without it serves the same answers and reads the partitions for
+each subject instead. The claim itself, and so what a reader needs to open a
+namespace, does not grow, but those bytes stay out of the shared memory pool
+while the generation serves: the other namespaces of an HTTP reader, and the
+next generation of a publication handover, have that much less headroom.
 
 Measured on 3,000,000 rows of 128 dimensions with eight workers (93.6 MiB of
 vector index files, 447 MiB of all index files, 60 data files), the warm claim is 204 MiB and
