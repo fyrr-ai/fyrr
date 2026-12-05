@@ -118,21 +118,51 @@ pub(crate) fn effective_readers(own: Option<&[String]>, document: &[String]) -> 
 }
 
 pub fn reader_token(config: &Config, source: &str, token: &str) -> Result<String> {
-    let sync = config
-        .sources
-        .iter()
-        .find(|s| s.id == source)
-        .is_some_and(|s| s.permissions == fyrr_core::config::PermissionsMode::Sync);
-    fyrr_reader::storage::hash_principal(
-        config,
-        "tok",
-        &if sync {
-            format!("{source}:{token}")
-        } else {
-            token.into()
-        },
-    )
-    .map_err(WriterError::from)
+    SourceTokens::new(config, &fyrr_reader::storage::Hasher::new(config), source).token(token)
+}
+
+/// The reader tokens of one source, hashed with one [`Hasher`]: whether the
+/// source syncs its permissions, which scopes its tokens, is looked up once.
+///
+/// [`Hasher`]: fyrr_reader::storage::Hasher
+pub(crate) struct SourceTokens<'a> {
+    hasher: &'a fyrr_reader::storage::Hasher<'a>,
+    source: &'a str,
+    sync: bool,
+}
+
+impl<'a> SourceTokens<'a> {
+    pub(crate) fn new(
+        config: &Config,
+        hasher: &'a fyrr_reader::storage::Hasher<'a>,
+        source: &'a str,
+    ) -> Self {
+        let sync = config
+            .sources
+            .iter()
+            .find(|s| s.id == source)
+            .is_some_and(|s| s.permissions == fyrr_core::config::PermissionsMode::Sync);
+        Self {
+            hasher,
+            source,
+            sync,
+        }
+    }
+
+    /// [`reader_token`] of `token` in this source.
+    pub(crate) fn token(&self, token: &str) -> Result<String> {
+        let source = self.source;
+        self.hasher
+            .principal(
+                "tok",
+                &if self.sync {
+                    format!("{source}:{token}")
+                } else {
+                    token.into()
+                },
+            )
+            .map_err(WriterError::from)
+    }
 }
 pub fn permission_readers(
     config: &Config,

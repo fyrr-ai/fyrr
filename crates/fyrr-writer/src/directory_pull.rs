@@ -7,7 +7,7 @@ use fyrr_core::{
     directory::{DirectoryGroup, DirectorySnapshot, DirectoryUser},
     identity::{HashingScheme, IdentityArtifact, IdentityInputKind},
 };
-use fyrr_reader::storage::{hash_principal, namespace_store};
+use fyrr_reader::storage::{Hasher, hash_principal, namespace_store};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -289,6 +289,7 @@ async fn keycloak(
     let mut pending = api.pages(&["groups"], GROUP_FIELDS).await?;
     let mut groups = BTreeMap::<String, DirectoryGroup>::new();
     let mut membership_count = 0usize;
+    let hasher = Hasher::new(config);
     while let Some(raw) = pending.pop() {
         let id = text(&raw, "id")?.to_owned();
         if groups.contains_key(&id) || groups.len() >= 100_000 {
@@ -301,14 +302,10 @@ async fn keycloak(
         if membership_count > 1_000_000 {
             return Err(WriterError::DirectoryPullLimit);
         }
-        let token = hash_principal(config, "tok", &format!("grp:keycloak:{id}"))?;
+        let token = hasher.principal("tok", &format!("grp:keycloak:{id}"))?;
         let mut members = Vec::new();
         for child in &children {
-            members.push(hash_principal(
-                config,
-                "tok",
-                &format!("grp:keycloak:{}", text(child, "id")?),
-            )?);
+            members.push(hasher.principal("tok", &format!("grp:keycloak:{}", text(child, "id")?))?);
         }
         groups.insert(id, DirectoryGroup { token, members });
         pending.extend(children);
@@ -531,6 +528,7 @@ fn keycloak_users(
 ) -> Result<BTreeMap<String, String>> {
     let mut user_keys = BTreeMap::new();
     let mut ids = BTreeSet::new();
+    let hasher = Hasher::new(config);
     for raw in users {
         let id = text(raw, "id")?;
         if !ids.insert(id) {
@@ -544,16 +542,16 @@ fn keycloak_users(
                 |e| e.trim().to_lowercase(),
             );
         let corporate = corporate(config, &email);
-        let key = hash_principal(config, "key", &email)?;
+        let key = hasher.principal("key", &email)?;
         user_keys.insert(id.to_owned(), key.clone());
         snapshot.users.push(DirectoryUser {
             key,
-            token: hash_principal(config, "tok", &format!("usr:{email}"))?,
+            token: hasher.principal("tok", &format!("usr:{email}"))?,
             active: raw["enabled"].as_bool() == Some(true)
                 && raw["emailVerified"].as_bool() == Some(true)
                 && corporate,
             aliases: Vec::new(),
-            subjects: vec![crate::directory::subject_key(config, issuer, id)?],
+            subjects: vec![crate::directory::subject_key_with(&hasher, issuer, id)?],
         });
     }
     Ok(user_keys)

@@ -1,0 +1,116 @@
+# From #738 part b: the writer keys one HMAC per loop (`Hasher`) instead of one
+# per value, and hashes each group token of a source snapshot once per build.
+# Every hash, the identity it publishes, its storage requests and its refusals
+# must equal main's: through a Keycloak pull, a nested members snapshot, an API
+# key rotated with `writer keys`, a rotated hashing key and a missing one.
+#
+# The realm (`Keycloak` in scripts/diff-vs-main): users u00000…u00039
+# (`user-N@example.test`), groups g000…g004, user N in groups N % 5 and 7N % 5.
+
+[fixture]
+documents = 8
+keycloak = { users = 40, groups = 5 }
+env = { FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000061" }
+append = """
+[[identity.api_keys]]
+name = "reader"
+key = { env = "FYRR_TEST_READ_KEY" }
+readers = ["grp:allow", "grp:outer"]
+"""
+
+[[step]]
+name = "first pull"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+
+# Directory users by e-mail, one unknown user, and groups nested three deep: each
+# group token is granted to many members.
+[[step]]
+name = "sync members"
+input = { epoch = 1, members = [{ users = [
+    { id = "a", email = "user-1@example.test", email_verification = "verified_corporate", active = true },
+    { id = "b", email = "user-2@example.test", email_verification = "verified_corporate", active = true },
+    { id = "c", email = "user-3@example.test", email_verification = "verified_corporate", active = true },
+    { id = "d", email = "user-4@example.test", email_verification = "verified_corporate", active = true },
+    { id = "e", email = "nobody@example.test", email_verification = "verified_corporate", active = true },
+    { id = "f", email = "user-6@example.test", email_verification = "verified_corporate", active = false },
+  ], groups = [
+    { id = "inner", members = ["usr:a", "usr:b", "usr:e"] },
+    { id = "middle", members = ["grp:inner", "usr:c", "usr:f"] },
+    { id = "outer", members = ["grp:middle", "usr:d", "grp:inner"] },
+    { id = "cycle", members = ["grp:outer", "grp:cycle"] },
+  ] }] }
+run = ["writer", "sync", "incremental", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit members"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "publish the keys"
+host = "commit"
+run = ["writer", "keys"]
+
+[[step]]
+name = "rotate the API key"
+host = "commit"
+env = { FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000062" }
+run = ["writer", "keys"]
+
+[[step]]
+name = "pull with the rotated API key"
+host = "commit"
+env = { FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000062" }
+run = ["writer", "sync", "--directory"]
+
+# Every key and token is hashed again under the new key.
+[[step]]
+name = "pull with a rotated hashing key"
+host = "commit"
+env = { FYRR_TEST_SECRET = "fyrr-rotated-test-secret", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000062" }
+run = ["writer", "sync", "--directory"]
+
+[[step]]
+name = "sync members with the rotated hashing key"
+env = { FYRR_TEST_SECRET = "fyrr-rotated-test-secret" }
+input = { epoch = 2, members = [{ users = [
+    { id = "a", email = "user-1@example.test", email_verification = "verified_corporate", active = true },
+    { id = "c", email = "user-3@example.test", email_verification = "verified_corporate", active = true },
+  ], groups = [
+    { id = "inner", members = ["usr:a"] },
+    { id = "outer", members = ["grp:inner", "usr:c"] },
+  ] }] }
+run = ["writer", "sync", "incremental", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit with the rotated hashing key"
+host = "commit"
+env = { FYRR_TEST_SECRET = "fyrr-rotated-test-secret", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000062" }
+run = ["writer", "commit"]
+
+[[step]]
+name = "publish the keys under the rotated hashing key"
+host = "commit"
+env = { FYRR_TEST_SECRET = "fyrr-rotated-test-secret", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000062" }
+run = ["writer", "keys"]
+
+# Without a hashing key every hashing step is refused, as on main.
+[[step]]
+name = "pull without a hashing key"
+host = "commit"
+env = { FYRR_TEST_SECRET = "" }
+run = ["writer", "sync", "--directory"]
+
+[[step]]
+name = "keys without a hashing key"
+host = "commit"
+env = { FYRR_TEST_SECRET = "" }
+run = ["writer", "keys"]
+
+[[step]]
+name = "pull with the first hashing key again"
+host = "commit"
+run = ["writer", "sync", "--directory"]

@@ -6,18 +6,20 @@ use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind, Su
 use fyrr_core::limits::{Json, json_len};
 use fyrr_core::{Contract, write_contract};
 use fyrr_reader::embedding::digest;
-use fyrr_reader::storage::{hash_principal, namespace_store};
+use fyrr_reader::storage::{Hasher, namespace_store};
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The issuer is part of the identity; equal subjects from different issuers differ.
 pub fn subject_key(config: &Config, issuer: &str, subject: &str) -> Result<String> {
-    hash_principal(
-        config,
-        "key",
-        &format!("oidc:{}:{issuer}{subject}", issuer.len()),
-    )
-    .map_err(WriterError::from)
+    subject_key_with(&Hasher::new(config), issuer, subject)
+}
+
+/// [`subject_key`] with `hasher`'s key.
+pub(crate) fn subject_key_with(hasher: &Hasher<'_>, issuer: &str, subject: &str) -> Result<String> {
+    hasher
+        .principal("key", &format!("oidc:{}:{issuer}{subject}", issuer.len()))
+        .map_err(WriterError::from)
 }
 
 /// Hashed, unambiguous directory lookups built once per snapshot. `active`
@@ -62,13 +64,13 @@ impl<'a> DirectoryResolver<'a> {
     }
     pub(crate) fn account(
         &self,
-        config: &Config,
+        hasher: &Hasher<'_>,
         source: &str,
         id: &str,
         email: Option<&str>,
         verification: fyrr_core::connector::EmailVerification,
     ) -> Result<Option<String>> {
-        let user = hash_principal(config, "key", id)?;
+        let user = hasher.principal("key", id)?;
         if let Some(keys) = self.links.get(&(source.to_owned(), user)) {
             return Ok(self.unique(keys));
         }
@@ -79,7 +81,7 @@ impl<'a> DirectoryResolver<'a> {
         };
         // Personal GitHub e-mails require an explicit operator/SSO link. The
         // directory's corporate key can link by exact unambiguous equality.
-        let alias = hash_principal(config, "key", &email.trim().to_lowercase())?;
+        let alias = hasher.principal("key", &email.trim().to_lowercase())?;
         Ok(self.aliases.get(&alias).and_then(|keys| self.unique(keys)))
     }
 }
