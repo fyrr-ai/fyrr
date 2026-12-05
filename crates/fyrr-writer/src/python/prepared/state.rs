@@ -170,12 +170,9 @@ pub(super) fn stamp(object: &object_store::ObjectMeta) -> Result<String> {
     .map_err(|_| WriterError::PublicationInvalid)
 }
 
-/// The e-tag in a listing's `stamp`, if storage gave one.
-pub(super) fn listed_e_tag(stamp: &str) -> Option<String> {
-    let (e_tag, ..): (Option<String>, Option<String>, u64, serde_json::Value) =
-        serde_json::from_str(stamp).ok()?;
-    e_tag
-}
+/// An envelope body kept in the command's index: the stamp of the listing that
+/// showed it, the e-tag of the GET that read it, and the body.
+pub(super) type Kept = (String, Option<String>, PreparedEnvelope);
 
 pub(super) struct Pending {
     /// Whether an envelope of the source, of any kind but members, which change
@@ -246,9 +243,9 @@ impl Preparation<'_> {
             }) {
                 continue;
             }
-            let cached: Option<(String, PreparedEnvelope)> =
+            let cached: Option<Kept> =
                 index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
-            let envelope = if let Some((old, envelope)) = cached {
+            let envelope = if let Some((old, _, envelope)) = cached {
                 if old != stamp {
                     return Err(WriterError::RestoreHistoryIdentityChanged);
                 }
@@ -256,11 +253,10 @@ impl Preparation<'_> {
             } else {
                 // One that does not parse is attributed by the chain that names
                 // it: the worker of that source fails when it walks it.
-                let envelope: PreparedEnvelope = match self
-                    .rt
-                    .block_on(fyrr_reader::storage::read_contract(store.as_ref(), &path))
-                {
-                    Ok(envelope) => envelope,
+                let (envelope, read): (PreparedEnvelope, _) = match self.rt.block_on(
+                    fyrr_reader::storage::read_contract_tagged(store.as_ref(), &path),
+                ) {
+                    Ok(read) => read,
                     Err(fyrr_reader::storage::StorageError::PublicationInvalid) => continue,
                     Err(error) => return Err(error.into()),
                 };
@@ -268,7 +264,7 @@ impl Preparation<'_> {
                     index.put(
                         crate::scratch::index::Evidence::Preparation,
                         path.as_ref(),
-                        &(stamp, &envelope),
+                        &(stamp, read, &envelope),
                     )?;
                 }
                 envelope
@@ -321,10 +317,10 @@ impl Preparation<'_> {
                 // A link that no listing showed is read by ID, as the committer
                 // reads it, unless this command read it before.
                 let path = root.clone().join("envelopes").join(format!("{id}.json"));
-                let cached: Option<(String, PreparedEnvelope)> =
+                let cached: Option<Kept> =
                     index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
                 let envelope = match cached {
-                    Some((_, envelope)) => envelope,
+                    Some((.., envelope)) => envelope,
                     None => match self.rt.block_on(crate::commit::stored_link(
                         store.as_ref(),
                         &root,

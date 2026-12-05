@@ -72,20 +72,20 @@ impl PendingRevisions {
 
     /// The envelope at `path`, read where it was read before, in one GET. For
     /// an envelope this kind's scan listed and kept, the GET asks for it only
-    /// if its e-tag changed since that listing: unchanged, the kept body is
-    /// taken; changed, the body storage returns is. One that is gone fails as
-    /// its read did. Any other envelope is read whole.
+    /// if its e-tag is no longer the one of the response the kept body came
+    /// in: unchanged, the kept body is taken; changed, the body storage returns
+    /// is. One that is gone fails as its read did. Any other envelope, and one
+    /// whose read gave no e-tag, is read whole.
     async fn body(&self, path: &Path) -> Result<PreparedEnvelope> {
         let kept = if self.listed.contains(path.as_ref()) {
             self.bodies
-                .get::<(String, PreparedEnvelope)>(Evidence::Preparation, path.as_ref())
+                .get::<super::state::Kept>(Evidence::Preparation, path.as_ref())
                 .ok()
                 .flatten()
         } else {
             None
         };
-        let Some((tag, envelope)) = kept
-            .and_then(|(stamp, envelope)| Some((super::state::listed_e_tag(&stamp)?, envelope)))
+        let Some((tag, envelope)) = kept.and_then(|(_, read, envelope)| Some((read?, envelope)))
         else {
             return Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?);
         };
@@ -101,8 +101,8 @@ impl PendingRevisions {
     }
 
     /// A summary of the pending envelopes, each asked of storage now: one
-    /// whose stamp changed is read again, so a summary never mixes versions of
-    /// an object read at different moments.
+    /// whose e-tag changed since it was read is read again, so a summary never
+    /// mixes versions of an object read at different moments.
     async fn summarized(&self) -> Result<Index> {
         let index = Index::command(&self.config)?;
         for path in self.paths.iter() {
@@ -531,8 +531,9 @@ mod tests {
                 .collect();
             let listed = paths.iter().map(|p| p.as_ref().to_owned()).collect();
             for (path, envelope) in paths.iter().zip(envelopes) {
-                // Storage holds bytes that are no envelope under the listed
-                // stamp: a body read from it, not from the index, would fail.
+                // Storage holds bytes that are no envelope under the e-tag the
+                // body was read with: a body read from it, not from the index,
+                // would fail.
                 store
                     .put(
                         path,
@@ -540,9 +541,14 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                let listed = super::super::state::stamp(&store.head(path).await.unwrap()).unwrap();
+                let meta = store.head(path).await.unwrap();
+                let listed = super::super::state::stamp(&meta).unwrap();
                 bodies
-                    .put(Evidence::Preparation, path.as_ref(), &(listed, envelope))
+                    .put(
+                        Evidence::Preparation,
+                        path.as_ref(),
+                        &(listed, meta.e_tag, envelope),
+                    )
                     .unwrap();
             }
             let pending = PendingRevisions::new(

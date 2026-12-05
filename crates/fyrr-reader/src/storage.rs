@@ -901,6 +901,28 @@ pub async fn read_contract<T: Contract>(
     parse_stored(&bytes, StorageError::PublicationInvalid)
 }
 
+/// [`read_contract`], with the e-tag of the response that carried the object:
+/// the one to ask with in [`read_contract_if_changed`] whether it is still the
+/// object read.
+pub async fn read_contract_tagged<T: Contract>(
+    store: &dyn ObjectStore,
+    path: &Path,
+) -> Result<(T, Option<String>), StorageError> {
+    let result = store
+        .get(path)
+        .await
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    let e_tag = result.meta.e_tag.clone();
+    let bytes = result
+        .bytes()
+        .await
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    Ok((
+        parse_stored(&bytes, StorageError::PublicationInvalid)?,
+        e_tag,
+    ))
+}
+
 /// [`read_contract`] in one GET that asks for the object only if its e-tag is
 /// no longer `e_tag`: `None` when storage answers that it is unchanged. A store
 /// that does not honour the condition answers with the object, which is read
