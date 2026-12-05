@@ -165,7 +165,9 @@ those rows select that row, and the shared harness
 `crates/fyrr/tests/dense_path.rs` selects every row that runs cases from it.
 A path the map does not name selects nothing, and a PR that selects no row
 starts no `rows` job. A newer revision of the PR cancels it with the other
-jobs. Each row's wall time is a notice on the PR's checks. When a row takes
+jobs. Each row's wall time is a notice on the PR's checks, and the check
+`full-tier rows for changed paths` passes when every selected row passed or
+none was selected. When a row takes
 longer than the quick tier, split it in `scripts/ci-cases.json`.
 
 Changes confined to `examples/quickstart/` run the local quickstart row when
