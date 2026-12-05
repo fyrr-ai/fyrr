@@ -34,8 +34,14 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   are taken as before ([#774](https://github.com/fyrr-ai/fyrr/issues/774)).
 
 - The Slack connector changes of [#818](https://github.com/fyrr-ai/fyrr/pull/818) are
-  reverted. Window text is still unescaped twice, a known defect left for a later change
-  with a `render.FORMAT` bump ([#763](https://github.com/fyrr-ai/fyrr/issues/763)).
+  reverted ([#763](https://github.com/fyrr-ai/fyrr/issues/763)).
+
+- Slack window text is unescaped once: a typed `&lt;` is indexed as `&lt;`, not `<`, and
+  a typed `<@U…>` stays as typed instead of becoming a mention. A window whose text
+  changes so gets a new revision and is published again when the content run reads it
+  next; the others keep theirs. The listing still recognizes a replacement window
+  published with the revision of rendering it twice, so an old window is dropped as
+  before ([#399](https://github.com/fyrr-ai/fyrr/issues/399), N114).
 
 - Google Drive builds its service-account credentials once per API and derives them per
   user. A user's sessions close after the last content or permission feed read as that

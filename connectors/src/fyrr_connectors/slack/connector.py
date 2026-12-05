@@ -155,7 +155,10 @@ class Slack(Connector[Settings, Scope]):
                 result.append(item)
         return result
 
-    def _change(self, channel, kind, stamp, messages):
+    def _change(self, channel, kind, stamp, messages, rendered=None):
+        """`rendered`: whether the bodies of `messages` are rendered already, as
+        a window's are (`_messages`). False for a window gives the revision that
+        rendering its text twice gave before, which published windows may have."""
         identity = root(self.identity.workspace, channel.id, kind, stamp)
         try:
             rendered = render.document(
@@ -167,6 +170,7 @@ class Slack(Connector[Settings, Scope]):
                 self._name,
                 self.labels,
                 self.context.limits.document_max_bytes,
+                rendered=kind == "window" if rendered is None else rendered,
             )
         except render.InvalidDocument:
             return Upsert(
@@ -406,6 +410,37 @@ class Slack(Connector[Settings, Scope]):
             )
             for item in windows
         }
+        by_root = {
+            root(self.identity.workspace, channel.id, "window", item.start): item
+            for item in windows
+        }
+        twice: dict[str, Upsert | Delete] = {}
+
+        def published(target):
+            """Whether `target` is published as read now. A window published
+            before its text was rendered once has the revision of rendering it
+            twice: that replacement is recognized as before."""
+
+            def same(change):
+                return (
+                    isinstance(change, Upsert)
+                    and not any(section.text == "\0" for section in change.sections)
+                    and self.known.get(target) == change.source_revision
+                )
+
+            if target not in candidates:
+                return False
+            if same(candidates[target]):
+                return True
+            if target not in by_root:
+                return False
+            if target not in twice:
+                item = by_root[target]
+                twice[target] = self._change(
+                    channel, "window", item.start, item.messages, rendered=False
+                )
+            return same(twice[target])
+
         ordered = sorted((item for item in messages if item.eligible), key=lambda item: item.ts)
         stamps = [item.ts for item in ordered]
         owners = {
@@ -440,16 +475,7 @@ class Slack(Connector[Settings, Scope]):
                 if thread:
                     candidates[target] = self._change(channel, "thread", stamp, thread.messages)
                     replacements.add(target)
-            if live and (
-                not replacements
-                or any(
-                    target not in candidates
-                    or not isinstance(candidates[target], Upsert)
-                    or any(section.text == "\0" for section in candidates[target].sections)
-                    or self.known.get(target) != candidates[target].source_revision
-                    for target in replacements
-                )
-            ):
+            if live and (not replacements or any(not published(target) for target in replacements)):
                 roots.add(key)
         # A pending root born after the listing's as-of fence cannot be deleted.
         for key in self.known:
