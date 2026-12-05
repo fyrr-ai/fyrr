@@ -81,6 +81,9 @@ loader.exec_module(rows)
             ],
             ["local storage"],
         ),
+        # The idle tick, its manifest cache and pins, and its lease peek.
+        (["crates/fyrr-writer/src/commit.rs"], ["local storage"]),
+        (["crates/fyrr-writer/src/lease.rs"], ["local storage"]),
         (
             ["crates/fyrr-writer/src/commit/namespace.rs", "crates/fyrr-writer/src/apply.rs"],
             ["local storage", "local: incremental"],
@@ -88,7 +91,6 @@ loader.exec_module(rows)
         # Other commit, Python and writer code has the quick tier only.
         (
             [
-                "crates/fyrr-writer/src/commit.rs",
                 "crates/fyrr-writer/src/commit/direct.rs",
                 "crates/fyrr-writer/src/commit/group/schema.rs",
                 "crates/fyrr-writer/src/python/host.rs",
@@ -145,6 +147,8 @@ loader.exec_module(rows)
         "reader-storage-other",
         "writer",
         "writer-storage",
+        "writer-commit",
+        "writer-lease",
         "writer-storage-and-incremental",
         "writer-other",
         "maintenance-tests",

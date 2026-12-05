@@ -56,11 +56,14 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/storage.rs", STORAGE),
     ("crates/fyrr-reader/src/storage/local.rs", STORAGE),
     # The writer code only `local storage` cases check: the writer service's
-    # idle tick (the idle budgets of `storage_budget`), `namespace copy`
+    # idle tick, with its manifest cache, pins and lease peek (the idle budgets
+    # of `storage_budget`), `namespace copy`
     # (`namespace_copy`), `namespace delete` (`namespace_delete`), the prepared
     # source and its revision callbacks (`preparation_evidence`,
     # `worker_io_probe`) and the rows that hold connector maps (`metadata_io`).
     ("crates/fyrr-writer/src/serve.rs", STORAGE),
+    ("crates/fyrr-writer/src/commit.rs", STORAGE),
+    ("crates/fyrr-writer/src/lease.rs", STORAGE),
     ("crates/fyrr-writer/src/commit/group.rs", STORAGE),
     ("crates/fyrr-writer/src/commit/group/native.rs", STORAGE),
     ("crates/fyrr-writer/src/commit/copy.rs", STORAGE),
