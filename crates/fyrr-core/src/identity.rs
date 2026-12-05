@@ -118,27 +118,40 @@ impl IdentityArtifact {
 /// An identity artifact with its principals indexed by key and its subject
 /// bindings by subject, built once as the artifact is read. A lookup finds
 /// what the linear one of [`IdentityArtifact`] finds, the first match, without
-/// relying on the stored order. The index holds positions only.
+/// relying on the stored order. The index holds positions only; a list with
+/// more entries than a `u32` position names is looked up as before, by a
+/// scan.
 #[derive(Debug)]
 pub struct IndexedIdentity {
     artifact: IdentityArtifact,
     /// Positions of `principals`, ordered by key and then position.
-    by_key: Vec<u32>,
+    by_key: Option<Vec<u32>>,
     /// Positions of `subjects`, ordered by subject and then position.
-    by_subject: Vec<u32>,
+    by_subject: Option<Vec<u32>>,
 }
 
 impl From<IdentityArtifact> for IndexedIdentity {
     fn from(artifact: IdentityArtifact) -> Self {
-        fn positions<T>(items: &[T], name: impl Fn(&T) -> &str) -> Vec<u32> {
-            let mut positions: Vec<u32> = (0..items.len())
-                .map(|at| u32::try_from(at).unwrap_or(u32::MAX))
-                .collect();
+        Self::indexed(artifact, u32::MAX as usize)
+    }
+}
+
+impl IndexedIdentity {
+    /// The artifact with the lists of at most `most` entries indexed.
+    fn indexed(artifact: IdentityArtifact, most: usize) -> Self {
+        fn positions<T>(items: &[T], most: usize, name: impl Fn(&T) -> &str) -> Option<Vec<u32>> {
+            if items.len() > most {
+                return None;
+            }
+            let mut positions = (0..items.len())
+                .map(u32::try_from)
+                .collect::<Result<Vec<u32>, _>>()
+                .ok()?;
             positions.sort_by(|a, b| name(&items[*a as usize]).cmp(name(&items[*b as usize])));
-            positions
+            Some(positions)
         }
-        let by_key = positions(&artifact.principals, |p| p.key.as_str());
-        let by_subject = positions(&artifact.subjects, |b| b.subject.as_str());
+        let by_key = positions(&artifact.principals, most, |p| p.key.as_str());
+        let by_subject = positions(&artifact.subjects, most, |b| b.subject.as_str());
         Self {
             artifact,
             by_key,
@@ -150,27 +163,38 @@ impl From<IdentityArtifact> for IndexedIdentity {
 impl IndexedIdentity {
     /// The principal of `key`.
     pub fn principal(&self, key: &str) -> Option<&Principal> {
-        first(&self.artifact.principals, &self.by_key, key, |p| &p.key)
+        first(
+            &self.artifact.principals,
+            self.by_key.as_deref(),
+            key,
+            |p| &p.key,
+        )
     }
 
     /// As [`IdentityArtifact::principal_for_subject`].
     pub fn principal_for_subject(&self, subject: &str) -> Option<&Principal> {
-        let binding = first(&self.artifact.subjects, &self.by_subject, subject, |b| {
-            &b.subject
-        })?;
+        let binding = first(
+            &self.artifact.subjects,
+            self.by_subject.as_deref(),
+            subject,
+            |b| &b.subject,
+        )?;
         self.principal(&binding.principal)
     }
 }
 
 /// The first of `items`, in their stored order, whose name is `wanted`;
 /// `order` holds their positions sorted by name and then position (a stable
-/// sort).
+/// sort), or is `None` for a list too long to index.
 fn first<'a, T>(
     items: &'a [T],
-    order: &[u32],
+    order: Option<&[u32]>,
     wanted: &str,
     name: impl Fn(&T) -> &String,
 ) -> Option<&'a T> {
+    let Some(order) = order else {
+        return items.iter().find(|item| name(item) == wanted);
+    };
     let at = order.partition_point(|at| name(&items[*at as usize]).as_str() < wanted);
     let item = &items[*order.get(at)? as usize];
     (name(item) == wanted).then_some(item)
@@ -398,6 +422,24 @@ mod tests {
             );
         }
         assert_eq!(indexed.principal("k1").unwrap().tokens, [0], "the first k1");
+        // Lists longer than an index may name are looked up by a scan, with
+        // the same results.
+        let scanned = IndexedIdentity::indexed(artifact.clone(), 2);
+        assert!(scanned.by_key.is_none() && scanned.by_subject.is_none());
+        for subject in ["s0", "s1", "s2", "s9", "s5"] {
+            assert_eq!(
+                scanned.principal_for_subject(subject),
+                artifact.principal_for_subject(subject),
+                "{subject}"
+            );
+        }
+        assert_eq!(scanned.principal("k1").unwrap().tokens, [0]);
+        let exactly = IndexedIdentity::indexed(artifact.clone(), 5);
+        assert!(
+            exactly.by_key.is_some(),
+            "a list of exactly the most is indexed"
+        );
+        assert_eq!(exactly.principal("k0"), artifact.principals.last());
         assert_eq!(*indexed, artifact);
         let empty = IndexedIdentity::from(IdentityArtifact {
             principals: Vec::new(),
