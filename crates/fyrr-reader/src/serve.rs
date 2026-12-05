@@ -177,6 +177,10 @@ struct Job {
     /// Whether the call waits for a version check that started after it
     /// arrived (`consistency: "strong"`).
     strong: bool,
+    /// Set while the job waits in the channel and nobody answered it: the
+    /// scheduler clears it when it takes the job, the caller when it answers
+    /// a job whose deadline passed or that it left before that.
+    queued: Arc<std::sync::atomic::AtomicBool>,
 }
 #[derive(Clone)]
 pub(crate) struct McpService {
@@ -192,6 +196,8 @@ pub(crate) struct McpService {
     reload: mpsc::Sender<oneshot::Sender<Result<Value>>>,
     prewarm: mpsc::Sender<Instant>,
     publication: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
+    /// The scheduler's `handover`, for the answer of a job still queued.
+    handover: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // These gates observe the real scheduler and native scan, without product knobs.
@@ -363,6 +369,7 @@ pub(crate) async fn cache_test_enqueue_for(
             response_claims: Arc::default(),
             recall_query_index: 0,
             strong: false,
+            queued: Arc::default(),
             timing: RequestTiming {
                 arrived: now,
                 deadline: now + within,

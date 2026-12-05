@@ -95,6 +95,7 @@ namespace = "diff-fixture"
 publish = true                # commit the local files first
 sources = false               # no sources and no setup steps: a write API namespace
 incremental = "row_error = 100\n"      # more keys of the `incremental` source
+reader = "concurrency = 1\n"   # more keys of `[reader]`
 config = { all = "# fyrr-test-envelope-bytes = 16\n", commit = "" }  # prepended per host
 append = "\n[reader.http]\nlisten = '127.0.0.1:{port2}'\n"          # appended to every host;
                               # {port} = {port1}, {port2}, {port3}: free local ports
@@ -166,6 +167,10 @@ counts only after the gate. `do` is one action or a list of them:
 | `run` | `steps` run to the end, such as another process taking the lease |
 
 A lease takeover is `replace` with `set` on the lease's `expires_at`, then `run`.
+
+The `events` of an HTTP step (`http`, `parallel`) are armed on its background
+server when the step starts, in place of those it had, and count its requests
+from then on; what fired is recorded by the server's `stop`.
 
 Steps an event runs (`run`) run while the outer process waits in the request that
 fired it, and that process keeps renewing every lease it holds. So:

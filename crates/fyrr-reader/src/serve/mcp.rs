@@ -237,8 +237,10 @@ impl McpService {
         strong: bool,
         sent: crate::response_budget::Sent,
     ) -> Result<Value> {
-        let (reply, response) = oneshot::channel();
+        let (reply, mut response) = oneshot::channel();
         let deadline = arrived + Duration::from_millis(u64::from(call.deadline_ms()));
+        let queued = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let left = cancelled.clone();
         let job = Job {
             request: call,
             reply,
@@ -254,9 +256,36 @@ impl McpService {
             response_claims,
             recall_query_index: 0,
             strong,
+            queued: queued.clone(),
         };
         if self.sender.try_send(job).is_err() {
             return Err(Busy);
+        }
+        // The scheduler takes a job from the channel only while fewer than
+        // `cap` wait for a worker, and answers one whose deadline passed or
+        // whose caller left only once it took it. Such a job still in the
+        // channel is answered here instead, when that happens, with what the
+        // scheduler would answer it; it keeps its place in the channel and
+        // its admission slot until the scheduler takes it, so which jobs run,
+        // in which order, is the same.
+        tokio::select! {
+            biased;
+            answer = &mut response => return answer.unwrap_or(Err(StorageUnavailable)),
+            () = async {
+                tokio::select! {
+                    () = left.cancelled() => {},
+                    () = tokio::time::sleep_until(deadline) => {},
+                }
+            } => {}
+        }
+        if queued.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err(if left.is_cancelled() {
+                Cancelled
+            } else if self.handover.load(std::sync::atomic::Ordering::Acquire) {
+                Busy
+            } else {
+                DeadlineExceeded
+            });
         }
         response.await.unwrap_or(Err(StorageUnavailable))
     }

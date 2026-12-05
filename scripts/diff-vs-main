@@ -944,7 +944,7 @@ encryption_key = {{ env = "FYRR_TEST_ENCRYPTION_KEY" }}
 nprobes = 1
 mirror_path = "{self.root / "mirror"}"
 mirror_max_bytes = 16777216
-[[sources]]
+{fixture.get("reader", "")}[[sources]]
 id = "allowed"
 type = "local-files"
 permissions = "fixed"
@@ -1115,6 +1115,14 @@ fixture = "{self.root / "input.json"}"
             else:
                 result["exit"] = "not running"
         elif "http" in step or "parallel" in step:
+            if "events" in step:
+                # Armed on the server from now on, counted from this step.
+                request = step.get("http") or step["parallel"][0]
+                server = request.get("server") or next(iter(self.background), None)
+                if server in self.background:
+                    self.background[server][2].events = [
+                        dict(e, seen=0, fired=False) for e in step["events"]
+                    ]
             try:
                 if "parallel" in step:
                     result.update(self.parallel(step["parallel"]))
@@ -1955,7 +1963,7 @@ SCENARIO = {
     "origin": {"pr": None, "base": None, "head": None, "finds": [MATCH]},
     "fixture": {
         **dict.fromkeys(
-            ["documents", "namespace", "publish", "sources", "incremental", "append", "env", "copy"]
+            ["documents", "namespace", "publish", "sources", "incremental", "reader", "append", "env", "copy"]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
         "keycloak": dict.fromkeys(["users", "groups", "delay_ms"]),

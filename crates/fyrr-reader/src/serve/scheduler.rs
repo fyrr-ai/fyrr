@@ -68,6 +68,8 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     let template = Some(template);
     let (reload, control) = mpsc::channel::<oneshot::Sender<Result<Value>>>(1);
     let (prewarm, prewarm_asked) = mpsc::channel::<Instant>(1);
+    let handover = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handing_over = handover.clone();
     std::thread::spawn(move || {
         // Dropped last: after the runtime and the readers it owned.
         let _guard = guard;
@@ -126,6 +128,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 warming: None,
                 warm_delay: Duration::from_secs(30),
                 handover: false,
+                handing_over,
                 reported_reserved: None,
                 running: FuturesUnordered::new(),
                 sample_cancel: CancellationToken::new(),
@@ -173,6 +176,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
         reload,
         prewarm,
         publication,
+        handover,
     })
 }
 
@@ -239,6 +243,8 @@ struct Scheduler {
     /// Room was made for the current loss: no more is asked for it.
     room_made: bool,
     handover: bool,
+    /// `handover`, for the callers of the jobs still queued.
+    handing_over: Arc<std::sync::atomic::AtomicBool>,
     reported_reserved: Option<u64>,
     running: FuturesUnordered<tokio::task::JoinHandle<ExecutionResult>>,
     sample_cancel: CancellationToken,
@@ -717,6 +723,7 @@ impl Scheduler {
                     self.next_check = self.next_check.min(Instant::now() + Duration::from_secs(1));
                 }
                 self.handover = false;
+                self.handing_over.store(false, std::sync::atomic::Ordering::Release);
                 *self.served.write().await = reader.readiness_state();
                 log_refresh("ready", reader.manifest.sequence);
                 self.next_warm = Instant::now();
@@ -737,6 +744,7 @@ impl Scheduler {
                 // Pause before draining, including mandatory ACL/restore switches.
                 // Running requests own their old pins and claims independently.
                 self.handover = true;
+                self.handing_over.store(true, std::sync::atomic::Ordering::Release);
                 self.warm_cancel.cancel();
                 self.served.write().await.ready = false;
                 emit(format_args!(
@@ -1005,6 +1013,9 @@ impl Scheduler {
             self.eof = true;
             return;
         };
+        // Taken as on main also when its caller already answered it: it then
+        // leaves at the next sweep, as it would have.
+        job.queued.store(false, std::sync::atomic::Ordering::Release);
         self.wake();
         #[cfg(feature = "test-store")]
         if crate::storage::test_store::version_check()

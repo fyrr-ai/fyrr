@@ -67,6 +67,7 @@ async fn submit(
             response_claims: Arc::default(),
             recall_query_index: 0,
             strong: false,
+            queued: Arc::default(),
             timing: RequestTiming {
                 arrived: now,
                 deadline: now + deadline,
