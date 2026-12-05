@@ -345,6 +345,45 @@ impl<'a> ContentWork<'a> {
     }
 }
 
+/// The changes of a group: one for a connector group; for the API, one for
+/// each write that reads what is stored, and one for each run of the others.
+fn api_steps<'a>(group: &'a [&'a PreparedEnvelope], api: bool) -> Vec<&'a [&'a PreparedEnvelope]> {
+    if !api {
+        return vec![group];
+    }
+    let mut steps = Vec::new();
+    let mut start = 0;
+    for (at, envelope) in group.iter().enumerate() {
+        if !reads_stored(envelope) {
+            continue;
+        }
+        if start < at {
+            steps.push(&group[start..at]);
+        }
+        steps.push(&group[at..=at]);
+        start = at + 1;
+    }
+    if start < group.len() {
+        steps.push(&group[start..]);
+    }
+    steps
+}
+
+/// Whether a write of the API reads what is stored when it is applied.
+fn reads_stored(envelope: &PreparedEnvelope) -> bool {
+    match &envelope.payload {
+        EnvelopePayload::Content(payload) => {
+            payload.filter_writes.is_some()
+                || payload.documents.iter().any(|document| {
+                    document.patch.is_some()
+                        || document.condition.is_some()
+                        || document.expected_prior_revision.is_some()
+                })
+        }
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
@@ -400,47 +439,5 @@ mod tests {
             assert!(!latest.has_successor_version().await.unwrap(), "v2={v2}");
             let _ = std::fs::remove_dir_all(&directory);
         }
-    }
-}
-
-/// The changes of a group: one for a connector group; for the API, one for
-/// each write that reads what is stored, and one for each run of the others.
-fn api_steps<'a>(
-    group: &'a [&'a PreparedEnvelope],
-    api: bool,
-) -> Vec<&'a [&'a PreparedEnvelope]> {
-    if !api {
-        return vec![group];
-    }
-    let mut steps = Vec::new();
-    let mut start = 0;
-    for (at, envelope) in group.iter().enumerate() {
-        if !reads_stored(envelope) {
-            continue;
-        }
-        if start < at {
-            steps.push(&group[start..at]);
-        }
-        steps.push(&group[at..=at]);
-        start = at + 1;
-    }
-    if start < group.len() {
-        steps.push(&group[start..]);
-    }
-    steps
-}
-
-/// Whether a write of the API reads what is stored when it is applied.
-fn reads_stored(envelope: &PreparedEnvelope) -> bool {
-    match &envelope.payload {
-        EnvelopePayload::Content(payload) => {
-            payload.filter_writes.is_some()
-                || payload.documents.iter().any(|document| {
-                    document.patch.is_some()
-                        || document.condition.is_some()
-                        || document.expected_prior_revision.is_some()
-                })
-        }
-        _ => true,
     }
 }

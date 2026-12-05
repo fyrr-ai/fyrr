@@ -2665,10 +2665,21 @@ async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on
     const WRITERS: usize = 8;
     let (config, root, writer) = started("open = true").await;
     let one = (200, json!({"upserted": 1, "deleted": 0}));
-    let request = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
-    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &request("first")).await, one);
+    let request =
+        |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &request("first"))
+            .await,
+        one
+    );
     let (_, manifest) = publication(&config).await;
-    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &request("second")).await, one);
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &request("second"))
+            .await,
+        one
+    );
     let (_, after) = publication(&config).await;
     assert_eq!(after.sequence, manifest.sequence + 1);
     let one_write = after.lance_version - manifest.lance_version;
