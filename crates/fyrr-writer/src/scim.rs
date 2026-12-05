@@ -22,10 +22,17 @@ const PATCH_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 pub(crate) struct ScimError {
     pub status: u16,
     pub kind: &'static str,
+    /// The closed code of the writer error it answers, if any: logged, never
+    /// sent.
+    pub code: Option<&'static str>,
 }
 impl ScimError {
     pub(crate) fn new(status: u16, kind: &'static str) -> Self {
-        Self { status, kind }
+        Self {
+            status,
+            kind,
+            code: None,
+        }
     }
 }
 type Result<T> = std::result::Result<T, ScimError>;
@@ -34,9 +41,19 @@ impl From<fyrr_reader::storage::StorageError> for ScimError {
         WriterError::from(code).into()
     }
 }
+/// A writer error answers `503`, which a provider retries, except a bound the
+/// change would exceed: `413`, which it does not.
 impl From<WriterError> for ScimError {
-    fn from(_: WriterError) -> Self {
-        Self::new(503, "temporarilyUnavailable")
+    fn from(error: WriterError) -> Self {
+        let (status, kind) = match error {
+            WriterError::SecretInputTooLarge | WriterError::DirectoryPullLimit => (413, "tooLarge"),
+            _ => (503, "temporarilyUnavailable"),
+        };
+        Self {
+            status,
+            kind,
+            code: Some(error.as_str()),
+        }
     }
 }
 
@@ -495,7 +512,10 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
                 .generation
                 .checked_add(1)
                 .ok_or(ScimError::new(503, "temporarilyUnavailable"))?;
-            let current = crate::directory_pull::current(config, &head).await?;
+            // The identity and the snapshot are read once, here: the publication
+            // takes them as read under this lease.
+            let prior = crate::directory::Prior::read(config, &head).await?;
+            let current = &prior.snapshot;
             if current.as_ref().is_some_and(|s| s.provider != "scim") {
                 return Err(ScimError::new(409, "invalidValue"));
             }
@@ -505,7 +525,7 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
                 MutationResult::Changed(value) => value,
             };
             let mut snapshot = state.snapshot(config)?;
-            if let Some(current) = &current {
+            if let Some(current) = current {
                 snapshot.links = current.links.clone();
             }
             let bytes =
@@ -534,7 +554,7 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
                 config.identity.max_state_bytes.as_u64(),
             )
             .await?;
-            crate::directory::publish_held(config, &snapshot, &lease).await?;
+            crate::directory::publish_read(config, &snapshot, &lease, Some(prior)).await?;
             let body = value
                 .as_ref()
                 .map_or(Value::Null, |v| response(v, request.users));
@@ -557,14 +577,24 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
 /// The stored resources of one kind in ID order, as stored: a read formats
 /// with `response` only the ones it returns.
 pub(crate) async fn resources(config: &Config, users: bool) -> Result<Vec<Value>> {
+    let state = published(config).await?;
+    Ok(if users { state.users } else { state.groups }
+        .into_values()
+        .collect())
+}
+/// The stored resource of one kind with `id`, looked up by its key: a resource
+/// is stored under its `id`.
+pub(crate) async fn resource(config: &Config, users: bool, id: &str) -> Result<Option<Value>> {
+    let state = published(config).await?;
+    Ok(if users { state.users } else { state.groups }.remove(id))
+}
+/// The state the published head names.
+async fn published(config: &Config) -> Result<ScimState> {
     let head = fyrr_reader::storage::optional_head(config)
         .await?
         .ok_or(ScimError::new(503, "temporarilyUnavailable"))?;
     let snapshot = crate::directory_pull::current(config, &head).await?;
-    let state = ScimState::load(config, snapshot.as_ref()).await?;
-    Ok(if users { state.users } else { state.groups }
-        .into_values()
-        .collect())
+    ScimState::load(config, snapshot.as_ref()).await
 }
 
 /// Discovery describes the supported SCIM attributes, including issuer-scoped bindings.

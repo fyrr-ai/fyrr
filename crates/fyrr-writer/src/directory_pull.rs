@@ -23,7 +23,16 @@ pub(crate) async fn current(
         &head.identity,
     )
     .await?;
-    let Some(input) = crate::membership::inputs(&identity)?
+    stored(config, &identity).await
+}
+
+/// The directory snapshot that `identity` holds, if any. Its read validates it.
+pub(crate) async fn stored(
+    config: &Config,
+    identity: &IdentityArtifact,
+) -> Result<Option<DirectorySnapshot>> {
+    let (store, root) = namespace_store(config)?;
+    let Some(input) = crate::membership::inputs(identity)?
         .iter()
         .find(|i| i.kind == IdentityInputKind::Directory)
     else {
@@ -40,9 +49,6 @@ pub(crate) async fn current(
         WriterError::DirectorySnapshotInvalid,
     )
     .await?;
-    snapshot
-        .validate()
-        .map_err(|_| WriterError::DirectorySnapshotInvalid)?;
     if snapshot.namespace != config.namespace.name {
         return Err(WriterError::DirectorySnapshotInvalid);
     }
@@ -357,12 +363,20 @@ pub async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value
             .map_err(|_| WriterError::DirectoryPullTimeout)??;
         // The directory input carries the instant the read started.
         snapshot.built_at = read_started;
-        if config.identity.directory.provider == DirectoryProvider::Keycloak
-            && let Some(prior) = current(config, &lease.head().await?).await?
-        {
-            snapshot.links = prior.links;
-        }
-        crate::directory::publish_held(config, &snapshot, &lease).await
+        // Keycloak links are kept from the snapshot published before: what is read
+        // for them is what the publication compares with.
+        let prior = if config.identity.directory.provider == DirectoryProvider::Keycloak {
+            let prior = crate::directory::Prior::read(config, &lease.head().await?).await?;
+            if let Some(stored) = &prior.snapshot {
+                snapshot.links.clone_from(&stored.links);
+            }
+            Some(prior)
+        } else {
+            None
+        };
+        crate::directory::publish_read(config, &snapshot, &lease, prior)
+            .await
+            .map(|published| published.report(config))
     })
     .await
 }
