@@ -1535,10 +1535,14 @@ pub(crate) async fn apply_staged(
         inserted_rows_filter: None,
         updated_fragment_offsets: None,
     };
+    // Against the dataset checked out at `before`: Lance commits on its
+    // object store and manifest. A URI destination would first load the
+    // latest version, which only repeats what `before` holds under the lease;
+    // a version that is not `before`'s successor still fails as foreign below.
     *dataset = native_step(
         lease,
         Dataset::commit(
-            fyrr_reader::storage::dataset_uri(config).as_str(),
+            Arc::new(dataset.clone()),
             operation,
             Some(before),
             Some(store_params(config)?),

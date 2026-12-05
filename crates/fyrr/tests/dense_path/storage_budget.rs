@@ -3379,13 +3379,15 @@ async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_o
 /// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 51 other reads).
 /// `GET other` is the least of three writes: 57 before the identity and the
 /// served manifest were kept by digest; what a write changes still reads its
-/// policy from storage.
+/// policy from storage. 54 and 22 `HEAD other` before a staged change was
+/// committed on the dataset it was staged on rather than its URI, which loaded
+/// the latest version again.
 const API_WRITE_REQUESTS: [(&str, usize); 5] = [
     ("PUT head.json", 3),
     ("PUT other", 29),
     ("GET head.json", 3),
-    ("GET other", 54),
-    ("HEAD other", 22),
+    ("GET other", 53),
+    ("HEAD other", 19),
 ];
 
 /// One warm API write of one row stays within its requests, and the idle window
