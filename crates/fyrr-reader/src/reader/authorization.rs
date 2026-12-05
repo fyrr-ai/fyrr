@@ -230,10 +230,24 @@ impl PreparedReader {
                             .map_err(|_| PartitionMapUnavailable)?,
                     );
                 }
-                Ok::<_, ReaderError>(roots)
+                Ok::<_, ReaderError>(VectorRoots {
+                    segments: roots,
+                    table: tokio::sync::OnceCell::new(),
+                })
             })
             .await?;
-        let bytes = roots.iter().map(|root| root.deep_size_of() as u64).sum();
+        // The partition table is read by the first walk, after the settlement,
+        // so its bound is settled with the roots (see `warm_estimate`).
+        let table = if roots.is_empty() {
+            0
+        } else {
+            PreparationReservation::partition_table_bytes(physical_rows(self.dataset.manifest())?)
+        };
+        let bytes = roots
+            .iter()
+            .map(|root| root.deep_size_of() as u64)
+            .sum::<u64>()
+            .saturating_add(table);
         let warm = self.preparation_reservation.settle(bytes)?;
         if !warm {
             self.vector_roots = Arc::default();
@@ -357,18 +371,21 @@ impl PreparedReader {
             self.vector_roots.get().is_some_and(|roots| {
                 roots.len() == maps.len()
                     && segments().count() == maps.len()
-                    && segments().zip(roots).zip(maps).all(|((meta, root), map)| {
-                        map.segment == meta.uuid.to_string()
-                            && map.admitted.len() == root.total_partitions()
-                    })
+                    && segments()
+                        .zip(roots.iter())
+                        .zip(maps)
+                        .all(|((meta, root), map)| {
+                            map.segment == meta.uuid.to_string()
+                                && map.admitted.len() == root.total_partitions()
+                        })
             })
         })
     }
 
+    /// The partition maps of the grant `eligible`: from the generation's
+    /// partition table, which the first walk of the generation reads, or, where
+    /// the table cannot stand for it, from a walk of every partition by row.
     async fn partition_admission(&mut self, eligible: &RowAddrMask) -> Result<Vec<PartitionMap>> {
-        let indexes = self.indexes.clone();
-        let mut maps = Vec::new();
-
         let started = Instant::now();
         if !self.settle_roots().await? {
             return Err(PreparationBudgetExhausted);
@@ -380,17 +397,165 @@ impl PreparedReader {
             &[("phase", "roots")],
             started.elapsed(),
         );
+        // The fallback search probes as many partitions as the largest segment
+        // the walk reached, as when every grant walked by row.
+        let reached = std::sync::atomic::AtomicUsize::new(0);
+        let table = roots
+            .table
+            .get_or_try_init(|| self.partition_table(roots, &reached))
+            .await;
+        let reached = match table {
+            Ok(Some(_)) => roots.len(),
+            // The walk by row below raises them itself.
+            Ok(None) => 0,
+            Err(_) => reached.into_inner(),
+        };
+        for index in roots.iter().take(reached) {
+            self.fallback_probes = self.fallback_probes.max(index.total_partitions());
+        }
+        let table = table?;
+        let started = Instant::now();
+        let segments = self
+            .indexes
+            .iter()
+            .filter(|i| i.name == Layout::VECTOR_INDEX);
+        let maps = table.as_ref().and_then(|table| {
+            segments
+                .zip(table.iter())
+                .map(|(metadata, table)| {
+                    let (admitted, foreign) = table.count(eligible)?;
+                    Some(PartitionMap {
+                        segment: metadata.uuid.to_string(),
+                        admitted,
+                        indexed_rows: table.indexed_rows(),
+                        foreign,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        if let Some(maps) = maps {
+            crate::metrics::observe(
+                &crate::metrics::PARTITION_WALK,
+                &[("phase", "count")],
+                started.elapsed(),
+            );
+            return Ok(maps);
+        }
+        self.walk_by_row(eligible, roots).await
+    }
+
+    /// Reads every partition of every vector segment once, for the
+    /// generation's partition table. `None` when it cannot stand for the walk
+    /// by row ([`row_masks::SegmentTable::add`]).
+    async fn partition_table(
+        &self,
+        roots: &VectorRoots,
+        reached: &std::sync::atomic::AtomicUsize,
+    ) -> Result<Option<Arc<Vec<row_masks::SegmentTable>>>> {
+        let started = Instant::now();
+        let mut physical = BTreeMap::new();
+        for fragment in self.dataset.manifest().fragments.iter() {
+            let (Ok(id), Some(rows)) = (u32::try_from(fragment.id), fragment.physical_rows) else {
+                return Ok(None);
+            };
+            physical.insert(id, rows as u64);
+        }
+        let mut budget =
+            PreparationReservation::partition_table_bytes(physical_rows(self.dataset.manifest())?);
+        let (mut tables, mut partitions, mut read) = (Vec::new(), 0u64, 0u64);
+        let mut complete = true;
+        for (metadata, index) in self
+            .indexes
+            .iter()
+            .filter(|i| i.name == Layout::VECTOR_INDEX)
+            .zip(roots.iter())
+        {
+            reached.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut table = row_masks::SegmentTable::new(index.total_partitions());
+            let covered = |fragment: u32| {
+                metadata
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|b| b.contains(fragment))
+            };
+            #[cfg(test)]
+            let hooks = &self.test_hooks.clone();
+            // A partition is a few local reads, and an index of the size its rows ask for has
+            // thousands of them in every segment: read them INDEX_OPEN_CONCURRENCY at a time.
+            let mut files = futures::stream::iter(0..index.total_partitions())
+                .map(|partition| async move {
+                    let mut stream = index
+                        .partition_reader(partition, false, &NoOpMetricsCollector)
+                        .await
+                        .map_err(|_| PartitionMapUnavailable)?;
+                    let mut rows = Vec::new();
+                    while let Some(batch) = stream
+                        .try_next()
+                        .await
+                        .map_err(|_| PartitionMapUnavailable)?
+                    {
+                        rows.extend_from_slice(ids(&batch)?.values());
+                    }
+                    // Held after the first partition, while the others are not read.
+                    #[cfg(test)]
+                    if partition == 0 {
+                        hooks.partition_walk.wait_once().await;
+                    }
+                    Ok::<_, ReaderError>((partition, rows))
+                })
+                .buffered(INDEX_OPEN_CONCURRENCY);
+            while let Some((partition, rows)) = files.try_next().await? {
+                partitions += 1;
+                read += rows.len() as u64;
+                if !table.add(
+                    partition,
+                    &rows,
+                    covered,
+                    |fragment| physical.get(&fragment).copied(),
+                    &mut budget,
+                ) {
+                    complete = false;
+                    break;
+                }
+            }
+            if !complete {
+                break;
+            }
+            tables.push(table);
+        }
+        crate::metrics::observe(
+            &crate::metrics::PARTITION_WALK,
+            &[("phase", "table")],
+            started.elapsed(),
+        );
+        crate::metrics::add(
+            &crate::metrics::PARTITION_WALK_PARTITIONS,
+            &[],
+            i64::try_from(partitions).unwrap_or(i64::MAX),
+        );
+        crate::metrics::add(
+            &crate::metrics::PARTITION_WALK_ROWS,
+            &[],
+            i64::try_from(read).unwrap_or(i64::MAX),
+        );
+        Ok(complete.then(|| Arc::new(tables)))
+    }
+
+    /// The partition maps of `eligible` from a read of every partition, row
+    /// by row: for a generation whose partition table cannot stand for it.
+    async fn walk_by_row(
+        &mut self,
+        eligible: &RowAddrMask,
+        roots: &VectorRoots,
+    ) -> Result<Vec<PartitionMap>> {
+        let (indexes, mut maps) = (self.indexes.clone(), Vec::new());
         let (started, mut partitions, mut read) = (Instant::now(), 0u64, 0u64);
         for (metadata, index) in indexes
             .iter()
             .filter(|i| i.name == Layout::VECTOR_INDEX)
-            .zip(roots)
+            .zip(roots.iter())
         {
-            let index = index.clone();
             self.fallback_probes = self.fallback_probes.max(index.total_partitions());
-            // A partition is a few local reads, and an index of the size its rows ask for has
-            // thousands of them in every segment: read them INDEX_OPEN_CONCURRENCY at a time.
-            let index = &index;
             #[cfg(test)]
             let hooks = &self.test_hooks.clone();
             let covered = |fragment: u32| {

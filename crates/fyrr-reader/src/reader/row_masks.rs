@@ -96,3 +96,115 @@ pub(crate) fn count_partition(
         }
     }
 }
+
+/// A slot of [`SegmentTable`] that no partition file names.
+const NO_PARTITION: u32 = u32::MAX;
+
+/// The partition of every row of one vector segment's files, read once per
+/// generation, so that a grant's partition counts are one pass over its own
+/// rows instead of a read of every partition file ([`count_partition`]).
+#[derive(Debug, Default)]
+pub(crate) struct SegmentTable {
+    /// By fragment of the dataset: whether the segment answers for it, and
+    /// the partition of each physical offset (`NO_PARTITION` for none).
+    fragments: BTreeMap<u32, (bool, Vec<u32>)>,
+    partitions: usize,
+    /// Rows of the partition files of fragments the segment answers for.
+    indexed_rows: u64,
+}
+
+impl SegmentTable {
+    pub(crate) fn new(partitions: usize) -> Self {
+        Self {
+            partitions,
+            ..Self::default()
+        }
+    }
+
+    /// Adds one batch of partition `partition`. `physical` gives the physical
+    /// rows of a fragment of the dataset (`None` for one it no longer has);
+    /// `budget` is what the table may still take, in bytes. `false` when the
+    /// table cannot give the counts of [`count_partition`]: a row listed twice,
+    /// a row past its fragment's physical rows, or a table past its budget.
+    pub(crate) fn add(
+        &mut self,
+        partition: usize,
+        ids: &[u64],
+        covered: impl Fn(u32) -> bool,
+        physical: impl Fn(u32) -> Option<u64>,
+        budget: &mut u64,
+    ) -> bool {
+        let Ok(partition) = u32::try_from(partition) else {
+            return false;
+        };
+        if partition == NO_PARTITION {
+            return false;
+        }
+        for id in ids {
+            let fragment = (id >> 32) as u32;
+            let Ok(offset) = usize::try_from(id & u64::from(u32::MAX)) else {
+                return false;
+            };
+            let is_covered = covered(fragment);
+            if is_covered {
+                self.indexed_rows += 1;
+            }
+            // No grant selects a row of a fragment the dataset no longer has.
+            let Some(rows) = physical(fragment) else {
+                continue;
+            };
+            let slots = match self.fragments.entry(fragment) {
+                std::collections::btree_map::Entry::Occupied(entry) => &mut entry.into_mut().1,
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let Some(len) = usize::try_from(rows).ok() else {
+                        return false;
+                    };
+                    let bytes = rows.saturating_mul(4);
+                    if bytes > *budget {
+                        return false;
+                    }
+                    *budget -= bytes;
+                    &mut entry.insert((is_covered, vec![NO_PARTITION; len])).1
+                }
+            };
+            match slots.get_mut(offset) {
+                Some(slot) if *slot == NO_PARTITION => *slot = partition,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// The counts of [`count_partition`] over every partition for the grant
+    /// `eligible`: the eligible rows of each partition in fragments the
+    /// segment answers for, and whether its files hold an eligible row of
+    /// another fragment. `None` for a mask that is not a list of rows.
+    pub(crate) fn count(&self, eligible: &RowAddrMask) -> Option<(Vec<u32>, bool)> {
+        let allowed = eligible.allow_list()?;
+        let (mut admitted, mut foreign) = (vec![0u32; self.partitions], false);
+        for (fragment, _) in allowed.iter() {
+            let Some((covered, slots)) = self.fragments.get(fragment) else {
+                continue;
+            };
+            // The admission scan inserts rows, never a whole fragment.
+            let rows = allowed.get_fragment_bitmap(*fragment)?;
+            for offset in rows {
+                match slots.get(offset as usize) {
+                    Some(&partition) if partition != NO_PARTITION => {
+                        if *covered {
+                            admitted[partition as usize] += 1;
+                        } else {
+                            foreign = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some((admitted, foreign))
+    }
+
+    pub(crate) fn indexed_rows(&self) -> u64 {
+        self.indexed_rows
+    }
+}

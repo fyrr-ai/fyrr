@@ -382,16 +382,7 @@ impl PreparedReader {
         )
         .await
         .map_err(|_| StorageUnavailable)?;
-        let rows = dataset
-            .manifest()
-            .fragments
-            .iter()
-            .try_fold(0u64, |sum, fragment| {
-                fragment
-                    .physical_rows
-                    .and_then(|n| sum.checked_add(n as u64))
-                    .ok_or(PublicationInvalid)
-            })?;
+        let rows = physical_rows(dataset.manifest())?;
         let warm = PreparationReservation::warm_estimate(config, manifest, rows).0;
         let required = PreparationReservation::minimum_bytes(0, warm, needed);
         // The fixed pool already excludes headroom, shared tables and startup

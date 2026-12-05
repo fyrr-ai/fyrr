@@ -285,8 +285,22 @@ impl PreparationReservation {
             .saturating_mul(128)
             .saturating_mul(cpus)
             .saturating_mul(roots);
-        let warm = cold.saturating_add(index_bytes).saturating_add(scratch);
+        let warm = cold
+            .saturating_add(index_bytes)
+            .saturating_add(scratch)
+            .saturating_add(if roots > 0 {
+                Self::partition_table_bytes(rows)
+            } else {
+                0
+            });
         (warm, scratch)
+    }
+    /// The partition table of a generation's vector segments
+    /// (`row_masks::SegmentTable`): 4 bytes for each physical row of a
+    /// fragment that a segment's files hold. A table that would need more is
+    /// not built, and every grant walks the partitions by row as before.
+    pub(crate) fn partition_table_bytes(rows: u64) -> u64 {
+        rows.saturating_mul(4)
     }
     pub(crate) fn acquire(
         config: &Config,

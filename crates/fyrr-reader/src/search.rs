@@ -513,7 +513,7 @@ pub struct PreparedReader {
     fallback_probes: usize,
     // Native v2 reconstruction allocates scratch per root. Subjects and workers
     // share these publication-bound roots; admissions are immutable and shared.
-    pub(crate) vector_roots: Arc<tokio::sync::OnceCell<Vec<Arc<dyn VectorIndex>>>>,
+    pub(crate) vector_roots: Arc<tokio::sync::OnceCell<VectorRoots>>,
     /// The tokenizers of the publication's analyzers, shared by its workers.
     pub(crate) tokenizers: Arc<crate::excerpt::Tokenizers>,
     pub(crate) mirror: Arc<MirrorStore>,
@@ -548,6 +548,34 @@ pub(crate) fn column<'a, T: Array + 'static>(
         .and_then(|array| array.as_any().downcast_ref())
         .ok_or(error)
 }
+/// The opened vector index segments of a generation, in the order of its
+/// index metadata, and their partition table once a walk has read it. The
+/// table lives and goes with the roots it was read from.
+#[derive(Debug)]
+pub(crate) struct VectorRoots {
+    pub(crate) segments: Vec<Arc<dyn VectorIndex>>,
+    /// `None` when the table cannot stand for the row-by-row walk (see
+    /// [`row_masks::SegmentTable::add`]): every grant then walks by row.
+    pub(crate) table: tokio::sync::OnceCell<Option<Arc<Vec<row_masks::SegmentTable>>>>,
+}
+impl std::ops::Deref for VectorRoots {
+    type Target = Vec<Arc<dyn VectorIndex>>;
+    fn deref(&self) -> &Self::Target {
+        &self.segments
+    }
+}
+
+/// The physical rows of every fragment of a dataset version, deleted ones
+/// included: what the reservation and the partition table are sized by.
+pub(crate) fn physical_rows(manifest: &lance_table::format::Manifest) -> Result<u64> {
+    manifest.fragments.iter().try_fold(0u64, |sum, fragment| {
+        fragment
+            .physical_rows
+            .and_then(|n| sum.checked_add(n as u64))
+            .ok_or(PublicationInvalid)
+    })
+}
+
 pub(crate) fn ids(batch: &RecordBatch) -> Result<&UInt64Array> {
     column(batch, "_rowid", IndexRowsInvalid)
 }
