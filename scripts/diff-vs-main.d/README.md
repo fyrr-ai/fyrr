@@ -22,7 +22,10 @@ The base checkout is `target/diff-vs-main/base` (and `--head REV`'s is
 `target/diff-vs-main/head`), each with its own `target/` of several GB; mbx shares
 the compiled dependencies, so a rebuild there is quick. `target/diff-vs-main/bin`
 keeps links to the binaries of the revisions the last run used. Delete
-`target/diff-vs-main` to reclaim the space; it holds nothing else.
+`target/diff-vs-main` to reclaim the space; it holds nothing else. Runs in one checkout
+take turns: they share its worktrees and binaries, so a second one waits for the
+first. Each run deletes only its own fixture directory under
+`/dev/shm/fyrr-dvm-<uid>/`; never delete that parent while runs may be going on.
 
 ## A binary cache shared by checkouts
 

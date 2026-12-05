@@ -672,6 +672,7 @@ class Run:
         self.results = []
         self.unexpected = []
         self.step_env = {}
+        self.step_name = ""
         self.launched = 0
         self.background = {}
         self.pending = {}
@@ -861,9 +862,19 @@ fixture = "{self.root / "input.json"}"
                 path.write_text(content)
 
     def run_step(self, step, prefix=""):
+        """One step; a step that its events run inside another keeps the
+        outer step's own environment and name intact."""
+        outer = (self.step_env, self.step_name)
+        try:
+            return self.one_step(step, prefix)
+        finally:
+            self.step_env, self.step_name = outer
+
+    def one_step(self, step, prefix):
         name = prefix + step.get("name", " ".join(step.get("run", ["storage"])))
         # A step's own `env`: for its process, and for `$VAR` in its requests.
         self.step_env = step.get("env", {})
+        self.step_name = name
         self.prepare(step)
         for change in step.get("storage", []):
             self.act(change, None, None, name)
@@ -1115,7 +1126,9 @@ fixture = "{self.root / "input.json"}"
         before = self.metrics(self.ports[watched["port"] - 1]) if watched else None
         status, answer = self.send(request, port)
         if "want" in request and status != request["want"]:
-            self.unexpected.append(f"{request['path']} answered {status}, not {request['want']}")
+            self.unexpected.append(
+                f"{self.step_name}: {request['path']} answered {status}, not {request['want']}"
+            )
         time.sleep(request.get("settle", 0))
         end = record.stat().st_size if record.exists() else 0
         result = {"status": status, "answer": answer, "requests": self.requests(record, start, end)}
@@ -1814,6 +1827,15 @@ def main():
             log(f"no [origin], not reproduced: {', '.join(plain)}")
         scenarios = [sc for sc in scenarios if "origin" in sc]
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # Runs in one checkout share its base and head worktrees and target/diff-vs-main/bin:
+    # one at a time, so that neither checks out, builds or deletes under the other.
+    WORK.mkdir(parents=True, exist_ok=True)
+    checkout_lock = open(WORK / ".run.lock", "a+")  # noqa: SIM115 held until the run ends
+    try:
+        fcntl.flock(checkout_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log(f"another diff-vs-main runs in this checkout; waiting for it ({WORK})")
+        fcntl.flock(checkout_lock, fcntl.LOCK_EX)
     shared = os.environ.get("DIFF_VS_MAIN_BIN_CACHE")
     cache = BinCache(shared) if shared else None
     if arguments.prune_cache:
