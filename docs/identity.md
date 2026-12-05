@@ -104,7 +104,9 @@ Keycloak directory snapshots are bounded to 100,000 users, 100,000 groups
 and 1,000,000 combined user/group membership edges, and to
 `identity.max_snapshot_bytes`, which binds first at the default (see
 [directory sizes](#directory-sizes)). Each user needs two membership count
-checks and a paged membership read, plus directory and group scans. The whole
+checks and a paged membership read, plus directory and group scans. The
+membership reads of up to 16 users run at once; each user's own three stay in
+order, and the first user that fails, in user order, fails the pull. The whole
 pull uses `--timeout` (default `10m`).
 
 Keycloak membership reads can miss changes during a pull; see [source revocation timing](security.md#source-polling).

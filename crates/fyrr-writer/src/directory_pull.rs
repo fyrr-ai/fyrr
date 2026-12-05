@@ -1,5 +1,6 @@
 //! Complete bounded directory reads. Failed or partial reads never publish.
 use crate::{Result, WriterError};
+use futures::StreamExt;
 use fyrr_core::{
     Contract,
     config::{Config, DirectoryProvider},
@@ -107,7 +108,7 @@ impl std::fmt::Debug for KeycloakRead {
     }
 }
 impl KeycloakRead {
-    async fn count(&mut self, parts: &[&str]) -> Result<usize> {
+    async fn count(&self, parts: &[&str]) -> Result<usize> {
         let value = response_json(
             self.client
                 .get(append(&self.base, parts)?)
@@ -125,7 +126,7 @@ impl KeycloakRead {
             .and_then(|n| usize::try_from(n).ok())
             .ok_or(WriterError::DirectoryPullFailed)
     }
-    async fn pages(&mut self, parts: &[&str]) -> Result<Vec<Value>> {
+    async fn pages(&self, parts: &[&str]) -> Result<Vec<Value>> {
         let url = append(&self.base, parts)?;
         let mut result = Vec::new();
         loop {
@@ -158,6 +159,25 @@ impl KeycloakRead {
             }
         }
     }
+}
+/// Membership reads of users in flight at once. Each user's own reads stay in
+/// order; only the users overlap.
+const MEMBERSHIP_READS: usize = 16;
+/// The groups of user `id`: its paged membership read, checked against the
+/// `count` read before it and a second count read after it.
+async fn memberships(api: &KeycloakRead, id: &str, count: usize) -> Result<Vec<String>> {
+    let memberships = api.pages(&["users", id, "groups"]).await?;
+    let ids = memberships
+        .iter()
+        .map(|g| text(g, "id").map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.iter().collect::<BTreeSet<_>>().len() != count
+        || memberships.len() != count
+        || api.count(&["users", id, "groups", "count"]).await? != count
+    {
+        return Err(WriterError::DirectoryPullIncomplete);
+    }
+    Ok(ids)
 }
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value
@@ -223,7 +243,7 @@ async fn keycloak(
     } else {
         credential
     };
-    let mut api = KeycloakRead {
+    let api = KeycloakRead {
         client,
         base: append(&base_url, &["admin", "realms", realm])?,
         token,
@@ -270,32 +290,35 @@ async fn keycloak(
     if groups.len() != group_count {
         return Err(WriterError::DirectoryPullIncomplete);
     }
-    for (id, key) in user_keys {
-        let count = api.count(&["users", &id, "groups", "count"]).await?;
-        membership_count += count;
+    // Users are read `MEMBERSHIP_READS` at a time and judged in their order,
+    // each by its first count before the rest of its reads: the first user that
+    // fails, in that order, fails the pull with the error it fails with alone.
+    let mut reads = futures::stream::iter(user_keys.into_iter().map(|(id, key)| {
+        let api = &api;
+        async move {
+            let count = api.count(&["users", &id, "groups", "count"]).await;
+            let read = match &count {
+                Ok(count) => Some(memberships(api, &id, *count).await),
+                Err(_) => None,
+            };
+            (key, count, read)
+        }
+    }))
+    .buffered(MEMBERSHIP_READS);
+    while let Some((key, count, read)) = reads.next().await {
+        membership_count += count?;
         if membership_count > 1_000_000 {
             return Err(WriterError::DirectoryPullLimit);
         }
-        let memberships = api.pages(&["users", &id, "groups"]).await?;
-        let ids: BTreeSet<_> = memberships
-            .iter()
-            .map(|g| text(g, "id"))
-            .collect::<Result<_, _>>()?;
-        if ids.len() != count
-            || memberships.len() != count
-            || api.count(&["users", &id, "groups", "count"]).await? != count
-        {
-            return Err(WriterError::DirectoryPullIncomplete);
-        }
-        for group in memberships {
-            let group_id = text(&group, "id")?;
+        for group_id in read.ok_or(WriterError::DirectoryPullFailed)?? {
             groups
-                .get_mut(group_id)
+                .get_mut(&group_id)
                 .ok_or(WriterError::DirectoryPullFailed)?
                 .members
                 .push(key.clone());
         }
     }
+    drop(reads);
     if api.count(&["users", "count"]).await? != user_count
         || api.count(&["groups", "count"]).await? != group_count
     {
@@ -569,7 +592,7 @@ mod tests {
                 }),
             );
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let mut api = KeycloakRead {
+            let api = KeycloakRead {
                 client: reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(5))
                     .build()
@@ -615,7 +638,7 @@ mod tests {
                 }),
             );
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let mut api = KeycloakRead {
+            let api = KeycloakRead {
                 client: reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(5))
                     .build()
