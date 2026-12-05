@@ -1,0 +1,124 @@
+# A staged change is committed on the dataset it was staged on (#743): a content
+# change of a connector group, then the same commit crashed after Lance wrote the
+# new version, with the reply of that write lost, and with its lease taken over
+# just before it. What is published, and when, must be main's; only the reads of
+# the latest version that the URI destination made go away.
+
+[fixture]
+documents = 4
+
+# Lance no longer loads the latest version before each staged commit.
+[[expect]]
+match = '^commit [^|]*\| request (GET|HEAD) \S+ dataset\.lance/_versions/'
+why = "a staged change is committed on the dataset checked out at its read version"
+[[expect]]
+match = '^commit [^|]*\| requests by kind (GET|HEAD) dataset\.lance:'
+why = "the same reads, summed by kind"
+[[expect]]
+match = '^commit [^|]*\| requests? (by kind )?LIST ok \{unresolved\}'
+why = "on S3, the listing of the versions that found the latest one"
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit initial"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "change a"
+input = { epoch = 2, content = [[{ id = "a", revision = "r2", texts = ["fixture document 0, changed"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the change"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "change b"
+input = { epoch = 3, content = [[{ id = "b", revision = "r2", texts = ["fixture document 1, changed"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+# The staged change's version is written, then the process dies.
+[[step]]
+name = "commit crashed after the version"
+host = "commit"
+run = ["writer", "commit"]
+events = [{ phase = "after", method = "PUT", path = "/_versions/", do = "crash" }]
+
+
+# The killed process held the lease: it expires.
+[[step]]
+name = "the crashed lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "commit after the crash"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "change a again"
+input = { epoch = 4, content = [[{ id = "a", revision = "r3", texts = ["fixture document 0, again"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+# The version is written and the reply is lost.
+[[step]]
+name = "commit with the reply lost"
+host = "commit"
+run = ["writer", "commit"]
+events = [{ phase = "after", method = "PUT", path = "/_versions/", do = "fail" }]
+
+
+# The killed process held the lease: it expires.
+[[step]]
+name = "the lease of the lost reply expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "commit after the lost reply"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "change b again"
+input = { epoch = 5, content = [[{ id = "b", revision = "r3", texts = ["fixture document 1, again"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+# Before the version is written, the lease expires and another process commits.
+[[step]]
+name = "commit taken over"
+host = "commit"
+run = ["writer", "commit"]
+events = [
+  { method = "PUT", path = "/_versions/", do = ["replace", "run"], target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [{ name = "the other commit", host = "commit", run = ["writer", "commit"] }] },
+]
+
+
+# The killed process held the lease: it expires.
+[[step]]
+name = "the taken lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "commit after the takeover"
+host = "commit"
+run = ["writer", "commit"]
