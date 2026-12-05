@@ -338,6 +338,13 @@ async fn maps_come_with_the_first_dense_search(
     assert!(rows.maps.is_none(), "a bound admission never changes");
     second.search(&dense).await.unwrap();
     assert!(second.maps_enabled && Arc::ptr_eq(&first.admission, &second.admission));
+    // The walk read the generation's partition table; every later grant counts
+    // its maps from it and reads no partition again.
+    let table = || {
+        let roots = reader.vector_roots.get().unwrap();
+        roots.table.get().cloned().flatten().unwrap()
+    };
+    let read = table();
     assert_eq!(
         cached(cache, subject).memory_bound(),
         rows.memory_bound()
@@ -375,6 +382,7 @@ async fn maps_come_with_the_first_dense_search(
         let answer = worker.search(lane).await.unwrap();
         assert!(worker.maps_enabled);
         assert_eq!(answer.metadata.telemetry.dense_candidates_fetched, routed);
+        assert!(Arc::ptr_eq(&table(), &read), "one table for every grant");
         let found = |hits: &[fyrr_core::mcp::SearchHit]| -> Vec<(String, f64)> {
             hits.iter()
                 .map(|hit| (hit.root_id.clone(), hit.score))
