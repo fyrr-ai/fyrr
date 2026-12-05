@@ -471,14 +471,22 @@ async fn renewals_finish_before_release_on_real_s3() {
 /// Sets the stored lease of the document at `file` to have run out a second ago, as
 /// a process whose clock is ahead finds it.
 async fn lapse(config: &Config, file: &str) {
+    rewrite(config, file, |document| {
+        document["lease"]["expires_at"] =
+            serde_json::to_value(fyrr_core::clock::now() - chrono::TimeDelta::seconds(1)).unwrap();
+    })
+    .await;
+}
+
+/// Changes the stored document at `file` with `change`.
+async fn rewrite(config: &Config, file: &str, change: impl FnOnce(&mut serde_json::Value)) {
     let (store, root) = namespace_store(config).unwrap();
     let path = Path::from(format!("{root}/{file}"));
     let object = store.get(&path).await.unwrap();
     let version = version_of(&object.meta);
     let mut document: serde_json::Value =
         serde_json::from_slice(&object.bytes().await.unwrap()).unwrap();
-    document["lease"]["expires_at"] =
-        serde_json::to_value(fyrr_core::clock::now() - chrono::TimeDelta::seconds(1)).unwrap();
+    change(&mut document);
     store
         .put_opts(
             &path,
@@ -631,5 +639,91 @@ async fn both_leases_renew_on_the_same_schedule_on_local_storage() {
     let file = "cursors/schedule-members.json";
     let ttl = fyrr_reader::storage::lease_ttl();
     renewal_schedule(begun, ttl, cursor.keepalive(), version(file), live).await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A cursor lease given back is held no more: its holder can neither read nor write
+/// it. Once another takes it, a second release of the first holder is refused and
+/// leaves the other holder's lease as it was.
+#[tokio::test(start_paused = true)]
+async fn a_released_cursor_lease_is_held_no_more_on_local_storage() {
+    use crate::sync_lease::CursorLease;
+    use fyrr_core::connector::{CursorState, SyncKind};
+    let (config, root) = local_config("cursor-released");
+    put_head(&config).await;
+    let acquire = || CursorLease::acquire(&config, "released", SyncKind::Members);
+    let first = acquire().await.unwrap();
+    let state = first.state().await.unwrap();
+    first.release().await.unwrap();
+    assert_eq!(first.state().await.err(), Some(WriterError::SyncLeaseLost));
+    assert_eq!(
+        first.write(state.clone()).await.err(),
+        Some(WriterError::SyncLeaseLost)
+    );
+    let second = acquire().await.unwrap();
+    assert_eq!(
+        first.release().await.err(),
+        Some(WriterError::SyncLeaseLost)
+    );
+    let (store, namespace) = namespace_store(&config).unwrap();
+    let path = Path::from(format!("{namespace}/cursors/released-members.json"));
+    let stored: CursorState = fyrr_reader::storage::read_contract(store.as_ref(), &path)
+        .await
+        .unwrap();
+    let held = second.state().await.unwrap().lease.unwrap();
+    assert_eq!(stored.lease.as_ref(), Some(&held));
+    assert_eq!(acquire().await.err(), Some(WriterError::SyncBusy));
+    second.release().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A publication, which writes no new expiry, does not move the instant the local
+/// guard counts from: the lease ends a TTL after its acquisition.
+#[tokio::test(start_paused = true)]
+async fn a_publication_does_not_extend_the_namespace_lease_on_local_storage() {
+    let (config, root) = local_config("publication-guard");
+    put_head(&config).await;
+    let begun = tokio::time::Instant::now();
+    let lease = LeaseGuard::acquire(&config).await.unwrap();
+    tokio::time::sleep(lease.ttl / 2).await;
+    lease.publish(lease.head().await.unwrap()).await.unwrap();
+    tokio::time::sleep_until(begun + lease.ttl - Duration::from_millis(1)).await;
+    assert!(lease.head().await.is_ok());
+    tokio::time::sleep_until(begun + lease.ttl).await;
+    assert_eq!(lease.head().await.err(), Some(WriterError::LeaseLost));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A cursor that replaces a lost one is written under the namespace lease. Its writes
+/// are answered 20 s late, and at 30 s another process takes that lease over, so the
+/// release after the cursor write fails: the acquisition answers that failure and gives
+/// the cursor lease it took back, so that the next one takes it.
+#[tokio::test(start_paused = true)]
+async fn a_cursor_lease_whose_namespace_release_fails_is_given_back_on_local_storage() {
+    use crate::sync_lease::CursorLease;
+    use fyrr_core::connector::SyncKind;
+    let (config, root) = local_config("failed-namespace-release");
+    put_head(&config).await;
+    let (source, kind) = ("replaced", SyncKind::Members);
+    let id = fyrr_core::envelope::envelope_id(&config.namespace.name, source, kind, 1, 0, None);
+    rewrite(&config, "head.json", |head| {
+        head["rejected_envelope_ids"] = serde_json::json!([id]);
+    })
+    .await;
+    let other = async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        lapse(&config, "head.json").await;
+        LeaseGuard::acquire(&config).await
+    };
+    let late = Duration::from_secs(20);
+    let (taken, other) = tokio::join!(
+        answered_late(late, CursorLease::acquire(&config, source, kind)),
+        other
+    );
+    let other = other.unwrap();
+    assert_eq!(taken.err(), Some(WriterError::LeaseLost));
+    let next = CursorLease::acquire(&config, source, kind).await;
+    assert!(next.is_ok(), "{:?}", next.err());
+    other.release().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
