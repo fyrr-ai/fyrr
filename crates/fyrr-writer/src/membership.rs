@@ -68,6 +68,11 @@ pub(crate) async fn read_stored<T: fyrr_core::Contract>(
 /// of the objects written here: the epoch grows with every holder, so a delete
 /// that an older one sent cannot hit them, whenever it lands. The identity's own
 /// generation does not: a change of the inputs alone leaves it where it is.
+///
+/// `written` is a directory snapshot the caller has just stored, with the digest
+/// of what it stored: the directory input of that digest is taken from it, not
+/// read back.
+#[allow(clippy::too_many_arguments)]
 pub async fn build(
     config: &Config,
     inputs: &[IdentityInput],
@@ -75,6 +80,7 @@ pub async fn build(
     envelopes: &[PreparedEnvelope],
     mut configured: IdentityArtifact,
     epoch: u64,
+    written: Option<(&fyrr_core::directory::DirectorySnapshot, &str)>,
 ) -> Result<IdentityArtifact> {
     let (store, root) = namespace_store(config)?;
     let mut inputs = inputs.to_vec();
@@ -127,8 +133,15 @@ pub async fn build(
             _ => {}
         }
     }
-    let directory =
-        read_directory(config, store.as_ref(), &root, &inputs, &configured.hashing).await?;
+    let directory = read_directory(
+        config,
+        store.as_ref(),
+        &root,
+        &inputs,
+        &configured.hashing,
+        written,
+    )
+    .await?;
     // The keys of the directory's active users, read by every step below.
     let active: BTreeSet<&str> = directory
         .iter()
@@ -379,6 +392,7 @@ async fn read_directory(
     root: &Path,
     inputs: &[IdentityInput],
     hashing: &fyrr_core::identity::HashingScheme,
+    written: Option<(&fyrr_core::directory::DirectorySnapshot, &str)>,
 ) -> Result<Option<fyrr_core::directory::DirectorySnapshot>> {
     let directory_inputs: Vec<_> = inputs
         .iter()
@@ -388,17 +402,27 @@ async fn read_directory(
         return Err(WriterError::DirectorySnapshotInvalid);
     }
     let directory = if let Some(input) = directory_inputs.first() {
-        let snapshot: fyrr_core::directory::DirectorySnapshot = read_stored(
-            config,
-            store,
-            root,
-            &input.object,
-            &input.digest,
-            Stored::Sealed(crate::secrets::DIRECTORY_READ_MAX),
-            |snapshot: &fyrr_core::directory::DirectorySnapshot| Some(snapshot.schema_version),
-            WriterError::DirectorySnapshotInvalid,
-        )
-        .await?;
+        let snapshot: fyrr_core::directory::DirectorySnapshot = match written {
+            Some((snapshot, digest)) if digest == input.digest => {
+                rewritten::<fyrr_core::directory::DirectorySnapshot>(snapshot.schema_version)?;
+                snapshot.clone()
+            }
+            _ => {
+                read_stored(
+                    config,
+                    store,
+                    root,
+                    &input.object,
+                    &input.digest,
+                    Stored::Sealed(crate::secrets::DIRECTORY_READ_MAX),
+                    |snapshot: &fyrr_core::directory::DirectorySnapshot| {
+                        Some(snapshot.schema_version)
+                    },
+                    WriterError::DirectorySnapshotInvalid,
+                )
+                .await?
+            }
+        };
         if snapshot.namespace != config.namespace.name || snapshot.hashing != *hashing {
             return Err(WriterError::DirectorySnapshotInvalid);
         }
@@ -988,7 +1012,22 @@ mod tests {
                 store,
                 root,
                 std::slice::from_ref(&directory_input),
-                &hashing
+                &hashing,
+                None,
+            )
+            .await
+            .err(),
+            refused
+        );
+        // Also when the caller has just written it.
+        assert_eq!(
+            read_directory(
+                config,
+                store,
+                root,
+                std::slice::from_ref(&directory_input),
+                &hashing,
+                Some((&directory, &directory_input.digest)),
             )
             .await
             .err(),
@@ -1142,6 +1181,40 @@ mod tests {
 
     /// An input whose object is not the one its digest names is refused where
     /// a grant read merges with earlier grants.
+    /// A directory snapshot the caller has just written is taken as written when
+    /// the input names its digest, and read from storage when it names another.
+    #[tokio::test]
+    async fn a_directory_snapshot_just_written_is_not_read_back() {
+        let config = keyed_config("written-directory");
+        let config = &config;
+        let (store, root) = namespace_store(config).unwrap();
+        let mut snapshot: fyrr_core::directory::DirectorySnapshot = fyrr_core::parse_contract(
+            include_bytes!("../../../fixtures/contracts/directory-snapshot/snapshot.json"),
+        )
+        .unwrap();
+        snapshot.namespace = config.namespace.name.clone();
+        let digest = digest_json(&snapshot, Json::Contract);
+        let input = IdentityInput {
+            kind: IdentityInputKind::Directory,
+            id: "scim".into(),
+            object: "directory/absent.json".into(),
+            digest: digest.clone(),
+            read_at: snapshot.built_at,
+        };
+        let inputs = std::slice::from_ref(&input);
+        let (store, hashing) = (store.as_ref(), &snapshot.hashing);
+        // Nothing is stored under the input's object: only a read fails.
+        let written = Some((&snapshot, digest.as_str()));
+        let taken = read_directory(config, store, &root, inputs, hashing, written).await;
+        assert_eq!(taken.unwrap(), Some(snapshot.clone()));
+        let other = format!("sha256:{}", "0".repeat(64));
+        let written = Some((&snapshot, other.as_str()));
+        let read = read_directory(config, store, &root, inputs, hashing, written).await;
+        assert!(read.is_err());
+        let read = read_directory(config, store, &root, inputs, hashing, None).await;
+        assert!(read.is_err());
+    }
+
     #[tokio::test]
     async fn a_permission_input_that_does_not_match_its_digest_is_refused() {
         let config = keyed_config("mismatched-inputs");

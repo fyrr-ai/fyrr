@@ -675,6 +675,7 @@ async fn next_identity(
         envelopes,
         configured,
         epoch,
+        None,
     )
     .await?;
     let identity_changed = next_identity.principals != current_identity.principals

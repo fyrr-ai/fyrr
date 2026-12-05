@@ -15,6 +15,8 @@ struct Service {
     child: std::process::Child,
     endpoint: String,
     client: Client,
+    /// The service's storage requests (`FYRR_OBJECT_STORE_DIAGNOSTICS`).
+    log: PathBuf,
 }
 impl Drop for Service {
     fn drop(&mut self) {
@@ -62,16 +64,19 @@ impl Service {
         address.to_string()
     }
     async fn spawn(config: &Path, root: &Path, address: &str) -> Self {
+        let log = root.join("service-storage.jsonl");
         let child = super::coordination::worker_command(config)
             .args(["writer", "serve", "--jobs", "1"])
             .env("SCIM_TOKEN", SCIM_TOKEN)
             .env("OP_TOKEN", OP_TOKEN)
+            .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)
             .stdout(std::fs::File::create(root.join("service.stdout")).unwrap())
             .stderr(std::fs::File::create(root.join("service.stderr")).unwrap())
             .spawn()
             .unwrap();
         let mut service = Self {
             child,
+            log,
             endpoint: format!("http://{address}"),
             client: Client::builder()
                 .timeout(Duration::from_secs(40))
@@ -1057,4 +1062,242 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
             .status(),
         204
     );
+}
+
+/// The kind of a stored object, from its path below the namespace root: a run's
+/// own names (epochs, digests, generations) left out.
+fn object_kind(object: &str) -> String {
+    match object.split_once('/') {
+        Some(("directory", name)) if name.starts_with("state-") => "directory state".into(),
+        Some(("directory", _)) => "directory snapshot".into(),
+        Some((kind, _)) => kind.into(),
+        None => object.into(),
+    }
+}
+
+impl Service {
+    /// The end of the storage log so far.
+    fn mark(&self) -> u64 {
+        std::fs::metadata(&self.log).map_or(0, |m| m.len())
+    }
+    /// The end of the storage log once the service and the source workers it
+    /// woke have made no request for two windows in a row.
+    async fn quiet(&self) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut quiet = 0;
+        let mut mark = self.mark();
+        while quiet < 2 {
+            assert!(Instant::now() < deadline, "storage requests never settled");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let now = self.mark();
+            quiet = if now == mark { quiet + 1 } else { 0 };
+            mark = now;
+        }
+        mark
+    }
+    /// The storage requests of the service between `from` and `to`, as
+    /// `METHOD kind`, in order. An object no longer stored, or never stored, is
+    /// `{absent}`.
+    async fn requests_between(&self, config: &Path, from: u64, to: u64) -> Vec<String> {
+        use futures::TryStreamExt;
+        let loaded = fyrr_core::config::load(config).unwrap();
+        let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let listed: Vec<_> = store.list(Some(&root)).try_collect().await.unwrap();
+        let mut kinds = std::collections::BTreeMap::new();
+        for meta in listed {
+            let key = fyrr_core::limits::digest(meta.location.as_ref().as_bytes())
+                .trim_start_matches("sha256:")
+                .to_owned();
+            let object = fyrr_reader::storage::relative_path(&meta.location, &root);
+            kinds.insert(key, object_kind(&object));
+        }
+        let key = fyrr_core::limits::digest(root.clone().join("head.json").as_ref().as_bytes())
+            .trim_start_matches("sha256:")
+            .to_owned();
+        kinds.insert(key, "head.json".into());
+        let bytes = std::fs::read(&self.log).unwrap();
+        String::from_utf8(
+            bytes[usize::try_from(from).unwrap()..usize::try_from(to).unwrap()].to_vec(),
+        )
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let record: Value = serde_json::from_str(line).unwrap();
+            let kind = kinds
+                .get(record["key_sha256"].as_str().unwrap())
+                .map_or("{absent}", String::as_str);
+            format!("{} {kind}", record["method"].as_str().unwrap())
+        })
+        .collect()
+    }
+}
+
+/// Asserts the storage requests of one SCIM call against their budget by
+/// method, and keeps the report for CI.
+#[allow(clippy::print_stderr)]
+fn scim_budget(call: &str, requests: &[String], budget: &[(&str, usize)]) {
+    let count = |method: &str| {
+        requests
+            .iter()
+            .filter(|r| r.split(' ').next() == Some(method))
+            .count()
+    };
+    let report = format!(
+        "budget SCIM {call}: {}\n{}\n",
+        budget
+            .iter()
+            .map(|(method, allowed)| format!("{} {method} (budget {allowed})", count(method)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        requests.join("\n")
+    );
+    eprint!("{report}");
+    if let Some(directory) = std::env::var_os("FYRR_CI_LOG_DIR") {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(Path::new(&directory).join("storage-budget.txt"))
+            .and_then(|mut file| file.write_all(report.as_bytes()))
+            .unwrap();
+    }
+    for (method, allowed) in budget {
+        assert!(count(method) <= *allowed, "{report}");
+    }
+    // Each stored identity input is read at most once a call.
+    for kind in ["identity", "directory snapshot", "directory state"] {
+        let reads = requests
+            .iter()
+            .filter(|r| **r == format!("GET {kind}"))
+            .count();
+        assert!(reads <= 1, "{kind} read {reads} times\n{report}");
+    }
+    let methods: Vec<&str> = budget.iter().map(|(method, _)| *method).collect();
+    assert!(
+        requests
+            .iter()
+            .all(|r| methods.contains(&r.split(' ').next().unwrap())),
+        "{report}"
+    );
+}
+
+/// The storage requests of SCIM calls on `backend`: a changed `PATCH`, the same
+/// `PATCH` again, which changes nothing, and a point read of the user. Each is
+/// counted from a quiet log to its answer: a published change wakes the source
+/// workers, whose requests the same log records. `main`
+/// (db916e65) made 8 `GET` and 6 `PUT`, 5 and 2, and 3 `GET`: the changed
+/// `PATCH` read the directory snapshot three times, twice the one it had read,
+/// then the one it had just written. A failed call logs its closed code and the
+/// kind of resource, nothing that names a user.
+async fn scim_requests_on(backend: Option<Backend>) {
+    let (worker, commit, root) = match backend {
+        Some(backend) => super::incremental::fixture_on(backend),
+        None => fixture(),
+    };
+    publish_initial(&worker, &commit, &root);
+    let service = Service::start(&commit, &root).await;
+    let first = service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("first@example.test"),
+            None,
+            201,
+        )
+        .await;
+    service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("second@example.test"),
+            None,
+            201,
+        )
+        .await;
+    let change = patch(json!([{"op":"replace","path":"displayName","value":"First"}]));
+    let mark = service.quiet().await;
+    let changed = service
+        .request(
+            Method::PATCH,
+            &path(&first, true),
+            change.clone(),
+            Some(version(&first)),
+            200,
+        )
+        .await;
+    let requests = service
+        .requests_between(&commit, mark, service.mark())
+        .await;
+    scim_budget("PATCH, changed", &requests, &[("GET", 6), ("PUT", 6)]);
+    let mark = service.quiet().await;
+    service
+        .request(
+            Method::PATCH,
+            &path(&first, true),
+            change,
+            Some(version(&changed)),
+            200,
+        )
+        .await;
+    let requests = service
+        .requests_between(&commit, mark, service.mark())
+        .await;
+    scim_budget("PATCH, unchanged", &requests, &[("GET", 5), ("PUT", 2)]);
+    let mark = service.quiet().await;
+    let read = service
+        .request(Method::GET, &path(&first, true), Value::Null, None, 200)
+        .await;
+    assert_eq!(read["displayName"], "First");
+    let requests = service
+        .requests_between(&commit, mark, service.mark())
+        .await;
+    scim_budget("GET Users/{id}", &requests, &[("GET", 3)]);
+    // A stale version, and an unknown resource.
+    service
+        .request(
+            Method::PATCH,
+            &path(&first, true),
+            patch(json!([{"op":"replace","path":"displayName","value":"Stale"}])),
+            Some(version(&first)),
+            412,
+        )
+        .await;
+    service
+        .request(
+            Method::GET,
+            "/scim/v2/Groups/unknown",
+            Value::Null,
+            None,
+            404,
+        )
+        .await;
+    drop(service);
+    let logs = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    let failed: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("event=scim_failed"))
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            "writer_service event=scim_failed status=412 code=invalidVers resource=users",
+            "writer_service event=scim_failed status=404 code=notFound resource=groups",
+        ],
+        "{logs}"
+    );
+    for marker in [SCIM_TOKEN, "first@example.test", "second@example.test"] {
+        assert!(!logs.contains(marker));
+    }
+}
+
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn identity_directory_scim_reads_each_stored_object_once_per_call_on_storage() {
+    scim_requests_on(None).await;
+}
+
+#[tokio::test]
+#[ignore = "writer HTTP and real S3; scripts/ci"]
+async fn identity_directory_scim_reads_each_stored_object_once_per_call_on_real_s3() {
+    scim_requests_on(Some(Backend::S3)).await;
 }
