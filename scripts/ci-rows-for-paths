@@ -46,13 +46,32 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # memory budget of `api_keys`), the storage request budgets (`storage.rs`)
     # and the fsync order of the local store (`durability_syncs`). The rest of
     # `storage/` has the LocalStore unit tests of the quick tier;
-    # `reader/open.rs`, `serve.rs` and the rest of `serve/` have the rows above.
+    # `serve.rs` and the rest of `serve/` have the rows above. `reader/open.rs`
+    # has them too, and its request budgets are left out: `local storage` alone
+    # takes longer than the quick tier.
     ("crates/fyrr-reader/src/mirror.rs", STORAGE),
     ("crates/fyrr-reader/src/mirror/*", STORAGE),
     ("crates/fyrr-reader/src/serve/scheduler.rs", STORAGE),
     ("crates/fyrr-reader/src/serve/preparation.rs", STORAGE),
     ("crates/fyrr-reader/src/storage.rs", STORAGE),
     ("crates/fyrr-reader/src/storage/local.rs", STORAGE),
+    # The writer code only `local storage` cases check: the writer service's
+    # idle tick (the idle budgets of `storage_budget`), `namespace copy`
+    # (`namespace_copy`), `namespace delete` (`namespace_delete`), the prepared
+    # source and its revision callbacks (`preparation_evidence`,
+    # `worker_io_probe`) and the rows that hold connector maps (`metadata_io`).
+    ("crates/fyrr-writer/src/serve.rs", STORAGE),
+    ("crates/fyrr-writer/src/commit/group.rs", STORAGE),
+    ("crates/fyrr-writer/src/commit/group/native.rs", STORAGE),
+    ("crates/fyrr-writer/src/commit/copy.rs", STORAGE),
+    ("crates/fyrr-writer/src/commit/namespace.rs", STORAGE),
+    ("crates/fyrr-writer/src/python/prepared.rs", STORAGE),
+    ("crates/fyrr-writer/src/python/prepared/*", STORAGE),
+    ("crates/fyrr-writer/src/prepare.rs", STORAGE),
+    ("crates/fyrr-writer/src/prepare/*", STORAGE),
+    # The fixtures `local storage` modules build with (`fixture_host_at`,
+    # `publish_initial`, `envelopes`, `input`, `source_rows`).
+    ("crates/fyrr/tests/dense_path/incremental.rs", STORAGE),
     ("crates/fyrr-writer/src/maintenance.rs", MAINTENANCE),
     ("crates/fyrr-writer/src/maintenance/*", MAINTENANCE),
     # Applying content and listing batches.

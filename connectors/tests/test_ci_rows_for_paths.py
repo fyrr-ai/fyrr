@@ -66,6 +66,36 @@ loader.exec_module(rows)
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
             ["local: maintenance", "local: incremental"],
         ),
+        # Writer code only `local storage` cases check.
+        (
+            [
+                "crates/fyrr-writer/src/serve.rs",
+                "crates/fyrr-writer/src/commit/group.rs",
+                "crates/fyrr-writer/src/commit/group/native.rs",
+                "crates/fyrr-writer/src/commit/copy.rs",
+                "crates/fyrr-writer/src/commit/namespace.rs",
+                "crates/fyrr-writer/src/python/prepared.rs",
+                "crates/fyrr-writer/src/python/prepared/revisions.rs",
+                "crates/fyrr-writer/src/prepare.rs",
+                "crates/fyrr-writer/src/prepare/page.rs",
+            ],
+            ["local storage"],
+        ),
+        (
+            ["crates/fyrr-writer/src/commit/namespace.rs", "crates/fyrr-writer/src/apply.rs"],
+            ["local storage", "local: incremental"],
+        ),
+        # Other commit, Python and writer code has the quick tier only.
+        (
+            [
+                "crates/fyrr-writer/src/commit.rs",
+                "crates/fyrr-writer/src/commit/direct.rs",
+                "crates/fyrr-writer/src/commit/group/schema.rs",
+                "crates/fyrr-writer/src/python/host.rs",
+                "crates/fyrr-writer/src/worker.rs",
+            ],
+            [],
+        ),
         # `local storage` runs one case of the `maintenance` test module.
         (
             ["crates/fyrr/tests/dense_path/maintenance/staging.rs"],
@@ -80,6 +110,11 @@ loader.exec_module(rows)
             ["local: retrieval-publication", "local: tools"],
         ),
         (["crates/fyrr/tests/dense_path/incremental/chunks.rs"], ["local: incremental"]),
+        # `local storage` modules build their fixtures with its helpers.
+        (
+            ["crates/fyrr/tests/dense_path/incremental.rs"],
+            ["local storage", "local: incremental"],
+        ),
         (["crates/fyrr/tests/dense_path/jira.rs"], []),
         (
             ["crates/fyrr/tests/dense_path.rs"],
@@ -109,6 +144,9 @@ loader.exec_module(rows)
         "reader-storage-local",
         "reader-storage-other",
         "writer",
+        "writer-storage",
+        "writer-storage-and-incremental",
+        "writer-other",
         "maintenance-tests",
         "tools-tests",
         "rerank-tests",
@@ -116,6 +154,7 @@ loader.exec_module(rows)
         "directory-ops-tests",
         "embedding-tests",
         "incremental-tests",
+        "incremental-helpers",
         "unmapped-tests",
         "harness",
         "docs",
