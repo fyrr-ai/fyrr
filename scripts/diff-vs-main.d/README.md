@@ -24,6 +24,25 @@ the compiled dependencies, so a rebuild there is quick. `target/diff-vs-main/bin
 keeps links to the binaries of the revisions the last run used. Delete
 `target/diff-vs-main` to reclaim the space; it holds nothing else.
 
+## A binary cache shared by checkouts
+
+With `DIFF_VS_MAIN_BIN_CACHE=DIR` (for example `~/.cache/fyrr-dvm-bins`), every
+checkout on the host takes the binaries of a revision from `DIR/<full sha>/`, and
+only the first run that needs them builds them. A run builds a missing revision
+under that revision's lock, so another run of the same revision waits for that
+one build instead of building it again. Runs that use an entry share its lock
+and never wait for each other. Entries are read-only and appear whole.
+
+```sh
+export DIFF_VS_MAIN_BIN_CACHE=~/.cache/fyrr-dvm-bins
+scripts/diff-vs-main --prebuild origin/main   # fill the cache for a revision, then exit
+scripts/diff-vs-main --prune-cache            # prune it, then exit
+```
+
+A run ends by pruning the cache to the newest `DIFF_VS_MAIN_BIN_CACHE_KEEP` (6)
+entries; an entry that a running scenario uses stays, whatever its age. The
+working tree is never cached; it is built in its own `target/` as before.
+
 ## What it compares, per step
 
 - `exit`, `report` (stdout, JSON lines) and `messages` (stderr without timing
