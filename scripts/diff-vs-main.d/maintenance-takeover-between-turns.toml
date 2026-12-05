@@ -1,0 +1,46 @@
+# #756: what a run read of the publication chain is taken again in its next
+# turn only when that turn's lease follows its own with no other holder between.
+# The first compaction step outlasts the turn (`commit::TURN`, 10 s), so the turn
+# gives its lease back; while that head write waits, another process takes the
+# lease and publishes. The next turn reads the chain as main does, and keeps,
+# deletes and serves what main does.
+
+[fixture]
+documents = 8
+publish = true
+
+[[expect]]
+match = '^writer maintain again \| (request GET ok publications/|requests by kind GET publications)'
+why = "the next run reads each retained manifest once"
+
+[[step]]
+name = "delete a local file"
+files = { "sources/0.txt" = false }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit the deletion"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+# Two turns: the first ends after its held compaction step. In the second, after
+# another holder had the lease, the run reads as main does.
+requests = "local"
+events = [
+  { phase = "after", method = "PUT", path = "/_versions/", do = "sleep", seconds = 10.5 },
+  { phase = "after", method = "PUT", path = "/head\\.json$", body = "1970-01-01T00:00:00", do = "run", steps = [
+    { name = "change a file", files = { "sources/1.txt" = "fixture document changed" }, run = ["writer", "sync", "allowed"], snapshot = false },
+    { name = "commit the change", host = "commit", run = ["writer", "commit"] },
+  ] },
+]
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"

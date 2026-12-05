@@ -132,6 +132,8 @@ removes unreadable rows, compacts fragments, updates indexes and deletes
 retired versions, old envelopes, the publication manifests that only older
 versions named, and the member, container grant and directory objects that no
 head of the last hour names.
+Whether a version that leaves the window while a run is under way is deleted by
+that run or the next one depends on when the run reads its history.
 `fyrr writer serve` runs it when
 the served version has a vector index with more than 64 segments and two neighbors that fit one merge step (see `writer.maintenance.step_max_duration`), or, at most once
 an hour, has fragments with deletions or has gone

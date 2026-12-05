@@ -1,0 +1,146 @@
+# #756: one `writer maintain` reads each publication manifest it keeps once. On
+# main the history check walks the whole chain and the cleanup walks the retained
+# part of it again, up to three times, and each step's own publication adds a
+# manifest that the next walk reads. Here the walks take what the run read before.
+# What is kept, deleted and served stays main's.
+
+[fixture]
+documents = 8
+publish = true
+
+[[expect]]
+match = '^writer maintain( \(2\))? \| (request GET ok publications/|requests by kind GET publications)'
+why = "the run reads each retained manifest once"
+
+[[step]]
+name = "change a file 1"
+files = { "sources/1.txt" = "fixture document round 1" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 1"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 2"
+files = { "sources/1.txt" = "fixture document round 2" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 2"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 3"
+files = { "sources/1.txt" = "fixture document round 3" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 3"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 4"
+files = { "sources/1.txt" = "fixture document round 4" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 4"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 5"
+files = { "sources/1.txt" = "fixture document round 5" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 5"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 6"
+files = { "sources/1.txt" = "fixture document round 6" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 6"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 7"
+files = { "sources/1.txt" = "fixture document round 7" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 7"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 8"
+files = { "sources/1.txt" = "fixture document round 8" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 8"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 9"
+files = { "sources/1.txt" = "fixture document round 9" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 9"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 10"
+files = { "sources/1.txt" = "fixture document round 10" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 10"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+
+# A second run, whose history holds the first one's publications.
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"

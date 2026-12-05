@@ -1,0 +1,158 @@
+# #756, after the review of #862 (Astra, round 1): a run that ends in
+# `maintenance_step_deadline` while it checks the history (its first manifest read
+# takes 31 s, the step 30 s) ends the same way on both, and the next two runs leave
+# the same objects, history and readable documents, reading fewer manifests here.
+# (Where only the older manifests are slow, 1.7 s each, main ends in the deadline at
+# the second walk of the history and the branch, which takes that walk from what the
+# run read, completes; main completes the same way with a step of 20 s. TOML events
+# fire once each, so that case is in the pull request, not here.)
+
+[fixture]
+documents = 8
+publish = true
+config = { all = "[writer.maintenance]\nstep_max_duration = '30s'\n" }
+
+[[expect]]
+match = '^writer maintain( \(2\))? \| (request GET ok publications/|requests by kind GET publications)'
+why = "the run reads each retained manifest once"
+
+[[step]]
+name = "change a file 1"
+files = { "sources/1.txt" = "fixture document round 1" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 1"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 2"
+files = { "sources/1.txt" = "fixture document round 2" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 2"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 3"
+files = { "sources/1.txt" = "fixture document round 3" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 3"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 4"
+files = { "sources/1.txt" = "fixture document round 4" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 4"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 5"
+files = { "sources/1.txt" = "fixture document round 5" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 5"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 6"
+files = { "sources/1.txt" = "fixture document round 6" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 6"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 7"
+files = { "sources/1.txt" = "fixture document round 7" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 7"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 8"
+files = { "sources/1.txt" = "fixture document round 8" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 8"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 9"
+files = { "sources/1.txt" = "fixture document round 9" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 9"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "change a file 10"
+files = { "sources/1.txt" = "fixture document round 10" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit 10"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "slow maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [
+  { phase = "after", method = "GET", path = "publications/", do = "sleep", seconds = 31 },
+]
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"

@@ -15,7 +15,8 @@ use fyrr_core::envelope::EnvelopePayload;
 use fyrr_core::identity::{IdentityArtifact, IdentityInputKind};
 use fyrr_core::limits::{MAX_ENVELOPE_AGE, VERSION_GRACE};
 use fyrr_core::publication::{
-    CommitLineage, ContentManifest, HISTORY_CUT_OBJECT, HistoryCut, PolicyArtifact, ServingHead,
+    CommitLineage, ContentManifest, GenerationPointer, HISTORY_CUT_OBJECT, HistoryCut,
+    PolicyArtifact, ServingHead,
 };
 use fyrr_reader::storage::{dataset_uri, namespace_store, pinned, read_contract};
 use lance::Dataset;
@@ -36,6 +37,7 @@ use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 // Bound catalog-wide index opens.
 pub(crate) const INDEX_SEGMENT_LIMIT: usize = 64;
@@ -601,7 +603,70 @@ pub(crate) struct Run {
     deleted_envelopes: usize,
     /// How often a purge step ran out of time: each halves the roots of the next.
     purge_narrowed: u32,
+    /// What it read of the publication chain.
+    chain: Chain,
 }
+
+/// Of a publication manifest, what maintenance reads.
+#[derive(Debug)]
+pub(crate) struct Kept {
+    publication_id: String,
+    previous_publication_id: Option<String>,
+    sequence: u64,
+    lance_version: u64,
+    committed_at: chrono::DateTime<Utc>,
+    epoch: u64,
+    policy: GenerationPointer,
+    identity: GenerationPointer,
+}
+
+impl From<ContentManifest> for Kept {
+    fn from(manifest: ContentManifest) -> Self {
+        Self {
+            publication_id: manifest.publication_id,
+            previous_publication_id: manifest.previous_publication_id,
+            sequence: manifest.sequence,
+            lance_version: manifest.lance_version,
+            committed_at: manifest.committed_at,
+            epoch: manifest.lineage.epoch,
+            policy: manifest.policy,
+            identity: manifest.identity,
+        }
+    }
+}
+
+/// The manifests a run read, by publication ID, and the incarnation and lease epoch it
+/// read them under. A manifest is immutable and deleted only under the lease, so the
+/// next turn takes them as they are only when its lease follows that one with no other
+/// holder between.
+#[derive(Default)]
+struct Chain {
+    under: Option<(String, u64)>,
+    read: BTreeMap<String, Arc<Kept>>,
+}
+
+impl Chain {
+    /// At the start of a turn under the lease `epoch` of the namespace `incarnation`.
+    fn follow(&mut self, incarnation: &str, epoch: u64) {
+        let follows = (self.under.as_ref()).is_some_and(|(under, last)| {
+            under == incarnation && last.checked_add(1) == Some(epoch)
+        });
+        if !follows {
+            self.read.clear();
+        }
+        self.under = Some((incarnation.to_owned(), epoch));
+    }
+
+    /// `manifest`, read at `path`: held when it is the publication its path names.
+    fn insert(&mut self, path: &str, manifest: ContentManifest) -> Arc<Kept> {
+        let kept = Arc::new(Kept::from(manifest));
+        if manifest_id(path) == Some(kept.publication_id.as_str()) {
+            (self.read).insert(kept.publication_id.clone(), kept.clone());
+        }
+        kept
+    }
+}
+
 impl Run {
     pub(crate) fn note(&mut self, due: &Due) {
         if self.incarnation != due.incarnation {
@@ -753,6 +818,7 @@ pub(crate) async fn turn(
                 }
             }
             run.incarnation.clone_from(&head.incarnation);
+            run.chain.follow(&head.incarnation, lease.holder().epoch);
             let mut turn = Boundaries {
                 began,
                 first: match run.overdue() {
@@ -991,7 +1057,13 @@ async fn turn_held(
     // One retained set for both cleanups: a manifest goes only with the
     // version files that this set protects. Each part is done once in a run.
     let mut head = boundary(config, lease, log_read).await?;
-    let mut kept = within_step(config, retained(config, &head, run.oldest)).await?;
+    // Once the history is cut, or while files of a version stay protected, no part
+    // left reads the retained set.
+    let mut kept = Vec::new();
+    if run.cleanup < 2 || (run.cleanup == 2 && run.protected == 0) {
+        let walk = retained_kept(config, &head, run.oldest, &mut run.chain);
+        kept = within_step(config, walk).await?;
+    }
     if run.cleanup == 0 {
         // Before the cleanup lists the log: what a members cursor confirmed under an
         // epoch that it has left is then in it.
@@ -1014,7 +1086,7 @@ async fn turn_held(
         }
         let now = lease.head().await?;
         if now.content != head.content {
-            kept = within_step(config, retained(config, &now, None)).await?;
+            kept = within_step(config, retained_kept(config, &now, None, &mut run.chain)).await?;
             head = now;
         }
     }
@@ -1042,7 +1114,11 @@ async fn turn_held(
         }
         let now = lease.head().await?;
         if now.content != head.content {
-            kept = within_step(config, retained(config, &now, run.oldest)).await?;
+            kept = within_step(
+                config,
+                retained_kept(config, &now, run.oldest, &mut run.chain),
+            )
+            .await?;
             head = now;
         }
     }
@@ -1969,20 +2045,104 @@ pub(crate) async fn retained(
     let mut retired: Option<chrono::DateTime<Utc>> = None;
     let mut keep = Vec::new();
     while let Some(manifest) = chain.try_next().await? {
-        let past = oldest.is_none_or(|oldest| manifest.lance_version < oldest);
-        if past
-            && retired.is_some_and(|at| {
-                age(at).is_some_and(|age| age >= VERSION_GRACE)
-                    && age(manifest.committed_at)
-                        .is_some_and(|age| age >= config.writer.purge_window.as_duration())
-            })
-        {
+        if past_retention(
+            config,
+            oldest,
+            retired,
+            manifest.lance_version,
+            manifest.committed_at,
+        ) {
             break;
         }
         retired = Some(manifest.committed_at);
         keep.push(manifest);
     }
     Ok(keep)
+}
+
+/// Whether [`retained`] ends before the manifest of `lance_version` committed at
+/// `committed_at`, retired at `retired` by the one after it.
+fn past_retention(
+    config: &Config,
+    oldest: Option<u64>,
+    retired: Option<chrono::DateTime<Utc>>,
+    lance_version: u64,
+    committed_at: chrono::DateTime<Utc>,
+) -> bool {
+    oldest.is_none_or(|oldest| lance_version < oldest)
+        && retired.is_some_and(|at| {
+            age(at).is_some_and(|age| age >= VERSION_GRACE)
+                && age(committed_at)
+                    .is_some_and(|age| age >= config.writer.purge_window.as_duration())
+        })
+}
+
+/// [`retained`], of each manifest what maintenance reads, read only where `chain` does
+/// not have it: the walk follows the links from `head` to the cut, which it reads first,
+/// as [`fyrr_reader::storage::manifest_chain`] does.
+async fn retained_kept(
+    config: &Config,
+    head: &ServingHead,
+    oldest: Option<u64>,
+    chain: &mut Chain,
+) -> Result<Vec<Arc<Kept>>> {
+    let Some(pointer) = head.content.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let (store, root) = namespace_store(config)?;
+    let cut = fyrr_reader::storage::history_cut(store.as_ref(), &root).await?;
+    let mut next = Some(pointer.manifest.clone());
+    let (mut newer, mut retired, mut keep) = (None, None, Vec::new());
+    while let Some(path) = next.take() {
+        let held = manifest_id(&path)
+            .and_then(|id| chain.read.get(id))
+            .cloned();
+        let kept = match held {
+            Some(kept) => kept,
+            None => {
+                let manifest = if newer.is_none() {
+                    fyrr_reader::storage::read_manifest(store.as_ref(), &root, &path).await?
+                } else {
+                    let older = fyrr_reader::storage::read_older_manifest(
+                        store.as_ref(),
+                        &root,
+                        &path,
+                        cut.as_ref(),
+                    );
+                    match older.await? {
+                        Some(manifest) => manifest,
+                        None => break,
+                    }
+                };
+                chain.insert(&path, manifest)
+            }
+        };
+        if newer.is_some_and(|sequence| kept.sequence >= sequence) {
+            return Err(WriterError::PublicationInvalid);
+        }
+        newer = Some(kept.sequence);
+        if past_retention(
+            config,
+            oldest,
+            retired,
+            kept.lance_version,
+            kept.committed_at,
+        ) {
+            break;
+        }
+        retired = Some(kept.committed_at);
+        if cut.as_ref() != Some(&kept.publication_id) {
+            next =
+                (kept.previous_publication_id.as_ref()).map(|id| format!("publications/{id}.json"));
+        }
+        keep.push(kept);
+    }
+    Ok(keep)
+}
+
+/// The publication ID that the manifest at `path` is stored under.
+fn manifest_id(path: &str) -> Option<&str> {
+    path.strip_prefix("publications/")?.strip_suffix(".json")
 }
 
 /// Walk the whole chain, so a manifest missing before the cut, or one of a newer
@@ -1997,7 +2157,9 @@ async fn verify_history(
     let (store, root) = namespace_store(config)?;
     let first = head.content.as_ref().map(|p| p.manifest.clone());
     let first = run.history.clone().or(first);
-    let mut chain = fyrr_reader::storage::manifest_chain(store, root, first);
+    let mut chain = fyrr_reader::storage::manifest_chain(store, root, first.clone());
+    // Where the next manifest of the walk is read.
+    let mut at = first;
     let mut read = 0;
     let walk = async {
         loop {
@@ -2011,6 +2173,11 @@ async fn verify_history(
             };
             crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
             run.history = Some(format!("publications/{}.json", manifest.publication_id));
+            let previous = (manifest.previous_publication_id.as_ref())
+                .map(|id| format!("publications/{id}.json"));
+            let path = std::mem::replace(&mut at, previous);
+            run.chain
+                .insert(path.as_deref().unwrap_or_default(), manifest);
             read += 1;
             // The first one is the last one of the turn before.
             if read > 1 && turn.waited_for() {
@@ -2037,7 +2204,7 @@ async fn superseded_history(
     lease: &LeaseGuard,
     log_read: &mut commit::Read,
     head: &ServingHead,
-    kept: &[ContentManifest],
+    kept: &[Arc<Kept>],
 ) -> Result<usize> {
     let start = std::time::Instant::now();
     within_step(config, async {
@@ -2220,7 +2387,7 @@ async fn superseded_inputs(
     config: &Config,
     lease: &LeaseGuard,
     heads: &[&ServingHead; 2],
-    kept: &[ContentManifest],
+    kept: &[Arc<Kept>],
 ) -> Result<Vec<String>> {
     let old = |at| age(at).is_some_and(|age| age >= VERSION_GRACE);
     let at = kept.iter().position(|m| old(m.committed_at));
@@ -2232,11 +2399,7 @@ async fn superseded_inputs(
             let recent = &kept[..at.unwrap_or(kept.len())];
             (lease.holder().epoch, recent, None)
         }
-        Some(at) => (
-            kept[at].lineage.epoch,
-            &kept[..at],
-            Some(&kept[at].identity),
-        ),
+        Some(at) => (kept[at].epoch, &kept[..at], Some(&kept[at].identity)),
         None => return Ok(Vec::new()),
     };
     let (store, root) = namespace_store(config)?;
@@ -2425,7 +2588,7 @@ async fn cleanup_versions(
     lease: &LeaseGuard,
     log_read: &mut commit::Read,
     head: &ServingHead,
-    kept: &[ContentManifest],
+    kept: &[Arc<Kept>],
 ) -> Result<(usize, usize, usize, bool)> {
     if head.content.is_none() {
         return Ok((0, 0, 0, true));
@@ -2832,6 +2995,52 @@ mod purge_tests {
             assert_eq!(rows, kept as u64, "{readable:?}");
         }
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::{Arc, Chain, GenerationPointer, Kept};
+
+    fn kept(id: &str) -> Arc<Kept> {
+        let pointer = GenerationPointer {
+            object: String::new(),
+            generation: 1,
+            digest: String::new(),
+        };
+        Arc::new(Kept {
+            publication_id: id.to_owned(),
+            previous_publication_id: None,
+            sequence: 1,
+            lance_version: 1,
+            committed_at: chrono::DateTime::UNIX_EPOCH,
+            epoch: 1,
+            policy: pointer.clone(),
+            identity: pointer,
+        })
+    }
+
+    /// What a run read is taken as it is only in the turn whose lease follows that of
+    /// the turn before, of the same namespace incarnation, with no other holder between.
+    #[test]
+    fn what_a_run_read_is_kept_only_under_the_next_lease() {
+        let mut chain = Chain::default();
+        chain.follow("one", 4);
+        chain.read.insert("a".to_owned(), kept("a"));
+        chain.follow("one", 5);
+        assert!(chain.read.contains_key("a"), "the next lease of the run");
+        // Another holder took the lease between two turns.
+        chain.follow("one", 7);
+        assert!(chain.read.is_empty());
+        chain.read.insert("a".to_owned(), kept("a"));
+        chain.follow("two", 8);
+        assert!(chain.read.is_empty(), "the namespace was created again");
+        chain.read.insert("a".to_owned(), kept("a"));
+        chain.follow("two", 8);
+        assert!(
+            chain.read.is_empty(),
+            "the same epoch is not the next lease"
+        );
     }
 }
 
