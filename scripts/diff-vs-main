@@ -1,0 +1,1274 @@
+#!/usr/bin/env python3
+"""Run scenarios against main's fyrr and this branch's, and diff what they did.
+
+    scripts/diff-vs-main [--base REV] [--head REV] [--storage local|s3] [--no-build]
+                         [--keep] [--reproduce] [SCENARIO ...]
+
+Builds the writer and reader of `--base` (default `origin/main`) and of `--head`
+(default the working tree) with `scripts/ci`, then runs every scenario of
+`scripts/diff-vs-main.d/` (or the named ones) on a fresh fixture for each.
+The base checkout is a worktree under `target/diff-vs-main/` whose `target/debug`
+is this checkout's, so both builds share one warm `target/`.
+
+A scenario is a TOML file: a fixture, then steps. A step runs the CLI on a host
+(`worker` or `commit`), changes an object in storage, or both; events attached to
+storage requests change storage, crash the process, refuse the request, wait, or
+run other steps while the request waits (a lease takeover). See README.md beside
+the scenarios for the format.
+
+Per step it records the exit code and report, the published history (each
+publication's envelopes, rows and Lance version), the rows a reader may read per
+key, `writer status`, the control objects in storage, and the storage requests by
+method, outcome and object (`FYRR_OBJECT_STORE_DIAGNOSTICS`), with run identifiers
+(UUIDs, publication IDs, random hex) normalized. It prints the differences and
+exits 1 when one is not declared in the scenario's `expect`.
+
+`--reproduce` runs each scenario on the pair in its `[origin]` table instead (the
+older PR head its review probe ran on, and that head's main) and exits 1 unless
+every difference listed in `origin.finds` shows up.
+
+Events need the local store's observer, so `--storage s3` (the RustFS fixture of
+`scripts/s3-fixture`) runs only scenarios without events and storage steps.
+"""
+
+import argparse
+import base64
+import collections
+import datetime
+import fcntl
+import hashlib
+import hmac
+import http.client
+import http.server
+import json
+import math
+import os
+import re
+import secrets
+import select
+import shutil
+import signal
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WORK = ROOT / "target/diff-vs-main"
+SCENARIOS = ROOT / "scripts/diff-vs-main.d"
+SECRET = "fyrr-local-test-secret"
+ENCRYPTION_KEY = hashlib.sha256(b"fyrr-local-test").hexdigest()
+STEP_TIMEOUT = 600
+
+
+def die(message):
+    print(f"diff-vs-main: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def log(message):
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
+
+
+def git(*args, cwd=ROOT):
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+# ---------------------------------------------------------------- normalization
+
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+HEX = re.compile(r"(?<![0-9a-zA-Z])[0-9a-f]{16,}(?![0-9a-zA-Z])")
+TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)")
+ENVELOPE = re.compile(
+    r"env-(?P<source>.+)-(?P<kind>content|permissions|members|reconcile)"
+    r"-(?P<sequence>\d{16})-(?P<rejection>\d{8})-[0-9a-f]{32}"
+)
+RUN_DIRECTORY = re.compile(r"/[^\s\"']*/fyrr-dvm-\d+/[^/\s\"']+")
+# Report fields that measure time or bytes of a run, not what it did.
+VOLATILE_KEYS = re.compile(
+    r"(_ms|_us|_micros|_millis|_seconds|_secs|elapsed|duration|latency|_at|"
+    r"logical_bytes|bytes_read|reserved_microusd)$"
+)
+
+
+def text(value):
+    """Run identifiers out of a string: envelope IDs become source/kind/sequence."""
+    value = ENVELOPE.sub(
+        lambda m: f"env:{m['source']}/{m['kind']}/{int(m['sequence'])}/{int(m['rejection'])}",
+        value,
+    )
+    value = RUN_DIRECTORY.sub("{run}", value)
+    value = TIME.sub("{time}", value)
+    value = UUID.sub("{uuid}", value)
+    # Lance numbers the parts of a full-text index by the thread that wrote them.
+    value = re.sub(r"/part_\d+_", "/part_{n}_", value)
+    return HEX.sub("{hex}", value)
+
+
+def normalized(value, key=""):
+    if isinstance(value, dict):
+        return {k: normalized(v, k) for k, v in sorted(value.items())}
+    if isinstance(value, list):
+        return [normalized(v, key) for v in value]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return "{n}" if VOLATILE_KEYS.search(key) else value
+    if isinstance(value, str):
+        return text(value)
+    return value
+
+
+def report_of(stdout):
+    """A command's report: its JSON lines, normalized, or its text."""
+    lines = []
+    for line in stdout.splitlines():
+        try:
+            lines.append(normalized(json.loads(line)))
+        except ValueError:
+            lines.append(text(line))
+    # Commands that read sources side by side print their reports in any order.
+    return sorted(lines, key=lambda line: json.dumps(line, sort_keys=True))
+
+
+def messages_of(stderr):
+    """What a command said on stderr, without timings and progress."""
+    kept = []
+    for line in stderr.splitlines():
+        if line.startswith("telemetry ") and not line.startswith(("telemetry chain", "telemetry head_write")):
+            continue
+        kept.append(re.sub(r"\d+(\.\d+)?(ms|s|µs)\b", "{d}", text(line)))
+    return sorted(set(kept))
+
+
+# ---------------------------------------------------------------- embeddings
+
+
+class Embeddings(http.server.ThreadingHTTPServer):
+    """The fixture's embedding provider: `fixture document N` gets the vector the
+    Rust tests register for it, any other text one seeded by its digest."""
+
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), EmbeddingHandler)
+        self.cache = {}
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def endpoint(self):
+        return f"http://127.0.0.1:{self.server_address[1]}/v1"
+
+    def vector(self, text, dimensions):
+        key = (text, dimensions)
+        if key not in self.cache:
+            match = re.fullmatch(r"fixture document (\d+)", text)
+            row = int(match[1]) % 768 if match else (0 if text in ("fixture query", "dense-only query") else None)
+            if row is not None:
+                vector = [math.sin((row + 1) * (d + 7)) for d in range(dimensions)]
+            else:
+                seed = int(hashlib.sha256(text.encode()).hexdigest()[7:15], 16)
+                vector = []
+                for _ in range(dimensions):
+                    seed = (seed * 1664525 + 1013904223) & 0xFFFFFFFF
+                    vector.append((seed >> 8) / 16777216.0 * 2.0 - 1.0)
+            self.cache[key] = [round(v, 7) for v in vector]
+        return self.cache[key]
+
+
+class EmbeddingHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, value):
+        body = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply({"data": [{"id": "BAAI/bge-m3"}]})
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        dimensions = int(request.get("dimensions") or 1024)
+        data = [
+            {"index": n, "embedding": self.server.vector(t, dimensions)}
+            for n, t in enumerate(request["input"])
+        ]
+        self.reply({"model": request["model"], "data": data})
+
+
+# ---------------------------------------------------------------- local storage
+
+
+class LocalStore:
+    """Changes to objects of fyrr's local storage, made the way it makes them: a
+    staged file with a new version tag, renamed over the object under the
+    object's lock (`crates/fyrr-reader/src/storage/local.rs`)."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def objects(self):
+        found = []
+        for directory, names, files in os.walk(self.root):
+            names[:] = [n for n in names if not n.startswith(".fyrr-storage")]
+            found.extend(Path(directory, name) for name in files)
+        return found
+
+    def relative(self, path):
+        return str(path.relative_to(self.root))
+
+    def find(self, pattern, pick):
+        matches = sorted(p for p in self.objects() if re.search(pattern, text(self.relative(p))))
+        if not matches:
+            raise RuntimeError(f"no object matches {pattern!r}")
+        return matches[{"first": 0, "last": -1}[pick]]
+
+    def _locked(self, path):
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return descriptor
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    os.close(descriptor)
+                    raise RuntimeError(f"{path} stays locked")
+                time.sleep(0.01)
+
+    def _sync_directory(self, directory):
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def put(self, path, data):
+        stages = self.root / ".fyrr-storage.stage.d"
+        stages.mkdir(mode=0o700, exist_ok=True)
+        tag = secrets.token_bytes(16)
+        stage = stages / tag.hex()
+        descriptor = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        lock = None
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            os.write(descriptor, data)
+            os.setxattr(descriptor, "user.fyrr.version", tag)
+            os.fsync(descriptor)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = self._locked(path)
+            os.rename(stage, path)
+            self._sync_directory(path.parent)
+        finally:
+            if lock is not None:
+                os.close(lock)
+            os.close(descriptor)
+
+    def delete(self, path):
+        lock = self._locked(path)
+        if lock is None:
+            return
+        try:
+            os.unlink(path)
+            self._sync_directory(path.parent)
+        finally:
+            os.close(lock)
+
+
+def changed_body(data, change):
+    """The bytes `change` makes of an object's bytes."""
+    if change.get("bytes", "same") == "half":
+        return data[: len(data) // 2]
+    if change.get("bytes") == "invalid":
+        return b"x" * len(data)
+    if "set" in change:
+        value = json.loads(data)
+        for dotted, new in change["set"].items():
+            assign(value, dotted.split("."), new)
+        return json.dumps(value, indent=2).encode()
+    return data
+
+
+def assign(node, names, new):
+    """Sets `a.b.c` in JSON; `*` stands for every item of a list."""
+    name, rest = names[0], names[1:]
+    keys = range(len(node)) if name == "*" else [int(name) if isinstance(node, list) else name]
+    for key in keys:
+        if rest:
+            assign(node[key], rest, new)
+        else:
+            node[key] = new
+
+
+# ---------------------------------------------------------------- observer
+
+
+class Observer:
+    """The other end of the test store hook (`# fyrr-test-store = local-store:`):
+    every storage operation of a CLI process asks it before and after, with the
+    method, the object and, for JSON objects, the body. It fires a step's events."""
+
+    def __init__(self, path, run):
+        self.run = run
+        self.paths = set()
+        self.lock = threading.Lock()
+        self.steps = {}
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(str(path))
+        self.server.listen(64)
+        self.endpoint = f"local-store:{path}"
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(connection,), daemon=True).start()
+
+    def close(self):
+        self.server.close()
+
+    def owner(self, pid):
+        """The step whose process, or an ancestor of it, made the request:
+        a sync runs its connector host as a child process."""
+        for _ in range(16):
+            with self.lock:
+                if pid in self.steps:
+                    return self.steps[pid]
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text()
+            except OSError:
+                return None
+            pid = int(stat.rsplit(")", 1)[1].split()[1])
+            if pid <= 1:
+                return None
+        return None
+
+    @staticmethod
+    def receive(connection, size):
+        data = b""
+        while len(data) < size:
+            chunk = connection.recv(size - len(data))
+            if not chunk:
+                return None
+            data += chunk
+        return data
+
+    def serve(self, connection):
+        pid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        with connection:
+            while True:
+                header = self.receive(connection, 4)
+                if header is None:
+                    return
+                frame = self.receive(connection, struct.unpack(">I", header)[0])
+                if frame is None:
+                    return
+                event = json.loads(frame)
+                with self.lock:
+                    self.paths.add(event["path"])
+                step = self.owner(pid)
+                reply = {"fail": False, "capture_objects": False, "body": None, "objects": None}
+                if step is not None:
+                    reply["fail"] = step.observe(event, pid, self.run)
+                try:
+                    data = json.dumps(reply).encode()
+                    connection.sendall(struct.pack(">I", len(data)) + data)
+                except OSError:
+                    return
+                if event["after"]:
+                    return
+
+
+class Events:
+    """The events of one step, matched against its own process's requests."""
+
+    def __init__(self, name, events):
+        self.name = name
+        self.events = [dict(e, seen=0, fired=False) for e in events]
+        self.fired = []
+        self.gated = False
+
+    def observe(self, event, pid, run):
+        phase = "after" if event["after"] else "before"
+        path = text(run.object_name(event["path"]))
+        fail = False
+        for spec in self.events:
+            if spec["fired"] or spec.get("phase", "before") != phase:
+                continue
+            if spec.get("after_gate") and not self.gated:
+                continue
+            if not re.fullmatch(spec.get("method", ".*"), event["method"]):
+                continue
+            if not re.search(spec.get("path", ""), path):
+                continue
+            if "body" in spec and spec["body"] not in base64.b64decode(event["body"]).decode("utf-8", "replace"):
+                continue
+            spec["seen"] += 1
+            if spec["seen"] != spec.get("nth", 1):
+                continue
+            spec["fired"] = True
+            self.fired.append(f"{spec['do']} at {phase} {event['method']} {path}")
+            fail |= run.act(spec, event["path"], pid, self.name)
+        return fail
+
+
+# ---------------------------------------------------------------- S3
+
+
+class S3:
+    """Plain signed requests to the RustFS fixture, for snapshots."""
+
+    def __init__(self, environment):
+        self.endpoint = urllib.parse.urlsplit(environment["FYRR_TEST_S3_ENDPOINT"])
+        self.bucket = environment["FYRR_TEST_S3_BUCKET"]
+        self.key = environment["FYRR_TEST_S3_ACCESS_KEY_ID"]
+        self.secret = environment["FYRR_TEST_S3_SECRET_ACCESS_KEY"]
+        self.region = environment.get("FYRR_TEST_S3_REGION", "us-east-1")
+
+    def request(self, method, key, query=""):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+        path = "/" + urllib.parse.quote(f"{self.bucket}/{key}" if key else self.bucket)
+        host = self.endpoint.netloc
+        payload = hashlib.sha256(b"").hexdigest()
+        headers = f"host:{host}\nx-amz-content-sha256:{payload}\nx-amz-date:{stamp}\n"
+        signed = "host;x-amz-content-sha256;x-amz-date"
+        canonical = f"{method}\n{path}\n{query}\n{headers}\n{signed}\n{payload}"
+        scope = f"{day}/{self.region}/s3/aws4_request"
+        to_sign = f"AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
+        signing = f"AWS4{self.secret}".encode()
+        for part in (day, self.region, "s3", "aws4_request"):
+            signing = hmac.new(signing, part.encode(), hashlib.sha256).digest()
+        signature = hmac.new(signing, to_sign.encode(), hashlib.sha256).hexdigest()
+        connection = http.client.HTTPConnection(host, timeout=60)
+        connection.request(
+            method,
+            path + (f"?{query}" if query else ""),
+            headers={
+                "x-amz-date": stamp,
+                "x-amz-content-sha256": payload,
+                "Authorization": f"AWS4-HMAC-SHA256 Credential={self.key}/{scope}, "
+                f"SignedHeaders={signed}, Signature={signature}",
+            },
+        )
+        response = connection.getresponse()
+        return response.status, response.read()
+
+    def list(self, prefix):
+        keys, token = [], None
+        while True:
+            query = {"list-type": "2", "prefix": prefix}
+            if token:
+                query["continuation-token"] = token
+            query = "&".join(
+                f"{urllib.parse.quote(k, safe='')}={urllib.parse.quote(v, safe='')}"
+                for k, v in sorted(query.items())
+            )
+            status, body = self.request("GET", "", query)
+            if status != 200:
+                raise RuntimeError(f"S3 listing answered {status}")
+            text_body = body.decode()
+            keys += re.findall(r"<Key>([^<]+)</Key>", text_body)
+            token = re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>", text_body)
+            if not token:
+                return keys
+            token = token[1]
+
+    def get(self, key):
+        status, body = self.request("GET", key)
+        return body if status == 200 else None
+
+
+# ---------------------------------------------------------------- one run
+
+
+class Run:
+    """One scenario on one side: a fixture, its storage and the steps' records."""
+
+    def __init__(self, scenario, side, sides, storage, directory):
+        self.scenario, self.side, self.sides = scenario, side, sides
+        self.directory = directory
+        self.root = directory / "fixture"
+        self.results = []
+        self.launched = 0
+        self.background = {}
+        reserve = socket.socket()
+        reserve.bind(("127.0.0.1", 0))
+        self.port = reserve.getsockname()[1]
+        reserve.close()
+        # The test providers are part of the scenario: both sides run the head's.
+        self.providers = str(sides["head"]["checkout"] / "crates/fyrr/tests/providers")
+        self.embeddings = Embeddings()
+        fixture = scenario.get("fixture", {})
+        self.namespace = fixture.get("namespace", "diff-fixture")
+        self.root.mkdir(parents=True)
+        (directory / "diagnostics").mkdir()
+        self.environment = dict(os.environ)
+        for name in [n for n in self.environment if n.startswith(("FYRR_", "AWS_"))]:
+            del self.environment[name]
+        self.environment.update(
+            FYRR_TEST_SECRET=SECRET,
+            FYRR_TEST_LOCAL_SECRET=SECRET,
+            FYRR_TEST_ENCRYPTION_KEY=ENCRYPTION_KEY,
+            AWS_EC2_METADATA_DISABLED="true",
+            PYTHONDONTWRITEBYTECODE="1",
+        )
+        self.environment.pop("PYTHONHOME", None)
+        self.environment.update(fixture.get("env", {}))
+        if storage == "s3":
+            exports = os.environ
+            self.s3 = S3(exports)
+            self.prefix = f"diff-{directory.name}"
+            self.environment.update(
+                {k: v for k, v in exports.items() if k.startswith("FYRR_TEST_S3_")},
+                FYRR_TEST_SECRET=exports["FYRR_TEST_S3_SECRET_ACCESS_KEY"],
+            )
+            store = (
+                f'uri = "s3://{self.s3.bucket}/{self.prefix}"\n'
+                f'endpoint = "{exports["FYRR_TEST_S3_ENDPOINT"]}"\nallow_http = true\n'
+                'access_key_id = { env = "FYRR_TEST_S3_ACCESS_KEY_ID" }\n'
+                'secret_access_key = { env = "FYRR_TEST_S3_SECRET_ACCESS_KEY" }\n'
+            )
+            self.observer = None
+            self.store = None
+        else:
+            self.s3 = None
+            self.storage = directory / "storage"
+            self.prefix = str(self.storage).lstrip("/")
+            self.store = LocalStore(self.storage)
+            self.observer = Observer(directory / "observer.sock", self)
+            store = f'uri = "file://{self.storage}"\n# fyrr-test-store = {self.observer.endpoint}\n'
+        # Lease renewals (every third of the TTL) would make writes depend on time.
+        settings = "# fyrr-test-head-check = every\n# fyrr-test-lease-ttl = 15m\n"
+        self.configs = self.write_configs(fixture, store + settings)
+
+    # -- fixture
+
+    def write_configs(self, fixture, storage):
+        sources = self.root / "sources"
+        sources.mkdir()
+        for row in range(fixture.get("documents", 8)):
+            (sources / f"{row}.txt").write_text(f"fixture document {row % 768}")
+        (self.root / "input.json").write_text('{"epoch":0}')
+        worker = f"""[namespace]
+name = "{self.namespace}"
+[storage]
+{storage}[embedding]
+endpoint = "{self.embeddings.endpoint}"
+reader_live = true
+api_key = {{ env = "FYRR_TEST_SECRET" }}
+local_cache = "{self.root / 'fixture-writer-cache'}"
+spend = {{ limit_microusd = 1000000, max_call_microusd = 10 }}
+[identity]
+stdio_user = "fixture@example.test"
+stdio_readers = ["grp:allow"]
+hashing_key = {{ env = "FYRR_TEST_SECRET" }}
+encryption_key = {{ env = "FYRR_TEST_ENCRYPTION_KEY" }}
+[reader]
+nprobes = 1
+mirror_path = "{self.root / 'mirror'}"
+mirror_max_bytes = 16777216
+[[sources]]
+id = "allowed"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.scope]
+paths = ["{sources}"]
+[[sources]]
+id = "denied"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:deny"]
+[sources.scope]
+paths = ["{sources}"]
+[[sources]]
+id = "incremental"
+type = "incremental-test"
+permissions = "sync"
+{fixture.get("incremental", "")}[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.scope]
+fixture = "{self.root / 'input.json'}"
+"""
+        configs = {}
+        for host in ("worker", "commit", "snapshot"):
+            directory = self.root if host == "worker" else self.root / f"{host}-host"
+            directory.mkdir(exist_ok=True)
+            config = worker
+            if host != "worker":
+                config = config.replace(str(sources), str(directory / "no-worker-files")).replace(
+                    str(self.root / "mirror"), str(directory / "mirror")
+                )
+            if host == "snapshot":
+                config = re.sub(r"# fyrr-test-store = .*\n", "", config)
+            extra = fixture.get("config", {})
+            config = extra.get("all", "") + extra.get(host, "") + config
+            if host != "snapshot":
+                # The snapshot's reader serves MCP on stdio, whatever the hosts serve.
+                config += fixture.get("append", "").replace("{port}", str(self.port))
+            path = directory / "fyrr.toml"
+            path.write_text(config)
+            configs[host] = path
+        return configs
+
+    def object_name(self, raw):
+        """An object's path below the storage root."""
+        return raw[len(self.prefix) + 1 :] if raw.startswith(self.prefix + "/") else raw
+
+    # -- steps
+
+    def command(self, step, name, diagnostics=True):
+        host = step.get("host", "worker")
+        binary = self.side["bins"][step.get("bin", "full")]
+        environment = dict(
+            self.environment,
+            VIRTUAL_ENV=str(self.side["checkout"] / "connectors/.venv"),
+            PYTHONPATH=self.providers,
+        )
+        record = None
+        if diagnostics:
+            self.launched += 1
+            record = self.directory / "diagnostics" / f"{self.launched:03d}.jsonl"
+            environment["FYRR_OBJECT_STORE_DIAGNOSTICS"] = str(record)
+        argv = [str(binary), "--config", str(self.configs[host]), *step["run"]]
+        return argv, environment, self.configs[host].parent, record
+
+    def prepare(self, step):
+        for name in ("gate-ready", "gate-go", *step.get("record", [])):
+            (self.root / name).unlink(missing_ok=True)
+        if "input" in step:
+            (self.root / "input.json").write_text(json.dumps(step["input"]))
+        for name, content in step.get("files", {}).items():
+            path = self.root / name
+            if content is None or content is False:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(content)
+
+    def run_step(self, step, prefix=""):
+        name = prefix + step.get("name", " ".join(step.get("run", ["storage"])))
+        self.prepare(step)
+        for change in step.get("storage", []):
+            self.act(change, None, None, name)
+        result = {"step": name}
+        if "background" in step:
+            self.start(step, name)
+        elif "stop" in step:
+            result.update(self.stop(step["stop"]))
+        elif "http" in step:
+            result.update(self.http(step["http"]))
+        elif "run" in step:
+            argv, environment, cwd, record = self.command(step, name)
+            events = Events(name, step.get("events", []))
+            started = time.monotonic()
+            child = subprocess.Popen(
+                ["bash", "-c", 'umask 022; exec "$@"', "fyrr", *argv],
+                cwd=cwd,
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if self.observer:
+                with self.observer.lock:
+                    self.observer.steps[child.pid] = events
+            gate = step.get("gate")
+            if gate is not None:
+                threading.Thread(target=self.gate, args=(gate, child, events, name), daemon=True).start()
+            try:
+                stdout, stderr = child.communicate(timeout=step.get("timeout", STEP_TIMEOUT))
+            except subprocess.TimeoutExpired:
+                child.kill()
+                stdout, stderr = child.communicate()
+                stderr += "\ndiff-vs-main: step timed out"
+            result.update(
+                exit=child.returncode,
+                report=report_of(stdout),
+                messages=messages_of(stderr),
+                events=events.fired,
+                requests=self.requests(record) if step.get("requests", True) else {},
+                seconds=round(time.monotonic() - started, 1),
+            )
+            if gate is not None and not events.gated:
+                events.events.append({"do": "gate", "path": "gate-ready", "fired": False})
+            unfired = [e for e in events.events if not e["fired"]]
+            if unfired:
+                result["unfired"] = [f"{e['do']} at {e.get('phase', 'before')} {e.get('method', '.*')} {e.get('path', '')}" for e in unfired]
+        for name_ in step.get("record", []):
+            path = self.root / name_
+            result.setdefault("files", {})[name_] = normalized(json.loads(path.read_text())) if path.exists() else None
+        if step.get("snapshot", True):
+            result["state"] = self.snapshot(step.get("snapshot_parts"))
+        self.results.append(result)
+        return result
+
+    def start(self, step, name):
+        """A process that keeps running, such as `reader serve` with HTTP,
+        until a `stop` step; `ready` is a path it answers 200 on when ready."""
+        argv, environment, cwd, record = self.command(step, name)
+        child = subprocess.Popen(
+            ["bash", "-c", 'umask 022; exec "$@"', "fyrr", *argv],
+            cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+            stdout=open(self.directory / f"{step['background']}.stdout", "w"),
+            stderr=open(self.directory / f"{step['background']}.stderr", "w"),
+        )
+        events = Events(name, step.get("events", []))
+        if self.observer:
+            with self.observer.lock:
+                self.observer.steps[child.pid] = events
+        self.background[step["background"]] = (child, record, events)
+        deadline = time.monotonic() + step.get("timeout", 300)
+        while "ready" in step:
+            if child.poll() is not None:
+                raise RuntimeError(f"{step['background']} ended: {(self.directory / (step['background'] + '.stderr')).read_text()[-2000:]}")
+            try:
+                if self.fetch("GET", step["ready"])[0] == 200:
+                    return
+            except OSError:
+                pass
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"{step['background']} was not ready")
+            time.sleep(0.2)
+
+    def stop(self, server):
+        child, record, events = self.background.pop(server)
+        child.send_signal(signal.SIGTERM)
+        try:
+            child.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        return {
+            "exit": child.returncode,
+            "messages": messages_of((self.directory / f"{server}.stderr").read_text()),
+            "events": events.fired,
+            "requests": self.requests(record),
+        }
+
+    def fetch(self, method, path, body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        data = None if body is None else json.dumps(body).encode()
+        headers = dict(headers or {})
+        if data is not None:
+            headers.setdefault("Content-Type", "application/json")
+        connection.request(method, path, body=data, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read()
+
+    def http(self, request):
+        """One request to the background process `server` (the only one by
+        default), with the storage requests it made meanwhile."""
+        server = request.get("server") or next(iter(self.background))
+        _, record, _ = self.background[server]
+        start = record.stat().st_size if record.exists() else 0
+        headers = {
+            k: re.sub(r"\$(\w+)", lambda m: self.environment.get(m[1], m[0]), v)
+            for k, v in request.get("headers", {}).items()
+        }
+        status, body = self.fetch(request.get("method", "GET"), request["path"], request.get("body"), headers)
+        time.sleep(request.get("settle", 0))
+        end = record.stat().st_size if record.exists() else 0
+        try:
+            answer = normalized(json.loads(body))
+        except ValueError:
+            answer = text(body.decode("utf-8", "replace"))
+        return {"status": status, "answer": answer, "requests": self.requests(record, start, end)}
+
+    def gate(self, gate, child, events, step):
+        """The test provider's handshake: when it says `gate-ready`, change
+        storage, arm the events marked `after_gate`, then let it go on."""
+        ready = self.root / "gate-ready"
+        while child.poll() is None:
+            if ready.exists():
+                for change in gate.get("storage", []):
+                    self.act(change, None, None, step)
+                events.gated = True
+                (self.root / "gate-go").touch()
+                return
+            time.sleep(0.02)
+
+    def act(self, change, matched, pid, step):
+        """Do what an event or a storage step says. True refuses the request."""
+        actions = change["do"] if isinstance(change["do"], list) else [change["do"]]
+        refuse = False
+        for action in actions:
+            if action in ("delete", "replace", "recreate"):
+                if self.store is None:
+                    raise RuntimeError("storage changes need local storage")
+                if "target" in change:
+                    path = self.store.find(change["target"], change.get("pick", "first"))
+                else:
+                    path = Path("/" + matched)
+                if action in ("delete", "recreate"):
+                    data = path.read_bytes()
+                    self.store.delete(path)
+                    if action == "recreate":
+                        self.store.put(path, changed_body(data, change))
+                else:
+                    self.store.put(path, changed_body(path.read_bytes(), change))
+            elif action == "crash":
+                os.kill(pid, signal.SIGKILL)
+            elif action == "fail":
+                refuse = True
+            elif action == "sleep":
+                time.sleep(change["seconds"])
+            elif action == "run":
+                for nested in change["steps"]:
+                    self.run_step(nested, prefix=f"{step} > ")
+            else:
+                raise RuntimeError(f"unknown action {action!r}")
+        return refuse
+
+    # -- records
+
+    def requests(self, record, start=0, end=None):
+        """Storage requests of one process by method, outcome and object, of
+        the bytes `start..end` of its diagnostics record."""
+        counts = collections.Counter()
+        if record is None or not record.exists():
+            return {}
+        names = {}
+        paths = set(self.observer.paths) if self.observer else set()
+        for raw in list(paths):
+            parts = raw.split("/")
+            paths.update("/".join(parts[:n]) for n in range(1, len(parts)))
+        if self.s3:
+            paths.update(self.s3.list(self.prefix + "/"))
+        for raw in paths:
+            names[hashlib.sha256(raw.encode()).hexdigest()] = raw
+        for line in record.read_bytes()[start:end].decode().splitlines():
+            entry = json.loads(line)
+            raw = names.get(entry["key_sha256"])
+            target = text(self.object_name(raw)) if raw is not None else "{unresolved}"
+            target = target.replace(f"namespaces/{self.namespace}/", "")
+            counts[f"{entry['method']} {entry['error_code']} {target}"] += 1
+        return dict(sorted(counts.items()))
+
+    def read(self, name):
+        if self.s3:
+            return self.s3.get(f"{self.prefix}/{name}")
+        path = self.storage / name
+        return path.read_bytes() if path.exists() else None
+
+    def names(self, prefix):
+        if self.s3:
+            start = len(self.prefix) + 1
+            return [key[start:] for key in self.s3.list(f"{self.prefix}/{prefix}")]
+        base = self.storage / prefix
+        if not base.exists():
+            return []
+        return [self.store.relative(p) for p in LocalStore(self.storage).objects() if str(p).startswith(str(base))]
+
+    def snapshot(self, parts):
+        parts = parts or ["history", "objects", "rows", "status"]
+        namespace = f"namespaces/{self.namespace}"
+        state = {}
+        head = self.read(f"{namespace}/head.json")
+        head = json.loads(head) if head else None
+        if "history" in parts:
+            state["head"] = None
+            if head:
+                state["head"] = normalized(
+                    {
+                        "content": {
+                            k: (head.get("content") or {}).get(k) for k in ("sequence", "lance_version")
+                        },
+                        "lease": lease_state(head.get("lease")),
+                        "rejected": head.get("rejected_envelope_ids", []),
+                    }
+                )
+            history, manifest = [], (head or {}).get("content", {}) or {}
+            manifest = manifest.get("manifest")
+            while manifest:
+                body = self.read(f"{namespace}/{manifest}")
+                if body is None:
+                    history.append("{manifest gone}")
+                    break
+                body = json.loads(body)
+                files = [f["path"] for f in body.get("files", [])]
+                deletions = sum("_deletions/" in f for f in files)
+                history.append(
+                    f"#{body['sequence']} v{body['lance_version']} rows={body['stats']['rows']} "
+                    f"files={len(files)} deletions={deletions} "
+                    + " ".join(text(e) for e in body["envelope_ids"])
+                )
+                previous = body.get("previous_publication_id")
+                manifest = f"{Path(manifest).parent}/{previous}.json" if previous else None
+            state["history"] = list(reversed(history))
+        if "objects" in parts:
+            objects = []
+            for name in sorted(self.names(namespace + "/")):
+                name = name[len(namespace) + 1 :]
+                if name.startswith(("dataset.lance/", "publications/")) or name == "head.json":
+                    continue
+                objects.append(text(name))
+            state["objects"] = sorted(objects)
+        snapshot = self.side_snapshot()
+        if "status" in parts and head:
+            state["status"] = snapshot.status()
+        if "rows" in parts and head and head.get("content"):
+            state["rows"] = snapshot.rows()
+        return state
+
+    def side_snapshot(self):
+        return Snapshot(self)
+
+    def close(self):
+        for child, _, _ in self.background.values():
+            child.kill()
+            child.wait()
+        if self.observer:
+            self.observer.close()
+        self.embeddings.shutdown()
+
+
+def lease_state(lease):
+    if not lease:
+        return None
+    expires = lease.get("expires_at", "")
+    return "released" if expires.startswith("1970-") else "held"
+
+
+class Snapshot:
+    """Reads with main's binary, so both sides are judged by the same reader."""
+
+    def __init__(self, run):
+        self.run = run
+        self.binary = run.sides["base"]["bins"]["full"]
+        self.config = run.configs["snapshot"]
+        self.environment = dict(
+            run.environment,
+            VIRTUAL_ENV=str(run.sides["base"]["checkout"] / "connectors/.venv"),
+            PYTHONPATH=run.providers,
+        )
+
+    def status(self):
+        output = subprocess.run(
+            [str(self.binary), "--config", str(self.config), "writer", "status"],
+            cwd=self.config.parent,
+            env=self.environment,
+            capture_output=True,
+            text=True,
+            timeout=STEP_TIMEOUT,
+        )
+        if output.returncode != 0:
+            return {"exit": output.returncode, "messages": messages_of(output.stderr)}
+        status = json.loads(output.stdout)
+        drop = {"publications", "last_permission_reads", "last_member_reads", "pinned"}
+        return normalized({k: v for k, v in status.items() if k not in drop})
+
+    def rows(self):
+        """Every document the stdio user may read, by source and root, with its
+        revision and a digest of its text."""
+        child = subprocess.Popen(
+            [str(self.binary), "--config", str(self.config), "reader", "serve"],
+            cwd=self.config.parent,
+            env=self.environment,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+
+        def call(message):
+            child.stdin.write(json.dumps(message) + "\n")
+            child.stdin.flush()
+            if "id" in message:
+                ready, _, _ = select.select([child.stdout], [], [], 120)
+                if not ready:
+                    child.kill()
+                    raise RuntimeError("the snapshot reader did not answer")
+                return json.loads(child.stdout.readline())
+
+        try:
+            call({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": {"name": "diff-vs-main", "version": "1"}}})
+            call({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            rows, offset = {}, 0
+            while True:
+                answer = call({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "search", "arguments": {
+                        "order": "updated_at", "output": "content", "limit": 200, "offset": offset}}})
+                result = answer.get("result", {})
+                if result.get("isError"):
+                    return {"error": normalized(result.get("structuredContent") or result.get("content"))}
+                hits = result["structuredContent"]["hits"]
+                for hit in hits:
+                    content = json.dumps(hit.get("content"), sort_keys=True).encode()
+                    key = f"{hit['source_id']}/{hit['root_id']}"
+                    rows.setdefault(key, []).append(
+                        f"{hit.get('revision')} {hashlib.sha256(content).hexdigest()[:12]}"
+                    )
+                offset += len(hits)
+                if len(hits) < 200 or offset >= 800:
+                    return {key: sorted(value) for key, value in sorted(rows.items())}
+        finally:
+            child.stdin.close()
+            child.wait(timeout=60)
+
+
+# ---------------------------------------------------------------- scenario
+
+
+def setup_steps(fixture):
+    """The fixture's own steps: a namespace, the local files of `allowed` and
+    `denied`, and their first publication, as `fixture_host_at` does it."""
+    steps = [
+        {"name": "setup: namespace create", "run": ["writer", "namespace", "create"], "snapshot": False},
+        {"name": "setup: sync allowed denied", "run": ["writer", "sync", "allowed", "denied", "--full"],
+         "snapshot": False},
+    ]
+    if fixture.get("publish", True):
+        steps.append({"name": "setup: commit", "host": "commit", "run": ["writer", "commit"]})
+    return steps
+
+
+def run_scenario(scenario, sides, side_name, storage, keep):
+    side = sides[side_name]
+    scratch = Path("/dev/shm") if Path("/dev/shm").is_dir() and shutil.disk_usage("/dev/shm").free > 2 << 30 else WORK / "runs"
+    directory = scratch / f"fyrr-dvm-{os.getuid()}" / f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{scenario['name']}-{side_name}"
+    directory.mkdir(parents=True, mode=0o700)
+    directory = directory.resolve()
+    run = Run(scenario, side, sides, storage, directory)
+    try:
+        for step in setup_steps(scenario.get("fixture", {})) + scenario.get("step", []):
+            result = run.run_step(step)
+            log(f"  {side_name}: {result['step']} exit={result.get('exit', '-')} ({result.get('seconds', 0)}s)")
+    finally:
+        run.close()
+        if not keep:
+            shutil.rmtree(directory, ignore_errors=True)
+            if run.s3:
+                for key in run.s3.list(run.prefix + "/"):
+                    run.s3.request("DELETE", key)
+    return run.results
+
+
+def flatten(value, prefix=""):
+    """`key: value` lines of a record, for a line diff."""
+    if isinstance(value, dict):
+        lines = []
+        for key, item in value.items():
+            lines += flatten(item, f"{prefix}.{key}" if prefix else key)
+        return lines or [f"{prefix}: {{}}"]
+    if isinstance(value, list) and prefix in ("history", "objects", "messages", "report", "events", "unfired"):
+        return [f"{prefix}[{n}]: {json.dumps(item, sort_keys=True)}" for n, item in enumerate(value)] or [f"{prefix}: []"]
+    return [f"{prefix}: {json.dumps(value, sort_keys=True)}"]
+
+
+def differences(base, head):
+    """Lines `step | field: base -> head` for every recorded field that differs."""
+    found = []
+    by_name = lambda results: collections.OrderedDict((r["step"], r) for r in results)
+    base, head = by_name(base), by_name(head)
+    for name in list(base) + [n for n in head if n not in base]:
+        if name not in head or name not in base:
+            found.append(f"{name} | step: {'only on base' if name in base else 'only on head'}")
+            continue
+        left = {k: v for k, v in base[name].items() if k not in ("seconds", "requests")}
+        right = {k: v for k, v in head[name].items() if k not in ("seconds", "requests")}
+        left, right = dict(l.split(": ", 1) for l in flatten(left)), dict(l.split(": ", 1) for l in flatten(right))
+        for key in sorted(set(left) | set(right)):
+            if left.get(key) != right.get(key):
+                found.append(f"{name} | {key}: {left.get(key, '-')} -> {right.get(key, '-')}")
+        requests = (base[name].get("requests", {}), head[name].get("requests", {}))
+        for key in sorted(set(requests[0]) | set(requests[1])):
+            a, b = requests[0].get(key, 0), requests[1].get(key, 0)
+            if a != b:
+                found.append(f"{name} | request {key}: {a} -> {b}")
+        kinds = [collections.Counter(), collections.Counter()]
+        for side, counted in zip(kinds, requests):
+            for key, count in counted.items():
+                method, _, target = key.split(" ", 2)
+                side[f"{method} {target.split('/')[0]}"] += count
+        for key in sorted(set(kinds[0]) | set(kinds[1])):
+            if kinds[0][key] != kinds[1][key]:
+                found.append(f"{name} | requests by kind {key}: {kinds[0][key]} -> {kinds[1][key]}")
+    return found
+
+
+def declared(line, expected):
+    return next((e for e in expected if re.search(e["match"], line)), None)
+
+
+def load(names):
+    paths = [Path(n) if Path(n).exists() else SCENARIOS / f"{n}.toml" for n in names] or sorted(SCENARIOS.glob("*.toml"))
+    scenarios = []
+    for path in paths:
+        if not path.exists():
+            die(f"no scenario {path}")
+        scenario = tomllib.loads(path.read_text())
+        scenario["name"] = path.stem
+        scenarios.append(scenario)
+    return scenarios
+
+
+def has_events(scenario):
+    def nested(steps):
+        return any(s.get("events") or s.get("storage") or s.get("gate") or has_events({"step": [
+            n for e in s.get("events", []) for n in e.get("steps", [])]}) for s in steps)
+    return nested(scenario.get("step", []))
+
+
+# ---------------------------------------------------------------- builds
+
+
+def checkout(rev, name):
+    """A worktree under target/diff-vs-main at `rev`, sharing this checkout's
+    target/debug; None for this working tree."""
+    if rev is None:
+        return ROOT
+    if rev.startswith("origin/"):
+        git("fetch", "--quiet", "origin")
+    sha = git("rev-parse", f"{rev}^{{commit}}")
+    directory = WORK / name
+    if not (directory / ".git").exists():
+        WORK.mkdir(parents=True, exist_ok=True)
+        git("worktree", "add", "--detach", str(directory), sha)
+    else:
+        if git("status", "--porcelain", cwd=directory):
+            die(f"{directory} has local changes")
+        git("checkout", "--quiet", "--detach", sha, cwd=directory)
+    (ROOT / "target/debug").mkdir(parents=True, exist_ok=True)
+    (directory / "target").mkdir(exist_ok=True)
+    debug = directory / "target/debug"
+    if not debug.is_symlink():
+        if debug.exists():
+            shutil.rmtree(debug)
+        debug.symlink_to(ROOT / "target/debug")
+    # The connector SDK of that revision, for its embedded interpreter.
+    subprocess.run(["mise", "exec", "--", "uv", "sync", "--locked", "--quiet"], cwd=directory / "connectors", check=True)
+    return directory
+
+
+def build(directory, name, skip):
+    """`scripts/ci --row=config` builds every variant; keep a link to the
+    binaries so a later build of either checkout cannot swap them mid-run."""
+    destination = WORK / "bin" / name
+    if not skip:
+        environment = dict(os.environ)
+        environment.setdefault("MBX_CACHE_DIR", str(Path.home() / ".cache/fyrr-mbx"))
+        environment["PATH"] = f"{Path.home() / '.cargo/bin'}:{environment['PATH']}"
+        logs = WORK / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        log(f"{name}: building {directory} (log: {logs / f'build-{name}.log'})")
+        with open(logs / f"build-{name}.log", "w") as output:
+            status = subprocess.run(
+                ["mise", "exec", "--", "scripts/ci", "--row=config"],
+                cwd=directory, env=environment, stdout=output, stderr=subprocess.STDOUT,
+            ).returncode
+        if status != 0:
+            die(f"the build of {name} failed; see {logs / f'build-{name}.log'}")
+        destination.mkdir(parents=True, exist_ok=True)
+        for variant in ("full", "reader"):
+            source, target = directory / "target/ci-build" / variant / "fyrr", destination / variant
+            target.unlink(missing_ok=True)
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copy2(source, target)
+    bins = {variant: destination / variant for variant in ("full", "reader")}
+    if not all(path.exists() for path in bins.values()):
+        die(f"no binaries of {name}; run without --no-build")
+    return bins
+
+
+def describe(directory):
+    dirty = git("status", "--porcelain", "--untracked-files=no", cwd=directory)
+    return git("rev-parse", "--short=10", "HEAD", cwd=directory) + (" (with local changes)" if dirty else "")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("scenarios", nargs="*", help="scenario names in scripts/diff-vs-main.d, or paths")
+    parser.add_argument("--base", default="origin/main")
+    parser.add_argument("--head", default=None, help="a revision instead of the working tree")
+    parser.add_argument("--storage", choices=("local", "s3"), default="local")
+    parser.add_argument("--no-build", action="store_true", help="use the binaries of the last build")
+    parser.add_argument("--keep", action="store_true", help="keep the fixtures under /dev/shm")
+    parser.add_argument("--reproduce", action="store_true",
+                        help="run each scenario on its [origin] pair and require its known differences")
+    parser.add_argument("--json", type=Path, help="write every record here")
+    arguments = parser.parse_args()
+    scenarios = load(arguments.scenarios)
+    if arguments.storage == "s3":
+        if "FYRR_TEST_S3_ENDPOINT" not in os.environ:
+            die('run `eval "$(scripts/s3-fixture env)"` first')
+        skipped = [s["name"] for s in scenarios if has_events(s)]
+        if skipped:
+            log(f"S3 runs no scenario with events or storage steps: skipping {', '.join(skipped)}")
+        scenarios = [s for s in scenarios if not has_events(s)]
+    failed = False
+    pairs = collections.OrderedDict()
+    for scenario in scenarios:
+        if arguments.reproduce:
+            origin = scenario.get("origin")
+            if not origin:
+                die(f"{scenario['name']} has no [origin]")
+            pair = (origin["base"], origin["head"])
+        else:
+            pair = (arguments.base, arguments.head)
+        pairs.setdefault(pair, []).append(scenario)
+    records = {}
+    for (base_rev, head_rev), group in pairs.items():
+        built = {}
+        for name, rev in (("base", base_rev), ("head", head_rev)):
+            directory = checkout(rev, name)
+            label = describe(directory)
+            bins = build(directory, "worktree" if rev is None else label, arguments.no_build)
+            built[name] = {"checkout": directory, "bins": bins, "label": label}
+        log(f"base {built['base']['label']} vs head {built['head']['label']}, {arguments.storage} storage")
+        for scenario in group:
+            log(f"scenario {scenario['name']}")
+            results = {side: run_scenario(scenario, built, side, arguments.storage, arguments.keep) for side in ("base", "head")}
+            records[scenario["name"]] = {"base": built["base"]["label"], "head": built["head"]["label"], **results}
+            found = differences(results["base"], results["head"])
+            print(f"\n## {scenario['name']}: base {built['base']['label']} vs head {built['head']['label']}")
+            if arguments.reproduce:
+                for known in scenario["origin"].get("finds", []):
+                    hit = [line for line in found if re.search(known["match"], line)]
+                    print(f"{'reproduced' if hit else 'NOT REPRODUCED'}: {known.get('why', known['match'])}")
+                    for line in hit[:5]:
+                        print(f"    {line}")
+                    failed |= not hit
+                continue
+            undeclared = 0
+            for line in found:
+                expectation = declared(line, scenario.get("expect", []))
+                if expectation:
+                    print(f"  expected  {line}  ({expectation.get('why', '')})")
+                else:
+                    print(f"  DIFFERENT {line}")
+                    undeclared += 1
+            unfired = [f"{side}: {r['step']}: {u}" for side in results for r in results[side] for u in r.get("unfired", [])]
+            for line in unfired:
+                print(f"  UNFIRED   {line}")
+            print(f"{len(found)} differences, {undeclared} not declared" if found else "no differences")
+            failed |= undeclared > 0 or bool(unfired)
+    if arguments.json:
+        arguments.json.write_text(json.dumps(records, indent=1))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

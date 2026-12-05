@@ -1,0 +1,56 @@
+# A query through the HTTP JSON API with an API key, and the storage requests the
+# reader makes to answer it: a guard for the read path, without a review origin.
+
+[fixture]
+documents = 8
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:deny"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "query"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

@@ -42,6 +42,10 @@ Show these in the pull request; reviewers check them first.
 - A change to a read or commit path reads no more than main: compare the
   object-store requests or reads per operation against main (the storage
   budget tests, or a counted run).
+- A change to a commit, lease, rights, sync or read path gives the same
+  results and makes no more storage requests than main: run
+  `scripts/diff-vs-main` and show its output, adding a scenario to
+  `scripts/diff-vs-main.d/` when none covers the path.
 - Code that splits, matches or highlights text handles non-ASCII input and
   window or token boundaries: run it on such inputs.
 
