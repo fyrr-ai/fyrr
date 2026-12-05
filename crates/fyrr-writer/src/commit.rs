@@ -56,16 +56,26 @@ pub async fn pending(config: &Config, head: &ServingHead) -> Result<Vec<Prepared
 }
 
 /// What one `commit_until_stopped`, or one turn of `writer maintain`, read of the
-/// envelope log: each envelope by path, with the listing entry it was read under.
-/// While a listing shows its object with the same entry (location, size, time and tag),
-/// one that is taken is not read again, nor, by the authorization drain, one of another
-/// kind; the body of any other is held, up to `READ_BYTES_MAX` of listed bytes, and not
-/// read again either. One that does not parse is read again.
+/// envelope log: each envelope by path, with the e-tag of the GET that read it.
+/// While a listing shows its object with that e-tag
+/// ([`fyrr_reader::storage::listed_as`]), one that is taken is not read again, nor, by
+/// the authorization drain, one of another kind; the body of any other is held, up to
+/// `READ_BYTES_MAX` of listed bytes, and not read again either. One whose read gave no
+/// e-tag, and one that does not parse, is read again.
 #[derive(Default)]
 pub(crate) struct Read {
-    envelopes: BTreeMap<Path, (object_store::ObjectMeta, Kept)>,
+    envelopes: BTreeMap<Path, Entry>,
     /// The listed bytes of the bodies held.
     bytes: u64,
+}
+
+/// What [`Read`] knows of one envelope.
+struct Entry {
+    /// The e-tag of the GET that read it.
+    e_tag: Option<String>,
+    /// Its listed bytes.
+    size: u64,
+    kept: Kept,
 }
 
 /// What [`Read`] keeps of an envelope.
@@ -83,11 +93,12 @@ enum Kept {
 const READ_BYTES_MAX: u64 = 64 * 1024 * 1024;
 
 impl Read {
-    /// What was read under `object`, the same listing entry.
+    /// What was read of the object a listing shows as `object`, if the listing shows it
+    /// with the e-tag of that read.
     fn get(&self, object: &object_store::ObjectMeta) -> Option<&Kept> {
         (self.envelopes.get(&object.location))
-            .filter(|(read, _)| read == object)
-            .map(|(_, held)| held)
+            .filter(|entry| fyrr_reader::storage::listed_as(entry.e_tag.as_deref(), object))
+            .map(|entry| &entry.kept)
     }
 
     /// Whether the envelope listed as `object` need not be read: it was, and it is taken,
@@ -103,17 +114,22 @@ impl Read {
         }
     }
 
-    /// Keeps what was read under `object`: its body, unless the drain does not need it
-    /// (`passed`) or it is past the bound.
+    /// Keeps what was read of the object listed as `object`: its body, unless the drain
+    /// does not need it (`passed`) or it is past the bound, and the e-tag of the read.
     fn hold(
         &mut self,
         object: &object_store::ObjectMeta,
-        envelope: &PreparedEnvelope,
+        read: &fyrr_reader::storage::Held<PreparedEnvelope>,
         taken: bool,
         passed: bool,
     ) {
+        let envelope = &read.value;
         let replaced = match self.envelopes.remove(&object.location) {
-            Some((read, Kept::Body(_))) => read.size,
+            Some(Entry {
+                size,
+                kept: Kept::Body(_),
+                ..
+            }) => size,
             _ => 0,
         };
         self.bytes -= replaced;
@@ -127,7 +143,12 @@ impl Read {
             self.bytes = bytes;
             Kept::Body(Box::new(envelope.clone()))
         };
-        (self.envelopes).insert(object.location.clone(), (object.clone(), held));
+        let entry = Entry {
+            e_tag: read.e_tag.clone(),
+            size: object.size,
+            kept: held,
+        };
+        (self.envelopes).insert(object.location.clone(), entry);
     }
 }
 
@@ -156,23 +177,25 @@ async fn pending_of(
         .filter(|object| !read.has(object, authorization))
         .cloned()
         .collect();
-    let (fresh, unreadable) = read_envelopes(config, &unread).await?;
+    let (fresh, unreadable) =
+        read_envelopes_held(config, &unread, |path, held| (path.clone(), held)).await?;
     let mut fresh: BTreeMap<_, _> = fresh.into_iter().collect();
     let mut result = Vec::new();
     for (path, object) in &listed {
         let envelope = match fresh.remove(path) {
-            Some(envelope) => {
+            Some(held) => {
+                let envelope = &held.value;
                 if envelope.namespace != config.namespace.name {
                     return Err(WriterError::EnvelopeNamespaceInvalid);
                 }
                 // One stored under another name is taken by the ID it holds.
                 let taken = known.contains(&envelope.envelope_id);
                 let passed = taken || (authorization && !envelope.kind.is_authorization());
-                read.hold(object, &envelope, taken, passed);
+                read.hold(object, &held, taken, passed);
                 if passed {
                     continue;
                 }
-                envelope
+                held.value
             }
             None => match read.get(object) {
                 Some(Kept::Body(envelope)) => {
@@ -1809,6 +1832,15 @@ pub(crate) async fn read_envelopes_with<T>(
     listed: &[object_store::ObjectMeta],
     mut keep: impl FnMut(&Path, PreparedEnvelope) -> T,
 ) -> Result<(Vec<T>, BTreeSet<String>)> {
+    read_envelopes_held(config, listed, |path, held| keep(path, held.value)).await
+}
+
+/// [`read_envelopes_with`], each envelope with the e-tag of the GET that read it.
+async fn read_envelopes_held<T>(
+    config: &Config,
+    listed: &[object_store::ObjectMeta],
+    mut keep: impl FnMut(&Path, fyrr_reader::storage::Held<PreparedEnvelope>) -> T,
+) -> Result<(Vec<T>, BTreeSet<String>)> {
     let (store, _) = namespace_store(config)?;
     let store = store.as_ref();
     let mut envelopes = Vec::new();
@@ -1819,7 +1851,7 @@ pub(crate) async fn read_envelopes_with<T>(
         rest = after;
         let read = futures::future::join_all(
             run.iter()
-                .map(|object| fyrr_reader::storage::read_contract(store, &object.location)),
+                .map(|object| fyrr_reader::storage::Held::read(store, &object.location)),
         )
         .await;
         for (object, envelope) in run.iter().zip(read) {
@@ -2040,15 +2072,21 @@ mod group_tests {
 mod read_tests {
     use super::*;
 
-    /// An envelope is held for the listing entry it was read under: another size, time
-    /// or tag of the same object is read again. Past the bytes bound, and of one the drain
-    /// does not need, only what tells that is kept: a taken one is never read again, one
-    /// of another kind not by the authorization drain, any other one is.
+    /// An envelope is held for the e-tag of the GET that read it: a listing that shows
+    /// another e-tag, or a read that gave none, reads it again; another size or time of
+    /// the same e-tag does not. Past the bytes bound, and of one the drain does not need,
+    /// only what tells that is kept: a taken one is never read again, one of another kind
+    /// not by the authorization drain, any other one is.
     #[test]
-    fn a_read_envelope_is_held_for_its_listing_entry_only() {
+    fn a_read_envelope_is_held_for_the_e_tag_of_its_read_only() {
         let path = crate::repo().join("fixtures/contracts/prepared-envelope/content.json");
         let envelope: PreparedEnvelope =
             fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        let read_as = |e_tag: Option<&str>| fyrr_reader::storage::Held {
+            value: envelope.clone(),
+            e_tag: e_tag.map(Into::into),
+        };
+        let tagged = read_as(Some("tag"));
         let entry = |name: &str, size| object_store::ObjectMeta {
             location: Path::from(format!("envelopes/{name}.json")),
             last_modified: chrono::DateTime::UNIX_EPOCH,
@@ -2059,33 +2097,43 @@ mod read_tests {
         let body = |read: &Read, object| matches!(read.get(object), Some(Kept::Body(_)));
         let mut read = Read::default();
         let held = entry("a", 10);
-        read.hold(&held, &envelope, false, false);
+        read.hold(&held, &tagged, false, false);
         assert!(body(&read, &held) && read.has(&held, false));
         let mut other = held.clone();
         other.size = 11;
-        assert!(read.get(&other).is_none(), "another size");
-        let mut other = held.clone();
         other.last_modified = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::seconds(1);
-        assert!(read.get(&other).is_none(), "another time");
+        other.version = Some("v2".into());
+        assert!(
+            body(&read, &other),
+            "another size, time or version, the same e-tag"
+        );
         let mut other = held.clone();
         other.e_tag = Some("other".into());
-        assert!(read.get(&other).is_none(), "another tag");
+        assert!(read.get(&other).is_none(), "another e-tag");
+        other.e_tag = None;
+        assert!(read.get(&other).is_none(), "listed without an e-tag");
         assert!(read.get(&entry("b", 10)).is_none(), "another object");
-        // Read again under a new entry, it replaces the one before.
+        // A read that gave no e-tag is never known to be the listed object.
+        let untagged = entry("u", 1);
+        read.hold(&untagged, &read_as(None), true, true);
+        assert!(read.get(&untagged).is_none() && !read.has(&untagged, false));
+        // Read again under a new e-tag, it replaces the one before.
         let replaced = entry("a", READ_BYTES_MAX - 10);
-        read.hold(&replaced, &envelope, false, false);
-        assert!(body(&read, &replaced) && read.get(&held).is_none());
+        let mut replaced_as = replaced.clone();
+        replaced_as.e_tag = Some("new".into());
+        read.hold(&replaced_as, &read_as(Some("new")), false, false);
+        assert!(body(&read, &replaced_as) && read.get(&held).is_none());
         // Past the bound: content is read again by a commit, not by the authorization drain.
         let past = entry("c", 11);
-        read.hold(&past, &envelope, false, false);
+        read.hold(&past, &tagged, false, false);
         assert!(!body(&read, &past));
         assert!(!read.has(&past, false) && read.has(&past, true));
         let fits = entry("d", 10);
-        read.hold(&fits, &envelope, false, false);
+        read.hold(&fits, &tagged, false, false);
         assert!(body(&read, &fits));
         // A taken one is never read again, and holds no body.
         let taken = entry("e", 1);
-        read.hold(&taken, &envelope, true, true);
+        read.hold(&taken, &tagged, true, true);
         assert!(!body(&read, &taken) && read.has(&taken, false));
     }
 }

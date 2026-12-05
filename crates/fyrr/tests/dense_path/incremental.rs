@@ -9907,3 +9907,154 @@ async fn incremental_a_purge_cut_at_any_write_is_recovered_by_the_next_commit_on
         }
     }
 }
+
+/// A commit lists the envelope log more than once (the idle check, then the
+/// drain under the lease) and reads each waiting envelope once: a listing that
+/// shows an envelope with the e-tag of the GET that read it is not read again.
+/// On S3 the listing's e-tag and the GET's are the same MD5; were they not,
+/// each envelope would be read once a listing.
+#[tokio::test]
+#[ignore = "real CLI and real S3; scripts/ci"]
+async fn incremental_a_commit_reads_each_waiting_envelope_once_on_real_s3() {
+    let (worker, commit, root) = fixture_on(Backend::S3);
+    for epoch in 1..=3u64 {
+        input(
+            &root,
+            json!({"epoch":epoch,"content":[[doc(&format!("d{epoch}"),"r1",&format!("fixture document {epoch}"))]]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+    }
+    let waiting: BTreeSet<String> = envelopes(&worker)
+        .await
+        .into_iter()
+        .filter(|(_, e)| e.kind == SyncKind::Content && e.source_id == "incremental")
+        .map(|(path, _)| {
+            fyrr_core::limits::digest(path.as_ref().as_bytes())
+                .trim_start_matches("sha256:")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(waiting.len(), 3);
+    let log = root.join("s3-commit-reads.jsonl");
+    let output = super::coordination::host_command(&commit)
+        .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)
+        .args(["writer", "commit"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    let records: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let (_, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let prefix = fyrr_core::limits::digest(namespace.join("envelopes").as_ref().as_bytes())
+        .trim_start_matches("sha256:")
+        .to_owned();
+    let lists = records
+        .iter()
+        .filter(|r| r["method"] == "LIST" && r["key_sha256"] == prefix)
+        .count();
+    assert!(lists >= 2, "listings of the envelope log: {lists}");
+    let reads: Vec<&Value> = records
+        .iter()
+        .filter(|r| waiting.contains(r["key_sha256"].as_str().unwrap()))
+        .collect();
+    assert!(reads.iter().all(|r| r["method"] == "GET"), "{reads:?}");
+    assert_eq!(reads.len(), waiting.len(), "{lists} listings: {reads:?}");
+}
+
+/// On S3, an envelope that changes between the listing that shows it and the
+/// read of it, then goes back to its first bytes, is seen as it is when its
+/// revisions are asked for, as without the index: the kept body is the one its
+/// read returned, so the e-tag the later GET asks with is that read's, which
+/// the restored object no longer has.
+#[tokio::test]
+#[ignore = "real CLI and real S3; scripts/ci"]
+async fn incremental_an_envelope_changed_and_restored_around_its_read_is_seen_restored_on_real_s3()
+{
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (worker, _commit, root) = fixture_on(Backend::S3);
+    input(
+        &root,
+        json!({"epoch":1,"content":[[doc("pending","r2","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let (path, _) = envelopes(&worker)
+        .await
+        .into_iter()
+        .find(|(_, e)| e.kind == SyncKind::Content && e.source_id == "incremental")
+        .unwrap();
+    let (store, _) =
+        fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
+            .unwrap();
+    let original = store.get(&path).await.unwrap().bytes().await.unwrap();
+    let mut changed: Value = serde_json::from_slice(&original).unwrap();
+    for document in changed["payload"]["documents"].as_array_mut().unwrap() {
+        if document["root_id"] == "pending" {
+            document["source_revision"] = json!("r2x");
+        }
+    }
+    let changed = serde_json::to_vec(&changed).unwrap();
+    input(
+        &root,
+        json!({"epoch":2,"record_revisions":["pending"],"content":[]}),
+    );
+    let (changing, restored) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (hook_changing, hook_restored) = (changing.clone(), restored.clone());
+    // The request names the key percent-encoded: its file name is plain.
+    let key = format!("/{}", path.filename().unwrap());
+    let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+        if after {
+            return false;
+        }
+        let put = |bytes: Vec<u8>| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(store.put(&path, bytes.into())).unwrap();
+        };
+        // The scan's read, the first of the run, finds the changed object.
+        // Before the next request of the run, which comes once that read is
+        // answered and its body taken, the object is as it was.
+        if hook_changing.load(Ordering::SeqCst) {
+            if !hook_restored.swap(true, Ordering::SeqCst) {
+                put(original.to_vec());
+            }
+        } else if request.starts_with("GET ") && request.contains(&key) {
+            put(changed.clone());
+            hook_changing.store(true, Ordering::SeqCst);
+        }
+        false
+    });
+    let (endpoint, _proxy) = super::corrections::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let proxied = super::corrections::proxied(&worker, &endpoint);
+    let output = worker_command(&proxied)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(changing.load(Ordering::SeqCst) && restored.load(Ordering::SeqCst));
+    let seen: Value =
+        serde_json::from_slice(&std::fs::read(root.join("revisions-seen.json")).unwrap()).unwrap();
+    assert_eq!(
+        seen,
+        json!({"lookup": {"pending": "r2"}, "next": [["pending", "r2"]]})
+    );
+}

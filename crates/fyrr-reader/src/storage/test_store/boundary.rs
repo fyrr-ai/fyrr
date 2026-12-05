@@ -191,6 +191,7 @@ fn status<T>(result: &Result<T>) -> u16 {
         Err(Error::NotFound { .. }) => 404,
         Err(Error::AlreadyExists { .. } | Error::Precondition { .. }) => 412,
         Err(Error::PermissionDenied { .. }) => 403,
+        Err(Error::NotModified { .. }) => 304,
         Err(_) => 500,
     }
 }
