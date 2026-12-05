@@ -157,21 +157,28 @@ impl Prior {
         config: &Config,
         head: &fyrr_core::publication::ServingHead,
     ) -> Result<Self> {
-        let (store, root) = namespace_store(config)?;
-        let identity: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
-            config,
-            store.as_ref(),
-            &root,
-            &head.incarnation,
-            &head.identity,
-        )
-        .await?;
+        let identity = Self::identity(config, head).await?;
         let snapshot = crate::directory_pull::stored(config, &identity).await?;
         Ok(Self {
             pointer: head.identity.clone(),
             identity,
             snapshot,
         })
+    }
+
+    async fn identity(
+        config: &Config,
+        head: &fyrr_core::publication::ServingHead,
+    ) -> Result<std::sync::Arc<IdentityArtifact>> {
+        let (store, root) = namespace_store(config)?;
+        Ok(fyrr_reader::storage::artifact(
+            config,
+            store.as_ref(),
+            &root,
+            &head.incarnation,
+            &head.identity,
+        )
+        .await?)
     }
 }
 
@@ -230,14 +237,18 @@ pub(crate) async fn publish_read(
     let (store, root) = namespace_store(config)?;
     let mut head = lease.head().await?;
     // Read from another head, which only a publication of this holder makes,
-    // it is read again.
-    let Prior {
-        identity: current,
-        snapshot: stored,
-        ..
-    } = match prior {
-        Some(prior) if prior.pointer == head.identity => prior,
-        _ => Prior::read(config, &head).await?,
+    // it is read again. Not read, it is read as `main` read it: the identity,
+    // the hashing it names, and only then the stored snapshot.
+    let (current, stored) = match prior {
+        Some(prior) if prior.pointer == head.identity => (prior.identity, prior.snapshot),
+        _ => {
+            let identity = Prior::identity(config, &head).await?;
+            if snapshot.hashing != identity.hashing {
+                return Err(WriterError::DirectorySnapshotInvalid);
+            }
+            let stored = crate::directory_pull::stored(config, &identity).await?;
+            (identity, stored)
+        }
     };
     if snapshot.hashing != current.hashing {
         return Err(WriterError::DirectorySnapshotInvalid);

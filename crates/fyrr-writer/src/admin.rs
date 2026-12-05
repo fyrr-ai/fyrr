@@ -42,12 +42,9 @@ fn token_tag(value: &str) -> Result<hmac::Tag> {
     }
     Ok(hmac::sign(&token_key(), value.as_bytes()))
 }
-fn error(error: ScimError) -> Response {
-    failed(None, error)
-}
-/// The answer to a failed request, and one log line with its closed code and,
-/// once the route names it, the kind of resource: never an identity, an address,
-/// a token or a body.
+/// The answer to a failed SCIM request, and one log line with its closed code
+/// and, once the route names it, the kind of resource: never an identity, an
+/// address, a token or a body.
 #[allow(clippy::print_stderr)]
 fn failed(resource: Option<&str>, error: ScimError) -> Response {
     eprintln!(
@@ -56,6 +53,18 @@ fn failed(resource: Option<&str>, error: ScimError) -> Response {
         error.code.unwrap_or(error.kind),
         resource.map_or(String::new(), |r| format!(" resource={r}"))
     );
+    self::error(error)
+}
+/// [`failed`] on a SCIM route, the answer alone on any other.
+fn failed_on(path: &str, error: ScimError) -> Response {
+    if path.starts_with("/scim/v2/") {
+        failed(None, error)
+    } else {
+        self::error(error)
+    }
+}
+/// The answer to a failed request.
+fn error(error: ScimError) -> Response {
     let mut body = json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":error.status.to_string(),"detail":"Request could not be applied"});
     if matches!(
         error.kind,
@@ -283,10 +292,10 @@ async fn handle(State(state): State<Arc<AdminState>>, request: Request) -> Respo
         .and_then(|s| s.strip_prefix("Bearer "));
     if !matches!((expected,supplied),(Some(tag),Some(value)) if value.len()<=8192 && hmac::verify(&token_key(),value.as_bytes(),tag.as_ref()).is_ok())
     {
-        return error(ScimError::new(401, "unauthorized"));
+        return failed_on(&path, ScimError::new(401, "unauthorized"));
     }
     let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
-        return error(ScimError::new(503, "temporarilyUnavailable"));
+        return failed_on(&path, ScimError::new(503, "temporarilyUnavailable"));
     };
     process_request(State(state), request, permit).await
 }
@@ -312,7 +321,7 @@ async fn process_request(
         || version.as_ref().is_some_and(|v| v.len() > 256)
         || idempotency.as_ref().is_some_and(|v| v.len() > 256)
     {
-        return error(ScimError::new(400, "invalidSyntax"));
+        return failed_on(&path, ScimError::new(400, "invalidSyntax"));
     }
     if method == "GET" && path == "/admin/status" {
         return match crate::envelopes::status(&state.config).await {
@@ -332,7 +341,7 @@ async fn process_request(
     let users = match parts.next() {
         Some("Users") => true,
         Some("Groups") => false,
-        _ => return error(ScimError::new(404, "notFound")),
+        _ => return failed(None, ScimError::new(404, "notFound")),
     };
     let resource = Some(if users { "users" } else { "groups" });
     let id = parts.next().map(str::to_owned);
@@ -516,7 +525,10 @@ fn discovery(path: &str) -> Option<Response> {
                 schemas
                     .into_iter()
                     .find(|s| s["id"].as_str() == Some(id))
-                    .map_or_else(|| error(ScimError::new(404, "notFound")), |s| reply(200, s)),
+                    .map_or_else(
+                        || failed(None, ScimError::new(404, "notFound")),
+                        |s| reply(200, s),
+                    ),
             );
         }
     }

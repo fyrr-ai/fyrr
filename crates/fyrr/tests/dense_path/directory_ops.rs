@@ -1271,6 +1271,15 @@ async fn scim_requests_on(backend: Option<Backend>) {
             404,
         )
         .await;
+    // An operator route refused is no SCIM failure: it logs nothing.
+    let refused = service
+        .client
+        .get(format!("{}/admin/status", service.endpoint))
+        .bearer_auth(SCIM_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 401);
     drop(service);
     let logs = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     let failed: Vec<&str> = logs
