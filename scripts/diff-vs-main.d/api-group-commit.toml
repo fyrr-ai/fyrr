@@ -31,8 +31,16 @@ match = '^.* \| (request GET ok api-keys\.json|requests by kind GET api-keys\.js
 why = "the writer reads its API keys again on a timer: how many of those reads fall in a step is timing, also from main to main"
 
 [[expect]]
-match = '^eight writes at once \| state\.history: '
-why = "the eight writes are one Lance version per run of plain writes in their publication, not one per write: the same publications, fewer versions"
+match = '^eight writes at once \| (state\.history|state\.head\.content\.lance_version|request \S+ \S+ dataset\.lance/\S+|requests by kind \S+ dataset\.lance): '
+why = "a run of plain writes in one publication is one Lance commit, not one per write: the same publications and rows, fewer Lance versions, and the manifests, transactions and version probes of the commits left out"
+
+[[expect]]
+match = '^the dead writer \| events\[0\]: "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest" -> "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest"$'
+why = "the same first version of the four writes' publication, at a lower number: the eight writes before it left fewer versions"
+
+[[expect]]
+match = '^a write after the crash \| request \S+ \S+ dataset\.lance/(_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
+why = "the same requests at version numbers six lower (the requests by kind are main's)"
 
 [[step]]
 name = "publish the keys"
