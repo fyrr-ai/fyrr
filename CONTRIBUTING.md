@@ -146,23 +146,27 @@ PRs and pushes to main run `--quick`. Every PR starts the `select` job of
 `.github/workflows/ci.yml`, which reads the whole diff of the PR in seconds:
 it skips the quick job when only docs, the site, Markdown or issue templates
 change (not the quickstart or the guides), as main's `push` filter does, and
-names the full-tier rows the `rows` job runs beside the quick job. `scripts/ci-rows-for-paths` maps reader
+names the full-tier rows the `rows` job runs beside the quick job, each row on
+its own runner. `scripts/ci-rows-for-paths` maps reader
 sources to `local: retrieval-publication` and `local: tools`, the reader's
 authentication, HTTP and serving code also to `local: identity`, its mirror,
-scheduler, preparation, `storage.rs` and `storage/local.rs` also to
-`local storage`, writer
+scheduler and preparation also to the reader's `local storage` rows
+(`reader requests`, `reader version checks`, `reader prewarm and API keys`),
+`storage.rs` and `storage/local.rs` to these and the writer's `local storage`
+rows (`idle writer`, `writer service`, `writer`), writer
 maintenance to `local: maintenance`, writer apply/listing code to
 `local: incremental`, and the writer service, its idle tick and lease peek,
 group commit, namespace copy and delete, preparation and the prepared source to
-`local storage`, as do the fixtures in `dense_path/incremental.rs`, and the
-Keycloak directory pull to `external: keycloak`. The test
+the writer's `local storage` rows. The fixtures in `dense_path/incremental.rs`
+select every `local storage` row, and the
+Keycloak directory pull selects `external: keycloak`. The test
 modules `scripts/ci-cases.json` gives each of
 those rows select that row, and the shared harness
 `crates/fyrr/tests/dense_path.rs` selects every row that runs cases from it.
 A path the map does not name selects nothing, and a PR that selects no row
 starts no `rows` job. A newer revision of the PR cancels it with the other
-jobs. The job's wall time is a notice on the PR's checks. When a selected set
-takes longer than the quick tier, narrow the map.
+jobs. Each row's wall time is a notice on the PR's checks. When a row takes
+longer than the quick tier, split it in `scripts/ci-cases.json`.
 
 Changes confined to `examples/quickstart/` run the local quickstart row when
 successful CI has cached a binary for their exact base commit on main. A cache
