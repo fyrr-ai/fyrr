@@ -69,26 +69,20 @@ loader.exec_module(rows)
         # Writer code only the writer's `local storage` rows run: no reader
         # case copies a namespace.
         (["crates/fyrr-writer/src/commit/copy.rs"], WRITER),
-        # The writer service and group commit: `reader requests` publishes
-        # through the service too.
+        # The writer service: `reader requests` publishes through it too.
+        (["crates/fyrr-writer/src/serve.rs"], ["local storage: reader requests", *WRITER]),
+        # Group commit runs on every `writer commit`, which every reader row
+        # runs (`commit_one`, `native::ContentWork::open`).
+        (["crates/fyrr-writer/src/commit/group.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/commit/group/native.rs"], STORAGE_READER + WRITER),
+        # Syncing a source: every reader row syncs one too (`reader requests`
+        # in `publish_kept` of `storage_budget`).
+        (["crates/fyrr-writer/src/prepare.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/prepare/page.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/python/prepared.rs"], STORAGE_READER + WRITER),
         (
-            [
-                "crates/fyrr-writer/src/serve.rs",
-                "crates/fyrr-writer/src/commit/group.rs",
-                "crates/fyrr-writer/src/commit/group/native.rs",
-            ],
-            ["local storage: reader requests", *WRITER],
-        ),
-        # Syncing a source: `reader version checks` and `reader prewarm and
-        # API keys` sync sources too.
-        (
-            [
-                "crates/fyrr-writer/src/python/prepared.rs",
-                "crates/fyrr-writer/src/python/prepared/revisions.rs",
-                "crates/fyrr-writer/src/prepare.rs",
-                "crates/fyrr-writer/src/prepare/page.rs",
-            ],
-            [*STORAGE_READER[1:], *WRITER],
+            ["crates/fyrr-writer/src/python/prepared/revisions.rs"],
+            STORAGE_READER + WRITER,
         ),
         # `writer commit`, its lease and namespace create and delete: every
         # reader row runs them; `reader version checks` replaces a namespace
@@ -177,7 +171,12 @@ loader.exec_module(rows)
         "writer",
         "writer-copy",
         "writer-service",
-        "writer-sync",
+        "writer-group-commit",
+        "writer-native-commit",
+        "writer-prepare",
+        "writer-prepare-page",
+        "writer-prepared",
+        "writer-prepared-revisions",
         "writer-commit",
         "writer-lease",
         "writer-namespace",

@@ -36,13 +36,8 @@ STORAGE_READER = (
     "local storage: reader prewarm and API keys",
 )
 STORAGE = WRITER + STORAGE_READER
-# Writer code that reader rows run too, with those rows (see `SOURCES`).
+# Writer code that a reader row runs too, with that row (see `SOURCES`).
 WRITER_SERVICE = (*WRITER, "local storage: reader requests")
-WRITER_SYNC = (
-    *WRITER,
-    "local storage: reader version checks",
-    "local storage: reader prewarm and API keys",
-)
 TESTS = "crates/fyrr/tests/dense_path/"
 HARNESS = "crates/fyrr/tests/dense_path.rs"
 
@@ -77,24 +72,24 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # source and its revision callbacks (`preparation_evidence`,
     # `worker_io_probe`) and the rows that hold connector maps (`metadata_io`).
     # The reader's rows run some of it too, and that code selects them as well:
-    # every one publishes with `writer commit` under the namespace lease and
+    # every one publishes with `writer commit`, which commits each group
+    # (`commit_one`, `native::ContentWork::open`) under the namespace lease,
     # creates its namespaces (`reader version checks` also deletes and creates
-    # one again under a running reader, `mirror_identity`); `reader requests`
-    # publishes through the writer service (`vector_open_requests`, the merged
-    # vector index of `storage_budget`); `reader version checks` and
-    # `reader prewarm and API keys` sync sources (`corrections::local`,
-    # `api_keys`). No reader case copies a namespace.
+    # one again under a running reader, `mirror_identity`) and syncs sources
+    # (`publish_kept` in `storage_budget`, `corrections::local`, `api_keys`);
+    # `reader requests` also publishes through the writer service
+    # (`vector_open_requests`). No reader case copies a namespace.
     ("crates/fyrr-writer/src/serve.rs", WRITER_SERVICE),
     ("crates/fyrr-writer/src/commit.rs", STORAGE),
     ("crates/fyrr-writer/src/lease.rs", STORAGE),
-    ("crates/fyrr-writer/src/commit/group.rs", WRITER_SERVICE),
-    ("crates/fyrr-writer/src/commit/group/native.rs", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/commit/group.rs", STORAGE),
+    ("crates/fyrr-writer/src/commit/group/native.rs", STORAGE),
     ("crates/fyrr-writer/src/commit/copy.rs", WRITER),
     ("crates/fyrr-writer/src/commit/namespace.rs", STORAGE),
-    ("crates/fyrr-writer/src/python/prepared.rs", WRITER_SYNC),
-    ("crates/fyrr-writer/src/python/prepared/*", WRITER_SYNC),
-    ("crates/fyrr-writer/src/prepare.rs", WRITER_SYNC),
-    ("crates/fyrr-writer/src/prepare/*", WRITER_SYNC),
+    ("crates/fyrr-writer/src/python/prepared.rs", STORAGE),
+    ("crates/fyrr-writer/src/python/prepared/*", STORAGE),
+    ("crates/fyrr-writer/src/prepare.rs", STORAGE),
+    ("crates/fyrr-writer/src/prepare/*", STORAGE),
     # The fixtures every `local storage` module builds with (`fixture_host_at`,
     # `publish_initial`, `envelopes`, `input`, `source_rows`).
     ("crates/fyrr/tests/dense_path/incremental.rs", STORAGE),
