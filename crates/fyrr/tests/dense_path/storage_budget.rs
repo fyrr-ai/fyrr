@@ -1999,6 +1999,60 @@ async fn an_idle_writer_service_without_sources_reads_the_head_once_a_tick() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A service that publishes while it keeps the dataset of the version served
+/// before stays idle afterwards: its next ticks look at the new version, take
+/// no lease and write nothing. A dataset kept under the namespace alone would
+/// see the new version as one no head published.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn an_idle_writer_service_stays_idle_after_it_publishes_a_new_version() {
+    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "")
+        .replace("coalescing_timer='10m'", "coalescing_timer='1s'")
+        + "[writer.serve]\nmaintenance=false\n";
+    std::fs::write(&config, &text).unwrap();
+    embed(&root, &["blue shirt", "red hat"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let body = json!({"upserts": [{"id": "a", "text": "blue shirt"}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
+    drop(writer);
+    let seen = Seen::default();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
+    let mut writer = Writer::start(&service, &root, address).await;
+    let log = root.join("service.stderr");
+    // Idle ticks first: the service now keeps the served version's dataset.
+    let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
+    assert_idle_window(requests, ticks, published, 0);
+    let before = std::fs::read_to_string(&log)
+        .unwrap()
+        .matches("writer_service event=published")
+        .count();
+    let body = json!({"upserts": [{"id": "b", "text": "red hat"}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while std::fs::read_to_string(&log)
+        .unwrap()
+        .matches("writer_service event=published")
+        .count()
+        == before
+    {
+        assert!(std::time::Instant::now() < deadline, "never published");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
+    assert_idle_window(requests, ticks, published, 0);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// On S3, an idle tick asks the dataset one thing: whether the version after
 /// the served one exists, by one HEAD of its manifest. It lists no versions,
 /// and under an unchanged head opens no dataset again.

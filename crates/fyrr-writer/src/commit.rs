@@ -1089,7 +1089,9 @@ pub struct Tick {
 /// What identifies a pinned dataset: the storage, the namespace, its
 /// incarnation and the Lance version its head serves.
 type PinKey = (String, String, String, u64);
-/// Per storage and namespace: the key of the kept dataset, and the dataset.
+/// The key of the kept dataset, and the dataset, under its storage and
+/// namespace. A service ticks only its configured namespace, so it holds at
+/// most one entry.
 type PinMap = std::collections::HashMap<(String, String), (PinKey, std::sync::Arc<Dataset>)>;
 
 /// The pinned dataset of each namespace's served version, kept by a writer
