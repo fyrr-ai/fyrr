@@ -859,7 +859,7 @@ async fn turn_held(
             // Fewer roots fit; one that does not fails the run, as it did alone. The attempt
             // was a step: a write that waits goes first at the same boundaries as before.
             Err(WriterError::MaintenanceStepDeadline) if most > 1 => {
-                command_recover(config, lease, run, drained).await?;
+                command_recover(config, lease, run, log_read).await?;
                 run.purge_narrowed += 1;
                 if turn.step() {
                     return Ok(Outcome::GoesOn);
