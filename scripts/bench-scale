@@ -1001,16 +1001,21 @@ def authorization(run, memory_max_bytes, vectors, texts, out):
 
     def measured(key, body):
         before = authorization_metrics(run.metrics_address)
+        storage = storage_counters(run.metrics_address)
         cpu = cpu_seconds(reader.pid)
         status, answer, took = read.call(
             "POST", path, key, json.dumps(body).encode(), timeout=310
         )
         cpu = cpu_seconds(reader.pid) - cpu
         after = authorization_metrics(run.metrics_address)
+        storage = {
+            k: v - storage[k] for k, v in storage_counters(run.metrics_address).items()
+        }
         sample = {
             "status": status,
             "ms": round(took * 1000, 1),
             "cpu_ms": round(cpu * 1000, 1),
+            "storage": storage,
             "metrics": {
                 k: round(v - before.get(k, 0.0), 6)
                 for k, v in after.items()
@@ -1155,6 +1160,20 @@ def authorization_summary(out):
             "walk_partitions_ms": spread(
                 [
                     1000 * metric(k["first_dense"], walk, 'phase="partitions"')
+                    for k in keys
+                ]
+            ),
+            # Once per generation: the first walk reads the partition table.
+            "walk_table_ms": spread(
+                [1000 * metric(k["first_dense"], walk, 'phase="table"') for k in keys]
+            ),
+            "walk_count_ms": spread(
+                [1000 * metric(k["first_dense"], walk, 'phase="count"') for k in keys]
+            ),
+            "first_dense_storage_requests": spread(
+                [
+                    k["first_dense"]["storage"]["object_store_requests_total"]
+                    + k["first_dense"]["storage"]["mirror_hits_total"]
                     for k in keys
                 ]
             ),
