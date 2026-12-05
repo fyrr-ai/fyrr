@@ -1,0 +1,82 @@
+# From the review of #859 (Fable's probe): users answered out of order. A user
+# that fails earlier in user order but is answered later must still give the
+# pull's error, which `buffer_unordered` would not; a pull that fails drops the
+# reads still waiting. Events of users main never reaches are optional.
+[fixture]
+documents = 8
+keycloak = { users = 40, groups = 5, delay_ms = 30 }
+
+[[expect]]
+match = '^(earlier|cancel)[^|]* \| keycloak\.GET user groups (count|page): '
+why = "users read beside the failing one"
+
+# Concurrent membership reads (#859): at most 16 users at once, each starting at
+# most 15 users ahead of user order. A wider bound fails the scenario.
+[[expect]]
+match = ' \| keycloak\.users in flight: 1 -> ([2-9]|1[0-6])$'
+why = "up to 16 users are read at once"
+
+[[expect]]
+match = ' \| keycloak\.lead: 0 -> ([1-9]|1[0-5])$'
+why = "a user's reads start at most 15 users ahead of user order"
+
+[[step]]
+name = "first pull"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+
+[[step]]
+name = "slow first user"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/users/u00000/groups$", do = "delay", seconds = 1.0 }]
+
+# u3 (earlier) ends incomplete late; u10 (later) fails early. Main: incomplete.
+[[step]]
+name = "earlier incomplete late, later failed early"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [
+  { path = "/users/u00003/groups$", do = "delay", seconds = 1.5 },
+  { path = "/users/u00003/groups/count$", nth = 2, do = "remove", user = "u00003", group = "g003" },
+  { path = "/users/u00010/groups$", do = "fail", optional = true },
+]
+
+# u3 (earlier) fails late; u10 (later) ends incomplete early. Main: failed.
+[[step]]
+name = "earlier failed late, later incomplete early"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [
+  { path = "/users/u00003/groups$", do = "delay", seconds = 1.5 },
+  { path = "/users/u00003/groups/count$", nth = 2, do = "fail" },
+  { path = "/users/u00010/groups/count$", nth = 2, do = "remove", user = "u00010", group = "g000", optional = true },
+]
+
+# u5's first count fails late; u6 ends incomplete early. Main: failed.
+[[step]]
+name = "earlier first count failed late, later incomplete early"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [
+  { path = "/groups$", do = "remove", user = "u00010", group = "g000" },
+  { path = "/users/u00005/groups/count$", nth = 1, do = "delay", seconds = 1.5 },
+  { path = "/users/u00005/groups/count$", nth = 1, do = "fail" },
+  { path = "/users/u00006/groups/count$", nth = 2, do = "remove", user = "u00006", group = "g001", optional = true },
+]
+
+# u20 fails at once while u21's pages hang for 8 s: the pull must not wait.
+[[step]]
+name = "cancel"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [
+  { path = "/groups$", do = "remove", user = "u00006", group = "g001" },
+  { path = "/users/u00020/groups$", do = "fail" },
+  { path = "/users/u00021/groups$", do = "delay", seconds = 8.0, optional = true },
+]
+
+[[step]]
+name = "pull after"
+host = "commit"
+run = ["writer", "sync", "--directory"]

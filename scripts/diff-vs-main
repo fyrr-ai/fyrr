@@ -241,10 +241,16 @@ class Keycloak(http.server.ThreadingHTTPServer):
     """The admin API reads of a Keycloak directory pull, over a realm of
     `[fixture.keycloak]`: `users` users `u00000`… (`user-N@example.test`, enabled
     and verified), `groups` top-level groups `g000`… without children, and user N
-    in groups N % groups and 7N % groups. A step's `keycloak_events` change it or
-    refuse a request while the pull runs; its requests are counted by kind."""
+    in groups N % groups and 7N % groups. Each membership request is answered
+    `delay_ms` late. A step's `keycloak_events` change it, delay or refuse a
+    request while the pull runs; its requests are counted by kind, and its
+    membership reads measured: the most users read at once and the most earlier
+    users unfinished when a user's reads start (`keycloak.users in flight`,
+    `keycloak.lead`)."""
 
     daemon_threads = True
+    # A pull reads many users at once; the default backlog of 5 would queue them.
+    request_queue_size = 128
 
     def __init__(self, realm):
         super().__init__(("127.0.0.1", 0), KeycloakHandler)
@@ -265,8 +271,11 @@ class Keycloak(http.server.ThreadingHTTPServer):
             f"u{n:05d}": {f"g{n % size:03d}", f"g{7 * n % size:03d}"}
             for n in range(len(self.users))
         }
+        self.delay = realm.get("delay_ms", 0) / 1000
         self.counts = collections.Counter()
         self.events = []
+        self.reads = {}
+        self.steps = 0
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
@@ -277,11 +286,40 @@ class Keycloak(http.server.ThreadingHTTPServer):
         with self.lock:
             self.counts.clear()
             self.events = [dict(e, seen=0, fired=False) for e in events]
+            self.reads = {}
+            self.steps += 1
+
+    def read(self, user, start, end, step):
+        """Widens `user`'s span of membership reads to [start, end], unless the
+        request came in an earlier step: a pull that failed dropped it."""
+        with self.lock:
+            if step != self.steps:
+                return
+            first, last = self.reads.get(user, (start, end))
+            self.reads[user] = (min(first, start), max(last, end))
+
+    def concurrency(self):
+        """The most users whose spans overlap, and the most users before a user,
+        in user order, whose spans end after its span starts."""
+        spans = sorted(self.reads.items())
+        edges = sorted([(s, 1) for _, (s, _) in spans] + [(e, -1) for _, (_, e) in spans])
+        most, now = 0, 0
+        for _, step in edges:
+            now += step
+            most = max(most, now)
+        lead = max(
+            (sum(e > start for _, (_, e) in spans[:n]) for n, (_, (start, _)) in enumerate(spans)),
+            default=0,
+        )
+        return {"users in flight": most, "lead": lead} if spans else {}
 
     def taken(self):
+        concurrency = self.concurrency()
         with self.lock:
-            return dict(sorted(self.counts.items())), [
-                f"keycloak {e['do']} at {e['path']}" for e in self.events if not e["fired"]
+            return dict(sorted(self.counts.items())) | concurrency, [
+                f"keycloak {e['do']} at {e['path']}"
+                for e in self.events
+                if not e["fired"] and not e.get("optional")
             ]
 
 
@@ -311,14 +349,18 @@ class KeycloakHandler(http.server.BaseHTTPRequestHandler):
             pass  # a pull that failed dropped the reads it no longer needs
 
     def do_GET(self):
+        started = time.monotonic()
         url = urllib.parse.urlsplit(self.path)
         query = dict(urllib.parse.parse_qsl(url.query))
         path = url.path.split("/admin/realms/diff", 1)[-1]
         server = self.server
         kind = next((k for k, pattern in self.KINDS if re.search(pattern, path)), path)
+        user = path.split("/")[2] if kind.startswith("user groups") else None
+        delay = server.delay if user else 0
+        fail = False
         with server.lock:
+            step = server.steps
             server.counts[f"GET {kind}"] += 1
-            fail = False
             for event in server.events:
                 if event["fired"] or not re.search(event["path"], path):
                     continue
@@ -330,27 +372,40 @@ class KeycloakHandler(http.server.BaseHTTPRequestHandler):
                     server.members[event["user"]].discard(event["group"])
                 elif event["do"] == "fail":
                     fail = True
-            if fail:
-                return self.reply(500, {"error": "fixture"})
-            first, size = int(query.get("first", 0)), int(query.get("max", 100))
-            page = lambda items: items[first : first + size]  # noqa: E731
+                elif event["do"] == "delay":
+                    delay += event["seconds"]
+        time.sleep(delay)
+        answer = self.answer(kind, query, user, fail)
+        # Before the reply: a client that reads one user after another sends its
+        # next request only after this one ends.
+        if user:
+            server.read(user, started, time.monotonic(), step)
+        self.reply(*answer)
+
+    def answer(self, kind, query, user, fail):
+        """The status and body of a request, from the realm as it is now."""
+        server = self.server
+        if fail:
+            return 500, {"error": "fixture"}
+        first, size = int(query.get("first", 0)), int(query.get("max", 100))
+        page = lambda items: items[first : first + size]  # noqa: E731
+        with server.lock:
             if kind == "users count":
-                return self.reply(200, len(server.users))
+                return 200, len(server.users)
             if kind == "groups count":
-                return self.reply(200, {"count": len(server.groups)})
+                return 200, {"count": len(server.groups)}
             if kind == "users page":
-                return self.reply(200, page(server.users))
+                return 200, page(server.users)
             if kind == "groups page":
-                return self.reply(200, page(server.groups))
+                return 200, page(server.groups)
             if kind == "group children page":
-                return self.reply(200, [])
-            user = path.split("/")[2]
-            groups = sorted(server.members.get(user, ()))
+                return 200, []
+            groups = sorted(server.members.get(user, ())) if user else []
             if kind == "user groups count":
-                return self.reply(200, {"count": len(groups)})
+                return 200, {"count": len(groups)}
             if kind == "user groups page":
-                return self.reply(200, page([{"id": g, "name": g} for g in groups]))
-        self.reply(404, {})
+                return 200, page([{"id": g, "name": g} for g in groups])
+        return 404, {}
 
 
 # ---------------------------------------------------------------- local storage
@@ -1790,7 +1845,7 @@ def declared(line, expected):
 MATCH = {"match": None, "why": None}
 CHANGE = dict.fromkeys(["do", "target", "pick", "bytes", "set", "seconds", "steps"])
 EVENT = {**CHANGE, **dict.fromkeys(["phase", "method", "path", "body", "nth", "after_gate"])}
-KEYCLOAK_EVENT = dict.fromkeys(["path", "nth", "do", "user", "group"])
+KEYCLOAK_EVENT = dict.fromkeys(["path", "nth", "do", "user", "group", "seconds", "optional"])
 REQUEST = {
     **dict.fromkeys(
         [
@@ -1828,7 +1883,7 @@ SCENARIO = {
             ["documents", "namespace", "publish", "sources", "incremental", "append", "env"]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
-        "keycloak": dict.fromkeys(["users", "groups"]),
+        "keycloak": dict.fromkeys(["users", "groups", "delay_ms"]),
     },
     "step": [STEP],
     "expect": [MATCH],

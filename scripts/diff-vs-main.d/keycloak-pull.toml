@@ -8,13 +8,23 @@
 
 [fixture]
 documents = 8
-keycloak = { users = 40, groups = 5 }
+keycloak = { users = 40, groups = 5, delay_ms = 20 }
 
 # A pull that fails reads some users' memberships main never reached: the users
 # whose reads were in flight when the failing one failed, at most 16 at once.
 [[expect]]
 match = '^(Keycloak error partway|error on a user.s first count|removed before the user.s second count) \| keycloak\.GET user groups (count|page): '
 why = "users read beside the failing one; the pull fails with main's error and publishes nothing"
+
+# Concurrent membership reads (#859): at most 16 users at once, each starting at
+# most 15 users ahead of user order. A wider bound fails the scenario.
+[[expect]]
+match = ' \| keycloak\.users in flight: 1 -> ([2-9]|1[0-6])$'
+why = "up to 16 users are read at once"
+
+[[expect]]
+match = ' \| keycloak\.lead: 0 -> ([1-9]|1[0-5])$'
+why = "a user's reads start at most 15 users ahead of user order"
 
 [[step]]
 name = "first pull"
