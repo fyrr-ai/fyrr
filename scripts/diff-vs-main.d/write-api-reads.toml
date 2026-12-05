@@ -1,0 +1,79 @@
+# From the review of #840 (Opus's probe `reads`): the storage requests of one
+# write alone: a plain upsert, one that infers an attribute, a plain one again,
+# a schema change, and one that creates a namespace. On b4700457 the schema
+# change read more than main.
+
+[origin]
+pr = 840
+base = "3490158e"
+head = "b4700457"
+finds = [
+  { match = '^schema \| requests by kind GET ', why = "a schema change reads storage a different number of times than main" },
+]
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "seed"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "seed", text = "seed", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "plain"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "p1", text = "p1", vector = { "$vector" = 0 } }] }, settle = 0.3 }
+snapshot = false
+
+[[step]]
+name = "infers"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "z", text = "z", vector = { "$vector" = 0 }, z = 1 }] }, settle = 0.3 }
+snapshot = false
+
+[[step]]
+name = "plain again"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "p2", text = "p2", vector = { "$vector" = 0 } }] }, settle = 0.3 }
+snapshot = false
+
+[[step]]
+name = "schema"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { settings = { attributes = { w = "int" } } }, settle = 0.3 }
+snapshot = false
+
+[[step]]
+name = "creates a namespace"
+http = { method = "POST", path = "/v1/namespaces/diff-created/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "c1", text = "c1", vector = { "$vector" = 0 } }] }, settle = 0.3 }
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"

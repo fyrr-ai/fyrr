@@ -1,0 +1,144 @@
+# From the reviews of #839 (Opus's and Fable's probe): fetches of an allowed, a
+# denied and a missing document by keys with different readers, with the
+# reader's metric deltas. On e644303d a new metric counted the rows a fetch
+# masked: it moved for a document the caller may not read and not for a missing
+# one, so /metrics told whether a document exists.
+
+[origin]
+pr = 839
+base = "3490158e"
+head = "e644303d"
+finds = [
+  { match = '^p10 fetches denied r7 \| metrics\.fyrr_reader_filter_mask_rows_total', why = "a metric moves for a document the caller may not read" },
+]
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_ALL_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_P10_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000052", FYRR_TEST_NONE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000053", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.attributes]
+parity = "string"
+[namespace.write_api]
+open = false
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[[identity.api_keys]]
+name = "all"
+key = { env = "FYRR_TEST_ALL_KEY" }
+readers = ["grp:all"]
+[[identity.api_keys]]
+name = "p10"
+key = { env = "FYRR_TEST_P10_KEY" }
+readers = ["usr:p10"]
+[[identity.api_keys]]
+name = "none"
+key = { env = "FYRR_TEST_NONE_KEY" }
+readers = ["usr:nobody"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port1}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+[reader.http]
+listen = "127.0.0.1:{port2}"
+public_url = "http://127.0.0.1:{port2}/mcp"
+metrics_listen = "127.0.0.1:{port3}"
+user_requests_per_minute = 1000000
+group_requests_per_minute = 1000000
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "twenty rows, every tenth for usr:p10 too"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "r0", text = "row 0", vector = { "$vector" = 0 }, parity = "even", readers = ["grp:all", "usr:p10"] },
+  { id = "r1", text = "row 1", vector = { "$vector" = 1 }, parity = "odd", readers = ["grp:all"] },
+  { id = "r2", text = "row 2", vector = { "$vector" = 2 }, parity = "even", readers = ["grp:all"] },
+  { id = "r3", text = "row 3", vector = { "$vector" = 3 }, parity = "odd", readers = ["grp:all"] },
+  { id = "r4", text = "row 4", vector = { "$vector" = 4 }, parity = "even", readers = ["grp:all"] },
+  { id = "r5", text = "row 5", vector = { "$vector" = 5 }, parity = "odd", readers = ["grp:all"] },
+  { id = "r6", text = "row 6", vector = { "$vector" = 6 }, parity = "even", readers = ["grp:all"] },
+  { id = "r7", text = "row 7", vector = { "$vector" = 7 }, parity = "odd", readers = ["grp:all"] },
+  { id = "r8", text = "row 8", vector = { "$vector" = 8 }, parity = "even", readers = ["grp:all"] },
+  { id = "r9", text = "row 9", vector = { "$vector" = 9 }, parity = "odd", readers = ["grp:all"] },
+  { id = "r10", text = "row 10", vector = { "$vector" = 10 }, parity = "even", readers = ["grp:all", "usr:p10"] },
+  { id = "r11", text = "row 11", vector = { "$vector" = 11 }, parity = "odd", readers = ["grp:all"] },
+  { id = "r12", text = "row 12", vector = { "$vector" = 12 }, parity = "even", readers = ["grp:all"] },
+  { id = "r13", text = "row 13", vector = { "$vector" = 13 }, parity = "odd", readers = ["grp:all"] },
+  { id = "r14", text = "row 14", vector = { "$vector" = 14 }, parity = "even", readers = ["grp:all"] },
+  { id = "r15", text = "row 15", vector = { "$vector" = 15 }, parity = "odd", readers = ["grp:all"] },
+  { id = "r16", text = "row 16", vector = { "$vector" = 16 }, parity = "even", readers = ["grp:all"] },
+  { id = "r17", text = "row 17", vector = { "$vector" = 17 }, parity = "odd", readers = ["grp:all"] },
+  { id = "r18", text = "row 18", vector = { "$vector" = 18 }, parity = "even", readers = ["grp:all"] },
+  { id = "r19", text = "row 19", vector = { "$vector" = 19 }, parity = "odd", readers = ["grp:all"] },
+] } }
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+
+[[step]]
+name = "start the reader"
+background = "reader"
+port = 2
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "p10 fetches allowed r10"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_P10_KEY" }, body = { source_id = "_api", root_id = "r10" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_object_store_requests", "fyrr_reader_mirror_hits"] } }
+snapshot = false
+
+[[step]]
+name = "p10 fetches denied r7"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_P10_KEY" }, body = { source_id = "_api", root_id = "r7" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_object_store_requests", "fyrr_reader_mirror_hits"] } }
+snapshot = false
+
+[[step]]
+name = "p10 fetches missing"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_P10_KEY" }, body = { source_id = "_api", root_id = "nope" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_object_store_requests", "fyrr_reader_mirror_hits"] } }
+snapshot = false
+
+[[step]]
+name = "none fetches denied r10"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_NONE_KEY" }, body = { source_id = "_api", root_id = "r10" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_object_store_requests", "fyrr_reader_mirror_hits"] } }
+snapshot = false
+
+[[step]]
+name = "none fetches missing"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_NONE_KEY" }, body = { source_id = "_api", root_id = "nope" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_object_store_requests", "fyrr_reader_mirror_hits"] } }
+snapshot = false
+
+[[step]]
+name = "all fetches r7"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { source_id = "_api", root_id = "r7" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_object_store_requests", "fyrr_reader_mirror_hits"] } }
+snapshot = false
+
+[[step]]
+name = "p10 lists its rows"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_P10_KEY" }, body = { limit = 20, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_object_store_requests", "fyrr_reader_mirror_hits"] } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

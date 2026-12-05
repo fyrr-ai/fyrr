@@ -1,0 +1,95 @@
+# From the review of #840 (Opus's probe `order_same_id`): a write that needs
+# embeddings (A) waits on a held provider; one second later a write of the same
+# ID with its vector, and a delete of `gone` (B), is sent. On main B waits for A
+# and wins: `same` is B's, `gone` is deleted. On b4700457 B was published first
+# and A after it: A's `same` and the deleted `gone` came back.
+
+[origin]
+pr = 840
+base = "3490158e"
+head = "b4700457"
+finds = [
+  { match = '^stop the writer \| state\.(rows|history)', why = "the earlier write wins over a later one and brings a deleted row back" },
+]
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "first"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "first", text = "first", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "seed"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "seed", text = "seed", vector = { "$vector" = 0 }, tag = "seed" },
+  { id = "gone", text = "gone", vector = { "$vector" = 0 }, tag = "seed" },
+] } }
+snapshot = false
+
+[[step]]
+name = "A waits on the provider"
+embeddings = "hold"
+http = { async = "large", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "same", text = "embedded text", tag = "large" },
+  { id = "gone", text = "embedded text", tag = "large" },
+] } }
+snapshot = false
+
+[[step]]
+name = "B a second later"
+wait_held = 1
+sleep = 1
+http = { async = "small", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "same", text = "small", vector = { "$vector" = 1 }, tag = "small" }], deletes = ["gone"] } }
+snapshot = false
+
+[[step]]
+name = "release the provider"
+sleep = 3
+embeddings = "release"
+snapshot = false
+
+[[step]]
+name = "A's answer"
+collect = "large"
+snapshot = false
+
+[[step]]
+name = "B's answer"
+collect = "small"
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"

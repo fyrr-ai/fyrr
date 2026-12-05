@@ -1,0 +1,74 @@
+# From the review of #840 (Opus's probe `mix`): seven writes sent at once
+# (inference of two new attributes, deletes, patches, an empty write, a schema
+# change with rows, a schema change alone), then a write that uses every new
+# attribute. Answers, rows and the published schema must be main's.
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "first"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "first", text = "first", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "seed"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "s1", text = "s1", vector = { "$vector" = 0 }, price = 1.5 }, { id = "s2", text = "s2", vector = { "$vector" = 0 }, price = 1.5 }, { id = "s3", text = "s3", vector = { "$vector" = 0 }, price = 1.5 }, { id = "s4", text = "s4", vector = { "$vector" = 0 }, price = 1.5 }] } }
+snapshot = false
+
+[[step]]
+name = "seven at once"
+parallel = [
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "a", text = "a", vector = { "$vector" = 0 }, p = 1 }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "b", text = "b", vector = { "$vector" = 0 }, q = "v" }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { deletes = ["s1", "s2", "nope"] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patches = [{ id = "s3", price = 9.0 }, { id = "zz", price = 1.0 }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = {} },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { settings = { attributes = { r = "int" } }, upserts = [{ id = "x", text = "x", vector = { "$vector" = 0 }, price = 1.5 }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { settings = { attributes = { r = "int" } } } },
+]
+# Seven writes at once interleave their storage requests differently each run.
+requests = false
+snapshot = false
+
+[[step]]
+name = "after"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "after", text = "after", vector = { "$vector" = 0 }, r = 5, p = 2, q = "w" }] } }
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+# The seven writes publish in any order, also on main: compare what they leave.
+requests = false
+snapshot_parts = ["settings", "objects", "rows", "status"]

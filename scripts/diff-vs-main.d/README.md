@@ -82,9 +82,9 @@ files = { "sources/0.txt" = false }      # write (a string) or delete (false) fi
 storage = [{ do = "replace", target = "envelopes/env:allowed/content/", pick = "last", bytes = "half" }]
 record = ["revisions-seen.json"]         # fixture files the provider writes
 snapshot = true               # false skips state.*
-snapshot_parts = ["history", "objects", "rows", "status"]  # the parts of state.* (default all)
+snapshot_parts = ["history", "settings", "objects", "rows", "status"]  # parts of state.* (default all)
 timeout = 600                 # seconds before the step's process is killed
-requests = true               # false: a step whose requests depend on time
+requests = true               # false: requests depend on time; "local": only on local storage
 gate = { storage = [...] }    # at the provider's gate-ready: change storage, then gate-go
 events = [
   { phase = "after", method = "PUT", path = "/head\\.json$", body = "1970-01-01", nth = 1,

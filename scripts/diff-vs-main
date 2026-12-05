@@ -36,6 +36,7 @@ Events need the local store's observer, so `--storage s3` (the RustFS fixture of
 import argparse
 import base64
 import collections
+import concurrent.futures
 import datetime
 import fcntl
 import hashlib
@@ -89,7 +90,7 @@ UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 # Random hex: publication and holder IDs, data file names, digests in object
 # names. A `sha256:` digest of content, such as a revision, is kept.
 HEX = re.compile(r"(?<![0-9a-zA-Z])(?<!sha256:)[0-9a-f]{16,}(?![0-9a-zA-Z])")
-TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)")
+TIME = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d| UTC)")
 ENVELOPE = re.compile(
     r"env-(?P<source>.+)-(?P<kind>content|permissions|members|reconcile)"
     r"-(?P<sequence>\d{16})-(?P<rejection>\d{8})-[0-9a-f]{32}"
@@ -118,7 +119,9 @@ def text(value):
 
 def normalized(value, key=""):
     if isinstance(value, dict):
-        return {k: normalized(v, k) for k, v in sorted(value.items())}
+        # The members of a timing object (`stage_us`) are timings too.
+        timed = bool(key) and VOLATILE_KEYS.search(key)
+        return {k: normalized(v, key if timed else k) for k, v in sorted(value.items())}
     if isinstance(value, list):
         return [normalized(v, key) for v in value]
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -164,6 +167,11 @@ class Embeddings(http.server.ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), EmbeddingHandler)
         self.cache = {}
+        # A step may hold every embedding call until it releases them.
+        self.released = threading.Event()
+        self.released.set()
+        self.held = 0
+        self.lock = threading.Lock()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
@@ -208,6 +216,10 @@ class EmbeddingHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if not self.server.released.is_set():
+            with self.server.lock:
+                self.server.held += 1
+            self.server.released.wait(STEP_TIMEOUT)
         dimensions = int(request.get("dimensions") or 1024)
         data = [
             {"index": n, "embedding": self.server.vector(t, dimensions)}
@@ -227,21 +239,18 @@ class LocalStore:
     def __init__(self, root):
         self.root = root
 
-    def objects(self):
+    def list(self, prefix):
+        """The objects whose names start with `prefix`. A name is the object's
+        path without its leading `/`, as fyrr's store names it."""
         found = []
         for directory, names, files in os.walk(self.root):
             names[:] = [n for n in names if not n.startswith(".fyrr-storage")]
-            found.extend(Path(directory, name) for name in files)
-        return found
+            found.extend(str(Path(directory, name)).lstrip("/") for name in files)
+        return [name for name in found if name.startswith(prefix)]
 
-    def relative(self, path):
-        return str(path.relative_to(self.root))
-
-    def find(self, pattern, pick):
-        matches = sorted(p for p in self.objects() if re.search(pattern, text(self.relative(p))))
-        if not matches:
-            raise RuntimeError(f"no object matches {pattern!r}")
-        return matches[{"first": 0, "last": -1}[pick]]
+    def read(self, name):
+        path = Path("/" + name)
+        return path.read_bytes() if path.exists() else None
 
     def _locked(self, path):
         try:
@@ -266,7 +275,8 @@ class LocalStore:
         finally:
             os.close(descriptor)
 
-    def put(self, path, data):
+    def put(self, name, data):
+        path = Path("/" + name)
         stages = self.root / ".fyrr-storage.stage.d"
         stages.mkdir(mode=0o700, exist_ok=True)
         tag = secrets.token_bytes(16)
@@ -287,7 +297,8 @@ class LocalStore:
                 os.close(lock)
             os.close(descriptor)
 
-    def delete(self, path):
+    def delete(self, name):
+        path = Path("/" + name)
         lock = self._locked(path)
         if lock is None:
             return
@@ -333,7 +344,6 @@ class Observer:
 
     def __init__(self, path, run):
         self.run = run
-        self.paths = set()
         self.lock = threading.Lock()
         self.steps = {}
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -392,8 +402,8 @@ class Observer:
                 if frame is None:
                     return
                 event = json.loads(frame)
-                with self.lock:
-                    self.paths.add(event["path"])
+                with self.run.lock:
+                    self.run.paths.add(event["path"])
                 step = self.owner(pid)
                 reply = {"fail": False, "capture_objects": False, "body": None, "objects": None}
                 if step is not None:
@@ -446,7 +456,8 @@ class Events:
 
 
 class S3:
-    """Plain signed requests to the RustFS fixture, for snapshots."""
+    """Plain signed requests to the RustFS fixture: snapshots and the changes
+    of events."""
 
     def __init__(self, environment):
         self.endpoint = urllib.parse.urlsplit(environment["FYRR_TEST_S3_ENDPOINT"])
@@ -455,12 +466,21 @@ class S3:
         self.secret = environment["FYRR_TEST_S3_SECRET_ACCESS_KEY"]
         self.region = environment.get("FYRR_TEST_S3_REGION", "us-east-1")
 
-    def request(self, method, key, query=""):
+    def request(self, method, key, query="", body=b""):
+        """A signed request; a 5xx answer is tried again, as object_store does."""
+        for attempt in range(5):
+            status, answer = self.signed(method, key, query, body)
+            if status < 500:
+                break
+            time.sleep(0.2 * 2**attempt)
+        return status, answer
+
+    def signed(self, method, key, query, body):
         now = datetime.datetime.now(datetime.UTC)
         stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
         path = "/" + urllib.parse.quote(f"{self.bucket}/{key}" if key else self.bucket)
         host = self.endpoint.netloc
-        payload = hashlib.sha256(b"").hexdigest()
+        payload = hashlib.sha256(body).hexdigest()
         headers = f"host:{host}\nx-amz-content-sha256:{payload}\nx-amz-date:{stamp}\n"
         signed = "host;x-amz-content-sha256;x-amz-date"
         canonical = f"{method}\n{path}\n{query}\n{headers}\n{signed}\n{payload}"
@@ -476,6 +496,7 @@ class S3:
         connection.request(
             method,
             path + (f"?{query}" if query else ""),
+            body=body or None,
             headers={
                 "x-amz-date": stamp,
                 "x-amz-content-sha256": payload,
@@ -506,12 +527,135 @@ class S3:
                 return keys
             token = token[1]
 
-    def get(self, key):
+    def read(self, key):
         status, body = self.request("GET", key)
         return body if status == 200 else None
 
+    def put(self, key, data):
+        status, body = self.request("PUT", key, body=data)
+        if status != 200:
+            raise RuntimeError(f"S3 PUT {key} answered {status}: {body[:200]}")
+
+    def delete(self, key):
+        status, body = self.request("DELETE", key)
+        if status not in (200, 204):
+            raise RuntimeError(f"S3 DELETE {key} answered {status}: {body[:200]}")
+
+
+class S3Proxy(http.server.ThreadingHTTPServer):
+    """Between one process and the RustFS fixture: it sees each request's
+    method and object, as the local store's observer does, and fires the
+    step's events before the request and after the answer. Requests pass
+    unchanged, so their signatures hold."""
+
+    daemon_threads = True
+
+    def __init__(self, run, events):
+        super().__init__(("127.0.0.1", 0), S3ProxyHandler)
+        self.run, self.events, self.pid = run, events, None
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def endpoint(self):
+        return f"http://127.0.0.1:{self.server_address[1]}"
+
+
+class S3ProxyHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    REFUSED = (
+        b'<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code>'
+        b"<Message>refused by diff-vs-main</Message></Error>"
+    )
+    HOP = ("transfer-encoding", "connection", "content-length", "keep-alive")
+
+    def log_message(self, *args):
+        pass
+
+    def body(self):
+        if self.headers.get("Transfer-Encoding", "").lower() != "chunked":
+            return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        data = b""
+        while True:
+            size = int(self.rfile.readline().split(b";")[0], 16)
+            if size == 0:
+                self.rfile.readline()
+                return data
+            data += self.rfile.read(size)
+            self.rfile.readline()
+
+    def label(self):
+        """The request as the store sees it: a method and an object."""
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+        _, _, key = urllib.parse.unquote(url.path).lstrip("/").partition("/")
+        method = self.command
+        if method == "GET" and "list-type" in query:
+            return "LIST", query.get("prefix", [""])[0].rstrip("/")
+        if method == "PUT" and "x-amz-copy-source" in self.headers:
+            return "COPY", key
+        if method == "POST" and "delete" in query:
+            return "DELETE", key
+        if method == "POST" or "uploadId" in query:
+            return "MULTIPART", key
+        return method, key
+
+    def refuse(self):
+        self.send_response(403)
+        self.send_header("Content-Type", "application/xml")
+        self.send_header("Content-Length", str(len(self.REFUSED)))
+        self.end_headers()
+        self.wfile.write(self.REFUSED)
+
+    def forward(self):
+        server, run = self.server, self.server.run
+        data = self.body()
+        method, key = self.label()
+        with run.lock:
+            run.paths.add(key)
+        sent = data if method == "PUT" and key.endswith(".json") else b""
+        event = {"method": method, "path": key, "after": False, "status": 0}
+        event["body"] = base64.b64encode(sent).decode()
+        if server.events.observe(event, server.pid, run):
+            return self.refuse()
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in self.HOP}
+        if data or self.command in ("PUT", "POST"):
+            headers["Content-Length"] = str(len(data))
+        connection = http.client.HTTPConnection(run.s3.endpoint.netloc, timeout=STEP_TIMEOUT)
+        connection.request(self.command, self.path, body=data or None, headers=headers)
+        response = connection.getresponse()
+        answer = response.read()
+        connection.close()
+        returned = answer if method == "GET" and key.endswith(".json") else b""
+        event = {"method": method, "path": key, "after": True, "status": response.status}
+        event["body"] = base64.b64encode(returned if response.status == 200 else b"").decode()
+        if server.events.observe(event, server.pid, run):
+            return self.refuse()
+        self.send_response(response.status)
+        for name, value in response.getheaders():
+            if name.lower() not in self.HOP:
+                self.send_header(name, value)
+        if self.command == "HEAD":
+            self.send_header("Content-Length", response.getheader("Content-Length", "0"))
+        else:
+            self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(answer)
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ConnectionError, OSError):
+            self.close_connection = True
+
+    do_GET = do_PUT = do_POST = do_DELETE = do_HEAD = forward
+
 
 # ---------------------------------------------------------------- one run
+
+
+class NoServer(Exception):
+    """An HTTP step to a background process that is not running."""
 
 
 class Run:
@@ -524,10 +668,15 @@ class Run:
         self.results = []
         self.launched = 0
         self.background = {}
-        reserve = socket.socket()
-        reserve.bind(("127.0.0.1", 0))
-        self.port = reserve.getsockname()[1]
-        reserve.close()
+        self.pending = {}
+        self.lock = threading.Lock()
+        self.paths = set()
+        self.ports = []
+        for _ in range(3):
+            reserve = socket.socket()
+            reserve.bind(("127.0.0.1", 0))
+            self.ports.append(reserve.getsockname()[1])
+            reserve.close()
         # The test providers are part of the scenario: both sides run the head's.
         self.providers = str(sides["head"]["checkout"] / "crates/fyrr/tests/providers")
         self.embeddings = Embeddings()
@@ -562,7 +711,7 @@ class Run:
                 'secret_access_key = { env = "FYRR_TEST_S3_SECRET_ACCESS_KEY" }\n'
             )
             self.observer = None
-            self.store = None
+            self.store = self.s3
         else:
             self.s3 = None
             self.storage = directory / "storage"
@@ -624,6 +773,9 @@ members = "5m"
 [sources.scope]
 fixture = "{self.root / "input.json"}"
 """
+        if not fixture.get("sources", True):
+            # A namespace written through the write API has no sources.
+            worker = worker[: worker.index("[[sources]]")]
         configs = {}
         for host in ("worker", "commit", "snapshot"):
             directory = self.root if host == "worker" else self.root / f"{host}-host"
@@ -639,11 +791,17 @@ fixture = "{self.root / "input.json"}"
             config = extra.get("all", "") + extra.get(host, "") + config
             if host != "snapshot":
                 # The snapshot's reader serves MCP on stdio, whatever the hosts serve.
-                config += fixture.get("append", "").replace("{port}", str(self.port))
+                config += self.ported(fixture.get("append", ""))
             path = directory / "fyrr.toml"
             path.write_text(config)
             configs[host] = path
         return configs
+
+    def ported(self, value):
+        """`{port}` (`{port1}`), `{port2}` and `{port3}`: free local ports."""
+        for n, port in enumerate(self.ports, 1):
+            value = value.replace(f"{{port{n}}}", str(port))
+        return value.replace("{port}", str(self.ports[0]))
 
     def object_name(self, raw):
         """An object's path below the storage root."""
@@ -651,7 +809,9 @@ fixture = "{self.root / "input.json"}"
 
     # -- steps
 
-    def command(self, step, name, diagnostics=True):
+    def command(self, step, name, events, diagnostics=True):
+        """argv, environment, cwd, diagnostics record and, on S3, the proxy of
+        this one process."""
         host = step.get("host", "worker")
         binary = self.side["bins"][step.get("bin", "full")]
         environment = dict(
@@ -664,8 +824,22 @@ fixture = "{self.root / "input.json"}"
             self.launched += 1
             record = self.directory / "diagnostics" / f"{self.launched:03d}.jsonl"
             environment["FYRR_OBJECT_STORE_DIAGNOSTICS"] = str(record)
-        argv = [str(binary), "--config", str(self.configs[host]), *step["run"]]
-        return argv, environment, self.configs[host].parent, record
+        config, proxy = self.configs[host], None
+        if self.s3:
+            proxy = S3Proxy(self, events)
+            config = config.with_name(f"fyrr-{self.launched:03d}.toml")
+            endpoint = os.environ["FYRR_TEST_S3_ENDPOINT"]
+            original = self.configs[host].read_text()
+            config.write_text(original.replace(f'"{endpoint}"', f'"{proxy.endpoint}"'))
+        argv = [str(binary), "--config", str(config), *step["run"]]
+        return argv, environment, self.configs[host].parent, record, proxy
+
+    def launched_as(self, child, events, proxy):
+        if proxy is not None:
+            proxy.pid = child.pid
+        elif self.observer:
+            with self.observer.lock:
+                self.observer.steps[child.pid] = events
 
     def prepare(self, step):
         for name in ("gate-ready", "gate-go", *step.get("record", [])):
@@ -685,15 +859,40 @@ fixture = "{self.root / "input.json"}"
         for change in step.get("storage", []):
             self.act(change, None, None, name)
         result = {"step": name}
+        if step.get("embeddings") == "hold":
+            self.embeddings.released.clear()
+        if "wait_held" in step:
+            deadline = time.monotonic() + 60
+            while self.embeddings.held < step["wait_held"]:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("no embedding call was held")
+                time.sleep(0.02)
+        time.sleep(step.get("sleep", 0))
+        if step.get("embeddings") == "release":
+            self.embeddings.released.set()
         if "background" in step:
-            self.start(step, name)
+            result.update(self.start(step, name))
         elif "stop" in step:
-            result.update(self.stop(step["stop"]))
-        elif "http" in step:
-            result.update(self.http(step["http"]))
+            if step["stop"] in self.background:
+                result.update(self.stop(step["stop"]))
+            else:
+                result["exit"] = "not running"
+        elif "http" in step or "parallel" in step:
+            try:
+                if "parallel" in step:
+                    result.update(self.parallel(step["parallel"]))
+                elif "async" in step["http"]:
+                    self.pending[step["http"]["async"]] = self.http_async(step["http"])
+                else:
+                    result.update(self.http(step["http"]))
+            except NoServer as gone:
+                result["status"] = f"no server {gone}"
+        elif "collect" in step:
+            pending = self.pending.pop(step["collect"], None)
+            result.update(pending.result() if pending else {"status": "never sent"})
         elif "run" in step:
-            argv, environment, cwd, record = self.command(step, name)
             events = Events(name, step.get("events", []))
+            argv, environment, cwd, record, proxy = self.command(step, name, events)
             started = time.monotonic()
             child = subprocess.Popen(
                 ["bash", "-c", 'umask 022; exec "$@"', "fyrr", *argv],
@@ -703,9 +902,7 @@ fixture = "{self.root / "input.json"}"
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            if self.observer:
-                with self.observer.lock:
-                    self.observer.steps[child.pid] = events
+            self.launched_as(child, events, proxy)
             gate = step.get("gate")
             if gate is not None:
                 threading.Thread(
@@ -717,12 +914,14 @@ fixture = "{self.root / "input.json"}"
                 child.kill()
                 stdout, stderr = child.communicate()
                 stderr += "\ndiff-vs-main: step timed out"
+            if proxy is not None:
+                proxy.shutdown()
             result.update(
                 exit=child.returncode,
                 report=report_of(stdout),
                 messages=messages_of(stderr),
                 events=events.fired,
-                requests=self.requests(record) if step.get("requests", True) else {},
+                requests=self.requests(record),
                 seconds=round(time.monotonic() - started, 1),
             )
             if gate is not None and not events.gated:
@@ -734,6 +933,11 @@ fixture = "{self.root / "input.json"}"
                     f"{e.get('method', '.*')} {e.get('path', '')}"
                     for e in unfired
                 ]
+        compared = step.get("requests", True)
+        if compared is False or (compared == "local" and self.s3):
+            # Requests that depend on timing: concurrent writes, or maintenance
+            # turns that end by the clock on slower storage.
+            result.pop("requests", None)
         for name_ in step.get("record", []):
             path = self.root / name_
             result.setdefault("files", {})[name_] = (
@@ -747,7 +951,8 @@ fixture = "{self.root / "input.json"}"
     def start(self, step, name):
         """A process that keeps running, such as `reader serve` with HTTP,
         until a `stop` step; `ready` is a path it answers 200 on when ready."""
-        argv, environment, cwd, record = self.command(step, name)
+        events = Events(name, step.get("events", []))
+        argv, environment, cwd, record, proxy = self.command(step, name, events)
         logs = self.directory / step["background"]
         with open(f"{logs}.stdout", "w") as stdout, open(f"{logs}.stderr", "w") as stderr:
             child = subprocess.Popen(
@@ -758,33 +963,42 @@ fixture = "{self.root / "input.json"}"
                 stdout=stdout,
                 stderr=stderr,
             )
-        events = Events(name, step.get("events", []))
-        if self.observer:
-            with self.observer.lock:
-                self.observer.steps[child.pid] = events
-        self.background[step["background"]] = (child, record, events)
+        self.launched_as(child, events, proxy)
+        port = self.ports[step.get("port", 1) - 1]
+        self.background[step["background"]] = (child, record, events, port, proxy)
         deadline = time.monotonic() + step.get("timeout", 300)
-        while "ready" in step:
+        ready = step.get("ready")
+        if isinstance(ready, str):
+            ready = {"path": ready}
+        while ready:
             if child.poll() is not None:
-                ended = Path(f"{logs}.stderr").read_text()[-2000:]
-                raise RuntimeError(f"{step['background']} ended: {ended}")
+                # It ended: that is the step's result, and later requests find no server.
+                self.background.pop(step["background"])
+                if proxy is not None:
+                    proxy.shutdown()
+                stderr = Path(f"{logs}.stderr").read_text()
+                return {"exit": child.returncode, "messages": messages_of(stderr)}
             try:
-                if self.fetch("GET", step["ready"])[0] == 200:
-                    return
+                status, _ = self.fetch(port, ready.get("method", "GET"), ready["path"], timeout=5)
+                if status == ready.get("status", 200):
+                    return {}
             except OSError:
                 pass
             if time.monotonic() > deadline:
-                raise RuntimeError(f"{step['background']} was not ready")
+                return {"exit": "not ready"}
             time.sleep(0.2)
+        return {}
 
     def stop(self, server):
-        child, record, events = self.background.pop(server)
+        child, record, events, _, proxy = self.background.pop(server)
         child.send_signal(signal.SIGTERM)
         try:
             child.wait(timeout=60)
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait()
+        if proxy is not None:
+            proxy.shutdown()
         return {
             "exit": child.returncode,
             "messages": messages_of((self.directory / f"{server}.stderr").read_text()),
@@ -792,8 +1006,8 @@ fixture = "{self.root / "input.json"}"
             "requests": self.requests(record),
         }
 
-    def fetch(self, method, path, body=None, headers=None):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+    def fetch(self, port, method, path, body=None, headers=None, timeout=120):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
         data = None if body is None else json.dumps(body).encode()
         headers = dict(headers or {})
         if data is not None:
@@ -802,26 +1016,116 @@ fixture = "{self.root / "input.json"}"
         response = connection.getresponse()
         return response.status, response.read()
 
+    def expanded(self, value):
+        """`$VAR` from the run's environment in strings, and `{"$vector": n}`
+        (or `[n, dimensions]`) as the vector the Rust tests' `vector(n)` makes."""
+        if isinstance(value, dict):
+            if set(value) == {"$vector"}:
+                n, dimensions = (
+                    value["$vector"]
+                    if isinstance(value["$vector"], list)
+                    else (
+                        value["$vector"],
+                        1024,
+                    )
+                )
+                return [round(math.sin((n + 3000) * (d + 5)), 7) for d in range(dimensions)]
+            return {k: self.expanded(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.expanded(v) for v in value]
+        if isinstance(value, str):
+            return re.sub(r"\$(\w+)", lambda m: self.environment.get(m[1], m[0]), value)
+        return value
+
+    def metrics(self, port):
+        _, body = self.fetch(port, "GET", "/metrics", timeout=60)
+        values = {}
+        for line in body.decode().splitlines():
+            if line and not line.startswith("#") and "_bucket" not in line:
+                series, value = line.rsplit(" ", 1)
+                values[series] = float(value)
+        return values
+
+    def send(self, request, port):
+        """One request; `raw` sends those bytes, holds the connection for
+        `hold` seconds and drops it unanswered."""
+        timeout = request.get("timeout", 120)
+        if "raw" in request:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as connection:
+                raw = self.expanded(request["raw"]).replace("{host}", f"127.0.0.1:{port}")
+                connection.sendall(raw.replace("\n", "\r\n").encode())
+                time.sleep(request.get("hold", 0.5))
+            return None, "dropped"
+        try:
+            status, body = self.fetch(
+                port,
+                request.get("method", "GET"),
+                request["path"],
+                self.expanded(request.get("body")),
+                self.expanded(request.get("headers", {})),
+                timeout,
+            )
+        except TimeoutError:
+            return None, "timed out"
+        try:
+            return status, normalized(json.loads(body))
+        except ValueError:
+            return status, text(body.decode("utf-8", "replace"))
+
+    def server(self, request):
+        name = request.get("server") or next(iter(self.background), None)
+        if name not in self.background:
+            raise NoServer(name)
+        _, record, _, port, _ = self.background[name]
+        return record, port
+
     def http(self, request):
         """One request to the background process `server` (the only one by
-        default), with the storage requests it made meanwhile."""
-        server = request.get("server") or next(iter(self.background))
-        _, record, _ = self.background[server]
+        default), with the storage requests it made meanwhile and, with
+        `metrics = { port = 3, prefixes = [...] }`, what moved in its metrics."""
+        record, port = self.server(request)
         start = record.stat().st_size if record.exists() else 0
-        headers = {
-            k: re.sub(r"\$(\w+)", lambda m: self.environment.get(m[1], m[0]), v)
-            for k, v in request.get("headers", {}).items()
-        }
-        status, body = self.fetch(
-            request.get("method", "GET"), request["path"], request.get("body"), headers
-        )
+        watched = request.get("metrics")
+        before = self.metrics(self.ports[watched["port"] - 1]) if watched else None
+        status, answer = self.send(request, port)
         time.sleep(request.get("settle", 0))
         end = record.stat().st_size if record.exists() else 0
-        try:
-            answer = normalized(json.loads(body))
-        except ValueError:
-            answer = text(body.decode("utf-8", "replace"))
-        return {"status": status, "answer": answer, "requests": self.requests(record, start, end)}
+        result = {"status": status, "answer": answer, "requests": self.requests(record, start, end)}
+        if watched:
+            after = self.metrics(self.ports[watched["port"] - 1])
+            result["metrics"] = {
+                # A duration moves every time: only that it moved is compared.
+                series: "{t}" if "_seconds" in series else round(value - before.get(series, 0.0), 6)
+                for series, value in sorted(after.items())
+                if value != before.get(series, 0.0)
+                and series.startswith(tuple(watched["prefixes"]))
+            }
+        return result
+
+    def http_async(self, request):
+        """A request sent now and recorded by a later `collect` step."""
+        _, port = self.server(request)
+        outcome = concurrent.futures.Future()
+
+        def send():
+            status, answer = self.send(request, port)
+            outcome.set_result({"status": status, "answer": answer})
+
+        threading.Thread(target=send, daemon=True).start()
+        return outcome
+
+    def parallel(self, requests):
+        """Requests sent at once; their answers in order, and the storage
+        requests of the server meanwhile."""
+        record, port = self.server(requests[0])
+        start = record.stat().st_size if record.exists() else 0
+        with concurrent.futures.ThreadPoolExecutor(len(requests)) as pool:
+            answers = list(pool.map(lambda request: self.send(request, port), requests))
+        end = record.stat().st_size if record.exists() else 0
+        return {
+            "answers": [{"status": status, "answer": answer} for status, answer in answers],
+            "requests": self.requests(record, start, end),
+        }
 
     def gate(self, gate, child, events, step):
         """The test provider's handshake: when it says `gate-ready`, change
@@ -842,19 +1146,19 @@ fixture = "{self.root / "input.json"}"
         refuse = False
         for action in actions:
             if action in ("delete", "replace", "recreate"):
-                if self.store is None:
-                    raise RuntimeError("storage changes need local storage")
                 if "target" in change:
-                    path = self.store.find(change["target"], change.get("pick", "first"))
+                    name = self.find(change["target"], change.get("pick", "first"))
                 else:
-                    path = Path("/" + matched)
+                    name = matched
+                data = self.store.read(name)
+                if data is None:
+                    raise RuntimeError(f"{name} is gone")
                 if action in ("delete", "recreate"):
-                    data = path.read_bytes()
-                    self.store.delete(path)
+                    self.store.delete(name)
                     if action == "recreate":
-                        self.store.put(path, changed_body(data, change))
+                        self.store.put(name, changed_body(data, change))
                 else:
-                    self.store.put(path, changed_body(path.read_bytes(), change))
+                    self.store.put(name, changed_body(data, change))
             elif action == "crash":
                 os.kill(pid, signal.SIGKILL)
             elif action == "fail":
@@ -868,6 +1172,17 @@ fixture = "{self.root / "input.json"}"
                 raise RuntimeError(f"unknown action {action!r}")
         return refuse
 
+    def find(self, pattern, pick):
+        """The object whose normalized name below the storage root matches."""
+        names = sorted(
+            raw
+            for raw in self.store.list(self.prefix + "/")
+            if re.search(pattern, text(self.object_name(raw)))
+        )
+        if not names:
+            raise RuntimeError(f"no object matches {pattern!r}")
+        return names[{"first": 0, "last": -1}[pick]]
+
     # -- records
 
     def requests(self, record, start=0, end=None):
@@ -877,12 +1192,12 @@ fixture = "{self.root / "input.json"}"
         if record is None or not record.exists():
             return {}
         names = {}
-        paths = set(self.observer.paths) if self.observer else set()
+        with self.lock:
+            paths = set(self.paths)
+        paths.update(self.store.list(self.prefix + "/"))
         for raw in list(paths):
             parts = raw.split("/")
             paths.update("/".join(parts[:n]) for n in range(1, len(parts)))
-        if self.s3:
-            paths.update(self.s3.list(self.prefix + "/"))
         for raw in paths:
             names[hashlib.sha256(raw.encode()).hexdigest()] = raw
         for line in record.read_bytes()[start:end].decode().splitlines():
@@ -894,31 +1209,18 @@ fixture = "{self.root / "input.json"}"
         return dict(sorted(counts.items()))
 
     def read(self, name):
-        if self.s3:
-            return self.s3.get(f"{self.prefix}/{name}")
-        path = self.storage / name
-        return path.read_bytes() if path.exists() else None
+        return self.store.read(f"{self.prefix}/{name}")
 
     def names(self, prefix):
-        if self.s3:
-            start = len(self.prefix) + 1
-            return [key[start:] for key in self.s3.list(f"{self.prefix}/{prefix}")]
-        base = self.storage / prefix
-        if not base.exists():
-            return []
-        return [
-            self.store.relative(p)
-            for p in LocalStore(self.storage).objects()
-            if str(p).startswith(str(base))
-        ]
+        return [self.object_name(raw) for raw in self.store.list(f"{self.prefix}/{prefix}")]
 
     def snapshot(self, parts):
-        parts = parts or ["history", "objects", "rows", "status"]
+        parts = parts or ["history", "settings", "objects", "rows", "status"]
         namespace = f"namespaces/{self.namespace}"
         state = {}
         head = self.read(f"{namespace}/head.json")
         head = json.loads(head) if head else None
-        if "history" in parts:
+        if "history" in parts or "settings" in parts:
             state["head"] = None
             if head:
                 state["head"] = normalized(
@@ -939,6 +1241,9 @@ fixture = "{self.root / "input.json"}"
                     history.append("{manifest gone}")
                     break
                 body = json.loads(body)
+                if not history:
+                    # The schema and settings the served version was built with.
+                    state["settings"] = normalized(body.get("settings"))
                 files = [f["path"] for f in body.get("files", [])]
                 deletions = sum("_deletions/" in f for f in files)
                 history.append(
@@ -948,7 +1253,12 @@ fixture = "{self.root / "input.json"}"
                 )
                 previous = body.get("previous_publication_id")
                 manifest = f"{Path(manifest).parent}/{previous}.json" if previous else None
-            state["history"] = list(reversed(history))
+            if "history" in parts:
+                state["history"] = list(reversed(history))
+            else:
+                state.pop("head")
+            if "settings" not in parts:
+                state.pop("settings", None)
         if "objects" in parts:
             objects = []
             for name in sorted(self.names(namespace + "/")):
@@ -968,7 +1278,8 @@ fixture = "{self.root / "input.json"}"
         return Snapshot(self)
 
     def close(self):
-        for child, _, _ in self.background.values():
+        self.embeddings.released.set()
+        for child, *_ in self.background.values():
             child.kill()
             child.wait()
         if self.observer:
@@ -1098,6 +1409,8 @@ class Snapshot:
 def setup_steps(fixture):
     """The fixture's own steps: a namespace, the local files of `allowed` and
     `denied`, and their first publication, as `fixture_host_at` does it."""
+    if not fixture.get("sources", True):
+        return []
     steps = [
         {
             "name": "setup: namespace create",
@@ -1227,19 +1540,6 @@ def load(names):
     return scenarios
 
 
-def has_events(scenario):
-    def nested(steps):
-        return any(
-            s.get("events")
-            or s.get("storage")
-            or s.get("gate")
-            or has_events({"step": [n for e in s.get("events", []) for n in e.get("steps", [])]})
-            for s in steps
-        )
-
-    return nested(scenario.get("step", []))
-
-
 # ---------------------------------------------------------------- builds
 
 
@@ -1336,13 +1636,15 @@ def main():
     parser.add_argument("--json", type=Path, help="write every record here")
     arguments = parser.parse_args()
     scenarios = load(arguments.scenarios)
-    if arguments.storage == "s3":
-        if "FYRR_TEST_S3_ENDPOINT" not in os.environ:
-            die('run `eval "$(scripts/s3-fixture env)"` first')
-        skipped = [s["name"] for s in scenarios if has_events(s)]
-        if skipped:
-            log(f"S3 runs no scenario with events or storage steps: skipping {', '.join(skipped)}")
-        scenarios = [s for s in scenarios if not has_events(s)]
+    if arguments.storage == "s3" and "FYRR_TEST_S3_ENDPOINT" not in os.environ:
+        exports = subprocess.run(
+            [ROOT / "scripts/s3-fixture", "env"], capture_output=True, text=True
+        )
+        if exports.returncode != 0:
+            die("the RustFS fixture is not running: scripts/s3-fixture start")
+        for line in exports.stdout.splitlines():
+            name, _, value = line.removeprefix("export ").partition("=")
+            os.environ[name] = value
     if arguments.reproduce:
         plain = [sc["name"] for sc in scenarios if "origin" not in sc]
         if plain:

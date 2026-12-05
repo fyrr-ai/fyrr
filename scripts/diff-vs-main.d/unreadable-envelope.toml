@@ -75,6 +75,8 @@ storage = [{ do = "replace", target = "envelopes/env:allowed/content/", pick = "
 name = "writer maintain"
 host = "commit"
 run = ["writer", "maintain"]
+# On S3 a run outlasts its 10 s turns, and how many it takes depends on time.
+requests = "local"
 
 [[step]]
 name = "writer commit"
@@ -85,3 +87,5 @@ run = ["writer", "commit"]
 name = "writer maintain again"
 host = "commit"
 run = ["writer", "maintain"]
+# On S3 a run outlasts its 10 s turns, and how many it takes depends on time.
+requests = "local"
