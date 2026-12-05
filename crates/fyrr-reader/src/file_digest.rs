@@ -23,7 +23,8 @@ pub(crate) fn sha256(file: &mut impl Read) -> io::Result<String> {
 mod tests {
     use super::*;
 
-    /// Reads at most `step` bytes at a time and is interrupted once, after `after` bytes.
+    /// Reads at most `step` bytes at a time and is interrupted once, after `after` bytes: the
+    /// read before the interrupt stops at that byte, the ones after it take whole steps.
     struct Interrupted<'a> {
         bytes: &'a [u8],
         step: usize,
@@ -36,11 +37,12 @@ mod tests {
                 self.interrupted = true;
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let count = self
-                .step
-                .min(self.after.max(1))
-                .min(buffer.len())
-                .min(self.bytes.len());
+            let limit = if self.interrupted {
+                self.step
+            } else {
+                self.step.min(self.after)
+            };
+            let count = limit.min(buffer.len()).min(self.bytes.len());
             buffer[..count].copy_from_slice(&self.bytes[..count]);
             self.bytes = &self.bytes[count..];
             self.after = self.after.saturating_sub(count);

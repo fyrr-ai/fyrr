@@ -2454,14 +2454,18 @@ async fn a_corrupt_file_fails_every_verification() {
     std::fs::set_permissions(&blob, writable).unwrap();
     std::fs::write(&blob, &bytes).unwrap();
     std::fs::set_permissions(&blob, mode).unwrap();
+    // The first verification computes the digest, through an interrupted read.
+    mirror.data_read_interrupted.store(true, Ordering::SeqCst);
+    assert!(!mirror.verified_file(&blob).await.unwrap());
+    assert!(
+        !mirror.data_read_interrupted.load(Ordering::SeqCst),
+        "the read was interrupted"
+    );
+    assert_eq!(mirror.digests.load(Ordering::SeqCst), 1);
+    // The verdict is kept: the later ones answer it again.
     for _ in 0..3 {
         assert!(!mirror.verified_file(&blob).await.unwrap());
     }
-    mirror.data_read_interrupted.store(true, Ordering::SeqCst);
-    assert!(
-        !mirror.verified_file(&blob).await.unwrap(),
-        "an interrupt changes nothing"
-    );
     std::fs::remove_dir_all(directory).unwrap();
 }
 

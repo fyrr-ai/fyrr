@@ -1202,7 +1202,6 @@ impl MirrorStore {
 mod backend;
 mod range;
 
-#[cfg(test)]
 /// A file read whose second read is interrupted once, for tests.
 #[cfg(test)]
 struct InterruptedOnce<'a> {
