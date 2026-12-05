@@ -1,0 +1,553 @@
+# From the review of #853 (Fable): rate windows under bursts, staggered keys and
+# window expiry, through the HTTP JSON API and MCP cancellations.
+storage = ["local"]
+
+[fixture]
+documents = 8
+env = { FYRR_TEST_KEY_A = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077", FYRR_TEST_KEY_B = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000078" }
+append = """
+[[identity.api_keys]]
+name = "a"
+key = { env = "FYRR_TEST_KEY_A" }
+readers = ["grp:allow", "grp:group"]
+[[identity.api_keys]]
+name = "b"
+key = { env = "FYRR_TEST_KEY_B" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+user_requests_per_minute = 2
+group_requests_per_minute = 3
+"""
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:deny"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "t0 A query 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A query 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A query 3"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A query 4"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 1"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 2"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 3"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 4"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 5"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 6"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 7"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 8"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 9"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 10"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 11"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 12"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 13"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 14"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 15"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 16"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 17"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 18"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 19"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t0 A cancel 20"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 B query 1"
+storage = [{ do = "sleep", seconds = 30 }]
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 B query 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 B query 3"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 B query 4"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 1"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 2"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 3"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 4"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 5"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 6"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 7"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 8"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 9"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 10"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 11"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 A cancel 12"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t30 B cancel 1"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t61 A query 1"
+storage = [{ do = "sleep", seconds = 31 }]
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t61 A query 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t61 A query 3"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t61 B query 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t61 A cancel 1"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t61 A cancel 2"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 B query 1"
+storage = [{ do = "sleep", seconds = 30 }]
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 B query 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 B query 3"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_B" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A query 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 1"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 2"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 3"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 4"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 5"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 6"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 7"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 8"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 9"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 10"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 11"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 12"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 13"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 14"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 15"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 16"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 17"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 18"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 19"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 20"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 21"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 22"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 23"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 24"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 25"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 26"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 27"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 28"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 29"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 30"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "t91 A cancel 31"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_KEY_A", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = "r1", reason = "probe" } } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
