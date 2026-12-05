@@ -303,8 +303,20 @@ async fn maps_come_with_the_first_dense_search(
     assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
     assert!(rows.maps.is_none() && !first.maps_enabled);
 
-    // A walk dropped after its first partition leaves no maps and the rows of
-    // the binding.
+    // The stdio subject's walk at open read the generation's partition table,
+    // and every later grant counts its maps from it without a read. These two
+    // workers get a generation cell nobody has walked, so that this grant
+    // reads one.
+    let table_of = |roots: &Arc<tokio::sync::OnceCell<VectorRoots>>| {
+        roots.get().unwrap().table.get().cloned().flatten().unwrap()
+    };
+    let walked = table_of(&reader.vector_roots);
+    let fresh = Arc::<tokio::sync::OnceCell<VectorRoots>>::default();
+    first.vector_roots = fresh.clone();
+    second.vector_roots = fresh.clone();
+
+    // A walk dropped after its first partition leaves no maps, no table and
+    // the rows of the binding.
     let walk = &reader.test_hooks.partition_walk;
     walk.enabled.store(true, Ordering::SeqCst);
     tokio::select! {
@@ -313,6 +325,7 @@ async fn maps_come_with_the_first_dense_search(
     }
     assert!(Arc::ptr_eq(&rows, &first.admission) && !first.maps_enabled);
     assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
+    assert!(fresh.get().unwrap().table.get().is_none());
 
     // The next dense search walks, and shares what it found with a worker that
     // was bound before it.
@@ -338,13 +351,8 @@ async fn maps_come_with_the_first_dense_search(
     assert!(rows.maps.is_none(), "a bound admission never changes");
     second.search(&dense).await.unwrap();
     assert!(second.maps_enabled && Arc::ptr_eq(&first.admission, &second.admission));
-    // The walk read the generation's partition table; every later grant counts
-    // its maps from it and reads no partition again.
-    let table = || {
-        let roots = reader.vector_roots.get().unwrap();
-        roots.table.get().cloned().flatten().unwrap()
-    };
-    let read = table();
+    // The walk read the partition table, which the other worker counted from.
+    assert!(!Arc::ptr_eq(&table_of(&fresh), &walked));
     assert_eq!(
         cached(cache, subject).memory_bound(),
         rows.memory_bound()
@@ -382,7 +390,10 @@ async fn maps_come_with_the_first_dense_search(
         let answer = worker.search(lane).await.unwrap();
         assert!(worker.maps_enabled);
         assert_eq!(answer.metadata.telemetry.dense_candidates_fetched, routed);
-        assert!(Arc::ptr_eq(&table(), &read), "one table for every grant");
+        assert!(
+            Arc::ptr_eq(&table_of(&worker.vector_roots), &walked),
+            "one table for every grant"
+        );
         let found = |hits: &[fyrr_core::mcp::SearchHit]| -> Vec<(String, f64)> {
             hits.iter()
                 .map(|hit| (hit.root_id.clone(), hit.score))

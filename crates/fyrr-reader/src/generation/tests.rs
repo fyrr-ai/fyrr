@@ -144,10 +144,15 @@ fn settling_returns_the_claim_beyond_the_roots() {
     let (warm, scratch) = PreparationReservation::warm_estimate(&config, &manifest, rows);
     assert_eq!(reservation.bytes(), pages(warm) * PAGE_BYTES);
     let cold = PreparationReservation::cold_bytes(&config, &manifest, rows);
+    // The partition table, read after the settlement, is charged before it:
+    // 4 bytes a physical row, settled with the roots.
+    let table = PreparationReservation::partition_table_bytes(rows);
+    assert_eq!(table, 4 * rows);
+    assert_eq!(warm, cold + 32 * 1024 * 1024 + scratch + table);
     let roots = 1024 * 1024;
-    assert!(reservation.settle(roots).unwrap());
+    assert!(reservation.settle(roots + table).unwrap());
     assert!(reservation.warm() && !reservation.unsettled());
-    let kept = pages(cold + roots + scratch);
+    let kept = pages(cold + roots + table + scratch);
     assert!(kept < pages(warm));
     assert_eq!(reservation.bytes(), kept * PAGE_BYTES);
     assert_eq!(pool.available_permits() as u64, total as u64 - kept);
