@@ -40,7 +40,11 @@ scripts/diff-vs-main --prune-cache            # prune it, then exit
 ```
 
 A run ends by pruning the cache to the newest `DIFF_VS_MAIN_BIN_CACHE_KEEP` (6)
-entries; an entry that a running scenario uses stays, whatever its age. The
+entries; an entry that a running scenario uses stays, whatever its age. An entry
+leaves whole too: it is renamed to `.<sha>.gone.*` first, so a pruner killed
+midway leaves no part of it under its SHA, and the next prune deletes the rest.
+`--no-build` fails on a revision the cache does not have. The cache must be
+outside `target/diff-vs-main`, whose cleanup would delete it. The
 working tree is never cached; it is built in its own `target/` as before.
 
 ## What it compares, per step

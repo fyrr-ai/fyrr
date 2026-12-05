@@ -55,6 +55,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -1649,14 +1650,19 @@ class BinCache:
     entries nobody holds, keeping the `DIFF_VS_MAIN_BIN_CACHE_KEEP` (6) newest."""
 
     def __init__(self, root):
-        self.root = Path(root)
+        self.root = Path(root).expanduser().resolve()
+        if self.root.is_relative_to(WORK.resolve()):
+            # A run's own cleanup of target/diff-vs-main would delete it, locks included.
+            die(f"DIFF_VS_MAIN_BIN_CACHE must be outside {WORK}")
         self.root.mkdir(parents=True, exist_ok=True)
         self.keep = int(os.environ.get("DIFF_VS_MAIN_BIN_CACHE_KEEP", "6"))
         self.held = []
         self.entries = {}
 
     def binaries(self, sha, build):
-        """The entry of `sha`, built by `build()` if no entry has it."""
+        """The entry of `sha`, built by `build()` if no entry has it. A reader
+        sees a complete entry under the SHA or none: entries are moved into
+        place whole and out of it whole."""
         if sha in self.entries:
             return self.entries[sha]
         entry = self.root / sha
@@ -1672,6 +1678,9 @@ class BinCache:
             fcntl.flock(lock, fcntl.LOCK_UN)
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not all(path.exists() for path in variants.values()):
+                if entry.exists():
+                    # Only a writer that died mid-way, before entries moved whole, leaves this.
+                    self.discard(entry)
                 log(f"{sha[:10]}: not in the shared cache {self.root}; building it")
                 self.store(entry, build())
             # Linux converts a lock by releasing it first: look again, shared.
@@ -1682,9 +1691,8 @@ class BinCache:
         return variants
 
     def store(self, entry, built):
-        staged = self.root / f".{entry.name}.{os.getpid()}"
-        shutil.rmtree(staged, ignore_errors=True)
-        staged.mkdir()
+        # A name of its own: a staged directory of a writer that died stays until a prune.
+        staged = Path(tempfile.mkdtemp(prefix=f".{entry.name}.staged.", dir=self.root))
         for variant, source in built.items():
             target = staged / variant
             try:
@@ -1715,9 +1723,33 @@ class BinCache:
                     except BlockingIOError:
                         log(f"{entry.name[:10]}: in use, kept in the shared cache")
                         continue
-                    entry.chmod(0o755)
-                    shutil.rmtree(entry)
+                    self.discard(entry)
                     log(f"{entry.name[:10]}: pruned from the shared cache")
+            # What writers and pruners that died left: staged and discarded directories.
+            for leftover in self.root.glob(".*.*"):
+                if leftover.is_dir() and ".gone." in leftover.name:
+                    # Out of place already: nobody reads it.
+                    self.remove(leftover)
+                elif leftover.is_dir():
+                    sha = leftover.name[1:].split(".", 1)[0]
+                    with open(self.root / f"{sha}.lock", "a+") as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            continue
+                        self.remove(leftover)
+
+    def discard(self, entry):
+        """Out of place whole, then deleted: a reader never sees part of it."""
+        gone = self.root / f".{entry.name}.gone.{secrets.token_hex(8)}"
+        os.rename(entry, gone)
+        self.remove(gone)
+
+    @staticmethod
+    def remove(directory):
+        for path, _, _ in os.walk(directory):
+            os.chmod(path, 0o755)
+        shutil.rmtree(directory)
 
 
 def describe(directory):
@@ -1814,9 +1846,18 @@ def main():
             label = describe(directory)
             if rev is not None and cache is not None:
                 sha = git("rev-parse", "HEAD", cwd=directory)
-                bins = cache.binaries(
-                    sha, lambda directory=directory, label=label: build(directory, label, False)
-                )
+                if arguments.no_build:
+                    bins = cache.binaries(
+                        sha,
+                        lambda sha=sha: die(
+                            f"{sha[:10]} is not in the shared cache; run without --no-build"
+                        ),
+                    )
+                else:
+                    bins = cache.binaries(
+                        sha,
+                        lambda directory=directory, label=label: build(directory, label, False),
+                    )
             else:
                 kept = "worktree" if rev is None else label
                 used.add(kept)
