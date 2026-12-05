@@ -2258,7 +2258,8 @@ async fn identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_
                 .unwrap()
         }
     });
-    // Requests that arrive meanwhile wait for their turn and share a commit.
+    // A request that arrives meanwhile prepares beside it, within the bytes of
+    // the largest body, and may share its commit.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let small = writer
         .client
@@ -2651,6 +2652,321 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
         assert!(objects(&config, prefix).is_empty(), "{prefix}");
     }
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Waits until the provider holds `count` embedding calls.
+/// Waits until the provider, which holds its calls, was asked for `text`:
+/// another call, such as a check of the model, does not count.
+async fn held(root: &FixtureRoot, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let asked = || {
+        root.embedding
+            .state
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| {
+                request["input"]
+                    .as_array()
+                    .is_some_and(|inputs| inputs.iter().any(|input| input == text))
+            })
+    };
+    while root.embedding.held() == 0 || !asked() {
+        assert!(Instant::now() < deadline, "no embedding of {text} is held");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A write that brings its vectors is prepared and published while a larger
+/// one waits for the provider to embed its texts.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_stages_a_small_write_while_a_large_one_waits_on_its_provider_on_storage()
+ {
+    let (_config, root, writer) = started("open = true").await;
+    embed(&root, &["embedded text"]);
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &row("first")).await,
+        one
+    );
+    root.embedding.hold();
+    let embedded = json!({"upserts": [{"id": "embedded", "text": "embedded text"}]});
+    let (large, small) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &embedded), async {
+        held(&root, "embedded text").await;
+        // Well within the provider's timeout of 30 s, which would fail the
+        // large write.
+        let small = tokio::time::timeout(
+            Duration::from_secs(15),
+            writer.post(WRITE_KEY, "dense-fixture", &row("small")),
+        )
+        .await;
+        root.embedding.release();
+        small.expect("the small write waited for the large one")
+    });
+    assert_eq!(small, one);
+    assert_eq!(large, one);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Two requests that add attributes meanwhile both succeed: the second is
+/// checked against the schema the first published, as if they came one after
+/// the other. While another process holds the lease, the first waits to add
+/// its attribute after its rows were checked.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_concurrent_requests_inferring_attributes_both_succeed_on_storage() {
+    let (config, root, writer) = started("open = true").await;
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let row = |id: &str, extra: (&str, Value)| {
+        let mut row = json!({"id": id, "text": id, "vector": vector(0, 1024)});
+        row[extra.0] = extra.1;
+        json!({"upserts": [row]})
+    };
+    let first = json!({"upserts": [{"id": "first", "text": "first", "vector": vector(0, 1024)}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await, one);
+    let (x, y) = (row("x", ("x", json!(1))), row("y", ("y", json!("v"))));
+    // Both are checked while the lease is held, unless the second waits for
+    // the first; the lease is released well within the 5 s they wait for it.
+    let lease = held_lease(&config).await;
+    let (x, y, ()) = tokio::join!(
+        writer.post(WRITE_KEY, "dense-fixture", &x),
+        async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            writer.post(WRITE_KEY, "dense-fixture", &y).await
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            lease.release().await.unwrap();
+        },
+    );
+    assert_eq!((x, y), (one.clone(), one));
+    assert_eq!(
+        stored(&config, "root_id = 'x' AND x = 1").await.num_rows(),
+        1
+    );
+    assert_eq!(
+        stored(&config, "root_id = 'y' AND y = 'v'")
+            .await
+            .num_rows(),
+        1
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A request that arrives while an earlier one on the same documents waits for
+/// its embeddings is published after it: its upsert wins and its delete holds,
+/// as when they were prepared one after the other.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_a_later_request_on_the_same_documents_is_published_after_an_earlier_one_on_storage()
+ {
+    let (config, root, writer) = started("open = true").await;
+    embed(&root, &["embedded text"]);
+    let row =
+        |id: &str, tag: &str| json!({"id": id, "text": id, "vector": vector(0, 1024), "tag": tag});
+    // A namespace infers attributes once it has a publication.
+    let first = json!({"upserts": [{"id": "first", "text": "first", "vector": vector(0, 1024)}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+    let seed = json!({"upserts": [row("same", "seed"), row("gone", "seed")]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &seed).await.0, 200);
+    root.embedding.hold();
+    let earlier = json!({"upserts": [
+        {"id": "same", "text": "embedded text", "tag": "earlier"},
+        {"id": "gone", "text": "embedded text", "tag": "earlier"},
+    ]});
+    let later = json!({"upserts": [row("same", "later")], "deletes": ["gone"]});
+    let (earlier, later) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &earlier), async {
+        held(&root, "embedded text").await;
+        let post = writer.post(WRITE_KEY, "dense-fixture", &later);
+        tokio::pin!(post);
+        // Long enough for the later one to be published first if it could be.
+        let early = tokio::time::timeout(Duration::from_secs(3), post.as_mut()).await;
+        root.embedding.release();
+        match early {
+            Ok(answer) => answer,
+            Err(_) => post.await,
+        }
+    });
+    assert_eq!(earlier, (200, json!({"upserted": 2, "deleted": 0})));
+    assert_eq!(later, (200, json!({"upserted": 1, "deleted": 1})));
+    assert_eq!(stored(&config, "root_id = 'gone'").await.num_rows(), 0);
+    assert_eq!(
+        stored(&config, "root_id = 'same' AND tag = 'later'")
+            .await
+            .num_rows(),
+        1
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A request sent while an earlier one that changes the schema is still
+/// sending its body reads the namespace after that one: it is checked against
+/// the attribute the earlier one adds, as under the one slot.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_a_later_request_is_checked_against_the_schema_an_earlier_one_adds_on_storage()
+ {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_config, root, writer) = started("open = true").await;
+    let first = json!({"upserts": [{"id": "first", "text": "first", "vector": vector(0, 1024)}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+    // The earlier request adds `r` and sends its body slowly.
+    let earlier = json!({"settings": {"attributes": {"r": "int"}}}).to_string();
+    let host = writer.base.strip_prefix("http://").unwrap().to_owned();
+    let mut stream = tokio::net::TcpStream::connect(&host).await.unwrap();
+    let head = format!(
+        "POST /v1/namespaces/dense-fixture/documents HTTP/1.1\r\nHost: {host}\r\n\
+         Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        secret(WRITE_KEY),
+        earlier.len()
+    );
+    let (start, rest) = earlier.split_at(10);
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(start.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The later one names `r` in its settings and in its row.
+    let later = json!({"settings": {"attributes": {"r": "int"}},
+        "upserts": [{"id": "x", "text": "x", "vector": vector(0, 1024), "r": 1}]});
+    let (later, ()) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &later), async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        stream.write_all(rest.as_bytes()).await.unwrap();
+    });
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(later, (200, json!({"upserted": 1, "deleted": 0})));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A filter write is published after an earlier request that may write what
+/// it matches, as it would be after the one slot: the document an earlier,
+/// slower upsert writes is deleted by a later `delete_where`.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_a_later_filter_write_is_published_after_an_earlier_upsert_on_storage() {
+    let (config, root, writer) = started("open = true").await;
+    embed(&root, &["embedded text"]);
+    let create = json!({"settings": {"attributes": {"team": "string"}},
+        "upserts": [{"id": "d1", "text": "d1", "vector": vector(0, 1024), "team": "t1"}]});
+    assert_eq!(
+        writer.post(ADMIN_KEY, "dense-fixture", &create).await.0,
+        200
+    );
+    root.embedding.hold();
+    let earlier = json!({"upserts": [{"id": "d2", "text": "embedded text", "team": "t1"}]});
+    let later = json!({"delete_where": {"field": "team", "op": "eq", "value": "t1"}});
+    let (earlier, later) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &earlier), async {
+        held(&root, "embedded text").await;
+        let post = writer.post(ADMIN_KEY, "dense-fixture", &later);
+        tokio::pin!(post);
+        // Long enough for the later one to be published first if it could be.
+        let early = tokio::time::timeout(Duration::from_secs(3), post.as_mut()).await;
+        root.embedding.release();
+        match early {
+            Ok(answer) => answer,
+            Err(_) => post.await,
+        }
+    });
+    assert_eq!(earlier, (200, json!({"upserted": 1, "deleted": 0})));
+    assert_eq!(later.0, 200, "{later:?}");
+    assert_eq!(stored(&config, "team = 't1'").await.num_rows(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The bodies in preparation together stay within the largest body: one that
+/// does not fit beside a body whose rows are still being embedded waits for
+/// it, and one that fits does not.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_bodies_in_preparation_stay_within_the_largest_body_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    // A body of at most 256 KiB.
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text
+        .replace("threads=2", "threads=2\ndocument_max_bytes='64KiB'")
+        .replace(
+            "coalescing_timer='10m'",
+            "coalescing_timer='10m'\ngroup_max_bytes='256KiB'",
+        );
+    std::fs::write(&config, text).unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    embed(&root, &["embedded text"]);
+    let row = |id: &str| json!({"id": id, "text": id, "vector": vector(0, 1024)});
+    let first = json!({"upserts": [row("first")]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+    // Bodies whose length is mostly blanks: their rows are small. A row with
+    // its vector takes about 20 KiB.
+    let padded = |body: Value, kib: usize| {
+        let body = body.to_string();
+        format!("{}{}}}", &body[..body.len() - 1], " ".repeat(kib << 10))
+    };
+    let send = |body: String| {
+        writer
+            .documents("dense-fixture")
+            .bearer_auth(secret(WRITE_KEY))
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+    };
+    root.embedding.hold();
+    let large = padded(
+        json!({"upserts": [{"id": "large", "text": "embedded text"}]}),
+        200,
+    );
+    // 201 + 40 units fit in 256, 201 + 120 do not.
+    let fits = padded(json!({"upserts": [row("fits")]}), 20);
+    let waits = padded(json!({"upserts": [row("waits")]}), 100);
+    let (large, (fits, waits)) = tokio::join!(send(large), async {
+        held(&root, "embedded text").await;
+        let fits = tokio::time::timeout(Duration::from_secs(10), send(fits))
+            .await
+            .expect("a body that fits was held back")
+            .unwrap();
+        let post = send(waits);
+        tokio::pin!(post);
+        let early = tokio::time::timeout(Duration::from_secs(3), post.as_mut()).await;
+        if let Ok(answer) = early {
+            let answer = answer.unwrap();
+            panic!(
+                "a body over the bound was not held back: {} {}",
+                answer.status(),
+                answer.text().await.unwrap()
+            );
+        }
+        root.embedding.release();
+        (fits, post.await.unwrap())
+    });
+    for answer in [large.unwrap(), fits, waits] {
+        assert_eq!(answer.status(), 200);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Two requests that create one namespace with the same settings at once both
+/// succeed: the second finds the namespace the first created. It does not tell
+/// whether they were prepared one after the other.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_two_requests_creating_one_namespace_at_once_both_succeed_on_storage() {
+    let (_config, root, writer) = started("open = true").await;
+    let create = |id: &str| {
+        json!({"settings": {"attributes": {"price": "float"}},
+            "upserts": [{"id": id, "text": id, "price": 1.5, "vector": vector(0, 1024)}]})
+    };
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let (a, b) = (create("a"), create("b"));
+    let (a, b) = tokio::join!(
+        writer.post(WRITE_KEY, "dense-created", &a),
+        writer.post(WRITE_KEY, "dense-created", &b),
+    );
+    assert_eq!((a, b), (one.clone(), one));
     std::fs::remove_dir_all(root).unwrap();
 }
 
