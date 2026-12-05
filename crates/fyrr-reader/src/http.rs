@@ -62,7 +62,7 @@ struct HttpState {
     permits: Arc<Semaphore>,
     controls: Arc<Semaphore>,
     control_limits: Arc<Mutex<ControlLimits>>,
-    limits: Arc<Mutex<BTreeMap<String, (Instant, u32)>>>,
+    limits: Arc<Mutex<Windows<String, u32>>>,
     refresh: Arc<Mutex<Option<Instant>>>,
 }
 impl HttpState {
@@ -463,14 +463,14 @@ impl Drop for Prewarming {
 
 // Verified fingerprints let exhausted subjects be refused before signature work.
 struct ControlLimits {
-    subjects: BTreeMap<String, (Instant, u32)>,
-    tokens: BTreeMap<[u8; 32], (Instant, String)>,
+    subjects: Windows<String, u32>,
+    tokens: Windows<[u8; 32], String>,
     attempts: (Instant, u32),
 }
 impl ControlLimits {
     fn before_auth(&mut self, token: [u8; 32]) -> bool {
-        self.subjects.retain(|_, (t, _)| t.elapsed() < RATE_WINDOW);
-        self.tokens.retain(|_, (t, _)| t.elapsed() < RATE_WINDOW);
+        self.subjects.expire(Instant::now());
+        self.tokens.expire(Instant::now());
         if self.tokens.get(&token).is_some_and(|(_, subject)| {
             self.subjects
                 .get(subject)
@@ -493,12 +493,11 @@ impl ControlLimits {
         }
         if self.tokens.len() < MAX_CONTROL_KEYS {
             self.tokens
-                .insert(token, (Instant::now(), subject.to_owned()));
+                .insert(token, Instant::now(), subject.to_owned());
         }
         let (_, count) = self
             .subjects
-            .entry(subject.to_owned())
-            .or_insert((Instant::now(), 0));
+            .or_insert(subject.to_owned(), Instant::now(), 0);
         if *count >= MAX_CONTROL_REQUESTS_PER_MINUTE {
             return false;
         }
@@ -989,7 +988,7 @@ async fn authenticate_mcp(
     subject.identity = Some(identity);
     subject.read_storage = opened || read;
     let mut limits = timeout_at(deadline, state.limits.lock()).await?;
-    limits.retain(|_, (t, _)| t.elapsed() < RATE_WINDOW);
+    limits.expire(Instant::now());
     let mut keys = vec![(format!("user:{principal}"), h.user_requests_per_minute)];
     keys.extend(
         groups
@@ -1012,7 +1011,7 @@ async fn authenticate_mcp(
         return Err(error(StatusCode::TOO_MANY_REQUESTS, RateLimited));
     }
     for (key, _) in keys {
-        let count = limits.entry(key).or_insert((Instant::now(), 0));
+        let count = limits.or_insert(key, Instant::now(), 0);
         count.1 += 1;
     }
     drop(limits);
@@ -1023,12 +1022,12 @@ async fn authenticate_mcp(
 /// an OIDC subject, against the per-user limit.
 async fn spend(state: &HttpState, id: &str) -> Result<(), ReaderError> {
     let mut limits = state.limits.lock().await;
-    limits.retain(|_, (t, _)| t.elapsed() < RATE_WINDOW);
+    limits.expire(Instant::now());
     let key = format!("subject:{id}");
     if !limits.contains_key(&key) && limits.len() >= MAX_TRACKED_RATE_KEYS {
         return Err(AuthorizationUnavailable);
     }
-    let count = limits.entry(key).or_insert((Instant::now(), 0));
+    let count = limits.or_insert(key, Instant::now(), 0);
     if count.1 >= state.http().user_requests_per_minute {
         return Err(RateLimited);
     }
@@ -1395,11 +1394,11 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
         permits: Arc::new(Semaphore::new(MAX_REQUESTS_IN_FLIGHT)),
         controls: Arc::new(Semaphore::new(MAX_CONTROLS_IN_FLIGHT)),
         control_limits: Arc::new(Mutex::new(ControlLimits {
-            subjects: BTreeMap::new(),
-            tokens: BTreeMap::new(),
+            subjects: Windows::default(),
+            tokens: Windows::default(),
             attempts: (Instant::now(), 0),
         })),
-        limits: Arc::new(Mutex::new(BTreeMap::new())),
+        limits: Arc::new(Mutex::new(Windows::default())),
         refresh: Arc::new(Mutex::new(None)),
     });
 
@@ -1531,6 +1530,10 @@ mod scheduler_tests;
 #[cfg(test)]
 #[path = "http/place_tests.rs"]
 mod place_tests;
+
+#[path = "http/windows.rs"]
+mod windows;
+use windows::Windows;
 
 #[path = "http/admission.rs"]
 mod admission;

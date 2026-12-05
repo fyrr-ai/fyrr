@@ -55,11 +55,11 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
         permits: Arc::new(Semaphore::new(MAX_REQUESTS_IN_FLIGHT)),
         controls: Arc::new(Semaphore::new(MAX_CONTROLS_IN_FLIGHT)),
         control_limits: Arc::new(Mutex::new(ControlLimits {
-            subjects: BTreeMap::new(),
-            tokens: BTreeMap::new(),
+            subjects: Windows::default(),
+            tokens: Windows::default(),
             attempts: (Instant::now(), 0),
         })),
-        limits: Arc::new(Mutex::new(BTreeMap::new())),
+        limits: Arc::new(Mutex::new(Windows::default())),
         refresh: Arc::new(Mutex::new(None)),
     });
     let router = Router::new()
