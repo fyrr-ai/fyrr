@@ -66,6 +66,14 @@ pub(crate) fn group_rows() -> Option<u64> {
     *ROWS.get_or_init(|| setting("group-rows").map(|rows| rows.parse().expect("a row count")))
 }
 
+/// The listed bytes of envelope bodies a writer keeps for a commit
+/// (`# fyrr-test-envelope-bytes = `), for suites that pass the bound with a few.
+pub(crate) fn envelope_bytes() -> Option<u64> {
+    static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *BYTES
+        .get_or_init(|| setting("envelope-bytes").map(|bytes| bytes.parse().expect("a byte count")))
+}
+
 /// How long a lease lives (`# fyrr-test-lease-ttl = `), for suites that wait one out.
 pub(crate) fn lease_ttl() -> Option<std::time::Duration> {
     static TTL: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();

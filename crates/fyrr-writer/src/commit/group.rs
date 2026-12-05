@@ -777,6 +777,7 @@ pub(crate) async fn idle(
     config: &Config,
     head: &ServingHead,
     policy: &PolicyArtifact,
+    read: &mut crate::commit::Read,
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     // No lease, and no envelope to write an object of.
@@ -791,7 +792,7 @@ pub(crate) async fn idle(
             head,
             policy,
             crate::membership::inputs(&identity)?,
-            &pending_of(config, head, Some(policy), None).await?,
+            &pending_of(config, head, Some(policy), read, false).await?,
         )
         .await?
         || configured_policy(config, policy)?.is_some()

@@ -52,23 +52,94 @@ pub(crate) use namespace::{ensure_writable, publish_policy, rewritable_policy};
 pub(crate) use publication::{previous_manifest, publish, rewritable_manifest};
 
 pub async fn pending(config: &Config, head: &ServingHead) -> Result<Vec<PreparedEnvelope>> {
-    pending_of(config, head, None, None).await
+    pending_of(config, head, None, &mut Read::default(), false).await
 }
 
-/// The envelopes the authorization drain of one `writer maintain` need not
-/// read again, by path, with the metadata the listing showed: taken ones
-/// and those of a kind it does not take.
-pub(crate) type Drained = BTreeMap<Path, object_store::ObjectMeta>;
+/// What one `commit_until_stopped`, or one turn of `writer maintain`, read of the
+/// envelope log: each envelope by path, with the listing entry it was read under.
+/// While a listing shows its object with the same entry (location, size, time and tag),
+/// one that is taken is not read again, nor, by the authorization drain, one of another
+/// kind; the body of any other is held, up to `READ_BYTES_MAX` of listed bytes, and not
+/// read again either. One that does not parse is read again.
+#[derive(Default)]
+pub(crate) struct Read {
+    envelopes: BTreeMap<Path, (object_store::ObjectMeta, Kept)>,
+    /// The listed bytes of the bodies held.
+    bytes: u64,
+}
 
-/// [`pending`], with the policy of `head` when the caller has read it; with
-/// `drained`, an object the listing shows as `drained` holds it is not read, and
-/// what it reads that is taken or not of an authorization kind goes into
-/// `drained`. That read is partial and leaves the pending gauge as it is.
+/// What [`Read`] keeps of an envelope.
+enum Kept {
+    Body(Box<PreparedEnvelope>),
+    /// Its body is not held: whether it is taken, and of an authorization kind.
+    Passed {
+        taken: bool,
+        authorization: bool,
+    },
+}
+
+/// Listed bytes of the bodies one [`Read`] holds; of an envelope past it, only what
+/// tells whether a drain needs it.
+const READ_BYTES_MAX: u64 = 64 * 1024 * 1024;
+
+impl Read {
+    /// What was read under `object`, the same listing entry.
+    fn get(&self, object: &object_store::ObjectMeta) -> Option<&Kept> {
+        (self.envelopes.get(&object.location))
+            .filter(|(read, _)| read == object)
+            .map(|(_, held)| held)
+    }
+
+    /// Whether the envelope listed as `object` need not be read: it was, and it is taken,
+    /// or the drain takes only `authorization` envelopes and it is none, or its body is held.
+    fn has(&self, object: &object_store::ObjectMeta, authorization_only: bool) -> bool {
+        match self.get(object) {
+            Some(Kept::Body(_)) => true,
+            Some(Kept::Passed {
+                taken,
+                authorization,
+            }) => *taken || (authorization_only && !authorization),
+            None => false,
+        }
+    }
+
+    /// Keeps what was read under `object`: its body, unless the drain does not need it
+    /// (`passed`) or it is past the bound.
+    fn hold(
+        &mut self,
+        object: &object_store::ObjectMeta,
+        envelope: &PreparedEnvelope,
+        taken: bool,
+        passed: bool,
+    ) {
+        let replaced = match self.envelopes.remove(&object.location) {
+            Some((read, Kept::Body(_))) => read.size,
+            _ => 0,
+        };
+        self.bytes -= replaced;
+        let bytes = self.bytes.saturating_add(object.size);
+        let held = if passed || bytes > fyrr_reader::storage::envelope_bytes_held(READ_BYTES_MAX) {
+            Kept::Passed {
+                taken,
+                authorization: envelope.kind.is_authorization(),
+            }
+        } else {
+            self.bytes = bytes;
+            Kept::Body(Box::new(envelope.clone()))
+        };
+        (self.envelopes).insert(object.location.clone(), (object.clone(), held));
+    }
+}
+
+/// [`pending`], with the policy of `head` when the caller has read it, reading only
+/// what `read` does not tell of the listing; with `authorization`, only the
+/// authorization envelopes, a partial read that leaves the pending gauge as it is.
 async fn pending_of(
     config: &Config,
     head: &ServingHead,
     policy: Option<&PolicyArtifact>,
-    mut drained: Option<&mut Drained>,
+    read: &mut Read,
+    authorization: bool,
 ) -> Result<Vec<PreparedEnvelope>> {
     let (store, root) = namespace_store(config)?;
     let known = taken(config, head).await?;
@@ -78,34 +149,52 @@ async fn pending_of(
         .await?;
     let listed: BTreeMap<_, _> = listed
         .into_iter()
-        .filter(|object| {
-            !envelope_id_of(&object.location).is_some_and(|id| known.contains(id))
-                && drained
-                    .as_ref()
-                    .is_none_or(|drained| drained.get(&object.location) != Some(object))
-        })
+        .filter(|object| !envelope_id_of(&object.location).is_some_and(|id| known.contains(id)))
         .map(|object| (object.location.clone(), object))
         .collect();
-    let objects: Vec<_> = listed.values().cloned().collect();
-    let (read, unreadable) = read_envelopes(config, &objects).await?;
+    let unread: Vec<_> = (listed.values())
+        .filter(|object| !read.has(object, authorization))
+        .cloned()
+        .collect();
+    let (fresh, unreadable) = read_envelopes(config, &unread).await?;
+    let mut fresh: BTreeMap<_, _> = fresh.into_iter().collect();
     let mut result = Vec::new();
-    for (path, envelope) in read {
-        if envelope.namespace != config.namespace.name {
-            return Err(WriterError::EnvelopeNamespaceInvalid);
-        }
-        // One stored under another name is taken by the ID it holds.
-        let waits = !known.contains(&envelope.envelope_id);
-        match drained.as_deref_mut() {
-            Some(drained) if !waits || !envelope.kind.is_authorization() => {
-                drained.insert(path.clone(), listed[&path].clone());
+    for (path, object) in &listed {
+        let envelope = match fresh.remove(path) {
+            Some(envelope) => {
+                if envelope.namespace != config.namespace.name {
+                    return Err(WriterError::EnvelopeNamespaceInvalid);
+                }
+                // One stored under another name is taken by the ID it holds.
+                let taken = known.contains(&envelope.envelope_id);
+                let passed = taken || (authorization && !envelope.kind.is_authorization());
+                read.hold(object, &envelope, taken, passed);
+                if passed {
+                    continue;
+                }
+                envelope
             }
-            _ if waits => result.push(envelope),
-            _ => {}
-        }
+            None => match read.get(object) {
+                Some(Kept::Body(envelope)) => {
+                    if envelope.namespace != config.namespace.name {
+                        return Err(WriterError::EnvelopeNamespaceInvalid);
+                    }
+                    if known.contains(&envelope.envelope_id)
+                        || (authorization && !envelope.kind.is_authorization())
+                    {
+                        continue;
+                    }
+                    (**envelope).clone()
+                }
+                // Passed over, or it does not parse.
+                _ => continue,
+            },
+        };
+        result.push(envelope);
     }
     let mut result = confirmed(config, head, policy, result, &unreadable, &known).await?;
     result.sort_by(|a, b| (&a.source_id, a.sequence).cmp(&(&b.source_id, b.sequence)));
-    if drained.is_none() {
+    if !authorization {
         crate::telemetry::pending_envelopes(&config.namespace.name, result.len());
     }
     Ok(result)
@@ -1027,7 +1116,9 @@ pub async fn commit_until_stopped(
     if config.namespace.settings.write_api.is_some() && !config.sources.is_empty() {
         return Err(WriterError::ApiNamespaceHasSources);
     }
-    if group::idle(config, &head, &policy).await? {
+    // What the idle check reads of the log, the drain need not read again.
+    let mut read = Read::default();
+    if group::idle(config, &head, &policy, &mut read).await? {
         let (receipt, maintenance) = served_receipt(config, &head).await?;
         let tick = Tick {
             published: false,
@@ -1036,7 +1127,15 @@ pub async fn commit_until_stopped(
         return Ok((receipt, tick));
     }
     let (receipt, maintenance) = crate::lease::LeaseGuard::with(config, |lease| async move {
-        drain(config, stage_timings, &lease, stop, (head.policy, policy)).await
+        drain(
+            config,
+            stage_timings,
+            &lease,
+            stop,
+            (head.policy, policy),
+            &mut read,
+        )
+        .await
     })
     .await?;
     let tick = Tick {
@@ -1091,11 +1190,12 @@ async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitRe
 pub(crate) async fn drain_authorization(
     config: &Config,
     lease: &LeaseGuard,
-    drained: &mut Drained,
+    read: &mut Read,
 ) -> Result<usize> {
     let mut groups = 0;
     loop {
-        let remaining: Vec<_> = pending_of(config, &lease.head().await?, None, Some(&mut *drained))
+        // As before: the links a walk read by ID may be of any kind.
+        let remaining: Vec<_> = pending_of(config, &lease.head().await?, None, read, true)
             .await?
             .into_iter()
             .filter(|e| e.kind.is_authorization())
@@ -1130,11 +1230,9 @@ async fn drain(
     lease: &LeaseGuard,
     stop: Option<&std::sync::atomic::AtomicBool>,
     (pointer, policy): (GenerationPointer, PolicyArtifact),
+    read: &mut Read,
 ) -> Result<(CommitReceipt, Due)> {
-    let waiting = async |head: ServingHead| {
-        let policy = (head.policy == pointer).then_some(&policy);
-        pending_of(config, &head, policy, None).await
-    };
+    let known = |head: &ServingHead| (head.policy == pointer).then_some(&policy);
     let mut next = None;
     loop {
         let current = crate::envelopes::discard_purged(config, lease).await?;
@@ -1145,7 +1243,7 @@ async fn drain(
         } else {
             let envelopes = match next.take() {
                 Some(envelopes) => envelopes,
-                None => waiting(head.clone()).await?,
+                None => pending_of(config, &head, known(&head), read, false).await?,
             };
             commit_group(config, envelopes, &head, &current).await?
         };
@@ -1158,7 +1256,8 @@ async fn drain(
             || empty
             || lease.head().await?.content.is_none()
             || {
-                next = Some(waiting(lease.head().await?).await?);
+                let now = lease.head().await?;
+                next = Some(pending_of(config, &now, known(&now), read, false).await?);
                 next.as_ref().is_some_and(Vec::is_empty)
             }
         {
@@ -1866,6 +1965,60 @@ mod group_tests {
 }
 
 #[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    /// An envelope is held for the listing entry it was read under: another size, time
+    /// or tag of the same object is read again. Past the bytes bound, and of one the drain
+    /// does not need, only what tells that is kept: a taken one is never read again, one
+    /// of another kind not by the authorization drain, any other one is.
+    #[test]
+    fn a_read_envelope_is_held_for_its_listing_entry_only() {
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/content.json");
+        let envelope: PreparedEnvelope =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        let entry = |name: &str, size| object_store::ObjectMeta {
+            location: Path::from(format!("envelopes/{name}.json")),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size,
+            e_tag: Some("tag".into()),
+            version: None,
+        };
+        let body = |read: &Read, object| matches!(read.get(object), Some(Kept::Body(_)));
+        let mut read = Read::default();
+        let held = entry("a", 10);
+        read.hold(&held, &envelope, false, false);
+        assert!(body(&read, &held) && read.has(&held, false));
+        let mut other = held.clone();
+        other.size = 11;
+        assert!(read.get(&other).is_none(), "another size");
+        let mut other = held.clone();
+        other.last_modified = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::seconds(1);
+        assert!(read.get(&other).is_none(), "another time");
+        let mut other = held.clone();
+        other.e_tag = Some("other".into());
+        assert!(read.get(&other).is_none(), "another tag");
+        assert!(read.get(&entry("b", 10)).is_none(), "another object");
+        // Read again under a new entry, it replaces the one before.
+        let replaced = entry("a", READ_BYTES_MAX - 10);
+        read.hold(&replaced, &envelope, false, false);
+        assert!(body(&read, &replaced) && read.get(&held).is_none());
+        // Past the bound: content is read again by a commit, not by the authorization drain.
+        let past = entry("c", 11);
+        read.hold(&past, &envelope, false, false);
+        assert!(!body(&read, &past));
+        assert!(!read.has(&past, false) && read.has(&past, true));
+        let fits = entry("d", 10);
+        read.hold(&fits, &envelope, false, false);
+        assert!(body(&read, &fits));
+        // A taken one is never read again, and holds no body.
+        let taken = entry("e", 1);
+        read.hold(&taken, &envelope, true, true);
+        assert!(!body(&read, &taken) && read.has(&taken, false));
+    }
+}
+
+#[cfg(test)]
 mod read_run_tests {
     use super::*;
 
@@ -2317,7 +2470,7 @@ mod chain_tests {
             assert_eq!(observed(config), Some(3));
         }
         let lease = LeaseGuard::acquire(&config).await.unwrap();
-        let groups = drain_authorization(&config, &lease, &mut Drained::new()).await;
+        let groups = drain_authorization(&config, &lease, &mut Read::default()).await;
         assert_eq!(groups, Ok(0));
         assert_eq!(
             observed(&config),
