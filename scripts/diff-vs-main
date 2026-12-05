@@ -961,7 +961,18 @@ fixture = "{self.root / "input.json"}"
                 for line in result["messages"]
                 if not any(re.search(pattern, line) for pattern in step["ignore_messages"])
             ]
-        compared = step.get("requests", True)
+        # A process that stops ends a life of background work (prewarm, version
+        # checks, ticks) that runs by the clock: its requests are compared only
+        # with `requests = true`; those of its HTTP steps are compared anyway.
+        compared = step.get("requests", "stop" not in step)
+        if "ignore_requests" in step and "requests" in result:
+            # Objects that background work reads at any moment, such as the
+            # files a reader warms up while a request runs.
+            result["requests"] = {
+                key: count
+                for key, count in result["requests"].items()
+                if not any(re.search(pattern, key) for pattern in step["ignore_requests"])
+            }
         if compared is False or (compared == "local" and self.s3):
             # Requests that depend on timing: concurrent writes, or maintenance
             # turns that end by the clock on slower storage.
@@ -1046,9 +1057,12 @@ fixture = "{self.root / "input.json"}"
         response = connection.getresponse()
         return response.status, response.read()
 
-    def expanded(self, value):
-        """`$VAR` from the run's environment in strings, and `{"$vector": n}`
-        (or `[n, dimensions]`) as the vector the Rust tests' `vector(n)` makes."""
+    def expanded(self, value, variables=None):
+        """`$VAR` from the run's and the step's environment in strings (or from
+        `variables`, taken earlier), and `{"$vector": n}` (or `[n, dimensions]`)
+        as the vector the Rust tests' `vector(n)` makes."""
+        if variables is None:
+            variables = {**self.environment, **self.step_env}
         if isinstance(value, dict):
             if set(value) == {"$vector"}:
                 n, dimensions = (
@@ -1060,11 +1074,10 @@ fixture = "{self.root / "input.json"}"
                     )
                 )
                 return [round(math.sin((n + 3000) * (d + 5)), 7) for d in range(dimensions)]
-            return {k: self.expanded(v) for k, v in value.items()}
+            return {k: self.expanded(v, variables) for k, v in value.items()}
         if isinstance(value, list):
-            return [self.expanded(v) for v in value]
+            return [self.expanded(v, variables) for v in value]
         if isinstance(value, str):
-            variables = {**self.environment, **self.step_env}
             return re.sub(r"\$(\w+)", lambda m: variables.get(m[1], m[0]), value)
         return value
 
@@ -1077,13 +1090,15 @@ fixture = "{self.root / "input.json"}"
                 values[series] = float(value)
         return values
 
-    def send(self, request, port):
+    def send(self, request, port, variables=None):
         """One request; `raw` sends those bytes, holds the connection for
         `hold` seconds and drops it unanswered."""
         timeout = request.get("timeout", 120)
         if "raw" in request:
             with socket.create_connection(("127.0.0.1", port), timeout=timeout) as connection:
-                raw = self.expanded(request["raw"]).replace("{host}", f"127.0.0.1:{port}")
+                raw = self.expanded(request["raw"], variables).replace(
+                    "{host}", f"127.0.0.1:{port}"
+                )
                 connection.sendall(raw.replace("\n", "\r\n").encode())
                 time.sleep(request.get("hold", 0.5))
             return None, "dropped"
@@ -1095,8 +1110,8 @@ fixture = "{self.root / "input.json"}"
                     port,
                     request.get("method", "GET"),
                     request["path"],
-                    self.expanded(request.get("body")),
-                    self.expanded(request.get("headers", {})),
+                    self.expanded(request.get("body"), variables),
+                    self.expanded(request.get("headers", {}), variables),
                     timeout,
                 )
             except TimeoutError:
@@ -1150,9 +1165,11 @@ fixture = "{self.root / "input.json"}"
         """A request sent now and recorded by a later `collect` step."""
         _, port = self.server(request)
         outcome = concurrent.futures.Future()
+        # The step's env as it is now: the thread may start after the step ended.
+        variables = {**self.environment, **self.step_env}
 
         def send():
-            status, answer = self.send(request, port)
+            status, answer = self.send(request, port, variables)
             outcome.set_result({"status": status, "answer": answer})
 
         threading.Thread(target=send, daemon=True).start()
@@ -1573,6 +1590,117 @@ def declared(line, expected):
     return next((e for e in expected if re.search(e["match"], line)), None)
 
 
+# The keys a scenario may use, at each level. A key the runner does not know is an
+# error: dropped silently, it would leave the scenario testing less than it says.
+CHANGE_KEYS = {"do", "target", "pick", "bytes", "set", "seconds", "steps"}
+EVENT_KEYS = CHANGE_KEYS | {"phase", "method", "path", "body", "nth", "after_gate"}
+REQUEST_KEYS = {
+    "method",
+    "path",
+    "body",
+    "headers",
+    "async",
+    "raw",
+    "hold",
+    "retry",
+    "server",
+    "settle",
+    "timeout",
+    "want",
+    "metrics",
+}
+STEP_KEYS = {
+    "name",
+    "host",
+    "run",
+    "bin",
+    "input",
+    "files",
+    "storage",
+    "record",
+    "snapshot",
+    "snapshot_parts",
+    "requests",
+    "ignore_messages",
+    "ignore_requests",
+    "timeout",
+    "gate",
+    "events",
+    "env",
+    "embeddings",
+    "wait_held",
+    "sleep",
+    "background",
+    "port",
+    "ready",
+    "stop",
+    "http",
+    "parallel",
+    "collect",
+}
+SCENARIO_KEYS = {"origin", "fixture", "step", "expect", "storage"}
+FIXTURE_KEYS = {
+    "documents",
+    "namespace",
+    "publish",
+    "sources",
+    "incremental",
+    "config",
+    "append",
+    "env",
+}
+
+
+def unknown_keys(scenario):
+    """`where.key` of every key that no level of a scenario knows."""
+    found = []
+
+    def check(table, known, where):
+        if not isinstance(table, dict):
+            found.append(f"{where} (not a table)")
+            return
+        found.extend(f"{where}.{key}" if where else key for key in table if key not in known)
+
+    def steps(items, where):
+        for n, step in enumerate(items):
+            at = f"{where}[{n}]"
+            check(step, STEP_KEYS, at)
+            if not isinstance(step, dict):
+                continue
+            for m, change in enumerate(step.get("storage", [])):
+                check(change, CHANGE_KEYS, f"{at}.storage[{m}]")
+            for m, change in enumerate(step.get("gate", {}).get("storage", [])):
+                check(change, CHANGE_KEYS, f"{at}.gate.storage[{m}]")
+            if "gate" in step:
+                check(step["gate"], {"storage"}, f"{at}.gate")
+            for m, event in enumerate(step.get("events", [])):
+                check(event, EVENT_KEYS, f"{at}.events[{m}]")
+                if isinstance(event, dict):
+                    steps(event.get("steps", []), f"{at}.events[{m}].steps")
+            for m, request in enumerate(
+                [step["http"]] if "http" in step else step.get("parallel", [])
+            ):
+                label = f"{at}.http" if "http" in step else f"{at}.parallel[{m}]"
+                check(request, REQUEST_KEYS, label)
+                if isinstance(request, dict) and "metrics" in request:
+                    check(request["metrics"], {"port", "prefixes"}, f"{label}.metrics")
+            if isinstance(step.get("ready"), dict):
+                check(step["ready"], {"method", "path", "status"}, f"{at}.ready")
+
+    check(scenario, SCENARIO_KEYS, "")
+    check(scenario.get("fixture", {}), FIXTURE_KEYS, "fixture")
+    check(
+        scenario.get("fixture", {}).get("config", {}), {"all", "worker", "commit"}, "fixture.config"
+    )
+    check(scenario.get("origin", {}), {"pr", "base", "head", "finds"}, "origin")
+    for n, known in enumerate(scenario.get("origin", {}).get("finds", [])):
+        check(known, {"match", "why"}, f"origin.finds[{n}]")
+    for n, expected in enumerate(scenario.get("expect", [])):
+        check(expected, {"match", "why"}, f"expect[{n}]")
+    steps(scenario.get("step", []), "step")
+    return found
+
+
 def load(names):
     paths = [Path(n) if Path(n).exists() else SCENARIOS / f"{n}.toml" for n in names] or sorted(
         SCENARIOS.glob("*.toml")
@@ -1582,6 +1710,9 @@ def load(names):
         if not path.exists():
             die(f"no scenario {path}")
         scenario = tomllib.loads(path.read_text())
+        unknown = unknown_keys(scenario)
+        if unknown:
+            die(f"{path}: unknown keys: {', '.join(unknown)}")
         scenario["name"] = path.stem
         scenarios.append(scenario)
     return scenarios
@@ -1664,9 +1795,11 @@ class BinCache:
 
     def __init__(self, root):
         self.root = Path(root).expanduser().resolve()
-        if self.root.is_relative_to(WORK.resolve()):
-            # A run's own cleanup of target/diff-vs-main would delete it, locks included.
-            die(f"DIFF_VS_MAIN_BIN_CACHE must be outside {WORK}")
+        parts = self.root.parts
+        if any(parts[n : n + 2] == ("target", "diff-vs-main") for n in range(len(parts))):
+            # The cleanup of a checkout's target/diff-vs-main, this one's or
+            # another's, would delete it, locks included.
+            die(f"DIFF_VS_MAIN_BIN_CACHE must be outside every target/diff-vs-main: {self.root}")
         self.root.mkdir(parents=True, exist_ok=True)
         self.keep = int(os.environ.get("DIFF_VS_MAIN_BIN_CACHE_KEEP", "6"))
         self.held = []
@@ -1694,7 +1827,7 @@ class BinCache:
                 if entry.exists():
                     # Only a writer that died mid-way, before entries moved whole, leaves this.
                     self.discard(entry)
-                log(f"{sha[:10]}: not in the shared cache {self.root}; building it")
+                log(f"{sha[:10]}: not in the shared cache {self.root}")
                 self.store(entry, build())
             # Linux converts a lock by releasing it first: look again, shared.
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -1848,7 +1981,12 @@ def main():
             die("--prebuild fills the shared cache: set DIFF_VS_MAIN_BIN_CACHE")
         directory = checkout(arguments.prebuild, "base")
         sha = git("rev-parse", "HEAD", cwd=directory)
-        cache.binaries(sha, lambda: build(directory, describe(directory), False))
+        if arguments.no_build:
+            cache.binaries(
+                sha, lambda: die(f"{sha[:10]} is not in the shared cache; run without --no-build")
+            )
+        else:
+            cache.binaries(sha, lambda: build(directory, describe(directory), False))
         cache.prune()
         return
     failed = False
@@ -1940,7 +2078,8 @@ def main():
     # Binaries of revisions this run did not use: each is about 1 GB. Shared
     # entries are pruned only by the cache, by age, never by a run.
     for old in (WORK / "bin").glob("*"):
-        if old.name not in used and not arguments.no_build:
+        # A directory with lock files is a shared cache, never a run's own binaries.
+        if old.name not in used and not arguments.no_build and not any(old.glob("*.lock")):
             shutil.rmtree(old)
     if cache is not None:
         cache.prune()

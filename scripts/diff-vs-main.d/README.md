@@ -118,6 +118,7 @@ snapshot_parts = ["history", "settings", "objects", "rows", "status"]  # parts o
 timeout = 600                 # seconds before the step's process is killed
 requests = true               # false: requests depend on time; "local": only on local storage
 ignore_messages = ["^writer_busy "]      # lines whose number depends on timing
+ignore_requests = ['auxiliary\.idx$']   # request lines that background work makes at any moment
 gate = { storage = [...] }    # at the provider's gate-ready: change storage, then gate-go
 events = [
   { phase = "after", method = "PUT", path = "/head\\.json$", body = "1970-01-01", nth = 1,
@@ -154,7 +155,8 @@ events, and the changes are signed requests to RustFS.
 A process that keeps running starts with `background = "name"`, `run`, `port` (1,
 2 or 3: which `{portN}` it listens on) and `ready` (a path that answers 200, or
 `{ method, path, status }`), and ends with `stop = "name"`, which records its
-exit, messages and the requests of its whole life.
+exit and messages, and with `requests = true` the requests of its whole life,
+background work included; its HTTP steps compare their own requests anyway.
 
 ```toml
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents",

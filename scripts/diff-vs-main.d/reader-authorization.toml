@@ -115,6 +115,8 @@ name = "p10 fetches allowed r10"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_P10_KEY" }, body = { deadline_ms = 120000, source_id = "_api", root_id = "r10" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_mirror_hits"] } }
 # On S3 the reader's version checks fall between requests by time.
 requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
@@ -122,6 +124,8 @@ name = "p10 fetches denied r7"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_P10_KEY" }, body = { deadline_ms = 120000, source_id = "_api", root_id = "r7" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_mirror_hits"] } }
 # On S3 the reader's version checks fall between requests by time.
 requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
@@ -129,6 +133,8 @@ name = "p10 fetches missing"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_P10_KEY" }, body = { deadline_ms = 120000, source_id = "_api", root_id = "nope" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_mirror_hits"] } }
 # On S3 the reader's version checks fall between requests by time.
 requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
@@ -136,6 +142,8 @@ name = "none fetches denied r10"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_NONE_KEY" }, body = { deadline_ms = 120000, source_id = "_api", root_id = "r10" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_mirror_hits"] } }
 # On S3 the reader's version checks fall between requests by time.
 requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
@@ -143,6 +151,8 @@ name = "none fetches missing"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_NONE_KEY" }, body = { deadline_ms = 120000, source_id = "_api", root_id = "nope" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_mirror_hits"] } }
 # On S3 the reader's version checks fall between requests by time.
 requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
@@ -150,6 +160,8 @@ name = "all fetches r7"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { deadline_ms = 120000, source_id = "_api", root_id = "r7" }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_mirror_hits"] } }
 # On S3 the reader's version checks fall between requests by time.
 requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
@@ -157,6 +169,8 @@ name = "p10 lists its rows"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_P10_KEY" }, body = { limit = 20, deadline_ms = 120000, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_mirror_hits"] } }
 # On S3 the reader's version checks fall between requests by time.
 requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
