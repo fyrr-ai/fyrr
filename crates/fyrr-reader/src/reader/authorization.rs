@@ -55,7 +55,7 @@ impl PreparedReader {
             self.settle_once().await;
             return Ok(());
         }
-        let (mut admitted, mut scanned) = (0u64, 0u64);
+        let mut admitted = 0u64;
         let retired = if self.policy.retired_sources.is_empty() {
             "0"
         } else {
@@ -91,7 +91,6 @@ impl PreparedReader {
                 } else {
                     None
                 };
-                scanned += batch.num_rows() as u64;
                 admitted += row_masks::admit(
                     &mut eligible,
                     ids(&batch)?.values(),
@@ -133,7 +132,7 @@ impl PreparedReader {
         crate::metrics::add(
             &crate::metrics::ADMISSION_ROWS,
             &labels,
-            i64::try_from(scanned).unwrap_or(i64::MAX),
+            i64::try_from(admitted).unwrap_or(i64::MAX),
         );
         self.settle_once().await;
         self.admission_build_us = micros(build_started.elapsed());

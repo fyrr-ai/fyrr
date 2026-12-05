@@ -42,7 +42,9 @@ Setting a deployment up (topology, images, scheduling) is in
 `reader.http.metrics_listen` (reader) and `writer.serve.metrics_listen`
 (`fyrr writer serve`) open an extra listener that serves `GET /metrics` in the
 Prometheus text format. Without them there is no listener. It has no
-authentication, so bind it to a loopback or private address. No label or
+authentication, so bind it to a loopback or private address. It is for
+operators only: the walk and admission totals describe the whole namespace,
+not one caller's grant. No label or
 value carries a namespace name, an identity, a query or document text, and
 every label has a few fixed values.
 
@@ -56,9 +58,9 @@ every label has a few fixed values.
 | reader | `fyrr_reader_mirror_evictions_total` | Mirror files removed to make room. |
 | reader | `fyrr_reader_open_namespaces` | Namespaces held open: the configured one and those opened by request path. |
 | reader | `fyrr_reader_recall_samples_total{outcome}` | Background recall samples: `completed`, or the reason one was skipped. |
-| reader | `fyrr_reader_admission_build_seconds{retired}`, `fyrr_reader_admission_rows_total{retired}` | Histogram of the row mask builds of a grant (once per subject and version), and the rows their scans returned; `retired` is `1` when a source is retired. |
-| reader | `fyrr_reader_partition_walk_seconds{phase}`, `fyrr_reader_partition_walk_partitions_total`, `fyrr_reader_partition_walk_rows_total` | Histogram of the walks of the vector index for a grant's partition maps (`roots` opens the index, `partitions` reads and counts), and the partitions and row IDs they read. |
-| reader | `fyrr_reader_filter_mask_seconds{kind}`, `fyrr_reader_filter_mask_rows_total{kind}` | Histogram of the row masks of a request (`filter`, `contains`, `fetch`), and the row IDs their scans returned. |
+| reader | `fyrr_reader_admission_build_seconds{retired}`, `fyrr_reader_admission_rows_total{retired}` | Histogram of the row mask builds of a grant (once per subject and version), and the rows they admitted; `retired` is `1` when a source is retired. |
+| reader | `fyrr_reader_partition_walk_seconds{phase}`, `fyrr_reader_partition_walk_partitions_total`, `fyrr_reader_partition_walk_rows_total` | Histogram of the walks of the vector index for a grant's partition maps (`roots` takes the roots the generation opened at its first binding, `partitions` reads and counts), and the partitions and row IDs they read. |
+| reader | `fyrr_reader_filter_mask_seconds{kind}`, `fyrr_reader_filter_mask_rows_total{kind}` | Histogram of the row masks of a request (`filter`, `contains`, `fetch`), and their rows that the caller's grant admits. |
 | writer | `fyrr_writer_publications_total` | Content publications: each new manifest version, from a commit group or a maintenance run. A change of the head without one, such as a rejection before the first version, is not counted. |
 | writer | `fyrr_writer_commit_rounds_total{outcome}` | Commit rounds: `published` (at least one group), `idle`, `busy` or `failed`. |
 | writer | `fyrr_writer_commit_duration_seconds` | Histogram of the duration of the rounds that published; a round may publish several groups. |

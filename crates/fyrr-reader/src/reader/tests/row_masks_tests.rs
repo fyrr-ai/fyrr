@@ -260,13 +260,18 @@ fn partition(
 fn grant(seed: u64, rng: &mut Rng, ns: &Namespace, density: f64) {
     let order = [Order::Ascending, Order::BatchesReversed, Order::Shuffled][rng.below(3) as usize];
     let context = format!("seed {seed}, density {density}, order {order:?}");
-    // The admission scan returns the live rows its predicate selects.
-    let selected: Vec<u64> = ns
+    // The admission scan returns the live rows its predicate selects, and at
+    // times one of them twice: `admitted` counts rows, not what the scan saw.
+    let mut selected: Vec<u64> = ns
         .live
         .iter()
         .copied()
         .filter(|_| rng.chance(density))
         .collect();
+    if !selected.is_empty() && rng.chance(0.5) {
+        let row = selected[rng.below(selected.len() as u64) as usize];
+        selected.insert(rng.below(selected.len() as u64 + 1) as usize, row);
+    }
     let scan: Vec<(Vec<u64>, StringArray)> = batches(rng, selected, order, 8_192)
         .into_iter()
         .map(|ids| {
@@ -334,6 +339,16 @@ fn grant(seed: u64, rng: &mut Rng, ns: &Namespace, density: f64) {
         on_main::fetch_index_mask(&located, &eligible),
         "fetch, {context}"
     );
+    // The fetch metric counts the located rows of the grant, none other.
+    let counted: u64 = located
+        .iter()
+        .map(|batch| row_masks::admit_selected(&mut RowAddrTreeMap::new(), batch, &eligible))
+        .sum();
+    let granted = located
+        .iter()
+        .flatten()
+        .filter(|id| eligible.selected(**id));
+    assert_eq!(counted, granted.count() as u64, "fetch rows, {context}");
 
     // Vector segments: each answers for some fragments (one does not know
     // which); its files hold their rows, deleted ones included, and those of a

@@ -51,12 +51,20 @@ pub(crate) fn admit_checked(
 
 /// Adds the rows of one batch of a locator that `selected` selects to
 /// `allowed`; the others are dropped. A match is never a permission to read.
-pub(crate) fn admit_selected(allowed: &mut RowAddrTreeMap, ids: &[u64], selected: &RowAddrMask) {
+/// Returns the rows of the batch that `selected` selects.
+pub(crate) fn admit_selected(
+    allowed: &mut RowAddrTreeMap,
+    ids: &[u64],
+    selected: &RowAddrMask,
+) -> u64 {
+    let mut admitted = 0u64;
     for id in ids {
         if selected.selected(*id) {
             allowed.insert(*id);
+            admitted += 1;
         }
     }
+    admitted
 }
 
 /// What a partition file of a vector segment holds for one grant.

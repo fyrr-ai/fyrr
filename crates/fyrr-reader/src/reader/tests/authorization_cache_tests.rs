@@ -204,6 +204,59 @@ fn cached(
     entry.unwrap().1.admission.clone()
 }
 
+/// The series of `/metrics` whose name starts with `prefix`, with their values.
+fn series(prefix: &str) -> BTreeMap<String, String> {
+    crate::metrics::render()
+        .lines()
+        .filter(|line| line.starts_with(prefix))
+        .filter_map(|line| line.rsplit_once(' '))
+        .map(|(series, value)| (series.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// A fetch counts the rows of its grant only: one of a document the grant
+/// does not cover changes the rows of no metric, whether the document exists
+/// or not, and both change the timing histogram alike. `reader` is bound to a
+/// subject of `allowed`.
+async fn fetch_counts_admitted_rows_only(reader: &mut PreparedReader) {
+    let fetch = |source: &str, root: &str| -> FetchInput {
+        serde_json::from_value(serde_json::json!({"source_id": source, "root_id": root})).unwrap()
+    };
+    let mut scan = reader.dataset.scan();
+    scan.project::<&str>(&[]).unwrap();
+    scan.filter("source_id = 'denied' AND root_id = '0.txt'")
+        .unwrap()
+        .with_row_id();
+    assert!(
+        scan.try_into_batch().await.unwrap().num_rows() > 0,
+        "denied/0.txt exists"
+    );
+    let rows = || series("fyrr_reader_filter_mask_rows_total");
+    let fetches = || series("fyrr_reader_filter_mask_seconds_count");
+    let key = r#"fyrr_reader_filter_mask_seconds_count{kind="fetch"}"#;
+    let count = |series: &BTreeMap<String, String>| -> u64 {
+        series.get(key).map_or(0, |value| value.parse().unwrap())
+    };
+    for (source, root) in [("denied", "0.txt"), ("allowed", "missing.txt")] {
+        let (before, timed) = (rows(), fetches());
+        let answer = reader.fetch(&fetch(source, root)).await.unwrap();
+        assert!(answer.documents.is_empty(), "{source}/{root}");
+        assert_eq!(rows(), before, "{source}/{root}");
+        assert_eq!(count(&fetches()), count(&timed) + 1, "{source}/{root}");
+    }
+    let before = rows();
+    let answer = reader.fetch(&fetch("allowed", "0.txt")).await.unwrap();
+    assert_eq!(answer.documents.len(), 1);
+    let key = r#"fyrr_reader_filter_mask_rows_total{kind="fetch"}"#;
+    let value = |series: &BTreeMap<String, String>| -> u64 {
+        series.get(key).map_or(0, |value| value.parse().unwrap())
+    };
+    assert!(
+        value(&rows()) > value(&before),
+        "the admitted row is counted"
+    );
+}
+
 /// The partition maps of a subject come with its first dense search, not with
 /// its binding, and change neither its rows nor an answer.
 async fn maps_come_with_the_first_dense_search(
@@ -230,6 +283,7 @@ async fn maps_come_with_the_first_dense_search(
         .await
         .unwrap();
     assert_eq!(fetched.documents.len(), 1);
+    fetch_counts_admitted_rows_only(&mut first).await;
     let exact = search(serde_json::json!({"vector": vector, "limit": 10, "exact": true}));
     first.search(&exact).await.unwrap();
     // Two workers binding one subject share the cache's allocation: a hit
@@ -255,6 +309,20 @@ async fn maps_come_with_the_first_dense_search(
     // was bound before it.
     let after_fetch = first.search(&dense).await.unwrap();
     assert!(first.maps_enabled && first.admission.maps.is_some());
+    // The walk and the mask build are on `/metrics`.
+    let text = crate::metrics::render();
+    for series in [
+        r#"fyrr_reader_partition_walk_seconds_count{phase="partitions"}"#,
+        r#"fyrr_reader_partition_walk_seconds_count{phase="roots"}"#,
+        "fyrr_reader_partition_walk_partitions_total ",
+        "fyrr_reader_partition_walk_rows_total ",
+        r#"fyrr_reader_admission_build_seconds_count{retired="0"}"#,
+        r#"fyrr_reader_admission_rows_total{retired="0"}"#,
+        r#"fyrr_reader_filter_mask_seconds_count{kind="fetch"}"#,
+        r#"fyrr_reader_filter_mask_rows_total{kind="fetch"}"#,
+    ] {
+        assert!(text.contains(series), "{series}\n{text}");
+    }
     assert_eq!(first.admission.eligible, rows.eligible);
     assert_eq!(first.admission.unindexed, rows.unindexed);
     assert!(Arc::ptr_eq(&first.admission, &cached(cache, subject)));

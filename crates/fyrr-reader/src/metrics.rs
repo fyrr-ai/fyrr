@@ -118,7 +118,7 @@ pub fn observe(metric: &'static Metric, labels: &[(&str, &str)], elapsed: Durati
     });
 }
 
-fn render() -> String {
+pub(crate) fn render() -> String {
     let mut text = String::new();
     for family in crate::sync::lock(&REGISTRY).values() {
         let kind = match family.metric.kind {
@@ -230,12 +230,13 @@ pub(crate) static ADMISSION_BUILD: Metric = Metric::histogram(
 );
 pub(crate) static ADMISSION_ROWS: Metric = Metric::counter(
     "fyrr_reader_admission_rows_total",
-    "Rows the scans of the row mask builds returned, by whether a source is retired.",
+    "Rows the row mask builds admitted, by whether a source is retired.",
 );
 pub(crate) static PARTITION_WALK: Metric = Metric::histogram(
     "fyrr_reader_partition_walk_seconds",
-    "Walks of the vector index for the partition maps of a grant, by phase: `roots` opens \
-     the index, `partitions` reads every partition and counts its admitted rows.",
+    "Walks of the vector index for the partition maps of a grant, by phase: `roots` takes \
+     the roots the generation opened at its first binding (and their files' mirror copy), \
+     `partitions` reads every partition and counts its admitted rows.",
 );
 pub(crate) static PARTITION_WALK_PARTITIONS: Metric = Metric::counter(
     "fyrr_reader_partition_walk_partitions_total",
@@ -252,7 +253,8 @@ pub(crate) static FILTER_MASK: Metric = Metric::histogram(
 );
 pub(crate) static FILTER_MASK_ROWS: Metric = Metric::counter(
     "fyrr_reader_filter_mask_rows_total",
-    "Row IDs the scans of the request row masks returned, by kind.",
+    "Rows of the request row masks that the grant admits, by kind; a fetch counts no \
+     located row outside the grant, and none when it falls back to the whole grant.",
 );
 pub(crate) static RECALL_SAMPLES: Metric = Metric::counter(
     "fyrr_reader_recall_samples_total",

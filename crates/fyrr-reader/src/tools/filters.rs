@@ -449,19 +449,22 @@ impl PreparedReader {
         Self::mask_measured("filter", started, scanned);
         Ok(allowed)
     }
-    /// Records the time and the scanned rows of a request's row mask of `kind`
+    /// Records the time of a request's row mask of `kind` and its `rows`, which
+    /// are rows the grant admits: a row outside it is never counted
     /// (`fyrr_reader_filter_mask_seconds`).
-    pub(crate) fn mask_measured(kind: &'static str, started: Instant, scanned: u64) {
+    pub(crate) fn mask_measured(kind: &'static str, started: Instant, rows: u64) {
         crate::metrics::observe(
             &crate::metrics::FILTER_MASK,
             &[("kind", kind)],
             started.elapsed(),
         );
-        crate::metrics::add(
-            &crate::metrics::FILTER_MASK_ROWS,
-            &[("kind", kind)],
-            i64::try_from(scanned).unwrap_or(i64::MAX),
-        );
+        if rows > 0 {
+            crate::metrics::add(
+                &crate::metrics::FILTER_MASK_ROWS,
+                &[("kind", kind)],
+                i64::try_from(rows).unwrap_or(i64::MAX),
+            );
+        }
     }
     /// The scan of `filter_rows`: no projection and no row mask.
     pub(crate) fn filter_scan(
