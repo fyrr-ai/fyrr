@@ -66,6 +66,40 @@ loader.exec_module(rows)
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
             ["local: maintenance", "local: incremental"],
         ),
+        # Writer code only `local storage` cases check.
+        (
+            [
+                "crates/fyrr-writer/src/serve.rs",
+                "crates/fyrr-writer/src/commit/group.rs",
+                "crates/fyrr-writer/src/commit/group/native.rs",
+                "crates/fyrr-writer/src/commit/copy.rs",
+                "crates/fyrr-writer/src/commit/namespace.rs",
+                "crates/fyrr-writer/src/python/prepared.rs",
+                "crates/fyrr-writer/src/python/prepared/revisions.rs",
+                "crates/fyrr-writer/src/prepare.rs",
+                "crates/fyrr-writer/src/prepare/page.rs",
+            ],
+            ["local storage"],
+        ),
+        # The idle tick, its manifest cache and pins, and its lease peek.
+        (["crates/fyrr-writer/src/commit.rs"], ["local storage"]),
+        (["crates/fyrr-writer/src/lease.rs"], ["local storage"]),
+        (
+            ["crates/fyrr-writer/src/commit/namespace.rs", "crates/fyrr-writer/src/apply.rs"],
+            ["local storage", "local: incremental"],
+        ),
+        # Only the Keycloak fixture's cases read what a directory pull keeps.
+        (["crates/fyrr-writer/src/directory_pull.rs"], ["external: keycloak"]),
+        # Other commit, Python and writer code has the quick tier only.
+        (
+            [
+                "crates/fyrr-writer/src/commit/direct.rs",
+                "crates/fyrr-writer/src/commit/group/schema.rs",
+                "crates/fyrr-writer/src/python/host.rs",
+                "crates/fyrr-writer/src/worker.rs",
+            ],
+            [],
+        ),
         # `local storage` runs one case of the `maintenance` test module.
         (
             ["crates/fyrr/tests/dense_path/maintenance/staging.rs"],
@@ -74,12 +108,20 @@ loader.exec_module(rows)
         (["crates/fyrr/tests/dense_path/tools.rs"], ["local: tools"]),
         (["crates/fyrr/tests/dense_path/rerank.rs"], ["local: tools"]),
         (["crates/fyrr/tests/dense_path/http_mcp.rs"], ["local: identity"]),
-        (["crates/fyrr/tests/dense_path/directory_ops.rs"], ["local: identity"]),
+        (
+            ["crates/fyrr/tests/dense_path/directory_ops.rs"],
+            ["local: identity", "external: keycloak"],
+        ),
         (
             ["crates/fyrr/tests/dense_path/embedding.rs"],
             ["local: retrieval-publication", "local: tools"],
         ),
         (["crates/fyrr/tests/dense_path/incremental/chunks.rs"], ["local: incremental"]),
+        # `local storage` modules build their fixtures with its helpers.
+        (
+            ["crates/fyrr/tests/dense_path/incremental.rs"],
+            ["local storage", "local: incremental"],
+        ),
         (["crates/fyrr/tests/dense_path/jira.rs"], []),
         (
             ["crates/fyrr/tests/dense_path.rs"],
@@ -90,6 +132,7 @@ loader.exec_module(rows)
                 "local storage",
                 "local: maintenance",
                 "local: incremental",
+                "external: keycloak",
             ],
         ),
         (["docs/connectors/jira.md", "CHANGELOG.md", "site/index.html"], []),
@@ -109,6 +152,12 @@ loader.exec_module(rows)
         "reader-storage-local",
         "reader-storage-other",
         "writer",
+        "writer-storage",
+        "writer-commit",
+        "writer-lease",
+        "writer-storage-and-incremental",
+        "directory-pull",
+        "writer-other",
         "maintenance-tests",
         "tools-tests",
         "rerank-tests",
@@ -116,6 +165,7 @@ loader.exec_module(rows)
         "directory-ops-tests",
         "embedding-tests",
         "incremental-tests",
+        "incremental-helpers",
         "unmapped-tests",
         "harness",
         "docs",
