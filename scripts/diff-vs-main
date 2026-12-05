@@ -97,10 +97,6 @@ ENVELOPE = re.compile(
     r"-(?P<sequence>\d{16})-(?P<rejection>\d{8})-[0-9a-f]{32}"
 )
 RUN_DIRECTORY = re.compile(r"/[^\s\"']*/fyrr-dvm-\d+/[^/\s\"']+")
-# Requests compared by whether they were made, not how often: Lance loads a vector
-# index's auxiliary file into its cache from concurrent tasks, so one command
-# reads it a varying number of times.
-PRESENCE_ONLY = re.compile(r"^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$")
 # Report fields that measure time or bytes of a run, not what it did.
 VOLATILE_KEYS = re.compile(
     r"(_ms|_us|_micros|_millis|_seconds|_secs|elapsed|duration|latency|_at|"
@@ -223,17 +219,17 @@ class EmbeddingHandler(http.server.BaseHTTPRequestHandler):
         self.reply({"data": [{"id": "BAAI/bge-m3"}]})
 
     def do_POST(self):
-        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if not self.server.released.is_set():
             with self.server.lock:
                 self.server.held += 1
             self.server.released.wait(STEP_TIMEOUT)
-        dimensions = int(request.get("dimensions") or 1024)
+        dimensions = int(call.get("dimensions") or 1024)
         data = [
             {"index": n, "embedding": self.server.vector(t, dimensions)}
-            for n, t in enumerate(request["input"])
+            for n, t in enumerate(call["input"])
         ]
-        self.reply({"model": request["model"], "data": data})
+        self.reply({"model": call["model"], "data": data})
 
 
 # ---------------------------------------------------------------- local storage
@@ -905,8 +901,8 @@ fixture = "{self.root / "input.json"}"
             try:
                 if "parallel" in step:
                     result.update(self.parallel(step["parallel"]))
-                elif "async" in step["http"]:
-                    self.pending[step["http"]["async"]] = self.http_async(step["http"])
+                elif "async" in (request := step["http"]):
+                    self.pending[request["async"]] = self.http_async(request)
                 else:
                     result.update(self.http(step["http"]))
             except NoServer as gone:
@@ -976,7 +972,10 @@ fixture = "{self.root / "input.json"}"
         # A process that stops ends a life of background work (prewarm, version
         # checks, ticks) that runs by the clock: its requests are compared only
         # with `requests = true`; those of its HTTP steps are compared anyway.
-        compared = step.get("requests", "stop" not in step and not maintain)
+        if "stop" in step:
+            compared = step.get("requests") is True
+        else:
+            compared = step.get("requests", not maintain)
         if "ignore_requests" in step and "requests" in result:
             # Objects that background work reads at any moment, such as the
             # files a reader warms up while a request runs.
@@ -1279,9 +1278,6 @@ fixture = "{self.root / "input.json"}"
             target = text(self.object_name(raw)) if raw is not None else "{unresolved}"
             target = target.replace(f"namespaces/{self.namespace}/", "")
             counts[f"{entry['method']} {entry['error_code']} {target}"] += 1
-        for key in counts:
-            if PRESENCE_ONLY.search(key):
-                counts[key] = 1
         return dict(sorted(counts.items()))
 
     def read(self, name):
@@ -1605,115 +1601,130 @@ def declared(line, expected):
     return next((e for e in expected if re.search(e["match"], line)), None)
 
 
-# The keys a scenario may use, at each level. A key the runner does not know is an
-# error: dropped silently, it would leave the scenario testing less than it says.
-CHANGE_KEYS = {"do", "target", "pick", "bytes", "set", "seconds", "steps"}
-EVENT_KEYS = CHANGE_KEYS | {"phase", "method", "path", "body", "nth", "after_gate"}
-REQUEST_KEYS = {
-    "method",
-    "path",
-    "body",
-    "headers",
-    "async",
-    "raw",
-    "hold",
-    "retry",
-    "server",
-    "settle",
-    "timeout",
-    "want",
-    "metrics",
+# The keys a scenario may use, at each level: `None` for a value the runner takes
+# as it is, a dict for a table, `[dict]` for a list of tables. A key the runner
+# does not know is an error: dropped silently, it would leave the scenario
+# testing less than it says. `--self-test` checks this schema against the keys
+# the runner reads and against README.md.
+MATCH = {"match": None, "why": None}
+CHANGE = dict.fromkeys(["do", "target", "pick", "bytes", "set", "seconds", "steps"])
+EVENT = {**CHANGE, **dict.fromkeys(["phase", "method", "path", "body", "nth", "after_gate"])}
+REQUEST = {
+    **dict.fromkeys(
+        [
+            *("method", "path", "body", "headers", "async", "raw", "hold", "retry", "server"),
+            *("settle", "timeout", "want"),
+        ]
+    ),
+    "metrics": {"port": None, "prefixes": None},
 }
-STEP_KEYS = {
-    "name",
-    "host",
-    "run",
-    "bin",
-    "input",
-    "files",
-    "storage",
-    "record",
-    "snapshot",
-    "snapshot_parts",
-    "requests",
-    "ignore_messages",
-    "ignore_requests",
-    "timeout",
-    "gate",
-    "events",
-    "env",
-    "embeddings",
-    "wait_held",
-    "sleep",
-    "background",
-    "port",
-    "ready",
-    "stop",
-    "http",
-    "parallel",
-    "collect",
+STEP = {
+    **dict.fromkeys(
+        [
+            *("name", "host", "run", "bin", "input", "files", "record", "snapshot"),
+            *("snapshot_parts", "requests", "ignore_messages", "ignore_requests", "timeout"),
+            *("env", "embeddings", "wait_held", "sleep", "background", "port", "stop"),
+            "collect",
+        ]
+    ),
+    "storage": [CHANGE],
+    "gate": {"storage": [CHANGE]},
+    "events": [EVENT],
+    "http": REQUEST,
+    "parallel": [REQUEST],
+    # A path, or a table.
+    "ready": {"method": None, "path": None, "status": None},
 }
-SCENARIO_KEYS = {"origin", "fixture", "step", "expect", "storage"}
-FIXTURE_KEYS = {
-    "documents",
-    "namespace",
-    "publish",
-    "sources",
-    "incremental",
-    "config",
-    "append",
-    "env",
+CHANGE["steps"] = [STEP]
+EVENT["steps"] = [STEP]
+SCENARIO = {
+    "storage": None,
+    "origin": {"pr": None, "base": None, "head": None, "finds": [MATCH]},
+    "fixture": {
+        **dict.fromkeys(
+            ["documents", "namespace", "publish", "sources", "incremental", "append", "env"]
+        ),
+        "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
+    },
+    "step": [STEP],
+    "expect": [MATCH],
 }
 
 
-def unknown_keys(scenario):
-    """`where.key` of every key that no level of a scenario knows."""
+def unknown_keys(value, schema=SCENARIO, where=""):
+    """`where.key` of every key that its level of the schema does not know."""
+    if isinstance(schema, list):
+        found = []
+        for n, item in enumerate(value if isinstance(value, list) else []):
+            found += unknown_keys(item, schema[0], f"{where}[{n}]")
+        return found
+    if schema is None or not isinstance(value, dict):
+        return []
     found = []
-
-    def check(table, known, where):
-        if not isinstance(table, dict):
-            found.append(f"{where} (not a table)")
-            return
-        found.extend(f"{where}.{key}" if where else key for key in table if key not in known)
-
-    def steps(items, where):
-        for n, step in enumerate(items):
-            at = f"{where}[{n}]"
-            check(step, STEP_KEYS, at)
-            if not isinstance(step, dict):
-                continue
-            for m, change in enumerate(step.get("storage", [])):
-                check(change, CHANGE_KEYS, f"{at}.storage[{m}]")
-            for m, change in enumerate(step.get("gate", {}).get("storage", [])):
-                check(change, CHANGE_KEYS, f"{at}.gate.storage[{m}]")
-            if "gate" in step:
-                check(step["gate"], {"storage"}, f"{at}.gate")
-            for m, event in enumerate(step.get("events", [])):
-                check(event, EVENT_KEYS, f"{at}.events[{m}]")
-                if isinstance(event, dict):
-                    steps(event.get("steps", []), f"{at}.events[{m}].steps")
-            for m, request in enumerate(
-                [step["http"]] if "http" in step else step.get("parallel", [])
-            ):
-                label = f"{at}.http" if "http" in step else f"{at}.parallel[{m}]"
-                check(request, REQUEST_KEYS, label)
-                if isinstance(request, dict) and "metrics" in request:
-                    check(request["metrics"], {"port", "prefixes"}, f"{label}.metrics")
-            if isinstance(step.get("ready"), dict):
-                check(step["ready"], {"method", "path", "status"}, f"{at}.ready")
-
-    check(scenario, SCENARIO_KEYS, "")
-    check(scenario.get("fixture", {}), FIXTURE_KEYS, "fixture")
-    check(
-        scenario.get("fixture", {}).get("config", {}), {"all", "worker", "commit"}, "fixture.config"
-    )
-    check(scenario.get("origin", {}), {"pr", "base", "head", "finds"}, "origin")
-    for n, known in enumerate(scenario.get("origin", {}).get("finds", [])):
-        check(known, {"match", "why"}, f"origin.finds[{n}]")
-    for n, expected in enumerate(scenario.get("expect", [])):
-        check(expected, {"match", "why"}, f"expect[{n}]")
-    steps(scenario.get("step", []), "step")
+    for key, item in value.items():
+        at = f"{where}.{key}" if where else key
+        if key not in schema:
+            found.append(at)
+        else:
+            found += unknown_keys(item, schema[key], at)
     return found
+
+
+def schema_levels(schema=SCENARIO, where="", seen=None):
+    """Every table level of the schema once: `(where, its keys, an example path)`."""
+    seen = set() if seen is None else seen
+    if isinstance(schema, list):
+        yield from schema_levels(schema[0], f"{where}[0]", seen)
+        return
+    if not isinstance(schema, dict) or id(schema) in seen:
+        return
+    seen.add(id(schema))
+    yield where, schema
+    for key, item in schema.items():
+        yield from schema_levels(item, f"{where}.{key}" if where else key, seen)
+
+
+def self_test():
+    """The schema knows every key the runner reads and README.md documents, and
+    a typo at any level of it fails."""
+    failures = []
+    source = Path(__file__).read_text()
+    readers = {"step": STEP, "request": REQUEST, "change": CHANGE, "spec": EVENT}
+    readers["fixture"] = SCENARIO["fixture"]
+    for variable, level in readers.items():
+        pattern = rf'{variable}\.get\("(\w+)"|{variable}\["(\w+)"\]|"(\w+)" in {variable}\b'
+        for match in re.finditer(pattern, source):
+            key = next(group for group in match.groups() if group)
+            if key not in level and key not in ("seen", "fired"):
+                failures.append(f"the runner reads {variable}.{key}, which the schema lacks")
+    readme = (SCENARIOS / "README.md").read_text()
+    for where, level in schema_levels():
+        for key in level:
+            if not re.search(rf"\b{key}\b", readme):
+                failures.append(f"{where}.{key} is not in README.md")
+    # A typo at every level fails, nested steps included; a scenario with every
+    # key of a level loads.
+    nested = [
+        ("step[0].storage[0].steps[0]", STEP),
+        ("step[0].gate.storage[0].steps[0]", STEP),
+        ("step[0].events[0].steps[0]", STEP),
+        ("step[0].events[0].steps[0].storage[0]", CHANGE),
+    ]
+    for where, level in [*schema_levels(), *nested]:
+        path = re.findall(r"\w+|\[0\]", where)
+        for keys in (dict.fromkeys(level, 1), {"tyop_key": 1}):
+            scenario = keys
+            for part in reversed(path):
+                scenario = [scenario] if part == "[0]" else {part: scenario}
+            found = unknown_keys(scenario)
+            if "tyop_key" in keys and not any(line.endswith("tyop_key") for line in found):
+                failures.append(f"a typo at {where or 'the top'} loads")
+            if "tyop_key" not in keys and found:
+                failures.append(f"the keys of {where or 'the top'} fail: {found}")
+    for failure in failures:
+        print(f"self-test: {failure}")
+    print(f"self-test: {'FAILED' if failures else 'passed'}")
+    return not failures
 
 
 def load(names):
@@ -1943,6 +1954,11 @@ def main():
     )
     parser.add_argument("--json", type=Path, help="write every record here")
     parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="check the scenario schema against the runner and README.md, and exit",
+    )
+    parser.add_argument(
         "--prune-cache",
         action="store_true",
         help="prune the shared cache to its newest entries nobody uses, and exit",
@@ -1953,6 +1969,8 @@ def main():
         help="build REV into the shared cache (DIFF_VS_MAIN_BIN_CACHE) and exit",
     )
     arguments = parser.parse_args()
+    if arguments.self_test:
+        sys.exit(0 if self_test() else 1)
     scenarios = load(arguments.scenarios)
     if arguments.storage == "s3" and "FYRR_TEST_S3_ENDPOINT" not in os.environ:
         exports = subprocess.run(

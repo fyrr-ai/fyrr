@@ -65,9 +65,7 @@ working tree is never cached; it is built in its own `target/` as before.
 - `request METHOD OUTCOME OBJECT`: the storage requests of the step's process
   tree from `FYRR_OBJECT_STORE_DIAGNOSTICS`, by method, outcome (`ok`,
   `not_found`, `not_modified`, …) and object, and their sum by kind
-  (`requests by kind GET envelopes`). The GETs of a vector index's
-  `auxiliary.idx` count as made or not: Lance loads it from concurrent tasks, so
-  their number varies from run to run.
+  (`requests by kind GET envelopes`).
 
 `state.*` is read with main's binary on both sides, so one reader judges both.
 Run identifiers (UUIDs, publication and holder IDs, random hex such as data file
