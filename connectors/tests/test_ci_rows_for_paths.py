@@ -8,6 +8,15 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).parents[2]
+READ = ["local: retrieval-publication", "local: tools"]
+# The writer's and the reader's rows of `local storage`, each shorter than the
+# quick tier.
+WRITER = ["local storage: idle writer", "local storage: writer service", "local storage: writer"]
+STORAGE_READER = [
+    "local storage: reader requests",
+    "local storage: reader version checks",
+    "local storage: reader prewarm and API keys",
+]
 SCRIPT = ROOT / "scripts/ci-rows-for-paths"
 loader = importlib.machinery.SourceFileLoader("ci_rows_for_paths", str(SCRIPT))
 rows = importlib.util.module_from_spec(importlib.util.spec_from_loader("ci_rows_for_paths", loader))
@@ -29,31 +38,22 @@ loader.exec_module(rows)
             ["crates/fyrr-reader/src/http/mcp.rs"],
             ["local: retrieval-publication", "local: tools", "local: identity"],
         ),
-        (
-            ["crates/fyrr-reader/src/mirror.rs"],
-            ["local: retrieval-publication", "local: tools", "local storage"],
-        ),
+        # The reader's mirror, scheduler and preparation select only the
+        # reader's `local storage` rows.
+        (["crates/fyrr-reader/src/mirror.rs"], READ + STORAGE_READER),
         (
             ["crates/fyrr-reader/src/serve/scheduler.rs"],
-            ["local: retrieval-publication", "local: tools", "local: identity", "local storage"],
+            [*READ, "local: identity", *STORAGE_READER],
         ),
-        (["crates/fyrr/tests/dense_path/storage_budget.rs"], ["local storage"]),
-        (
-            ["crates/fyrr-reader/src/mirror/range.rs"],
-            ["local: retrieval-publication", "local: tools", "local storage"],
-        ),
+        (["crates/fyrr/tests/dense_path/storage_budget.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-reader/src/mirror/range.rs"], READ + STORAGE_READER),
         (
             ["crates/fyrr-reader/src/serve/preparation.rs"],
-            ["local: retrieval-publication", "local: tools", "local: identity", "local storage"],
+            [*READ, "local: identity", *STORAGE_READER],
         ),
-        (
-            ["crates/fyrr-reader/src/storage.rs"],
-            ["local: retrieval-publication", "local: tools", "local storage"],
-        ),
-        (
-            ["crates/fyrr-reader/src/storage/local.rs"],
-            ["local: retrieval-publication", "local: tools", "local storage"],
-        ),
+        # The storage requests and the local store: every `local storage` row.
+        (["crates/fyrr-reader/src/storage.rs"], READ + STORAGE_READER + WRITER),
+        (["crates/fyrr-reader/src/storage/local.rs"], READ + STORAGE_READER + WRITER),
         # Left out for wall time: other storage modules and opening a namespace.
         (
             [
@@ -66,45 +66,67 @@ loader.exec_module(rows)
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
             ["local: maintenance", "local: incremental"],
         ),
-        # Writer code only `local storage` cases check.
+        # Writer code only the writer's `local storage` rows run: no reader
+        # case copies a namespace.
+        (["crates/fyrr-writer/src/commit/copy.rs"], WRITER),
+        # The writer service: `reader requests` publishes through it too.
+        (["crates/fyrr-writer/src/serve.rs"], ["local storage: reader requests", *WRITER]),
+        # Group commit runs on every `writer commit`, which every reader row
+        # runs (`commit_one`, `native::ContentWork::open`).
+        (["crates/fyrr-writer/src/commit/group.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/commit/group/native.rs"], STORAGE_READER + WRITER),
+        # Syncing a source: every reader row syncs one too (`reader requests`
+        # in `publish_kept` of `storage_budget`).
+        (["crates/fyrr-writer/src/prepare.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/prepare/page.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/python/prepared.rs"], STORAGE_READER + WRITER),
         (
-            [
-                "crates/fyrr-writer/src/serve.rs",
-                "crates/fyrr-writer/src/commit/group.rs",
-                "crates/fyrr-writer/src/commit/group/native.rs",
-                "crates/fyrr-writer/src/commit/copy.rs",
-                "crates/fyrr-writer/src/commit/namespace.rs",
-                "crates/fyrr-writer/src/python/prepared.rs",
-                "crates/fyrr-writer/src/python/prepared/revisions.rs",
-                "crates/fyrr-writer/src/prepare.rs",
-                "crates/fyrr-writer/src/prepare/page.rs",
-            ],
-            ["local storage"],
+            ["crates/fyrr-writer/src/python/prepared/revisions.rs"],
+            STORAGE_READER + WRITER,
         ),
-        # The idle tick, its manifest cache and pins, and its lease peek.
-        (["crates/fyrr-writer/src/commit.rs"], ["local storage"]),
-        (["crates/fyrr-writer/src/lease.rs"], ["local storage"]),
+        # `writer commit`, its lease and namespace create and delete: every
+        # reader row runs them; `reader version checks` replaces a namespace
+        # under a running reader (`mirror_identity`).
+        (["crates/fyrr-writer/src/commit.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/lease.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/commit/namespace.rs"], STORAGE_READER + WRITER),
         (
             ["crates/fyrr-writer/src/commit/namespace.rs", "crates/fyrr-writer/src/apply.rs"],
-            ["local storage", "local: incremental"],
+            [*STORAGE_READER, *WRITER, "local: incremental"],
         ),
         # Only the Keycloak fixture's cases read what a directory pull keeps.
         (["crates/fyrr-writer/src/directory_pull.rs"], ["external: keycloak"]),
-        # Other commit, Python and writer code has the quick tier only.
+        # Other Python and writer code has the quick tier only.
+        (["crates/fyrr-writer/src/python/host.rs", "crates/fyrr-writer/src/worker.rs"], []),
+        # Every publication writes its head through `commit/publication.rs`.
+        (["crates/fyrr-writer/src/commit/publication.rs"], STORAGE_READER + WRITER),
+        # The write API, direct commit and its schema checks: `reader requests`
+        # writes through the API too.
+        (["crates/fyrr-writer/src/write_api.rs"], ["local storage: reader requests", *WRITER]),
         (
-            [
-                "crates/fyrr-writer/src/commit/direct.rs",
-                "crates/fyrr-writer/src/commit/group/schema.rs",
-                "crates/fyrr-writer/src/python/host.rs",
-                "crates/fyrr-writer/src/worker.rs",
-            ],
-            [],
+            ["crates/fyrr-writer/src/write_api/execute.rs"],
+            ["local storage: reader requests", *WRITER],
         ),
-        # `local storage` runs one case of the `maintenance` test module.
+        (["crates/fyrr-writer/src/commit/direct.rs"], ["local storage: reader requests", *WRITER]),
+        (
+            ["crates/fyrr-writer/src/commit/group/schema.rs"],
+            ["local storage: reader requests", *WRITER],
+        ),
+        # `local storage: reader version checks` runs one case of the
+        # `maintenance` test module.
         (
             ["crates/fyrr/tests/dense_path/maintenance/staging.rs"],
-            ["local storage", "local: maintenance"],
+            ["local storage: reader version checks", "local: maintenance"],
         ),
+        (
+            ["crates/fyrr/tests/dense_path/mirror_identity.rs"],
+            ["local storage: reader version checks"],
+        ),
+        (
+            ["crates/fyrr/tests/dense_path/api_keys.rs"],
+            ["local: identity", "local storage: reader prewarm and API keys"],
+        ),
+        (["crates/fyrr/tests/dense_path/namespace_delete.rs"], ["local storage: writer"]),
         (["crates/fyrr/tests/dense_path/tools.rs"], ["local: tools"]),
         (["crates/fyrr/tests/dense_path/rerank.rs"], ["local: tools"]),
         (["crates/fyrr/tests/dense_path/http_mcp.rs"], ["local: identity"]),
@@ -120,7 +142,7 @@ loader.exec_module(rows)
         # `local storage` modules build their fixtures with its helpers.
         (
             ["crates/fyrr/tests/dense_path/incremental.rs"],
-            ["local storage", "local: incremental"],
+            [*STORAGE_READER, *WRITER, "local: incremental"],
         ),
         (["crates/fyrr/tests/dense_path/jira.rs"], []),
         (
@@ -129,7 +151,8 @@ loader.exec_module(rows)
                 "local: retrieval-publication",
                 "local: tools",
                 "local: identity",
-                "local storage",
+                *STORAGE_READER,
+                *WRITER,
                 "local: maintenance",
                 "local: incremental",
                 "external: keycloak",
@@ -152,13 +175,29 @@ loader.exec_module(rows)
         "reader-storage-local",
         "reader-storage-other",
         "writer",
-        "writer-storage",
+        "writer-copy",
+        "writer-service",
+        "writer-group-commit",
+        "writer-native-commit",
+        "writer-prepare",
+        "writer-prepare-page",
+        "writer-prepared",
+        "writer-prepared-revisions",
         "writer-commit",
         "writer-lease",
+        "writer-namespace",
         "writer-storage-and-incremental",
         "directory-pull",
         "writer-other",
+        "writer-publication",
+        "writer-api",
+        "writer-api-module",
+        "writer-direct",
+        "writer-schema",
         "maintenance-tests",
+        "mirror-identity-tests",
+        "api-keys-tests",
+        "namespace-delete-tests",
         "tools-tests",
         "rerank-tests",
         "http-mcp-tests",

@@ -27,7 +27,17 @@ IDENTITY = ("local: identity",)
 MAINTENANCE = ("local: maintenance",)
 INCREMENTAL = ("local: incremental",)
 KEYCLOAK = ("external: keycloak",)
-STORAGE = ("local storage",)
+# `local storage` in rows that each take less than the quick tier: the
+# writer's three, the reader's three.
+WRITER = ("local storage: idle writer", "local storage: writer service", "local storage: writer")
+STORAGE_READER = (
+    "local storage: reader requests",
+    "local storage: reader version checks",
+    "local storage: reader prewarm and API keys",
+)
+STORAGE = WRITER + STORAGE_READER
+# Writer code that a reader row runs too, with that row (see `SOURCES`).
+WRITER_SERVICE = (*WRITER, "local storage: reader requests")
 TESTS = "crates/fyrr/tests/dense_path/"
 HARNESS = "crates/fyrr/tests/dense_path.rs"
 
@@ -40,40 +50,54 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/http/*", IDENTITY),
     ("crates/fyrr-reader/src/serve.rs", IDENTITY),
     ("crates/fyrr-reader/src/serve/*", IDENTITY),
-    # `local storage` alone also takes longer than the quick tier: only the code
-    # that only its cases check selects it. The mirror (`mirror_identity`, the
+    # The reader's `local storage` rows check the mirror (`mirror_identity`, the
     # mirror budgets of `storage_budget` and `api_keys`), the scheduler and
     # preparation (the prewarm and request budgets of `storage_budget`, the
-    # memory budget of `api_keys`), the storage request budgets (`storage.rs`)
-    # and the fsync order of the local store (`durability_syncs`). The rest of
-    # `storage/` has the LocalStore unit tests of the quick tier;
-    # `serve.rs` and the rest of `serve/` have the rows above. `reader/open.rs`
-    # has them too, and its request budgets are left out: `local storage` alone
-    # takes longer than the quick tier.
-    ("crates/fyrr-reader/src/mirror.rs", STORAGE),
-    ("crates/fyrr-reader/src/mirror/*", STORAGE),
-    ("crates/fyrr-reader/src/serve/scheduler.rs", STORAGE),
-    ("crates/fyrr-reader/src/serve/preparation.rs", STORAGE),
+    # memory budget of `api_keys`). The storage request budgets (`storage.rs`)
+    # and the local store with its fsync order (`durability_syncs`) are checked
+    # by every `local storage` row, the writer's too. The rest of `storage/`
+    # has the LocalStore unit tests of the quick tier; `serve.rs` and the rest
+    # of `serve/` have the rows above. `reader/open.rs` has them too, and its
+    # request budgets are left out.
+    ("crates/fyrr-reader/src/mirror.rs", STORAGE_READER),
+    ("crates/fyrr-reader/src/mirror/*", STORAGE_READER),
+    ("crates/fyrr-reader/src/serve/scheduler.rs", STORAGE_READER),
+    ("crates/fyrr-reader/src/serve/preparation.rs", STORAGE_READER),
     ("crates/fyrr-reader/src/storage.rs", STORAGE),
     ("crates/fyrr-reader/src/storage/local.rs", STORAGE),
-    # The writer code only `local storage` cases check: the writer service's
-    # idle tick, with its manifest cache, pins and lease peek (the idle budgets
-    # of `storage_budget`), `namespace copy`
+    # The writer code the writer's `local storage` rows check: the writer
+    # service's idle tick, with its manifest cache, pins and lease peek (the
+    # idle budgets of `storage_budget`), its write API, `namespace copy`
     # (`namespace_copy`), `namespace delete` (`namespace_delete`), the prepared
     # source and its revision callbacks (`preparation_evidence`,
     # `worker_io_probe`) and the rows that hold connector maps (`metadata_io`).
-    ("crates/fyrr-writer/src/serve.rs", STORAGE),
+    # The reader's rows run some of it too, and that code selects them as well:
+    # every one publishes with `writer commit`, which commits each group
+    # (`commit_one`, `native::ContentWork::open`) under the namespace lease,
+    # creates its namespaces (`reader version checks` also deletes and creates
+    # one again under a running reader, `mirror_identity`) and syncs sources
+    # (`publish_kept` in `storage_budget`, `corrections::local`, `api_keys`);
+    # Each publication writes its head through `commit/publication.rs`
+    # (`commit/group.rs`). `reader requests` also publishes through the writer
+    # service (`vector_open_requests`), whose write API commits directly and
+    # checks schemas (`storage_budget`). No reader case copies a namespace.
+    ("crates/fyrr-writer/src/serve.rs", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/write_api.rs", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/write_api/*", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/commit/direct.rs", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/commit/group/schema.rs", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/commit/publication.rs", STORAGE),
     ("crates/fyrr-writer/src/commit.rs", STORAGE),
     ("crates/fyrr-writer/src/lease.rs", STORAGE),
     ("crates/fyrr-writer/src/commit/group.rs", STORAGE),
     ("crates/fyrr-writer/src/commit/group/native.rs", STORAGE),
-    ("crates/fyrr-writer/src/commit/copy.rs", STORAGE),
+    ("crates/fyrr-writer/src/commit/copy.rs", WRITER),
     ("crates/fyrr-writer/src/commit/namespace.rs", STORAGE),
     ("crates/fyrr-writer/src/python/prepared.rs", STORAGE),
     ("crates/fyrr-writer/src/python/prepared/*", STORAGE),
     ("crates/fyrr-writer/src/prepare.rs", STORAGE),
     ("crates/fyrr-writer/src/prepare/*", STORAGE),
-    # The fixtures `local storage` modules build with (`fixture_host_at`,
+    # The fixtures every `local storage` module builds with (`fixture_host_at`,
     # `publish_initial`, `envelopes`, `input`, `source_rows`).
     ("crates/fyrr/tests/dense_path/incremental.rs", STORAGE),
     ("crates/fyrr-writer/src/maintenance.rs", MAINTENANCE),
