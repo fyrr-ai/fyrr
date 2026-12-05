@@ -96,15 +96,21 @@ loader.exec_module(rows)
         ),
         # Only the Keycloak fixture's cases read what a directory pull keeps.
         (["crates/fyrr-writer/src/directory_pull.rs"], ["external: keycloak"]),
-        # Other commit, Python and writer code has the quick tier only.
+        # Other Python and writer code has the quick tier only.
+        (["crates/fyrr-writer/src/python/host.rs", "crates/fyrr-writer/src/worker.rs"], []),
+        # Every publication writes its head through `commit/publication.rs`.
+        (["crates/fyrr-writer/src/commit/publication.rs"], STORAGE_READER + WRITER),
+        # The write API, direct commit and its schema checks: `reader requests`
+        # writes through the API too.
+        (["crates/fyrr-writer/src/write_api.rs"], ["local storage: reader requests", *WRITER]),
         (
-            [
-                "crates/fyrr-writer/src/commit/direct.rs",
-                "crates/fyrr-writer/src/commit/group/schema.rs",
-                "crates/fyrr-writer/src/python/host.rs",
-                "crates/fyrr-writer/src/worker.rs",
-            ],
-            [],
+            ["crates/fyrr-writer/src/write_api/execute.rs"],
+            ["local storage: reader requests", *WRITER],
+        ),
+        (["crates/fyrr-writer/src/commit/direct.rs"], ["local storage: reader requests", *WRITER]),
+        (
+            ["crates/fyrr-writer/src/commit/group/schema.rs"],
+            ["local storage: reader requests", *WRITER],
         ),
         # `local storage: reader version checks` runs one case of the
         # `maintenance` test module.
@@ -183,6 +189,11 @@ loader.exec_module(rows)
         "writer-storage-and-incremental",
         "directory-pull",
         "writer-other",
+        "writer-publication",
+        "writer-api",
+        "writer-api-module",
+        "writer-direct",
+        "writer-schema",
         "maintenance-tests",
         "mirror-identity-tests",
         "api-keys-tests",

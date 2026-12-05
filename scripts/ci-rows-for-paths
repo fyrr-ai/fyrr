@@ -77,9 +77,16 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # creates its namespaces (`reader version checks` also deletes and creates
     # one again under a running reader, `mirror_identity`) and syncs sources
     # (`publish_kept` in `storage_budget`, `corrections::local`, `api_keys`);
-    # `reader requests` also publishes through the writer service
-    # (`vector_open_requests`). No reader case copies a namespace.
+    # Each publication writes its head through `commit/publication.rs`
+    # (`commit/group.rs`). `reader requests` also publishes through the writer
+    # service (`vector_open_requests`), whose write API commits directly and
+    # checks schemas (`storage_budget`). No reader case copies a namespace.
     ("crates/fyrr-writer/src/serve.rs", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/write_api.rs", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/write_api/*", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/commit/direct.rs", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/commit/group/schema.rs", WRITER_SERVICE),
+    ("crates/fyrr-writer/src/commit/publication.rs", STORAGE),
     ("crates/fyrr-writer/src/commit.rs", STORAGE),
     ("crates/fyrr-writer/src/lease.rs", STORAGE),
     ("crates/fyrr-writer/src/commit/group.rs", STORAGE),

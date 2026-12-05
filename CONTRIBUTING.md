@@ -159,8 +159,8 @@ maintenance to `local: maintenance`, writer apply/listing code to
 group commit, namespace copy and delete, preparation and the prepared source to
 the writer's `local storage` rows, and to the reader's rows whose cases run that
 code too: all three for `writer commit`, group commit, its lease, namespace
-create and delete, and syncing a source; `reader requests` for the writer
-service. Namespace copy selects only the writer's rows. The fixtures in `dense_path/incremental.rs`
+create and delete, publication and syncing a source; `reader requests` for
+the writer service, its write API, direct commit and schema checks. Namespace copy selects only the writer's rows. The fixtures in `dense_path/incremental.rs`
 select every `local storage` row, and the
 Keycloak directory pull selects `external: keycloak`. The test
 modules `scripts/ci-cases.json` gives each of
