@@ -2383,6 +2383,92 @@ async fn a_checksum_read_error_keeps_the_file() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A file prewarmed and not yet verified by a new process: `(directory, mirror, blob, bytes)`.
+async fn verifiable(name: &str) -> (PathBuf, Arc<MirrorStore>, PathBuf, Vec<u8>) {
+    let directory = temporary_directory(name);
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let bytes: Vec<u8> = (0..150_000_u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    let files = vec![fyrr_core::envelope::FileRef {
+        path: "data/f.lance".into(),
+        size_bytes: 150_000,
+    }];
+    mirror.prewarm(source, &files).await.unwrap();
+    let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    // A new process: nothing is verified yet.
+    (
+        directory.clone(),
+        bound_mirror(&directory, 1 << 20),
+        blob,
+        bytes,
+    )
+}
+
+/// A read of the file interrupted midway is read again: the verification goes
+/// on from where it was and accepts the file, with one digest.
+#[tokio::test]
+async fn an_interrupted_read_does_not_fail_the_verification() {
+    let (directory, mirror, blob, _) = verifiable("interrupted-read").await;
+    mirror.data_read_interrupted.store(true, Ordering::SeqCst);
+    assert!(mirror.verified_file(&blob).await.unwrap());
+    assert!(
+        !mirror.data_read_interrupted.load(Ordering::SeqCst),
+        "it was interrupted"
+    );
+    assert_eq!(mirror.digests.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A failed verification is no verdict: callers that come after it share one
+/// new verification of the unchanged file, which accepts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callers_after_a_failed_verification_share_one_retry() {
+    let (directory, mirror, blob, _) = verifiable("retry-after-error").await;
+    mirror.checksum_read_fails.store(true, Ordering::SeqCst);
+    assert!(mirror.verified_file(&blob).await.is_err());
+    mirror.checksum_read_fails.store(false, Ordering::SeqCst);
+    let before = mirror.digests.load(Ordering::SeqCst);
+    let (first, second) = tokio::join!(mirror.verified_file(&blob), mirror.verified_file(&blob));
+    assert!(first.unwrap() && second.unwrap());
+    assert_eq!(
+        mirror.digests.load(Ordering::SeqCst) - before,
+        1,
+        "one shared digest"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A file whose bytes do not match its checksum fails every verification: a
+/// mismatch is a verdict, kept as one, and never taken for a passing error.
+#[tokio::test]
+async fn a_corrupt_file_fails_every_verification() {
+    let (directory, mirror, blob, mut bytes) = verifiable("corrupt").await;
+    bytes[70_000] ^= 1;
+    let mode = std::fs::metadata(&blob).unwrap().permissions();
+    let mut writable = mode.clone();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut writable, 0o600);
+    std::fs::set_permissions(&blob, writable).unwrap();
+    std::fs::write(&blob, &bytes).unwrap();
+    std::fs::set_permissions(&blob, mode).unwrap();
+    // The first verification computes the digest, through an interrupted read.
+    mirror.data_read_interrupted.store(true, Ordering::SeqCst);
+    assert!(!mirror.verified_file(&blob).await.unwrap());
+    assert!(
+        !mirror.data_read_interrupted.load(Ordering::SeqCst),
+        "the read was interrupted"
+    );
+    assert_eq!(mirror.digests.load(Ordering::SeqCst), 1);
+    // The verdict is kept: the later ones answer it again.
+    for _ in 0..3 {
+        assert!(!mirror.verified_file(&blob).await.unwrap());
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// `prewarm_if_room` goes on past a file without room: the later files that
 /// fit are copied whole.
 #[tokio::test]

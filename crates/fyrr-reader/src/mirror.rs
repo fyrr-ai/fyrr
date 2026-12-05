@@ -33,6 +33,12 @@ pub struct MirrorStore {
     /// Makes reading a checksum proof fail, for tests.
     #[cfg(test)]
     checksum_read_fails: Arc<AtomicBool>,
+    /// Interrupts the next read of a file being verified once, after its first bytes, for tests.
+    #[cfg(test)]
+    data_read_interrupted: Arc<AtomicBool>,
+    /// The digests of files that verification computed, for tests.
+    #[cfg(test)]
+    digests: Arc<AtomicU64>,
     directory: PathBuf,
     max_bytes: u64,
     /// A data file up to this size is downloaded whole on its first read.
@@ -489,6 +495,10 @@ impl MirrorStore {
             room_probes: Arc::default(),
             #[cfg(test)]
             checksum_read_fails: Arc::default(),
+            #[cfg(test)]
+            data_read_interrupted: Arc::default(),
+            #[cfg(test)]
+            digests: Arc::default(),
             directory,
             max_bytes,
             whole_bytes: range::WHOLE_FILE_BYTES,
@@ -927,7 +937,17 @@ impl MirrorStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
-        if proof != crate::file_digest::sha256(&mut file)?.as_bytes()
+        #[cfg(test)]
+        self.digests.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        let digest = crate::file_digest::sha256(&mut InterruptedOnce {
+            file: &mut file,
+            pending: self.data_read_interrupted.swap(false, Ordering::SeqCst),
+            read: false,
+        })?;
+        #[cfg(not(test))]
+        let digest = crate::file_digest::sha256(&mut file)?;
+        if proof != digest.as_bytes()
             || CachedFile::of(&file.metadata()?) != *fingerprint
             || Self::file_fingerprint(&path.with_extension("checksum"))?.as_ref() != checksum
         {
@@ -1181,6 +1201,25 @@ impl MirrorStore {
 
 mod backend;
 mod range;
+
+/// A file read whose second read is interrupted once, for tests.
+#[cfg(test)]
+struct InterruptedOnce<'a> {
+    file: &'a mut std::fs::File,
+    pending: bool,
+    read: bool,
+}
+#[cfg(test)]
+impl Read for InterruptedOnce<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.pending && self.read {
+            self.pending = false;
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        self.read = true;
+        self.file.read(buffer)
+    }
+}
 
 #[cfg(test)]
 #[path = "mirror/tests.rs"]
