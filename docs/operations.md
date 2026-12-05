@@ -172,9 +172,10 @@ Steps of the vector and full-text indexes and of compaction are sized to
 full-text step is an estimate from the bytes of the index files
 ([full-text partitions](tuning.md#full-text-partitions)). A merge of
 any other index is one step over all its
-segments, and the purge of a document root is one step; both are ended after
-`step_max_duration`, without a result unless the head was already accepted and
-only its answer is late. Not bounded by it: building attribute
+segments, and the purge of the denied documents of a source, up to 256 of them,
+is one step; both are ended after `step_max_duration`, without a result unless
+the head was already accepted and only its answer is late. A purge step that is
+ended is tried again with half as many documents, down to one. Not bounded by it: building attribute
 indexes, for the first time or for another analyzer, which is one step over
 the whole table for all of them together; training a vector model once it
 runs; permission changes that are published at a boundary and the recovery at
