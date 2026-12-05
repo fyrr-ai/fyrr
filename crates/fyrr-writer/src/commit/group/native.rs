@@ -386,11 +386,73 @@ fn reads_stored(envelope: &PreparedEnvelope) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{EnvelopePayload, PreparedEnvelope, api_steps};
     use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use lance::Dataset;
     use lance::dataset::{WriteMode, WriteParams};
     use std::sync::Arc;
+
+    /// A content envelope of the contract fixture, changed by `change`.
+    fn content(change: impl FnOnce(&mut fyrr_core::envelope::ContentPayload)) -> PreparedEnvelope {
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/content.json");
+        let mut envelope: PreparedEnvelope =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        let EnvelopePayload::Content(payload) = &mut envelope.payload else {
+            panic!("a content envelope");
+        };
+        payload.filter_writes = None;
+        for document in &mut payload.documents {
+            (document.patch, document.condition, document.expected_prior_revision) =
+                (None, None, None);
+        }
+        change(payload);
+        envelope
+    }
+
+    /// A write of the API that reads what is stored (a condition, an expected
+    /// prior revision, a filter write) is a change of its own; the writes
+    /// between such writes are one change; a connector group is one.
+    #[test]
+    fn a_write_that_reads_what_is_stored_is_a_change_of_its_own() {
+        let plain = content(|_| {});
+        let condition = content(|payload| {
+            payload.documents[0].condition = Some(
+                serde_json::from_value(
+                    serde_json::json!({"field": "root_id", "op": "eq", "value": "x"}),
+                )
+                .unwrap(),
+            );
+        });
+        let prior = content(|payload| {
+            payload.documents[0].expected_prior_revision = Some("r1".into());
+        });
+        let filter = content(|payload| {
+            payload.filter_writes = Some(Box::new(fyrr_core::envelope::FilterWrites {
+                source_revision: "r2".into(),
+                revision_order: 2,
+                delete: Some(
+                    serde_json::from_value(
+                        serde_json::json!({"field": "root_id", "op": "eq", "value": "y"}),
+                    )
+                    .unwrap(),
+                ),
+                patch: None,
+            }));
+        });
+        let group = [
+            &plain, &plain, &condition, &plain, &prior, &prior, &plain, &plain, &filter,
+        ];
+        let lengths = |api| {
+            api_steps(&group, api)
+                .iter()
+                .map(|step| step.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lengths(true), [2, 1, 1, 1, 1, 2, 1]);
+        assert_eq!(lengths(false), [9]);
+        assert_eq!(api_steps(&[&condition], true).len(), 1);
+    }
 
     /// Under either manifest naming scheme, the version after an opened one
     /// exists exactly when the latest version is later: what an interrupted

@@ -2,8 +2,9 @@
 # upserts of distinct ids; four writes whose writer is killed after the first
 # Lance version of their publication, and a write once its lease has expired;
 # then eight writes that mix plain upserts with a write under a condition that
-# is not met, a patch, a delete and an upsert of what is stored. What each
-# write answers and what is published must stay main's.
+# is not met, a patch, a delete by filter (`delete_where`), a delete and an
+# upsert of what is stored. What each write answers and what is published
+# must stay main's.
 
 [fixture]
 sources = false
@@ -147,7 +148,7 @@ parallel = [
   { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "m0", text = "m0", vector = { "$vector" = 10 } }] } },
   { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "m1", text = "m1", vector = { "$vector" = 11 } }] } },
   { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d0", text = "d0 if it is d0", vector = { "$vector" = 12 } }], conditions = { d0 = { field = "root_id", op = "eq", value = "nope" } } } },
-  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "m2", text = "m2", vector = { "$vector" = 13 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { delete_where = { field = "root_id", op = "eq", value = "d5" } } },
   { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patches = [{ id = "d2", text = "d2 patched", vector = { "$vector" = 17 } }] } },
   { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d3", text = "d3", vector = { "$vector" = 3 } }] } },
   { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d1", text = "d1", vector = { "$vector" = 14 } }] } },
