@@ -19,7 +19,7 @@ use fyrr_core::attributes::{
     AttributeIndex, AttributeIndexes, AttributeSchema, IndexOption, possible_indexes,
 };
 use fyrr_core::config::{Config, ProcessEnvironment};
-use fyrr_core::identity::IdentityArtifact;
+use fyrr_core::identity::IndexedIdentity;
 use fyrr_core::mcp::*;
 use fyrr_core::publication::*;
 use lance::Dataset;
@@ -463,7 +463,7 @@ type SharedReaderResources = (
     Arc<std::sync::Mutex<AuthorizationCache>>,
     Arc<embedding::QueryEmbeddings>,
     crate::storage::ArtifactCache<PolicyArtifact>,
-    crate::storage::ArtifactCache<IdentityArtifact>,
+    crate::storage::ArtifactCache<IndexedIdentity>,
     crate::storage::HeadCache,
     ServingHead,
 );
@@ -497,8 +497,8 @@ pub struct PreparedReader {
     pub(crate) head_cache: crate::storage::HeadCache,
     policy: Arc<PolicyArtifact>,
     pub(crate) policy_cache: crate::storage::ArtifactCache<PolicyArtifact>,
-    identity: Arc<IdentityArtifact>,
-    pub(crate) identity_cache: crate::storage::ArtifactCache<IdentityArtifact>,
+    identity: Arc<IndexedIdentity>,
+    pub(crate) identity_cache: crate::storage::ArtifactCache<IndexedIdentity>,
     scope: scope::RequestScope,
     pub(crate) admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
     pub(crate) admission_build_us: u64,

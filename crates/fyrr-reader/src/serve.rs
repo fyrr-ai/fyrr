@@ -119,7 +119,7 @@ struct PreparationContext {
     control_backend: Arc<dyn object_store::ObjectStore>,
     control_root: object_store::path::Path,
     policy_cache: crate::storage::ArtifactCache<fyrr_core::publication::PolicyArtifact>,
-    identity_cache: crate::storage::ArtifactCache<fyrr_core::identity::IdentityArtifact>,
+    identity_cache: crate::storage::ArtifactCache<fyrr_core::identity::IndexedIdentity>,
     head_cache: crate::storage::HeadCache,
 }
 struct RequestTiming {

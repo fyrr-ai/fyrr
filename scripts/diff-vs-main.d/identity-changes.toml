@@ -1,0 +1,125 @@
+# Principal lookups of the HTTP reader (an API key) and of the CLI (the stdio
+# user) while the identity changes between requests: the user leaves its group,
+# the user is deactivated, and `writer keys` rotates the API key, which revokes
+# the old one at once and admits the new one once the reader reads the keys
+# again. A guard for the reader's index of principals and subjects.
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077", FYRR_TEST_NEW_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000088" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:deny"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "query"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", output = "metadata", consistency = "strong" } }
+snapshot = false
+
+[[step]]
+name = "search as the stdio user"
+run = ["reader", "search", "fixture document", "--limit", "10"]
+snapshot = false
+
+[[step]]
+name = "the user leaves the group"
+input = { epoch = 2, members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = [] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "query"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", output = "metadata", consistency = "strong" } }
+snapshot = false
+
+[[step]]
+name = "search as the stdio user"
+run = ["reader", "search", "fixture document", "--limit", "10"]
+snapshot = false
+
+[[step]]
+name = "the user is deactivated"
+input = { epoch = 3, members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = false }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "search as the stdio user"
+run = ["reader", "search", "fixture document", "--limit", "10"]
+snapshot = false
+
+[[step]]
+name = "rotate the key"
+host = "commit"
+run = ["writer", "keys"]
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000088" }
+
+[[step]]
+name = "commit the rotated key"
+host = "commit"
+run = ["writer", "commit"]
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000088" }
+
+[[step]]
+name = "query with the old key"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", output = "metadata", consistency = "strong" } }
+snapshot = false
+
+[[step]]
+name = "query with the new key"
+# The reader reads the published keys again a minute after it last did.
+sleep = 61
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_NEW_KEY" }, body = { query = "fixture document", output = "metadata", consistency = "strong" } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
