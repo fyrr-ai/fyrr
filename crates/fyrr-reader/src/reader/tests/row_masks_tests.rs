@@ -505,9 +505,14 @@ fn foreign_fragments_with_holes_fit_the_budget() {
         .collect();
     let mut old = row_masks::SegmentTable::new(1);
     assert!(old.add(0, &held, |f| f == fragments - 1, physical, &mut budget));
+    let before = budget;
     assert!(
         old.finish(&mut budget),
         "foreign rows past the budget: left {budget}"
+    );
+    assert!(
+        budget < before,
+        "the foreign rows are taken from the budget"
     );
     for f in 0..fragments - 1 {
         let all: Vec<u64> = (0..rows).map(|o| u64::from(f) << 32 | o).collect();
