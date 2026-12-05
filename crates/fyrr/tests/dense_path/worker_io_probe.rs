@@ -134,8 +134,8 @@ Incremental.catch_revision_failure = _io_probe
     let entered = metrics.with_extension("entered");
     let reads = Arc::new(AtomicUsize::new(0));
     let observed = reads.clone();
-    // The callback asks storage for each of the 64 waiting envelopes: a HEAD
-    // where the body was kept by the kind's scan.
+    // The callback asks storage for each of the 64 waiting envelopes: a GET
+    // that carries the e-tag of the kind's listing, where the scan kept the body.
     let hook: corrections::BoundaryHook = Arc::new(move |request, _, after| {
         if !after
             && (request.starts_with("GET ") || request.starts_with("HEAD "))
