@@ -162,6 +162,24 @@ pub(crate) struct Queue {
     asked: BTreeMap<String, Asked>,
     /// One of `asked` is ready.
     wake: Arc<Notify>,
+    /// The namespace whose lease the process holds for something else than its
+    /// writes, the directory pull, while its [`Hold`] lives: none of its writes is
+    /// tried, and its lease is not asked for.
+    held: Option<(String, Arc<AtomicBool>)>,
+}
+
+/// The directory pull holds the lease of a namespace. Dropped when the pull ends,
+/// however it ends, it gives the namespace back to the queue at once, also while
+/// the committer is in a turn of another namespace, and wakes it.
+pub(crate) struct Hold {
+    holds: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.holds.store(false, Ordering::Release);
+        self.wake.notify_one();
+    }
 }
 impl Queue {
     pub(crate) fn new() -> (mpsc::UnboundedSender<Write>, Self) {
@@ -175,6 +193,7 @@ impl Queue {
                 turns: BTreeMap::new(),
                 asked: BTreeMap::new(),
                 wake: Arc::default(),
+                held: None,
             },
         )
     }
@@ -257,9 +276,34 @@ impl Queue {
         self.names().any(|name| name == namespace)
     }
 
-    /// Whether the lease of `namespace` is asked for.
+    /// Whether the lease of `namespace` is asked for, or the process holds it
+    /// for something else than its writes.
     pub(crate) fn asks(&self, namespace: &str) -> bool {
-        self.asked.contains_key(namespace)
+        self.asked.contains_key(namespace) || self.held_by_pull(namespace)
+    }
+
+    /// The process holds the lease of `namespace` for something else than its
+    /// writes until the returned [`Hold`] is dropped.
+    pub(crate) fn hold(&mut self, namespace: &str) -> Hold {
+        let holds = Arc::new(AtomicBool::new(true));
+        self.held = Some((namespace.to_owned(), holds.clone()));
+        Hold {
+            holds,
+            wake: self.wake.clone(),
+        }
+    }
+
+    /// Whether a [`Hold`] is alive.
+    pub(crate) fn holding(&self) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|(_, holds)| holds.load(Ordering::Acquire))
+    }
+
+    fn held_by_pull(&self, namespace: &str) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|(name, holds)| name == namespace && holds.load(Ordering::Acquire))
     }
 
     /// A name for each write, and for each lease asked for.
@@ -270,6 +314,9 @@ impl Queue {
 
     /// From when on to go to `namespace`; none while another holds its lease.
     fn due(&self, namespace: &str, now: Instant) -> Option<Instant> {
+        if self.held_by_pull(namespace) {
+            return None;
+        }
         match self.asked.get(namespace) {
             Some(asked) => asked.ready.load(Ordering::Acquire).then_some(now),
             None => Some(self.turns.get(namespace).map_or(now, |turn| turn.due)),

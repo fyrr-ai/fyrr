@@ -3144,14 +3144,16 @@ async fn identity_write_api_serves_other_namespaces_while_the_directory_is_read_
             .send();
         tokio::spawn(request)
     };
-    let other = tokio::time::timeout(
-        Duration::from_secs(10),
-        writer.post(WRITE_KEY, "shop-a", &row("a")),
-    )
-    .await
-    .expect("another namespace is served while the pull reads");
-    assert_eq!(other, one);
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Answered while the pull still holds the lease: Keycloak holds its first
+    // request, and the pull has not failed (its HTTP timeout, 15 s, would end
+    // it). A loop that stood during the pull would answer only after that.
+    assert_eq!(writer.post(WRITE_KEY, "shop-a", &row("a")).await, one);
+    let log = || std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    assert!(
+        !log().contains("directory_pull_failed"),
+        "another namespace was served only after the pull: {}",
+        log()
+    );
     assert!(
         !waiting.is_finished(),
         "a write took the lease the pull holds"
@@ -3163,14 +3165,15 @@ async fn identity_write_api_serves_other_namespaces_while_the_directory_is_read_
     assert_eq!(answer.status(), 200);
     assert_eq!(answer.json::<Value>().await.unwrap(), one.1);
     drop(writer);
-    let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(
-        log.contains("writer_service event=directory_pull_failed code=directory_pull_failed"),
-        "{log}"
+        log().contains("writer_service event=directory_pull_failed code=directory_pull_failed"),
+        "{}",
+        log()
     );
 
-    // A stop during the read ends it well before the read's own 15 s timeout,
-    // and leaves the lease free.
+    // A stop during the read ends it before the read's own HTTP timeout, 15 s
+    // after Keycloak got the request it holds, and leaves the lease free. A pull
+    // that the stop did not end would keep the service until then.
     keycloak.open(false);
     let mut writer = Writer::start_with(&config, &root, address, &token).await;
     keycloak.arrived(2);
@@ -3180,7 +3183,10 @@ async fn identity_write_api_serves_other_namespaces_while_the_directory_is_read_
         .status()
         .unwrap();
     while writer.child.try_wait().unwrap().is_none() {
-        assert!(stopping.elapsed() < Duration::from_secs(10), "it stops");
+        assert!(
+            stopping.elapsed() < Duration::from_secs(14),
+            "it stops only at the read's own timeout"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let loaded = fyrr_core::config::load(&config).unwrap();

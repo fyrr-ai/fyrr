@@ -1,0 +1,49 @@
+# From the review of #865 (Opus, B1): `writer serve` pulls its directory beside
+# its loop. On main the loop stood during the pull, and the commit timer's tick
+# that fell into it came as soon as the pull ended. The branch must not try that
+# tick while the pull holds the lease (it would end `committer_busy` and wait a
+# whole timer more), but take it as the pull ends: the envelope that a sync
+# worker wrote during the pull is published as soon as on main.
+#
+# The Keycloak realm answers each membership request 6 s late: with one user
+# the pull holds the lease about 18 s from the service's start. The commit timer
+# fires every 15 s, so a tick falls into the pull; the next one is at 30 s.
+
+[fixture]
+documents = 8
+keycloak = { users = 1, groups = 1, delay_ms = 6000 }
+append = """
+[writer.commit]
+coalescing_timer = "15s"
+[writer.serve]
+maintenance = false
+"""
+
+# What the service's worker of `incremental` reads as it starts.
+[[step]]
+name = "content to read"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 3"] }]] }
+run = ["writer", "status"]
+snapshot = false
+
+# The directory timer fires as the service starts: the pull takes the lease. The
+# supervisor starts the source workers meanwhile; `incremental` writes its
+# envelope well before the pull ends.
+[[step]]
+name = "start the service"
+background = "service"
+run = ["writer", "serve", "--jobs", "1"]
+snapshot = false
+
+# About 6 s after the pull ends and 6 s before the timer's next tick: main has
+# published the envelope by then. A wall-clock check: on a loaded host either
+# side can be late (2 of 6 runs on 5 Dec, once each way).
+[[step]]
+name = "just after the pull"
+sleep = 24
+snapshot_parts = ["history"]
+
+[[step]]
+name = "stop the service"
+stop = "service"
+snapshot_parts = ["history"]

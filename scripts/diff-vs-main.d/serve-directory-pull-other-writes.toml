@@ -1,0 +1,85 @@
+# From the review of #865 (Astra): two writes to another namespace 4 s apart
+# during the pull. Main's loop stood, so they waited and were published together;
+# the branch publishes each as it comes, as outside a pull (accepted by the
+# owner, 2026-12-05). Everything of the configured namespace is as on main.
+
+[[expect]]
+match = '^stop the writer \| (request \w+ \w+ namespaces/diff-other/|requests by kind \w+ namespaces: )'
+why = "accepted: writes to other namespaces during the pull are published as they come"
+
+[[expect]]
+match = '^stop the writer \| messages\[\d+\]: .*"writer_service event=(published|started)"$'
+why = "accepted: one more publication of the other namespace, logged as published"
+
+[fixture]
+sources = false
+keycloak = { users = 1, groups = 1, delay_ms = 4000 }
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "namespace create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+# The directory timer fires as the service starts: the pull takes the lease.
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "first write to the other namespace"
+sleep = 1
+http = { async = "held", method = "POST", path = "/v1/namespaces/diff-other/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "held", text = "held", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "a second write to the same other namespace"
+sleep = 4
+http = { async = "other", method = "POST", path = "/v1/namespaces/diff-other/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "other", text = "other", vector = { "$vector" = 1 } }] } }
+snapshot = false
+
+[[step]]
+name = "the other namespace's answer"
+collect = "other"
+snapshot = false
+
+# Answered during the pull on the branch, after it on main: the state is
+# compared once the pull is over.
+[[step]]
+name = "the first write answer"
+collect = "held"
+snapshot = false
+
+# Every storage request of the service's life, the pull's included: no read of
+# the head while the write waits, none of a dataset reopened after a busy tick.
+# Well after the pull (about 12 s from the start) on both sides.
+[[step]]
+name = "stop the writer"
+sleep = 14
+stop = "writer"
+requests = true

@@ -228,35 +228,49 @@ pub async fn run(
     // The pinned dataset of each namespace's served version, between ticks.
     let pins = crate::commit::Pins::default();
     // The directory pull reads beside the loop. It takes the lease where its
-    // timer fires, as it did inside the loop: the commits and writes of other
-    // namespaces go on while it reads, and those of the configured namespace wait
-    // for the lease as they do for any holder.
+    // timer fires, as it did inside the loop, and the loop leaves the configured
+    // namespace alone until the pull ends, as when the pull ran in it: its
+    // commit timer is not read (a tick it missed comes at once after the pull),
+    // its writes and maintenance wait without asking for the lease, and they go
+    // on at once when the pull gives it back. Other namespaces go on.
     let mut pull: Option<tokio::task::JoinHandle<Result<serde_json::Value>>> = None;
     'serving: loop {
         // Between two rounds no turn or commit of this loop holds a lease (admin
-        // paths and sync workers take theirs outside it): a test moves the clock
-        // only here (`fyrr_core::clock::park`, test builds only).
-        while fyrr_core::clock::park_wanted("maintenance") {
+        // paths and sync workers take theirs outside it), and no directory pull
+        // does: a test moves the clock only here (`fyrr_core::clock::park`, test
+        // builds only).
+        while pull.is_none() && fyrr_core::clock::park_wanted("maintenance") {
             tokio::time::sleep(crate::worker::POLL).await;
         }
+        // A pull that ended is taken in before anything else.
+        if pull
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+        {
+            ended_pull(pulled(&mut pull).await);
+            pull = None;
+        }
+        // The configured namespace is left alone while a pull holds its lease.
+        let pulling = pull.is_some();
         tokio::select! {
             _ = &mut shutdown => break,
-            _ = directory_timer.tick(), if pull.is_none() && matches!(loaded.config.identity.directory.provider, DirectoryProvider::Keycloak|DirectoryProvider::Snapshot) => {
+            _ = directory_timer.tick(), if !pulling && matches!(loaded.config.identity.directory.provider, DirectoryProvider::Keycloak|DirectoryProvider::Snapshot) => {
                 match crate::lease::Held::acquire(&loaded.config).await {
                     Ok(lease) => {
+                        let hold = queue.hold(&loaded.config.namespace.name);
                         let (config, stop) = (loaded.config.clone(), stop_admin.clone());
                         pull = Some(tokio::spawn(async move {
+                            // Given back to the queue as the pull ends, panics included.
+                            let _hold = hold;
                             crate::directory_pull::pull_held(&config, timeout, lease, Some(stop)).await
                         }));
                     }
                     Err(error) => eprintln!("writer_service event=directory_pull_failed code={}", error.as_str()),
                 }
             },
-            pulled = pulled(&mut pull), if pull.is_some() => {
+            pulled = pulled(&mut pull), if pulling => {
                 pull = None;
-                if let Err(error) = pulled {
-                    eprintln!("writer_service event=directory_pull_failed code={}", error.as_str());
-                }
+                ended_pull(pulled);
             },
             // One at a time, so that the timer and the writes pass between two of them. One that
             // got no turn for a while gives its place up.
@@ -269,7 +283,9 @@ pub async fn run(
             },
             // The timer commits the configured namespace; the writes of the API wait
             // for no timer.
-            round = next_round(&mut timer, &mut queue, !runs.is_empty()), if loaded.config.writer.serve.committer => {
+            // No turn of maintenance, of any namespace, while a pull runs: on
+            // main none ran during it.
+            round = next_round(&mut timer, &mut queue, !runs.is_empty() && !pulling, !pulling), if loaded.config.writer.serve.committer => {
                 let namespaces = match round {
                     Round::Timer => vec![loaded.config.clone()],
                     Round::Writes => queue.namespaces().iter().map(|name| crate::write_api::named(&loaded.config, name)).collect(),
@@ -277,12 +293,20 @@ pub async fn run(
                 };
                 let mut ended = Vec::new();
                 for config in namespaces {
+                    // The pull gave the configured namespace back during this
+                    // round: it goes first, before any other turn.
+                    if pulling && !queue.holding() {
+                        break;
+                    }
                     let name = &config.namespace.name;
                     let began = std::time::Instant::now();
                     let tick = if let Round::Timer = round {
                         crate::commit::commit_until_stopped(&config, false, Some(&stop), Some(&pins)).await.map(|(_, tick)| tick)
                     } else {
-                        let one_group = runs.iter().any(|(of, run)| of == name && run.next_step());
+                        // While a pull holds the configured namespace, another
+                        // namespace publishes one group a turn: the configured one
+                        // waits for at most that group once the pull ends.
+                        let one_group = pulling || runs.iter().any(|(of, run)| of == name && run.next_step());
                         crate::commit::direct(&config, &mut queue, one_group, &stop).await
                     };
                     let failed = tick.is_err();
@@ -320,6 +344,14 @@ pub async fn run(
                     }
                 }
                 let written = matches!(round, Round::Writes);
+                if pulling {
+                    // Maintenance waits for the pull's end; the configured
+                    // namespace goes first once it is given back.
+                    for name in ended {
+                        queue.end(&name, false);
+                    }
+                    continue 'serving;
+                }
                 maintain(&loaded.config, &mut runs, &mut queue, written, &stop).await;
                 if stop.load(Ordering::Acquire) {
                     break 'serving;
@@ -363,6 +395,17 @@ pub async fn run(
     Ok(serde_json::json!({"stopped":true}))
 }
 
+/// Logs a pull that failed.
+#[allow(clippy::print_stderr)]
+fn ended_pull(pulled: Result<serde_json::Value>) {
+    if let Err(error) = pulled {
+        eprintln!(
+            "writer_service event=directory_pull_failed code={}",
+            error.as_str()
+        );
+    }
+}
+
 /// The end of the running directory pull; never, without one.
 async fn pulled(
     pull: &mut Option<tokio::task::JoinHandle<Result<serde_json::Value>>>,
@@ -386,9 +429,10 @@ async fn next_round(
     timer: &mut tokio::time::Interval,
     queue: &mut crate::commit::Queue,
     maintains: bool,
+    timed: bool,
 ) -> Round {
     tokio::select! {
-        _ = timer.tick() => Round::Timer,
+        _ = timer.tick(), if timed => Round::Timer,
         () = queue.ready() => Round::Writes,
         () = tokio::time::sleep(crate::commit::GAP), if maintains => Round::Pause,
     }
