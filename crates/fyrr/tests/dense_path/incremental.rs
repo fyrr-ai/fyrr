@@ -9970,13 +9970,22 @@ async fn incremental_a_commit_reads_each_waiting_envelope_once_on_real_s3() {
 /// revisions are asked for, as without the index: the kept body is the one its
 /// read returned, so the e-tag the later GET asks with is that read's, which
 /// the restored object no longer has.
+///
+/// Storage keeps the first bytes throughout. The proxy answers every plain GET
+/// of the envelope (the reads that fill the index) with the changed bytes and
+/// an e-tag of their own, as storage answers a read made while the object was
+/// changed; the conditional GETs reach RustFS, which compares the e-tag they
+/// ask with against the restored object. What is answered is decided per
+/// request, on the proxy thread that carries it, so neither the order of the
+/// worker's concurrent requests nor their timing plays a part.
 #[tokio::test]
 #[ignore = "real CLI and real S3; scripts/ci"]
 async fn incremental_an_envelope_changed_and_restored_around_its_read_is_seen_restored_on_real_s3()
 {
+    use std::cell::Cell;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     };
     let (worker, _commit, root) = fixture_on(Backend::S3);
     input(
@@ -10004,41 +10013,72 @@ async fn incremental_an_envelope_changed_and_restored_around_its_read_is_seen_re
         &root,
         json!({"epoch":2,"record_revisions":["pending"],"content":[]}),
     );
-    let (changing, restored) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let (hook_changing, hook_restored) = (changing.clone(), restored.clone());
+    thread_local! {
+        /// Whether the request this proxy thread carries is a plain GET of the
+        /// envelope.
+        static PLAIN: Cell<bool> = const { Cell::new(false) };
+    }
     // The request names the key percent-encoded: its file name is plain.
     let key = format!("/{}", path.filename().unwrap());
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
-        if after {
-            return false;
-        }
-        let put = |bytes: Vec<u8>| {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(store.put(&path, bytes.into())).unwrap();
-        };
-        // The scan's read, the first of the run, finds the changed object.
-        // Before the next request of the run, which comes once that read is
-        // answered and its body taken, the object is as it was.
-        if hook_changing.load(Ordering::SeqCst) {
-            if !hook_restored.swap(true, Ordering::SeqCst) {
-                put(original.to_vec());
+    let is_envelope = {
+        let key = key.clone();
+        move |request: &str| request.starts_with("GET ") && request.contains(&key)
+    };
+    let (plain, conditional) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (hook_plain, hook_conditional) = (plain.clone(), conditional.clone());
+    let hook_is_envelope = is_envelope.clone();
+    // Before a GET is sent: its headers say whether it asks with an e-tag.
+    let hook: super::corrections::BoundaryHook = Arc::new(move |request, headers, after| {
+        if !after && hook_is_envelope(request) {
+            let asks = String::from_utf8_lossy(headers)
+                .to_ascii_lowercase()
+                .contains("\r\nif-none-match:");
+            if asks {
+                hook_conditional.fetch_add(1, Ordering::SeqCst);
+            } else {
+                hook_plain.fetch_add(1, Ordering::SeqCst);
             }
-        } else if request.starts_with("GET ") && request.contains(&key) {
-            put(changed.clone());
-            hook_changing.store(true, Ordering::SeqCst);
+            PLAIN.with(|plain| plain.set(!asks));
         }
         false
     });
-    let (endpoint, _proxy) = super::corrections::proxy_at_boundary(
+    // Once it is answered, on the same thread: a plain read gets the changed
+    // bytes, under an e-tag the restored object does not have.
+    let transform: super::corrections::ResponseTransform = Arc::new(move |request, response| {
+        if !is_envelope(request) || !PLAIN.with(|plain| plain.replace(false)) {
+            return;
+        }
+        let text = String::from_utf8_lossy(response).into_owned();
+        let (head, _) = text.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let mut rewritten = String::new();
+        for line in head.split("\r\n") {
+            let name = line
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            match name.as_str() {
+                "content-length" => {
+                    rewritten.push_str(&format!("content-length: {}\r\n", changed.len()));
+                }
+                "etag" => rewritten.push_str("etag: \"changed-while-read\"\r\n"),
+                _ => {
+                    rewritten.push_str(line);
+                    rewritten.push_str("\r\n");
+                }
+            }
+        }
+        rewritten.push_str("\r\n");
+        let mut bytes = rewritten.into_bytes();
+        bytes.extend_from_slice(&changed);
+        *response = bytes;
+    });
+    let (endpoint, _proxy) = super::corrections::proxy_transform(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
-        Arc::new(AtomicBool::new(false)),
-        hook,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        transform,
+        Some(hook),
     );
     let proxied = super::corrections::proxied(&worker, &endpoint);
     let output = worker_command(&proxied)
@@ -10050,7 +10090,15 @@ async fn incremental_an_envelope_changed_and_restored_around_its_read_is_seen_re
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert!(changing.load(Ordering::SeqCst) && restored.load(Ordering::SeqCst));
+    // The index was filled from a changed read, and the revisions were asked
+    // for with an e-tag: else the case shows nothing.
+    assert!(plain.load(Ordering::SeqCst) >= 1);
+    assert!(conditional.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        original,
+        "storage keeps the first bytes"
+    );
     let seen: Value =
         serde_json::from_slice(&std::fs::read(root.join("revisions-seen.json")).unwrap()).unwrap();
     assert_eq!(
