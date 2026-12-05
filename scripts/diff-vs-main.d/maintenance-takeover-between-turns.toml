@@ -28,8 +28,9 @@ run = ["writer", "commit"]
 name = "writer maintain"
 host = "commit"
 run = ["writer", "maintain"]
-# How many turns the run takes depends on time, and with them its requests.
-requests = false
+# Two turns: the first ends after its held compaction step. In the second, after
+# another holder had the lease, the run reads as main does.
+requests = "local"
 events = [
   { phase = "after", method = "PUT", path = "/_versions/", do = "sleep", seconds = 10.5 },
   { phase = "after", method = "PUT", path = "/head\\.json$", body = "1970-01-01T00:00:00", do = "run", steps = [
@@ -42,3 +43,4 @@ events = [
 name = "writer maintain again"
 host = "commit"
 run = ["writer", "maintain"]
+requests = "local"

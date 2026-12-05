@@ -1,7 +1,7 @@
 # #756, after the review of #862 (Astra, round 1): every manifest read of a run takes
 # 1.7 s, with a step of 15s. Both runs end in `maintenance_step_deadline`, with the same
 # objects, history and readable documents; the next two runs, with reads at their usual
-# speed, make the same requests and leave the same state on both. (Where only the older
+# speed, leave the same state on both and read fewer manifests here. (Where only the older
 # manifests are slow, main ends in the deadline at the second walk of the history and
 # the branch takes that walk from what the run read and completes; main completes the
 # same way with a step of 20 s.)
@@ -14,6 +14,10 @@ config = { all = "[writer.maintenance]\nstep_max_duration = '15s'\n" }
 [[expect]]
 match = '^slow maintain \| '
 why = "the branch reads fewer manifests, so fewer of the slow reads fire"
+
+[[expect]]
+match = '^writer maintain( \(2\))? \| (request GET ok publications/|requests by kind GET publications)'
+why = "the run reads each retained manifest once"
 
 [[step]]
 name = "change a file 1"
@@ -447,8 +451,10 @@ events = [
 name = "writer maintain"
 host = "commit"
 run = ["writer", "maintain"]
+requests = "local"
 
 [[step]]
 name = "writer maintain"
 host = "commit"
 run = ["writer", "maintain"]
+requests = "local"

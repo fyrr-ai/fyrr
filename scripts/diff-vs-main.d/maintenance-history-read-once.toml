@@ -136,9 +136,11 @@ snapshot = false
 name = "writer maintain"
 host = "commit"
 run = ["writer", "maintain"]
+requests = "local"
 
 # A second run, whose history holds the first one's publications.
 [[step]]
 name = "writer maintain"
 host = "commit"
 run = ["writer", "maintain"]
+requests = "local"
