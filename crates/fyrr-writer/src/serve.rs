@@ -96,7 +96,8 @@ pub async fn run(
     let config = loaded.config.clone();
     let path = path.to_owned();
     let observed = heads.clone();
-    let supervisor = tokio::task::spawn_blocking(move || {
+    // Without sources nothing is supervised, and no thread wakes to look.
+    let supervisor = (!config.sources.is_empty()).then(|| tokio::task::spawn_blocking(move || {
         let mut due = vec![fyrr_core::clock::now(); config.sources.len()];
         // Where a pass starts, so that a source is not always the first to be served.
         let mut first = 0;
@@ -213,7 +214,7 @@ pub async fn run(
         }
         // Running::drop kills and reaps only supervisor-owned worker groups.
         drop(running);
-    });
+    }));
     let mut timer =
         tokio::time::interval(loaded.config.writer.commit.coalescing_timer.as_duration());
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -224,6 +225,8 @@ pub async fn run(
         tokio::time::interval(loaded.config.identity.directory.sync_interval.as_duration());
     directory_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut runs = Runs::new();
+    // The pinned dataset of each namespace's served version, between ticks.
+    let pins = crate::commit::Pins::default();
     'serving: loop {
         // Between two rounds no turn or commit of this loop holds a lease (admin
         // paths and sync workers take theirs outside it): a test moves the clock
@@ -260,7 +263,7 @@ pub async fn run(
                     let name = &config.namespace.name;
                     let began = std::time::Instant::now();
                     let tick = if let Round::Timer = round {
-                        crate::commit::commit_until_stopped(&config, false, Some(&stop)).await.map(|(_, tick)| tick)
+                        crate::commit::commit_until_stopped(&config, false, Some(&stop), Some(&pins)).await.map(|(_, tick)| tick)
                     } else {
                         let one_group = runs.iter().any(|(of, run)| of == name && run.next_step());
                         crate::commit::direct(&config, &mut queue, one_group, &stop).await
@@ -330,7 +333,9 @@ pub async fn run(
         shutdown.abort();
         let _ = shutdown.await;
     }
-    supervisor.await.map_err(|_| WriterError::WorkerFailure)?;
+    if let Some(supervisor) = supervisor {
+        supervisor.await.map_err(|_| WriterError::WorkerFailure)?;
+    }
     if let Some(task) = admin {
         task.await.map_err(|_| WriterError::AdminServiceFailed)??;
     }

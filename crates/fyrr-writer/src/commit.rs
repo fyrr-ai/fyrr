@@ -1086,6 +1086,60 @@ pub struct Tick {
     pub(crate) maintenance: Due,
 }
 
+/// What identifies a pinned dataset: the storage, the namespace, its
+/// incarnation and the Lance version its head serves.
+type PinKey = (String, String, String, u64);
+/// Per storage and namespace: the key of the kept dataset, and the dataset.
+type PinMap = std::collections::HashMap<(String, String), (PinKey, std::sync::Arc<Dataset>)>;
+
+/// The pinned dataset of each namespace's served version, kept by a writer
+/// service between ticks: an idle tick under the same head opens none. A
+/// namespace deleted and created again has another incarnation, so it never
+/// takes the handle of the one before; an entry is dropped when a tick of its
+/// namespace fails.
+#[derive(Debug, Default)]
+pub struct Pins(tokio::sync::Mutex<PinMap>);
+
+impl Pins {
+    fn namespace(config: &Config) -> (String, String) {
+        (config.storage.uri.clone(), config.namespace.name.clone())
+    }
+
+    /// The pinned dataset of `head`'s served version, opened only when it is
+    /// not the one kept.
+    pub(crate) async fn pinned(
+        &self,
+        config: &Config,
+        head: &ServingHead,
+    ) -> Result<std::sync::Arc<Dataset>> {
+        let content = head
+            .content
+            .as_ref()
+            .ok_or(WriterError::PublicationUnavailable)?;
+        let namespace = Self::namespace(config);
+        let key = (
+            namespace.0.clone(),
+            namespace.1.clone(),
+            head.incarnation.clone(),
+            content.lance_version,
+        );
+        let mut kept = self.0.lock().await;
+        if let Some((held, dataset)) = kept.get(&namespace)
+            && *held == key
+        {
+            return Ok(dataset.clone());
+        }
+        kept.remove(&namespace);
+        let dataset = std::sync::Arc::new(fyrr_reader::storage::pinned(config, head).await?);
+        kept.insert(namespace, (key, dataset.clone()));
+        Ok(dataset)
+    }
+
+    async fn forget(&self, config: &Config) {
+        self.0.lock().await.remove(&Self::namespace(config));
+    }
+}
+
 /// A service stops only between fully published groups, then releases its lease.
 /// The lease costs two writes of the head, so a namespace with nothing to
 /// commit is looked at by reads alone: the answer says whether the lease was
@@ -1094,6 +1148,22 @@ pub async fn commit_until_stopped(
     config: &Config,
     stage_timings: bool,
     stop: Option<&std::sync::atomic::AtomicBool>,
+    pins: Option<&Pins>,
+) -> Result<(CommitReceipt, Tick)> {
+    let result = tick(config, stage_timings, stop, pins).await;
+    if result.is_err()
+        && let Some(pins) = pins
+    {
+        pins.forget(config).await;
+    }
+    result
+}
+
+async fn tick(
+    config: &Config,
+    stage_timings: bool,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    pins: Option<&Pins>,
 ) -> Result<(CommitReceipt, Tick)> {
     let head = crate::lease::LeaseGuard::peek(config).await?;
     // Every tick takes the namespace's current settings: a long-running service
@@ -1118,7 +1188,7 @@ pub async fn commit_until_stopped(
     }
     // What the idle check reads of the log, the drain need not read again.
     let mut read = Read::default();
-    if group::idle(config, &head, &policy, &mut read).await? {
+    if group::idle(config, &head, &policy, &mut read, pins).await? {
         let (receipt, maintenance) = served_receipt(config, &head).await?;
         let tick = Tick {
             published: false,

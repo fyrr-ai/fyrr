@@ -68,14 +68,15 @@ nothing:
 | `GET` policy | 0 (once per policy generation) |
 | `GET` identity, and the inputs it names | 0 (once per identity generation) |
 | `GET` publication manifest | 0 (once per publication) |
-| `HEAD` and `GET` of the dataset | 7 |
+| `HEAD` of the manifest of the version after the served one | 1 |
 | `LIST` envelopes | 1 |
-| `LIST` of the dataset's `_versions/` on S3 | 1 (estimate: the local store of the tests does not show it) |
 | `PUT` | 0 |
 
-That is 9 `GET` or `HEAD` (8 without sources) and at least 2 `LIST` per
-tick on S3 Standard (the measured run, on local storage and without
-sources, saw 8 and 1). A process keeps the policy, identity and manifest it
+That is 3 `GET` or `HEAD` (2 without sources) and 1 `LIST` per tick, on
+local storage and on S3 alike (measured). The `HEAD` asks whether a commit
+was interrupted after it wrote a version the head never published. A
+service keeps the dataset it opened for the served version, so a tick under
+an unchanged head opens none and lists no versions. A process keeps the policy, identity and manifest it
 read, by namespace incarnation and digest, so a tick reads them again only
 after a publication changed them. It does not grow with the number of
 publications; the envelope `LIST` grows by one per 1,000 envelopes kept
@@ -84,12 +85,12 @@ timer:
 
 | `coalescing_timer` | Ticks per month | Cost per month |
 | --- | --- | --- |
-| `10s` | 259,200 | $3.53 |
-| `60s` (default) | 43,200 | $0.59 |
-| `5m` | 8,640 | $0.12 |
+| `10s` | 259,200 | $1.61 |
+| `60s` (default) | 43,200 | $0.27 |
+| `5m` | 8,640 | $0.05 |
 
-At the default timer the 388,800 `GET` or `HEAD` cost $0.16 and the 86,400
-`LIST` at least $0.43. With `writer.serve.committer = false` only the watch
+At the default timer the 129,600 `GET` or `HEAD` cost $0.05 and the 43,200
+`LIST` $0.22. With `writer.serve.committer = false` only the watch
 task remains: one head `GET` per timer, 43,200 a month, $0.017. A service
 without sources starts no watch task, so it then reads nothing.
 
@@ -176,7 +177,7 @@ changes writes no envelope, and an idle commit publishes nothing.
 A month of a deployment adds up from four parts:
 
 1. **Readers:** `R` × $0.03 for the version check at 30 s.
-2. **Writer service:** about $0.64 for the idle committer at 60 s.
+2. **Writer service:** about $0.32 for the idle committer at 60 s.
 3. **New versions:** the table above, for the writer and for each reader.
 4. **Sync workers:** the due passes of each kind of each source, plus the
    history walk: $0.0004 per 1,000 publications per worker. The examples
@@ -189,8 +190,8 @@ sources have `permissions = "fixed"`, so two kinds each, content every
 
 | Deployment | Readers | Writer idle | New versions | Sync workers | First month |
 | --- | --- | --- | --- | --- | --- |
-| Quiet: 1 reader, 1 source, one change a day | $0.03 | $0.64 | $0.02 | about $0.10 | about $0.79 |
-| Team: 2 readers, 3 sources, changes every 15 min | $0.07 | $0.64 | $1.67 | about $10 | about $13 |
+| Quiet: 1 reader, 1 source, one change a day | $0.03 | $0.32 | $0.02 | about $0.10 | about $0.47 |
+| Team: 2 readers, 3 sources, changes every 15 min | $0.07 | $0.32 | $1.67 | about $10 | about $12 |
 
 In the team example most of the cost is the history walk of the sync
 workers. At the end of the first month it runs at about $20 a month, and it
