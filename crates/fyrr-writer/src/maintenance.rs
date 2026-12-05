@@ -264,28 +264,47 @@ fn max_dimensions(config: &Config) -> usize {
         .unwrap_or(1) as usize
 }
 
-/// The indexes whose merge step ran out of time, by namespace and name, with the head version the
-/// turn that skipped them ended at. In memory: a `writer serve` keeps it between runs. Until the
-/// head is another version (a new publication) neither `maintain` nor `due` tries them again, so a
-/// step that does not fit its deadline is wasted once per publication, never on every tick. A skip
-/// ends only with a new content version: an identity-only publication keeps `lance_version`, and
-/// the data it would merge is the same.
-static MERGE_SKIPPED: std::sync::Mutex<BTreeMap<(String, String), u64>> =
+/// The indexes whose merge step ran out of time, by namespace and name, with the incarnation and
+/// head version the turn that skipped them ended at. In memory: a `writer serve` keeps it between
+/// runs. Until the head is another version (a new publication) neither `maintain` nor `due` tries
+/// them again, so a step that does not fit its deadline is wasted once per publication, never on
+/// every tick. A skip ends only with a new content version: an identity-only publication keeps
+/// `lance_version`, and the data it would merge is the same. A namespace deleted and created again
+/// under its name is another incarnation, whose dataset counts its versions from the start: a skip
+/// of the old one never holds for it.
+///
+/// An entry lives until a lookup finds its namespace at another incarnation or a later version,
+/// where it can never hold again, or until a later skip of the same index replaces it. So it holds
+/// at most one entry per namespace name and index; those of a namespace this process never looks
+/// at again (deleted, or no longer maintained here) stay, each the size of its key.
+static MERGE_SKIPPED: std::sync::Mutex<BTreeMap<(String, String), (String, u64)>> =
     std::sync::Mutex::new(BTreeMap::new());
 
-fn merge_skipped(namespace: &str, index: &str, version: u64) -> bool {
-    MERGE_SKIPPED
+fn merge_skipped(namespace: &str, incarnation: &str, index: &str, version: u64) -> bool {
+    let mut skipped = MERGE_SKIPPED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(namespace.to_owned(), index.to_owned()))
-        .is_some_and(|&skipped| skipped == version)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (namespace.to_owned(), index.to_owned());
+    match skipped.get(&key) {
+        Some((at, skip)) if at == incarnation && *skip == version => true,
+        // A lookup at an earlier version, from a head read before the skip, leaves it be.
+        Some((at, skip)) if at == incarnation && *skip > version => false,
+        Some(_) => {
+            skipped.remove(&key);
+            false
+        }
+        None => false,
+    }
 }
 
-fn skip_merge(namespace: &str, index: &str, version: u64) {
+fn skip_merge(namespace: &str, incarnation: &str, index: &str, version: u64) {
     MERGE_SKIPPED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((namespace.to_owned(), index.to_owned()), version);
+        .insert(
+            (namespace.to_owned(), index.to_owned()),
+            (incarnation.to_owned(), version),
+        );
 }
 
 /// The column of the vector index `name`: the one that `merge_tier` packs, as against the scalar
@@ -354,7 +373,13 @@ pub(crate) fn due(config: &Config, manifest: &ContentManifest) -> Due {
     // Two neighbors of a crowded index are copied into one segment.
     let target = copy_rows(config, max_dimensions(config));
     let crowded = manifest.merge_pair_rows.iter().any(|(index, &pair)| {
-        pair <= target && !merge_skipped(&config.namespace.name, index, manifest.lance_version)
+        pair <= target
+            && !merge_skipped(
+                &config.namespace.name,
+                &manifest.incarnation,
+                index,
+                manifest.lance_version,
+            )
     });
     let deletions = manifest
         .files
@@ -752,9 +777,14 @@ pub(crate) async fn turn(
             }
             if result.is_ok() {
                 // The turn's own publications moved the head on: the skips follow it.
-                let end = version(&lease.head().await?);
+                let head = lease.head().await?;
                 for index in &run.skipped {
-                    skip_merge(&config.namespace.name, index, end);
+                    skip_merge(
+                        &config.namespace.name,
+                        &head.incarnation,
+                        index,
+                        version(&head),
+                    );
                 }
             }
             result
@@ -917,7 +947,12 @@ async fn turn_held(
             // An index that ran out of time on this version waits for a new publication.
             if run.merged.contains(&name)
                 || run.skipped.contains(&name)
-                || merge_skipped(&config.namespace.name, &name, version(&head))
+                || merge_skipped(
+                    &config.namespace.name,
+                    &head.incarnation,
+                    &name,
+                    version(&head),
+                )
             {
                 continue;
             }
@@ -1084,7 +1119,12 @@ fn crowded(config: &Config, run: &Run, manifest: &ContentManifest) -> Option<Str
         .filter(|&(name, segments)| {
             segments > INDEX_SEGMENT_LIMIT
                 && !run.skipped.contains(name)
-                && !merge_skipped(&config.namespace.name, name, manifest.lance_version)
+                && !merge_skipped(
+                    &config.namespace.name,
+                    &manifest.incarnation,
+                    name,
+                    manifest.lance_version,
+                )
         })
         .max_by_key(|&(name, segments)| (segments, vector_column(config, name).is_none()))
         .map(|(name, _)| name.clone())
@@ -1114,6 +1154,7 @@ async fn merge_once(
     }
     let start = std::time::Instant::now();
     let at = version(&head);
+    let incarnation = head.incarnation.clone();
     match within_step(
         config,
         merge_step(config, lease, dataset, head, name.to_owned()),
@@ -1130,7 +1171,7 @@ async fn merge_once(
         // `due` does not run maintenance for it again on every tick.
         Ok(None) => {
             if segments > INDEX_SEGMENT_LIMIT {
-                skip_merge(&config.namespace.name, name, at);
+                skip_merge(&config.namespace.name, &incarnation, name, at);
                 run.skipped.insert(name.to_owned());
             }
             Ok(None)
@@ -1138,7 +1179,7 @@ async fn merge_once(
         // The other indexes and the steps after the merges still run.
         Err(WriterError::MaintenanceStepDeadline) => {
             // Recorded now: a later step of this run may fail before the run ends.
-            skip_merge(&config.namespace.name, name, at);
+            skip_merge(&config.namespace.name, &incarnation, name, at);
             run.skipped.insert(name.to_owned());
             crate::telemetry::index_merge_skipped(name);
             command_recover(config, lease, run, log_read).await?;
@@ -2790,8 +2831,8 @@ mod purge_tests {
 #[cfg(test)]
 mod merge_run_tests {
     use super::{
-        Extent, INDEX_SEGMENT_LIMIT, REWRITE_BYTES_PER_SECOND, compaction_fits, crowded_pair_rows,
-        due, merge_skipped, runs, skip_merge,
+        Extent, INDEX_SEGMENT_LIMIT, MERGE_SKIPPED, REWRITE_BYTES_PER_SECOND, compaction_fits,
+        crowded_pair_rows, due, merge_skipped, runs, skip_merge,
     };
 
     #[test]
@@ -2923,20 +2964,72 @@ mod merge_run_tests {
         assert!(due(&config, &manifest).any());
         // The merge ran out of time at the version the run began with, and the run then failed
         // before it published: the manifest is still that version.
-        skip_merge("due-skip", "vector_idx", manifest.lance_version);
+        skip_merge(
+            "due-skip",
+            &manifest.incarnation,
+            "vector_idx",
+            manifest.lance_version,
+        );
         assert!(!due(&config, &manifest).any());
+        // The namespace deleted and created again under its name: its new dataset reached the
+        // same version, with the same crowded index. The skip was of the deleted one.
+        let deleted = std::mem::replace(&mut manifest.incarnation, "inc-recreated".into());
+        assert!(due(&config, &manifest).any());
+        // The incarnation that skipped it, at its next version, may merge again.
+        manifest.incarnation = deleted;
+        skip_merge(
+            "due-skip",
+            &manifest.incarnation,
+            "vector_idx",
+            manifest.lance_version,
+        );
         manifest.lance_version += 1;
         assert!(due(&config, &manifest).any());
     }
 
     #[test]
-    fn a_skipped_index_waits_for_a_new_version() {
-        assert!(!merge_skipped("skip-ns", "vector_idx", 7));
-        skip_merge("skip-ns", "vector_idx", 7);
-        assert!(merge_skipped("skip-ns", "vector_idx", 7));
-        assert!(!merge_skipped("skip-ns", "vector_idx", 8));
-        assert!(!merge_skipped("skip-ns", "readers_idx", 7));
-        assert!(!merge_skipped("other-ns", "vector_idx", 7));
+    fn a_skipped_index_waits_for_a_new_version_of_its_incarnation() {
+        assert!(!merge_skipped("skip-ns", "a", "vector_idx", 7));
+        skip_merge("skip-ns", "a", "vector_idx", 7);
+        assert!(merge_skipped("skip-ns", "a", "vector_idx", 7));
+        // A head read before the skip, at an earlier version, leaves it in place.
+        assert!(!merge_skipped("skip-ns", "a", "vector_idx", 6));
+        assert!(merge_skipped("skip-ns", "a", "vector_idx", 7));
+        assert!(!merge_skipped("skip-ns", "a", "readers_idx", 7));
+        assert!(!merge_skipped("other-ns", "a", "vector_idx", 7));
+        // Another incarnation of the name at the same version: never the skipped dataset.
+        assert!(!merge_skipped("skip-ns", "b", "vector_idx", 7));
+        skip_merge("skip-ns", "a", "vector_idx", 7);
+        assert!(!merge_skipped("skip-ns", "a", "vector_idx", 8));
+        assert!(
+            !merge_skipped("skip-ns", "a", "vector_idx", 7),
+            "a later version ends it"
+        );
+    }
+
+    /// The registry holds what can still suppress a merge: a lookup of its namespace at another
+    /// incarnation or a later version retires an entry, so names that churn leave nothing behind.
+    #[test]
+    fn skips_of_namespaces_that_moved_on_are_retired() {
+        let held = || {
+            MERGE_SKIPPED
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(namespace, _)| namespace.starts_with("churn-"))
+                .count()
+        };
+        for n in 0..10_000 {
+            skip_merge(&format!("churn-{n}"), "a", "vector_idx", 7);
+        }
+        assert_eq!(held(), 10_000);
+        for n in 0..5_000 {
+            assert!(!merge_skipped(&format!("churn-{n}"), "a", "vector_idx", 8));
+        }
+        for n in 5_000..10_000 {
+            assert!(!merge_skipped(&format!("churn-{n}"), "b", "vector_idx", 7));
+        }
+        assert_eq!(held(), 0);
     }
 }
 
