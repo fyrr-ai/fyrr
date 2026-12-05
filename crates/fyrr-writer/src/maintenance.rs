@@ -1057,11 +1057,13 @@ async fn turn_held(
     // One retained set for both cleanups: a manifest goes only with the
     // version files that this set protects. Each part is done once in a run.
     let mut head = boundary(config, lease, log_read).await?;
-    let mut kept = within_step(
-        config,
-        retained_kept(config, &head, run.oldest, &mut run.chain),
-    )
-    .await?;
+    // Once the history is cut, or while files of a version stay protected, no part
+    // left reads the retained set.
+    let mut kept = Vec::new();
+    if run.cleanup < 2 || (run.cleanup == 2 && run.protected == 0) {
+        let walk = retained_kept(config, &head, run.oldest, &mut run.chain);
+        kept = within_step(config, walk).await?;
+    }
     if run.cleanup == 0 {
         // Before the cleanup lists the log: what a members cursor confirmed under an
         // epoch that it has left is then in it.
@@ -1124,8 +1126,6 @@ async fn turn_held(
     // only once the version cleanup of this run has left none behind.
     if run.cleanup == 2 && run.protected == 0 {
         run.deleted_files += superseded_history(config, lease, log_read, &head, &kept).await?;
-        // What it deleted is read no more.
-        run.chain.read.clear();
         run.cleanup = 3;
         if turn.step() {
             return Ok(Outcome::GoesOn);
