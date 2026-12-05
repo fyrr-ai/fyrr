@@ -7,7 +7,7 @@ use fyrr_core::config::Config;
 use fyrr_core::limits::digest;
 use fyrr_core::publication::{Lease, ServingHead};
 use fyrr_core::{Contract, SchemaVersion, write_contract};
-use fyrr_reader::storage::{StorageError, namespace_store};
+use fyrr_reader::storage::{StorageError, delete_if_match, namespace_store};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
 use std::sync::Arc;
@@ -115,6 +115,91 @@ pub(crate) async fn cas_put<T: Contract>(
     result
 }
 
+/// A stored document that carries the lease it is held under.
+pub(crate) trait Leased: Contract + Clone {
+    fn lease(&mut self) -> &mut Option<Lease>;
+}
+macro_rules! leased {
+    ($($document:ty),*) => {$(impl Leased for $document {
+        fn lease(&mut self) -> &mut Option<Lease> { &mut self.lease }
+    })*};
+}
+leased!(ServingHead, fyrr_core::connector::CursorState);
+
+/// A document held under its lease: as it was last written, the version a write
+/// must replace, and the instant its stored expiry is counted from. That instant
+/// is taken before the write that stored the expiry, not at its answer, so the
+/// local guard never outlives the lease it wrote (#709).
+#[derive(Debug)]
+pub(crate) struct HeldLease<D> {
+    pub(crate) document: D,
+    pub(crate) version: UpdateVersion,
+    pub(crate) since: Instant,
+}
+
+impl<D: Leased> HeldLease<D> {
+    /// Writes `document` in `mode`; with `ttl`, its lease runs for `ttl` from now.
+    pub(crate) async fn take(
+        store: &dyn ObjectStore,
+        path: &Path,
+        mut document: D,
+        mode: PutMode,
+        ttl: Option<Duration>,
+    ) -> Result<Self, object_store::Error> {
+        let since = Instant::now();
+        if let (Some(ttl), Some(lease)) = (ttl, document.lease()) {
+            lease.expires_at = fyrr_core::clock::now() + ttl;
+        }
+        let version = cas_put(store, path, &document, mode).await?;
+        Ok(Self {
+            document,
+            version,
+            since,
+        })
+    }
+
+    /// [`take`](Self::take) in place of the held version; without `ttl`, the
+    /// lease runs from where it did.
+    pub(crate) async fn write(
+        &mut self,
+        store: &dyn ObjectStore,
+        path: &Path,
+        document: D,
+        ttl: Option<Duration>,
+    ) -> Result<(), object_store::Error> {
+        let mode = PutMode::Update(self.version.clone());
+        let held = Self::take(store, path, document, mode, ttl).await?;
+        let since = ttl.map_or(self.since, |_| held.since);
+        *self = Self { since, ..held };
+        Ok(())
+    }
+
+    /// Within `ttl` of `since`, and its stored expiry not past.
+    pub(crate) fn live(&mut self, ttl: Duration) -> bool {
+        self.since.elapsed() < ttl
+            && (self.document.lease())
+                .as_ref()
+                .is_some_and(|l| l.expires_at > fyrr_core::clock::now())
+    }
+
+    /// Renews the lease for `ttl`. A failed write ends it here too.
+    pub(crate) async fn renew(
+        &mut self,
+        store: &dyn ObjectStore,
+        path: &Path,
+        ttl: Duration,
+    ) -> Result<(), object_store::Error> {
+        let document = self.document.clone();
+        let renewed = self.write(store, path, document, Some(ttl)).await;
+        if renewed.is_err()
+            && let Some(lease) = self.document.lease()
+        {
+            lease.expires_at = fyrr_core::clock::now();
+        }
+        renewed
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeadStatus {
     Live,
@@ -124,9 +209,7 @@ enum HeadStatus {
 
 #[derive(Debug)]
 struct HeldHead {
-    head: ServingHead,
-    expected: UpdateVersion,
-    renewed: Instant,
+    held: HeldLease<ServingHead>,
     status: HeadStatus,
 }
 
@@ -229,10 +312,9 @@ impl LeaseGuard {
     }
 
     pub async fn acquire(config: &Config) -> Result<Arc<Self>> {
+        // Before the lease is taken: a failure after it would leave it held.
+        let observed = fyrr_reader::storage::observed_durability(config)?;
         let (store, path, expected, mut head) = free_head(config).await?;
-        // The local guard runs from the instant the stored expiry is counted
-        // from, not from the answer: it never outlives the lease it wrote.
-        let started = Instant::now();
         let now = fyrr_core::clock::now();
         let ttl = fyrr_reader::storage::lease_ttl();
         let lease = new_lease(
@@ -242,22 +324,21 @@ impl LeaseGuard {
             format!("{}:{}:{now:?}", config.namespace.name, std::process::id()).as_bytes(),
         )?;
         head.lease = Some(lease.clone());
-        let result = cas_put(store.as_ref(), &path, &head, PutMode::Update(expected))
+        let mode = PutMode::Update(expected);
+        let held = HeldLease::take(store.as_ref(), &path, head, mode, Some(ttl))
             .await
             .map_err(|error| match error {
                 object_store::Error::Precondition { .. } => WriterError::CommitterBusy,
                 _ => WriterError::StorageUnavailable,
             })?;
         Ok(Arc::new(Self {
-            observed: fyrr_reader::storage::observed_durability(config)?,
+            observed,
             store,
             path,
             lease,
             ttl,
             state: Mutex::new(HeldHead {
-                head,
-                expected: result,
-                renewed: started,
+                held,
                 status: HeadStatus::Live,
             }),
         }))
@@ -267,24 +348,17 @@ impl LeaseGuard {
         &self.lease
     }
 
-    fn live(&self, state: &HeldHead) -> Result<()> {
-        if state.status != HeadStatus::Live
-            || state.renewed.elapsed() >= self.ttl
-            || state
-                .head
-                .lease
-                .as_ref()
-                .is_none_or(|l| l.expires_at <= fyrr_core::clock::now())
-        {
+    fn live(&self, state: &mut HeldHead) -> Result<()> {
+        if state.status != HeadStatus::Live || !state.held.live(self.ttl) {
             return Err(WriterError::LeaseLost);
         }
         Ok(())
     }
 
     pub async fn head(&self) -> Result<ServingHead> {
-        let state = self.state.lock().await;
-        self.live(&state)?;
-        Ok(state.head.clone())
+        let mut state = self.state.lock().await;
+        self.live(&mut state)?;
+        Ok(state.held.document.clone())
     }
 
     /// [`head`](Self::head), and the stored head still names this holder: a
@@ -292,7 +366,13 @@ impl LeaseGuard {
     /// storage gave to another.
     pub(crate) async fn held_in_storage(&self) -> Result<()> {
         self.head().await?;
+        self.stored().await.map(|_| ())
+    }
+
+    /// The stored head and its version, while it names this holder.
+    async fn stored(&self) -> Result<(ServingHead, UpdateVersion)> {
         let object = self.store.get(&self.path).await?;
+        let version = version_of(&object.meta);
         let head: ServingHead = fyrr_reader::storage::parse_stored(
             &object.bytes().await?,
             StorageError::PublicationInvalid,
@@ -304,7 +384,7 @@ impl LeaseGuard {
         {
             return Err(WriterError::LeaseLost);
         }
-        Ok(())
+        Ok((head, version))
     }
 
     /// Renewals and publication share one CAS token, serialized only in this holder.
@@ -318,8 +398,8 @@ impl LeaseGuard {
         #[cfg(test)]
         tests::flushed().await;
         let mut state = self.state.lock().await;
-        self.live(&state)?;
-        head.lease = state.head.lease.clone();
+        self.live(&mut state)?;
+        head.lease = state.held.document.lease.clone();
         self.write(&mut state, head, HeadWriteStage::Publish).await
     }
 
@@ -329,32 +409,21 @@ impl LeaseGuard {
         head: ServingHead,
         stage: HeadWriteStage,
     ) -> Result<()> {
-        let result = cas_put(
-            self.store.as_ref(),
-            &self.path,
-            &head,
-            PutMode::Update(state.expected.clone()),
-        )
-        .await;
-        match result {
-            Ok(result) => {
-                state.expected = result;
-                state.head = head;
-                Ok(())
-            }
-            Err(error) => {
-                state.status = HeadStatus::Failed;
-                telemetry::head_write_failed(stage, &error);
-                Err(WriterError::HeadCasFailed)
-            }
-        }
+        let written = (state.held)
+            .write(self.store.as_ref(), &self.path, head, None)
+            .await;
+        written.map_err(|error| {
+            state.status = HeadStatus::Failed;
+            telemetry::head_write_failed(stage, &error);
+            WriterError::HeadCasFailed
+        })
     }
 
     /// Serialize the final conditional deletion with renewal on the same token.
     pub(crate) async fn delete_head(&self, config: &Config) -> Result<()> {
         let mut state = self.state.lock().await;
-        self.live(&state)?;
-        match fyrr_reader::storage::delete_if_match(config, "head.json", &state.expected).await {
+        self.live(&mut state)?;
+        match delete_if_match(config, "head.json", &state.held.version).await {
             Ok(()) => {
                 state.status = HeadStatus::Deleted;
                 Ok(())
@@ -378,28 +447,18 @@ impl LeaseGuard {
             let guard = guard.clone();
             async move {
                 let mut state = guard.state.lock().await;
-                if state.status == HeadStatus::Deleted {
+                if state.status != HeadStatus::Live {
                     return false;
                 }
-                if guard.live(&state).is_err() {
+                let (store, path, ttl) = (guard.store.as_ref(), &guard.path, guard.ttl);
+                let renewed = state.held.live(ttl)
+                    && (state.held.renew(store, path, ttl).await)
+                        .inspect_err(|e| telemetry::head_write_failed(HeadWriteStage::Renew, e))
+                        .is_ok();
+                if !renewed {
                     state.status = HeadStatus::Failed;
-                    return false;
                 }
-                let mut head = state.head.clone();
-                // As at acquisition: counted from before the write.
-                let started = Instant::now();
-                if let Some(lease) = &mut head.lease {
-                    lease.expires_at = fyrr_core::clock::now() + guard.ttl;
-                }
-                if guard
-                    .write(&mut state, head, HeadWriteStage::Renew)
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
-                state.renewed = started;
-                true
+                renewed
             }
         })
     }
@@ -411,20 +470,8 @@ impl LeaseGuard {
         }
         // A publication response may have been lost. Read the S3 authority
         // before release and preserve every pointer it actually published.
-        let object = self.store.get(&self.path).await?;
-        let expected = version_of(&object.meta);
-        let mut head: ServingHead = fyrr_reader::storage::parse_stored(
-            &object.bytes().await?,
-            StorageError::PublicationInvalid,
-        )?;
-        if head
-            .lease
-            .as_ref()
-            .is_none_or(|l| l.holder != self.lease.holder || l.epoch != self.lease.epoch)
-        {
-            return Err(WriterError::LeaseLost);
-        }
-        state.expected = expected;
+        let (mut head, expected) = self.stored().await?;
+        state.held.version = expected;
         // Retain the epoch after release so the next holder cannot reuse it. The
         // time tells a lease given back from one that ran out, whose holder may
         // still have a head write in flight.
