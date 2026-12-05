@@ -2663,7 +2663,8 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
 async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on_storage() {
     use super::coordination::publication;
     const WRITERS: usize = 8;
-    let (config, root, writer) = started("open = true").await;
+    // A maintenance step between the writes would be a publication of its own.
+    let (config, root, writer) = started("open = true\n[writer.serve]\nmaintenance = false").await;
     let one = (200, json!({"upserted": 1, "deleted": 0}));
     let request =
         |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});

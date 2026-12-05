@@ -56,10 +56,18 @@ snapshot = false
 
 [[step]]
 name = "first"
+# On RustFS how the writes fall into publications, and so the head, policy
+# and envelope reads, is timing, also from main to main: requests are
+# compared on local storage.
+requests = "local"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "first", text = "first", vector = { "$vector" = 0 } }] } , want = 200 }
 
 [[step]]
 name = "eight writes at once"
+# On RustFS how the writes fall into publications, and so the head, policy
+# and envelope reads, is timing, also from main to main: requests are
+# compared on local storage.
+requests = "local"
 parallel = [
   { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d0", text = "d0", vector = { "$vector" = 0 } }] } },
   { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d1", text = "d1", vector = { "$vector" = 1 } }] } },
@@ -74,8 +82,9 @@ parallel = [
 [[step]]
 name = "stop the writer"
 stop = "writer"
-# Whether the writer went idle before it stopped is timing.
-ignore_messages = ["^writer_service event=idle$"]
+# Whether the writer went idle, and how many publications the writes took,
+# is timing on RustFS, also from main to main.
+ignore_messages = ["^writer_service event=(idle|published)$"]
 snapshot_parts = ["settings", "rows"]
 
 # A new writer is killed after Lance wrote the first version of the four
@@ -103,6 +112,7 @@ parallel = [
 [[step]]
 name = "the dead writer"
 stop = "writer"
+ignore_messages = ["^writer_service event=(idle|published)$"]
 snapshot = false
 
 [[step]]
@@ -119,6 +129,10 @@ snapshot = false
 
 [[step]]
 name = "a write after the crash"
+# On RustFS how the writes fall into publications, and so the head, policy
+# and envelope reads, is timing, also from main to main: requests are
+# compared on local storage.
+requests = "local"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k0", text = "k0 again", vector = { "$vector" = 30 } }] }, want = 200 }
 snapshot_parts = ["settings", "rows"]
 
@@ -143,6 +157,7 @@ parallel = [
 [[step]]
 name = "stop the writer at the end"
 stop = "writer"
-# Whether the writer went idle before it stopped is timing.
-ignore_messages = ["^writer_service event=idle$"]
+# Whether the writer went idle, and how many publications the writes took,
+# is timing on RustFS, also from main to main.
+ignore_messages = ["^writer_service event=(idle|published)$"]
 snapshot_parts = ["settings", "rows"]
