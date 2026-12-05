@@ -3,6 +3,10 @@
 # two turns of one `writer maintain`. On 39fe6091 the purge scan skipped that
 # publication: the content rows of `a` stayed, where main purged them.
 
+# The event needs the first compaction step to end the turn it starts in; on S3
+# the run's turns end elsewhere, and the lease is never given back there.
+storage = ["local"]
+
 [origin]
 pr = 837
 base = "9a486d3b"

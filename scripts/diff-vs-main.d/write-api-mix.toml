@@ -76,5 +76,6 @@ stop = "writer"
 # The seven writes publish in any order and batches, also on main: compare the
 # schema and rows they leave.
 requests = false
-messages = false
+# How often the writer says it was busy or published depends on how the seven batch.
+ignore_messages = ["^writer_service event=published$", "^writer_busy holder="]
 snapshot_parts = ["settings", "rows"]

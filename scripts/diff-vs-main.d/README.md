@@ -80,6 +80,8 @@ why = "the branch reads each envelope once"
 name = "writer maintain"
 host = "commit"               # worker (default: has the source files) or commit
 run = ["writer", "maintain"]  # the CLI; `bin = "reader"` for the reader-only build
+env = { FYRR_TEST_KEY = "..." }  # more environment for this step's process and its `$VAR`s,
+                              # such as another key for `writer keys` between two requests
 input = { epoch = 1, content = [...] }   # input.json of the `incremental` test provider:
                               # keys in crates/fyrr/tests/providers/fyrr_test_providers/incremental.py
 files = { "sources/0.txt" = false }      # write (a string) or delete (false) fixture files
@@ -89,7 +91,7 @@ snapshot = true               # false skips state.*
 snapshot_parts = ["history", "settings", "objects", "rows", "status"]  # parts of state.* (default all)
 timeout = 600                 # seconds before the step's process is killed
 requests = true               # false: requests depend on time; "local": only on local storage
-messages = true               # false: how many messages it prints depends on time
+ignore_messages = ["^writer_busy "]      # lines whose number depends on timing
 gate = { storage = [...] }    # at the provider's gate-ready: change storage, then gate-go
 events = [
   { phase = "after", method = "PUT", path = "/head\\.json$", body = "1970-01-01", nth = 1,
@@ -135,7 +137,8 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents",
          server = "writer",   # which background process (default: the only one)
          settle = 0.3,        # seconds of storage requests to count after the answer
          timeout = 10,        # no answer by then is recorded as "timed out"
-         retry = 50,          # a 503 (`busy`) is sent again up to 50 times
+         retry = 50,          # a 503 `busy` is sent again up to 50 times
+         want = 200,          # any other status fails the run
          metrics = { port = 3, prefixes = ["fyrr_reader_filter_mask_"] } }
 http = { async = "A", ... }   # sent now; a later step `collect = "A"` records the answer
 http = { raw = "POST ... HTTP/1.1\nContent-Length: 2048\n\n{", hold = 0.5 }  # sent, then dropped

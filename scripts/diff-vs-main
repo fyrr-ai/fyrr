@@ -669,6 +669,8 @@ class Run:
         self.directory = directory
         self.root = directory / "fixture"
         self.results = []
+        self.unexpected = []
+        self.step_env = {}
         self.launched = 0
         self.background = {}
         self.pending = {}
@@ -822,6 +824,7 @@ fixture = "{self.root / "input.json"}"
             VIRTUAL_ENV=str(self.side["checkout"] / "connectors/.venv"),
             PYTHONPATH=self.providers,
         )
+        environment.update(step.get("env", {}))
         record = None
         if diagnostics:
             self.launched += 1
@@ -858,6 +861,8 @@ fixture = "{self.root / "input.json"}"
 
     def run_step(self, step, prefix=""):
         name = prefix + step.get("name", " ".join(step.get("run", ["storage"])))
+        # A step's own `env`: for its process, and for `$VAR` in its requests.
+        self.step_env = step.get("env", {})
         self.prepare(step)
         for change in step.get("storage", []):
             self.act(change, None, None, name)
@@ -919,6 +924,7 @@ fixture = "{self.root / "input.json"}"
                 stderr += "\ndiff-vs-main: step timed out"
             if proxy is not None:
                 proxy.shutdown()
+                proxy.server_close()
             result.update(
                 exit=child.returncode,
                 report=report_of(stdout),
@@ -936,9 +942,13 @@ fixture = "{self.root / "input.json"}"
                     f"{e.get('method', '.*')} {e.get('path', '')}"
                     for e in unfired
                 ]
-        if not step.get("messages", True):
-            # Messages whose number depends on timing, such as busy writers.
-            result.pop("messages", None)
+        if "ignore_messages" in step and "messages" in result:
+            # Lines whose number depends on timing, such as busy writers.
+            result["messages"] = [
+                line
+                for line in result["messages"]
+                if not any(re.search(pattern, line) for pattern in step["ignore_messages"])
+            ]
         compared = step.get("requests", True)
         if compared is False or (compared == "local" and self.s3):
             # Requests that depend on timing: concurrent writes, or maintenance
@@ -982,6 +992,7 @@ fixture = "{self.root / "input.json"}"
                 self.background.pop(step["background"])
                 if proxy is not None:
                     proxy.shutdown()
+                    proxy.server_close()
                 stderr = Path(f"{logs}.stderr").read_text()
                 return {"exit": child.returncode, "messages": messages_of(stderr)}
             try:
@@ -1005,6 +1016,7 @@ fixture = "{self.root / "input.json"}"
             child.wait()
         if proxy is not None:
             proxy.shutdown()
+            proxy.server_close()
         return {
             "exit": child.returncode,
             "messages": messages_of((self.directory / f"{server}.stderr").read_text()),
@@ -1040,7 +1052,8 @@ fixture = "{self.root / "input.json"}"
         if isinstance(value, list):
             return [self.expanded(v) for v in value]
         if isinstance(value, str):
-            return re.sub(r"\$(\w+)", lambda m: self.environment.get(m[1], m[0]), value)
+            variables = {**self.environment, **self.step_env}
+            return re.sub(r"\$(\w+)", lambda m: variables.get(m[1], m[0]), value)
         return value
 
     def metrics(self, port):
@@ -1062,8 +1075,8 @@ fixture = "{self.root / "input.json"}"
                 connection.sendall(raw.replace("\n", "\r\n").encode())
                 time.sleep(request.get("hold", 0.5))
             return None, "dropped"
-        # `retry = N`: a `503`, such as `busy` while another write holds the
-        # namespace, is sent again up to N times, as a client would.
+        # `retry = N`: a `503 busy`, while another write holds the namespace,
+        # is sent again up to N times, as a client would.
         for attempt in range(request.get("retry", 0) + 1):
             try:
                 status, body = self.fetch(
@@ -1076,7 +1089,7 @@ fixture = "{self.root / "input.json"}"
                 )
             except TimeoutError:
                 return None, "timed out"
-            if status != 503 or attempt == request.get("retry", 0):
+            if status != 503 or b'"busy"' not in body or attempt == request.get("retry", 0):
                 break
             time.sleep(0.2)
         try:
@@ -1100,14 +1113,19 @@ fixture = "{self.root / "input.json"}"
         watched = request.get("metrics")
         before = self.metrics(self.ports[watched["port"] - 1]) if watched else None
         status, answer = self.send(request, port)
+        if "want" in request and status != request["want"]:
+            self.unexpected.append(f"{request['path']} answered {status}, not {request['want']}")
         time.sleep(request.get("settle", 0))
         end = record.stat().st_size if record.exists() else 0
         result = {"status": status, "answer": answer, "requests": self.requests(record, start, end)}
         if watched:
             after = self.metrics(self.ports[watched["port"] - 1])
             result["metrics"] = {
-                # A duration moves every time: only that it moved is compared.
-                series: "{t}" if "_seconds" in series else round(value - before.get(series, 0.0), 6)
+                # A sum of durations moves every time: only that it moved is
+                # compared. Counts are compared as they are.
+                series: "{t}"
+                if "_seconds_sum" in series
+                else round(value - before.get(series, 0.0), 6)
                 for series, value in sorted(after.items())
                 if value != before.get(series, 0.0)
                 and series.startswith(tuple(watched["prefixes"]))
@@ -1291,9 +1309,12 @@ fixture = "{self.root / "input.json"}"
 
     def close(self):
         self.embeddings.released.set()
-        for child, *_ in self.background.values():
+        for child, _, _, _, proxy in self.background.values():
             child.kill()
             child.wait()
+            if proxy is not None:
+                proxy.shutdown()
+                proxy.server_close()
         if self.observer:
             self.observer.close()
         self.embeddings.shutdown()
@@ -1467,7 +1488,7 @@ def run_scenario(scenario, sides, side_name, storage, keep):
             if run.s3:
                 for key in run.s3.list(run.prefix + "/"):
                     run.s3.request("DELETE", key)
-    return run.results
+    return run.results, run.unexpected
 
 
 def flatten(value, prefix=""):
@@ -1694,10 +1715,14 @@ def main():
         log(f"{pair}, {arguments.storage} storage")
         for scenario in group:
             log(f"scenario {scenario['name']}")
-            results = {
+            outcomes = {
                 side: run_scenario(scenario, built, side, arguments.storage, arguments.keep)
                 for side in ("base", "head")
             }
+            results = {side: outcome[0] for side, outcome in outcomes.items()}
+            unexpected = [
+                f"{side}: {line}" for side, outcome in outcomes.items() for line in outcome[1]
+            ]
             records[scenario["name"]] = {
                 "base": built["base"]["label"],
                 "head": built["head"]["label"],
@@ -1730,12 +1755,14 @@ def main():
             ]
             for line in unfired:
                 print(f"  UNFIRED   {line}")
+            for line in unexpected:
+                print(f"  STATUS    {line}")
             print(
                 f"{len(found)} differences, {undeclared} not declared"
                 if found
                 else "no differences"
             )
-            failed |= undeclared > 0 or bool(unfired)
+            failed |= undeclared > 0 or bool(unfired) or bool(unexpected)
     # Binaries of revisions this run did not use: each is about 1 GB.
     for old in (WORK / "bin").glob("*"):
         if old.name not in used and not arguments.no_build:
