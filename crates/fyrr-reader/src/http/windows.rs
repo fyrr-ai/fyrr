@@ -4,12 +4,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 /// Fixed windows of `RATE_WINDOW` by key, each from the moment its entry was
-/// written. [`Windows::expire`] at a moment removes exactly the entries that
-/// `retain(|_, (t, _)| t.elapsed() < RATE_WINDOW)` removes then, but visits
-/// only those: a queue holds the entries in the order they were written, and
-/// every entry is written with a start no earlier than the one before (the
-/// callers read the clock under the map's lock). The map is otherwise the one
-/// main keeps, so every check of it decides as main does.
+/// written. [`Windows::expire`] removes the entries whose window has passed at
+/// one moment, read once for the pass, and visits only those: a queue holds
+/// the entries in the order they were written, and every entry is written with
+/// a start no earlier than the one before (the callers read the clock under
+/// the map's lock). `retain(|_, (t, _)| t.elapsed() < RATE_WINDOW)` read the
+/// clock for each entry, a little later for the later ones, so a window that
+/// ends during such a pass can be removed one request later than by `retain`,
+/// never earlier. The map is otherwise the one main keeps, and every check of
+/// it decides as main does.
 pub(crate) struct Windows<K, V> {
     entries: BTreeMap<K, (Instant, V)>,
     /// `(start, key)` of every entry written, oldest first. An entry written
@@ -191,6 +194,35 @@ mod tests {
             }
             let by_queue = started.elapsed() / rounds;
             eprintln!("{n} live windows: retain {by_retain:?}, expire {by_queue:?} per section");
+        }
+    }
+
+    /// Entries written only by `or_insert` (the subject, user and group limits)
+    /// have one start each in the queue: a write of a key already there adds
+    /// none.
+    #[test]
+    fn or_insert_queues_one_start_per_entry() {
+        let window = super::super::RATE_WINDOW;
+        for seed in 0..16 {
+            let mut rng = Rng(seed);
+            let (mut at, mut windows) = (Instant::now(), Windows::<u8, u32>::default());
+            for step in 0..2_000 {
+                at += Duration::from_secs(rng.below(8));
+                if rng.below(4) == 0 {
+                    windows.expire(at);
+                } else {
+                    windows
+                        .or_insert(u8::try_from(rng.below(24)).unwrap(), at, 0)
+                        .1 += 1;
+                }
+                assert_eq!(
+                    windows.started.len(),
+                    windows.len(),
+                    "seed {seed} step {step}"
+                );
+            }
+            windows.expire(at + window);
+            assert_eq!((windows.started.len(), windows.len()), (0, 0));
         }
     }
 
