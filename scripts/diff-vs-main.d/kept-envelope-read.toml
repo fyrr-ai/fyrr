@@ -1,0 +1,42 @@
+# From the review of #835 (rounds 3 and 4, Fable's and Astra's probes): a content
+# read reads the envelopes that wait several times (scan, row budget, lookups,
+# next revisions). Round 3 (e9a1072e) asked with a HEAD and read the body again
+# only on a changed stamp: requests main never made, and an envelope replaced
+# after the lookups and gone after the next read failed the read where main
+# succeeded. Round 4 reads at main's moments with one conditional GET.
+
+[origin]
+pr = 835
+base = "292c345f"
+head = "e9a1072e"
+finds = [
+  { match = '^replaced then gone \| request HEAD ', why = "HEAD requests on envelopes that main reads with GET" },
+  { match = '^replaced then gone \| (exit|report|files)', why = "the read fails where main reads the replaced envelope" },
+]
+
+[fixture]
+documents = 8
+incremental = "row_error = 100\n"
+
+[[step]]
+name = "one content envelope waits"
+input = { epoch = 1, content = [[{ id = "pending", revision = "r2", texts = ["fixture document 2"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+
+# The provider looks up `pending`, waits at the gate, then reads the next
+# revisions. At the gate the envelope gets r3 under the same key; the first
+# storage answer for it after the gate deletes it.
+[[step]]
+name = "replaced then gone"
+input = { epoch = 2, gate_between = "content", gate_revisions = ["pending"], content = [] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+record = ["revisions-seen.json"]
+gate = { storage = [{ do = "replace", target = "envelopes/env:incremental/content/1/", set = { "payload.documents.*.source_revision" = "r3" } }] }
+events = [
+  { phase = "after", method = "GET|HEAD", path = "envelopes/env:incremental/content/1/", after_gate = true, do = "delete" },
+]
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]

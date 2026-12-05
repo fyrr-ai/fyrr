@@ -1,0 +1,61 @@
+# From the review of #837 (round 1, Fable's probe `between_turns`): another
+# process publishes a permission read that takes the readers of `a` away between
+# two turns of one `writer maintain`. On 39fe6091 the purge scan skipped that
+# publication: the content rows of `a` stayed, where main purged them.
+
+[origin]
+pr = 837
+base = "9a486d3b"
+head = "39fe6091"
+finds = [
+  { match = '^writer maintain \| state\.history', why = "the run leaves the rows of a document that lost its readers" },
+]
+
+[fixture]
+documents = 8
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "child", members = ["usr:u"] }, { id = "group", members = ["grp:child"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit initial"
+host = "commit"
+run = ["writer", "commit"]
+
+# A fragment with a deletion, so that the run has a compaction step.
+[[step]]
+name = "delete a local file"
+files = { "sources/0.txt" = false }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit the deletion"
+host = "commit"
+run = ["writer", "commit"]
+
+# The first compaction step outlasts the turn (`commit::TURN`, 10 s), so the turn
+# gives its lease back. While its head write that releases the lease waits,
+# another process takes readers away from `a` and publishes.
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+# How many turns the run takes depends on time, and with them its requests.
+requests = false
+events = [
+  { phase = "after", method = "PUT", path = "/_versions/", do = "sleep", seconds = 10.5 },
+  { phase = "after", method = "PUT", path = "/head\\.json$", body = "1970-01-01T00:00:00", do = "run", steps = [
+    { name = "revoke a", input = { epoch = 2, permissions = [[{ id = "a", revision = "p2", readers = [] }]] }, run = ["writer", "sync", "incremental", "--kind", "permissions"], snapshot = false },
+    { name = "commit the revoke", host = "commit", run = ["writer", "commit"] },
+  ] },
+]

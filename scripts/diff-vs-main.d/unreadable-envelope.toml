@@ -1,0 +1,87 @@
+# From the review of #833 (round 2, Astra's probe U): an unreadable envelope of
+# `allowed` beside content and authorization of `incremental` that wait. On
+# abd9cf59, `writer maintain` let content of `incremental` into a group that main
+# filtered out after `confirmed()`, and published it.
+
+[origin]
+pr = 833
+base = "3490158e"
+head = "abd9cf59"
+finds = [
+  { match = '^writer maintain \| state\.history', why = "maintain publishes content of incremental that main keeps waiting" },
+]
+
+[fixture]
+documents = 8
+namespace = "listings"
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "child", members = ["usr:u"] }, { id = "group", members = ["grp:child"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit initial"
+host = "commit"
+run = ["writer", "commit"]
+
+# Two content envelopes, a revoke, a members snapshot and a complete listing wait.
+[[step]]
+name = "sync content"
+input = { epoch = 2, content = [
+    [{ id = "a", revision = "r2", texts = ["fixture document 2"] }],
+    [{ id = "c", revision = "r1", texts = ["fixture document 3"] }],
+  ], permissions = [[
+    { id = "a", revision = "p2", readers = [] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "child", members = [] }, { id = "group", members = ["grp:child"] }] }], listing = [{ last = true, complete = true, roots = ["a", "c"] }] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "sync permissions"
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "sync members"
+run = ["writer", "sync", "incremental", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "sync reconcile"
+run = ["writer", "sync", "incremental", "--kind", "reconcile", "--full"]
+snapshot = false
+
+# One content envelope of `allowed` waits too, and its second half is cut off.
+[[step]]
+name = "sync allowed, cut its envelope"
+files = { "sources/0.txt" = "fixture document 9" }
+run = ["writer", "sync", "allowed", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "cut the allowed envelope"
+storage = [{ do = "replace", target = "envelopes/env:allowed/content/", pick = "last", bytes = "half" }]
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+
+[[step]]
+name = "writer commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
