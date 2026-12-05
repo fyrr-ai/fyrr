@@ -76,4 +76,5 @@ stop = "writer"
 # The seven writes publish in any order and batches, also on main: compare the
 # schema and rows they leave.
 requests = false
+messages = false
 snapshot_parts = ["settings", "rows"]

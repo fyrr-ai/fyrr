@@ -936,6 +936,9 @@ fixture = "{self.root / "input.json"}"
                     f"{e.get('method', '.*')} {e.get('path', '')}"
                     for e in unfired
                 ]
+        if not step.get("messages", True):
+            # Messages whose number depends on timing, such as busy writers.
+            result.pop("messages", None)
         compared = step.get("requests", True)
         if compared is False or (compared == "local" and self.s3):
             # Requests that depend on timing: concurrent writes, or maintenance
