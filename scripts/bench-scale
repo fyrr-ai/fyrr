@@ -1048,7 +1048,11 @@ def authorization(run, memory_max_bytes, vectors, texts, out):
         # The mask build (first full-text query) and the walk (first dense
         # query) of each key, then its warm dense queries.
         out["keys"] = []
-        for subject, key, env_ in subject_keys():
+        order = list(subject_keys())
+        if args.reverse_subjects:
+            order.reverse()
+        out["order"] = [key for _, key, _ in order]
+        for subject, key, env_ in order:
             entry = {"subject": subject, "key": key}
             entry["first_fts"] = measured(env[env_], fts(0))
             entry["first_dense"] = measured(env[env_], dense(0))
@@ -1328,6 +1332,11 @@ def main():
         "--authorization",
         action="store_true",
         help="measure the authorization work of #750 instead of the arms",
+    )
+    parser.add_argument(
+        "--reverse-subjects",
+        action="store_true",
+        help="with --authorization: the keys from the last subject to the first",
     )
     parser.add_argument(
         "--filter-queries",

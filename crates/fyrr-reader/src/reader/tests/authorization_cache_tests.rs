@@ -216,44 +216,53 @@ fn series(prefix: &str) -> BTreeMap<String, String> {
 
 /// A fetch counts the rows of its grant only: one of a document the grant
 /// does not cover changes the rows of no metric, whether the document exists
-/// or not, and both change the timing histogram alike. `reader` is bound to a
-/// subject of `allowed`.
+/// or not, and both change the timing histogram alike. The fixture's sources
+/// share their files, so every document of `denied` has an `allowed` twin of
+/// the same root and URI: the grant here is `reader`'s less both rows of
+/// `0.txt`.
 async fn fetch_counts_admitted_rows_only(reader: &mut PreparedReader) {
-    let fetch = |source: &str, root: &str| -> FetchInput {
-        serde_json::from_value(serde_json::json!({"source_id": source, "root_id": root})).unwrap()
+    let root = |root: &str| -> FetchInput {
+        serde_json::from_value(serde_json::json!({"source_id": "allowed", "root_id": root}))
+            .unwrap()
     };
     let mut scan = reader.dataset.scan();
     scan.project::<&str>(&[]).unwrap();
-    scan.filter("source_id = 'denied' AND root_id = '0.txt'")
-        .unwrap()
-        .with_row_id();
-    assert!(
-        scan.try_into_batch().await.unwrap().num_rows() > 0,
-        "denied/0.txt exists"
-    );
+    scan.filter("root_id = '0.txt'").unwrap().with_row_id();
+    let batch = scan.try_into_batch().await.unwrap();
+    let located: RowAddrTreeMap = ids(&batch).unwrap().values().iter().copied().collect();
+    assert_eq!(batch.num_rows(), 2, "0.txt of both sources");
+    let granted = reader.admission.clone();
+    let rest = granted.eligible.allow_list().unwrap().clone() - &located;
+    reader.admission = Arc::new(Admission {
+        eligible: RowAddrMask::from_allowed(rest),
+        ..Admission::nothing()
+    });
     let rows = || series("fyrr_reader_filter_mask_rows_total");
     let fetches = || series("fyrr_reader_filter_mask_seconds_count");
-    let key = r#"fyrr_reader_filter_mask_seconds_count{kind="fetch"}"#;
-    let count = |series: &BTreeMap<String, String>| -> u64 {
+    let count = |series: &BTreeMap<String, String>, key: &str| -> u64 {
         series.get(key).map_or(0, |value| value.parse().unwrap())
     };
-    for (source, root) in [("denied", "0.txt"), ("allowed", "missing.txt")] {
-        let (before, timed) = (rows(), fetches());
-        let answer = reader.fetch(&fetch(source, root)).await.unwrap();
-        assert!(answer.documents.is_empty(), "{source}/{root}");
-        assert_eq!(rows(), before, "{source}/{root}");
-        assert_eq!(count(&fetches()), count(&timed) + 1, "{source}/{root}");
+    let timed = r#"fyrr_reader_filter_mask_seconds_count{kind="fetch"}"#;
+    for document in ["0.txt", "missing.txt"] {
+        let (before, fetched) = (rows(), fetches());
+        let answer = reader.fetch(&root(document)).await.unwrap();
+        assert!(answer.documents.is_empty(), "{document}");
+        assert_eq!(rows(), before, "{document}");
+        assert_eq!(
+            count(&fetches(), timed),
+            count(&fetched, timed) + 1,
+            "{document}"
+        );
     }
+    reader.admission = granted;
     let before = rows();
-    let answer = reader.fetch(&fetch("allowed", "0.txt")).await.unwrap();
+    let answer = reader.fetch(&root("0.txt")).await.unwrap();
     assert_eq!(answer.documents.len(), 1);
-    let key = r#"fyrr_reader_filter_mask_rows_total{kind="fetch"}"#;
-    let value = |series: &BTreeMap<String, String>| -> u64 {
-        series.get(key).map_or(0, |value| value.parse().unwrap())
-    };
-    assert!(
-        value(&rows()) > value(&before),
-        "the admitted row is counted"
+    let counted = r#"fyrr_reader_filter_mask_rows_total{kind="fetch"}"#;
+    assert_eq!(
+        count(&rows(), counted),
+        count(&before, counted) + 1,
+        "the one admitted row of 0.txt is counted"
     );
 }
 
