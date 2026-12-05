@@ -151,29 +151,38 @@ impl CheckedRequest {
     }
 }
 
-/// Checks the rows of `body` against `settings`, those of the namespace `head`
-/// serves or of the one the request creates. The rows are checked off the
-/// runtime: a large body does not hold up the requests beside it.
+/// The attributes the rows of `body` add to `settings`, those of the namespace
+/// `head` serves, with the settings and the body back. An attribute of a row
+/// that the namespace does not declare takes the type of its first value; it is
+/// added to the schema once the request is checked. A namespace without a
+/// publication keeps its schema until it has one. Inferred off the runtime.
+async fn added_attributes(
+    head: &ServingHead,
+    settings: NamespaceSettings,
+    body: Payload,
+) -> Result<(AttributeSchema, NamespaceSettings, Payload), ApiError> {
+    if head.content.is_none() {
+        return Ok((AttributeSchema::new(), settings, body));
+    }
+    let (added, settings, body) = off_runtime(move || {
+        let added = inferred_attributes(&body, &settings);
+        (added, settings, body)
+    })
+    .await?;
+    Ok((added?, settings, body))
+}
+
+/// Checks the rows of `body` against `settings` with the attributes `added`,
+/// those of the namespace `head` serves or of the one the request creates. The
+/// rows are checked off the runtime: a large body does not hold up the
+/// requests beside it.
 async fn check(
     process: &Config,
     head: Option<&ServingHead>,
-    settings: NamespaceSettings,
+    mut settings: NamespaceSettings,
+    added: AttributeSchema,
     body: Payload,
 ) -> Result<CheckedRequest, ApiError> {
-    // An attribute of a row that the namespace does not declare takes the type
-    // of its first value; it is added to the schema once the request is checked.
-    // A namespace without a publication keeps its schema until it has one.
-    let (added, body, mut settings) = match head {
-        Some(head) if head.content.is_some() => {
-            let (added, body, settings) = off_runtime(move || {
-                let added = inferred_attributes(&body, &settings);
-                (added, body, settings)
-            })
-            .await?;
-            (added?, body, settings)
-        }
-        _ => (AttributeSchema::new(), body, settings),
-    };
     settings.namespace.attributes.extend(added.clone());
     let config = process.with_settings(&settings).ok_or(match head {
         // A namespace with a reranker, which this process cannot reach.
@@ -303,9 +312,15 @@ pub(super) async fn execute(
     config: &Config,
     queue: &UnboundedSender<Write>,
     removals: &Removals,
-    body: Payload,
-    slot: OwnedMutexGuard<()>,
+    mut body: Payload,
+    held: super::Admitted,
 ) -> Result<WriteResponse, ApiError> {
+    let super::Admitted {
+        room,
+        gate,
+        cache,
+        turn,
+    } = held;
     let requested = match &body.settings {
         None => None,
         Some(raw) if raw.get().len() > SETTINGS_MAX_BYTES => {
@@ -316,7 +331,33 @@ pub(super) async fn execute(
                 .map_err(|_| ApiError(400, "settings_invalid"))?,
         ),
     };
+    // In the order of arrival in its namespace, the request reads it and
+    // decides whether it changes its schema: by its settings, by creating it,
+    // or by the attributes its rows add. Such a request prepares alone, after
+    // every request before it has written its rows, as under the slot; the
+    // others share the gate. Nothing else can change the namespace in this
+    // process between its read and its turn alone.
+    turn.after_earlier_decisions().await;
+    let shared_turn = gate.clone().read_owned().await;
     let (existing, settings) = resolve_namespace(config, requested.as_ref()).await?;
+    let (changes_schema, added, settings) = match &existing {
+        None => (true, AttributeSchema::new(), settings),
+        Some((_, policy)) if settings != policy.settings => {
+            (true, AttributeSchema::new(), settings)
+        }
+        Some((head, _)) => {
+            let (added, settings, back) = added_attributes(head, settings, body).await?;
+            body = back;
+            (!added.is_empty(), added, settings)
+        }
+    };
+    let (shared, alone) = if changes_schema {
+        drop(shared_turn);
+        (None, Some(gate.clone().write_owned().await))
+    } else {
+        (Some(shared_turn), None)
+    };
+    turn.decided();
     if let Some((head, policy)) = &existing
         && settings != policy.settings
     {
@@ -345,7 +386,11 @@ pub(super) async fn execute(
         });
     }
     let existing = existing.map(|(head, _)| head);
-    let mut request = check(config, existing.as_ref(), settings, body).await?;
+    // What the request touches, once its rows are checked: a request that
+    // arrived after it and touches the same is published after it.
+    let anything = existing.is_none() || requested.is_some() || !added.is_empty();
+    let mut request = check(config, existing.as_ref(), settings, added, body).await?;
+    turn.touches(touches(anything, &request.changes));
     let head = match existing {
         Some(head) if request.added.is_empty() => head,
         existing => publish_settings(&request, existing).await?,
@@ -362,7 +407,9 @@ pub(super) async fn execute(
     }
     let envelope_id = new_id()?;
     let revision = format!("rev-{}", &envelope_id[4..20]);
-    let mut embedding = WriterEmbedding::open(config, API_SOURCE_ID).await?;
+    // Other requests prepare meanwhile: the cache is this request's only
+    // while it embeds.
+    let mut embedding = WriterEmbedding::open_shared(config, API_SOURCE_ID, cache)?;
     let staged = Arc::<Staged>::default();
     let published = async {
         let envelope = crate::prepare::atomic(
@@ -376,13 +423,34 @@ pub(super) async fn execute(
         )
         .await?;
         drop(attributes);
-        drop(slot);
-        publish(queue, config, head.incarnation, envelope).await
+        // Before the publication: a request that waits for it holds nothing
+        // that another one needs to prepare.
+        embedding.release();
+        drop((room, shared, alone));
+        publish(queue, config, head.incarnation, envelope, turn).await
     }
     .await;
     let applied = settle(removals, config, published, staged)?;
     durable(config).await?;
     Ok(request.answer(applied))
+}
+
+/// What a request with `changes` touches: their documents, or anything when
+/// `anything` or one of them is a filter write.
+fn touches(anything: bool, changes: &[ContentChange]) -> super::order::Touches {
+    use super::order::Touches;
+    if anything {
+        return Touches::All;
+    }
+    let mut documents = std::collections::BTreeSet::new();
+    for change in changes {
+        match change {
+            ContentChange::Write(change, _) => documents.insert(change.root_id.clone()),
+            ContentChange::Present(document) => documents.insert(document.root_id.clone()),
+            ContentChange::Where(_) => return Touches::All,
+        };
+    }
+    Touches::Documents(documents)
 }
 
 /// The ID of a write, which no other has.
@@ -434,6 +502,7 @@ async fn publish(
     config: &Config,
     incarnation: String,
     envelope: PreparedEnvelope,
+    turn: super::order::Turn,
 ) -> Result<Applied, ApiError> {
     let taken = Arc::new(AtomicBool::new(false));
     let (reply, answer) = oneshot::channel();
@@ -445,9 +514,11 @@ async fn publish(
         passed: false,
         reply,
     };
-    queue
-        .send(write)
-        .map_err(|_| ApiError(503, "unavailable"))?;
+    // After the requests that arrived before it and touch what it touches.
+    let sent = turn.publish(|| queue.send(write).is_ok()).await;
+    if !sent {
+        return Err(ApiError(503, "unavailable"));
+    }
     let waited = tokio::time::timeout(ANSWER_DEADLINE, answer).await;
     match waited {
         Ok(Ok(published)) => published,
@@ -478,7 +549,8 @@ mod tests {
             staged.add(["rows.lance"].into_iter());
             let removals = Removals::default();
             let request = async {
-                let published = publish(&queue, &config, String::new(), envelope).await;
+                let turn = Arc::<super::super::order::Order>::default().arrive("deadline");
+                let published = publish(&queue, &config, String::new(), envelope, turn).await;
                 settle(&removals, &config, published, staged)
             };
             let committer = async {
@@ -561,7 +633,7 @@ mod tests {
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
             let checked = tokio::spawn(async move {
-                check(&config, Some(&head), settings, body)
+                check(&config, Some(&head), settings, AttributeSchema::new(), body)
                     .await
                     .map(|request| request.upserted)
                     .map_err(|ApiError(status, code)| (status, code))

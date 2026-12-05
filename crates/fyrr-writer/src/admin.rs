@@ -449,12 +449,9 @@ pub(crate) async fn start(
         operator,
         scim,
         capacity: Arc::new(Semaphore::new(8)),
-        write: config
-            .namespace
-            .settings
-            .write_api
-            .is_some()
-            .then(|| crate::write_api::WriteApi::new(writes)),
+        write: config.namespace.settings.write_api.is_some().then(|| {
+            crate::write_api::WriteApi::new(writes, config.writer.envelope_max_bytes().as_u64())
+        }),
     });
     let listener = tokio::net::TcpListener::bind(address)
         .await

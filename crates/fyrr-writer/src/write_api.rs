@@ -36,10 +36,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinSet;
 
 mod execute;
+mod order;
 mod parse;
 mod schema;
 
@@ -62,6 +63,8 @@ pub(crate) const ROW_MAX_BYTES: usize = 1 << 20;
 const SETTINGS_MAX_BYTES: usize = 64 << 10;
 /// Requests the write API holds at once, waiting for their turn or their answer.
 const IN_FLIGHT: u32 = 8;
+/// The bytes of a body that one unit of [`WriteApi::bytes`] stands for.
+const UNIT: u64 = 1024;
 
 /// How long a writer that stops waits for the files of refused requests to be
 /// removed.
@@ -79,9 +82,20 @@ pub(crate) fn named(config: &Config, name: &str) -> Config {
 pub(crate) struct WriteApi {
     /// To the committer. It holds a write of each request in flight at most.
     queue: UnboundedSender<Write>,
-    /// One request receives its body and writes its rows at a time, so that one
-    /// body is in memory.
-    slot: Arc<Mutex<()>>,
+    /// The bodies in preparation, from their receipt until their rows are
+    /// written, take the units of their length: together at most one body of the
+    /// largest size is in memory. A body without a length takes them all.
+    bytes: Arc<Semaphore>,
+    /// The units of a body of the largest size.
+    units: u32,
+    /// A request that may change the namespace's schema, or create it, prepares
+    /// alone; the others share it. Each is checked against the schema it finds.
+    gate: Arc<RwLock<()>>,
+    /// The turn on the writer's embedding cache of a namespace, which one
+    /// request at a time may use: the one that embeds texts.
+    embedding: Arc<Mutex<()>>,
+    /// The order in which requests prepared at once are published.
+    order: Arc<order::Order>,
     /// Its own capacity: a request that waits for its answer for minutes does
     /// not take the listener's, which SCIM and administration share.
     capacity: Arc<Semaphore>,
@@ -118,10 +132,15 @@ impl Removals {
     }
 }
 impl WriteApi {
-    pub(crate) fn new(queue: UnboundedSender<Write>) -> Self {
+    pub(crate) fn new(queue: UnboundedSender<Write>, max_body: u64) -> Self {
+        let units = units(None, max_body.div_ceil(UNIT));
         Self {
             queue,
-            slot: Arc::new(Mutex::new(())),
+            bytes: Arc::new(Semaphore::new(units as usize)),
+            units,
+            gate: Arc::default(),
+            embedding: Arc::default(),
+            order: Arc::default(),
             capacity: Arc::new(Semaphore::new(IN_FLIGHT as usize)),
             removals: Arc::default(),
             keys: Arc::default(),
@@ -279,16 +298,26 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     if length.is_some_and(|length| length > max) {
         return Err(ApiError(413, "body_too_large"));
     }
-    let slot = api.slot.clone().lock_owned().await;
+    let room = api
+        .bytes
+        .clone()
+        .acquire_many_owned(units(
+            length.map(|length| length.div_ceil(UNIT)),
+            u64::from(api.units),
+        ))
+        .await
+        .map_err(|_| ApiError(503, "unavailable"))?;
+    // It arrives where it took the one slot before.
+    let turn = api.order.arrive(namespace);
     let bytes = read_body(request.into_body(), length, max).await?;
     // Parsed off the runtime; the body's bytes are gone once its rows exist.
-    // The slot goes with the parse and comes back with it: a caller that goes
-    // away does not let the next body in while this one is still in memory.
-    let (parsed, exceeded, slot) = tokio::task::spawn_blocking(move || {
+    // The units go with the parse and come back with it: a caller that goes
+    // away does not let other bodies in while this one is still in memory.
+    let (parsed, exceeded, room) = tokio::task::spawn_blocking(move || {
         ROWS_LEFT.set(MAX_ROWS);
         ROWS_EXCEEDED.set(false);
         let parsed = serde_json::from_slice::<Payload>(&bytes);
-        (parsed, ROWS_EXCEEDED.get(), slot)
+        (parsed, ROWS_EXCEEDED.get(), room)
     })
     .await
     .map_err(|_| ApiError(503, "unavailable"))?;
@@ -310,9 +339,15 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     // finished, and the capacity is held until then.
     let (config, queue) = (config.clone(), api.queue.clone());
     let removals = api.removals.clone();
+    let held = Admitted {
+        room,
+        gate: api.gate.clone(),
+        cache: api.embedding.clone(),
+        turn,
+    };
     let done = tokio::spawn(async move {
         let _permit = permit;
-        execute(&config, &queue, &removals, body, slot).await
+        execute(&config, &queue, &removals, body, held).await
     })
     .await
     .map_err(|_| ApiError(503, "unavailable"))??;
@@ -363,11 +398,50 @@ async fn read_body(body: Body, length: Option<u64>, max: u64) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
+/// What an admitted request holds, or may take, while it is prepared.
+struct Admitted {
+    /// The units of its body.
+    room: OwnedSemaphorePermit,
+    gate: Arc<RwLock<()>>,
+    /// The turn on the embedding cache.
+    cache: Arc<Mutex<()>>,
+    /// Its place among the requests that arrived.
+    turn: order::Turn,
+}
+
+/// The units of [`WriteApi::bytes`] a body of `units` takes, of `all`: at least
+/// one, and all of them when its length is not known or not below theirs.
+fn units(units: Option<u64>, all: u64) -> u32 {
+    let all = u32::try_from(all.max(1)).unwrap_or(u32::MAX);
+    units.map_or(all, |units| {
+        u32::try_from(units).map_or(all, |units| units.clamp(1, all))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::schema::columns_unchanged;
     use super::*;
     use fyrr_core::http_api::{PatchWhere, WriteRequest, WriteRow};
+
+    /// A body takes the units of its length, at least one; a body without a
+    /// length, or of the largest size, takes them all.
+    #[test]
+    fn a_request_takes_the_units_of_its_length() {
+        let max = 256 << 20;
+        let all = u64::from(units(None, u64::div_ceil(max, UNIT)));
+        assert_eq!(all, 262_144);
+        let of = |length: Option<u64>| u64::from(units(length.map(|l| l.div_ceil(UNIT)), all));
+        assert_eq!(of(Some(0)), 1);
+        assert_eq!(of(Some(1)), 1);
+        assert_eq!(of(Some(UNIT)), 1);
+        assert_eq!(of(Some(UNIT + 1)), 2);
+        assert_eq!(of(Some(max - 1)), all);
+        assert_eq!(of(Some(max)), all);
+        assert_eq!(of(None), all);
+        // A largest size below one unit still lets a body in.
+        assert_eq!(units(Some(1), u64::div_ceil(100, UNIT)), 1);
+    }
 
     /// A body without a length is counted as it arrives.
     #[tokio::test]
