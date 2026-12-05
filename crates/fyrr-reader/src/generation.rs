@@ -291,18 +291,36 @@ impl PreparationReservation {
         (warm, scratch)
     }
     /// The partition table of a generation's vector segments
-    /// (`row_masks::SegmentTable`): 4 bytes for each physical row of a
-    /// fragment a segment answers for (a fragment has one such segment) and
-    /// 128 for its entry, and for the compact rows of fragments a segment's
-    /// files still hold without answering for them, an eighth of a byte a row
-    /// and 256 bytes a fragment. It is optional: the settlement keeps it only
-    /// out of what the warm claim holds beyond the roots (`settle`), and a
-    /// table that would need more is not built; every grant then walks the
-    /// partitions by row.
-    pub(crate) fn partition_table_bytes(rows: u64, fragments: u64) -> u64 {
-        rows.saturating_mul(4)
-            .saturating_add(rows / 8)
-            .saturating_add(fragments.saturating_mul(128 + 256))
+    /// (`row_masks::SegmentTable`), from the physical rows of each fragment
+    /// and the number of segments. A fragment costs 4 bytes a row and 128 for
+    /// its entry in the segment that answers for it (it has one such segment),
+    /// and, in one segment whose files hold its rows without answering for
+    /// them, the largest a roaring set of them can take, holes included: 2
+    /// bytes a row up to 8 KiB for each 65,536 rows, 8 bytes of header a
+    /// container and 256 a fragment. A segment's foreign set costs 128 more.
+    /// It is optional: the settlement keeps it only out of what the warm
+    /// claim holds beyond the roots (`settle`), and a table that would need
+    /// more is not built; every grant then walks the partitions by row.
+    pub(crate) fn partition_table_bytes(
+        fragments: impl IntoIterator<Item = u64>,
+        segments: u64,
+    ) -> u64 {
+        let fragment = |rows: u64| {
+            let containers = rows.div_ceil(65_536).max(1);
+            let foreign = rows
+                .saturating_mul(2)
+                .min(containers.saturating_mul(8 * 1024))
+                .saturating_add(containers.saturating_mul(8))
+                .saturating_add(256);
+            rows.saturating_mul(4)
+                .saturating_add(128)
+                .saturating_add(foreign)
+        };
+        fragments
+            .into_iter()
+            .fold(segments.saturating_mul(128), |sum, rows| {
+                sum.saturating_add(fragment(rows))
+            })
     }
     pub(crate) fn acquire(
         config: &Config,

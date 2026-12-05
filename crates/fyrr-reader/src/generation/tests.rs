@@ -165,8 +165,10 @@ fn settling_returns_the_claim_beyond_the_roots() {
         assert!(reservation.settle(roots, table).unwrap());
         (reservation.table_room(), reservation.bytes() / PAGE_BYTES)
     };
-    let table = PreparationReservation::partition_table_bytes(rows, 3);
-    assert_eq!(table, 4 * rows + rows / 8 + 3 * 384);
+    // Fragments of 2,000 and 8,000 rows and one past a container, 2 segments.
+    let table = PreparationReservation::partition_table_bytes([2_000, 8_000, 70_000], 2);
+    let foreign = 2 * 2_000 + 8 + 256 + 8 * 1024 + 8 + 256 + 2 * 8 * 1024 + 2 * 8 + 256;
+    assert_eq!(table, 4 * 80_000 + 3 * 128 + foreign + 2 * 128);
     assert_eq!(
         settle(roots, table),
         (true, pages(cold + roots + scratch + table))

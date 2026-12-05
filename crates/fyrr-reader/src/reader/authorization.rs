@@ -545,9 +545,18 @@ impl PreparedReader {
     /// The bound of the generation's partition table, which its settlement keeps.
     fn partition_table_bytes(&self) -> Result<u64> {
         let manifest = self.dataset.manifest();
+        let segments = self
+            .indexes
+            .iter()
+            .filter(|i| i.name == Layout::VECTOR_INDEX)
+            .count();
+        // A fragment of unknown rows refuses the table (`partition_table`).
         Ok(PreparationReservation::partition_table_bytes(
-            physical_rows(manifest)?,
-            manifest.fragments.len() as u64,
+            manifest
+                .fragments
+                .iter()
+                .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64),
+            segments as u64,
         ))
     }
 
