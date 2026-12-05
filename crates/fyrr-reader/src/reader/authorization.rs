@@ -814,7 +814,7 @@ impl PreparedReader {
     /// A check of a grant needs no more: it builds no predicate.
     pub(super) fn principal_tokens<'a>(
         config: &Config,
-        identity: &'a IdentityArtifact,
+        identity: &'a IndexedIdentity,
         policy: &PolicyArtifact,
         principal_key: Option<&str>,
     ) -> Result<Option<&'a [u32]>> {
@@ -831,7 +831,7 @@ impl PreparedReader {
                     .ok_or(AuthorizationUnavailable)?,
             )?
         };
-        let Some(principal) = identity.principals.iter().find(|p| p.key == key) else {
+        let Some(principal) = identity.principal(&key) else {
             return Err(AuthorizationUnavailable);
         };
         // A namespace written open lets every admitted subject read every row of
@@ -859,7 +859,7 @@ impl PreparedReader {
 
     pub(super) fn predicate(
         config: &Config,
-        identity: &IdentityArtifact,
+        identity: &IndexedIdentity,
         policy: &PolicyArtifact,
         principal_key: Option<&str>,
     ) -> Result<String> {

@@ -50,7 +50,7 @@ async fn publication() -> Publication {
 }
 
 type Reads = (
-    Result<(ContentManifest, Arc<PolicyArtifact>, Arc<IdentityArtifact>)>,
+    Result<(ContentManifest, Arc<PolicyArtifact>, Arc<IndexedIdentity>)>,
     LatencyStore,
     Duration,
 );

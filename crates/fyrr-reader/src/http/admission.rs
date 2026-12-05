@@ -1,7 +1,7 @@
 //! HTTP principal admission shares the reader's control store.
 use super::*;
 use fyrr_core::config::{ApiKeyRole, prefix_allows};
-use fyrr_core::identity::{ApiKeysArtifact, IdentityArtifact};
+use fyrr_core::identity::{ApiKeysArtifact, IndexedIdentity};
 use fyrr_core::publication::{GenerationPointer, ServingHead};
 use object_store::{ObjectStore, path::Path};
 
@@ -9,7 +9,7 @@ use object_store::{ObjectStore, path::Path};
 pub(super) struct Admission {
     store: Arc<dyn ObjectStore>,
     root: Path,
-    cached_identity: crate::storage::ArtifactCache<IdentityArtifact>,
+    cached_identity: crate::storage::ArtifactCache<IndexedIdentity>,
     heads: crate::storage::HeadCache,
     /// The deployment's published API keys, held as the head is: read at each
     /// version check, by the loop that makes it, and by nothing else; a request
@@ -21,7 +21,7 @@ impl Admission {
     pub(super) fn new(
         store: Arc<dyn ObjectStore>,
         root: Path,
-        cached_identity: crate::storage::ArtifactCache<IdentityArtifact>,
+        cached_identity: crate::storage::ArtifactCache<IndexedIdentity>,
         heads: crate::storage::HeadCache,
         api_keys: crate::storage::HeadCache<ApiKeysArtifact>,
     ) -> Self {
@@ -48,7 +48,7 @@ impl Admission {
         &self,
         config: &Config,
         pointer: &GenerationPointer,
-    ) -> Option<Arc<IdentityArtifact>> {
+    ) -> Option<Arc<IndexedIdentity>> {
         let identity = match self.cached_identity.lock().await.as_ref() {
             Some((bound, identity)) if bound == pointer => identity.clone(),
             _ => return None,
@@ -75,7 +75,7 @@ impl Admission {
         incarnation: &str,
         pointer: &GenerationPointer,
         read: &mut bool,
-    ) -> Result<Arc<IdentityArtifact>, ReaderError> {
+    ) -> Result<Arc<IndexedIdentity>, ReaderError> {
         let mut cached = self.cached_identity.lock().await;
         if let Some((bound, identity)) = cached.as_ref()
             && bound == pointer
@@ -88,7 +88,7 @@ impl Admission {
             return Ok(identity.clone());
         }
         *read = true;
-        let identity: Arc<IdentityArtifact> = crate::storage::artifact(
+        let identity: Arc<IndexedIdentity> = crate::storage::artifact(
             config,
             self.store.as_ref(),
             &self.root,
@@ -229,7 +229,7 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fyrr_core::identity::ApiKeyGrant;
+    use fyrr_core::identity::{ApiKeyGrant, IdentityArtifact};
     use fyrr_core::{Contract, parse_contract, write_contract};
     use lance_io::object_store::WrappingObjectStore;
     use object_store::ObjectStoreExt;

@@ -103,7 +103,7 @@ impl Served {
 struct Opening {
     config: Config,
     admission: admission::Admission,
-    identities: crate::storage::ArtifactCache<fyrr_core::identity::IdentityArtifact>,
+    identities: crate::storage::ArtifactCache<fyrr_core::identity::IndexedIdentity>,
 }
 
 /// What a route that names a namespace acts on: the namespace, open, or what

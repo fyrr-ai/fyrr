@@ -1153,16 +1153,19 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
         "../../../../fixtures/contracts/policy-artifact/valid.json"
     ))
     .unwrap();
-    let mut identity: IdentityArtifact = serde_json::from_str(include_str!(
+    let mut identity: fyrr_core::identity::IdentityArtifact = serde_json::from_str(include_str!(
         "../../../../fixtures/contracts/identity-artifact/artifact.json"
     ))
     .unwrap();
     let tokens = u32::try_from(identity.tokens.len()).unwrap();
     let key = identity.principals[0].key.clone();
-    let both = |identity: &IdentityArtifact, policy: &PolicyArtifact, key: Option<&str>| {
+    let both = |identity: &fyrr_core::identity::IdentityArtifact,
+                policy: &PolicyArtifact,
+                key: Option<&str>| {
+        let identity = IndexedIdentity::from(identity.clone());
         (
-            PreparedReader::principal_tokens(&config, identity, policy, key).map(|_| ()),
-            PreparedReader::predicate(&config, identity, policy, key).map(|_| ()),
+            PreparedReader::principal_tokens(&config, &identity, policy, key).map(|_| ()),
+            PreparedReader::predicate(&config, &identity, policy, key).map(|_| ()),
         )
     };
     for open in [false, true] {

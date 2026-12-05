@@ -289,9 +289,9 @@ impl PreparedReader {
         config: &fyrr_core::config::Config,
         (policy_cache, identity_cache): (
             &ArtifactCache<PolicyArtifact>,
-            &ArtifactCache<IdentityArtifact>,
+            &ArtifactCache<IndexedIdentity>,
         ),
-    ) -> Result<(ContentManifest, Arc<PolicyArtifact>, Arc<IdentityArtifact>)> {
+    ) -> Result<(ContentManifest, Arc<PolicyArtifact>, Arc<IndexedIdentity>)> {
         let manifest_path = object_store::path::Path::from(format!("{root}/{}", pointer.manifest));
         let (manifest, policy, identity) = tokio::join!(
             read_contract::<ContentManifest>(store, &manifest_path),
@@ -323,7 +323,7 @@ impl PreparedReader {
                     .as_ref()
                     .is_none_or(|(pointer, _)| pointer != &head.identity)
                 {
-                    let identity = artifact::<IdentityArtifact>(
+                    let identity = artifact::<IndexedIdentity>(
                         config,
                         store,
                         root,

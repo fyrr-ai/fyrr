@@ -115,6 +115,123 @@ impl IdentityArtifact {
     }
 }
 
+/// An identity artifact with its principals indexed by key and its subject
+/// bindings by subject, built once as the artifact is read. A lookup finds
+/// what the linear one of [`IdentityArtifact`] finds, the first match, without
+/// relying on the stored order. The index holds positions only; a list with
+/// more entries than a `u32` position names is looked up as before, by a
+/// scan.
+#[derive(Debug)]
+pub struct IndexedIdentity {
+    artifact: IdentityArtifact,
+    /// Positions of `principals`, ordered by key and then position.
+    by_key: Option<Vec<u32>>,
+    /// Positions of `subjects`, ordered by subject and then position.
+    by_subject: Option<Vec<u32>>,
+}
+
+impl From<IdentityArtifact> for IndexedIdentity {
+    fn from(artifact: IdentityArtifact) -> Self {
+        Self::indexed(artifact, u32::MAX as usize)
+    }
+}
+
+impl IndexedIdentity {
+    /// The artifact with the lists of at most `most` entries indexed.
+    fn indexed(artifact: IdentityArtifact, most: usize) -> Self {
+        fn positions<T>(items: &[T], most: usize, name: impl Fn(&T) -> &str) -> Option<Vec<u32>> {
+            if items.len() > most {
+                return None;
+            }
+            let mut positions = (0..items.len())
+                .map(u32::try_from)
+                .collect::<Result<Vec<u32>, _>>()
+                .ok()?;
+            positions.sort_by(|a, b| name(&items[*a as usize]).cmp(name(&items[*b as usize])));
+            Some(positions)
+        }
+        let by_key = positions(&artifact.principals, most, |p| p.key.as_str());
+        let by_subject = positions(&artifact.subjects, most, |b| b.subject.as_str());
+        Self {
+            artifact,
+            by_key,
+            by_subject,
+        }
+    }
+}
+
+impl IndexedIdentity {
+    /// The principal of `key`.
+    pub fn principal(&self, key: &str) -> Option<&Principal> {
+        first(
+            &self.artifact.principals,
+            self.by_key.as_deref(),
+            key,
+            |p| &p.key,
+        )
+    }
+
+    /// As [`IdentityArtifact::principal_for_subject`].
+    pub fn principal_for_subject(&self, subject: &str) -> Option<&Principal> {
+        let binding = first(
+            &self.artifact.subjects,
+            self.by_subject.as_deref(),
+            subject,
+            |b| &b.subject,
+        )?;
+        self.principal(&binding.principal)
+    }
+}
+
+/// The first of `items`, in their stored order, whose name is `wanted`;
+/// `order` holds their positions sorted by name and then position (a stable
+/// sort), or is `None` for a list too long to index.
+fn first<'a, T>(
+    items: &'a [T],
+    order: Option<&[u32]>,
+    wanted: &str,
+    name: impl Fn(&T) -> &String,
+) -> Option<&'a T> {
+    let Some(order) = order else {
+        return items.iter().find(|item| name(item) == wanted);
+    };
+    let at = order.partition_point(|at| name(&items[*at as usize]).as_str() < wanted);
+    let item = &items[*order.get(at)? as usize];
+    (name(item) == wanted).then_some(item)
+}
+
+impl std::ops::Deref for IndexedIdentity {
+    type Target = IdentityArtifact;
+    fn deref(&self) -> &IdentityArtifact {
+        &self.artifact
+    }
+}
+
+impl Serialize for IndexedIdentity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.artifact.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for IndexedIdentity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        IdentityArtifact::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl Contract for IndexedIdentity {
+    const NAME: &'static str = IdentityArtifact::NAME;
+    const VERSION: SchemaVersion = IdentityArtifact::VERSION;
+
+    fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
+        IdentityArtifact::check_document(members)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.artifact.validate()
+    }
+}
+
 impl Contract for IdentityArtifact {
     const NAME: &'static str = "identity-artifact";
     const VERSION: SchemaVersion = IDENTITY_CONTRACT_VERSION;
@@ -164,12 +281,22 @@ impl Contract for IdentityArtifact {
             }
         }
         for principal in &self.principals {
-            let groups: BTreeSet<_> = principal.groups.iter().collect();
-            let tokens: BTreeSet<_> = principal.tokens.iter().collect();
-            if groups.len() != principal.groups.len()
-                || tokens.len() != principal.tokens.len()
-                || !groups.is_subset(&tokens)
-            {
+            // The writer lists both ascending: then distinct and a subset by a
+            // search. Any other list is checked with sets.
+            let ascending = |list: &[u32]| list.windows(2).all(|pair| pair[0] < pair[1]);
+            let valid = if ascending(&principal.groups) && ascending(&principal.tokens) {
+                principal
+                    .groups
+                    .iter()
+                    .all(|group| principal.tokens.binary_search(group).is_ok())
+            } else {
+                let groups: BTreeSet<_> = principal.groups.iter().collect();
+                let tokens: BTreeSet<_> = principal.tokens.iter().collect();
+                groups.len() == principal.groups.len()
+                    && tokens.len() == principal.tokens.len()
+                    && groups.is_subset(&tokens)
+            };
+            if !valid {
                 return Err("principal group membership invalid".into());
             }
         }
@@ -238,4 +365,118 @@ pub const KEY_PREFIX: &str = "key:";
 /// tokens, so `usr:…`, `grp:…` or an e-mail is refused.
 pub(crate) fn is_hashed(value: &str, prefix: &str) -> bool {
     crate::limits::prefixed_hex(value, prefix, 64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn principal(key: &str) -> Principal {
+        Principal {
+            key: key.into(),
+            tokens: vec![0],
+            groups: Vec::new(),
+        }
+    }
+    fn binding(subject: &str, principal: &str) -> SubjectBinding {
+        SubjectBinding {
+            subject: subject.into(),
+            principal: principal.into(),
+        }
+    }
+
+    /// The index finds what the linear lookup finds for every subject and
+    /// key, whatever the stored order, duplicates and absent ones included.
+    #[test]
+    fn the_index_finds_what_the_linear_lookup_finds() {
+        let mut artifact: IdentityArtifact = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/identity-artifact/artifact.json"
+        ))
+        .unwrap();
+        // Not ascending, with a repeated key and a repeated subject.
+        artifact.principals = ["k3", "k1", "k2", "k1", "k0"]
+            .into_iter()
+            .map(principal)
+            .collect();
+        artifact.principals[3].tokens = vec![1];
+        artifact.subjects = vec![
+            binding("s2", "k2"),
+            binding("s1", "k1"),
+            binding("s2", "k3"),
+            binding("s9", "absent"),
+            binding("s0", "k0"),
+        ];
+        let indexed = IndexedIdentity::from(artifact.clone());
+        for subject in ["s0", "s1", "s2", "s9", "s5", "", "s"] {
+            assert_eq!(
+                indexed.principal_for_subject(subject),
+                artifact.principal_for_subject(subject),
+                "{subject}"
+            );
+        }
+        for key in ["k0", "k1", "k2", "k3", "k4", "absent", ""] {
+            assert_eq!(
+                indexed.principal(key),
+                artifact.principals.iter().find(|p| p.key == key),
+                "{key}"
+            );
+        }
+        assert_eq!(indexed.principal("k1").unwrap().tokens, [0], "the first k1");
+        // Lists longer than an index may name are looked up by a scan, with
+        // the same results.
+        let scanned = IndexedIdentity::indexed(artifact.clone(), 2);
+        assert!(scanned.by_key.is_none() && scanned.by_subject.is_none());
+        for subject in ["s0", "s1", "s2", "s9", "s5"] {
+            assert_eq!(
+                scanned.principal_for_subject(subject),
+                artifact.principal_for_subject(subject),
+                "{subject}"
+            );
+        }
+        assert_eq!(scanned.principal("k1").unwrap().tokens, [0]);
+        let exactly = IndexedIdentity::indexed(artifact.clone(), 5);
+        assert!(
+            exactly.by_key.is_some(),
+            "a list of exactly the most is indexed"
+        );
+        assert_eq!(exactly.principal("k0"), artifact.principals.last());
+        assert_eq!(*indexed, artifact);
+        let empty = IndexedIdentity::from(IdentityArtifact {
+            principals: Vec::new(),
+            subjects: Vec::new(),
+            ..artifact
+        });
+        assert!(empty.principal_for_subject("s0").is_none());
+    }
+
+    /// An unsorted list of groups or tokens is checked as before: a group
+    /// outside the tokens, or a repeated one, is refused either way.
+    #[test]
+    fn group_membership_is_checked_sorted_or_not() {
+        let mut artifact: IdentityArtifact = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/identity-artifact/artifact.json"
+        ))
+        .unwrap();
+        let tokens = u32::try_from(artifact.tokens.len()).unwrap();
+        assert!(tokens >= 2);
+        for (held, groups, valid) in [
+            (vec![0, 1], vec![1], true),
+            (vec![1, 0], vec![1], true),
+            (vec![0, 1], vec![0, 1], true),
+            (vec![1, 0], vec![1, 0], true),
+            (vec![0, 1], vec![2], false),
+            (vec![1, 0], vec![2], false),
+            (vec![0, 0], vec![0], false),
+            (vec![0, 1], vec![1, 1], false),
+            (vec![], vec![0], false),
+        ] {
+            artifact.principals[0].tokens = held.clone();
+            artifact.principals[0].groups = groups.clone();
+            assert_eq!(
+                artifact.validate().is_ok(),
+                valid,
+                "tokens {held:?} groups {groups:?}"
+            );
+        }
+    }
 }
