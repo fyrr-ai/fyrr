@@ -1378,6 +1378,7 @@ mod tests {
                 &[],
                 configured.clone(),
                 1,
+                None,
             )
             .await
             .unwrap();
