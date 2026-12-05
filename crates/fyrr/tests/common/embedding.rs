@@ -14,6 +14,10 @@ pub struct State {
     pub requests: Mutex<Vec<Value>>,
     pub mode: AtomicUsize,
     pub fail_after: AtomicUsize,
+    /// While set, every embedding call waits for [`Provider::release`].
+    holding: std::sync::atomic::AtomicBool,
+    held: AtomicUsize,
+    released: tokio::sync::Notify,
     vectors: Mutex<BTreeMap<(String, String), Vec<f32>>>,
     rejected: Mutex<BTreeSet<String>>,
 }
@@ -90,6 +94,22 @@ impl Provider {
         }
     }
 
+    /// Embedding calls wait from now on, until [`Self::release`].
+    pub fn hold(&self) {
+        self.state.holding.store(true, Ordering::SeqCst);
+    }
+
+    /// The embedding calls that waited, or wait, while held.
+    pub fn held(&self) -> usize {
+        self.state.held.load(Ordering::SeqCst)
+    }
+
+    /// Answers the calls that wait, and the ones after them at once.
+    pub fn release(&self) {
+        self.state.holding.store(false, Ordering::SeqCst);
+        self.state.released.notify_waiters();
+    }
+
     pub fn vector(&self, text: &str) -> Vec<f32> {
         self.state.vectors.lock().unwrap()[&(String::new(), text.into())].clone()
     }
@@ -156,6 +176,16 @@ async fn embeddings(
     assert!(matches!(role, "" | "document" | "query"));
     let requested_dimension = request["dimensions"].as_u64().unwrap_or(1024) as usize;
     service.state.requests.lock().unwrap().push(request.clone());
+    if service.state.holding.load(Ordering::SeqCst) {
+        service.state.held.fetch_add(1, Ordering::SeqCst);
+        loop {
+            let released = service.state.released.notified();
+            if !service.state.holding.load(Ordering::SeqCst) {
+                break;
+            }
+            released.await;
+        }
+    }
     let fail_after = service.state.fail_after.load(Ordering::SeqCst);
     let mode = service.state.mode.load(Ordering::SeqCst);
     if mode == 3 || (fail_after > 0 && service.state.requests.lock().unwrap().len() > fail_after) {

@@ -1040,6 +1040,13 @@ that is less; `413 body_too_large`, the body is counted as it arrives) and at mo
 50,000 rows: upserts, patches and deletes together (`413 too_many_rows`). Its records
 must fit `writer.commit.group_max_bytes`, and the stored readers and metadata of its rows, with 512 bytes for each, 1.5 GiB (`413 request_too_large`).
 
+Requests are received, checked and written beside each other while their bodies
+together fit that body limit: a small request is not held up by a large one that
+waits for its embeddings. A body without a `Content-Length` takes the whole limit.
+Each is checked against the schema the requests before it left. A request that
+creates a namespace or changes its schema, by its settings or by the attributes
+its rows add, is prepared alone, after the ones before it.
+
 A request is published whole or refused whole, and the data files of one that is
 refused are removed beside its answer. The answer comes after the
 publication that holds it is the served head, and nothing of a request is kept
@@ -1052,7 +1059,9 @@ was written.
 
 Repeating a request upserts and deletes the same documents again and leaves the
 same documents as sending it once. Requests are applied in the order they are
-published, the last one wins: a repeat can overwrite a later change to the same
+published, the last one wins. Requests on the same documents of a namespace, or
+with a filter write or settings, are published in the order the writer took them
+in; others may be published in another order, as each is ready: a repeat can overwrite a later change to the same
 IDs, and evaluates `delete_where` and `patch_where` against newer documents. A
 client that cannot accept that sends [conditions](#conditions), which are tested
 against what is stored when the repeat is applied. The shipped clients never

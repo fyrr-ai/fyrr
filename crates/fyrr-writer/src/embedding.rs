@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fyrr_core::config::{Config, DenseElement, EmbeddingConfig};
 use fyrr_core::limits::{Json, digest_json};
@@ -23,7 +24,13 @@ pub struct WriterEmbedding {
     element: DenseElement,
     client: Option<EmbeddingClient>,
     cap: Option<u64>,
-    local: LocalCache,
+    /// The cache of the scope, opened at once or, when other requests of the
+    /// process share it, at the first text to embed.
+    local: Option<LocalCache>,
+    /// Where a shared cache is, and the lock that makes its user the only one.
+    shared: Option<(PathBuf, Arc<tokio::sync::Mutex<()>>)>,
+    /// The turn on a shared cache, from its opening until [`Self::release`].
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
     pub hits: u64,
     pub misses: u64,
     pub stats: ProviderStats,
@@ -42,6 +49,37 @@ impl std::fmt::Debug for WriterEmbedding {
 
 impl WriterEmbedding {
     pub async fn open(config: &Config, source: &str) -> Result<Self> {
+        let mut opened = Self::unopened(config, source)?;
+        let root = opened.shared.take().map(|(root, _)| root);
+        opened.local = root.map(LocalCache::open).transpose()?;
+        Ok(opened)
+    }
+
+    /// As [`Self::open`], for a scope whose cache other requests of the
+    /// process use too: the cache is opened, and `lock` taken until
+    /// [`Self::release`], only once there is a text to embed. A request whose
+    /// rows bring their vectors never waits for one that embeds.
+    pub fn open_shared(
+        config: &Config,
+        source: &str,
+        lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<Self> {
+        let mut opened = Self::unopened(config, source)?;
+        opened.shared = opened.shared.take().map(|(root, _)| (root, lock));
+        Ok(opened)
+    }
+
+    /// Gives up the turn on a shared cache. The cache is opened again at the
+    /// next text to embed.
+    pub fn release(&mut self) {
+        if self.shared.is_some() {
+            self.local = None;
+            self.turn = None;
+        }
+    }
+
+    /// Everything but the cache, whose directory is made and checked.
+    fn unopened(config: &Config, source: &str) -> Result<Self> {
         let embedding = config.embedding.clone();
         let cap = std::env::var("FYRR_WRITER_EMBEDDING_CAP")
             .ok()
@@ -97,14 +135,16 @@ impl WriterEmbedding {
             {
                 return Err(WriterError::EmbeddingLocalCacheConfigurationInvalid);
             }
-            LocalCache::open(local)?
+            local
         };
         Ok(Self {
             config: embedding,
             element: config.namespace.settings.dense_element,
             client: None,
             cap,
-            local,
+            local: None,
+            shared: Some((local, Arc::default())),
+            turn: None,
             hits: 0,
             misses: 0,
             stats,
@@ -112,6 +152,21 @@ impl WriterEmbedding {
     }
 
     pub async fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.local.is_none() {
+            let (root, lock) = self
+                .shared
+                .clone()
+                .ok_or(WriterError::EmbeddingLocalCacheUnavailable)?;
+            self.turn = Some(lock.lock_owned().await);
+            self.local = Some(LocalCache::open(root)?);
+        }
+        let local = self
+            .local
+            .as_mut()
+            .ok_or(WriterError::EmbeddingLocalCacheUnavailable)?;
         let mut vectors = BTreeMap::new();
         let mut missing = BTreeMap::new();
         let keys = texts
@@ -123,7 +178,7 @@ impl WriterEmbedding {
                 continue;
             }
             let vector = read_vector(
-                &self.local.root.join(&key[7..]),
+                &local.root.join(&key[7..]),
                 self.config.dimensions,
                 self.element,
             )?;
@@ -148,7 +203,7 @@ impl WriterEmbedding {
                 // fail every retry from the cache, after the provider is fixed.
                 validate(&vector, self.config.dimensions, self.element)
                     .map_err(|_| WriterError::EmbeddingBatchInvalid)?;
-                self.local.write(&key[7..], &vector)?;
+                local.write(&key[7..], &vector)?;
                 vectors.insert(key.clone(), vector);
             }
         }
@@ -531,6 +586,46 @@ mod tests {
             Err(WriterError::EmbeddingLocalCacheInvalid)
         ));
     }
+    /// Requests that share the cache of a scope: one whose rows bring their
+    /// vectors never opens it, and of two that embed, the second waits until
+    /// the first releases it.
+    #[tokio::test]
+    async fn a_shared_cache_is_used_by_one_request_that_embeds_at_a_time() {
+        let scratch = Scratch::new();
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='shared'\n[storage]\nuri='file://{0}/storage'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=512\n\
+             local_cache='{0}/cache'\n",
+            scratch.0.display()
+        ))
+        .unwrap()
+        .config;
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let mut first = WriterEmbedding::open_shared(&config, "_api", lock.clone()).unwrap();
+        let mut beside = WriterEmbedding::open_shared(&config, "_api", lock).unwrap();
+        let (root, _) = first.shared.clone().unwrap();
+        // The text is cached: no provider is asked.
+        let key = cache_key(&config.embedding, "cached", Role::Document);
+        LocalCache::open(root.clone())
+            .unwrap()
+            .write(&key[7..], &[0.25; 512])
+            .unwrap();
+        // What another request of the process is writing.
+        let writing = root.join(format!(".{}-{}", std::process::id(), "b".repeat(64)));
+        fs::write(&writing, b"").unwrap();
+        assert!(beside.embed(&[]).await.unwrap().is_empty());
+        assert!(writing.exists(), "a request without texts opened the cache");
+        assert_eq!(first.embed(&["cached"]).await.unwrap(), [[0.25; 512]]);
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            beside.embed(&["cached"]),
+        )
+        .await;
+        assert!(waited.is_err(), "two requests used the cache at once");
+        first.release();
+        assert_eq!(beside.embed(&["cached"]).await.unwrap(), [[0.25; 512]]);
+    }
+
     #[tokio::test]
     #[ignore = "diagnostic: local embedding cache on one runtime thread"]
     async fn local_cache_runtime_io_measurement() {
