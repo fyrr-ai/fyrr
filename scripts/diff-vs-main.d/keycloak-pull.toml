@@ -1,0 +1,74 @@
+# From #759: a Keycloak directory pull reads each user's memberships (a count,
+# the pages, a second count) one user after another. Membership changes and
+# Keycloak errors land at fixed requests of the pull; what it publishes, its exit
+# and its storage requests must equal main's.
+#
+# The realm (`Keycloak` in scripts/diff-vs-main): users u00000…u00039, groups
+# g000…g004, user N in groups N % 5 and 7N % 5.
+
+[fixture]
+documents = 8
+keycloak = { users = 40, groups = 5 }
+
+# A pull that fails reads some users' memberships main never reached: the users
+# whose reads were in flight when the failing one failed, at most 16 at once.
+[[expect]]
+match = '^(Keycloak error partway|error on a user.s first count|removed before the user.s second count) \| keycloak\.GET user groups (count|page): '
+why = "users read beside the failing one; the pull fails with main's error and publishes nothing"
+
+[[step]]
+name = "first pull"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+
+# Before any membership read: both see it.
+[[step]]
+name = "removed during the group listing"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/groups$", do = "remove", user = "u00030", group = "g000" }]
+
+# Between a user's first count and its pages: both read the pages after it.
+[[step]]
+name = "removed before the user's pages"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/users/u00012/groups/count$", nth = 1, do = "remove", user = "u00012", group = "g002" }]
+
+# Between a user's pages and its second count: the counts disagree, the pull
+# publishes nothing.
+[[step]]
+name = "removed before the user's second count"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/users/u00013/groups/count$", nth = 2, do = "remove", user = "u00013", group = "g001" }]
+
+[[step]]
+name = "pull after the incomplete one"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+
+# At the first user's first count, for a user 39 places on: more than 16 users
+# apart, so read after it on both sides.
+[[step]]
+name = "removed for a later user"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/users/u00000/groups/count$", nth = 1, do = "remove", user = "u00039", group = "g004" }]
+
+[[step]]
+name = "Keycloak error partway"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/users/u00020/groups$", do = "fail" }]
+
+[[step]]
+name = "error on a user's first count"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/users/u00025/groups/count$", nth = 1, do = "fail" }]
+
+[[step]]
+name = "pull after the errors"
+host = "commit"
+run = ["writer", "sync", "--directory"]

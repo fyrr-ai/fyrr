@@ -97,6 +97,7 @@ config = { all = "# fyrr-test-envelope-bytes = 16\n", commit = "" }  # prepended
 append = "\n[reader.http]\nlisten = '127.0.0.1:{port2}'\n"          # appended to every host;
                               # {port} = {port1}, {port2}, {port3}: free local ports
 env = { FYRR_TEST_KEY = "..." }        # more environment for every process
+keycloak = { users = 40, groups = 5 }  # a fake Keycloak realm and [identity.directory] on every host
 
 [[expect]]                    # a difference this scenario allows
 match = '^writer maintain \| request GET ok envelopes/'
@@ -127,6 +128,15 @@ events = [
     do = "run", steps = [ { host = "commit", run = ["writer", "commit"] } ] },
 ]
 ```
+
+With `keycloak`, the realm has users `u00000`… (`user-N@example.test`) and
+top-level groups `g000`…, user N in groups N % groups and 7N % groups. A step's
+`keycloak_events = [{ path = "/users/u00012/groups/count$", nth = 1, do = "remove",
+user = "u00012", group = "g002" }]` changes the realm (`remove`) or answers 500
+(`fail`) at the nth Keycloak request whose admin path matches. Each step records
+its Keycloak requests by kind (`keycloak.GET user groups page`), and the snapshot
+compares the served principals and their groups (`state.identity`) instead of
+`state.rows`.
 
 An event matches a request of the step's own process tree by `method` (a regex),
 `path` (a regex over the normalized object name, such as
