@@ -146,6 +146,18 @@ counts only after the gate. `do` is one action or a list of them:
 | `run` | `steps` run to the end, such as another process taking the lease |
 
 A lease takeover is `replace` with `set` on the lease's `expires_at`, then `run`.
+
+Steps an event runs (`run`) run while the outer process waits in the request that
+fired it, and that process keeps renewing every lease it holds. So:
+
+- To run something *between two turns* of a process, attach the event to the head
+  write that releases its lease: `{ phase = "after", method = "PUT", path =
+  "/head\\.json$", body = "1970-01-01" }`. A `body` such as `'"epoch": 3'` also
+  matches renewals and publications inside a turn.
+- A nested step that waits for a lease the outer process holds (a `namespace
+  delete`, a commit) waits until that lease expires, if ever; give it a `timeout`
+  above 200 s, or end the outer process's lease first. A nested step that runs
+  longer than 60 s gets a warning in the log that says so.
 On local storage the changes are made the way fyrr's local store makes them (a
 staged file with a new version tag, renamed under the object's lock) and requests
 are seen through its test observer. On S3 each process gets its own proxy in

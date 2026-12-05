@@ -68,6 +68,8 @@ SCENARIOS = ROOT / "scripts/diff-vs-main.d"
 SECRET = "fyrr-local-test-secret"
 ENCRYPTION_KEY = hashlib.sha256(b"fyrr-local-test").hexdigest()
 STEP_TIMEOUT = 600
+# A step run by an event that takes longer than this gets a warning in the log.
+NESTED_WARNING = 60
 
 
 def die(message):
@@ -1239,7 +1241,24 @@ fixture = "{self.root / "input.json"}"
                 time.sleep(change["seconds"])
             elif action == "run":
                 for nested in change["steps"]:
-                    self.run_step(nested, prefix=f"{step} > ")
+                    # The outer process waits in its storage request meanwhile, and keeps
+                    # renewing whatever lease it holds: a nested step that waits for that
+                    # lease waits out its own timeout.
+                    name = f"{step} > {nested.get('name', ' '.join(nested.get('run', [])))}"
+                    warning = threading.Timer(
+                        NESTED_WARNING,
+                        lambda name=name: log(
+                            f"{name}: running for {NESTED_WARNING:.0f} s while {step} waits in a "
+                            "storage request; if it waits for a lease that process holds, it "
+                            "waits until its timeout (see README: lease takeover)"
+                        ),
+                    )
+                    warning.daemon = True
+                    warning.start()
+                    try:
+                        self.run_step(nested, prefix=f"{step} > ")
+                    finally:
+                        warning.cancel()
             else:
                 raise RuntimeError(f"unknown action {action!r}")
         return refuse
