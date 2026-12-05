@@ -234,6 +234,180 @@ class EmbeddingHandler(http.server.BaseHTTPRequestHandler):
         self.reply({"model": call["model"], "data": data})
 
 
+# ---------------------------------------------------------------- keycloak
+
+
+class Keycloak(http.server.ThreadingHTTPServer):
+    """The admin API reads of a Keycloak directory pull, over a realm of
+    `[fixture.keycloak]`: `users` users `u00000`… (`user-N@example.test`, enabled
+    and verified), `groups` top-level groups `g000`… without children, and user N
+    in groups N % groups and 7N % groups. Each membership request is answered
+    `delay_ms` late. A step's `keycloak_events` change it, delay or refuse a
+    request while the pull runs; its requests are counted by kind, and its
+    membership reads measured: the most users read at once and the most earlier
+    users unfinished when a user's reads start (`keycloak.users in flight`,
+    `keycloak.lead`)."""
+
+    daemon_threads = True
+    # A pull reads many users at once; the default backlog of 5 would queue them.
+    request_queue_size = 128
+
+    def __init__(self, realm):
+        super().__init__(("127.0.0.1", 0), KeycloakHandler)
+        self.lock = threading.Lock()
+        size = realm.get("groups", 4)
+        self.users = [
+            {
+                "id": f"u{n:05d}",
+                "username": f"user-{n}@example.test",
+                "email": f"user-{n}@example.test",
+                "enabled": True,
+                "emailVerified": True,
+            }
+            for n in range(realm.get("users", 20))
+        ]
+        self.groups = [{"id": f"g{n:03d}", "name": f"g{n}"} for n in range(size)]
+        self.members = {
+            f"u{n:05d}": {f"g{n % size:03d}", f"g{7 * n % size:03d}"}
+            for n in range(len(self.users))
+        }
+        self.delay = realm.get("delay_ms", 0) / 1000
+        self.counts = collections.Counter()
+        self.events = []
+        self.reads = {}
+        self.steps = 0
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def endpoint(self):
+        return f"http://127.0.0.1:{self.server_address[1]}"
+
+    def step(self, events):
+        with self.lock:
+            self.counts.clear()
+            self.events = [dict(e, seen=0, fired=False) for e in events]
+            self.reads = {}
+            self.steps += 1
+
+    def read(self, user, start, end, step):
+        """Widens `user`'s span of membership reads to [start, end], unless the
+        request came in an earlier step: a pull that failed dropped it."""
+        with self.lock:
+            if step != self.steps:
+                return
+            first, last = self.reads.get(user, (start, end))
+            self.reads[user] = (min(first, start), max(last, end))
+
+    def concurrency(self):
+        """The most users whose spans overlap, and the most users before a user,
+        in user order, whose spans end after its span starts."""
+        spans = sorted(self.reads.items())
+        edges = sorted([(s, 1) for _, (s, _) in spans] + [(e, -1) for _, (_, e) in spans])
+        most, now = 0, 0
+        for _, step in edges:
+            now += step
+            most = max(most, now)
+        lead = max(
+            (sum(e > start for _, (_, e) in spans[:n]) for n, (_, (start, _)) in enumerate(spans)),
+            default=0,
+        )
+        return {"users in flight": most, "lead": lead} if spans else {}
+
+    def taken(self):
+        concurrency = self.concurrency()
+        with self.lock:
+            return dict(sorted(self.counts.items())) | concurrency, [
+                f"keycloak {e['do']} at {e['path']}"
+                for e in self.events
+                if not e["fired"] and not e.get("optional")
+            ]
+
+
+class KeycloakHandler(http.server.BaseHTTPRequestHandler):
+    KINDS = (
+        ("user groups count", r"/users/[^/]+/groups/count$"),
+        ("user groups page", r"/users/[^/]+/groups$"),
+        ("group children page", r"/groups/[^/]+/children$"),
+        ("users count", r"/users/count$"),
+        ("groups count", r"/groups/count$"),
+        ("users page", r"/users$"),
+        ("groups page", r"/groups$"),
+    )
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, value):
+        body = json.dumps(value).encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # a pull that failed dropped the reads it no longer needs
+
+    def do_GET(self):
+        started = time.monotonic()
+        url = urllib.parse.urlsplit(self.path)
+        query = dict(urllib.parse.parse_qsl(url.query))
+        path = url.path.split("/admin/realms/diff", 1)[-1]
+        server = self.server
+        kind = next((k for k, pattern in self.KINDS if re.search(pattern, path)), path)
+        user = path.split("/")[2] if kind.startswith("user groups") else None
+        delay = server.delay if user else 0
+        fail = False
+        with server.lock:
+            step = server.steps
+            server.counts[f"GET {kind}"] += 1
+            for event in server.events:
+                if event["fired"] or not re.search(event["path"], path):
+                    continue
+                event["seen"] += 1
+                if event["seen"] != event.get("nth", 1):
+                    continue
+                event["fired"] = True
+                if event["do"] == "remove":
+                    server.members[event["user"]].discard(event["group"])
+                elif event["do"] == "fail":
+                    fail = True
+                elif event["do"] == "delay":
+                    delay += event["seconds"]
+        time.sleep(delay)
+        answer = self.answer(kind, query, user, fail)
+        # Before the reply: a client that reads one user after another sends its
+        # next request only after this one ends.
+        if user:
+            server.read(user, started, time.monotonic(), step)
+        self.reply(*answer)
+
+    def answer(self, kind, query, user, fail):
+        """The status and body of a request, from the realm as it is now."""
+        server = self.server
+        if fail:
+            return 500, {"error": "fixture"}
+        first, size = int(query.get("first", 0)), int(query.get("max", 100))
+        page = lambda items: items[first : first + size]  # noqa: E731
+        with server.lock:
+            if kind == "users count":
+                return 200, len(server.users)
+            if kind == "groups count":
+                return 200, {"count": len(server.groups)}
+            if kind == "users page":
+                return 200, page(server.users)
+            if kind == "groups page":
+                return 200, page(server.groups)
+            if kind == "group children page":
+                return 200, []
+            groups = sorted(server.members.get(user, ())) if user else []
+            if kind == "user groups count":
+                return 200, {"count": len(groups)}
+            if kind == "user groups page":
+                return 200, page([{"id": g, "name": g} for g in groups])
+        return 404, {}
+
+
 # ---------------------------------------------------------------- local storage
 
 
@@ -690,6 +864,7 @@ class Run:
         self.providers = str(sides["head"]["checkout"] / "crates/fyrr/tests/providers")
         self.embeddings = Embeddings()
         fixture = scenario.get("fixture", {})
+        self.keycloak = Keycloak(fixture["keycloak"]) if "keycloak" in fixture else None
         self.namespace = fixture.get("namespace", "diff-fixture")
         self.root.mkdir(parents=True)
         (directory / "diagnostics").mkdir()
@@ -705,6 +880,8 @@ class Run:
         )
         self.environment.pop("PYTHONHOME", None)
         self.environment.update(fixture.get("env", {}))
+        if self.keycloak:
+            self.environment["FYRR_TEST_KEYCLOAK_TOKEN"] = "diff-fixture-token"
         if storage == "s3":
             exports = os.environ
             self.s3 = S3(exports)
@@ -801,6 +978,13 @@ fixture = "{self.root / "input.json"}"
             if host != "snapshot":
                 # The snapshot's reader serves MCP on stdio, whatever the hosts serve.
                 config += self.ported(fixture.get("append", ""))
+            if self.keycloak:
+                config += (
+                    f"\n[identity.directory]\nprovider = 'keycloak'\n"
+                    f"endpoint = '{self.keycloak.endpoint}'\nrealm = 'diff'\n"
+                    "verified_domains = ['example.test']\n"
+                    "credentials = { env = 'FYRR_TEST_KEYCLOAK_TOKEN' }\nsync_interval = '15m'\n"
+                )
             path = directory / "fyrr.toml"
             path.write_text(config)
             configs[host] = path
@@ -914,6 +1098,8 @@ fixture = "{self.root / "input.json"}"
             result.update(pending.result() if pending else {"status": "never sent"})
         elif "run" in step:
             events = Events(name, step.get("events", []))
+            if self.keycloak:
+                self.keycloak.step(step.get("keycloak_events", []))
             argv, environment, cwd, record, proxy = self.command(step, name, events)
             started = time.monotonic()
             child = subprocess.Popen(
@@ -949,13 +1135,19 @@ fixture = "{self.root / "input.json"}"
             )
             if gate is not None and not events.gated:
                 events.events.append({"do": "gate", "path": "gate-ready", "fired": False})
-            unfired = [e for e in events.events if not e["fired"]]
+            unfired = [
+                f"{e['do']} at {e.get('phase', 'before')} "
+                f"{e.get('method', '.*')} {e.get('path', '')}"
+                for e in events.events
+                if not e["fired"]
+            ]
+            if self.keycloak:
+                counted, missed = self.keycloak.taken()
+                if counted:
+                    result["keycloak"] = counted
+                unfired += missed
             if unfired:
-                result["unfired"] = [
-                    f"{e['do']} at {e.get('phase', 'before')} "
-                    f"{e.get('method', '.*')} {e.get('path', '')}"
-                    for e in unfired
-                ]
+                result["unfired"] = unfired
         # `writer maintain` works in turns that end by the clock (10 s): how many
         # it takes depends on the host and the storage, and with them its
         # requests and its `telemetry chain=blocked` line of each turn. Its
@@ -1306,11 +1498,19 @@ fixture = "{self.root / "input.json"}"
         return [self.object_name(raw) for raw in self.store.list(f"{self.prefix}/{prefix}")]
 
     def snapshot(self, parts):
-        parts = parts or ["history", "settings", "objects", "rows", "status"]
+        # A reader configured with a directory serves none before the first pull:
+        # a Keycloak scenario compares the served principals instead of rows.
+        parts = parts or (
+            ["history", "settings", "objects", "status", "identity"]
+            if self.keycloak
+            else ["history", "settings", "objects", "rows", "status"]
+        )
         namespace = f"namespaces/{self.namespace}"
         state = {}
         head = self.read(f"{namespace}/head.json")
         head = json.loads(head) if head else None
+        if "identity" in parts and head and head.get("identity"):
+            state["identity"] = self.identity(f"{namespace}/{head['identity']['object']}")
         if "history" in parts or "settings" in parts:
             state["head"] = None
             if head:
@@ -1365,6 +1565,21 @@ fixture = "{self.root / "input.json"}"
             state["rows"] = snapshot.rows()
         return state
 
+    def identity(self, name):
+        """The served principals and their groups. Keys and tokens are HMACs under
+        the fixture's key, the same on both sides: shown by their first 8 hex
+        digits, which the run-identifier normalization keeps."""
+        body = self.read(name)
+        if body is None:
+            return "{identity gone}"
+        identity = json.loads(body)
+        tokens = identity.get("tokens", [])
+        short = lambda value: value.split(":", 1)[0] + ":" + value.split(":", 1)[-1][:8]  # noqa: E731
+        return {
+            short(p["key"]): " ".join(sorted(short(tokens[g]) for g in p.get("groups", [])))
+            for p in identity.get("principals", [])
+        }
+
     def side_snapshot(self):
         return Snapshot(self)
 
@@ -1379,6 +1594,8 @@ fixture = "{self.root / "input.json"}"
         if self.observer:
             self.observer.close()
         self.embeddings.shutdown()
+        if self.keycloak:
+            self.keycloak.shutdown()
 
 
 def lease_state(lease):
@@ -1628,6 +1845,7 @@ def declared(line, expected):
 MATCH = {"match": None, "why": None}
 CHANGE = dict.fromkeys(["do", "target", "pick", "bytes", "set", "seconds", "steps"])
 EVENT = {**CHANGE, **dict.fromkeys(["phase", "method", "path", "body", "nth", "after_gate"])}
+KEYCLOAK_EVENT = dict.fromkeys(["path", "nth", "do", "user", "group", "seconds", "optional"])
 REQUEST = {
     **dict.fromkeys(
         [
@@ -1649,6 +1867,7 @@ STEP = {
     "storage": [CHANGE],
     "gate": {"storage": [CHANGE]},
     "events": [EVENT],
+    "keycloak_events": [KEYCLOAK_EVENT],
     "http": REQUEST,
     "parallel": [REQUEST],
     # A path, or a table.
@@ -1664,6 +1883,7 @@ SCENARIO = {
             ["documents", "namespace", "publish", "sources", "incremental", "append", "env"]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
+        "keycloak": dict.fromkeys(["users", "groups", "delay_ms"]),
     },
     "step": [STEP],
     "expect": [MATCH],

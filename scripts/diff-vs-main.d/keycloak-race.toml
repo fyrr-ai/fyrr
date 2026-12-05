@@ -1,0 +1,60 @@
+# From the review of #859 (Opus's race probe): two users fail in one pull, and
+# with concurrent membership reads the later one can fail first in time. The pull
+# must fail with the earlier user's error, as on main. Main never reaches the
+# later user, so that user's event is optional.
+[fixture]
+documents = 8
+keycloak = { users = 40, groups = 5, delay_ms = 20 }
+
+[[expect]]
+match = '^(incomplete before a later count error|incomplete before a later page error|first count error before a later incomplete) \| keycloak\.GET user groups (count|page): '
+why = "users read beside the failing one"
+
+# Concurrent membership reads (#859): at most 16 users at once, each starting at
+# most 15 users ahead of user order. A wider bound fails the scenario.
+[[expect]]
+match = ' \| keycloak\.users in flight: 1 -> ([2-9]|1[0-6])$'
+why = "up to 16 users are read at once"
+
+[[expect]]
+match = ' \| keycloak\.lead: 0 -> ([1-9]|1[0-5])$'
+why = "a user's reads start at most 15 users ahead of user order"
+
+[[step]]
+name = "first pull"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+
+[[step]]
+name = "incomplete before a later count error"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [
+  { path = "/users/u00013/groups/count$", nth = 2, do = "remove", user = "u00013", group = "g001" },
+  { path = "/users/u00014/groups/count$", nth = 1, do = "fail", optional = true },
+]
+
+[[step]]
+name = "incomplete before a later page error"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [
+  { path = "/users/u00017/groups/count$", nth = 2, do = "remove", user = "u00017", group = "g004" },
+  { path = "/users/u00020/groups$", do = "fail", optional = true },
+]
+
+[[step]]
+name = "first count error before a later incomplete"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [
+  { path = "/users/u00021/groups/count$", nth = 1, do = "fail" },
+  { path = "/users/u00022/groups/count$", nth = 2, do = "remove", user = "u00022", group = "g004", optional = true },
+]
+
+# The removal for u00022 happened only where that user was read: make it on both.
+[[step]]
+name = "pull after"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/groups$", do = "remove", user = "u00022", group = "g004" }]
