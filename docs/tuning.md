@@ -581,7 +581,13 @@ Native Lance sessions, vector roots, identity/policy artifacts and query-vector
 caches are shared within the serving generation. Their memory is additional,
 not eight copies. Warm preparation adds the bytes of the vector index files,
 which opening the roots reads once, and per-thread scratch; a publication
-handover reserves two warm claims and native cache capacity.
+handover reserves two warm claims and native cache capacity. Once the roots
+are open the warm claim returns what it holds beyond them, but keeps about
+4 bytes per physical row (4.1 bytes, and 384 bytes per data file) for the
+partition table that the first dense search of a generation reads, when the
+claim has that room; a generation without it serves the same answers and
+reads the partitions for each subject instead. The claim itself, and so what
+a reader needs to open a namespace, does not grow.
 
 Measured on 3,000,000 rows of 128 dimensions with eight workers (93.6 MiB of
 vector index files, 447 MiB of all index files, 60 data files), the warm claim is 204 MiB and

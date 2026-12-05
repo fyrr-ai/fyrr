@@ -236,19 +236,15 @@ impl PreparedReader {
                 })
             })
             .await?;
-        // The partition table is read by the first walk, after the settlement,
-        // so its bound is settled with the roots (see `warm_estimate`).
+        // The partition table is read by the first walk, after the settlement:
+        // the settlement keeps its bound, if the claim has room for it.
         let table = if roots.is_empty() {
             0
         } else {
-            PreparationReservation::partition_table_bytes(physical_rows(self.dataset.manifest())?)
+            self.partition_table_bytes()?
         };
-        let bytes = roots
-            .iter()
-            .map(|root| root.deep_size_of() as u64)
-            .sum::<u64>()
-            .saturating_add(table);
-        let warm = self.preparation_reservation.settle(bytes)?;
+        let bytes = roots.iter().map(|root| root.deep_size_of() as u64).sum();
+        let warm = self.preparation_reservation.settle(bytes, table)?;
         if !warm {
             self.vector_roots = Arc::default();
             self.generation_state = GenerationState::Cold;
@@ -452,6 +448,11 @@ impl PreparedReader {
         roots: &VectorRoots,
         reached: &std::sync::atomic::AtomicUsize,
     ) -> Result<Option<Arc<Vec<row_masks::SegmentTable>>>> {
+        // Without room kept at the settlement, no table: every grant walks by
+        // row, as on main, and nothing is read here.
+        if !self.preparation_reservation.table_room() {
+            return Ok(None);
+        }
         let started = Instant::now();
         let mut physical = BTreeMap::new();
         for fragment in self.dataset.manifest().fragments.iter() {
@@ -460,8 +461,7 @@ impl PreparedReader {
             };
             physical.insert(id, rows as u64);
         }
-        let mut budget =
-            PreparationReservation::partition_table_bytes(physical_rows(self.dataset.manifest())?);
+        let mut budget = self.partition_table_bytes()?;
         let (mut tables, mut partitions, mut read) = (Vec::new(), 0u64, 0u64);
         let mut complete = true;
         for (metadata, index) in self
@@ -518,7 +518,8 @@ impl PreparedReader {
                     break;
                 }
             }
-            if !complete {
+            if !complete || !table.finish(&mut budget) {
+                complete = false;
                 break;
             }
             tables.push(table);
@@ -539,6 +540,15 @@ impl PreparedReader {
             i64::try_from(read).unwrap_or(i64::MAX),
         );
         Ok(complete.then(|| Arc::new(tables)))
+    }
+
+    /// The bound of the generation's partition table, which its settlement keeps.
+    fn partition_table_bytes(&self) -> Result<u64> {
+        let manifest = self.dataset.manifest();
+        Ok(PreparationReservation::partition_table_bytes(
+            physical_rows(manifest)?,
+            manifest.fragments.len() as u64,
+        ))
     }
 
     /// The partition maps of `eligible` from a read of every partition, row

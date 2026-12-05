@@ -303,17 +303,20 @@ async fn maps_come_with_the_first_dense_search(
     assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
     assert!(rows.maps.is_none() && !first.maps_enabled);
 
-    // The stdio subject's walk at open read the generation's partition table,
-    // and every later grant counts its maps from it without a read. These two
-    // workers get a generation cell nobody has walked, so that this grant
-    // reads one.
+    // These workers get a generation cell nobody has walked, settled with room
+    // for the partition table (the fixture's index is small enough that its
+    // roots take what the claim holds beyond them, so the reader itself has
+    // none): the first walk reads the table and every later grant counts its
+    // maps from it without a read.
     let table_of = |roots: &Arc<tokio::sync::OnceCell<VectorRoots>>| {
         roots.get().unwrap().table.get().cloned().flatten().unwrap()
     };
-    let walked = table_of(&reader.vector_roots);
     let fresh = Arc::<tokio::sync::OnceCell<VectorRoots>>::default();
-    first.vector_roots = fresh.clone();
-    second.vector_roots = fresh.clone();
+    let room = reader.preparation_reservation.settled_for_test(true);
+    for worker in [&mut first, &mut second] {
+        worker.vector_roots = fresh.clone();
+        worker.preparation_reservation = room.clone();
+    }
 
     // A walk dropped after its first partition leaves no maps, no table and
     // the rows of the binding.
@@ -353,7 +356,7 @@ async fn maps_come_with_the_first_dense_search(
     second.search(&dense).await.unwrap();
     assert!(second.maps_enabled && Arc::ptr_eq(&first.admission, &second.admission));
     // The walk read the partition table, which the other worker counted from.
-    assert!(!Arc::ptr_eq(&table_of(&fresh), &walked));
+    let walked = table_of(&fresh);
     assert_eq!(
         cached(cache, subject).memory_bound(),
         rows.memory_bound()
@@ -386,6 +389,8 @@ async fn maps_come_with_the_first_dense_search(
     for lane in [&dense, &sub_queries] {
         cache.lock().unwrap().entries.clear();
         let mut worker = reader.worker().await.unwrap();
+        worker.vector_roots = fresh.clone();
+        worker.preparation_reservation = room.clone();
         worker.bind_subject(subject, true).await.unwrap();
         assert!(!worker.maps_enabled);
         let answer = worker.search(lane).await.unwrap();
@@ -402,6 +407,85 @@ async fn maps_come_with_the_first_dense_search(
         };
         assert_eq!(found(&answer.hits), found(&after_fetch.hits));
     }
+    // A generation whose settlement kept no room for the partition table has
+    // none: every grant walks by row, as on main, with the same maps and hits.
+    cache.lock().unwrap().entries.clear();
+    let mut walker = reader.worker().await.unwrap();
+    walker.vector_roots = Arc::default();
+    walker.preparation_reservation = reader.preparation_reservation.settled_for_test(false);
+    walker.bind_subject(subject, true).await.unwrap();
+    let by_row = r#"fyrr_reader_partition_walk_seconds_count{phase="partitions"}"#;
+    let walks = || series(by_row).get(by_row).cloned();
+    let before = walks();
+    let answer = walker.search(&dense).await.unwrap();
+    assert!(walker.maps_enabled);
+    assert!(
+        walker
+            .vector_roots
+            .get()
+            .unwrap()
+            .table
+            .get()
+            .unwrap()
+            .is_none()
+    );
+    assert_ne!(walks(), before, "the grant walked by row");
+    let maps = |admission: &Admission| -> Vec<(String, Vec<u32>, u64, bool)> {
+        let maps = admission.maps.as_deref().unwrap();
+        maps.iter()
+            .map(|m| {
+                (
+                    m.segment.clone(),
+                    m.admitted.clone(),
+                    m.indexed_rows,
+                    m.foreign,
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        maps(&walker.admission),
+        maps(&first.admission),
+        "the table's maps"
+    );
+    let found: Vec<_> = answer
+        .hits
+        .iter()
+        .map(|hit| (&hit.root_id, hit.score))
+        .collect();
+    let expected: Vec<_> = after_fetch
+        .hits
+        .iter()
+        .map(|hit| (&hit.root_id, hit.score))
+        .collect();
+    assert_eq!(found, expected);
+    // A mask build counts the rows it admits, not those its scan returned: with
+    // the subject's source retired, the scan returns its rows and none counts.
+    cache.lock().unwrap().entries.clear();
+    let mut retiring = reader.worker().await.unwrap();
+    let mut policy = (*retiring.policy).clone();
+    policy.retired_sources.insert(
+        "allowed".into(),
+        fyrr_core::publication::RetiredSource {
+            retired_at: fyrr_core::clock::now(),
+            purged_at: None,
+        },
+    );
+    retiring.policy = Arc::new(policy);
+    let value = |key: &str| -> f64 {
+        series(key)
+            .get(key)
+            .map_or(0.0, |value| value.parse().unwrap())
+    };
+    let (admitted, built) = (
+        r#"fyrr_reader_admission_rows_total{retired="1"}"#,
+        r#"fyrr_reader_admission_build_seconds_count{retired="1"}"#,
+    );
+    let before = (value(admitted), value(built));
+    retiring.bind_subject(subject, true).await.unwrap();
+    assert_eq!(retiring.admission.admitted, Some(0));
+    assert_eq!((value(admitted), value(built)), (before.0, before.1 + 1.0));
+    cache.lock().unwrap().entries.clear();
     // A binding that ends after the walk of another worker keeps its maps.
     cache.lock().unwrap().entries.clear();
     let (mut slow, mut quick) = (

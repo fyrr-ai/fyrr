@@ -105,9 +105,13 @@ const NO_PARTITION: u32 = u32::MAX;
 /// rows instead of a read of every partition file ([`count_partition`]).
 #[derive(Debug, Default)]
 pub(crate) struct SegmentTable {
-    /// By fragment of the dataset: whether the segment answers for it, and
-    /// the partition of each physical offset (`NO_PARTITION` for none).
-    fragments: BTreeMap<u32, (bool, Vec<u32>)>,
+    /// By fragment the segment answers for: the partition of each physical
+    /// offset (`NO_PARTITION` for none).
+    fragments: BTreeMap<u32, Vec<u32>>,
+    /// The rows of its files in fragments of the dataset it no longer answers
+    /// for (a step that encoded part of it again left them): only whether a
+    /// grant selects one of them counts.
+    foreign: RowAddrTreeMap,
     partitions: usize,
     /// Rows of the partition files of fragments the segment answers for.
     indexed_rows: u64,
@@ -145,26 +149,30 @@ impl SegmentTable {
             let Ok(offset) = usize::try_from(id & u64::from(u32::MAX)) else {
                 return false;
             };
-            let is_covered = covered(fragment);
-            if is_covered {
-                self.indexed_rows += 1;
-            }
             // No grant selects a row of a fragment the dataset no longer has.
+            if !covered(fragment) {
+                if physical(fragment).is_some() {
+                    self.foreign.insert(*id);
+                }
+                continue;
+            }
+            self.indexed_rows += 1;
             let Some(rows) = physical(fragment) else {
                 continue;
             };
             let slots = match self.fragments.entry(fragment) {
-                std::collections::btree_map::Entry::Occupied(entry) => &mut entry.into_mut().1,
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let Some(len) = usize::try_from(rows).ok() else {
                         return false;
                     };
-                    let bytes = rows.saturating_mul(4);
+                    // The slots and the map entry (`partition_table_bytes`).
+                    let bytes = rows.saturating_mul(4).saturating_add(128);
                     if bytes > *budget {
                         return false;
                     }
                     *budget -= bytes;
-                    &mut entry.insert((is_covered, vec![NO_PARTITION; len])).1
+                    entry.insert(vec![NO_PARTITION; len])
                 }
             };
             match slots.get_mut(offset) {
@@ -175,15 +183,27 @@ impl SegmentTable {
         true
     }
 
+    /// Ends the segment: its foreign rows are stored compact (a fragment's
+    /// rows are one run) and taken from `budget`. `false` past it.
+    pub(crate) fn finish(&mut self, budget: &mut u64) -> bool {
+        self.foreign.optimize();
+        let bytes = self.foreign.serialized_size() as u64 + 128;
+        if bytes > *budget {
+            return false;
+        }
+        *budget -= bytes;
+        true
+    }
+
     /// The counts of [`count_partition`] over every partition for the grant
     /// `eligible`: the eligible rows of each partition in fragments the
     /// segment answers for, and whether its files hold an eligible row of
     /// another fragment. `None` for a mask that is not a list of rows.
     pub(crate) fn count(&self, eligible: &RowAddrMask) -> Option<(Vec<u32>, bool)> {
         let allowed = eligible.allow_list()?;
-        let (mut admitted, mut foreign) = (vec![0u32; self.partitions], false);
+        let mut admitted = vec![0u32; self.partitions];
         for (fragment, _) in allowed.iter() {
-            let Some((covered, slots)) = self.fragments.get(fragment) else {
+            let Some(slots) = self.fragments.get(fragment) else {
                 continue;
             };
             // The admission scan inserts rows, never a whole fragment.
@@ -191,17 +211,14 @@ impl SegmentTable {
             for offset in rows {
                 match slots.get(offset as usize) {
                     Some(&partition) if partition != NO_PARTITION => {
-                        if *covered {
-                            admitted[partition as usize] += 1;
-                        } else {
-                            foreign = true;
-                        }
+                        admitted[partition as usize] += 1;
                     }
                     _ => {}
                 }
             }
         }
-        Some((admitted, foreign))
+        // Exact for a list of rows: whether the two share a row.
+        Some((admitted, eligible.may_select_any(&self.foreign)))
     }
 
     pub(crate) fn indexed_rows(&self) -> u64 {

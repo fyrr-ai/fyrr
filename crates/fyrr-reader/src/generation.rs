@@ -44,6 +44,8 @@ pub(crate) struct PreparationReservation {
     estimate_valid: std::sync::atomic::AtomicBool,
     /// The first settlement decided; later ones keep its outcome.
     settled: std::sync::atomic::AtomicBool,
+    /// Whether the settlement kept room for the partition table.
+    table_room: std::sync::atomic::AtomicBool,
     cold_bytes: u64,
     scratch_bytes: u64,
     warm_bytes: u64,
@@ -285,22 +287,22 @@ impl PreparationReservation {
             .saturating_mul(128)
             .saturating_mul(cpus)
             .saturating_mul(roots);
-        let warm = cold
-            .saturating_add(index_bytes)
-            .saturating_add(scratch)
-            .saturating_add(if roots > 0 {
-                Self::partition_table_bytes(rows)
-            } else {
-                0
-            });
+        let warm = cold.saturating_add(index_bytes).saturating_add(scratch);
         (warm, scratch)
     }
     /// The partition table of a generation's vector segments
     /// (`row_masks::SegmentTable`): 4 bytes for each physical row of a
-    /// fragment that a segment's files hold. A table that would need more is
-    /// not built, and every grant walks the partitions by row as before.
-    pub(crate) fn partition_table_bytes(rows: u64) -> u64 {
+    /// fragment a segment answers for (a fragment has one such segment) and
+    /// 128 for its entry, and for the compact rows of fragments a segment's
+    /// files still hold without answering for them, an eighth of a byte a row
+    /// and 256 bytes a fragment. It is optional: the settlement keeps it only
+    /// out of what the warm claim holds beyond the roots (`settle`), and a
+    /// table that would need more is not built; every grant then walks the
+    /// partitions by row.
+    pub(crate) fn partition_table_bytes(rows: u64, fragments: u64) -> u64 {
         rows.saturating_mul(4)
+            .saturating_add(rows / 8)
+            .saturating_add(fragments.saturating_mul(128 + 256))
     }
     pub(crate) fn acquire(
         config: &Config,
@@ -325,6 +327,7 @@ impl PreparationReservation {
                     warm: std::sync::atomic::AtomicBool::new(warm),
                     estimate_valid: std::sync::atomic::AtomicBool::new(true),
                     settled: std::sync::atomic::AtomicBool::new(false),
+                    table_room: std::sync::atomic::AtomicBool::new(false),
                     cold_bytes: cold,
                     scratch_bytes: scratch,
                     warm_bytes,
@@ -341,6 +344,28 @@ impl PreparationReservation {
     /// Whether the claim for opening the vector index is still held.
     pub(crate) fn unsettled(&self) -> bool {
         self.warm() && !self.settled.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Whether the settlement kept room for the partition table.
+    pub(crate) fn table_room(&self) -> bool {
+        self.warm() && self.table_room.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// A warm, settled reservation, with or without room for the partition table.
+    #[cfg(test)]
+    pub(crate) fn settled_for_test(&self, table_room: bool) -> Arc<Self> {
+        let permit = Arc::new(tokio::sync::Semaphore::new(0))
+            .try_acquire_many_owned(0)
+            .unwrap();
+        Arc::new(Self {
+            permit: std::sync::Mutex::new(permit),
+            warm: std::sync::atomic::AtomicBool::new(true),
+            estimate_valid: std::sync::atomic::AtomicBool::new(true),
+            settled: std::sync::atomic::AtomicBool::new(true),
+            table_room: std::sync::atomic::AtomicBool::new(table_room),
+            cold_bytes: self.cold_bytes,
+            scratch_bytes: self.scratch_bytes,
+            warm_bytes: self.warm_bytes,
+            base: None,
+        })
     }
     pub(crate) fn warm_bytes(&self) -> u64 {
         self.warm_bytes
@@ -378,6 +403,7 @@ impl PreparationReservation {
             warm: std::sync::atomic::AtomicBool::new(true),
             estimate_valid: std::sync::atomic::AtomicBool::new(true),
             settled: std::sync::atomic::AtomicBool::new(false),
+            table_room: std::sync::atomic::AtomicBool::new(false),
             cold_bytes: self.cold_bytes,
             scratch_bytes: self.scratch_bytes,
             warm_bytes: self.warm_bytes,
@@ -390,8 +416,13 @@ impl PreparationReservation {
     /// Only the first call settles. The roots' own size grows after it, as
     /// their per-thread search scratch takes the capacity of the largest
     /// search; that growth is bounded and does not undo the settlement.
+    ///
+    /// It keeps `table` bytes for the partition table besides when the claim
+    /// holds them after the roots, their scratch and the cold envelope: what
+    /// main returned to the pool. The table takes nothing the generation did
+    /// not hold, so a reader admits and warms what main does.
     // Bounded numeric accounting at the loss site.
-    pub(crate) fn settle(&self, roots: u64) -> Result<bool> {
+    pub(crate) fn settle(&self, roots: u64, table: u64) -> Result<bool> {
         let mut permit = self.permit.lock().map_err(|_| StorageUnavailable)?;
         if self.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return Ok(self.warm());
@@ -424,6 +455,20 @@ impl PreparationReservation {
             .div_ceil(PAGE_BYTES)
             .saturating_sub(base)
             .min(claimed as u64);
+        let with_table = self
+            .cold_bytes
+            .saturating_add(roots)
+            .saturating_add(self.scratch_bytes)
+            .saturating_add(table)
+            .div_ceil(PAGE_BYTES)
+            .saturating_sub(base);
+        let retained = if table > 0 && with_table <= claimed as u64 {
+            self.table_room
+                .store(true, std::sync::atomic::Ordering::Release);
+            with_table
+        } else {
+            retained
+        };
         let retained = usize::try_from(retained).map_err(|_| StorageUnavailable)?;
         drop(permit.split(claimed - retained));
         Ok(true)
