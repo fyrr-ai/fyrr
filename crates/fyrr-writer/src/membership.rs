@@ -1306,6 +1306,7 @@ mod tests {
     /// --ignored --nocapture membership_build_timing`.
     #[tokio::test]
     #[ignore = "a timing run, not a check"]
+    #[allow(clippy::print_stdout)]
     async fn membership_build_timing() {
         let keyed = keyed_config("membership-timing");
         let (_, directory) = crate::lease::tests::local_config("membership-timing");
