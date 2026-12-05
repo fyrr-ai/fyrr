@@ -273,10 +273,13 @@ fn max_dimensions(config: &Config) -> usize {
 /// under its name is another incarnation, whose dataset counts its versions from the start: a skip
 /// of the old one never holds for it.
 ///
-/// An entry lives until a lookup finds its namespace at another incarnation or a later version,
-/// where it can never hold again, or until a later skip of the same index replaces it. So it holds
-/// at most one entry per namespace name and index; those of a namespace this process never looks
-/// at again (deleted, or no longer maintained here) stay, each the size of its key.
+/// An entry lives until a lookup finds its incarnation at a later version, where it can never hold
+/// again, or until a later skip of the same index replaces it, which is how a new incarnation's
+/// skip takes over. A lookup of another incarnation neither uses nor ends it: a manifest of a
+/// deleted incarnation read late by a concurrent pass must not end the new one's skip. So the
+/// registry holds at most one entry per namespace name and index; those of a name this process
+/// never looks at again (deleted for good, or no longer maintained here) stay, each the size of
+/// its key, as on main, which kept them by name too.
 static MERGE_SKIPPED: std::sync::Mutex<BTreeMap<(String, String), (String, u64)>> =
     std::sync::Mutex::new(BTreeMap::new());
 
@@ -286,14 +289,18 @@ fn merge_skipped(namespace: &str, incarnation: &str, index: &str, version: u64) 
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (namespace.to_owned(), index.to_owned());
     match skipped.get(&key) {
-        Some((at, skip)) if at == incarnation && *skip == version => true,
-        // A lookup at an earlier version, from a head read before the skip, leaves it be.
-        Some((at, skip)) if at == incarnation && *skip > version => false,
-        Some(_) => {
-            skipped.remove(&key);
-            false
-        }
-        None => false,
+        Some((at, skip)) if at == incarnation => match (*skip).cmp(&version) {
+            std::cmp::Ordering::Equal => true,
+            // A lookup at an earlier version, from a head read before the skip, leaves it be.
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Less => {
+                skipped.remove(&key);
+                false
+            }
+        },
+        // Another incarnation's skip says nothing of this one, and this one's lookup
+        // nothing of it.
+        Some(_) | None => false,
     }
 }
 
@@ -3007,8 +3014,9 @@ mod merge_run_tests {
         );
     }
 
-    /// The registry holds what can still suppress a merge: a lookup of its namespace at another
-    /// incarnation or a later version retires an entry, so names that churn leave nothing behind.
+    /// The registry holds what can still suppress a merge: a lookup of its incarnation at a later
+    /// version retires an entry, so names that move on leave nothing behind. A lookup of another
+    /// incarnation leaves it.
     #[test]
     fn skips_of_namespaces_that_moved_on_are_retired() {
         let held = || {
@@ -3023,13 +3031,60 @@ mod merge_run_tests {
             skip_merge(&format!("churn-{n}"), "a", "vector_idx", 7);
         }
         assert_eq!(held(), 10_000);
-        for n in 0..5_000 {
-            assert!(!merge_skipped(&format!("churn-{n}"), "a", "vector_idx", 8));
-        }
-        for n in 5_000..10_000 {
+        for n in 0..10_000 {
             assert!(!merge_skipped(&format!("churn-{n}"), "b", "vector_idx", 7));
         }
+        assert_eq!(held(), 10_000, "another incarnation ends none");
+        for n in 0..10_000 {
+            assert!(!merge_skipped(&format!("churn-{n}"), "a", "vector_idx", 8));
+        }
         assert_eq!(held(), 0);
+    }
+
+    /// A namespace deleted and created again skips a merge at v121; a concurrent pass then reads
+    /// a late manifest of the deleted incarnation at v120. That lookup neither uses the new skip
+    /// nor ends it: the next lookup of the new incarnation at v121 is still skipped.
+    #[test]
+    fn delayed_manifest_of_deleted_incarnation_preserves_current_skip() {
+        skip_merge("late-ns", "old", "vector_idx", 120);
+        skip_merge("late-ns", "new", "vector_idx", 121);
+        assert!(!merge_skipped("late-ns", "old", "vector_idx", 120));
+        assert!(!merge_skipped("late-ns", "old", "vector_idx", 121));
+        assert!(merge_skipped("late-ns", "new", "vector_idx", 121));
+        // A due() of the old incarnation's manifest, the same: it does not suppress the merge
+        // of the old dataset, and leaves the new skip.
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='late-ns'\n[storage]\nuri='s3://late-ns'\n[embedding]\n\
+                endpoint='https://cache.invalid'\n",
+        )
+        .unwrap()
+        .config;
+        let mut manifest: fyrr_core::publication::ContentManifest = serde_json::from_str(
+            include_str!("../../../fixtures/contracts/content-manifest/manifest.json"),
+        )
+        .unwrap();
+        manifest.maintenance_completed_at = Some(fyrr_core::clock::now());
+        manifest.indexes = fyrr_reader::search::attribute_indexes(
+            &config.namespace.settings.attributes,
+            &config.namespace.settings.attribute_indexes,
+        )
+        .map(|(_, name, _)| fyrr_core::publication::IndexIdentity {
+            name,
+            uuid: "00000000-0000-0000-0000-000000000000".into(),
+            partitions: None,
+        })
+        .collect();
+        manifest.settings.namespace.attribute_indexes.clear();
+        manifest.merge_pair_rows.insert("vector_idx".into(), 1);
+        manifest.incarnation = "old".into();
+        manifest.lance_version = 120;
+        assert!(due(&config, &manifest).any());
+        manifest.incarnation = "new".into();
+        manifest.lance_version = 121;
+        assert!(
+            !due(&config, &manifest).any(),
+            "the new incarnation's skip holds"
+        );
     }
 }
 
