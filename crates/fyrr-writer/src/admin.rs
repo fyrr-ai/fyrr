@@ -43,6 +43,19 @@ fn token_tag(value: &str) -> Result<hmac::Tag> {
     Ok(hmac::sign(&token_key(), value.as_bytes()))
 }
 fn error(error: ScimError) -> Response {
+    failed(None, error)
+}
+/// The answer to a failed request, and one log line with its closed code and,
+/// once the route names it, the kind of resource: never an identity, an address,
+/// a token or a body.
+#[allow(clippy::print_stderr)]
+fn failed(resource: Option<&str>, error: ScimError) -> Response {
+    eprintln!(
+        "writer_service event=scim_failed status={} code={}{}",
+        error.status,
+        error.code.unwrap_or(error.kind),
+        resource.map_or(String::new(), |r| format!(" resource={r}"))
+    );
     let mut body = json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":error.status.to_string(),"detail":"Request could not be applied"});
     if matches!(
         error.kind,
@@ -321,24 +334,25 @@ async fn process_request(
         Some("Groups") => false,
         _ => return error(ScimError::new(404, "notFound")),
     };
+    let resource = Some(if users { "users" } else { "groups" });
     let id = parts.next().map(str::to_owned);
     if parts.next().is_some() || id.as_ref().is_some_and(|s| s.is_empty() || s.len() > 256) {
-        return error(ScimError::new(404, "notFound"));
+        return failed(resource, ScimError::new(404, "notFound"));
     }
     if method == "GET" {
         return read_resources(&state.config, users, id, uri).await;
     }
     if !state.config.writer.serve.committer {
-        return error(ScimError::new(503, "temporarilyUnavailable"));
+        return failed(resource, ScimError::new(503, "temporarilyUnavailable"));
     }
     if method == "POST" && id.is_some() || method != "POST" && id.is_none() {
-        return error(ScimError::new(405, "invalidSyntax"));
+        return failed(resource, ScimError::new(405, "invalidSyntax"));
     }
     if method != "POST" && version.is_none() {
-        return error(ScimError::new(428, "preconditionRequired"));
+        return failed(resource, ScimError::new(428, "preconditionRequired"));
     }
     if !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
-        return error(ScimError::new(405, "invalidSyntax"));
+        return failed(resource, ScimError::new(405, "invalidSyntax"));
     }
     if method != "DELETE"
         && !request
@@ -351,7 +365,7 @@ async fn process_request(
                 })
             })
     {
-        return error(ScimError::new(415, "invalidSyntax"));
+        return failed(resource, ScimError::new(415, "invalidSyntax"));
     }
     let bytes = match tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -360,15 +374,15 @@ async fn process_request(
     .await
     {
         Ok(Ok(b)) => b,
-        Ok(Err(_)) => return error(ScimError::new(413, "tooLarge")),
-        Err(_) => return error(ScimError::new(408, "invalidSyntax")),
+        Ok(Err(_)) => return failed(resource, ScimError::new(413, "tooLarge")),
+        Err(_) => return failed(resource, ScimError::new(408, "invalidSyntax")),
     };
     let body = if method == "DELETE" {
         Value::Null
     } else {
         match serde_json::from_slice(&bytes) {
             Ok(v) => v,
-            Err(_) => return error(ScimError::new(400, "invalidSyntax")),
+            Err(_) => return failed(resource, ScimError::new(400, "invalidSyntax")),
         }
     };
     // Keep the lease lifecycle, and the request's capacity, alive even if the
@@ -392,8 +406,8 @@ async fn process_request(
     .await;
     match result {
         Ok(Ok((status, body))) => reply(status, body),
-        Ok(Err(e)) => error(e),
-        Err(_) => error(ScimError::new(503, "temporarilyUnavailable")),
+        Ok(Err(e)) => failed(resource, e),
+        Err(_) => failed(resource, ScimError::new(503, "temporarilyUnavailable")),
     }
 }
 
@@ -514,47 +528,46 @@ async fn read_resources(
     id: Option<String>,
     uri: axum::http::Uri,
 ) -> Response {
+    let resource = Some(if users { "users" } else { "groups" });
+    if let Some(id) = id {
+        return match crate::scim::resource(config, users, &id).await {
+            Ok(Some(v)) => reply(200, crate::scim::response(&v, users)),
+            Ok(None) => failed(resource, ScimError::new(404, "notFound")),
+            Err(e) => failed(resource, e),
+        };
+    }
     let mut resources = match crate::scim::resources(config, users).await {
         Ok(v) => v,
-        Err(e) => return error(e),
+        Err(e) => return failed(resource, e),
     };
-    if let Some(id) = id {
-        return resources
-            .iter()
-            .find(|v| v["id"].as_str() == Some(&id))
-            .map_or_else(
-                || error(ScimError::new(404, "notFound")),
-                |v| reply(200, crate::scim::response(v, users)),
-            );
-    }
     let mut start = 1usize;
     let mut count = 100usize;
     let Ok(query) = reqwest::Url::parse(&format!("http://localhost{uri}")) else {
-        return error(ScimError::new(400, "invalidSyntax"));
+        return failed(resource, ScimError::new(400, "invalidSyntax"));
     };
     for (key, value) in query.query_pairs() {
         match key.as_ref() {
             "startIndex" => match value.parse::<usize>() {
                 Ok(v) if v > 0 => start = v,
-                _ => return error(ScimError::new(400, "invalidValue")),
+                _ => return failed(resource, ScimError::new(400, "invalidValue")),
             },
             "count" => match value.parse::<usize>() {
                 Ok(v) if v <= 1000 => count = v,
-                _ => return error(ScimError::new(400, "tooMany")),
+                _ => return failed(resource, ScimError::new(400, "tooMany")),
             },
             "filter" => {
                 let Some((field, expected)) = value
                     .split_once(" eq \"")
                     .and_then(|(f, v)| v.strip_suffix('"').map(|v| (f, v)))
                 else {
-                    return error(ScimError::new(400, "invalidFilter"));
+                    return failed(resource, ScimError::new(400, "invalidFilter"));
                 };
                 let field = match field.to_ascii_lowercase().as_str() {
                     "username" if users => "userName",
                     "displayname" => "displayName",
                     "id" => "id",
                     "externalid" => "externalId",
-                    _ => return error(ScimError::new(400, "invalidFilter")),
+                    _ => return failed(resource, ScimError::new(400, "invalidFilter")),
                 };
                 resources.retain(|v| {
                     v[field]
@@ -562,7 +575,7 @@ async fn read_resources(
                         .is_some_and(|s| s.eq_ignore_ascii_case(expected))
                 });
             }
-            _ => return error(ScimError::new(400, "invalidValue")),
+            _ => return failed(resource, ScimError::new(400, "invalidValue")),
         }
     }
     // Filters read stored attributes, which `response` keeps; it adds `meta`.
