@@ -901,29 +901,77 @@ pub async fn read_contract<T: Contract>(
     parse_stored(&bytes, StorageError::PublicationInvalid)
 }
 
-/// [`read_contract`] in one GET that asks for the object only if its e-tag is
-/// no longer `e_tag`: `None` when storage answers that it is unchanged. A store
-/// that does not honour the condition answers with the object, which is read
-/// as [`read_contract`] reads it.
-pub async fn read_contract_if_changed<T: Contract>(
-    store: &dyn ObjectStore,
-    path: &Path,
-    e_tag: &str,
-) -> Result<Option<T>, StorageError> {
-    let options = object_store::GetOptions {
-        if_none_match: Some(e_tag.to_owned()),
-        ..Default::default()
-    };
-    let result = match store.get_opts(path, options).await {
-        Ok(result) => result,
-        Err(object_store::Error::NotModified { .. }) => return Ok(None),
-        Err(_) => return Err(StorageError::StorageUnavailable),
-    };
-    let bytes = result
-        .bytes()
-        .await
-        .map_err(|_| StorageError::StorageUnavailable)?;
-    parse_stored(&bytes, StorageError::PublicationInvalid).map(Some)
+/// A stored object as one GET returned it: its body, and the e-tag of the
+/// response that carried it. That e-tag, not a listing's, says whether storage
+/// still holds the bytes the body was read from.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Held<T> {
+    pub value: T,
+    pub e_tag: Option<String>,
+}
+
+impl<T: Contract> Held<T> {
+    /// The object at `path`, in one GET, as [`read_contract`] reads it.
+    pub async fn read(store: &dyn ObjectStore, path: &Path) -> Result<Self, StorageError> {
+        let result = store
+            .get(path)
+            .await
+            .map_err(|_| StorageError::StorageUnavailable)?;
+        Self::of(result).await
+    }
+
+    async fn of(result: object_store::GetResult) -> Result<Self, StorageError> {
+        let e_tag = result.meta.e_tag.clone();
+        let bytes = result
+            .bytes()
+            .await
+            .map_err(|_| StorageError::StorageUnavailable)?;
+        Ok(Self {
+            value: parse_stored(&bytes, StorageError::PublicationInvalid)?,
+            e_tag,
+        })
+    }
+
+    /// The object at `path` now, in one GET, at the moment a plain read would
+    /// make it. With an e-tag, the GET asks for the object only if its e-tag is
+    /// no longer this one (`If-None-Match`): `304` keeps this body, and an
+    /// answer with the object replaces the body and the e-tag. Any other answer
+    /// fails as a plain GET does. Without an e-tag, it is a plain GET. A store
+    /// that ignores the condition answers with the object, read as a plain GET
+    /// reads it. Never a HEAD, nor a time or version.
+    pub async fn again(
+        &mut self,
+        store: &dyn ObjectStore,
+        path: &Path,
+    ) -> Result<(), StorageError> {
+        let Some(e_tag) = &self.e_tag else {
+            *self = Self::read(store, path).await?;
+            return Ok(());
+        };
+        let options = object_store::GetOptions {
+            if_none_match: Some(e_tag.clone()),
+            ..Default::default()
+        };
+        match store.get_opts(path, options).await {
+            Ok(result) => *self = Self::of(result).await?,
+            Err(object_store::Error::NotModified { .. }) => {}
+            Err(_) => return Err(StorageError::StorageUnavailable),
+        }
+        Ok(())
+    }
+}
+
+impl<T> Held<T> {
+    /// Whether a listing shows the object this body was read from: the listing
+    /// gives the e-tag of the read. One without an e-tag is not known to be.
+    pub fn listed_as(&self, object: &object_store::ObjectMeta) -> bool {
+        listed_as(self.e_tag.as_deref(), object)
+    }
+}
+
+/// [`Held::listed_as`] for a read whose body is not kept, by its e-tag.
+pub fn listed_as(e_tag: Option<&str>, object: &object_store::ObjectMeta) -> bool {
+    e_tag.is_some() && e_tag == object.e_tag.as_deref()
 }
 
 /// The object that holds a deployment's API keys, under [`deployment_root`].
