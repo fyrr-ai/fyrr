@@ -244,10 +244,18 @@ impl MirrorStore {
                 self.record(&counters, Io::Hit, 1);
                 return Ok(result);
             }
-            drop(opened);
+            // Only the copy found stale is discarded: another reader may have
+            // repaired it meanwhile, which population then serves. The copy
+            // is held open until then, so its inode is not reused.
             let _lock = self.lock.lock().await;
             let _host = self.host_lock().await.map_err(|_| Self::failure())?;
-            self.discard_blob(&file)?;
+            if file
+                .symlink_metadata()
+                .is_ok_and(|now| now.ino() == metadata.ino())
+            {
+                self.discard_blob(&file)?;
+            }
+            drop(opened);
         }
         // A complete file that failed verification is downloaded again whole.
         let unverified = file.symlink_metadata().is_ok();

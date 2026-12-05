@@ -1695,6 +1695,52 @@ async fn a_complete_copy_of_another_length_than_the_manifest_is_removed_not_serv
     assert_eq!(f.read(0..10).await.unwrap(), PagedFixture::bytes(0)[..10]);
 }
 
+/// A reader that found a copy of another length than the manifest's discards
+/// only that copy: one another reader repaired meanwhile is served, not
+/// removed and downloaded again.
+#[tokio::test]
+async fn a_copy_repaired_while_a_reader_waits_to_discard_it_is_kept() {
+    let mut f = PagedFixture::at("blob-repaired", 1 << 20, "_indices/u/aux.idx").await;
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    // The object is created again with another length, which the manifest
+    // now states: the kept copy is stale.
+    let mut longer = PagedFixture::bytes(3);
+    longer.push(7);
+    f.source.put(&f.path, longer.clone().into()).await.unwrap();
+    f.files[0].size_bytes = longer.len() as u64;
+    let name = f.blob.file_name().unwrap().to_string_lossy().into_owned();
+    crate::sync::lock(&f.mirror.manifest_sizes).insert(name, longer.len() as u64);
+    // One reader opens the stale copy and waits before it takes the locks.
+    let gate = f.mirror.verified_read.clone();
+    gate.enabled.store(true, Ordering::SeqCst);
+    let reading = tokio::spawn({
+        let store = f.store.clone();
+        let path = f.path.clone();
+        async move { store.get_range(&path, 0..10).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+        .await
+        .unwrap();
+    // Another reader repairs it.
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    let repaired = std::fs::metadata(&f.blob).unwrap().ino();
+    let requests = f.mirror.totals().requests;
+    gate.release.add_permits(1);
+    assert_eq!(reading.await.unwrap().unwrap(), longer[..10]);
+    assert!(f.exists("blob"), "the repaired copy is not discarded");
+    assert_eq!(
+        std::fs::metadata(&f.blob).unwrap().ino(),
+        repaired,
+        "the repaired copy is kept"
+    );
+    assert!(f.exists("checksum"));
+    assert_eq!(
+        f.mirror.totals().requests,
+        requests,
+        "the waiting reader is served by the repaired copy"
+    );
+}
+
 /// An object whose size is not the manifest's is never kept, so no later read
 /// serves it.
 #[tokio::test]
