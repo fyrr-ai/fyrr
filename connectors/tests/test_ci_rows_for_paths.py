@@ -88,6 +88,8 @@ loader.exec_module(rows)
             ["crates/fyrr-writer/src/commit/namespace.rs", "crates/fyrr-writer/src/apply.rs"],
             ["local storage", "local: incremental"],
         ),
+        # Only the Keycloak fixture's cases read what a directory pull keeps.
+        (["crates/fyrr-writer/src/directory_pull.rs"], ["external: keycloak"]),
         # Other commit, Python and writer code has the quick tier only.
         (
             [
@@ -106,7 +108,10 @@ loader.exec_module(rows)
         (["crates/fyrr/tests/dense_path/tools.rs"], ["local: tools"]),
         (["crates/fyrr/tests/dense_path/rerank.rs"], ["local: tools"]),
         (["crates/fyrr/tests/dense_path/http_mcp.rs"], ["local: identity"]),
-        (["crates/fyrr/tests/dense_path/directory_ops.rs"], ["local: identity"]),
+        (
+            ["crates/fyrr/tests/dense_path/directory_ops.rs"],
+            ["local: identity", "external: keycloak"],
+        ),
         (
             ["crates/fyrr/tests/dense_path/embedding.rs"],
             ["local: retrieval-publication", "local: tools"],
@@ -127,6 +132,7 @@ loader.exec_module(rows)
                 "local storage",
                 "local: maintenance",
                 "local: incremental",
+                "external: keycloak",
             ],
         ),
         (["docs/connectors/jira.md", "CHANGELOG.md", "site/index.html"], []),
@@ -150,6 +156,7 @@ loader.exec_module(rows)
         "writer-commit",
         "writer-lease",
         "writer-storage-and-incremental",
+        "directory-pull",
         "writer-other",
         "maintenance-tests",
         "tools-tests",

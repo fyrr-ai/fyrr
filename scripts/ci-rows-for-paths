@@ -26,6 +26,7 @@ READER = ("local: retrieval-publication", "local: tools")
 IDENTITY = ("local: identity",)
 MAINTENANCE = ("local: maintenance",)
 INCREMENTAL = ("local: incremental",)
+KEYCLOAK = ("external: keycloak",)
 STORAGE = ("local storage",)
 TESTS = "crates/fyrr/tests/dense_path/"
 HARNESS = "crates/fyrr/tests/dense_path.rs"
@@ -80,6 +81,9 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # Applying content and listing batches.
     ("crates/fyrr-writer/src/apply.rs", INCREMENTAL),
     ("crates/fyrr-writer/src/apply/*", INCREMENTAL),
+    # Pulling a directory from Keycloak: only the Keycloak fixture's cases
+    # (`directory_ops`) read what it keeps of a user.
+    ("crates/fyrr-writer/src/directory_pull.rs", KEYCLOAK),
 )
 
 
