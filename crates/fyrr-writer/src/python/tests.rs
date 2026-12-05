@@ -4,7 +4,7 @@
 //! real host is covered by its own tests and by the CLI tests.
 
 use super::driver::{ErrMap, Request, RowPolicy, drive_provider};
-use super::host::{Bounds, Failure, Host, Rows, StartError, entry};
+use super::host::{Bounds, Failure, Host, MIN_PYTHON, Rows, StartError, entry};
 use super::*;
 use crate::worker::Diagnostic;
 use std::path::PathBuf;
@@ -202,6 +202,30 @@ fn credentials_reach_the_provider_only_through_the_socket_and_bad_ones_start_no_
         assert_eq!(error, StartError::Failed);
         assert!(!error.to_string().contains("SECRET"), "{value:?}");
     }
+}
+
+/// The SDK imports pyarrow only for content, so the host looks for it first: an
+/// environment without it ends at start, as one without the SDK does, and not
+/// at the first content read.
+#[test]
+fn an_interpreter_without_pyarrow_ends_at_start_as_one_without_the_sdk() {
+    let shadow = std::env::temp_dir().join(format!("fyrr-no-pyarrow-{}", std::process::id()));
+    std::fs::create_dir_all(&shadow).unwrap();
+    // Site-packages leave the path; the SDK stays, through its `.pth` entry.
+    std::fs::write(
+        shadow.join("sitecustomize.py"),
+        "import sys\nsys.path[:] = [e for e in sys.path if not e.endswith('site-packages')]\n",
+    )
+    .unwrap();
+    let environment = [(
+        "PYTHONPATH".to_owned(),
+        shadow.to_string_lossy().into_owned(),
+    )];
+    let error = Host::launch(python(), &entry(MIN_PYTHON), &environment, &[])
+        .err()
+        .unwrap();
+    std::fs::remove_dir_all(&shadow).unwrap();
+    assert_eq!(error, StartError::SdkUnavailable);
 }
 
 #[test]

@@ -63,7 +63,7 @@ pub fn check_providers(config: &Config) -> Result<Vec<Issue>, String> {
     if config.sources.is_empty() {
         return Ok(Vec::new());
     }
-    let discovery = sync::discover_configured(config)?;
+    let discovery = sync::discover_configured(config, sync::DISCOVERY_JOBS)?;
     Ok(providers::check_sources(config, &discovery))
 }
 
@@ -76,7 +76,7 @@ pub fn config_show_redactions(config: &Config) -> (Vec<(String, &'static str)>, 
     if config.sources.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let discovery = sync::discover_configured(config)
+    let discovery = sync::discover_configured(config, sync::DISCOVERY_JOBS)
         .inspect_err(|error| {
             eprintln!("note: {error}; every source's settings and scope are redacted");
         })
@@ -94,7 +94,10 @@ pub fn config_show_redactions(config: &Config) -> (Vec<(String, &'static str)>, 
 /// The configuration schema with the installed providers joined in.
 pub fn effective_config_schema() -> Result<serde_json::Value, String> {
     let mut schema = fyrr_core::schemas::config_schema();
-    providers::extend_config_schema(&mut schema, &sync::discover(worker::DEFAULT_MEMORY)?);
+    providers::extend_config_schema(
+        &mut schema,
+        &sync::discover(worker::DEFAULT_MEMORY, sync::DISCOVERY_JOBS)?,
+    );
     Ok(schema)
 }
 

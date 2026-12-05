@@ -14,14 +14,15 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cache
-from typing import ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar
 from uuid import uuid4
-
-import pyarrow as pa
 
 from .arrow import Delete, Upsert, batch_weight, document_changes, join_document_changes
 from .config import ConfigModel, NoConfig
 from .validate import MAX_READERS, ContractViolation
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 SettingsT = TypeVar("SettingsT", bound=ConfigModel)
 EntryT = TypeVar("EntryT")

@@ -332,7 +332,10 @@ def test_a_join_that_is_not_one_batch_is_refused(monkeypatch: pytest.MonkeyPatch
         def to_batches(self):
             return [row, row]
 
-    monkeypatch.setattr(arrow.pa, "Table", SplitTable)
+    import pyarrow
+
+    # `arrow` imports pyarrow where it uses it, so the patch is on pyarrow itself.
+    monkeypatch.setattr(pyarrow, "Table", SplitTable)
     with pytest.raises(ContractViolation, match="not one batch"):
         arrow.join_document_changes([row])
 

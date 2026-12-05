@@ -11,12 +11,14 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache
 from importlib.resources import files
-from typing import Any
-
-import pyarrow as pa
+from typing import TYPE_CHECKING, Any
 
 from .validate import ContractViolation, check_document_changes_json
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 CONTRACT_KEY = "fyrr.contract"
 VERSION_KEY = "fyrr.schema_version"
@@ -24,6 +26,8 @@ VERSION_KEY = "fyrr.schema_version"
 
 def published_document_changes_schema() -> pa.Schema:
     """Load the bundled Arrow contract, including nested fields and metadata."""
+    import pyarrow as pa
+
     published = json.loads(
         (files("fyrr_connectors") / "schemas/connector-document-changes.arrow.json").read_text()
     )
@@ -34,10 +38,14 @@ def published_document_changes_schema() -> pa.Schema:
 
 
 def _arrow_field(field: Mapping[str, Any]) -> pa.Field:
+    import pyarrow as pa
+
     return pa.field(field["name"], _arrow_type(field["data_type"]), nullable=field["nullable"])
 
 
 def _arrow_type(data_type: Any) -> pa.DataType:
+    import pyarrow as pa
+
     simple = {
         "Utf8": pa.string(),
         "Int64": pa.int64(),
@@ -58,7 +66,19 @@ def _arrow_type(data_type: Any) -> pa.DataType:
     raise ValueError(f"unsupported Arrow type {kind} in the published schema")
 
 
-DOCUMENT_CHANGES_SCHEMA = published_document_changes_schema()
+@cache
+def document_changes_schema() -> pa.Schema:
+    """The document-change schema, built once, when first needed: importing the
+    SDK does not import pyarrow."""
+    return published_document_changes_schema()
+
+
+def __getattr__(name: str) -> Any:
+    # `DOCUMENT_CHANGES_SCHEMA` stays importable, built on first access.
+    if name == "DOCUMENT_CHANGES_SCHEMA":
+        return document_changes_schema()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _METADATA_FIELDS = ("title", "author", "team", "project", "status")
 
@@ -190,8 +210,10 @@ def _row(change: Upsert | Delete) -> dict[str, Any]:
 
 def document_changes(changes: Iterable[Upsert | Delete]) -> pa.RecordBatch:
     """Build one contract-exact document-change batch and check it."""
+    import pyarrow as pa
+
     batch = pa.RecordBatch.from_pylist(
-        [_row(change) for change in changes], schema=DOCUMENT_CHANGES_SCHEMA
+        [_row(change) for change in changes], schema=document_changes_schema()
     )
     check_document_changes(batch)
     return batch
@@ -201,6 +223,8 @@ def _absent_bitmaps(array: pa.Array) -> int:
     """The bytes of the validity bitmaps `array` would hold, at every nesting
     level, if it held a null: pyarrow leaves the bitmap out of an array without
     one, but a batch that joins it with a null needs it."""
+    import pyarrow as pa
+
     extra = 0 if array.buffers()[0] is not None else (len(array) + 7) // 8
     if pa.types.is_list(array.type):
         extra += _absent_bitmaps(array.values)
@@ -234,7 +258,9 @@ def join_document_changes(batches: Sequence[pa.RecordBatch]) -> pa.RecordBatch:
     """One batch of the rows of `batches`, each built and checked by
     `document_changes`: the joined batch is checked for its schema and nulls
     only, its rows having been checked already."""
-    table = pa.Table.from_batches(batches, schema=DOCUMENT_CHANGES_SCHEMA).combine_chunks()
+    import pyarrow as pa
+
+    table = pa.Table.from_batches(batches, schema=document_changes_schema()).combine_chunks()
     joined = table.to_batches()
     if len(joined) > 1:
         raise ContractViolation("joined document changes are not one batch")
@@ -251,10 +277,13 @@ def check_document_changes(batch: pa.RecordBatch) -> None:
 
 
 def _check_structure(batch: pa.RecordBatch) -> None:
+    import pyarrow as pa
+
     if not isinstance(batch, pa.RecordBatch):
         raise ContractViolation("content batches are pyarrow.RecordBatch values")
-    if not batch.schema.equals(DOCUMENT_CHANGES_SCHEMA, check_metadata=True):
-        differences = schema_differences(DOCUMENT_CHANGES_SCHEMA, batch.schema)
+    schema = document_changes_schema()
+    if not batch.schema.equals(schema, check_metadata=True):
+        differences = schema_differences(schema, batch.schema)
         if differences:
             raise ContractViolation(
                 "Arrow schema differs from the contract: " + "; ".join(differences)
@@ -294,6 +323,8 @@ def _field_differences(expected: list[pa.Field], found: list[pa.Field], prefix: 
 
 
 def _type_differences(expected: pa.Field, found: pa.Field, path: str) -> list[str]:
+    import pyarrow as pa
+
     problems = []
     if expected.nullable != found.nullable:
         problems.append(f"field {path} must have nullable={expected.nullable}")
@@ -314,6 +345,8 @@ def _type_differences(expected: pa.Field, found: pa.Field, path: str) -> list[st
 
 
 def _check_nulls(array: pa.Array, field: pa.Field, path: str) -> None:
+    import pyarrow as pa
+
     if not field.nullable and array.null_count:
         raise ContractViolation(f"field {path} is not nullable but holds nulls")
     if pa.types.is_list(field.type):

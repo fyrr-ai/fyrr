@@ -14,9 +14,7 @@ import os
 import traceback
 from collections.abc import Generator, Mapping
 from importlib import import_module, metadata
-from typing import Any
-
-import pyarrow as pa
+from typing import TYPE_CHECKING, Any
 
 from .arrow import rows_to_json
 from .config import ConfigError
@@ -33,6 +31,9 @@ from .connector import (
 )
 from .validate import ContractViolation
 from .versions import CONNECTOR_CONTRACT_VERSION, ENTRY_POINT_GROUP, SDK_VERSION
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 _SDK_DIR = os.path.dirname(os.path.abspath(__file__))
 _BATCH_TYPES: dict[SyncKind, type] = {
@@ -173,6 +174,9 @@ def encode(
     }
     rows = None
     if isinstance(batch, ContentBatch):
+        # Only content needs pyarrow: other kinds and discovery never import it.
+        import pyarrow as pa
+
         if not isinstance(batch.changes, pa.RecordBatch):
             raise ContractViolation("ContentBatch.changes must be a pyarrow.RecordBatch")
         header["body"] = {"type": "document_changes", "changes": []}
