@@ -12,7 +12,8 @@ use fyrr_core::identity::{
 use fyrr_core::limits::{Json, digest_json};
 use fyrr_core::publication::PolicyArtifact;
 use fyrr_reader::storage::{
-    api_key_deployment_hash, api_key_principal, api_key_subject, hash_principal, namespace_store,
+    Hasher, api_key_deployment_hash, api_key_principal, api_key_subject, hash_principal,
+    namespace_store,
 };
 use object_store::{ObjectStore, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
@@ -186,12 +187,15 @@ pub async fn build(
     configured
         .subjects
         .extend(api_key_bindings(config, &mut grants)?);
+    // One key schedule for every user and group of the source snapshots.
+    let hasher = Hasher::new(config);
     for input in &inputs {
         if input.kind == IdentityInputKind::Directory || input.id.starts_with("permissions:") {
             continue;
         }
         source_grants(
             config,
+            &hasher,
             store.as_ref(),
             &root,
             input,
@@ -502,8 +506,10 @@ fn api_key_bindings(config: &Config, grants: &mut UserTokens) -> Result<Vec<Subj
     Ok(bound)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn source_grants(
     config: &Config,
+    hasher: &Hasher<'_>,
     store: &dyn ObjectStore,
     root: &Path,
     input: &IdentityInput,
@@ -545,7 +551,7 @@ async fn source_grants(
         }
         let key = if let Some(resolver) = resolver {
             resolver.account(
-                config,
+                hasher,
                 &input.id,
                 &user.id,
                 user.email
@@ -561,7 +567,7 @@ async fn source_grants(
                         == fyrr_core::connector::EmailVerification::VerifiedCorporate
                 })
                 .filter(|email| emails.get(&email.trim().to_lowercase()) == Some(&1))
-                .map(|email| hash_principal(config, "key", &email.trim().to_lowercase()))
+                .map(|email| hasher.principal("key", &email.trim().to_lowercase()))
                 .transpose()?
         };
         if let Some(key) = key {
@@ -573,15 +579,12 @@ async fn source_grants(
         .into_iter()
         .map(|g| (g.id, g.members))
         .collect();
+    let tokens = crate::apply::SourceTokens::new(config, hasher, &input.id);
     for (id, key) in &users {
         grants
             .entry(key.clone())
             .or_default()
-            .insert(crate::apply::reader_token(
-                config,
-                &input.id,
-                &format!("usr:{id}"),
-            )?);
+            .insert(tokens.token(&format!("usr:{id}"))?);
     }
     let groups: BTreeMap<String, Vec<String>> = groups
         .into_iter()
@@ -593,12 +596,21 @@ async fn source_grants(
         .collect();
     let user_ids: BTreeSet<String> = users.keys().map(|id| format!("usr:{id}")).collect();
     let user_ids = user_ids.iter().map(String::as_str).collect();
+    // Each group's token, hashed when a member first needs it.
+    let mut group_tokens: BTreeMap<String, String> = BTreeMap::new();
     for (member, groups) in crate::directory::expand(&groups, &user_ids)? {
         let key = &users[member
             .strip_prefix("usr:")
             .ok_or(WriterError::MembershipSnapshotInvalid)?];
         for group in groups {
-            let token = crate::apply::reader_token(config, &input.id, &group)?;
+            let token = match group_tokens.get(&group) {
+                Some(token) => token.clone(),
+                None => {
+                    let token = tokens.token(&group)?;
+                    group_tokens.insert(group, token.clone());
+                    token
+                }
+            };
             grants.entry(key.clone()).or_default().insert(token.clone());
             memberships.entry(key.clone()).or_default().insert(token);
         }
@@ -1161,6 +1173,7 @@ mod tests {
         let (mut grants, mut memberships) = (BTreeMap::new(), BTreeMap::new());
         source_grants(
             config,
+            &Hasher::new(config),
             store,
             root,
             &members,
@@ -1284,5 +1297,97 @@ mod tests {
                 .err(),
             Some(WriterError::MembershipSnapshotInvalid)
         );
+    }
+
+    /// The wall time of [`build`] on a source snapshot of 10,000 active users,
+    /// each in all of 20 groups, and the digest of what it builds: the
+    /// measurement of #738, run by hand with `source scripts/lib.sh && cargo
+    /// test --locked -p fyrr-writer --features fyrr-reader/test-store --lib --
+    /// --ignored --nocapture membership_build_timing`.
+    #[tokio::test]
+    #[ignore = "a timing run, not a check"]
+    async fn membership_build_timing() {
+        let keyed = keyed_config("membership-timing");
+        let (_, directory) = crate::lease::tests::local_config("membership-timing");
+        let mut config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='membership-timing'\n[storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [identity]\nhashing_key={{env='PATH'}}\n\
+             [[sources]]\nid='chat'\ntype='test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\nmembers='5m'\n",
+            directory.display()
+        ))
+        .unwrap()
+        .config;
+        config.identity.encryption_key = keyed.identity.encryption_key;
+        let config = &config;
+        let (store, root) = namespace_store(config).unwrap();
+        let mut batch: ConnectorBatch = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/connector-batch/principal-snapshot.json"
+        ))
+        .unwrap();
+        batch.source_id = "chat".into();
+        let BatchBody::PrincipalSnapshot(snapshot) = &mut batch.body else {
+            unreachable!()
+        };
+        let users: Vec<String> = (0..10_000).map(|n| format!("u{n:05}")).collect();
+        snapshot.users = users
+            .iter()
+            .map(|id| fyrr_core::connector::SourceUser {
+                id: id.clone(),
+                email: Some(format!("{id}@example.test")),
+                email_verification: fyrr_core::connector::EmailVerification::VerifiedCorporate,
+                active: true,
+            })
+            .collect();
+        snapshot.groups = (0..20)
+            .map(|n| fyrr_core::connector::SourceGroup {
+                id: format!("g{n:02}"),
+                members: users.iter().map(|id| format!("usr:{id}")).collect(),
+            })
+            .collect();
+        crate::secrets::put(
+            config,
+            store.as_ref(),
+            &Path::from(format!("{root}/members/timing.json")),
+            &batch,
+            crate::secrets::SEAL_MAX,
+        )
+        .await
+        .unwrap();
+        let input = IdentityInput {
+            kind: IdentityInputKind::Source,
+            id: "chat".into(),
+            object: "members/timing.json".into(),
+            digest: digest_json(&batch, Json::Contract),
+            read_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        let mut configured = fixture_identity();
+        configured.inputs = None;
+        for run in 0..5 {
+            let started = std::time::Instant::now();
+            let built = build(
+                config,
+                std::slice::from_ref(&input),
+                &policy,
+                &[],
+                configured.clone(),
+                1,
+            )
+            .await
+            .unwrap();
+            println!(
+                "run {run}: {:?}, {} principals, {} tokens, {}",
+                started.elapsed(),
+                built.principals.len(),
+                built.tokens.len(),
+                digest_json(&built, Json::Contract)
+            );
+        }
+        std::fs::remove_dir_all(&directory).ok();
     }
 }

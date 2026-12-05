@@ -5,7 +5,7 @@ use fyrr_core::{
     config::Config,
     directory::{DirectoryGroup, DirectorySnapshot, DirectoryStatePointer, DirectoryUser},
 };
-use fyrr_reader::storage::{hash_principal, namespace_store};
+use fyrr_reader::storage::{Hasher, namespace_store};
 use object_store::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -409,12 +409,12 @@ impl ScimState {
     }
     fn snapshot(&self, config: &Config) -> Result<DirectorySnapshot> {
         let mut snapshot = crate::directory_pull::base(config, "scim");
+        let hasher = Hasher::new(config);
         let mut keys = BTreeMap::new();
         for (id, user) in &self.users {
             let email = email(user)?;
             let corporate = crate::directory_pull::corporate(config, &email);
-            let key = hash_principal(
-                config,
+            let key = hasher.principal(
                 "key",
                 &if corporate {
                     email.clone()
@@ -429,7 +429,7 @@ impl ScimState {
                 .flatten()
                 .filter_map(|v| v["value"].as_str())
                 .filter(|e| corporate && crate::directory_pull::corporate(config, &clean_name(e)))
-                .map(|e| hash_principal(config, "key", &clean_name(e)))
+                .map(|e| hasher.principal("key", &clean_name(e)))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let subjects = user
                 .get(IDENTITY_EXTENSION)
@@ -440,18 +440,33 @@ impl ScimState {
                     if Some(text(s, "issuer")?) != config.identity.directory.issuer.as_deref() {
                         return Err(ScimError::new(400, "invalidValue"));
                     }
-                    crate::directory::subject_key(config, text(s, "issuer")?, text(s, "subject")?)
-                        .map_err(ScimError::from)
+                    crate::directory::subject_key_with(
+                        &hasher,
+                        text(s, "issuer")?,
+                        text(s, "subject")?,
+                    )
+                    .map_err(ScimError::from)
                 })
                 .collect::<Result<Vec<_>>>()?;
             snapshot.users.push(DirectoryUser {
                 key,
-                token: hash_principal(config, "tok", &format!("usr:{email}"))?,
+                token: hasher.principal("tok", &format!("usr:{email}"))?,
                 active: user["active"].as_bool() == Some(true) && corporate,
                 aliases,
                 subjects,
             });
         }
+        // Each group's token, hashed where it is first needed: as a member
+        // of another group or as the group's own.
+        let mut tokens: BTreeMap<String, String> = BTreeMap::new();
+        let mut token = |id: &str| -> Result<String> {
+            if let Some(token) = tokens.get(id) {
+                return Ok(token.clone());
+            }
+            let token = hasher.principal("tok", &format!("grp:scim:{id}"))?;
+            tokens.insert(id.to_owned(), token.clone());
+            Ok(token)
+        };
         for (id, group) in &self.groups {
             let mut members = Vec::new();
             for member in group["members"].as_array().into_iter().flatten() {
@@ -465,17 +480,13 @@ impl ScimState {
                     if member["type"].as_str() == Some("User") {
                         return Err(ScimError::new(400, "invalidValue"));
                     }
-                    members.push(hash_principal(
-                        config,
-                        "tok",
-                        &format!("grp:scim:{reference}"),
-                    )?);
+                    members.push(token(reference)?);
                 } else {
                     return Err(ScimError::new(400, "invalidValue"));
                 }
             }
             snapshot.groups.push(DirectoryGroup {
-                token: hash_principal(config, "tok", &format!("grp:scim:{id}"))?,
+                token: token(id)?,
                 members,
             });
         }
