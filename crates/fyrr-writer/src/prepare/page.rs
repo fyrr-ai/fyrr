@@ -652,3 +652,74 @@ impl RowColumns {
         Ok(fragments)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The readers staged with each row: a section without readers of its own
+    /// takes the document's readers and containers, one with its own takes only
+    /// those, and its metadata keeps them; every row's metadata states the
+    /// document's rights. The committer recomputes the published readers of a
+    /// shared section from those rights, so a wrong token of one shows only here.
+    #[test]
+    fn a_section_takes_the_documents_readers_and_containers_or_only_its_own() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='tokens'\n[storage]\nuri='file:///nonexistent'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [identity]\nhashing_key={env='PATH'}\n\
+             [[sources]]\nid='s'\ntype='test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\n",
+        )
+        .unwrap()
+        .config;
+        let source = config.sources[0].clone();
+        let change: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "root_id": "boxed", "source_revision": "r1",
+            "permission_revision": "p1",
+            "metadata": {"source_uri": "u", "source_type": "t", "labels": []},
+            "readers": ["usr:other"], "containers": ["space-1"],
+            "sections": [
+                {"text": "shared", "location": {"kind": "heading", "label": "a"}},
+                {"text": "own", "location": {"kind": "heading", "label": "b"},
+                 "readers": ["usr:other"]},
+            ],
+        }))
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (root, staged) = (Path::from("tokens"), Arc::default());
+        let page = Page {
+            config: &config,
+            source: &source,
+            store: &store,
+            root: &root,
+            base_head: &None,
+            permission_stream: true,
+            attributes: &[],
+            staged: &staged,
+        };
+        let rows = DocumentRows::new(&page, &change).unwrap();
+        let mut columns = RowColumns::default();
+        let mut embedded = [vec![0.0; 4], vec![0.0; 4]].into_iter();
+        assert_eq!(columns.append(&page, &rows, &mut embedded).unwrap(), 2);
+
+        let reader = crate::apply::reader_token(&config, "s", "usr:other").unwrap();
+        let container = crate::apply::container_token(&config, "s", "space-1").unwrap();
+        assert_eq!(columns.readers[0], [reader.clone(), container]);
+        assert_eq!(columns.readers[1], std::slice::from_ref(&reader));
+        let permission =
+            crate::apply::permission_readers(&config, "s", &change.readers, &change.containers)
+                .unwrap();
+        for (row, own) in columns.metadata.iter().zip([None, Some(vec![reader])]) {
+            let metadata: serde_json::Value = serde_json::from_str(row).unwrap();
+            assert_eq!(
+                metadata["_fyrr"]["permission"]["readers"],
+                serde_json::json!(permission)
+            );
+            assert_eq!(
+                metadata.get(crate::apply::OWN_READERS),
+                own.map(|own| serde_json::json!(own)).as_ref()
+            );
+        }
+    }
+}

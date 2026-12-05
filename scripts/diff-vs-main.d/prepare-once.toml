@@ -4,14 +4,20 @@
 # batch has documents whose sections share the document's readers and
 # containers, state their own or all state their own; one whose rights are
 # silent; one quarantined as oversized and one as invalid; a delete; and more
-# rows than one page holds, so it is split. What is staged, quarantined and
-# published, and the requests that do it, must be main's.
+# rows than one page holds, so it is split. The stdio user (`usr:u`) reads
+# `boxed` only through its container's grant, and not `sealed`, whose one
+# section states readers of its own: a container token staged with such a
+# section would let it read `sealed`. (The committer recomputes the readers of
+# a shared section from the document's rights, so a container missing from the
+# staged tokens shows only in the data files, which `prepare::page::tests`
+# checks.) What is
+# staged, quarantined and published, and the requests that do it, must be main's.
 
 [fixture]
 documents = 2
-# Eight rows to a page (and eight documents to a batch): the batch's ten
-# rows take two pages, and a document of nine rows is quarantined as oversized.
-config = { all = "# fyrr-test-group-rows = 8\n" }
+# Ten rows to a page (and ten documents to a batch): the batch's thirteen
+# rows take two pages, and a document of eleven rows is quarantined as oversized.
+config = { all = "# fyrr-test-group-rows = 10\n" }
 
 [[step]]
 name = "content and rights"
@@ -20,13 +26,17 @@ input = { epoch = 1, content = [[
     { id = "mixed", revision = "r1", permission_revision = "p1", readers = ["grp:group", "usr:other"], containers = ["space-1"], texts = ["mixed, the document's readers", "mixed, its own", "mixed, the document's again"], section_readers = [false, ["usr:other"], false] },
     { id = "own", revision = "r1", permission_revision = "p1", readers = ["grp:group"], texts = ["own, first", "own, second"], section_readers = [["grp:group"], ["usr:u", "grp:group"]] },
     { id = "silent", revision = "r1", readers = [], texts = ["no statement of rights"] },
-    { id = "oversized", revision = "r1", permission_revision = "p1", readers = ["grp:group"], texts = ["o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9"], section_readers = [false, false, false, false, false, false, false, false, false] },
+    { id = "oversized", revision = "r1", permission_revision = "p1", readers = ["grp:group"], texts = ["o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9", "o10", "o11"], section_readers = [false, false, false, false, false, false, false, false, false, false, false] },
     { id = "invalid", revision = "r1", permission_revision = "p1", readers = ["grp:group"], texts = ["a vector of two dimensions"], vectors = [[0.5, 0.25]] },
     { id = "gone", revision = "r0", delete = true },
     { id = "plain", revision = "r1", texts = ["plain document"] },
+    { id = "boxed", revision = "r1", permission_revision = "p1", readers = ["usr:other"], containers = ["space-1"], texts = ["boxed, through the container", "boxed, its own readers only"], section_readers = [false, ["usr:other"]] },
+    { id = "sealed", revision = "r1", permission_revision = "p1", readers = ["usr:other"], containers = ["space-1"], texts = ["sealed, its own readers only"], section_readers = [["usr:other"]] },
   ]], permissions = [[
     { id = "silent", revision = "p1", readers = ["grp:group"] },
-  ]], container_grants = [], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+  ]], container_grants = [[
+    { container_id = "space-1", container_kind = "space", permission_revision = "g1", readers = ["usr:u"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
 run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
 snapshot_parts = ["objects", "status"]
 

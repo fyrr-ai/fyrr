@@ -1,6 +1,6 @@
 # The preparation of write API requests (#741): a request's changes are judged
-# once before it is ordered and not again when they are staged, and their
-# weight is counted as it is written. Upserts with their vectors and readers,
+# before it is ordered, then once more as they are staged, with the revision
+# they are written with, and their weight is counted as it is written. Upserts with their vectors and readers,
 # deletes, conditions, patches and filter writes; an upsert refused as invalid.
 # Answers, rows and requests must be main's.
 
