@@ -49,7 +49,6 @@ import select
 import shutil
 import signal
 import socket
-import socketserver
 import struct
 import subprocess
 import sys
@@ -141,7 +140,9 @@ def messages_of(stderr):
     """What a command said on stderr, without timings and progress."""
     kept = []
     for line in stderr.splitlines():
-        if line.startswith("telemetry ") and not line.startswith(("telemetry chain", "telemetry head_write")):
+        if line.startswith("telemetry ") and not line.startswith(
+            ("telemetry chain", "telemetry head_write")
+        ):
             continue
         kept.append(re.sub(r"\d+(\.\d+)?(ms|s|µs)\b", "{d}", text(line)))
     return sorted(set(kept))
@@ -169,7 +170,11 @@ class Embeddings(http.server.ThreadingHTTPServer):
         key = (text, dimensions)
         if key not in self.cache:
             match = re.fullmatch(r"fixture document (\d+)", text)
-            row = int(match[1]) % 768 if match else (0 if text in ("fixture query", "dense-only query") else None)
+            row = (
+                int(match[1]) % 768
+                if match
+                else (0 if text in ("fixture query", "dense-only query") else None)
+            )
             if row is not None:
                 vector = [math.sin((row + 1) * (d + 7)) for d in range(dimensions)]
             else:
@@ -247,7 +252,7 @@ class LocalStore:
             except BlockingIOError:
                 if time.monotonic() > deadline:
                     os.close(descriptor)
-                    raise RuntimeError(f"{path} stays locked")
+                    raise RuntimeError(f"{path} stays locked") from None
                 time.sleep(0.01)
 
     def _sync_directory(self, directory):
@@ -371,7 +376,9 @@ class Observer:
         return data
 
     def serve(self, connection):
-        pid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        pid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[
+            0
+        ]
         with connection:
             while True:
                 header = self.receive(connection, 4)
@@ -418,7 +425,9 @@ class Events:
                 continue
             if not re.search(spec.get("path", ""), path):
                 continue
-            if "body" in spec and spec["body"] not in base64.b64decode(event["body"]).decode("utf-8", "replace"):
+            if "body" in spec and spec["body"] not in base64.b64decode(event["body"]).decode(
+                "utf-8", "replace"
+            ):
                 continue
             spec["seen"] += 1
             if spec["seen"] != spec.get("nth", 1):
@@ -443,7 +452,7 @@ class S3:
         self.region = environment.get("FYRR_TEST_S3_REGION", "us-east-1")
 
     def request(self, method, key, query=""):
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.UTC)
         stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
         path = "/" + urllib.parse.quote(f"{self.bucket}/{key}" if key else self.bucket)
         host = self.endpoint.netloc
@@ -452,7 +461,9 @@ class S3:
         signed = "host;x-amz-content-sha256;x-amz-date"
         canonical = f"{method}\n{path}\n{query}\n{headers}\n{signed}\n{payload}"
         scope = f"{day}/{self.region}/s3/aws4_request"
-        to_sign = f"AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
+        to_sign = (
+            f"AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
+        )
         signing = f"AWS4{self.secret}".encode()
         for part in (day, self.region, "s3", "aws4_request"):
             signing = hmac.new(signing, part.encode(), hashlib.sha256).digest()
@@ -574,7 +585,7 @@ name = "{self.namespace}"
 endpoint = "{self.embeddings.endpoint}"
 reader_live = true
 api_key = {{ env = "FYRR_TEST_SECRET" }}
-local_cache = "{self.root / 'fixture-writer-cache'}"
+local_cache = "{self.root / "fixture-writer-cache"}"
 spend = {{ limit_microusd = 1000000, max_call_microusd = 10 }}
 [identity]
 stdio_user = "fixture@example.test"
@@ -583,7 +594,7 @@ hashing_key = {{ env = "FYRR_TEST_SECRET" }}
 encryption_key = {{ env = "FYRR_TEST_ENCRYPTION_KEY" }}
 [reader]
 nprobes = 1
-mirror_path = "{self.root / 'mirror'}"
+mirror_path = "{self.root / "mirror"}"
 mirror_max_bytes = 16777216
 [[sources]]
 id = "allowed"
@@ -607,7 +618,7 @@ permissions = "sync"
 permissions = "5m"
 members = "5m"
 [sources.scope]
-fixture = "{self.root / 'input.json'}"
+fixture = "{self.root / "input.json"}"
 """
         configs = {}
         for host in ("worker", "commit", "snapshot"):
@@ -693,7 +704,9 @@ fixture = "{self.root / 'input.json'}"
                     self.observer.steps[child.pid] = events
             gate = step.get("gate")
             if gate is not None:
-                threading.Thread(target=self.gate, args=(gate, child, events, name), daemon=True).start()
+                threading.Thread(
+                    target=self.gate, args=(gate, child, events, name), daemon=True
+                ).start()
             try:
                 stdout, stderr = child.communicate(timeout=step.get("timeout", STEP_TIMEOUT))
             except subprocess.TimeoutExpired:
@@ -712,10 +725,16 @@ fixture = "{self.root / 'input.json'}"
                 events.events.append({"do": "gate", "path": "gate-ready", "fired": False})
             unfired = [e for e in events.events if not e["fired"]]
             if unfired:
-                result["unfired"] = [f"{e['do']} at {e.get('phase', 'before')} {e.get('method', '.*')} {e.get('path', '')}" for e in unfired]
+                result["unfired"] = [
+                    f"{e['do']} at {e.get('phase', 'before')} "
+                    f"{e.get('method', '.*')} {e.get('path', '')}"
+                    for e in unfired
+                ]
         for name_ in step.get("record", []):
             path = self.root / name_
-            result.setdefault("files", {})[name_] = normalized(json.loads(path.read_text())) if path.exists() else None
+            result.setdefault("files", {})[name_] = (
+                normalized(json.loads(path.read_text())) if path.exists() else None
+            )
         if step.get("snapshot", True):
             result["state"] = self.snapshot(step.get("snapshot_parts"))
         self.results.append(result)
@@ -725,12 +744,16 @@ fixture = "{self.root / 'input.json'}"
         """A process that keeps running, such as `reader serve` with HTTP,
         until a `stop` step; `ready` is a path it answers 200 on when ready."""
         argv, environment, cwd, record = self.command(step, name)
-        child = subprocess.Popen(
-            ["bash", "-c", 'umask 022; exec "$@"', "fyrr", *argv],
-            cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
-            stdout=open(self.directory / f"{step['background']}.stdout", "w"),
-            stderr=open(self.directory / f"{step['background']}.stderr", "w"),
-        )
+        logs = self.directory / step["background"]
+        with open(f"{logs}.stdout", "w") as stdout, open(f"{logs}.stderr", "w") as stderr:
+            child = subprocess.Popen(
+                ["bash", "-c", 'umask 022; exec "$@"', "fyrr", *argv],
+                cwd=cwd,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=stderr,
+            )
         events = Events(name, step.get("events", []))
         if self.observer:
             with self.observer.lock:
@@ -739,7 +762,8 @@ fixture = "{self.root / 'input.json'}"
         deadline = time.monotonic() + step.get("timeout", 300)
         while "ready" in step:
             if child.poll() is not None:
-                raise RuntimeError(f"{step['background']} ended: {(self.directory / (step['background'] + '.stderr')).read_text()[-2000:]}")
+                ended = Path(f"{logs}.stderr").read_text()[-2000:]
+                raise RuntimeError(f"{step['background']} ended: {ended}")
             try:
                 if self.fetch("GET", step["ready"])[0] == 200:
                     return
@@ -784,7 +808,9 @@ fixture = "{self.root / 'input.json'}"
             k: re.sub(r"\$(\w+)", lambda m: self.environment.get(m[1], m[0]), v)
             for k, v in request.get("headers", {}).items()
         }
-        status, body = self.fetch(request.get("method", "GET"), request["path"], request.get("body"), headers)
+        status, body = self.fetch(
+            request.get("method", "GET"), request["path"], request.get("body"), headers
+        )
         time.sleep(request.get("settle", 0))
         end = record.stat().st_size if record.exists() else 0
         try:
@@ -876,7 +902,11 @@ fixture = "{self.root / 'input.json'}"
         base = self.storage / prefix
         if not base.exists():
             return []
-        return [self.store.relative(p) for p in LocalStore(self.storage).objects() if str(p).startswith(str(base))]
+        return [
+            self.store.relative(p)
+            for p in LocalStore(self.storage).objects()
+            if str(p).startswith(str(base))
+        ]
 
     def snapshot(self, parts):
         parts = parts or ["history", "objects", "rows", "status"]
@@ -890,7 +920,8 @@ fixture = "{self.root / 'input.json'}"
                 state["head"] = normalized(
                     {
                         "content": {
-                            k: (head.get("content") or {}).get(k) for k in ("sequence", "lance_version")
+                            k: (head.get("content") or {}).get(k)
+                            for k in ("sequence", "lance_version")
                         },
                         "lease": lease_state(head.get("lease")),
                         "rejected": head.get("rejected_envelope_ids", []),
@@ -1000,18 +1031,44 @@ class Snapshot:
                 return json.loads(child.stdout.readline())
 
         try:
-            call({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
-                "protocolVersion": "2025-03-26", "capabilities": {},
-                "clientInfo": {"name": "diff-vs-main", "version": "1"}}})
+            call(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "diff-vs-main", "version": "1"},
+                    },
+                }
+            )
             call({"jsonrpc": "2.0", "method": "notifications/initialized"})
             rows, offset = {}, 0
             while True:
-                answer = call({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                    "name": "search", "arguments": {
-                        "order": "updated_at", "output": "content", "limit": 200, "offset": offset}}})
+                answer = call(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search",
+                            "arguments": {
+                                "order": "updated_at",
+                                "output": "content",
+                                "limit": 200,
+                                "offset": offset,
+                            },
+                        },
+                    }
+                )
                 result = answer.get("result", {})
                 if result.get("isError"):
-                    return {"error": normalized(result.get("structuredContent") or result.get("content"))}
+                    return {
+                        "error": normalized(
+                            result.get("structuredContent") or result.get("content")
+                        )
+                    }
                 hits = result["structuredContent"]["hits"]
                 for hit in hits:
                     content = json.dumps(hit.get("content"), sort_keys=True).encode()
@@ -1034,9 +1091,16 @@ def setup_steps(fixture):
     """The fixture's own steps: a namespace, the local files of `allowed` and
     `denied`, and their first publication, as `fixture_host_at` does it."""
     steps = [
-        {"name": "setup: namespace create", "run": ["writer", "namespace", "create"], "snapshot": False},
-        {"name": "setup: sync allowed denied", "run": ["writer", "sync", "allowed", "denied", "--full"],
-         "snapshot": False},
+        {
+            "name": "setup: namespace create",
+            "run": ["writer", "namespace", "create"],
+            "snapshot": False,
+        },
+        {
+            "name": "setup: sync allowed denied",
+            "run": ["writer", "sync", "allowed", "denied", "--full"],
+            "snapshot": False,
+        },
     ]
     if fixture.get("publish", True):
         steps.append({"name": "setup: commit", "host": "commit", "run": ["writer", "commit"]})
@@ -1045,15 +1109,24 @@ def setup_steps(fixture):
 
 def run_scenario(scenario, sides, side_name, storage, keep):
     side = sides[side_name]
-    scratch = Path("/dev/shm") if Path("/dev/shm").is_dir() and shutil.disk_usage("/dev/shm").free > 2 << 30 else WORK / "runs"
-    directory = scratch / f"fyrr-dvm-{os.getuid()}" / f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{scenario['name']}-{side_name}"
+    scratch = (
+        Path("/dev/shm")
+        if Path("/dev/shm").is_dir() and shutil.disk_usage("/dev/shm").free > 2 << 30
+        else WORK / "runs"
+    )
+    directory = (
+        scratch
+        / f"fyrr-dvm-{os.getuid()}"
+        / f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{scenario['name']}-{side_name}"
+    )
     directory.mkdir(parents=True, mode=0o700)
     directory = directory.resolve()
     run = Run(scenario, side, sides, storage, directory)
     try:
         for step in setup_steps(scenario.get("fixture", {})) + scenario.get("step", []):
             result = run.run_step(step)
-            log(f"  {side_name}: {result['step']} exit={result.get('exit', '-')} ({result.get('seconds', 0)}s)")
+            exit_code, seconds = result.get("exit", "-"), result.get("seconds", 0)
+            log(f"  {side_name}: {result['step']} exit={exit_code} ({seconds}s)")
     finally:
         run.close()
         if not keep:
@@ -1071,15 +1144,27 @@ def flatten(value, prefix=""):
         for key, item in value.items():
             lines += flatten(item, f"{prefix}.{key}" if prefix else key)
         return lines or [f"{prefix}: {{}}"]
-    if isinstance(value, list) and prefix in ("history", "objects", "messages", "report", "events", "unfired"):
-        return [f"{prefix}[{n}]: {json.dumps(item, sort_keys=True)}" for n, item in enumerate(value)] or [f"{prefix}: []"]
+    if isinstance(value, list) and prefix in (
+        "history",
+        "objects",
+        "messages",
+        "report",
+        "events",
+        "unfired",
+    ):
+        return [
+            f"{prefix}[{n}]: {json.dumps(item, sort_keys=True)}" for n, item in enumerate(value)
+        ] or [f"{prefix}: []"]
     return [f"{prefix}: {json.dumps(value, sort_keys=True)}"]
 
 
 def differences(base, head):
     """Lines `step | field: base -> head` for every recorded field that differs."""
     found = []
-    by_name = lambda results: collections.OrderedDict((r["step"], r) for r in results)
+
+    def by_name(results):
+        return collections.OrderedDict((r["step"], r) for r in results)
+
     base, head = by_name(base), by_name(head)
     for name in list(base) + [n for n in head if n not in base]:
         if name not in head or name not in base:
@@ -1087,7 +1172,10 @@ def differences(base, head):
             continue
         left = {k: v for k, v in base[name].items() if k not in ("seconds", "requests")}
         right = {k: v for k, v in head[name].items() if k not in ("seconds", "requests")}
-        left, right = dict(l.split(": ", 1) for l in flatten(left)), dict(l.split(": ", 1) for l in flatten(right))
+        left, right = (
+            dict(line.split(": ", 1) for line in flatten(left)),
+            dict(line.split(": ", 1) for line in flatten(right)),
+        )
         for key in sorted(set(left) | set(right)):
             if left.get(key) != right.get(key):
                 found.append(f"{name} | {key}: {left.get(key, '-')} -> {right.get(key, '-')}")
@@ -1097,7 +1185,7 @@ def differences(base, head):
             if a != b:
                 found.append(f"{name} | request {key}: {a} -> {b}")
         kinds = [collections.Counter(), collections.Counter()]
-        for side, counted in zip(kinds, requests):
+        for side, counted in zip(kinds, requests, strict=True):
             for key, count in counted.items():
                 method, _, target = key.split(" ", 2)
                 side[f"{method} {target.split('/')[0]}"] += count
@@ -1112,7 +1200,9 @@ def declared(line, expected):
 
 
 def load(names):
-    paths = [Path(n) if Path(n).exists() else SCENARIOS / f"{n}.toml" for n in names] or sorted(SCENARIOS.glob("*.toml"))
+    paths = [Path(n) if Path(n).exists() else SCENARIOS / f"{n}.toml" for n in names] or sorted(
+        SCENARIOS.glob("*.toml")
+    )
     scenarios = []
     for path in paths:
         if not path.exists():
@@ -1125,8 +1215,14 @@ def load(names):
 
 def has_events(scenario):
     def nested(steps):
-        return any(s.get("events") or s.get("storage") or s.get("gate") or has_events({"step": [
-            n for e in s.get("events", []) for n in e.get("steps", [])]}) for s in steps)
+        return any(
+            s.get("events")
+            or s.get("storage")
+            or s.get("gate")
+            or has_events({"step": [n for e in s.get("events", []) for n in e.get("steps", [])]})
+            for s in steps
+        )
+
     return nested(scenario.get("step", []))
 
 
@@ -1157,7 +1253,11 @@ def checkout(rev, name):
             shutil.rmtree(debug)
         debug.symlink_to(ROOT / "target/debug")
     # The connector SDK of that revision, for its embedded interpreter.
-    subprocess.run(["mise", "exec", "--", "uv", "sync", "--locked", "--quiet"], cwd=directory / "connectors", check=True)
+    subprocess.run(
+        ["mise", "exec", "--", "uv", "sync", "--locked", "--quiet"],
+        cwd=directory / "connectors",
+        check=True,
+    )
     return directory
 
 
@@ -1175,7 +1275,10 @@ def build(directory, name, skip):
         with open(logs / f"build-{name}.log", "w") as output:
             status = subprocess.run(
                 ["mise", "exec", "--", "scripts/ci", "--row=config"],
-                cwd=directory, env=environment, stdout=output, stderr=subprocess.STDOUT,
+                cwd=directory,
+                env=environment,
+                stdout=output,
+                stderr=subprocess.STDOUT,
             ).returncode
         if status != 0:
             die(f"the build of {name} failed; see {logs / f'build-{name}.log'}")
@@ -1195,19 +1298,30 @@ def build(directory, name, skip):
 
 def describe(directory):
     dirty = git("status", "--porcelain", "--untracked-files=no", cwd=directory)
-    return git("rev-parse", "--short=10", "HEAD", cwd=directory) + (" (with local changes)" if dirty else "")
+    return git("rev-parse", "--short=10", "HEAD", cwd=directory) + (
+        " (with local changes)" if dirty else ""
+    )
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("scenarios", nargs="*", help="scenario names in scripts/diff-vs-main.d, or paths")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "scenarios", nargs="*", help="scenario names in scripts/diff-vs-main.d, or paths"
+    )
     parser.add_argument("--base", default="origin/main")
     parser.add_argument("--head", default=None, help="a revision instead of the working tree")
     parser.add_argument("--storage", choices=("local", "s3"), default="local")
-    parser.add_argument("--no-build", action="store_true", help="use the binaries of the last build")
+    parser.add_argument(
+        "--no-build", action="store_true", help="use the binaries of the last build"
+    )
     parser.add_argument("--keep", action="store_true", help="keep the fixtures under /dev/shm")
-    parser.add_argument("--reproduce", action="store_true",
-                        help="run each scenario on its [origin] pair and require its known differences")
+    parser.add_argument(
+        "--reproduce",
+        action="store_true",
+        help="run each scenario on its [origin] pair and require its known differences",
+    )
     parser.add_argument("--json", type=Path, help="write every record here")
     arguments = parser.parse_args()
     scenarios = load(arguments.scenarios)
@@ -1237,17 +1351,26 @@ def main():
             label = describe(directory)
             bins = build(directory, "worktree" if rev is None else label, arguments.no_build)
             built[name] = {"checkout": directory, "bins": bins, "label": label}
-        log(f"base {built['base']['label']} vs head {built['head']['label']}, {arguments.storage} storage")
+        pair = f"base {built['base']['label']} vs head {built['head']['label']}"
+        log(f"{pair}, {arguments.storage} storage")
         for scenario in group:
             log(f"scenario {scenario['name']}")
-            results = {side: run_scenario(scenario, built, side, arguments.storage, arguments.keep) for side in ("base", "head")}
-            records[scenario["name"]] = {"base": built["base"]["label"], "head": built["head"]["label"], **results}
+            results = {
+                side: run_scenario(scenario, built, side, arguments.storage, arguments.keep)
+                for side in ("base", "head")
+            }
+            records[scenario["name"]] = {
+                "base": built["base"]["label"],
+                "head": built["head"]["label"],
+                **results,
+            }
             found = differences(results["base"], results["head"])
-            print(f"\n## {scenario['name']}: base {built['base']['label']} vs head {built['head']['label']}")
+            print(f"\n## {scenario['name']}: {pair}")
             if arguments.reproduce:
                 for known in scenario["origin"].get("finds", []):
                     hit = [line for line in found if re.search(known["match"], line)]
-                    print(f"{'reproduced' if hit else 'NOT REPRODUCED'}: {known.get('why', known['match'])}")
+                    verdict = "reproduced" if hit else "NOT REPRODUCED"
+                    print(f"{verdict}: {known.get('why', known['match'])}")
                     for line in hit[:5]:
                         print(f"    {line}")
                     failed |= not hit
@@ -1260,10 +1383,19 @@ def main():
                 else:
                     print(f"  DIFFERENT {line}")
                     undeclared += 1
-            unfired = [f"{side}: {r['step']}: {u}" for side in results for r in results[side] for u in r.get("unfired", [])]
+            unfired = [
+                f"{side}: {r['step']}: {u}"
+                for side in results
+                for r in results[side]
+                for u in r.get("unfired", [])
+            ]
             for line in unfired:
                 print(f"  UNFIRED   {line}")
-            print(f"{len(found)} differences, {undeclared} not declared" if found else "no differences")
+            print(
+                f"{len(found)} differences, {undeclared} not declared"
+                if found
+                else "no differences"
+            )
             failed |= undeclared > 0 or bool(unfired)
     if arguments.json:
         arguments.json.write_text(json.dumps(records, indent=1))
