@@ -22,7 +22,33 @@ The base checkout is `target/diff-vs-main/base` (and `--head REV`'s is
 `target/diff-vs-main/head`), each with its own `target/` of several GB; mbx shares
 the compiled dependencies, so a rebuild there is quick. `target/diff-vs-main/bin`
 keeps links to the binaries of the revisions the last run used. Delete
-`target/diff-vs-main` to reclaim the space; it holds nothing else.
+`target/diff-vs-main` to reclaim the space; it holds nothing else. Runs in one checkout
+take turns: they share its worktrees and binaries, so a second one waits for the
+first. Each run deletes only its own fixture directory under
+`/dev/shm/fyrr-dvm-<uid>/`; never delete that parent while runs may be going on.
+
+## A binary cache shared by checkouts
+
+With `DIFF_VS_MAIN_BIN_CACHE=DIR` (for example `~/.cache/fyrr-dvm-bins`), every
+checkout on the host takes the binaries of a revision from `DIR/<full sha>/`, and
+only the first run that needs them builds them. A run builds a missing revision
+under that revision's lock, so another run of the same revision waits for that
+one build instead of building it again. Runs that use an entry share its lock
+and never wait for each other. Entries are read-only and appear whole.
+
+```sh
+export DIFF_VS_MAIN_BIN_CACHE=~/.cache/fyrr-dvm-bins
+scripts/diff-vs-main --prebuild origin/main   # fill the cache for a revision, then exit
+scripts/diff-vs-main --prune-cache            # prune it, then exit
+```
+
+A run ends by pruning the cache to the newest `DIFF_VS_MAIN_BIN_CACHE_KEEP` (6)
+entries; an entry that a running scenario uses stays, whatever its age. An entry
+leaves whole too: it is renamed to `.<sha>.gone.*` first, so a pruner killed
+midway leaves no part of it under its SHA, and the next prune deletes the rest.
+`--no-build` fails on a revision the cache does not have. The cache must be
+outside `target/diff-vs-main`, whose cleanup would delete it. The
+working tree is never cached; it is built in its own `target/` as before.
 
 ## What it compares, per step
 
@@ -90,8 +116,11 @@ record = ["revisions-seen.json"]         # fixture files the provider writes
 snapshot = true               # false skips state.*
 snapshot_parts = ["history", "settings", "objects", "rows", "status"]  # parts of state.* (default all)
 timeout = 600                 # seconds before the step's process is killed
-requests = true               # false: requests depend on time; "local": only on local storage
+requests = true               # false: requests depend on time; "local": only on local storage.
+                              # `stop` and `writer maintain` steps default to false: background
+                              # work and maintenance turns run by the clock
 ignore_messages = ["^writer_busy "]      # lines whose number depends on timing
+ignore_requests = ['auxiliary\.idx$']   # request lines that background work makes at any moment
 gate = { storage = [...] }    # at the provider's gate-ready: change storage, then gate-go
 events = [
   { phase = "after", method = "PUT", path = "/head\\.json$", body = "1970-01-01", nth = 1,
@@ -128,7 +157,8 @@ events, and the changes are signed requests to RustFS.
 A process that keeps running starts with `background = "name"`, `run`, `port` (1,
 2 or 3: which `{portN}` it listens on) and `ready` (a path that answers 200, or
 `{ method, path, status }`), and ends with `stop = "name"`, which records its
-exit, messages and the requests of its whole life.
+exit and messages, and with `requests = true` the requests of its whole life,
+background work included; its HTTP steps compare their own requests anyway.
 
 ```toml
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents",

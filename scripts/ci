@@ -312,6 +312,7 @@ python_checks() {
     uv run --locked --all-extras mypy &&
     uv run --locked --all-extras ruff check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/ci-rows-for-paths ../scripts/check-docs ../scripts/diff-vs-main &&
     uv run --locked --all-extras ruff format --check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/ci-rows-for-paths ../scripts/check-docs ../scripts/diff-vs-main &&
+    python3 ../scripts/diff-vs-main --self-test &&
     "$ROOT/scripts/ci-cases" run python-sdk)
 }
 

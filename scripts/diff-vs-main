@@ -55,6 +55,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -218,17 +219,17 @@ class EmbeddingHandler(http.server.BaseHTTPRequestHandler):
         self.reply({"data": [{"id": "BAAI/bge-m3"}]})
 
     def do_POST(self):
-        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if not self.server.released.is_set():
             with self.server.lock:
                 self.server.held += 1
             self.server.released.wait(STEP_TIMEOUT)
-        dimensions = int(request.get("dimensions") or 1024)
+        dimensions = int(call.get("dimensions") or 1024)
         data = [
             {"index": n, "embedding": self.server.vector(t, dimensions)}
-            for n, t in enumerate(request["input"])
+            for n, t in enumerate(call["input"])
         ]
-        self.reply({"model": request["model"], "data": data})
+        self.reply({"model": call["model"], "data": data})
 
 
 # ---------------------------------------------------------------- local storage
@@ -671,6 +672,7 @@ class Run:
         self.results = []
         self.unexpected = []
         self.step_env = {}
+        self.step_name = ""
         self.launched = 0
         self.background = {}
         self.pending = {}
@@ -860,9 +862,19 @@ fixture = "{self.root / "input.json"}"
                 path.write_text(content)
 
     def run_step(self, step, prefix=""):
+        """One step; a step that its events run inside another keeps the
+        outer step's own environment and name intact."""
+        outer = (self.step_env, self.step_name)
+        try:
+            return self.one_step(step, prefix)
+        finally:
+            self.step_env, self.step_name = outer
+
+    def one_step(self, step, prefix):
         name = prefix + step.get("name", " ".join(step.get("run", ["storage"])))
         # A step's own `env`: for its process, and for `$VAR` in its requests.
         self.step_env = step.get("env", {})
+        self.step_name = name
         self.prepare(step)
         for change in step.get("storage", []):
             self.act(change, None, None, name)
@@ -889,8 +901,8 @@ fixture = "{self.root / "input.json"}"
             try:
                 if "parallel" in step:
                     result.update(self.parallel(step["parallel"]))
-                elif "async" in step["http"]:
-                    self.pending[step["http"]["async"]] = self.http_async(step["http"])
+                elif "async" in (request := step["http"]):
+                    self.pending[request["async"]] = self.http_async(request)
                 else:
                     result.update(self.http(step["http"]))
             except NoServer as gone:
@@ -942,14 +954,36 @@ fixture = "{self.root / "input.json"}"
                     f"{e.get('method', '.*')} {e.get('path', '')}"
                     for e in unfired
                 ]
-        if "ignore_messages" in step and "messages" in result:
+        # `writer maintain` works in turns that end by the clock (10 s): how many
+        # it takes depends on the host and the storage, and with them its
+        # requests and its `telemetry chain=blocked` line of each turn. Its
+        # results are compared; its requests only with `requests = true`.
+        maintain = step.get("run", [])[:2] == ["writer", "maintain"]
+        ignored = step.get("ignore_messages", []) + (
+            ["^telemetry chain=blocked "] if maintain else []
+        )
+        if ignored and "messages" in result:
             # Lines whose number depends on timing, such as busy writers.
             result["messages"] = [
                 line
                 for line in result["messages"]
-                if not any(re.search(pattern, line) for pattern in step["ignore_messages"])
+                if not any(re.search(pattern, line) for pattern in ignored)
             ]
-        compared = step.get("requests", True)
+        # A process that stops ends a life of background work (prewarm, version
+        # checks, ticks) that runs by the clock: its requests are compared only
+        # with `requests = true`; those of its HTTP steps are compared anyway.
+        if "stop" in step:
+            compared = step.get("requests") is True
+        else:
+            compared = step.get("requests", not maintain)
+        if "ignore_requests" in step and "requests" in result:
+            # Objects that background work reads at any moment, such as the
+            # files a reader warms up while a request runs.
+            result["requests"] = {
+                key: count
+                for key, count in result["requests"].items()
+                if not any(re.search(pattern, key) for pattern in step["ignore_requests"])
+            }
         if compared is False or (compared == "local" and self.s3):
             # Requests that depend on timing: concurrent writes, or maintenance
             # turns that end by the clock on slower storage.
@@ -1034,9 +1068,12 @@ fixture = "{self.root / "input.json"}"
         response = connection.getresponse()
         return response.status, response.read()
 
-    def expanded(self, value):
-        """`$VAR` from the run's environment in strings, and `{"$vector": n}`
-        (or `[n, dimensions]`) as the vector the Rust tests' `vector(n)` makes."""
+    def expanded(self, value, variables=None):
+        """`$VAR` from the run's and the step's environment in strings (or from
+        `variables`, taken earlier), and `{"$vector": n}` (or `[n, dimensions]`)
+        as the vector the Rust tests' `vector(n)` makes."""
+        if variables is None:
+            variables = {**self.environment, **self.step_env}
         if isinstance(value, dict):
             if set(value) == {"$vector"}:
                 n, dimensions = (
@@ -1048,11 +1085,10 @@ fixture = "{self.root / "input.json"}"
                     )
                 )
                 return [round(math.sin((n + 3000) * (d + 5)), 7) for d in range(dimensions)]
-            return {k: self.expanded(v) for k, v in value.items()}
+            return {k: self.expanded(v, variables) for k, v in value.items()}
         if isinstance(value, list):
-            return [self.expanded(v) for v in value]
+            return [self.expanded(v, variables) for v in value]
         if isinstance(value, str):
-            variables = {**self.environment, **self.step_env}
             return re.sub(r"\$(\w+)", lambda m: variables.get(m[1], m[0]), value)
         return value
 
@@ -1065,13 +1101,15 @@ fixture = "{self.root / "input.json"}"
                 values[series] = float(value)
         return values
 
-    def send(self, request, port):
+    def send(self, request, port, variables=None):
         """One request; `raw` sends those bytes, holds the connection for
         `hold` seconds and drops it unanswered."""
         timeout = request.get("timeout", 120)
         if "raw" in request:
             with socket.create_connection(("127.0.0.1", port), timeout=timeout) as connection:
-                raw = self.expanded(request["raw"]).replace("{host}", f"127.0.0.1:{port}")
+                raw = self.expanded(request["raw"], variables).replace(
+                    "{host}", f"127.0.0.1:{port}"
+                )
                 connection.sendall(raw.replace("\n", "\r\n").encode())
                 time.sleep(request.get("hold", 0.5))
             return None, "dropped"
@@ -1083,8 +1121,8 @@ fixture = "{self.root / "input.json"}"
                     port,
                     request.get("method", "GET"),
                     request["path"],
-                    self.expanded(request.get("body")),
-                    self.expanded(request.get("headers", {})),
+                    self.expanded(request.get("body"), variables),
+                    self.expanded(request.get("headers", {}), variables),
                     timeout,
                 )
             except TimeoutError:
@@ -1114,7 +1152,9 @@ fixture = "{self.root / "input.json"}"
         before = self.metrics(self.ports[watched["port"] - 1]) if watched else None
         status, answer = self.send(request, port)
         if "want" in request and status != request["want"]:
-            self.unexpected.append(f"{request['path']} answered {status}, not {request['want']}")
+            self.unexpected.append(
+                f"{self.step_name}: {request['path']} answered {status}, not {request['want']}"
+            )
         time.sleep(request.get("settle", 0))
         end = record.stat().st_size if record.exists() else 0
         result = {"status": status, "answer": answer, "requests": self.requests(record, start, end)}
@@ -1136,9 +1176,11 @@ fixture = "{self.root / "input.json"}"
         """A request sent now and recorded by a later `collect` step."""
         _, port = self.server(request)
         outcome = concurrent.futures.Future()
+        # The step's env as it is now: the thread may start after the step ended.
+        variables = {**self.environment, **self.step_env}
 
         def send():
-            status, answer = self.send(request, port)
+            status, answer = self.send(request, port, variables)
             outcome.set_result({"status": status, "answer": answer})
 
         threading.Thread(target=send, daemon=True).start()
@@ -1559,6 +1601,132 @@ def declared(line, expected):
     return next((e for e in expected if re.search(e["match"], line)), None)
 
 
+# The keys a scenario may use, at each level: `None` for a value the runner takes
+# as it is, a dict for a table, `[dict]` for a list of tables. A key the runner
+# does not know is an error: dropped silently, it would leave the scenario
+# testing less than it says. `--self-test` checks this schema against the keys
+# the runner reads and against README.md.
+MATCH = {"match": None, "why": None}
+CHANGE = dict.fromkeys(["do", "target", "pick", "bytes", "set", "seconds", "steps"])
+EVENT = {**CHANGE, **dict.fromkeys(["phase", "method", "path", "body", "nth", "after_gate"])}
+REQUEST = {
+    **dict.fromkeys(
+        [
+            *("method", "path", "body", "headers", "async", "raw", "hold", "retry", "server"),
+            *("settle", "timeout", "want"),
+        ]
+    ),
+    "metrics": {"port": None, "prefixes": None},
+}
+STEP = {
+    **dict.fromkeys(
+        [
+            *("name", "host", "run", "bin", "input", "files", "record", "snapshot"),
+            *("snapshot_parts", "requests", "ignore_messages", "ignore_requests", "timeout"),
+            *("env", "embeddings", "wait_held", "sleep", "background", "port", "stop"),
+            "collect",
+        ]
+    ),
+    "storage": [CHANGE],
+    "gate": {"storage": [CHANGE]},
+    "events": [EVENT],
+    "http": REQUEST,
+    "parallel": [REQUEST],
+    # A path, or a table.
+    "ready": {"method": None, "path": None, "status": None},
+}
+CHANGE["steps"] = [STEP]
+EVENT["steps"] = [STEP]
+SCENARIO = {
+    "storage": None,
+    "origin": {"pr": None, "base": None, "head": None, "finds": [MATCH]},
+    "fixture": {
+        **dict.fromkeys(
+            ["documents", "namespace", "publish", "sources", "incremental", "append", "env"]
+        ),
+        "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
+    },
+    "step": [STEP],
+    "expect": [MATCH],
+}
+
+
+def unknown_keys(value, schema=SCENARIO, where=""):
+    """`where.key` of every key that its level of the schema does not know."""
+    if isinstance(schema, list):
+        found = []
+        for n, item in enumerate(value if isinstance(value, list) else []):
+            found += unknown_keys(item, schema[0], f"{where}[{n}]")
+        return found
+    if schema is None or not isinstance(value, dict):
+        return []
+    found = []
+    for key, item in value.items():
+        at = f"{where}.{key}" if where else key
+        if key not in schema:
+            found.append(at)
+        else:
+            found += unknown_keys(item, schema[key], at)
+    return found
+
+
+def schema_levels(schema=SCENARIO, where="", seen=None):
+    """Every table level of the schema once: `(where, its keys, an example path)`."""
+    seen = set() if seen is None else seen
+    if isinstance(schema, list):
+        yield from schema_levels(schema[0], f"{where}[0]", seen)
+        return
+    if not isinstance(schema, dict) or id(schema) in seen:
+        return
+    seen.add(id(schema))
+    yield where, schema
+    for key, item in schema.items():
+        yield from schema_levels(item, f"{where}.{key}" if where else key, seen)
+
+
+def self_test():
+    """The schema knows every key the runner reads and README.md documents, and
+    a typo at any level of it fails."""
+    failures = []
+    source = Path(__file__).read_text()
+    readers = {"step": STEP, "request": REQUEST, "change": CHANGE, "spec": EVENT}
+    readers["fixture"] = SCENARIO["fixture"]
+    for variable, level in readers.items():
+        pattern = rf'{variable}\.get\("(\w+)"|{variable}\["(\w+)"\]|"(\w+)" in {variable}\b'
+        for match in re.finditer(pattern, source):
+            key = next(group for group in match.groups() if group)
+            if key not in level and key not in ("seen", "fired"):
+                failures.append(f"the runner reads {variable}.{key}, which the schema lacks")
+    readme = (SCENARIOS / "README.md").read_text()
+    for where, level in schema_levels():
+        for key in level:
+            if not re.search(rf"\b{key}\b", readme):
+                failures.append(f"{where}.{key} is not in README.md")
+    # A typo at every level fails, nested steps included; a scenario with every
+    # key of a level loads.
+    nested = [
+        ("step[0].storage[0].steps[0]", STEP),
+        ("step[0].gate.storage[0].steps[0]", STEP),
+        ("step[0].events[0].steps[0]", STEP),
+        ("step[0].events[0].steps[0].storage[0]", CHANGE),
+    ]
+    for where, level in [*schema_levels(), *nested]:
+        path = re.findall(r"\w+|\[0\]", where)
+        for keys in (dict.fromkeys(level, 1), {"tyop_key": 1}):
+            scenario = keys
+            for part in reversed(path):
+                scenario = [scenario] if part == "[0]" else {part: scenario}
+            found = unknown_keys(scenario)
+            if "tyop_key" in keys and not any(line.endswith("tyop_key") for line in found):
+                failures.append(f"a typo at {where or 'the top'} loads")
+            if "tyop_key" not in keys and found:
+                failures.append(f"the keys of {where or 'the top'} fail: {found}")
+    for failure in failures:
+        print(f"self-test: {failure}")
+    print(f"self-test: {'FAILED' if failures else 'passed'}")
+    return not failures
+
+
 def load(names):
     paths = [Path(n) if Path(n).exists() else SCENARIOS / f"{n}.toml" for n in names] or sorted(
         SCENARIOS.glob("*.toml")
@@ -1568,6 +1736,9 @@ def load(names):
         if not path.exists():
             die(f"no scenario {path}")
         scenario = tomllib.loads(path.read_text())
+        unknown = unknown_keys(scenario)
+        if unknown:
+            die(f"{path}: unknown keys: {', '.join(unknown)}")
         scenario["name"] = path.stem
         scenarios.append(scenario)
     return scenarios
@@ -1587,6 +1758,8 @@ def checkout(rev, name):
     directory = WORK / name
     if not (directory / ".git").exists():
         WORK.mkdir(parents=True, exist_ok=True)
+        # A worktree whose directory was deleted stays registered until pruned.
+        git("worktree", "prune")
         git("worktree", "add", "--detach", str(directory), sha)
     else:
         if git("status", "--porcelain", cwd=directory):
@@ -1640,6 +1813,119 @@ def build(directory, name, skip):
     return bins
 
 
+class BinCache:
+    """Binaries of revisions shared by every checkout on the host
+    (`DIFF_VS_MAIN_BIN_CACHE`): `<sha>/full` and `<sha>/reader`, read-only,
+    moved into place whole. A run builds a revision only if no entry has it,
+    under the revision's lock, so two runs of one revision build it once. A run
+    holds that lock shared while it uses the entry, and pruning removes only
+    entries nobody holds, keeping the `DIFF_VS_MAIN_BIN_CACHE_KEEP` (6) newest."""
+
+    def __init__(self, root):
+        self.root = Path(root).expanduser().resolve()
+        parts = self.root.parts
+        if any(parts[n : n + 2] == ("target", "diff-vs-main") for n in range(len(parts))):
+            # The cleanup of a checkout's target/diff-vs-main, this one's or
+            # another's, would delete it, locks included.
+            die(f"DIFF_VS_MAIN_BIN_CACHE must be outside every target/diff-vs-main: {self.root}")
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.keep = int(os.environ.get("DIFF_VS_MAIN_BIN_CACHE_KEEP", "6"))
+        self.held = []
+        self.entries = {}
+
+    def binaries(self, sha, build):
+        """The entry of `sha`, built by `build()` if no entry has it. A reader
+        sees a complete entry under the SHA or none: entries are moved into
+        place whole and out of it whole."""
+        if sha in self.entries:
+            return self.entries[sha]
+        entry = self.root / sha
+        variants = {variant: entry / variant for variant in ("full", "reader")}
+        lock = open(self.root / f"{sha}.lock", "a+")  # noqa: SIM115 held for the run
+        while True:
+            # Runs that only use an entry share its lock and never wait for
+            # each other.
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            if all(path.exists() for path in variants.values()):
+                log(f"{sha[:10]}: from the shared cache {self.root}")
+                break
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not all(path.exists() for path in variants.values()):
+                if entry.exists():
+                    # Only a writer that died mid-way, before entries moved whole, leaves this.
+                    self.discard(entry)
+                log(f"{sha[:10]}: not in the shared cache {self.root}")
+                self.store(entry, build())
+            # Linux converts a lock by releasing it first: look again, shared.
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        os.utime(entry)
+        self.held.append(lock)
+        self.entries[sha] = variants
+        return variants
+
+    def store(self, entry, built):
+        # A name of its own: a staged directory of a writer that died stays until a prune.
+        staged = Path(tempfile.mkdtemp(prefix=f".{entry.name}.staged.", dir=self.root))
+        for variant, source in built.items():
+            target = staged / variant
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copy2(source, target)
+            target.chmod(0o555)
+        staged.chmod(0o555)
+        os.rename(staged, entry)
+
+    def prune(self):
+        """Removes the entries beyond the newest `keep` that no run holds."""
+        with open(self.root / ".prune.lock", "a+") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            entries = sorted(
+                (
+                    path
+                    for path in self.root.iterdir()
+                    if path.is_dir() and not path.name.startswith(".")
+                ),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+            for entry in entries[self.keep :]:
+                with open(self.root / f"{entry.name}.lock", "a+") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        log(f"{entry.name[:10]}: in use, kept in the shared cache")
+                        continue
+                    self.discard(entry)
+                    log(f"{entry.name[:10]}: pruned from the shared cache")
+            # What writers and pruners that died left: staged and discarded directories.
+            for leftover in self.root.glob(".*.*"):
+                if leftover.is_dir() and ".gone." in leftover.name:
+                    # Out of place already: nobody reads it.
+                    self.remove(leftover)
+                elif leftover.is_dir():
+                    sha = leftover.name[1:].split(".", 1)[0]
+                    with open(self.root / f"{sha}.lock", "a+") as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            continue
+                        self.remove(leftover)
+
+    def discard(self, entry):
+        """Out of place whole, then deleted: a reader never sees part of it."""
+        gone = self.root / f".{entry.name}.gone.{secrets.token_hex(8)}"
+        os.rename(entry, gone)
+        self.remove(gone)
+
+    @staticmethod
+    def remove(directory):
+        for path, _, _ in os.walk(directory):
+            os.chmod(path, 0o755)
+        shutil.rmtree(directory)
+
+
 def describe(directory):
     dirty = git("status", "--porcelain", "--untracked-files=no", cwd=directory)
     return git("rev-parse", "--short=10", "HEAD", cwd=directory) + (
@@ -1667,7 +1953,24 @@ def main():
         help="run each scenario on its [origin] pair and require its known differences",
     )
     parser.add_argument("--json", type=Path, help="write every record here")
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="check the scenario schema against the runner and README.md, and exit",
+    )
+    parser.add_argument(
+        "--prune-cache",
+        action="store_true",
+        help="prune the shared cache to its newest entries nobody uses, and exit",
+    )
+    parser.add_argument(
+        "--prebuild",
+        metavar="REV",
+        help="build REV into the shared cache (DIFF_VS_MAIN_BIN_CACHE) and exit",
+    )
     arguments = parser.parse_args()
+    if arguments.self_test:
+        sys.exit(0 if self_test() else 1)
     scenarios = load(arguments.scenarios)
     if arguments.storage == "s3" and "FYRR_TEST_S3_ENDPOINT" not in os.environ:
         exports = subprocess.run(
@@ -1692,6 +1995,35 @@ def main():
             log(f"no [origin], not reproduced: {', '.join(plain)}")
         scenarios = [sc for sc in scenarios if "origin" in sc]
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # Runs in one checkout share its base and head worktrees and target/diff-vs-main/bin:
+    # one at a time, so that neither checks out, builds or deletes under the other.
+    WORK.mkdir(parents=True, exist_ok=True)
+    checkout_lock = open(WORK / ".run.lock", "a+")  # noqa: SIM115 held until the run ends
+    try:
+        fcntl.flock(checkout_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log(f"another diff-vs-main runs in this checkout; waiting for it ({WORK})")
+        fcntl.flock(checkout_lock, fcntl.LOCK_EX)
+    shared = os.environ.get("DIFF_VS_MAIN_BIN_CACHE")
+    cache = BinCache(shared) if shared else None
+    if arguments.prune_cache:
+        if cache is None:
+            die("--prune-cache prunes the shared cache: set DIFF_VS_MAIN_BIN_CACHE")
+        cache.prune()
+        return
+    if arguments.prebuild:
+        if cache is None:
+            die("--prebuild fills the shared cache: set DIFF_VS_MAIN_BIN_CACHE")
+        directory = checkout(arguments.prebuild, "base")
+        sha = git("rev-parse", "HEAD", cwd=directory)
+        if arguments.no_build:
+            cache.binaries(
+                sha, lambda: die(f"{sha[:10]} is not in the shared cache; run without --no-build")
+            )
+        else:
+            cache.binaries(sha, lambda: build(directory, describe(directory), False))
+        cache.prune()
+        return
     failed = False
     used = set()
     pairs = collections.OrderedDict()
@@ -1707,9 +2039,24 @@ def main():
         for name, rev in (("base", base_rev), ("head", head_rev)):
             directory = checkout(rev, name)
             label = describe(directory)
-            kept = "worktree" if rev is None else label
-            used.add(kept)
-            bins = build(directory, kept, arguments.no_build)
+            if rev is not None and cache is not None:
+                sha = git("rev-parse", "HEAD", cwd=directory)
+                if arguments.no_build:
+                    bins = cache.binaries(
+                        sha,
+                        lambda sha=sha: die(
+                            f"{sha[:10]} is not in the shared cache; run without --no-build"
+                        ),
+                    )
+                else:
+                    bins = cache.binaries(
+                        sha,
+                        lambda directory=directory, label=label: build(directory, label, False),
+                    )
+            else:
+                kept = "worktree" if rev is None else label
+                used.add(kept)
+                bins = build(directory, kept, arguments.no_build)
             built[name] = {"checkout": directory, "bins": bins, "label": label}
         pair = f"base {built['base']['label']} vs head {built['head']['label']}"
         log(f"{pair}, {arguments.storage} storage")
@@ -1763,10 +2110,14 @@ def main():
                 else "no differences"
             )
             failed |= undeclared > 0 or bool(unfired) or bool(unexpected)
-    # Binaries of revisions this run did not use: each is about 1 GB.
+    # Binaries of revisions this run did not use: each is about 1 GB. Shared
+    # entries are pruned only by the cache, by age, never by a run.
     for old in (WORK / "bin").glob("*"):
-        if old.name not in used and not arguments.no_build:
+        # A directory with lock files is a shared cache, never a run's own binaries.
+        if old.name not in used and not arguments.no_build and not any(old.glob("*.lock")):
             shutil.rmtree(old)
+    if cache is not None:
+        cache.prune()
     if arguments.json:
         arguments.json.write_text(json.dumps(records, indent=1))
     sys.exit(1 if failed else 0)
