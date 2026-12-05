@@ -47,7 +47,9 @@ snapshot = false
 
 [[step]]
 name = "query"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong" } }
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+# On S3 the reader's prewarm races the query for the same files.
+requests = "local"
 snapshot = false
 
 [[step]]

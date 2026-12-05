@@ -1,0 +1,109 @@
+# From the review of #840 (Opus's probe `disconnect`): clients that go away in
+# the middle of a body, with a length and chunked, and one that stalls with a
+# small length while a small write is sent. On main the small write waits for
+# the stalled body; #840 answered it at once.
+
+# Whether the small write waits out the stalled one depends on timing on S3.
+storage = ["local"]
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "first"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "first", text = "first", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "a body with a length, gone"
+http = { raw = """
+POST /v1/namespaces/diff-fixture/documents HTTP/1.1
+Host: {host}
+Authorization: Bearer $FYRR_TEST_WRITE_KEY
+Content-Type: application/json
+Content-Length: 1000000
+
+{"upserts"""", hold = 0.5 }
+snapshot = false
+
+[[step]]
+name = "small after the length"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "s1", text = "s1", vector = { "$vector" = 0 } }] }, timeout = 10 }
+snapshot = false
+
+[[step]]
+name = "a chunked body, gone"
+http = { raw = """
+POST /v1/namespaces/diff-fixture/documents HTTP/1.1
+Host: {host}
+Authorization: Bearer $FYRR_TEST_WRITE_KEY
+Content-Type: application/json
+Transfer-Encoding: chunked
+
+a
+{"upserts"
+""", hold = 0.5 }
+snapshot = false
+
+[[step]]
+name = "small after the chunks"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "s2", text = "s2", vector = { "$vector" = 0 } }] }, timeout = 10 }
+snapshot = false
+
+[[step]]
+name = "a small body that stalls"
+http = { async = "stall", raw = """
+POST /v1/namespaces/diff-fixture/documents HTTP/1.1
+Host: {host}
+Authorization: Bearer $FYRR_TEST_WRITE_KEY
+Content-Type: application/json
+Content-Length: 2048
+
+{"upserts"""", hold = 12 }
+sleep = 0.5
+snapshot = false
+
+[[step]]
+name = "small while one stalls"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "s3", text = "s3", vector = { "$vector" = 0 } }] }, timeout = 10 }
+sleep = 0.5
+snapshot = false
+
+[[step]]
+name = "the stalled client"
+collect = "stall"
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
