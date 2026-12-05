@@ -1672,12 +1672,13 @@ pub(super) fn writes_storage(request: &str) -> bool {
 /// the budget adds.
 const TICKS: usize = 20;
 /// Storage requests of one idle committer tick, other than reads of
-/// publication manifests: the head, the envelope listing and the dataset open
-/// (9 measured; 11 before the policy and the identity were kept by digest).
-/// None of them writes. A service
+/// publication manifests: the head, the envelope listing and one HEAD of the
+/// manifest of the version after the served one (3 measured; 9 while each tick
+/// opened the dataset and asked for its latest version, 11 before the policy
+/// and the identity were kept by digest). None of them writes. A service
 /// with sources also watches the head (one more read per tick, passed as
 /// `held`).
-const IDLE_TICK_BUDGET: usize = 9;
+const IDLE_TICK_BUDGET: usize = 3;
 /// Reads of publication manifests by one idle tick: none, the served manifest
 /// is kept once read (1 before). A walk of the history would read
 /// `PUBLICATIONS` or more.
@@ -1993,6 +1994,112 @@ async fn an_idle_writer_service_without_sources_reads_the_head_once_a_tick() {
         ticks,
     );
     assert_idle_window(requests, ticks, published, 0);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A service that publishes while it keeps the dataset of the version served
+/// before stays idle afterwards: its next ticks look at the new version, take
+/// no lease and write nothing. A dataset kept under the namespace alone would
+/// see the new version as one no head published.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn an_idle_writer_service_stays_idle_after_it_publishes_a_new_version() {
+    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "")
+        .replace("coalescing_timer='10m'", "coalescing_timer='1s'")
+        + "[writer.serve]\nmaintenance=false\n";
+    std::fs::write(&config, &text).unwrap();
+    embed(&root, &["blue shirt", "red hat"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let body = json!({"upserts": [{"id": "a", "text": "blue shirt"}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
+    drop(writer);
+    let seen = Seen::default();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
+    let mut writer = Writer::start(&service, &root, address).await;
+    let log = root.join("service.stderr");
+    // Idle ticks first: the service now keeps the served version's dataset.
+    let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
+    assert_idle_window(requests, ticks, published, 0);
+    let before = std::fs::read_to_string(&log)
+        .unwrap()
+        .matches("writer_service event=published")
+        .count();
+    let body = json!({"upserts": [{"id": "b", "text": "red hat"}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while std::fs::read_to_string(&log)
+        .unwrap()
+        .matches("writer_service event=published")
+        .count()
+        == before
+    {
+        assert!(std::time::Instant::now() < deadline, "never published");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
+    assert_idle_window(requests, ticks, published, 0);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// On S3, an idle tick asks the dataset one thing: whether the version after
+/// the served one exists, by one HEAD of its manifest. It lists no versions,
+/// and under an unchanged head opens no dataset again.
+#[tokio::test]
+#[ignore = "real executable and real S3; scripts/ci"]
+async fn an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3() {
+    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    let (config, root) = setup_on(Backend::S3);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("# fyrr-test-head-check = every", "")
+        .replace("coalescing_timer='10m'", "coalescing_timer='1s'")
+        + "[writer.serve]\nmaintenance=false\n";
+    std::fs::write(&config, &text).unwrap();
+    embed(&root, &["blue shirt"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let body = json!({"upserts": [{"id": "a", "text": "blue shirt"}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
+    drop(writer);
+    let seen = Seen::default();
+    let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
+    let mut writer = Writer::start(&service, &root, address).await;
+    let log = root.join("service.stderr");
+    let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
+    assert_eq!(published, 0, "an idle service committed");
+    // A listing's prefix is in its query, percent-encoded.
+    let dataset: Vec<String> = requests
+        .iter()
+        .filter(|r| r.contains("dataset.lance/") || r.contains("dataset.lance%2F"))
+        .cloned()
+        .collect();
+    let listings: Vec<&String> = dataset
+        .iter()
+        .filter(|r| r.starts_with("LIST") || r.contains("list-type=2"))
+        .collect();
+    assert!(
+        listings.is_empty(),
+        "an idle tick listed versions: {listings:?}"
+    );
+    within(
+        "idle writer on S3, dataset requests",
+        (0, dataset),
+        ticks,
+        0,
+    );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();

@@ -778,6 +778,7 @@ pub(crate) async fn idle(
     head: &ServingHead,
     policy: &PolicyArtifact,
     read: &mut crate::commit::Read,
+    pins: Option<&crate::commit::Pins>,
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     // No lease, and no envelope to write an object of.
@@ -799,10 +800,9 @@ pub(crate) async fn idle(
     {
         return Ok(false);
     }
-    Ok(match native::published(config, head).await? {
-        Some((_, latest)) => !native::interrupted(head, latest),
-        None => true,
-    })
+    Ok(!native::interrupted_after(config, head, pins)
+        .await?
+        .unwrap_or(false))
 }
 
 /// Whether `pending` changes nothing a commit would publish: it is only content

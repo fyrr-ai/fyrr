@@ -9825,3 +9825,85 @@ async fn incremental_waiting_envelopes_are_read_conditionally_on_real_s3() {
         );
     }
 }
+
+/// A purge whose process dies at any write, or whose answer to it is lost, then
+/// a lease another process takes, then a commit: a native version the purge
+/// wrote and no head published is found and the published version restored,
+/// as the commit's idle check sees it before any lease. No unpublished version
+/// is left. What each cut leads to is written to `FYRR_TEST_CUT_LOG`, when it
+/// is set, to compare builds.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_purge_cut_at_any_write_is_recovered_by_the_next_commit_on_storage() {
+    use members::{Cut, cut};
+    let log = std::env::var_os("FYRR_TEST_CUT_LOG");
+    for kind in [Cut::Before, Cut::After] {
+        for writes in 0.. {
+            let (worker, commit, root) = fixture();
+            publish_initial(&worker, &commit, &root);
+            let before = publication(&commit).await;
+            let (purge, hit) = cut(&commit, writes, kind, |config| {
+                host_command(config)
+                    .args(["writer", "source", "purge", "incremental", "--confirm"])
+                    .output()
+                    .unwrap()
+            });
+            if !hit {
+                assert!(
+                    purge.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&purge.stdout)
+                );
+                break;
+            }
+            let cut_head = publication(&commit).await;
+            // Another process takes the lease the dead one held, and gives it up.
+            let takeover = host_command(&commit)
+                .args(["writer", "namespace", "read-only", "false"])
+                .output()
+                .unwrap();
+            let committed = host_command(&commit)
+                .args(["writer", "commit"])
+                .output()
+                .unwrap();
+            assert!(
+                committed.status.success(),
+                "{kind:?} at {writes}: {}",
+                String::from_utf8_lossy(&committed.stderr)
+            );
+            let (head, manifest) = publication(&commit).await;
+            let loaded = fyrr_core::config::load(&commit).unwrap();
+            let latest = fyrr_reader::storage::pinned(&loaded.config, &head)
+                .await
+                .unwrap()
+                .latest_version_id()
+                .await
+                .unwrap();
+            let served = head.content.as_ref().unwrap().lance_version;
+            assert_eq!(
+                latest, served,
+                "{kind:?} at {writes}: a version left unpublished"
+            );
+            let outcome = json!({
+                "cut": format!("{kind:?}"),
+                "writes": writes,
+                "purge_succeeded": purge.status.success(),
+                "published_by_purge": cut_head.1.sequence != before.1.sequence,
+                "takeover_succeeded": takeover.status.success(),
+                "commit_published": manifest.sequence != cut_head.1.sequence,
+                "recovered": manifest.lineage.recovery_version.is_some(),
+                "served_version": served,
+                "rows": rows(&commit).await.num_rows(),
+            });
+            if let Some(log) = &log {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log)
+                    .unwrap();
+                writeln!(file, "{outcome}").unwrap();
+            }
+        }
+    }
+}

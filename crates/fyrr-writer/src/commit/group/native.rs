@@ -24,6 +24,28 @@ pub(super) async fn published(
     Ok(Some((pinned, latest)))
 }
 
+/// Whether a commit was interrupted after it wrote versions the head never
+/// published, asked of the version after the published one alone: one HEAD of
+/// its manifest, under the dataset's own naming scheme. A commit writes that
+/// version first; cleanup removes only versions before the oldest kept
+/// publication, and a restore publishes a new version, so the version after
+/// the published one exists exactly when any later version does. None before
+/// the first publication.
+pub(super) async fn interrupted_after(
+    config: &Config,
+    head: &ServingHead,
+    pins: Option<&crate::commit::Pins>,
+) -> Result<Option<bool>> {
+    if head.content.is_none() {
+        return Ok(None);
+    }
+    let dataset = match pins {
+        Some(pins) => pins.pinned(config, head).await?,
+        None => std::sync::Arc::new(fyrr_reader::storage::pinned(config, head).await?),
+    };
+    Ok(Some(dataset.has_successor_version().await?))
+}
+
 /// A commit was interrupted after it wrote versions the head never published.
 pub(super) fn interrupted(head: &ServingHead, latest: u64) -> bool {
     head.content
@@ -317,5 +339,63 @@ impl<'a> ContentWork<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use lance::Dataset;
+    use lance::dataset::{WriteMode, WriteParams};
+    use std::sync::Arc;
+
+    /// Under either manifest naming scheme, the version after an opened one
+    /// exists exactly when the latest version is later: what an interrupted
+    /// commit leaves.
+    #[tokio::test]
+    async fn the_next_version_shows_a_later_one_under_either_naming_scheme() {
+        for v2 in [false, true] {
+            let directory =
+                std::env::temp_dir().join(format!("fyrr-successor-{}-{v2}", std::process::id()));
+            let uri = directory.join("rows.lance");
+            let uri = uri.to_str().unwrap();
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+            let write = async |id: &str, mode| {
+                let rows = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(StringArray::from(vec![id]))],
+                )
+                .unwrap();
+                let params = WriteParams {
+                    mode,
+                    enable_v2_manifest_paths: v2,
+                    ..Default::default()
+                };
+                Dataset::write(
+                    RecordBatchIterator::new([Ok(rows)], schema.clone()),
+                    uri,
+                    Some(params),
+                )
+                .await
+                .unwrap()
+            };
+            let first = write("a", WriteMode::Create).await;
+            assert!(!first.has_successor_version().await.unwrap(), "v2={v2}");
+            assert_eq!(first.latest_version_id().await.unwrap(), 1);
+            write("b", WriteMode::Append).await;
+            write("c", WriteMode::Append).await;
+            let published = Dataset::open(uri)
+                .await
+                .unwrap()
+                .checkout_version(1)
+                .await
+                .unwrap();
+            assert!(published.has_successor_version().await.unwrap(), "v2={v2}");
+            assert_eq!(published.latest_version_id().await.unwrap(), 3);
+            let latest = Dataset::open(uri).await.unwrap();
+            assert!(!latest.has_successor_version().await.unwrap(), "v2={v2}");
+            let _ = std::fs::remove_dir_all(&directory);
+        }
     }
 }

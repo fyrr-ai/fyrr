@@ -289,7 +289,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 let result = if let Some(id) = receipt {
                     crate::commit::receipt(config, id).await
                 } else {
-                    crate::commit::commit_until_stopped(config, *stage_timings, None)
+                    crate::commit::commit_until_stopped(config, *stage_timings, None, None)
                         .await
                         .map(|(receipt, _)| receipt)
                 };
