@@ -1,0 +1,51 @@
+# The preparation of a content batch (#741): each change judged once, the
+# readers, section tokens and base metadata of a document built once for all
+# its rows, and the row copies dropped before the fragment is written. The
+# batch has documents whose sections share the document's readers and
+# containers, state their own or all state their own; one whose rights are
+# silent; one quarantined as oversized and one as invalid; a delete; and more
+# rows than one page holds, so it is split. What is staged, quarantined and
+# published, and the requests that do it, must be main's.
+
+[fixture]
+documents = 2
+# Eight rows to a page (and eight documents to a batch): the batch's ten
+# rows take two pages, and a document of nine rows is quarantined as oversized.
+config = { all = "# fyrr-test-group-rows = 8\n" }
+
+[[step]]
+name = "content and rights"
+input = { epoch = 1, content = [[
+    { id = "shared", revision = "r1", permission_revision = "p1", readers = ["grp:group", "usr:u", "usr:other"], containers = ["space-1", "space-2"], texts = ["shared readers, one", "shared readers, two", "shared readers, three"] },
+    { id = "mixed", revision = "r1", permission_revision = "p1", readers = ["grp:group", "usr:other"], containers = ["space-1"], texts = ["mixed, the document's readers", "mixed, its own", "mixed, the document's again"], section_readers = [false, ["usr:other"], false] },
+    { id = "own", revision = "r1", permission_revision = "p1", readers = ["grp:group"], texts = ["own, first", "own, second"], section_readers = [["grp:group"], ["usr:u", "grp:group"]] },
+    { id = "silent", revision = "r1", readers = [], texts = ["no statement of rights"] },
+    { id = "oversized", revision = "r1", permission_revision = "p1", readers = ["grp:group"], texts = ["o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9"], section_readers = [false, false, false, false, false, false, false, false, false] },
+    { id = "invalid", revision = "r1", permission_revision = "p1", readers = ["grp:group"], texts = ["a vector of two dimensions"], vectors = [[0.5, 0.25]] },
+    { id = "gone", revision = "r0", delete = true },
+    { id = "plain", revision = "r1", texts = ["plain document"] },
+  ]], permissions = [[
+    { id = "silent", revision = "p1", readers = ["grp:group"] },
+  ]], container_grants = [], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot_parts = ["objects", "status"]
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "changed rights and a delete"
+input = { epoch = 2, content = [[
+    { id = "shared", revision = "r2", permission_revision = "p2", readers = ["grp:group"], containers = ["space-2"], texts = ["shared readers, changed"] },
+    { id = "mixed", revision = "r2", permission_revision = "p2", readers = ["grp:group", "usr:u"], texts = ["mixed, changed", "mixed, own again"], section_readers = [false, ["usr:u"]] },
+    { id = "plain", delete = true, revision = "r1" },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot_parts = ["objects", "status"]
+
+[[step]]
+name = "commit the changes"
+host = "commit"
+run = ["writer", "commit"]

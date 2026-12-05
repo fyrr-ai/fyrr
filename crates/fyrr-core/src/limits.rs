@@ -259,6 +259,14 @@ pub fn json_len<T: serde::Serialize + ?Sized>(value: &T, form: Json) -> usize {
     written(value, form, Sink { hash: None, len: 0 }).len
 }
 
+/// The length of `value` as compact JSON, counted as it is written, with no
+/// copy of the JSON; the error of a value that does not serialize.
+pub fn try_json_len<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<usize> {
+    let mut sink = Sink { hash: None, len: 0 };
+    serde_json::to_writer(&mut sink, value)?;
+    Ok(sink.len)
+}
+
 /// Counts what is written to it and hashes it if asked; keeps none of it.
 struct Sink {
     hash: Option<sha2::Sha256>,
