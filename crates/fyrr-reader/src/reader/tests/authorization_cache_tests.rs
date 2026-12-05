@@ -334,7 +334,8 @@ async fn maps_come_with_the_first_dense_search(
     // The walk and the mask build are on `/metrics`.
     let text = crate::metrics::render();
     for series in [
-        r#"fyrr_reader_partition_walk_seconds_count{phase="partitions"}"#,
+        r#"fyrr_reader_partition_walk_seconds_count{phase="table"}"#,
+        r#"fyrr_reader_partition_walk_seconds_count{phase="count"}"#,
         r#"fyrr_reader_partition_walk_seconds_count{phase="roots"}"#,
         "fyrr_reader_partition_walk_partitions_total ",
         "fyrr_reader_partition_walk_rows_total ",
