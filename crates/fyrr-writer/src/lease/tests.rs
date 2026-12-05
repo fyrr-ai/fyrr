@@ -727,3 +727,79 @@ async fn a_cursor_lease_whose_namespace_release_fails_is_given_back_on_local_sto
     other.release().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A renewal that storage refuses ends the lease where it failed, not a TTL after
+/// the last write: another process changed the stored cursor, so its holder can
+/// neither read nor write it from then on. The namespace lease ends there too.
+#[tokio::test(start_paused = true)]
+async fn a_refused_renewal_ends_the_lease_at_once_on_local_storage() {
+    use crate::sync_lease::CursorLease;
+    use fyrr_core::connector::SyncKind;
+    let (config, root) = local_config("refused-renewal");
+    put_head(&config).await;
+    let moment = Duration::from_millis(1);
+    let ttl = fyrr_reader::storage::lease_ttl();
+    let cursor = CursorLease::acquire(&config, "refused", SyncKind::Members)
+        .await
+        .unwrap();
+    let state = cursor.state().await.unwrap();
+    let begun = tokio::time::Instant::now();
+    let renewal = cursor.keepalive();
+    rewrite(&config, "cursors/refused-members.json", |cursor| {
+        cursor["cursor"] = serde_json::json!("changed by another process");
+    })
+    .await;
+    tokio::time::sleep_until(begun + ttl / 3 + moment).await;
+    renewal.stop().await.unwrap();
+    // Two thirds of the TTL are left of the expiry the acquisition wrote.
+    assert_eq!(cursor.state().await.err(), Some(WriterError::SyncLeaseLost));
+    assert_eq!(
+        cursor.write(state).await.err(),
+        Some(WriterError::SyncLeaseLost)
+    );
+
+    let namespace = LeaseGuard::acquire(&config).await.unwrap();
+    let begun = tokio::time::Instant::now();
+    let renewal = namespace.keepalive();
+    rewrite(&config, "head.json", |head| {
+        head["rejected_envelope_ids"] = serde_json::json!([]);
+    })
+    .await;
+    tokio::time::sleep_until(begun + namespace.ttl / 3 + moment).await;
+    renewal.stop().await.unwrap();
+    assert_eq!(namespace.head().await.err(), Some(WriterError::LeaseLost));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A holder whose lease another process took over, while its own clock still
+/// counts it as held, finds out from storage: it is not held there, and its
+/// release is refused and leaves the new holder's lease as it was.
+#[tokio::test(start_paused = true)]
+async fn a_lease_taken_over_is_not_held_in_storage_nor_released_on_local_storage() {
+    let (config, root) = local_config("taken-over");
+    put_head(&config).await;
+    let first = LeaseGuard::acquire(&config).await.unwrap();
+    lapse(&config, "head.json").await;
+    let second = LeaseGuard::acquire(&config).await.unwrap();
+    assert_eq!(second.holder().epoch, first.holder().epoch + 1);
+    assert!(first.head().await.is_ok());
+    assert_eq!(
+        first.held_in_storage().await.err(),
+        Some(WriterError::LeaseLost)
+    );
+    assert_eq!(first.release().await.err(), Some(WriterError::LeaseLost));
+    let (store, namespace) = namespace_store(&config).unwrap();
+    let stored: ServingHead =
+        fyrr_reader::storage::read_contract(store.as_ref(), &namespace.join("head.json"))
+            .await
+            .unwrap();
+    let lease = stored.lease.unwrap();
+    assert_eq!(
+        (&lease.holder, lease.epoch),
+        (&second.holder().holder, second.holder().epoch)
+    );
+    assert!(lease.expires_at > fyrr_core::clock::now(), "given back");
+    assert!(second.held_in_storage().await.is_ok());
+    second.release().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
