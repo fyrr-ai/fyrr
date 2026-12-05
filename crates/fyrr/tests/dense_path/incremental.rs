@@ -9826,6 +9826,63 @@ async fn incremental_waiting_envelopes_are_read_conditionally_on_real_s3() {
     }
 }
 
+/// A commit lists the envelope log more than once (the idle check, then the
+/// drain under the lease) and reads each waiting envelope once: a listing that
+/// shows an envelope with the e-tag of the GET that read it is not read again.
+/// On S3 the listing's e-tag and the GET's are the same MD5; were they not,
+/// each envelope would be read once a listing.
+#[tokio::test]
+#[ignore = "real CLI and real S3; scripts/ci"]
+async fn incremental_a_commit_reads_each_waiting_envelope_once_on_real_s3() {
+    let (worker, commit, root) = fixture_on(Backend::S3);
+    for epoch in 1..=3u64 {
+        input(
+            &root,
+            json!({"epoch":epoch,"content":[[doc(&format!("d{epoch}"),"r1",&format!("fixture document {epoch}"))]]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+    }
+    let waiting: BTreeSet<String> = envelopes(&worker)
+        .await
+        .into_iter()
+        .filter(|(_, e)| e.kind == SyncKind::Content && e.source_id == "incremental")
+        .map(|(path, _)| {
+            fyrr_core::limits::digest(path.as_ref().as_bytes())
+                .trim_start_matches("sha256:")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(waiting.len(), 3);
+    let log = root.join("s3-commit-reads.jsonl");
+    let output = super::coordination::host_command(&commit)
+        .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)
+        .args(["writer", "commit"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    let records: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let (_, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let prefix = fyrr_core::limits::digest(namespace.join("envelopes").as_ref().as_bytes())
+        .trim_start_matches("sha256:")
+        .to_owned();
+    let lists = records
+        .iter()
+        .filter(|r| r["method"] == "LIST" && r["key_sha256"] == prefix)
+        .count();
+    assert!(lists >= 2, "listings of the envelope log: {lists}");
+    let reads: Vec<&Value> = records
+        .iter()
+        .filter(|r| waiting.contains(r["key_sha256"].as_str().unwrap()))
+        .collect();
+    assert!(reads.iter().all(|r| r["method"] == "GET"), "{reads:?}");
+    assert_eq!(reads.len(), waiting.len(), "{lists} listings: {reads:?}");
+}
+
 /// On S3, an envelope that changes between the listing that shows it and the
 /// read of it, then goes back to its first bytes, is seen as it is when its
 /// revisions are asked for, as without the index: the kept body is the one its

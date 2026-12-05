@@ -1050,3 +1050,208 @@ fn held_artifacts_are_bounded() {
     let bytes: u64 = held.iter().map(|(_, size, _)| size).sum();
     assert!(bytes <= ARTIFACT_BYTES_MAX, "{bytes}");
 }
+
+/// A store whose e-tag is a digest of the bytes, as S3's MD5 e-tag of a plain
+/// upload is: the same bytes written again have the same e-tag. It answers
+/// `If-None-Match` unless `ignores`, and records the condition of every GET.
+#[derive(Debug, Default)]
+struct ContentTagged {
+    inner: object_store::memory::InMemory,
+    ignores: bool,
+    /// Each GET: whether it was a HEAD, and its `If-None-Match`.
+    gets: std::sync::Mutex<Vec<(bool, Option<String>)>>,
+}
+impl std::fmt::Display for ContentTagged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("content-tagged")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for ContentTagged {
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        use futures::StreamExt;
+        (self.gets.lock().unwrap()).push((options.head, options.if_none_match.clone()));
+        let result = self.inner.get(location).await?;
+        let mut meta = result.meta.clone();
+        let bytes = result.bytes().await?;
+        meta.e_tag = Some(format!("\"{}\"", digest(&bytes)));
+        if !self.ignores {
+            options.check_preconditions(&meta)?;
+        }
+        Ok(object_store::GetResult {
+            range: 0..bytes.len() as u64,
+            payload: object_store::GetResultPayload::Stream(
+                futures::stream::once(async move { Ok(bytes) }).boxed(),
+            ),
+            meta,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        })
+    }
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A held body is read again in one GET, never a HEAD, conditional on the
+/// e-tag of the response that carried it: storage's answer, not a listing's,
+/// decides whether the held body is still what is stored.
+#[tokio::test]
+async fn a_held_object_is_read_again_in_one_get_keyed_by_the_e_tag_of_its_read() {
+    use fyrr_core::publication::ServingHead;
+    let base: ServingHead = parse_contract(
+        &std::fs::read(crate::repo().join("fixtures/contracts/serving-head/head.json")).unwrap(),
+    )
+    .unwrap();
+    let version = |n: u64| {
+        let mut head = base.clone();
+        head.identity.generation = n;
+        head
+    };
+    let path = Path::from("held/head.json");
+    let write = async |store: &ContentTagged, n: u64| {
+        store
+            .put(&path, fyrr_core::write_contract(&version(n)).into())
+            .await
+            .unwrap();
+    };
+    let generation = |held: &Held<ServingHead>| held.value.identity.generation;
+    for ignores in [false, true] {
+        let store = ContentTagged {
+            ignores,
+            ..Default::default()
+        };
+        write(&store, 1).await;
+        let mut held = Held::<ServingHead>::read(&store, &path).await.unwrap();
+        let first = held.e_tag.clone();
+        assert!(first.is_some());
+        assert_eq!(generation(&held), 1);
+        // Unchanged: storage answers 304 and the held body stays, or a store that
+        // ignores the condition answers with the same object.
+        held.again(&store, &path).await.unwrap();
+        assert_eq!((generation(&held), &held.e_tag), (1, &first));
+        // Replaced: the new body and its e-tag.
+        write(&store, 2).await;
+        held.again(&store, &path).await.unwrap();
+        assert_eq!(generation(&held), 2);
+        assert_ne!(held.e_tag, first);
+        // Replaced, then back to the bytes read: the same e-tag, and the same body.
+        let second = held.e_tag.clone();
+        write(&store, 3).await;
+        write(&store, 2).await;
+        held.again(&store, &path).await.unwrap();
+        assert_eq!((generation(&held), &held.e_tag), (2, &second));
+        // Deleted and created again under the same key with other bytes.
+        store.delete(&path).await.unwrap();
+        write(&store, 4).await;
+        held.again(&store, &path).await.unwrap();
+        assert_eq!(generation(&held), 4);
+        // Deleted: it fails as a plain GET does.
+        store.delete(&path).await.unwrap();
+        assert_eq!(
+            held.again(&store, &path).await,
+            Err(StorageError::StorageUnavailable)
+        );
+        assert_eq!(generation(&held), 4, "a failed read keeps what was held");
+        // Without an e-tag, a plain GET.
+        write(&store, 5).await;
+        let mut untagged = Held {
+            value: version(1),
+            e_tag: None,
+        };
+        untagged.again(&store, &path).await.unwrap();
+        assert_eq!(generation(&untagged), 5);
+        assert!(untagged.e_tag.is_some());
+        // One request a read, never a HEAD; each conditional on the e-tag of the
+        // read before it, the first and the untagged one on none.
+        let gets = store.gets.lock().unwrap().clone();
+        let tag = |n: u64| {
+            Some(format!(
+                "\"{}\"",
+                digest(&fyrr_core::write_contract(&version(n)))
+            ))
+        };
+        assert_eq!(
+            gets,
+            [
+                (false, None),
+                (false, tag(1)),
+                (false, tag(1)),
+                (false, tag(2)),
+                (false, tag(2)),
+                (false, tag(4)),
+                (false, None),
+            ],
+            "ignores: {ignores}"
+        );
+    }
+}
+
+/// A listing shows the object a body was read from only by the e-tag of that
+/// read: not by its time, size or version, and never without an e-tag.
+#[test]
+fn a_listing_shows_the_read_object_only_by_its_e_tag() {
+    let listed = |e_tag: Option<&str>| object_store::ObjectMeta {
+        location: Path::from("held/head.json"),
+        last_modified: chrono::DateTime::UNIX_EPOCH,
+        size: 1,
+        e_tag: e_tag.map(Into::into),
+        version: Some("v".into()),
+    };
+    let held = |e_tag: Option<&str>| Held {
+        value: (),
+        e_tag: e_tag.map(Into::into),
+    };
+    assert!(held(Some("a")).listed_as(&listed(Some("a"))));
+    let mut later = listed(Some("a"));
+    later.last_modified = chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::seconds(1);
+    later.size = 2;
+    later.version = None;
+    assert!(held(Some("a")).listed_as(&later));
+    assert!(!held(Some("a")).listed_as(&listed(Some("b"))));
+    assert!(!held(Some("a")).listed_as(&listed(None)));
+    assert!(!held(None).listed_as(&listed(None)));
+    assert!(!held(None).listed_as(&listed(Some("a"))));
+}

@@ -171,8 +171,8 @@ pub(super) fn stamp(object: &object_store::ObjectMeta) -> Result<String> {
 }
 
 /// An envelope body kept in the command's index: the stamp of the listing that
-/// showed it, the e-tag of the GET that read it, and the body.
-pub(super) type Kept = (String, Option<String>, PreparedEnvelope);
+/// showed it, and the body with the e-tag of the GET that read it.
+pub(super) type Kept = (String, fyrr_reader::storage::Held<PreparedEnvelope>);
 
 pub(super) struct Pending {
     /// Whether an envelope of the source, of any kind but members, which change
@@ -245,18 +245,19 @@ impl Preparation<'_> {
             }
             let cached: Option<Kept> =
                 index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
-            let envelope = if let Some((old, _, envelope)) = cached {
+            let envelope = if let Some((old, held)) = cached {
                 if old != stamp {
                     return Err(WriterError::RestoreHistoryIdentityChanged);
                 }
-                envelope
+                held.value
             } else {
                 // One that does not parse is attributed by the chain that names
                 // it: the worker of that source fails when it walks it.
-                let (envelope, read): (PreparedEnvelope, _) = match self.rt.block_on(
-                    fyrr_reader::storage::read_contract_tagged(store.as_ref(), &path),
-                ) {
-                    Ok(read) => read,
+                let held: fyrr_reader::storage::Held<PreparedEnvelope> = match self
+                    .rt
+                    .block_on(fyrr_reader::storage::Held::read(store.as_ref(), &path))
+                {
+                    Ok(held) => held,
                     Err(fyrr_reader::storage::StorageError::PublicationInvalid) => continue,
                     Err(error) => return Err(error.into()),
                 };
@@ -264,10 +265,10 @@ impl Preparation<'_> {
                     index.put(
                         crate::scratch::index::Evidence::Preparation,
                         path.as_ref(),
-                        &(stamp, read, &envelope),
+                        &(stamp, &held),
                     )?;
                 }
-                envelope
+                held.value
             };
             if envelope.namespace != self.config.namespace.name {
                 return Err(WriterError::EnvelopeNamespaceInvalid);
@@ -320,7 +321,7 @@ impl Preparation<'_> {
                 let cached: Option<Kept> =
                     index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
                 let envelope = match cached {
-                    Some((.., envelope)) => envelope,
+                    Some((_, held)) => held.value,
                     None => match self.rt.block_on(crate::commit::stored_link(
                         store.as_ref(),
                         &root,

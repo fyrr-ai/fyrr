@@ -85,15 +85,11 @@ impl PendingRevisions {
         } else {
             None
         };
-        let Some((tag, envelope)) = kept.and_then(|(_, read, envelope)| Some((read?, envelope)))
-        else {
+        let Some((_, mut held)) = kept else {
             return Ok(fyrr_reader::storage::read_contract(self.store.as_ref(), path).await?);
         };
-        Ok(
-            fyrr_reader::storage::read_contract_if_changed(self.store.as_ref(), path, &tag)
-                .await?
-                .unwrap_or(envelope),
-        )
+        held.again(self.store.as_ref(), path).await?;
+        Ok(held.value)
     }
 
     async fn summary(&self) -> Result<&Index> {
@@ -543,12 +539,12 @@ mod tests {
                     .unwrap();
                 let meta = store.head(path).await.unwrap();
                 let listed = super::super::state::stamp(&meta).unwrap();
+                let held = fyrr_reader::storage::Held {
+                    value: envelope,
+                    e_tag: meta.e_tag,
+                };
                 bodies
-                    .put(
-                        Evidence::Preparation,
-                        path.as_ref(),
-                        &(listed, meta.e_tag, envelope),
-                    )
+                    .put(Evidence::Preparation, path.as_ref(), &(listed, held))
                     .unwrap();
             }
             let pending = PendingRevisions::new(
