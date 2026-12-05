@@ -9,7 +9,7 @@ scripts/diff-vs-main                        # every scenario, origin/main vs the
 scripts/diff-vs-main kept-envelope-read     # one scenario
 scripts/diff-vs-main --head some-branch     # a revision instead of the working tree
 scripts/diff-vs-main --reproduce            # each scenario with an [origin] on the older PR head it came from
-eval "$(scripts/s3-fixture env)" && scripts/diff-vs-main --storage s3   # RustFS, scenarios without events
+scripts/s3-fixture start && scripts/diff-vs-main --storage s3          # on the RustFS fixture
 ```
 
 It exits 1 on a difference that the scenario does not declare in `expect`, and on
@@ -59,13 +59,17 @@ base = "292c345f"             # main of that time
 head = "e9a1072e"             # the PR head the review probed
 finds = [{ match = 'regex over a difference line', why = "..." }]
 
+storage = ["local"]           # where it runs (default: local and s3)
+
 [fixture]
 documents = 8                 # sources/N.txt of `allowed` and `denied`
 namespace = "diff-fixture"
 publish = true                # commit the local files first
+sources = false               # no sources and no setup steps: a write API namespace
 incremental = "row_error = 100\n"      # more keys of the `incremental` source
 config = { all = "# fyrr-test-envelope-bytes = 16\n", commit = "" }  # prepended per host
-append = "\n[reader.http]\nlisten = '127.0.0.1:{port}'\n"           # appended to every host
+append = "\n[reader.http]\nlisten = '127.0.0.1:{port2}'\n"          # appended to every host;
+                              # {port} = {port1}, {port2}, {port3}: free local ports
 env = { FYRR_TEST_KEY = "..." }        # more environment for every process
 
 [[expect]]                    # a difference this scenario allows
@@ -110,10 +114,35 @@ counts only after the gate. `do` is one action or a list of them:
 | `run` | `steps` run to the end, such as another process taking the lease |
 
 A lease takeover is `replace` with `set` on the lease's `expires_at`, then `run`.
-Storage changes are made the way fyrr's local store makes them (a staged file with
-a new version tag, renamed under the object's lock), so events need local
-storage. An HTTP scenario starts a process with `background = "name"` (`run`,
-`ready = "/readyz"`), sends `http = { method, path, body, headers }` steps to it
-(`$VAR` in headers expands; `server = "name"` picks one of several, `settle =
-seconds` counts storage requests that long after the answer), and ends it with
-`stop = "name"`.
+On local storage the changes are made the way fyrr's local store makes them (a
+staged file with a new version tag, renamed under the object's lock) and requests
+are seen through its test observer. On S3 each process gets its own proxy in
+front of the RustFS fixture: it sees every request's method and object, fires the
+events, and the changes are signed requests to RustFS.
+
+## HTTP steps
+
+A process that keeps running starts with `background = "name"`, `run`, `port` (1,
+2 or 3: which `{portN}` it listens on) and `ready` (a path that answers 200, or
+`{ method, path, status }`), and ends with `stop = "name"`, which records its
+exit, messages and the requests of its whole life.
+
+```toml
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents",
+         headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" },
+         body = { upserts = [{ id = "a", text = "a", vector = { "$vector" = 0 } }] },
+         server = "writer",   # which background process (default: the only one)
+         settle = 0.3,        # seconds of storage requests to count after the answer
+         timeout = 10,        # no answer by then is recorded as "timed out"
+         retry = 50,          # a 503 (`busy`) is sent again up to 50 times
+         metrics = { port = 3, prefixes = ["fyrr_reader_filter_mask_"] } }
+http = { async = "A", ... }   # sent now; a later step `collect = "A"` records the answer
+http = { raw = "POST ... HTTP/1.1\nContent-Length: 2048\n\n{", hold = 0.5 }  # sent, then dropped
+parallel = [{ ... }, { ... }]  # sent at once; answers in order
+```
+
+`$VAR` expands from the scenario's environment; `{ "$vector" = n }` (or
+`[n, dimensions]`) is the vector the Rust tests' `vector(n, 1024)` makes; `{host}`
+in a raw request is the server's address. A step with `embeddings = "hold"` holds
+every embedding call until a step with `embeddings = "release"`; `wait_held = N`
+waits for N held calls and `sleep = seconds` waits, both before the step's action.

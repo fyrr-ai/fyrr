@@ -29,8 +29,8 @@ exits 1 when one is not declared in the scenario's `expect`.
 (the older PR head its review probe ran on, and that head's main) and exits 1
 unless every difference listed in `origin.finds` shows up.
 
-Events need the local store's observer, so `--storage s3` (the RustFS fixture of
-`scripts/s3-fixture`) runs only scenarios without events and storage steps.
+`--storage s3` runs on the RustFS fixture of `scripts/s3-fixture`, with a proxy per
+process in place of the local store's observer.
 """
 
 import argparse
@@ -150,6 +150,9 @@ def messages_of(stderr):
         if line.startswith("telemetry ") and not line.startswith(
             ("telemetry chain", "telemetry head_write")
         ):
+            continue
+        if line == "writer_service event=committer_busy":
+            # Whether a tick found the committer busy depends on timing.
             continue
         kept.append(re.sub(r"\d+(\.\d+)?(ms|s|µs)\b", "{d}", text(line)))
     return sorted(kept)
@@ -1056,17 +1059,23 @@ fixture = "{self.root / "input.json"}"
                 connection.sendall(raw.replace("\n", "\r\n").encode())
                 time.sleep(request.get("hold", 0.5))
             return None, "dropped"
-        try:
-            status, body = self.fetch(
-                port,
-                request.get("method", "GET"),
-                request["path"],
-                self.expanded(request.get("body")),
-                self.expanded(request.get("headers", {})),
-                timeout,
-            )
-        except TimeoutError:
-            return None, "timed out"
+        # `retry = N`: a `503`, such as `busy` while another write holds the
+        # namespace, is sent again up to N times, as a client would.
+        for attempt in range(request.get("retry", 0) + 1):
+            try:
+                status, body = self.fetch(
+                    port,
+                    request.get("method", "GET"),
+                    request["path"],
+                    self.expanded(request.get("body")),
+                    self.expanded(request.get("headers", {})),
+                    timeout,
+                )
+            except TimeoutError:
+                return None, "timed out"
+            if status != 503 or attempt == request.get("retry", 0):
+                break
+            time.sleep(0.2)
         try:
             return status, normalized(json.loads(body))
         except ValueError:
@@ -1645,6 +1654,14 @@ def main():
         for line in exports.stdout.splitlines():
             name, _, value = line.removeprefix("export ").partition("=")
             os.environ[name] = value
+    skipped = [
+        sc["name"]
+        for sc in scenarios
+        if arguments.storage not in sc.get("storage", [arguments.storage])
+    ]
+    if skipped:
+        log(f"not on {arguments.storage} storage: {', '.join(skipped)}")
+    scenarios = [sc for sc in scenarios if sc["name"] not in skipped]
     if arguments.reproduce:
         plain = [sc["name"] for sc in scenarios if "origin" not in sc]
         if plain:

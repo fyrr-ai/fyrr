@@ -3,6 +3,9 @@
 # small length while a small write is sent. On main the small write waits for
 # the stalled body; #840 answered it at once.
 
+# Whether the small write waits out the stalled one depends on timing on S3.
+storage = ["local"]
+
 [fixture]
 sources = false
 env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
