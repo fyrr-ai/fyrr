@@ -185,7 +185,10 @@ so a rights change at the source during that run may still leave old grants
 in its publication. Revocation takes effect after the next successful sync
 of that source that reads the changed rights and a commit publishes them;
 Keycloak membership changes similarly need a successful directory pull and
-commit. Sync intervals alone provide no end-to-end wall-clock bound.
+commit. A pull reads the memberships of up to 16 users at once, so a change
+that lands during a pull may reach a user only at the next pull: that user's
+reads can run up to 15 users ahead of user order. Sync intervals alone provide
+no end-to-end wall-clock bound.
 
 ## Canonical directory
 
