@@ -12,7 +12,8 @@ pub(crate) struct CommandCache {
 struct Snapshot {
     identity: ServingHead,
     published: Arc<crate::commit::Taken>,
-    index: crate::scratch::index::Index,
+    /// The envelopes this command read, by path and listing stamp.
+    index: Arc<crate::scratch::index::Index>,
 }
 
 /// The head without what does not change what is served: the lease and
@@ -41,7 +42,7 @@ impl CommandCache {
         }
         self.snapshot = None;
         let published = rt.block_on(crate::commit::taken(config, head))?;
-        let index = crate::scratch::index::Index::command(config)?;
+        let index = Arc::new(crate::scratch::index::Index::command(config)?);
         self.snapshot = Some(Snapshot {
             identity,
             published,
@@ -157,8 +158,26 @@ fn content_bytes_of(payload: &fyrr_core::envelope::ContentPayload) -> u64 {
         .sum()
 }
 
+/// What identifies a stored object as listed: a body kept under this stamp is
+/// the object's as long as storage shows the same stamp.
+pub(super) fn stamp(object: &object_store::ObjectMeta) -> Result<String> {
+    serde_json::to_string(&(
+        object.e_tag.as_ref(),
+        object.version.as_ref(),
+        object.size,
+        object.last_modified,
+    ))
+    .map_err(|_| WriterError::PublicationInvalid)
+}
+
+/// The e-tag in a listing's `stamp`, if storage gave one.
+pub(super) fn listed_e_tag(stamp: &str) -> Option<String> {
+    let (e_tag, ..): (Option<String>, Option<String>, u64, serde_json::Value) =
+        serde_json::from_str(stamp).ok()?;
+    e_tag
+}
+
 pub(super) struct Pending {
-    pub(super) paths: Vec<Path>,
     /// Whether an envelope of the source, of any kind but members, which change
     /// no row, is in the log and no publication applied or rejected it. A
     /// members read or a listing reads no log to tell.
@@ -167,6 +186,11 @@ pub(super) struct Pending {
     /// Whether no publication took the newest envelope the cursor confirmed.
     pub(super) confirmed_waits: bool,
     pub(super) store: Arc<dyn ObjectStore>,
+    /// The command's index of envelope bodies, by path and listing stamp.
+    pub(super) bodies: Arc<crate::scratch::index::Index>,
+    /// The content envelopes this scan listed and read, or found in the index
+    /// with the stamp of this listing: only their bodies are taken from it.
+    pub(super) listed: Arc<std::collections::BTreeSet<String>>,
     content_count: u64,
     content_bytes: u64,
     rewind: Option<(String, u32)>,
@@ -174,7 +198,6 @@ pub(super) struct Pending {
 
 impl Preparation<'_> {
     pub(super) fn scan(&self, cache: &mut CommandCache, head: &ServingHead) -> Result<Pending> {
-        let mut paths = Vec::new();
         let mut content_paths = Vec::new();
         let mut source_pending = false;
         cache.refresh(self.config, self.rt, head)?;
@@ -212,7 +235,9 @@ impl Preparation<'_> {
         // The content of this source, decided once the chain its cursor
         // confirmed is known: (path, ID, previous, bytes).
         let mut own_content = Vec::new();
+        let mut listed = std::collections::BTreeSet::new();
         for object in objects {
+            let stamp = stamp(&object)?;
             let path = object.location;
             // What is taken is none of what waits, and an ID states its source.
             if crate::commit::envelope_id_of(&path).is_some_and(|id| {
@@ -221,13 +246,6 @@ impl Preparation<'_> {
             }) {
                 continue;
             }
-            let stamp = serde_json::to_string(&(
-                object.e_tag.as_ref(),
-                object.version.as_ref(),
-                object.size,
-                object.last_modified,
-            ))
-            .map_err(|_| WriterError::PublicationInvalid)?;
             let cached: Option<(String, PreparedEnvelope)> =
                 index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
             let envelope = if let Some((old, envelope)) = cached {
@@ -263,6 +281,7 @@ impl Preparation<'_> {
             }
             if let EnvelopePayload::Content(payload) = &envelope.payload {
                 let bytes = content_bytes_of(payload);
+                listed.insert(path.as_ref().to_owned());
                 own_content.push((path, envelope.envelope_id, envelope.previous, bytes));
             } else if envelope.kind != SyncKind::Members {
                 source_pending = true;
@@ -335,19 +354,17 @@ impl Preparation<'_> {
                 source_pending = true;
                 content_count += 1;
                 content_bytes += bytes;
-                content_paths.push(path.clone());
-                if self.kind == SyncKind::Content {
-                    paths.push(path);
-                }
+                content_paths.push(path);
             }
         }
         Ok(Pending {
-            paths,
             source_pending,
             content_paths,
             confirmed_waits: (cursor.last.as_ref())
                 .is_some_and(|last| !published.contains(&last.id)),
             store,
+            bodies: index.clone(),
+            listed: Arc::new(listed),
             content_count,
             content_bytes,
             rewind: rewind(published, &self.source.id, self.kind, &cursor),

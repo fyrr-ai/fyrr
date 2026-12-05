@@ -44,6 +44,7 @@ class Incremental(Connector):
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         data = self.data()
+        self.gate(data, "content")
         if "record_revisions" in data:
             self.record_revisions(data)
         if data.get("capture_cursors"):
@@ -127,6 +128,28 @@ class Incremental(Connector):
                 f"{data['epoch']}-{index}" if "content_log" not in data else str(start + index + 1)
             )
             yield ContentBatch(changes=document_changes(changes), cursor=end)
+
+    def gate(self, data: dict, kind: str) -> None:
+        """When the test gates `kind`: the read waits for the test, then asks
+        for the revisions."""
+        root = Path(self.context.scope.fixture).parent
+        if data.get("gate_between") == kind:
+            # Revisions looked up, then the test, then the next ones.
+            seen: dict = {"lookup": self.context.lookup_revisions(data["gate_revisions"])}
+            (root / "gate-ready").touch()
+            while not (root / "gate-go").exists():
+                time.sleep(0.05)
+            seen["next"] = []
+            while page := self.context.next_revisions():
+                seen["next"].extend(page)
+            (root / "revisions-seen.json").write_text(json.dumps(seen))
+            return
+        if data.get("gate") != kind:
+            return
+        (root / "gate-ready").touch()
+        while not (root / "gate-go").exists():
+            time.sleep(0.05)
+        self.record_revisions({"record_revisions": data["gate_revisions"]})
 
     def record_revisions(self, data: dict) -> None:
         """Asks the worker for the stored revisions, both ways a provider can,
@@ -214,6 +237,7 @@ class Incremental(Connector):
 
     def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:
         data = self.data()
+        self.gate(data, "members")
         self.catch_revision_failure(data)
         if data.get("contract_minor_ahead"):
             # A connector SDK of the next minor: its batches carry that version.
@@ -258,6 +282,7 @@ class ContentOnly(Connector):
 
     Scope = FixtureScope
     data = Incremental.data
+    gate = Incremental.gate
     content = Incremental.content
 
 

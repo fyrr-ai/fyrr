@@ -173,6 +173,8 @@ pub(super) fn prepared_kind(
             revision_paths,
             source.id.clone(),
             pending.store.clone(),
+            pending.bodies.clone(),
+            pending.listed.clone(),
             config.clone(),
         ));
         let revision_batches = preparation.revision_stream(&dataset, &revisions)?;
@@ -252,7 +254,7 @@ impl Preparation<'_> {
                     .block_on(WriterEmbedding::open(self.config, &self.source.id))?,
             );
             self.rt.block_on(cache.start())?;
-            Some((cache, self.row_budget(dataset, pending)?))
+            Some((cache, self.row_budget(dataset, &view.pending)?))
         } else {
             None
         };
