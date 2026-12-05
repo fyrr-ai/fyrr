@@ -69,11 +69,12 @@ nothing:
 | `GET` identity, and the inputs it names | 0 (once per identity generation) |
 | `GET` publication manifest | 0 (once per publication) |
 | `HEAD` of the manifest of the version after the served one | 1 |
-| `LIST` envelopes | 1 |
+| `LIST` envelopes | 2 with sources (1 without) |
 | `PUT` | 0 |
 
-That is 3 `GET` or `HEAD` (2 without sources) and 1 `LIST` per tick, on
-local storage and on S3 alike (measured). The `HEAD` asks whether a commit
+That is 3 `GET` or `HEAD` and 2 `LIST` per tick with sources (2 and 1
+without), on local storage and on S3 alike (measured: 40 `LIST` per 20 idle
+ticks with sources, as on `main`). The `HEAD` asks whether a commit
 was interrupted after it wrote a version the head never published. A
 service keeps the dataset it opened for the served version, so a tick under
 an unchanged head opens none and lists no versions. A process keeps the policy, identity and manifest it
@@ -83,14 +84,14 @@ publications; the envelope `LIST` grows by one per 1,000 envelopes kept
 (`writer maintenance` removes applied ones). Both parts scale with the
 timer:
 
-| `coalescing_timer` | Ticks per month | Cost per month |
+| `coalescing_timer` | Ticks per month | Cost per month, with sources |
 | --- | --- | --- |
-| `10s` | 259,200 | $1.61 |
-| `60s` (default) | 43,200 | $0.27 |
-| `5m` | 8,640 | $0.05 |
+| `10s` | 259,200 | $2.90 |
+| `60s` (default) | 43,200 | $0.48 |
+| `5m` | 8,640 | $0.10 |
 
-At the default timer the 129,600 `GET` or `HEAD` cost $0.05 and the 43,200
-`LIST` $0.22. With `writer.serve.committer = false` only the watch
+At the default timer the 129,600 `GET` or `HEAD` cost $0.05 and the 86,400
+`LIST` $0.43. With `writer.serve.committer = false` only the watch
 task remains: one head `GET` per timer, 43,200 a month, $0.017. A service
 without sources starts no watch task, so it then reads nothing.
 
