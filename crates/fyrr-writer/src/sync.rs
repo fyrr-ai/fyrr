@@ -216,6 +216,8 @@ enum JobMode {
         full: bool,
         due: bool,
         embedding_cap: Option<u64>,
+        /// The kinds the source's provider offered in this process's discovery.
+        offered: Vec<SyncKind>,
     },
 }
 
@@ -225,13 +227,14 @@ fn sync_job(
     kinds: &[SyncKind],
     mode: JobMode,
 ) -> Job {
-    let (prepare, embedding_cap, full, due) = match mode {
-        JobMode::Validate => (false, None, false, false),
+    let (prepare, embedding_cap, full, due, offered) = match mode {
+        JobMode::Validate => (false, None, false, false, Vec::new()),
         JobMode::Prepare {
             full,
             due,
             embedding_cap,
-        } => (true, embedding_cap, full, due),
+            offered,
+        } => (true, embedding_cap, full, due, offered),
     };
     Job::Sync {
         config: options.config_path.to_owned(),
@@ -241,6 +244,7 @@ fn sync_job(
         embedding_cap,
         full,
         due,
+        offered,
     }
 }
 
@@ -567,9 +571,10 @@ pub fn prepared(
         eprintln!("error: source_invalid");
         return ExitCode::from(exit::USAGE);
     };
-    if let Err(code) = checked_discovery(&loaded.config) {
-        return code;
-    }
+    let discovery = match checked_discovery(&loaded.config) {
+        Ok(discovery) => discovery,
+        Err(code) => return code,
+    };
     let sources: Vec<_> = selected.collect();
     let jobs = sources
         .iter()
@@ -587,6 +592,11 @@ pub fn prepared(
                         .map(|spend| spend.limit_microusd / sources.len() as u64),
                     full,
                     due,
+                    offered: discovery
+                        .find(&source.provider)
+                        .and_then(|provider| provider.info.as_ref())
+                        .map(|info| info.sync_kinds.clone())
+                        .unwrap_or_default(),
                 },
             )
         })

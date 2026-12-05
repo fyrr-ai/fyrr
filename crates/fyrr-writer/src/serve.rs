@@ -195,6 +195,9 @@ pub async fn run(
                         .map(|spend| spend.limit_microusd),
                     full: false,
                     due: true,
+                    // The service runs no discovery: its workers start the
+                    // provider to learn its kinds.
+                    offered: Vec::new(),
                 };
                 match Running::spawn_with_memory(
                     &job,

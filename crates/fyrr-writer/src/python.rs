@@ -134,16 +134,17 @@ fn source_report(
 }
 
 /// One process loads only its own provider and runs independent leased kinds.
+#[allow(clippy::too_many_arguments)]
 pub fn prepared_sync(
     loaded: &fyrr_core::config::LoadedConfig,
     source_id: &str,
     requested: &[fyrr_core::connector::SyncKind],
     full: bool,
     due: bool,
+    offered: &[SyncKind],
     credentials: &Credentials,
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
 ) -> std::process::ExitCode {
-    use fyrr_core::connector::SyncKind;
     let result = (|| -> Result<serde_json::Value> {
         let (index, source) = loaded
             .config
@@ -154,12 +155,22 @@ pub fn prepared_sync(
             .ok_or(WriterError::SourceInvalid)?;
         let mut cache = prepared::CommandCache::default();
         // A worker with nothing due starts no Python. This pass only ends the
-        // worker when every kind is not due at its turn; otherwise its verdicts
-        // are dropped, and each kind is gated again at its own turn below,
-        // after the kinds before it ran.
-        if due && let Some(reports) = prepared::idle(loaded, source, requested, &mut cache, runtime)
+        // worker when no kind can be due until the worker's time is up;
+        // otherwise its verdicts are dropped, and each kind is gated again at
+        // its own turn below, after the kinds before it ran.
+        if due
+            && let Some(reports) = prepared::idle(
+                loaded,
+                source,
+                requested,
+                offered,
+                crate::worker::timeout(),
+                &mut cache,
+                runtime,
+            )
         {
-            return Ok(source_report(source_id, reports, false));
+            let failed = reports.iter().any(|r| r.get("error").is_some());
+            return Ok(source_report(source_id, reports, failed));
         }
         // Whether the provider delivers permissions through its own stream.
         let (kinds, permission_stream) = with_host(credentials, |host| {

@@ -39,7 +39,7 @@ struct Preparation<'a> {
 /// its report, or the namespace's configuration and the source to prepare it
 /// under.
 pub(super) enum Gate {
-    NotDue(serde_json::Value),
+    NotDue(serde_json::Value, chrono::DateTime<chrono::Utc>),
     Go(Box<(fyrr_core::config::Config, fyrr_core::config::SourceConfig)>),
 }
 
@@ -109,36 +109,43 @@ pub(super) fn gate(
     // A kind that is not due takes no lease and lists no envelopes: the head
     // and its cursor, which are read, show it. The lease decides the rest.
     if due && let Some(next) = state::idle_until(&config, &source, kind, rt, cache)? {
-        return Ok(Gate::NotDue(scheduled(
-            default_report(ReportDefaults::NotDue(kind)),
-            Some(next),
-        )));
+        return Ok(Gate::NotDue(
+            scheduled(default_report(ReportDefaults::NotDue(kind)), Some(next)),
+            next,
+        ));
     }
     Ok(Gate::Go(Box::new((config, source))))
 }
 
-/// The not-due reports of every kind that `source`'s configuration and
-/// `requested` let it run, when each is not due at its turn of this pass. None
-/// when one may be due, fails or is refused: the kinds then run as they would
-/// without this pass, each gated again at its own turn. The provider is not
-/// asked which kinds it offers, so a kind it does not offer, which has no
-/// cursor, ends this pass too.
+/// The reports of the kinds this worker would run, when none of them can be
+/// due before the worker's time is up: each is not due until at least
+/// `timeout` from its gate, or fails as it would fail at its own turn. None
+/// when one may be due by then, when the kinds the provider offers are not
+/// known (`offered` empty), or without a `timeout`: the kinds then run as they
+/// would without this pass, each gated again at its own turn.
+///
+/// The kinds are those of `prepared_sync` after the provider's discovery: what
+/// `offered` lists and the configuration allows, in the provider's order,
+/// narrowed to `requested`. Without this pass each kind's gate runs after the
+/// host started and the kinds before it were gated, and all of it before the
+/// supervisor kills the worker, which it does `timeout` after it started it:
+/// no gate of such a run reads the clock later than this pass plus `timeout`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn idle(
     loaded: &fyrr_core::config::LoadedConfig,
     source: &fyrr_core::config::SourceConfig,
     requested: &[SyncKind],
+    offered: &[SyncKind],
+    timeout: Option<std::time::Duration>,
     cache: &mut CommandCache,
     rt: &Arc<tokio::runtime::Runtime>,
 ) -> Option<Vec<serde_json::Value>> {
-    let kinds: Vec<_> = [
-        SyncKind::Content,
-        SyncKind::Permissions,
-        SyncKind::Members,
-        SyncKind::Reconcile,
-    ]
-    .into_iter()
-    .filter(|kind| crate::providers::configured(source, *kind))
-    .collect();
+    let margin = chrono::TimeDelta::from_std(timeout?).ok()?;
+    let kinds = offered
+        .iter()
+        .copied()
+        .filter(|kind| crate::providers::configured(source, *kind))
+        .collect();
     let kinds = crate::providers::select_kinds(kinds, requested).0;
     if kinds.is_empty() {
         return None;
@@ -146,8 +153,12 @@ pub(super) fn idle(
     let mut reports = Vec::new();
     for kind in kinds {
         match gate(loaded, &source.id, kind, true, cache, rt) {
-            Ok(Gate::NotDue(report)) => reports.push(report),
-            Ok(Gate::Go(_)) | Err(_) => return None,
+            Ok(Gate::NotDue(report, next)) if next >= fyrr_core::clock::now() + margin => {
+                reports.push(report);
+            }
+            Ok(_) => return None,
+            // As `prepared_sync` reports a kind that fails at its turn.
+            Err(error) => reports.push(serde_json::json!({"kind":kind,"error":error})),
         }
     }
     Some(reports)
@@ -166,7 +177,7 @@ pub(super) fn prepared_kind(
     rt: &Arc<tokio::runtime::Runtime>,
 ) -> Result<serde_json::Value> {
     let (config, source) = match gate(loaded, source_id, kind, due, cache, rt)? {
-        Gate::NotDue(report) => return Ok(report),
+        Gate::NotDue(report, _) => return Ok(report),
         Gate::Go(go) => *go,
     };
     let mut embedding = None;

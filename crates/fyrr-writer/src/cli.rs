@@ -198,6 +198,9 @@ pub enum WorkerJob {
         full: bool,
         #[arg(long)]
         due: bool,
+        /// The kinds the provider offered in the parent's discovery.
+        #[arg(long = "offered", value_parser = parse_kind)]
+        offered: Vec<SyncKind>,
     },
 }
 
@@ -519,6 +522,7 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
             prepare,
             full,
             due,
+            offered,
         } => with_config(config, false, |loaded, runtime| {
             let Ok(credentials) =
                 crate::secrets::worker_credentials(&loaded.config, source, runtime)
@@ -532,6 +536,7 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
                     kinds,
                     *full,
                     *due,
+                    offered,
                     &credentials,
                     runtime,
                 )

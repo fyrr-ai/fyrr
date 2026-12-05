@@ -143,9 +143,10 @@ const CONTROL_MAX: u64 = RESULT_MAX_BYTES as u64;
 const ENV_MAX_VARIABLES: usize = 256;
 const ENV_MAX_VALUE: usize = 1 << 20;
 /// Environment of the worker itself that the provider process never needs.
-const WORKER_ONLY_ENV: [&str; 3] = [
+const WORKER_ONLY_ENV: [&str; 4] = [
     "FYRR_WORKER_RESULT",
     "FYRR_WORKER_MEMORY",
+    "FYRR_WORKER_TIMEOUT_MS",
     "FYRR_WRITER_EMBEDDING_CAP",
 ];
 

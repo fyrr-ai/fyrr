@@ -9905,9 +9905,11 @@ async fn incremental_a_kind_due_during_an_earlier_kind_runs_on_storage() {
 async fn incremental_refusals_are_reported_with_nothing_due_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
+    // Within this time limit no kind gets due: the worker ends before any
+    // Python starts, and reports what each kind's turn would.
     let due = || {
         let output = worker_command(&worker)
-            .args(["writer", "sync", "incremental", "--due"])
+            .args(["writer", "sync", "incremental", "--due", "--timeout", "4m"])
             .output()
             .unwrap();
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -9948,8 +9950,9 @@ async fn incremental_refusals_are_reported_with_nothing_due_on_storage() {
 }
 
 /// A provider that no longer matches its source is found when a kind is to run,
-/// as before; with nothing due the worker starts no provider, so it reports the
-/// kinds not due and finds the mismatch at the next due read.
+/// as before; with nothing due within the worker's time limit the worker starts
+/// no provider, so it reports the kinds not due and finds the mismatch at the
+/// next due read.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_provider_that_no_longer_matches_is_found_when_a_kind_runs_on_storage() {
@@ -9971,7 +9974,7 @@ async fn incremental_a_provider_that_no_longer_matches_is_found_when_a_kind_runs
     };
     let (fresh, report) = sync(&["--due"], false);
     assert!(fresh, "{report}");
-    let (idle, report) = sync(&["--due"], true);
+    let (idle, report) = sync(&["--due", "--timeout", "4m"], true);
     assert!(idle, "{report}");
     for kind in report["kinds"].as_array().unwrap() {
         assert_eq!(kind["skipped"], "interval_not_due", "{report}");

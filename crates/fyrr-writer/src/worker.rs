@@ -73,7 +73,24 @@ pub enum Job {
         embedding_cap: Option<u64>,
         full: bool,
         due: bool,
+        /// The kinds the provider offered in the parent's discovery, in its
+        /// order. Empty when the parent ran none.
+        offered: Vec<SyncKind>,
     },
+}
+
+/// How long a worker may run before its supervisor kills it, as the supervisor
+/// passes it.
+const TIMEOUT_ENV: &str = "FYRR_WORKER_TIMEOUT_MS";
+
+/// The time limit of this worker: every moment it reads anything falls before
+/// its start plus this. None when it was started without one.
+pub fn timeout() -> Option<Duration> {
+    std::env::var(TIMEOUT_ENV)
+        .ok()?
+        .parse()
+        .ok()
+        .map(Duration::from_millis)
 }
 
 pub fn command(job: &Job) -> io::Result<Command> {
@@ -93,6 +110,7 @@ pub fn command(job: &Job) -> io::Result<Command> {
             embedding_cap,
             full,
             due,
+            offered,
         } => {
             command
                 .arg("--config")
@@ -113,6 +131,9 @@ pub fn command(job: &Job) -> io::Result<Command> {
             }
             if *full {
                 command.arg("--full");
+            }
+            for kind in offered {
+                command.args(["--offered", kind.as_str()]);
             }
         }
     }
@@ -280,6 +301,7 @@ impl Running {
         let child = command(job)?
             .env("FYRR_WORKER_RESULT", name)
             .env("FYRR_WORKER_MEMORY", memory.to_string())
+            .env(TIMEOUT_ENV, timeout.as_millis().to_string())
             .spawn()?;
         live.insert(child.id());
         let deadline = Instant::now() + timeout;
