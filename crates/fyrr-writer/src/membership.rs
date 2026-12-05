@@ -1299,21 +1299,16 @@ mod tests {
         );
     }
 
-    /// The wall time of [`build`] on a source snapshot of 10,000 active users,
-    /// each in all of 20 groups, and the digest of what it builds: the
-    /// measurement of #738, run by hand with `source scripts/lib.sh && cargo
-    /// test --locked -p fyrr-writer --features fyrr-reader/test-store --lib --
-    /// --ignored --nocapture membership_build_timing`.
-    #[tokio::test]
-    #[ignore = "a timing run, not a check"]
-    #[allow(clippy::print_stdout)]
-    async fn membership_build_timing() {
-        let keyed = keyed_config("membership-timing");
-        let (_, directory) = crate::lease::tests::local_config("membership-timing");
+    /// A namespace `name` on local storage whose hashing key is the variable
+    /// `key`, with one `permissions = "sync"` source `chat`, and a root
+    /// directory to remove.
+    fn hashed_config(name: &str, key: &str) -> (Config, std::path::PathBuf) {
+        let keyed = keyed_config(name);
+        let (_, directory) = crate::lease::tests::local_config(name);
         let mut config = fyrr_core::config::parse(&format!(
-            "[namespace]\nname='membership-timing'\n[storage]\nuri='file://{}'\n\
+            "[namespace]\nname='{name}'\n[storage]\nuri='file://{}'\n\
              [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
-             [identity]\nhashing_key={{env='PATH'}}\n\
+             [identity]\nhashing_key={{env='{key}'}}\n\
              [[sources]]\nid='chat'\ntype='test'\npermissions='sync'\n\
              [sources.intervals]\npermissions='5m'\nmembers='5m'\n",
             directory.display()
@@ -1321,7 +1316,12 @@ mod tests {
         .unwrap()
         .config;
         config.identity.encryption_key = keyed.identity.encryption_key;
-        let config = &config;
+        (config, directory)
+    }
+
+    /// Stores a principal snapshot of `chat` with `users` active users, each
+    /// a member of every one of `groups` groups, and returns it as an input.
+    async fn stored_members(config: &Config, users: usize, groups: usize) -> IdentityInput {
         let (store, root) = namespace_store(config).unwrap();
         let mut batch: ConnectorBatch = fyrr_core::parse_contract(include_bytes!(
             "../../../fixtures/contracts/connector-batch/principal-snapshot.json"
@@ -1331,8 +1331,8 @@ mod tests {
         let BatchBody::PrincipalSnapshot(snapshot) = &mut batch.body else {
             unreachable!()
         };
-        let users: Vec<String> = (0..10_000).map(|n| format!("u{n:05}")).collect();
-        snapshot.users = users
+        let ids: Vec<String> = (0..users).map(|n| format!("u{n:05}")).collect();
+        snapshot.users = ids
             .iter()
             .map(|id| fyrr_core::connector::SourceUser {
                 id: id.clone(),
@@ -1341,47 +1341,167 @@ mod tests {
                 active: true,
             })
             .collect();
-        snapshot.groups = (0..20)
+        snapshot.groups = (0..groups)
             .map(|n| fyrr_core::connector::SourceGroup {
                 id: format!("g{n:02}"),
-                members: users.iter().map(|id| format!("usr:{id}")).collect(),
+                members: ids.iter().map(|id| format!("usr:{id}")).collect(),
             })
             .collect();
         crate::secrets::put(
             config,
             store.as_ref(),
-            &Path::from(format!("{root}/members/timing.json")),
+            &Path::from(format!("{root}/members/stored.json")),
             &batch,
             crate::secrets::SEAL_MAX,
         )
         .await
         .unwrap();
-        let input = IdentityInput {
+        IdentityInput {
             kind: IdentityInputKind::Source,
             id: "chat".into(),
-            object: "members/timing.json".into(),
+            object: "members/stored.json".into(),
             digest: digest_json(&batch, Json::Contract),
             read_at: chrono::DateTime::UNIX_EPOCH,
-        };
+        }
+    }
+
+    /// [`build`] of the identity of `input` alone.
+    async fn built(config: &Config, input: &IdentityInput) -> IdentityArtifact {
         let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
             "../../../fixtures/contracts/policy-artifact/valid.json"
         ))
         .unwrap();
         let mut configured = fixture_identity();
         configured.inputs = None;
+        build(
+            config,
+            std::slice::from_ref(input),
+            &policy,
+            &[],
+            configured,
+            1,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// `<prefix>:<hex>` of `value` under `key` in `namespace`, framed as
+    /// `fyrr-hmac-2` frames it and computed apart from the writer's hasher.
+    fn expected_hash(key: &str, namespace: &str, prefix: &str, value: &str) -> String {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes());
+        let mut context = ring::hmac::Context::with_key(&key);
+        for part in ["fyrr-hmac-2", namespace, prefix, value] {
+            context.update(&(part.len() as u64).to_be_bytes());
+            context.update(part.as_bytes());
+        }
+        format!("{prefix}:{}", hex::encode(context.sign().as_ref()))
+    }
+
+    /// Checks every principal key, token and group of `identity`, built from
+    /// [`stored_members`] of `users` users in `groups` groups, against hashes
+    /// under `key` in `namespace` that this test computes itself.
+    fn assert_hashed_under(
+        identity: &IdentityArtifact,
+        key: &str,
+        namespace: &str,
+        users: usize,
+        groups: usize,
+    ) {
+        let hash = |prefix: &str, value: String| expected_hash(key, namespace, prefix, &value);
+        let principals: BTreeSet<String> = (0..users)
+            .map(|n| hash("key", format!("u{n:05}@example.test")))
+            .collect();
+        let group_tokens: BTreeSet<String> = (0..groups)
+            .map(|n| hash("tok", format!("chat:grp:g{n:02}")))
+            .collect();
+        let tokens: BTreeSet<String> = (0..users)
+            .map(|n| hash("tok", format!("chat:usr:u{n:05}")))
+            .chain(group_tokens.iter().cloned())
+            .collect();
+        assert_eq!(
+            identity
+                .principals
+                .iter()
+                .map(|p| p.key.clone())
+                .collect::<BTreeSet<_>>(),
+            principals
+        );
+        assert_eq!(
+            identity.tokens.iter().cloned().collect::<BTreeSet<_>>(),
+            tokens
+        );
+        for principal in &identity.principals {
+            let held: BTreeSet<String> = principal
+                .groups
+                .iter()
+                .map(|&g| identity.tokens[g as usize].clone())
+                .collect();
+            assert_eq!(held, group_tokens);
+        }
+    }
+
+    /// Two variables of this process with different, non-empty values: two
+    /// hashing keys, without changing the environment.
+    fn two_keys() -> [(String, String); 2] {
+        let mut vars: Vec<(String, String)> = std::env::vars()
+            .filter(|(name, value)| !value.is_empty() && name.is_ascii())
+            .collect();
+        vars.sort();
+        let first = vars.first().cloned().unwrap();
+        let second = vars
+            .into_iter()
+            .find(|(_, value)| *value != first.1)
+            .unwrap();
+        [first, second]
+    }
+
+    /// A hashing key changed between two builds of one process reaches the
+    /// second: every key and token of it is hashed under the new key, none is
+    /// kept from the first build. One `Hasher` lives for one loop only.
+    #[tokio::test]
+    async fn a_hashing_key_changed_between_builds_reaches_the_next_build() {
+        let [first, second] = two_keys();
+        let (mut config, directory) = hashed_config("rotated-hashing-key", &first.0);
+        let input = stored_members(&config, 3, 2).await;
+        let before = built(&config, &input).await;
+        assert_hashed_under(&before, &first.1, "rotated-hashing-key", 3, 2);
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef {
+            env: second.0.clone(),
+        });
+        let after = built(&config, &input).await;
+        assert_hashed_under(&after, &second.1, "rotated-hashing-key", 3, 2);
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    /// Two namespaces built by one process, with the same key, source and
+    /// group names: each hashes in its own scope, none takes a token the
+    /// other built.
+    #[tokio::test]
+    async fn two_namespaces_in_one_process_hash_in_their_own_scope() {
+        let [(key, value), _] = two_keys();
+        for namespace in ["scope-one", "scope-two"] {
+            let (config, directory) = hashed_config(namespace, &key);
+            let input = stored_members(&config, 3, 2).await;
+            assert_hashed_under(&built(&config, &input).await, &value, namespace, 3, 2);
+            std::fs::remove_dir_all(directory).ok();
+        }
+    }
+
+    /// The wall time of [`build`] on a source snapshot of 10,000 active users,
+    /// each in all of 20 groups, and the digest of what it builds: the
+    /// measurement of #738, run by hand with `source scripts/lib.sh && cargo
+    /// test --locked -p fyrr-writer --features fyrr-reader/test-store --lib --
+    /// --ignored --nocapture membership_build_timing`.
+    #[tokio::test]
+    #[ignore = "a timing run, not a check"]
+    #[allow(clippy::print_stdout)]
+    async fn membership_build_timing() {
+        let (config, directory) = hashed_config("membership-timing", "PATH");
+        let input = stored_members(&config, 10_000, 20).await;
         for run in 0..5 {
             let started = std::time::Instant::now();
-            let built = build(
-                config,
-                std::slice::from_ref(&input),
-                &policy,
-                &[],
-                configured.clone(),
-                1,
-                None,
-            )
-            .await
-            .unwrap();
+            let built = built(&config, &input).await;
             println!(
                 "run {run}: {:?}, {} principals, {} tokens, {}",
                 started.elapsed(),
