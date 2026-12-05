@@ -66,27 +66,39 @@ loader.exec_module(rows)
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
             ["local: maintenance", "local: incremental"],
         ),
-        # Writer code only the writer's `local storage` rows check.
+        # Writer code only the writer's `local storage` rows run: no reader
+        # case copies a namespace.
+        (["crates/fyrr-writer/src/commit/copy.rs"], WRITER),
+        # The writer service and group commit: `reader requests` publishes
+        # through the service too.
         (
             [
                 "crates/fyrr-writer/src/serve.rs",
                 "crates/fyrr-writer/src/commit/group.rs",
                 "crates/fyrr-writer/src/commit/group/native.rs",
-                "crates/fyrr-writer/src/commit/copy.rs",
-                "crates/fyrr-writer/src/commit/namespace.rs",
+            ],
+            ["local storage: reader requests", *WRITER],
+        ),
+        # Syncing a source: `reader version checks` and `reader prewarm and
+        # API keys` sync sources too.
+        (
+            [
                 "crates/fyrr-writer/src/python/prepared.rs",
                 "crates/fyrr-writer/src/python/prepared/revisions.rs",
                 "crates/fyrr-writer/src/prepare.rs",
                 "crates/fyrr-writer/src/prepare/page.rs",
             ],
-            WRITER,
+            [*STORAGE_READER[1:], *WRITER],
         ),
-        # The idle tick, its manifest cache and pins, and its lease peek.
-        (["crates/fyrr-writer/src/commit.rs"], WRITER),
-        (["crates/fyrr-writer/src/lease.rs"], WRITER),
+        # `writer commit`, its lease and namespace create and delete: every
+        # reader row runs them; `reader version checks` replaces a namespace
+        # under a running reader (`mirror_identity`).
+        (["crates/fyrr-writer/src/commit.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/lease.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/commit/namespace.rs"], STORAGE_READER + WRITER),
         (
             ["crates/fyrr-writer/src/commit/namespace.rs", "crates/fyrr-writer/src/apply.rs"],
-            [*WRITER, "local: incremental"],
+            [*STORAGE_READER, *WRITER, "local: incremental"],
         ),
         # Only the Keycloak fixture's cases read what a directory pull keeps.
         (["crates/fyrr-writer/src/directory_pull.rs"], ["external: keycloak"]),
@@ -163,9 +175,12 @@ loader.exec_module(rows)
         "reader-storage-local",
         "reader-storage-other",
         "writer",
-        "writer-storage",
+        "writer-copy",
+        "writer-service",
+        "writer-sync",
         "writer-commit",
         "writer-lease",
+        "writer-namespace",
         "writer-storage-and-incremental",
         "directory-pull",
         "writer-other",

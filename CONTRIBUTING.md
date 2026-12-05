@@ -157,7 +157,10 @@ rows (`idle writer`, `writer service`, `writer`), writer
 maintenance to `local: maintenance`, writer apply/listing code to
 `local: incremental`, and the writer service, its idle tick and lease peek,
 group commit, namespace copy and delete, preparation and the prepared source to
-the writer's `local storage` rows. The fixtures in `dense_path/incremental.rs`
+the writer's `local storage` rows, and to the reader's rows whose cases run that
+code too (`writer commit`, its lease and namespace create and delete to all
+three, the writer service to `reader requests`, syncing a source to the other
+two). The fixtures in `dense_path/incremental.rs`
 select every `local storage` row, and the
 Keycloak directory pull selects `external: keycloak`. The test
 modules `scripts/ci-cases.json` gives each of
