@@ -204,6 +204,68 @@ fn cached(
     entry.unwrap().1.admission.clone()
 }
 
+/// The series of `/metrics` whose name starts with `prefix`, with their values.
+fn series(prefix: &str) -> BTreeMap<String, String> {
+    crate::metrics::render()
+        .lines()
+        .filter(|line| line.starts_with(prefix))
+        .filter_map(|line| line.rsplit_once(' '))
+        .map(|(series, value)| (series.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// A fetch counts the rows of its grant only: one of a document the grant
+/// does not cover changes the rows of no metric, whether the document exists
+/// or not, and both change the timing histogram alike. The fixture's sources
+/// share their files, so every document of `denied` has an `allowed` twin of
+/// the same root and URI: the grant here is `reader`'s less both rows of
+/// `0.txt`.
+async fn fetch_counts_admitted_rows_only(reader: &mut PreparedReader) {
+    let root = |root: &str| -> FetchInput {
+        serde_json::from_value(serde_json::json!({"source_id": "allowed", "root_id": root}))
+            .unwrap()
+    };
+    let mut scan = reader.dataset.scan();
+    scan.project::<&str>(&[]).unwrap();
+    scan.filter("root_id = '0.txt'").unwrap().with_row_id();
+    let batch = scan.try_into_batch().await.unwrap();
+    let located: RowAddrTreeMap = ids(&batch).unwrap().values().iter().copied().collect();
+    assert_eq!(batch.num_rows(), 2, "0.txt of both sources");
+    let granted = reader.admission.clone();
+    let rest = granted.eligible.allow_list().unwrap().clone() - &located;
+    reader.admission = Arc::new(Admission {
+        eligible: RowAddrMask::from_allowed(rest),
+        ..Admission::nothing()
+    });
+    let rows = || series("fyrr_reader_filter_mask_rows_total");
+    let fetches = || series("fyrr_reader_filter_mask_seconds_count");
+    let count = |series: &BTreeMap<String, String>, key: &str| -> u64 {
+        series.get(key).map_or(0, |value| value.parse().unwrap())
+    };
+    let timed = r#"fyrr_reader_filter_mask_seconds_count{kind="fetch"}"#;
+    for document in ["0.txt", "missing.txt"] {
+        let (before, fetched) = (rows(), fetches());
+        let answer = reader.fetch(&root(document)).await.unwrap();
+        assert!(answer.documents.is_empty(), "{document}");
+        assert_eq!(rows(), before, "{document}");
+        assert_eq!(
+            count(&fetches(), timed),
+            count(&fetched, timed) + 1,
+            "{document}"
+        );
+    }
+    reader.admission = granted;
+    let before = rows();
+    let answer = reader.fetch(&root("0.txt")).await.unwrap();
+    assert_eq!(answer.documents.len(), 1);
+    let counted = r#"fyrr_reader_filter_mask_rows_total{kind="fetch"}"#;
+    assert_eq!(
+        count(&rows(), counted),
+        count(&before, counted) + 1,
+        "the one admitted row of 0.txt is counted"
+    );
+}
+
 /// The partition maps of a subject come with its first dense search, not with
 /// its binding, and change neither its rows nor an answer.
 async fn maps_come_with_the_first_dense_search(
@@ -230,6 +292,7 @@ async fn maps_come_with_the_first_dense_search(
         .await
         .unwrap();
     assert_eq!(fetched.documents.len(), 1);
+    fetch_counts_admitted_rows_only(&mut first).await;
     let exact = search(serde_json::json!({"vector": vector, "limit": 10, "exact": true}));
     first.search(&exact).await.unwrap();
     // Two workers binding one subject share the cache's allocation: a hit
@@ -255,6 +318,20 @@ async fn maps_come_with_the_first_dense_search(
     // was bound before it.
     let after_fetch = first.search(&dense).await.unwrap();
     assert!(first.maps_enabled && first.admission.maps.is_some());
+    // The walk and the mask build are on `/metrics`.
+    let text = crate::metrics::render();
+    for series in [
+        r#"fyrr_reader_partition_walk_seconds_count{phase="partitions"}"#,
+        r#"fyrr_reader_partition_walk_seconds_count{phase="roots"}"#,
+        "fyrr_reader_partition_walk_partitions_total ",
+        "fyrr_reader_partition_walk_rows_total ",
+        r#"fyrr_reader_admission_build_seconds_count{retired="0"}"#,
+        r#"fyrr_reader_admission_rows_total{retired="0"}"#,
+        r#"fyrr_reader_filter_mask_seconds_count{kind="fetch"}"#,
+        r#"fyrr_reader_filter_mask_rows_total{kind="fetch"}"#,
+    ] {
+        assert!(text.contains(series), "{series}\n{text}");
+    }
     assert_eq!(first.admission.eligible, rows.eligible);
     assert_eq!(first.admission.unindexed, rows.unindexed);
     assert!(Arc::ptr_eq(&first.admission, &cached(cache, subject)));

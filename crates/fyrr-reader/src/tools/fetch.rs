@@ -276,7 +276,7 @@ impl PreparedReader {
             .try_into_stream()
             .await
             .map_err(|_| StorageUnavailable)?;
-        let mut allowed = RowAddrTreeMap::new();
+        let (mut allowed, mut admitted) = (RowAddrTreeMap::new(), 0u64);
         let mut matches = 0;
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
             matches += batch.num_rows();
@@ -285,15 +285,18 @@ impl PreparedReader {
                 // This is slower, but bounds the new mask without truncating
                 // raw matches before authorization or starving allowed rows.
                 self.stage(telemetry, "fetch_lookup", start, counters);
+                // Rows only the grant admits are counted; this fallback counts none.
+                Self::mask_measured("fetch", start, 0);
                 return Ok(self.selected_rows().clone());
             }
-            for id in ids(&batch)?.values() {
-                if self.selected_rows().selected(*id) {
-                    allowed.insert(*id);
-                }
-            }
+            admitted += crate::search::row_masks::admit_selected(
+                &mut allowed,
+                ids(&batch)?.values(),
+                self.selected_rows(),
+            );
         }
         self.stage(telemetry, "fetch_lookup", start, counters);
+        Self::mask_measured("fetch", start, admitted);
         Ok(RowAddrMask::from_allowed(allowed))
     }
     async fn shared_document_keys(

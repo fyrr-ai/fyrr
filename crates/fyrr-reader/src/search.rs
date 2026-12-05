@@ -555,6 +555,8 @@ pub(crate) fn strings<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Stri
     column(batch, name, PublicationRowsInvalid)
 }
 
+#[path = "reader/row_masks.rs"]
+pub(crate) mod row_masks;
 #[path = "reader/scope.rs"]
 mod scope;
 
@@ -821,6 +823,10 @@ mod filtered_ann_tests;
 #[cfg(test)]
 #[path = "reader/tests/authorization_cache_tests.rs"]
 mod authorization_cache_tests;
+
+#[cfg(test)]
+#[path = "reader/tests/row_masks_tests.rs"]
+mod row_masks_tests;
 
 #[cfg(all(test, feature = "test-store"))]
 #[path = "reader/tests/open_tests.rs"]

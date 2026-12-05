@@ -434,21 +434,37 @@ impl PreparedReader {
         predicate: &str,
         admitted: &RowAddrMask,
     ) -> Result<RowAddrTreeMap> {
+        let started = Instant::now();
         let scan = Self::filter_scan(dataset, predicate)?;
-        let mut allowed = RowAddrTreeMap::new();
+        let (mut allowed, mut scanned) = (RowAddrTreeMap::new(), 0u64);
         let mut stream = scan
             .try_into_stream()
             .await
             .map_err(|_| StorageUnavailable)?;
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-            for id in ids(&batch)?.values() {
-                if !admitted.selected(*id) {
-                    return Err(AuthorizationUnavailable);
-                }
-                allowed.insert(*id);
-            }
+            let batch = ids(&batch)?.values();
+            scanned += batch.len() as u64;
+            crate::search::row_masks::admit_checked(&mut allowed, batch, admitted)?;
         }
+        Self::mask_measured("filter", started, scanned);
         Ok(allowed)
+    }
+    /// Records the time of a request's row mask of `kind` and its `rows`, which
+    /// are rows the grant admits: a row outside it is never counted
+    /// (`fyrr_reader_filter_mask_seconds`).
+    pub(crate) fn mask_measured(kind: &'static str, started: Instant, rows: u64) {
+        crate::metrics::observe(
+            &crate::metrics::FILTER_MASK,
+            &[("kind", kind)],
+            started.elapsed(),
+        );
+        if rows > 0 {
+            crate::metrics::add(
+                &crate::metrics::FILTER_MASK_ROWS,
+                &[("kind", kind)],
+                i64::try_from(rows).unwrap_or(i64::MAX),
+            );
+        }
     }
     /// The scan of `filter_rows`: no projection and no row mask.
     pub(crate) fn filter_scan(
@@ -551,6 +567,7 @@ impl PreparedReader {
         // A string or a phrase matches a row at most once: one more than the
         // rows is never reached.
         let mut bound = rows.saturating_add(1);
+        let (started, mut scanned) = (Instant::now(), 0u64);
         loop {
             let _claim = budget.try_claim(condition.claim(bound)).ok_or(Busy)?;
             let mut scan = dataset.scan();
@@ -569,15 +586,13 @@ impl PreparedReader {
                 .map_err(|_| StorageUnavailable)?;
             let (mut allowed, mut matches) = (RowAddrTreeMap::new(), 0u64);
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-                for id in ids(&batch)?.values() {
-                    if !selected.selected(*id) {
-                        return Err(AuthorizationUnavailable);
-                    }
-                    allowed.insert(*id);
-                    matches += 1;
-                }
+                let batch = ids(&batch)?.values();
+                crate::search::row_masks::admit_checked(&mut allowed, batch, selected)?;
+                matches += batch.len() as u64;
             }
+            scanned += matches;
             if matches < bound {
+                Self::mask_measured("contains", started, scanned);
                 return Ok(RowAddrMask::from_allowed(allowed));
             }
             bound = bound.saturating_mul(4);

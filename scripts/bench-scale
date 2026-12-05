@@ -44,6 +44,21 @@ tokens name: `all` every row, `p10` 10% of them, `p1` 1%. It then times:
              read, by a scan in numpy over the stored 16-bit values, and, for
              `all`, the reader's own `/recall` (`--native-recall` samples).
 
+`--authorization` measures the authorization work of #750 on one reader
+process instead of the arms, with the largest `--memory`, after an admin dense
+query and once the reader is warm. Each subject has `REPS` API keys of the
+same tokens, so each key's first query builds a mask and walks of its own on
+files already read. Per key: the first full-text query (the mask build), the
+first dense query (the partition walk) and `REPS` more dense queries; then
+`--filter-queries` dense and hybrid queries filtered to the even rows (an
+exact 50%: every row has `parity` "even" or "odd"). A retired source is not
+measured: a namespace written through the API takes no `[[sources]]`. Every
+request records its wall time, the reader's CPU time (utime + stime of
+`/proc/<pid>/stat`) and the change of the reader's authorization metrics
+(`fyrr_reader_admission_*`, `fyrr_reader_partition_walk_*`,
+`fyrr_reader_filter_mask_*`) around it; one request runs at a time, so the
+change is that request's.
+
 The numpy scan is scoring, not a measurement of fyrr: an `exact` search is
 refused above 100,000 rows. `/recall` answers `approximate: false` when it
 used an exact scan itself, which measures no index. Memory peaks are `VmHWM`
@@ -56,6 +71,7 @@ means a fresh process and an empty reader mirror.
   scripts/bench-scale --binary target/release/fyrr --rows 3000000 --keep
   scripts/bench-scale --reuse DIR                  # queries only, same namespace
   scripts/bench-scale --reuse DIR --maintain --maintain-step 1h
+  scripts/bench-scale --reuse DIR --authorization
 
 `--keep` leaves the namespace under `--dir` (about 6 GB at 3,000,000 rows) and
 prints its directory on stderr first. Delete it when done. The script writes a
@@ -97,6 +113,7 @@ WRITE_ROWS = 50000
 K = 10
 NAMESPACE = "bench-scale"
 SUBJECTS = (("all", 1), ("p10", 10), ("p1", 100))  # name, one row in N is readable
+REPS = 5  # API keys per subject, and warm dense queries per key, of --authorization
 LANES = ("dense", "fts", "hybrid")
 WRITER_CORES = "0-3"
 MAINTAIN_RUNS = 8
@@ -218,8 +235,8 @@ class Corpus:
             vector = ",".join([table[v + offset] for v in vectors[n].tolist()])
             text = " ".join([words[t] for t in tokens[n].tolist()])
             rows.append(
-                '{"id":"r%d","text":"%s","readers":[%s],"vector":[%s]}'
-                % (row, text, readers, vector)
+                '{"id":"r%d","text":"%s","parity":"%s","readers":[%s],"vector":[%s]}'
+                % (row, text, "odd" if row % 2 else "even", readers, vector)
             )
         return ('{"upserts":[%s]}' % ",".join(rows)).encode()
 
@@ -333,6 +350,15 @@ def telemetry_medians(samples):
     return medians
 
 
+def subject_keys():
+    """(subject, key name, environment variable) of every subject key: the
+    first of a subject is named after it, the others `<subject>-<n>`."""
+    for name, _ in SUBJECTS:
+        for n in range(1, REPS + 1):
+            key = name if n == 1 else "%s-%d" % (name, n)
+            yield name, key, "FYRR_BENCH_KEY_" + key.upper().replace("-", "_")
+
+
 def write_config(
     work,
     writer_address,
@@ -351,13 +377,14 @@ def write_config(
     admin = "[[identity.api_keys]]\nname = 'admin'\nkey = { env = 'FYRR_BENCH_ADMIN_KEY' }\n"
     admin += "roles = ['read', 'admin']\nreaders = ['grp:all']\n"
     subjects = "".join(
-        "[[identity.api_keys]]\nname = '%s'\nkey = { env = 'FYRR_BENCH_KEY_%s' }\n"
-        "readers = ['%s']\n"
-        % (name, name.upper(), "grp:all" if name == "all" else "usr:" + name)
-        for name, _ in SUBJECTS
+        "[[identity.api_keys]]\nname = '%s'\nkey = { env = '%s' }\n"
+        "readers = ['%s']\n" % (key, env, "grp:all" if name == "all" else "usr:" + name)
+        for name, key, env in subject_keys()
+        if env in keys["env"]
     )
     config.write_text(
-        '[namespace]\nname = "%s"\n[storage]\nuri = "file://%s"\n'
+        '[namespace]\nname = "%s"\n[namespace.attributes]\nparity = "string"\n'
+        '[storage]\nuri = "file://%s"\n'
         '[embedding]\nendpoint = "http://127.0.0.1:9/v1"\nmodel = "caller-supplied"\n'
         "dimensions = %d\n"
         '[identity]\nhashing_key = { env = "FYRR_BENCH_HASHING_KEY" }\n'
@@ -704,7 +731,9 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
                         % (subject, WARM_LIMIT, state)
                     ) from None
                 if state and (
-                    state["warm_ready"] or state["state"] == "cold" or cache_degraded(run)
+                    state["warm_ready"]
+                    or state["state"] == "cold"
+                    or cache_degraded(run)
                 ):
                     break
                 answer, took, error = search("dense", n % args.queries + 1, deadline)
@@ -911,6 +940,293 @@ def isolated_admission(run, memory_max_bytes, vectors):
     return results
 
 
+AUTHORIZATION_METRICS = (
+    "fyrr_reader_admission_",
+    "fyrr_reader_partition_walk_",
+    "fyrr_reader_filter_mask_",
+)
+
+
+def authorization_metrics(address):
+    """The reader's authorization counters and histogram sums and counts, by
+    series (`name{labels}`); buckets are left out."""
+    host, port = address.split(":")
+    connection = http.client.HTTPConnection(host, int(port), timeout=60)
+    connection.request("GET", "/metrics")
+    text = connection.getresponse().read().decode()
+    connection.close()
+    out = {}
+    for line in text.splitlines():
+        if line.startswith(AUTHORIZATION_METRICS) and "_bucket" not in line:
+            series, value = line.rsplit(" ", 1)
+            out[series] = float(value)
+    return out
+
+
+def cpu_seconds(pid):
+    """utime + stime of a process: fields 14 and 15 of `/proc/<pid>/stat`."""
+    fields = Path("/proc/%d/stat" % pid).read_text().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def metric(sample, name, labels=""):
+    """A series of a request's metric change, 0 when it did not change."""
+    return sample["metrics"].get("%s{%s}" % (name, labels) if labels else name, 0.0)
+
+
+def spread(values):
+    if not values:
+        return None
+    return {
+        "n": len(values),
+        "median": round(statistics.median(values), 2),
+        "min": round(min(values), 2),
+        "max": round(max(values), 2),
+    }
+
+
+def authorization(run, memory_max_bytes, vectors, texts, out):
+    """See `--authorization` in the module documentation."""
+    args = run.args
+    env = run.secrets["env"]
+    admin = env["FYRR_BENCH_ADMIN_KEY"]
+    path = "/v1/namespaces/%s/query" % NAMESPACE
+    if run.run_measured(["writer", "keys"], pin=False)[2]:
+        raise SystemExit("writer keys failed")
+    out["memory_max_bytes"] = memory_max_bytes
+    out["shape"] = run.status()
+    remove(run.work, run.work / "mirror")
+    reader = run.spawn(["reader", "serve"], memory_max_bytes)
+    read = Server(run.reader_address)
+
+    def measured(key, body):
+        before = authorization_metrics(run.metrics_address)
+        cpu = cpu_seconds(reader.pid)
+        status, answer, took = read.call(
+            "POST", path, key, json.dumps(body).encode(), timeout=310
+        )
+        cpu = cpu_seconds(reader.pid) - cpu
+        after = authorization_metrics(run.metrics_address)
+        sample = {
+            "status": status,
+            "ms": round(took * 1000, 1),
+            "cpu_ms": round(cpu * 1000, 1),
+            "metrics": {
+                k: round(v - before.get(k, 0.0), 6)
+                for k, v in after.items()
+                if v != before.get(k, 0.0)
+            },
+        }
+        if status != 200:
+            sample["answer"] = answer
+        return sample
+
+    def dense(n, **extra):
+        return {"limit": K, "vector": [float(x) for x in vectors[n]], **extra}
+
+    def fts(n, **extra):
+        return {"limit": K, "query": texts[n], **extra}
+
+    try:
+        if wait_ready(read, admin, reader.pid) is None:
+            out["ready_error"] = (
+                (run.work / "reader-serve.stderr").read_text().splitlines()[-5:]
+            )
+            return
+        out["admin_first_dense"] = measured(admin, dense(0))
+        deadline, state = time.perf_counter() + WARM_LIMIT, None
+        while not (state and (state["warm_ready"] or state["state"] == "cold")):
+            if cache_degraded(run):
+                break
+            try:
+                state = readiness(read, admin, deadline) or state
+            except TimeoutError:
+                raise SystemExit("reader not warm after %d s" % WARM_LIMIT) from None
+            time.sleep(1)
+        out["readiness"] = state
+        out["native_cache_degraded"] = cache_degraded(run)
+        # The mask build (first full-text query) and the walk (first dense
+        # query) of each key, then its warm dense queries.
+        out["keys"] = []
+        order = list(subject_keys())
+        if args.reverse_subjects:
+            order.reverse()
+        out["order"] = [key for _, key, _ in order]
+        for subject, key, env_ in order:
+            entry = {"subject": subject, "key": key}
+            entry["first_fts"] = measured(env[env_], fts(0))
+            entry["first_dense"] = measured(env[env_], dense(0))
+            entry["warm_dense"] = [
+                measured(env[env_], dense(n)) for n in range(1, REPS + 1)
+            ]
+            out["keys"].append(entry)
+            print(
+                "%s: first fts %s ms, first dense %s ms, warm dense %s ms"
+                % (
+                    key,
+                    entry["first_fts"]["ms"],
+                    entry["first_dense"]["ms"],
+                    [w["ms"] for w in entry["warm_dense"]],
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+        # Filtered to the even rows, on each subject's first key.
+        out["filtered"] = []
+        even = {"field": "parity", "op": "eq", "value": "even"}
+        for subject, key, env_ in subject_keys():
+            if key != subject:
+                continue
+            for lane, body in (
+                ("dense", lambda n: dense(n, filter=even)),
+                ("hybrid", lambda n: dense(n, query=texts[n], filter=even)),
+            ):
+                samples = [
+                    measured(env[env_], body(n))
+                    for n in range(1, args.filter_queries + 1)
+                ]
+                out["filtered"].append(
+                    {"subject": subject, "lane": lane, "samples": samples}
+                )
+                print(
+                    "filtered %s %s: p50 %s ms"
+                    % (
+                        subject,
+                        lane,
+                        statistics.median(x["ms"] for x in samples),
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+    finally:
+        out["reader_peak_rss_mib"] = run.stop(reader)
+    out["summary"] = authorization_summary(out)
+
+
+def authorization_summary(out):
+    """Medians and ranges per subject, from the samples of `authorization`."""
+    build = "fyrr_reader_admission_build_seconds_sum"
+    walk = "fyrr_reader_partition_walk_seconds_sum"
+    mask = "fyrr_reader_filter_mask_seconds_sum"
+    summary = {}
+    for subject, _ in SUBJECTS:
+        keys = [k for k in out.get("keys", []) if k["subject"] == subject]
+        # A key with any answer but 200 (a deadline) is left out of the summary.
+        answered = [
+            k
+            for k in keys
+            if all(
+                x["status"] == 200
+                for x in [k["first_fts"], k["first_dense"], *k["warm_dense"]]
+            )
+        ]
+        keys_failed = len(keys) - len(answered)
+        keys = answered
+        warm = [statistics.median(w["ms"] for w in k["warm_dense"]) for k in keys]
+        line = {
+            "keys_failed": keys_failed,
+            "admission_build_ms": spread(
+                [
+                    1000 * metric(k["first_fts"], build, 'retired="0"')
+                    + 1000 * metric(k["first_fts"], build, 'retired="1"')
+                    for k in keys
+                ]
+            ),
+            "admission_rows": spread(
+                [
+                    metric(
+                        k["first_fts"],
+                        "fyrr_reader_admission_rows_total",
+                        'retired="0"',
+                    )
+                    + metric(
+                        k["first_fts"],
+                        "fyrr_reader_admission_rows_total",
+                        'retired="1"',
+                    )
+                    for k in keys
+                ]
+            ),
+            "first_fts_ms": spread([k["first_fts"]["ms"] for k in keys]),
+            "first_fts_cpu_ms": spread([k["first_fts"]["cpu_ms"] for k in keys]),
+            "walk_roots_ms": spread(
+                [1000 * metric(k["first_dense"], walk, 'phase="roots"') for k in keys]
+            ),
+            "walk_partitions_ms": spread(
+                [
+                    1000 * metric(k["first_dense"], walk, 'phase="partitions"')
+                    for k in keys
+                ]
+            ),
+            "walk_partitions": spread(
+                [
+                    metric(
+                        k["first_dense"], "fyrr_reader_partition_walk_partitions_total"
+                    )
+                    for k in keys
+                ]
+            ),
+            "walk_rows": spread(
+                [
+                    metric(k["first_dense"], "fyrr_reader_partition_walk_rows_total")
+                    for k in keys
+                ]
+            ),
+            "first_dense_ms": spread([k["first_dense"]["ms"] for k in keys]),
+            "first_dense_cpu_ms": spread([k["first_dense"]["cpu_ms"] for k in keys]),
+            "warm_dense_median_ms": spread(warm),
+            "warm_dense_cpu_ms": spread(
+                [statistics.median(w["cpu_ms"] for w in k["warm_dense"]) for k in keys]
+            ),
+            "first_dense_minus_warm_ms": spread(
+                [k["first_dense"]["ms"] - w for k, w in zip(keys, warm)]
+            ),
+        }
+        for case in out.get("filtered", []):
+            if case["subject"] != subject:
+                continue
+            samples = [x for x in case["samples"] if x["status"] == 200]
+            masks = sorted(1000 * metric(x, mask, 'kind="filter"') for x in samples)
+            times = sorted(x["ms"] for x in samples)
+            if samples:
+                line["filtered_" + case["lane"]] = {
+                    "n": len(samples),
+                    "errors": len(case["samples"]) - len(samples),
+                    "request_p50_ms": round(percentile(times, 0.5), 2),
+                    "request_p95_ms": round(percentile(times, 0.95), 2),
+                    "filter_mask_p50_ms": round(percentile(masks, 0.5), 2),
+                    "filter_mask_p95_ms": round(percentile(masks, 0.95), 2),
+                    "filter_mask_rows_median": statistics.median(
+                        metric(x, "fyrr_reader_filter_mask_rows_total", 'kind="filter"')
+                        for x in samples
+                    ),
+                    "filter_mask_share_median": round(
+                        statistics.median(
+                            1000 * metric(x, mask, 'kind="filter"') / x["ms"]
+                            for x in samples
+                        ),
+                        3,
+                    ),
+                }
+        summary[subject] = line
+    return summary
+
+
+def authorization_table(out):
+    print(
+        "\nauthorization, median (min-max) over %d keys per subject" % REPS,
+        file=sys.stderr,
+    )
+    print("shape %s" % out.get("shape"), file=sys.stderr)
+    for subject, line in out.get("summary", {}).items():
+        print("%s:" % subject, file=sys.stderr)
+        for name, value in line.items():
+            text = value
+            if isinstance(value, dict) and "median" in value:
+                text = "%s (%s-%s)" % (value["median"], value["min"], value["max"])
+            print("  %-28s %s" % (name, text), file=sys.stderr)
+
+
 def exact_top(stored, unit, every):
     """The 10 nearest of every query among the rows 0, every, 2*every, ... ."""
     best_score = np.full((len(unit), K), -2.0, dtype=np.float32)
@@ -1012,6 +1328,22 @@ def main():
         help="with --reuse: run `writer maintain` again, once, before the queries",
     )
     parser.add_argument("--reuse", help="a kept namespace: skip the load")
+    parser.add_argument(
+        "--authorization",
+        action="store_true",
+        help="measure the authorization work of #750 instead of the arms",
+    )
+    parser.add_argument(
+        "--reverse-subjects",
+        action="store_true",
+        help="with --authorization: the keys from the last subject to the first",
+    )
+    parser.add_argument(
+        "--filter-queries",
+        type=int,
+        default=100,
+        help="with --authorization: filtered dense and hybrid queries per subject",
+    )
     args = parser.parse_args()
     if args.rows % WRITE_ROWS and args.rows > WRITE_ROWS:
         raise SystemExit("--rows must be a multiple of %d" % WRITE_ROWS)
@@ -1024,6 +1356,12 @@ def main():
             raise SystemExit("%s is not a directory this script created" % work)
         secrets_ = json.loads((work / "secrets.json").read_text())
         loaded = json.loads((work / "load.json").read_text())
+        if args.authorization:
+            # A namespace loaded before the keys of --authorization gets them;
+            # they are published by `writer keys` before the queries.
+            for _, _, env_ in subject_keys():
+                secrets_["env"].setdefault(env_, "fyrr_key_" + secrets.token_hex(32))
+            (work / "secrets.json").write_text(json.dumps(secrets_))
         args.dimensions, args.rows = secrets_["dimensions"], loaded["rows"]
     else:
         # Local storage refuses a path with a symlink in it.
@@ -1036,10 +1374,10 @@ def main():
             for name in ("FYRR_BENCH_HASHING_KEY", "FYRR_BENCH_ENCRYPTION_KEY")
         }
         env["FYRR_BENCH_OPERATOR"] = secrets.token_hex(16)
-        for name in ["WRITE_KEY", "ADMIN_KEY"] + [
-            "KEY_" + n.upper() for n, _ in SUBJECTS
+        for name in ["FYRR_BENCH_WRITE_KEY", "FYRR_BENCH_ADMIN_KEY"] + [
+            env_ for _, _, env_ in subject_keys()
         ]:
-            env["FYRR_BENCH_" + name] = "fyrr_key_" + secrets.token_hex(32)
+            env[name] = "fyrr_key_" + secrets.token_hex(32)
         secrets_ = {"dimensions": args.dimensions, "env": env}
         (work / "secrets.json").write_text(json.dumps(secrets_))
         (work / "secrets.json").chmod(0o600)
@@ -1055,11 +1393,17 @@ def main():
         else:
             report["load"] = load(run, corpus)
             (work / "load.json").write_text(json.dumps(report["load"], indent=2))
-        vectors, texts = corpus.queries(args.queries + 1)
-        stored = corpus.stored()
-        report["arms"] = []
-        for memory in args.memory:
-            arm(run, corpus, memory, vectors, texts, stored, report["arms"])
+        vectors, texts = corpus.queries(max(args.queries, args.filter_queries) + 1)
+        stored = None if args.authorization else corpus.stored()
+        if args.authorization:
+            report["authorization"] = {}
+            authorization(
+                run, max(args.memory), vectors, texts, report["authorization"]
+            )
+        else:
+            report["arms"] = []
+            for memory in args.memory:
+                arm(run, corpus, memory, vectors, texts, stored, report["arms"])
     except BaseException as error:
         # The arms measured so far are not lost with the run.
         report["error"] = str(error) or type(error).__name__
@@ -1083,12 +1427,18 @@ def main():
             "queries": args.queries,
             "version": version,
             "commit": commit,
-            "machine": {**machine(), "storage": storage(work if work.exists() else ROOT)},
+            "machine": {
+                **machine(),
+                "storage": storage(work if work.exists() else ROOT),
+            },
             "writer": "taskset -c %s, writer.threads = 2" % WRITER_CORES,
         }
     )
     print(json.dumps(report, indent=2))
-    table(report)
+    if args.authorization:
+        authorization_table(report["authorization"])
+    else:
+        table(report)
 
 
 if __name__ == "__main__":
