@@ -496,8 +496,14 @@ mod tests {
         .join()
         .unwrap();
         let text = render();
-        assert!(text.contains("test_late_total{when=\"running\"} 1\n"), "{text}");
-        assert!(text.contains("test_late_total{when=\"dropped\"} 1\n"), "{text}");
+        assert!(
+            text.contains("test_late_total{when=\"running\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("test_late_total{when=\"dropped\"} 1\n"),
+            "{text}"
+        );
     }
 
     /// The metrics listener serves through the one accept loop: a scrape after

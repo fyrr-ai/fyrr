@@ -320,62 +320,65 @@ impl Namespaces {
         let (this, name) = (self.clone(), name.to_owned());
         let namespaces = self.clone();
         tokio::spawn(async move {
-            let opened = cell.get_or_try_init(|| async move {
-                // A namespace that is closing holds its place until it is gone.
-                let permit = tokio::time::timeout(IO_TIMEOUT, this.slots.clone().acquire_owned())
-                    .await
-                    .map_err(|_| Busy)?
-                    .map_err(|_| Busy)?;
-                let config = this.config(&name);
-                // The mirror of the configured namespace: one budget for all.
-                let mirror =
-                    crate::search::PreparedReader::mirror_dataset_directory(&this.process)?;
-                let slot = Slot {
-                    closed: this.closed.clone(),
-                    _permit: permit,
-                };
-                let reader = loop {
-                    let reader = crate::search::PreparedReader::open_in(
-                        &config,
-                        this.budget.clone(),
-                        crate::search::AUTHORIZATION_CACHE_MAX_BYTES / MAX_OPEN_NAMESPACES,
-                        Some(mirror.clone()),
-                    )
-                    .await?;
-                    let funded = reader.readiness_state();
-                    if funded.state != crate::generation::GenerationState::Cold
-                        && !funded.cache_degraded
-                    {
-                        break reader;
-                    }
-                    // The envelope is shared by every open namespace: one it
-                    // cannot fund in full takes the memory of the least
-                    // recently used one that serves nothing, once that has ended.
-                    let closed = this.closed.notified();
-                    tokio::pin!(closed);
-                    closed.as_mut().enable();
-                    if !this.close_idle(None, "memory_budget") {
-                        break reader;
-                    }
-                    drop(reader);
-                    let _ = tokio::time::timeout(IO_TIMEOUT, closed).await;
-                };
-                let config = reader.config.clone();
-                let admission = Served::admission_of(&reader, this.api_keys.clone());
-                let room = crate::serve::Room {
-                    name: name.clone(),
-                    asks: this.asks.clone(),
-                    reply: Arc::default(),
-                };
-                let service = crate::serve::start_guarded(reader, slot, true, Some(room)).await?;
-                Ok(Arc::new(Served {
-                    config,
-                    admission,
-                    service,
-                }))
-            })
-            .await
-            .cloned();
+            let opened = cell
+                .get_or_try_init(|| async move {
+                    // A namespace that is closing holds its place until it is gone.
+                    let permit =
+                        tokio::time::timeout(IO_TIMEOUT, this.slots.clone().acquire_owned())
+                            .await
+                            .map_err(|_| Busy)?
+                            .map_err(|_| Busy)?;
+                    let config = this.config(&name);
+                    // The mirror of the configured namespace: one budget for all.
+                    let mirror =
+                        crate::search::PreparedReader::mirror_dataset_directory(&this.process)?;
+                    let slot = Slot {
+                        closed: this.closed.clone(),
+                        _permit: permit,
+                    };
+                    let reader = loop {
+                        let reader = crate::search::PreparedReader::open_in(
+                            &config,
+                            this.budget.clone(),
+                            crate::search::AUTHORIZATION_CACHE_MAX_BYTES / MAX_OPEN_NAMESPACES,
+                            Some(mirror.clone()),
+                        )
+                        .await?;
+                        let funded = reader.readiness_state();
+                        if funded.state != crate::generation::GenerationState::Cold
+                            && !funded.cache_degraded
+                        {
+                            break reader;
+                        }
+                        // The envelope is shared by every open namespace: one it
+                        // cannot fund in full takes the memory of the least
+                        // recently used one that serves nothing, once that has ended.
+                        let closed = this.closed.notified();
+                        tokio::pin!(closed);
+                        closed.as_mut().enable();
+                        if !this.close_idle(None, "memory_budget") {
+                            break reader;
+                        }
+                        drop(reader);
+                        let _ = tokio::time::timeout(IO_TIMEOUT, closed).await;
+                    };
+                    let config = reader.config.clone();
+                    let admission = Served::admission_of(&reader, this.api_keys.clone());
+                    let room = crate::serve::Room {
+                        name: name.clone(),
+                        asks: this.asks.clone(),
+                        reply: Arc::default(),
+                    };
+                    let service =
+                        crate::serve::start_guarded(reader, slot, true, Some(room)).await?;
+                    Ok(Arc::new(Served {
+                        config,
+                        admission,
+                        service,
+                    }))
+                })
+                .await
+                .cloned();
             // Here, not in the caller, which may have stopped waiting.
             if opened.is_ok() {
                 report_open(&crate::sync::lock(&namespaces.open));
