@@ -1741,6 +1741,51 @@ async fn a_copy_repaired_while_a_reader_waits_to_discard_it_is_kept() {
     );
 }
 
+/// A copy put in place of a stale one while a reader waits to discard it, and
+/// stale for that reader too, is discarded as the first: a range is then read
+/// in pages, as main reads it, not by downloading the whole object.
+#[tokio::test]
+async fn a_replacement_stale_for_the_waiting_reader_keeps_its_range_read_paged() {
+    let budget = 16 << 20;
+    let f = PagedFixture::at("blob-replaced-stale", budget, "_indices/u/aux.idx").await;
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    // The object is created again with another length: the kept copy is stale.
+    let mut files = f.files.clone();
+    let first = vec![1u8; 3 << 20];
+    f.source.delete(&f.path).await.unwrap();
+    f.source.put(&f.path, first.clone().into()).await.unwrap();
+    files[0].size_bytes = first.len() as u64;
+    let _older = f.mirror.pin(&files).await.unwrap();
+    // One reader opens the stale copy and waits before it takes the locks.
+    let gate = f.mirror.verified_read.clone();
+    gate.enabled.store(true, Ordering::SeqCst);
+    let reading = tokio::spawn({
+        let store = f.store.clone();
+        let path = f.path.clone();
+        async move { store.get_range(&path, 0..10).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+        .await
+        .unwrap();
+    // Another process pins a later object of another length and keeps it.
+    let newer = bound_mirror(&f.directory, budget);
+    let second = vec![2u8; first.len() + 1];
+    f.source.delete(&f.path).await.unwrap();
+    f.source.put(&f.path, second.into()).await.unwrap();
+    files[0].size_bytes = first.len() as u64 + 1;
+    let _newer = newer.pin(&files).await.unwrap();
+    newer.prewarm(f.source.clone(), &files).await.unwrap();
+    // The object of the waiting reader's length is created again.
+    f.source.delete(&f.path).await.unwrap();
+    f.source.put(&f.path, vec![3u8; first.len()].into()).await.unwrap();
+    let before = f.mirror.totals();
+    gate.release.add_permits(1);
+    assert_eq!(reading.await.unwrap().unwrap().as_ref(), &[3u8; 10]);
+    let after = f.mirror.totals();
+    assert_eq!(after.requests - before.requests, 1);
+    assert_eq!(after.bytes - before.bytes, 4096, "one page, as main reads it");
+}
+
 /// An object whose size is not the manifest's is never kept, so no later read
 /// serves it.
 #[tokio::test]

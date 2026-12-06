@@ -234,7 +234,7 @@ impl MirrorStore {
         if crate::sync::lock(&self.oversized).contains(&file) && fill.is_none() {
             return self.pass_through(location, options, &counters).await;
         }
-        if let Some((opened, metadata)) = self
+        while let Some((opened, metadata)) = self
             .open_verified_blob(&file)
             .await
             .map_err(|_| Self::failure())?
@@ -244,9 +244,10 @@ impl MirrorStore {
                 self.record(&counters, Io::Hit, 1);
                 return Ok(result);
             }
-            // Only the copy found stale is discarded: another reader may have
-            // repaired it meanwhile, which population then serves. The copy
-            // is held open until then, so its inode is not reused.
+            // Only the copy found stale is discarded. One another reader put
+            // in its place meanwhile is checked as this one was: served if it
+            // has the manifest's length, discarded otherwise. The copy is held
+            // open until then, so its inode is not reused.
             let _lock = self.lock.lock().await;
             let _host = self.host_lock().await.map_err(|_| Self::failure())?;
             if file
@@ -254,6 +255,7 @@ impl MirrorStore {
                 .is_ok_and(|now| now.ino() == metadata.ino())
             {
                 self.discard_blob(&file)?;
+                break;
             }
             drop(opened);
         }
