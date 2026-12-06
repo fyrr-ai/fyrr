@@ -199,6 +199,17 @@ impl Reader {
         })
         .await
     }
+    /// Starts `reader serve` on `config` with HTTP and its defaults, and
+    /// returns at once, whether it answers or not.
+    pub(super) fn spawn_http(config: &Path, root: &Path) -> Self {
+        Self::spawn_appended(config, root, |address, base| {
+            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+        })
+    }
+    /// How the reader process ended, if it has.
+    pub(super) fn exited(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().unwrap()
+    }
     /// Starts `reader serve` on `config` with the text `appended` builds for
     /// the reserved listen address and public base URL.
     pub(super) async fn start_appended(
@@ -206,36 +217,7 @@ impl Reader {
         root: &Path,
         appended: impl FnOnce(&std::net::SocketAddr, &str) -> String,
     ) -> Self {
-        let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reserve.local_addr().unwrap();
-        drop(reserve);
-        let base = format!("http://{address}");
-        let config_http = root.join(format!("http-{address}.toml"));
-        let config_text = std::fs::read_to_string(config).unwrap();
-        std::fs::write(
-            &config_http,
-            format!("{config_text}{}", appended(&address, &base)),
-        )
-        .unwrap();
-        let stderr = root.join(format!("http-{address}.stderr"));
-        let child = host_command(&config_http)
-            .args(["reader", "serve"])
-            .env("FYRR_HTTP_OPERATOR", "owned-http-operator-canary")
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap();
-        let mut reader = Self {
-            child,
-            base,
-            client: Client::builder()
-                .timeout(Duration::from_secs(15))
-                // An early 413 can close a socket still retained by the client pool.
-                .pool_max_idle_per_host(0)
-                .build()
-                .unwrap(),
-            stderr,
-        };
+        let mut reader = Self::spawn_appended(config, root, appended);
         let startup_deadline = std::time::Instant::now() + Duration::from_secs(300);
         while std::time::Instant::now() < startup_deadline {
             if ready_request(
@@ -273,6 +255,42 @@ impl Reader {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("HTTP reader startup");
+    }
+    fn spawn_appended(
+        config: &Path,
+        root: &Path,
+        appended: impl FnOnce(&std::net::SocketAddr, &str) -> String,
+    ) -> Self {
+        let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reserve.local_addr().unwrap();
+        drop(reserve);
+        let base = format!("http://{address}");
+        let config_http = root.join(format!("http-{address}.toml"));
+        let config_text = std::fs::read_to_string(config).unwrap();
+        std::fs::write(
+            &config_http,
+            format!("{config_text}{}", appended(&address, &base)),
+        )
+        .unwrap();
+        let stderr = root.join(format!("http-{address}.stderr"));
+        let child = host_command(&config_http)
+            .args(["reader", "serve"])
+            .env("FYRR_HTTP_OPERATOR", "owned-http-operator-canary")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
+        Self {
+            child,
+            base,
+            client: Client::builder()
+                .timeout(Duration::from_secs(15))
+                // An early 413 can close a socket still retained by the client pool.
+                .pool_max_idle_per_host(0)
+                .build()
+                .unwrap(),
+            stderr,
+        }
     }
     /// `POST /v1/namespaces/{path}` as `key`: the status and the body.
     pub(super) async fn post(

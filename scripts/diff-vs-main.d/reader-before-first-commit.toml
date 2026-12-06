@@ -1,0 +1,108 @@
+# `reader serve` over HTTP started before the namespace's first content
+# publication (#926). Main exits with `publication_unavailable`. The branch
+# answers `503 publication_unavailable` on every route, `/readyz` included,
+# until a version check finds the first publication, and then serves it. A
+# reader started after the commit answers as main's does.
+
+storage = ["local"]
+
+[fixture]
+documents = 8
+publish = false
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[expect]]
+match = '^(start before the first commit|readyz before the first commit|query before the first commit|readyz after the first commit|query through the waiting reader|stop the waiting reader) \| '
+why = "main exits before the first publication; the branch waits for it, answers 503 publication_unavailable meanwhile, then serves (#926)"
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:deny"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "start before the first commit"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = { path = "/readyz", status = 503 }
+timeout = 60
+snapshot = false
+
+[[step]]
+name = "readyz before the first commit"
+http = { method = "GET", path = "/readyz" }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "query before the first commit"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+# The waiting reader looks again at its next version check (30 s by default).
+[[step]]
+name = "readyz after the first commit"
+sleep = 40
+http = { method = "GET", path = "/readyz" }
+requests = false
+snapshot = false
+
+[[step]]
+name = "query through the waiting reader"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "stop the waiting reader"
+stop = "reader"
+snapshot = false
+
+[[step]]
+name = "start after the first commit"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "query after the first commit"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

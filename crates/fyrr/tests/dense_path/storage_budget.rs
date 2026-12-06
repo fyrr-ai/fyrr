@@ -454,6 +454,79 @@ async fn answered(send: impl Fn() -> reqwest::RequestBuilder) -> (u16, String) {
     answer
 }
 
+/// `reader serve` over HTTP before its namespace has a content publication
+/// does not exit (#926): it answers every request, `/readyz` included,
+/// `503 publication_unavailable` until the first commit, then becomes ready on
+/// the same address and answers queries; SIGTERM ends it with success.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_reader_started_before_the_first_commit_waits_for_it() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let key = format!("fyrr_key_{:064}", 6);
+    let text = format!(
+        "{}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nreaders=['usr:budget']\n",
+        checked_every(&config, "1s")
+    );
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    let mut reader = super::http_mcp::Reader::spawn_http(&config, &root);
+    let readyz = |reader: &super::http_mcp::Reader| {
+        reader.client.get(format!("{}/readyz", reader.base)).send()
+    };
+    // Several version checks pass with no publication: the reader keeps waiting.
+    let waiting = std::time::Instant::now() + Duration::from_secs(4);
+    let mut answered = 0;
+    while std::time::Instant::now() < waiting || answered == 0 {
+        assert!(reader.exited().is_none(), "{}", reader.stderr_text());
+        if let Ok(response) = readyz(&reader).await {
+            assert_eq!(response.status(), 503);
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"error": "publication_unavailable"})
+            );
+            answered += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, body) = reader
+        .post(&key, "dense-fixture/query", &json!({"query": "ledger"}))
+        .await;
+    assert_eq!(
+        (status, body),
+        (503, json!({"error": "publication_unavailable"}))
+    );
+    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
+    // The commit binds the declared key to the namespace, so it reads the key.
+    with_budget_key(&config, &["writer", "commit"], &key);
+    with_budget_key(&config, &["writer", "keys"], &key);
+    let ready = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        assert!(reader.exited().is_none(), "{}", reader.stderr_text());
+        if readyz(&reader)
+            .await
+            .is_ok_and(|response| response.status() == 200)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < ready,
+            "{}",
+            reader.stderr_text()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, body) = reader
+        .post(&key, "dense-fixture/query", &json!({"query": "ledger"}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["metadata"]["publication_id"].is_string(), "{body}");
+    reader.stop().await;
+}
+
 /// `/readyz` answers from what the version checks hold: probes read no
 /// storage. It answers not-ready after a check that failed, here one that
 /// cannot read a new publication's manifest while the head stays readable, and
