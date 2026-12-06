@@ -7,6 +7,25 @@
 # namespace: its request has no answer within 15 s, and the writes after it
 # none either.
 
+# The `want` of "delete where" fails against main, whose request has no answer:
+# it shows the stuck commit. Against a revision with this change both sides
+# answer 400.
+[[expect]]
+match = '^condition on a new document \| '
+why = "refused when it arrives with 400 condition_invalid; main accepted it with 200 and wrote the document (#399 N129)"
+
+[[expect]]
+match = '^(delete where|condition on a live document) \| '
+why = "refused when it arrives with 400 filter_invalid or condition_invalid; main accepted the delete_where, which then failed the commit at every retry, and this request waited behind it (#399 N129)"
+
+[[expect]]
+match = '^a later write \| '
+why = "answered and published; on main it waited behind the stuck commit (#399 N129)"
+
+[[expect]]
+match = '^stop the writer \| (messages\[\d+\]|state\.rows\._api/(later|n)): '
+why = "main logged commit_failed changed_row_scan_failed at every retry and published neither the new document's refusal nor the later write; the branch published the later write (#399 N129)"
+
 [fixture]
 sources = false
 env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
