@@ -1,0 +1,73 @@
+# `writer serve` pulls its directory inside its loop, as on main; a stop ends the
+# pull's read. While the pull holds the lease, a write to the configured
+# namespace and one to another namespace wait for it, as on main, and every
+# storage request of the service's life equals main's.
+#
+# The Keycloak realm answers each membership request 4 s late: with one user
+# the pull holds the lease about 12 s from the service's start.
+
+[fixture]
+sources = false
+keycloak = { users = 1, groups = 1, delay_ms = 4000 }
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "namespace create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+# The directory timer fires as the service starts: the pull takes the lease.
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "a write to the configured namespace during the pull"
+sleep = 1
+http = { async = "held", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "held", text = "held", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "a write to another namespace during the pull"
+http = { async = "other", method = "POST", path = "/v1/namespaces/diff-other/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "other", text = "other", vector = { "$vector" = 1 } }] } }
+snapshot = false
+
+[[step]]
+name = "the other namespace's answer"
+collect = "other"
+snapshot = false
+
+[[step]]
+name = "the configured namespace's answer"
+collect = "held"
+
+# Every storage request of the service's life, the pull's included.
+[[step]]
+name = "stop the writer"
+stop = "writer"
+requests = true
