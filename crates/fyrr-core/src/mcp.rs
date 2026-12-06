@@ -41,7 +41,7 @@ impl fmt::Display for McpTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // The microseconds of the second as `%.6f` writes them: a leap second
         // (`:60`) holds its fraction above one second.
-        let format = if self.0.nanosecond() / 1_000 % 1_000_000 == 0 {
+        let format = if (self.0.nanosecond() / 1_000).is_multiple_of(1_000_000) {
             "%Y-%m-%dT%H:%M:%SZ"
         } else {
             "%Y-%m-%dT%H:%M:%S%.6fZ"
@@ -1855,9 +1855,15 @@ mod tests {
             time("2016-12-31T23:59:60.5Z").to_string(),
             "2016-12-31T23:59:60.500000Z"
         );
-        assert_eq!(time("2016-12-31T23:59:60Z").to_string(), "2016-12-31T23:59:60Z");
+        assert_eq!(
+            time("2016-12-31T23:59:60Z").to_string(),
+            "2016-12-31T23:59:60Z"
+        );
         let text = serde_json::to_value(time("2016-12-31T23:59:60.000001Z")).unwrap();
         assert_eq!(text, json!("2016-12-31T23:59:60.000001Z"));
-        assert_eq!(time(text.as_str().unwrap()), time("2016-12-31T23:59:60.000001Z"));
+        assert_eq!(
+            time(text.as_str().unwrap()),
+            time("2016-12-31T23:59:60.000001Z")
+        );
     }
 }
