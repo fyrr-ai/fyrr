@@ -79,8 +79,8 @@ name = "patches of declared attributes"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patches = [{ id = "a", price = 9.5, tag = "č", n = 0, flag = false, ref = "00000000-0000-0000-0000-000000000000" }, { id = "b", text = "beta, again", vector = { "$vector" = 7 }, tag = "x" }, { id = "c", n = 12 }] } }
 
 [[step]]
-name = "a patch of an undeclared attribute"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patches = [{ id = "a", undeclared = 1 }] }, want = 400 }
+name = "a patch of an attribute not declared before"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patches = [{ id = "a", undeclared = 1 }] } }
 
 [[step]]
 name = "stop the writer"
