@@ -1,0 +1,56 @@
+# #756: a maintenance run killed after it wrote a publication manifest and before
+# the head names it, then one whose manifest write is applied and its reply lost.
+# Neither process may hold a manifest the head does not serve: the next run
+# reads the served manifest from storage, as main does.
+
+storage = ["local"]
+
+[[expect]]
+match = '^(writer maintain crashed after a manifest|writer maintain with a reply lost|writer maintain after both) \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): \d+ -> \d+$'
+why = "no step reads back the manifest the step before it wrote; the run after the crash and the lost reply reads the served one from storage, as main does"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain crashed after a manifest"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [{ phase = "after", method = "PUT", path = "/publications/", nth = 3, do = "crash" }]
+
+[[step]]
+name = "the crashed lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "writer maintain with a reply lost"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [{ phase = "after", method = "PUT", path = "/publications/", nth = 2, do = "fail" }]
+
+[[step]]
+name = "the lease of the lost reply expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "writer maintain after both"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"

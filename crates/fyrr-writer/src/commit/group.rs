@@ -247,7 +247,9 @@ pub(crate) async fn commit_as(
         None,
         read_by.as_ref().zip(previous_manifest.as_ref()),
     )
-    .await?;
+    .await?
+    .1
+    .lance_version;
     stage(stage_timings, "publication", publication_start);
     Ok(version)
 }

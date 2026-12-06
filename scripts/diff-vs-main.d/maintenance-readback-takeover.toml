@@ -1,0 +1,45 @@
+# #756: a turn of `writer maintain` ends after a compaction step it published,
+# and while its head write waits another process takes the lease and publishes.
+# The manifest this process holds is not the one the head serves now: the next
+# turn reads the new one, as main does.
+
+storage = ["local"]
+
+[[expect]]
+match = '^(writer maintain( again)?) \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): \d+ -> \d+$'
+why = "no step reads back the manifest the step before it wrote; after the takeover the next turn reads the other process's from storage"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [
+  { phase = "after", method = "PUT", path = "/_versions/", do = "sleep", seconds = 10.5 },
+  { phase = "after", method = "PUT", path = "/head\\.json$", body = "1970-01-01T00:00:00", do = "run", steps = [
+    { name = "change another file", files = { "sources/2.txt" = "fixture document changed" }, run = ["writer", "sync", "allowed"], snapshot = false },
+    { name = "commit the change", host = "commit", run = ["writer", "commit"] },
+  ] },
+]
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
