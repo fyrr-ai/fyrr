@@ -1103,6 +1103,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A delete is never quarantined for its size, from a connector or the write API: it
+  carries only an ID.
+
 - The connector SDK's batch splitter no longer refuses a resume whose start cursor is
   longer than the cursors it emits when the entries left fit the final part together: they
   go out as that part, as before the split of Drive and Jira snapshots

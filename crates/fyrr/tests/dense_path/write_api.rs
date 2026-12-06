@@ -4705,13 +4705,11 @@ async fn identity_write_api_patches_many_documents_in_pages_on_storage() {
     );
 }
 
-/// A delete is judged as it is written: with the revision of its request, which
-/// it gets only once the request is ordered, not as it was checked without one.
-/// Under a commit group that holds the delete without its revision but not with
-/// it, the delete is quarantined and the document stays, as before.
+/// A delete is never quarantined for its size: under a commit group just above the
+/// request's own estimate, the delete is answered and the document is gone.
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
-async fn identity_write_api_delete_is_judged_with_its_revision_on_storage() {
+async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storage() {
     // Large vectors make each record weigh much, so the smallest group that
     // holds a delete is above the least a group may be configured to hold.
     let vectors: String = (0..12)
@@ -4754,23 +4752,25 @@ async fn identity_write_api_delete_is_judged_with_its_revision_on_storage() {
         serde_json::from_value(json!({"id": "_api", "type": "api", "permissions": "sync"}))
             .unwrap();
     let mut loaded = fyrr_core::config::load(&config).unwrap().config;
-    let judged = |config: &fyrr_core::config::Config, revision| {
-        fyrr_writer::prepare::quarantine_reason(config, &source, &delete(revision))
+    let admitted = |config: &fyrr_core::config::Config, revision| {
+        let change = fyrr_writer::prepare::ContentChange::Write(Box::new(delete(revision)), None);
+        fyrr_writer::prepare::check_atomic(config, &source, &[change], &[]).is_ok()
     };
-    // The least group that holds the delete as it is checked.
+    // The least group that holds the request as it is checked.
     let (mut low, mut high) = (0u64, 1 << 30);
     while low < high {
         let mid = (low + high) / 2;
         loaded.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(mid);
-        if judged(&loaded, None).is_none() {
+        if admitted(&loaded, None) {
             high = mid;
         } else {
             low = mid + 1;
         }
     }
     loaded.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(low);
+    // The group is at the bound of the delete.
     let revision = format!("rev-{}", "0".repeat(16));
-    assert_eq!(judged(&loaded, Some(&revision)), Some("document_oversized"));
+    assert!(!admitted(&loaded, Some(&revision)));
 
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
@@ -4795,13 +4795,15 @@ async fn identity_write_api_delete_is_judged_with_its_revision_on_storage() {
     )
     .unwrap();
     let writer = Writer::start(&config, &root, address).await;
-    let (status, _) = writer
-        .post(WRITE_KEY, "dense-fixture", &json!({"deletes": ["first"]}))
-        .await;
-    assert_eq!(status, 200);
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &json!({"deletes": ["first"]}))
+            .await,
+        (200, json!({"upserted": 0, "deleted": 1}))
+    );
     assert_eq!(
         stored(&config, "root_id = 'first'").await.num_rows(),
-        1,
-        "the delete, too large with its revision, is quarantined"
+        0,
+        "the delete is published"
     );
 }
