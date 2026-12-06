@@ -86,7 +86,9 @@ listing.
 - **Files** at the branch's current commit: Markdown, reStructuredText,
   UTF-8 text and extensionless prose files named like `README`, `LICENSE`
   or `CHANGELOG`. With `code = true`, text files from a bounded extension
-  allowlist. Sections follow headings with file-line labels.
+  allowlist. A `.md` or `.markdown` file is split into sections at its
+  headings outside fenced code blocks, with file-line labels; any other file
+  is one section.
 - Metadata comes from GitHub facts only: title, author, project, status and
   source timestamps; file authors and update times from the last commit at
   the pinned head. Unknown values stay null.
