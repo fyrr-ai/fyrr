@@ -243,3 +243,31 @@ def test_an_answer_that_ends_the_rate_limit_stands_and_the_next_call_waits_or_fa
     api.get("/repositories/1")
     api.get("/repositories/1")
     assert len(github.sleeps) == 1 and 9 <= github.sleeps[0] <= 11
+
+
+@pytest.mark.parametrize("refusal", [None, "/repos/synthetic/repo-1/issues/1"])
+def test_a_token_answer_that_ends_the_rate_limit_lets_no_request_leave(
+    github, index, monkeypatch, refusal
+):
+    """The first token, or one refreshed after a 401 at `refusal`: the call
+    that needed it is not sent."""
+    github.topic()
+    original = github._answer
+    refused = {"done": refusal is None}
+    reset = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 3600)}
+
+    def answer(method, path, params):
+        if path == refusal and not refused["done"]:
+            refused["done"] = True
+            return 401, {"message": "synthetic-auth-error"}, {}
+        status, body, headers = original(method, path, params)
+        if path.endswith("/access_tokens") and refused["done"]:
+            headers = {**headers, **reset}
+        return status, body, headers
+
+    monkeypatch.setattr(github, "_answer", answer)
+    with pytest.raises(ValueError, match="rate_wait_budget"):
+        index.sync()
+    method, path, _ = github.requests[-1]
+    assert (method, path) == ("POST", "/app/installations/20/access_tokens")
+    assert github.sleeps == []

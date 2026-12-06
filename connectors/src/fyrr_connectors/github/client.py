@@ -113,9 +113,6 @@ class Client:
         that may have been sent is not sent again (it may have issued something)."""
         if not path.startswith("/") or path.startswith("//") or "#" in path:
             raise ValueError("github_path_invalid")
-        if self._limited is not None:
-            limited, self._limited = self._limited, None
-            raise limited
         return self._request(
             method, path, params, body, token, _initial_wait=self._wait, _unsent_only=once
         )
@@ -128,6 +125,11 @@ class Client:
     def _request(self, method, path, params, body, token, *, _retry):
         self._wait = 0
         credential = token if token is not None else self.token() if self.token else None
+        # Checked right before sending: getting the credential may itself have
+        # been the answer that ended the rate limit.
+        if self._limited is not None:
+            limited, self._limited = self._limited, None
+            raise limited
         with _http.response(
             self.session, method, self.origin + path, credential, params=params, json=body
         ) as response:
