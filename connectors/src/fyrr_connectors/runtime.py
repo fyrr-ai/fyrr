@@ -188,15 +188,15 @@ def encode(
             SyncKind.RECONCILE: "listing",
         }[kind]
         body = {"type": tag}
-        for field in dataclasses.fields(expected):
-            if field.name == "cursor":
+        for name in _names(expected):
+            if name == "cursor":
                 continue
-            value = getattr(batch, field.name)
-            if field.name in ("documents", "container_grants", "users", "groups"):
+            value = getattr(batch, name)
+            if name in ("documents", "container_grants", "users", "groups"):
                 value = [_plain(item) for item in value]
-            elif field.name == "root_ids":
+            elif name == "root_ids":
                 value = list(value)
-            body[field.name] = value
+            body[name] = value
         header["body"] = body
     return header, rows
 
@@ -217,28 +217,48 @@ def contract_document(header: dict[str, Any], rows: pa.RecordBatch | None) -> di
     return document
 
 
+#: The field names of each batch and entry type, in declaration order.
+_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def _names(kind: type) -> tuple[str, ...]:
+    names = _FIELDS.get(kind)
+    if names is None:
+        names = _FIELDS[kind] = tuple(field.name for field in dataclasses.fields(kind))
+    return names
+
+
 def _plain(value: Any) -> dict[str, Any]:
-    plain = dataclasses.asdict(value)
-    return {
-        key: list(item) if isinstance(item, tuple) else item
-        for key, item in plain.items()
-        if not (key == "email" and item is None)
-        and not (key == "email_verification" and item == "unverified")
-    }
+    """An entry's fields as its JSON holds them. Its fields are strings,
+    booleans and sequences of strings, so a shallow copy encodes as
+    `dataclasses.asdict` does, without copying each value."""
+    plain = {}
+    for key in _names(type(value)):
+        item = getattr(value, key)
+        if (key == "email" and item is None) or (
+            key == "email_verification" and item == "unverified"
+        ):
+            continue
+        plain[key] = list(item) if isinstance(item, tuple) else item
+    return plain
 
 
 def run(
-    source_json: str, kind: str, cursor: str | None, revision_view: tuple[Any, Any] | None = None
+    source: str | Mapping[str, Any],
+    kind: str,
+    cursor: str | None,
+    revision_view: tuple[Any, Any] | None = None,
 ) -> Generator[tuple[str, Any]]:
-    """Run one sync kind of one source; yields (header JSON, rows or None).
-    Any provider failure becomes a value-free `ProviderFailure`."""
-    source = json.loads(source_json)
+    """Run one sync kind of one source (its JSON, or the JSON the host has parsed
+    already); yields (header JSON, rows or None). Any provider failure becomes a
+    value-free `ProviderFailure`."""
+    parsed: Mapping[str, Any] = json.loads(source) if isinstance(source, str) else source
     try:
         sync_kind = SyncKind(kind)
-        connector = open_connector(source, revision_view=revision_view)
+        connector = open_connector(parsed, revision_view=revision_view)
         start = cursor
         for batch in connector.run(sync_kind, cursor):
-            header, rows = encode(source["source_id"], sync_kind, start, batch)
+            header, rows = encode(parsed["source_id"], sync_kind, start, batch)
             yield json.dumps(header), rows
             start = batch.cursor
     except Exception as error:

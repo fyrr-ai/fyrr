@@ -53,7 +53,7 @@ class Secret:
     __slots__ = ("env",)
 
     def __init__(self, env: str) -> None:
-        if not isinstance(env, str) or not ENV_NAME.match(env):
+        if not isinstance(env, str) or not ENV_NAME.fullmatch(env):
             raise ConfigError("env", "must name an environment variable ([A-Z_][A-Z0-9_]*)")
         self.env = env
 
@@ -278,7 +278,7 @@ def _convert(annotation: Any, value: Any, path: str, constraints: Mapping[str, A
     if annotation is Secret:
         if isinstance(value, Mapping) and set(value) == {"env"}:
             env = value["env"]
-            if isinstance(env, str) and ENV_NAME.match(env):
+            if isinstance(env, str) and ENV_NAME.fullmatch(env):
                 return Secret(env)
         raise ConfigError(path, SECRET_IN_FILE)
     if annotation in (bool, int, float, str):

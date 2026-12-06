@@ -11,6 +11,9 @@ from .arrow import Delete, Metadata, Section, Upsert
 from .config import ConfigModel, NoConfig, setting
 from .connector import Connector, ContentBatch, ContentBatcher, ListingBatch
 
+# Extracted text keeps tabs and line boundaries; other C0 controls become spaces.
+_CONTROLS = {code: " " for code in range(32) if code not in (9, 10, 13)}
+
 
 class LocalFilesScope(ConfigModel):
     paths: list[str] = setting(description="Text roots", min_items=1)
@@ -157,13 +160,7 @@ class LocalFiles(Connector[NoConfig, LocalFilesScope]):
                     # Normalize extracted text, never the bytes used for source revisions.
                     # Keep tabs and line boundaries; replace other C0 controls
                     # with spaces so words on either side do not concatenate.
-                    text = (
-                        "\0"
-                        if oversized
-                        else data.decode("utf-8").translate(
-                            {code: " " for code in range(32) if code not in (9, 10, 13)}
-                        )
-                    )
+                    text = "\0" if oversized else data.decode("utf-8").translate(_CONTROLS)
                 except UnicodeDecodeError:
                     text = "\0"
                 yield from hand(

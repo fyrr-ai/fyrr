@@ -301,7 +301,7 @@ class Host:
                 if self._callbacks
                 else None
             )
-            self._run = runtime.run(request["source"], request["kind"], request["cursor"], view)
+            self._run = runtime.run(source, request["kind"], request["cursor"], view)
         except Exception:
             self._connection.send_json({"t": "failed"})
             return

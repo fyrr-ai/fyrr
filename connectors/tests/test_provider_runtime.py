@@ -674,3 +674,56 @@ def test_batch_bytes_decides_as_encoding_every_candidate_would() -> None:
         for limit in (parts, whole - 1):
             bounded, exact = batches([located, marker], limit)
             assert bounded == exact == [[located], [marker]]
+
+
+def test_an_entry_too_large_even_as_the_final_part_is_refused_before_more_are_read() -> None:
+    # As a members snapshot's group of thousands of members (#399 N65): the group
+    # does not fit even as the final part alone, so no entry after it is read.
+    make = _make(0, True)
+    limit = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, None, make(["a"], 0, True))
+    read = []
+
+    def counted():
+        for root in ["a", "b" * 300, *(f"c{n}" for n in range(1000))]:
+            read.append(root)
+            yield root
+
+    assert _parts(_connector(256, limit + 2), counted(), make) == "refused"
+    assert read == ["a", "b" * 300]
+
+
+def test_entries_encode_as_their_dataclass_fields() -> None:
+    import dataclasses
+
+    from fyrr_connectors import ContainerGrant, DocumentPermission, EmailVerification
+
+    def reference(value):
+        plain = dataclasses.asdict(value)
+        return {
+            key: list(item) if isinstance(item, tuple) else item
+            for key, item in plain.items()
+            if not (key == "email" and item is None)
+            and not (key == "email_verification" and item == "unverified")
+        }
+
+    entries = [
+        SourceUser(id="u1", active=True),
+        SourceUser(id="u2", active=False, email="a@example.com"),
+        SourceUser(
+            id="u3",
+            active=True,
+            email="b@example.com",
+            email_verification=EmailVerification.VERIFIED_CORPORATE,
+        ),
+        SourceGroup(id="g1", members=("usr:a", "usr:b")),
+        SourceGroup(id="g2", members=["usr:c"]),
+        DocumentPermission(root_id="r", permission_revision="p", readers=("usr:a",)),
+        DocumentPermission(
+            root_id="r", permission_revision="p", readers=["usr:a"], containers=("c",)
+        ),
+        ContainerGrant(
+            container_id="c", container_kind="k", permission_revision="p", readers=("grp:a",)
+        ),
+    ]
+    for entry in entries:
+        assert json.dumps(runtime._plain(entry)) == json.dumps(reference(entry)), entry

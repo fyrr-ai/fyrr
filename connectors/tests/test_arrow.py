@@ -347,3 +347,26 @@ def test_a_root_is_held_once_by_the_id_its_row_holds() -> None:
     batcher = ContentBatcher(Limits(max_rows=256, max_bytes=1 << 20, document_max_bytes=1 << 20))
     first, second = Delete(root_id="a"), Delete(root_id=b"a")  # type: ignore[arg-type]
     assert _pack(batcher, [first, second]) == [[("a", "Delete")], [(b"a", "Delete")]]
+
+
+def test_a_connector_map_is_measured_in_utf_8_as_the_writer_measures_it() -> None:
+    # A non-ASCII map is no longer measured in `\uXXXX` escapes: about 16 KB of
+    # UTF-8 that the writer takes is not refused, and one byte more is.
+    from fyrr_connectors.validate import MAX_CONNECTOR_MAP_BYTES
+
+    def change(text: str) -> Upsert:
+        metadata = Metadata(source_uri="file:///a", source_type="t", connector_map={"k": text})
+        return Upsert(
+            root_id="a", source_revision="r", metadata=metadata, sections=[Section(text="a")]
+        )
+
+    overhead = len(json.dumps({"k": ""}, separators=(",", ":")).encode())
+    fits = "é" * ((MAX_CONNECTOR_MAP_BYTES - overhead) // 2)
+    assert (
+        len(json.dumps({"k": fits}, separators=(",", ":"), ensure_ascii=False).encode())
+        <= MAX_CONNECTOR_MAP_BYTES
+    )
+    assert len(json.dumps({"k": fits}, separators=(",", ":")).encode()) > MAX_CONNECTOR_MAP_BYTES
+    assert document_changes([change(fits)]).num_rows == 1
+    with pytest.raises(ContractViolation, match="connector_map"):
+        document_changes([change(fits + "é")])
