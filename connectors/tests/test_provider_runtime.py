@@ -483,7 +483,7 @@ def test_an_entry_too_long_for_an_earlier_part_goes_with_the_rest_as_the_final_p
     read = []
 
     def counted():
-        for root in [*roots, "c" * 300]:
+        for root in [*roots, "c" * 300, "d" * 300]:
             read.append(root)
             yield root
 
