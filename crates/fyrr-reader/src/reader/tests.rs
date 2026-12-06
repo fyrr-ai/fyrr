@@ -1168,7 +1168,7 @@ fn a_shortlist_is_the_prefix_of_a_full_sort() {
                     }
                     // Any order of arrival, as a hash map gives it.
                     for row in (1..rows.len()).rev() {
-                        rows.swap(row, (next() % (row as u64 + 1)) as usize);
+                        rows.swap(row, usize::try_from(next()).unwrap() % (row + 1));
                     }
                     let (got, got_pool) =
                         super::dense::shortlisted(rows.clone(), k, shortlist, deepest);
