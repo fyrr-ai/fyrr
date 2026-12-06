@@ -61,7 +61,8 @@
           "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_waiter_across_delete_and_recreate_acts_on_the_new_object",
           "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_processes_stress_the_same_and_different_objects",
           "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_crash_after_publication_leaves_a_complete_object",
-          "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::cleanup_batch_prunes_after_it_lets_its_descriptors_go"
+          "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::cleanup_batch_prunes_after_it_lets_its_descriptors_go",
+          "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_delete_run_again_after_its_unlink_syncs_the_directory"
         ]
       },
       "full:fyrr-reader:lib:fyrr_reader/mirror::tests::latency::prewarm_rounds_child_process": {
