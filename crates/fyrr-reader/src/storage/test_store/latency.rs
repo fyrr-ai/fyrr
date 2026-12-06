@@ -112,25 +112,6 @@ impl LatencyStore {
         let latency = self.latency.as_nanos().max(1);
         (elapsed.as_nanos() + latency / 2) / latency
     }
-    /// The most reads that ran one after another: the longest chain of reads
-    /// each of which started once the one before it had ended. Unlike
-    /// [`rounds`](Self::rounds), time the caller spends between reads, as in
-    /// a lock wait whose polls a paused clock skips through, does not count.
-    pub fn sequential_reads(&self) -> usize {
-        let mut reads = self.reads();
-        // A read that ended before another started is ordered before it.
-        reads.sort_by_key(|read| read.end);
-        let mut chains: Vec<usize> = Vec::with_capacity(reads.len());
-        for (index, read) in reads.iter().enumerate() {
-            let before = (reads[..index].iter().zip(&chains))
-                .filter(|(earlier, _)| earlier.end <= read.start)
-                .map(|(_, chain)| *chain)
-                .max()
-                .unwrap_or(0);
-            chains.push(before + 1);
-        }
-        chains.into_iter().max().unwrap_or(0)
-    }
     async fn read<T>(
         &self,
         path: &str,

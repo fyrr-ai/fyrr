@@ -748,8 +748,30 @@ mod latency {
         }
     }
 
+    /// Runs in a process of its own: between its fork and `execve`, a process
+    /// another test of this executable spawns holds every descriptor of this
+    /// one, `mirror.lock` included, and the paused clock skips through the
+    /// lock polls of the fills meanwhile, minutes of time in which no read is
+    /// in flight (#399, N107).
+    #[test]
+    fn prewarm_fills_files_within_the_concurrency_bound() {
+        let child = "mirror::tests::latency::prewarm_rounds_child_process";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored", child])
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{report}");
+        assert!(report.contains("test result: ok. 1 passed"), "{report}");
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn prewarm_fills_files_within_the_concurrency_bound() {
+    #[ignore = "child of prewarm_fills_files_within_the_concurrency_bound"]
+    async fn prewarm_rounds_child_process() {
         let Fixture {
             directory,
             mirror,
@@ -758,10 +780,12 @@ mod latency {
         } = fixture("prewarm-rounds", 40, 10, 1024).await;
         let _lease = mirror.pin(&files).await.unwrap();
         let store = LatencyStore::new(source, LATENCY);
+        let start = tokio::time::Instant::now();
         mirror
             .prewarm(Arc::new(store.clone()), &files)
             .await
             .unwrap();
+        let elapsed = start.elapsed();
         assert_eq!(store.requests(), 40, "one object GET per file");
         assert_eq!(store.bytes(), 400);
         assert!(
@@ -771,13 +795,10 @@ mod latency {
                 .all(|read| !read.head && read.range.is_none())
         );
         assert_eq!(store.peak_in_flight(), MirrorStore::PREWARM_CONCURRENCY);
-        // Counted in reads, not in the paused clock: while a fill awaits its
-        // verification on a blocking thread, the clock skips through the lock
-        // polls of the others, seconds of time no read was in flight (#399, N107).
         assert_eq!(
-            store.sequential_reads(),
-            40_usize.div_ceil(MirrorStore::PREWARM_CONCURRENCY),
-            "a sequential pass runs 40 reads one after another"
+            store.rounds(elapsed),
+            40_u128.div_ceil(MirrorStore::PREWARM_CONCURRENCY as u128),
+            "a sequential pass takes 40 rounds: {elapsed:?}"
         );
         let totals = mirror.totals();
         assert_eq!((totals.requests, totals.bytes), (40, 400));
