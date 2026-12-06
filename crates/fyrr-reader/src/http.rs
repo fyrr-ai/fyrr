@@ -308,7 +308,7 @@ impl Namespaces {
         if let Some(served) = self.opened(name)? {
             return Ok(Some((served, false)));
         }
-        if crate::storage::optional_head(&self.config(name))
+        if crate::storage::unopened_head(&self.config(name))
             .await?
             .is_none_or(|head| head.content.is_none())
         {
@@ -408,7 +408,7 @@ impl Namespaces {
             return Ok(None);
         };
         let identities = known.map_or_else(Arc::default, |known| known.identities.clone());
-        let (store, root) = crate::storage::namespace_store(&config)?;
+        let (store, root) = crate::storage::unopened_store(&config)?;
         let found = Arc::new(Opening {
             admission: admission::Admission::new(
                 store,

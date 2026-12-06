@@ -521,8 +521,9 @@ async fn a_process_that_does_not_hold_stores_keeps_none() {
 
 /// A held store serves the runtime that `hold_stores` names, for the same
 /// inputs, until it is older than its age limit; any other runtime builds its
-/// own; and a slower build held after it does not replace it. One test: a
-/// process names one runtime.
+/// own; and a slower build held after it does not replace it. The store of
+/// unopened namespaces is held apart, per runtime. One test: a process names
+/// one runtime.
 #[test]
 fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
     use std::sync::atomic::Ordering;
@@ -551,6 +552,43 @@ fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
         "another runtime builds its own"
     );
 
+    // Reads of unopened namespaces keep one store per runtime, not the
+    // process's: on a runtime that holds none too, and an open there builds its own.
+    let unopened = |on: &tokio::runtime::Runtime| {
+        on.block_on(async {
+            let holder = Holder::Unopened(tokio::runtime::Handle::current().id());
+            unopened_store(&config).unwrap();
+            let held: Vec<_> = STORES
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(inputs, .., by)| inputs.bucket == "held" && *by == holder)
+                .map(|(_, built, ..)| built.clone())
+                .collect();
+            assert_eq!(held.len(), 1, "one store per runtime");
+            held[0].clone()
+        })
+    };
+    let on_other = unopened(&other);
+    assert!(
+        Arc::ptr_eq(&on_other, &unopened(&other)),
+        "reused on its runtime"
+    );
+    assert!(
+        !Arc::ptr_eq(&on_other, &store(&other)),
+        "an open builds its own"
+    );
+    let on_holding = unopened(&holding);
+    assert!(!Arc::ptr_eq(&on_holding, &on_other), "per runtime");
+    assert!(
+        !Arc::ptr_eq(&on_holding, &first),
+        "apart from the process's"
+    );
+    assert!(
+        Arc::ptr_eq(&first, &store(&holding)),
+        "the process's still held"
+    );
+
     // A build that started before the held one, held after it, is let go.
     let held = STORES
         .lock()
@@ -564,7 +602,7 @@ fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
         })
         .unwrap();
     let slower = Arc::new((*first).clone());
-    let kept = hold_store(held, slower, store_clock()).unwrap();
+    let kept = hold_store(Holder::Process, held, slower, store_clock()).unwrap();
     assert!(
         Arc::ptr_eq(&first, &kept),
         "a slower build replaced a held store"
@@ -1254,4 +1292,41 @@ fn a_listing_shows_the_read_object_only_by_its_e_tag() {
     assert!(!held(Some("a")).listed_as(&listed(None)));
     assert!(!held(None).listed_as(&listed(None)));
     assert!(!held(None).listed_as(&listed(Some("a"))));
+}
+
+/// A read whose caller gives up after its GET, while the bytes are hashed and
+/// parsed, leaves the artifact held, as on main: the next read of it makes no
+/// request (review of #953).
+#[tokio::test]
+async fn a_read_given_up_after_its_get_is_held() {
+    use fyrr_core::publication::PolicyArtifact;
+    use object_store::ObjectStoreExt;
+    let config = &located("s3://given-up", None);
+    let store = object_store::memory::InMemory::new();
+    let root = Path::from("namespaces/given-up");
+    let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    let bytes = fyrr_core::write_contract(&policy);
+    let pointer = GenerationPointer {
+        generation: policy.generation,
+        object: format!("policy/{}-given-up.json", policy.generation),
+        digest: digest(&bytes),
+    };
+    let path = Path::from(format!("{root}/{}", pointer.object));
+    store.put(&path, bytes.into()).await.unwrap();
+    {
+        // The in-memory GET answers at once: the first poll reaches the
+        // parse, and the caller gives up there.
+        let read = artifact::<PolicyArtifact>(config, &store, &root, "given-up", &pointer);
+        tokio::pin!(read);
+        let _ = futures::poll!(&mut read);
+    }
+    // The parse finishes without its caller.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    store.delete(&path).await.unwrap();
+    artifact::<PolicyArtifact>(config, &store, &root, "given-up", &pointer)
+        .await
+        .expect("held by the read given up");
 }
