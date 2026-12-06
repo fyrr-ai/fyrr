@@ -206,6 +206,10 @@ class Slack(Connector[Settings, Scope]):
         anchors = [WindowAnchor(*pair) for pair in previous.anchors]
         tail = max((pair[0] for pair in previous.anchors), default=previous.since)
         oldest = min(tail, max(0, previous.since - 3600_000_000)) if previous.since else 0
+        # A window that began before the edge is read from its anchor: from the
+        # edge on, it would be rebuilt without its earlier messages.
+        while crossing := [a.start for a in anchors if a.start < oldest <= a.end]:
+            oldest = min(crossing)
         payloads = history(self.client, channel, oldest, frontier)
         for stamp in selected:
             position = positions[stamp]
