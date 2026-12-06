@@ -88,6 +88,9 @@ case "$1" in
   create)
     count=$(( $(cat "$FAKE_ROOT/created" 2>/dev/null || echo 0) + 1 ))
     echo "$count" > "$FAKE_ROOT/created"
+    if [[ "$2" == --cidfile ]]; then printf 'container-%s' "$count" > "$3"; fi
+    # Interrupted once the container exists, before its id is printed.
+    [[ "$FAKE_CREATE" != interrupted ]] || exit 130
     echo "container-$count" ;;
   cp)
     [[ "$FAKE_COPY" != fails ]] || { echo 'Error: copy failed' >&2; exit 1; }
@@ -99,7 +102,7 @@ esac
 """
 
 
-def images(tmp_path, copy):
+def images(tmp_path, copy, create="succeeds"):
     """Runs the real scripts/images --binaries in a disposable checkout up to
     the wheel build, which fails, with a recording Docker substitute."""
     root = tmp_path / "repo"
@@ -125,6 +128,7 @@ def images(tmp_path, copy):
         "FAKE_ROOT": str(root),
         "FAKE_BINARIES": str(binaries),
         "FAKE_COPY": copy,
+        "FAKE_CREATE": create,
     }
     result = subprocess.run(
         [str(root / "scripts/images"), "--binaries", str(binaries)],
@@ -155,3 +159,12 @@ def test_each_copy_container_is_removed_once(tmp_path, copy):
         assert created == ["container-1", "container-2"]
         assert result.stdout.count("packages the prebuilt") == 2
         assert "building examples/markdown-provider failed" in result.stderr
+
+
+def test_a_container_whose_create_is_interrupted_is_removed(tmp_path):
+    """docker create stopped after the container exists and before it printed
+    its id: the id file still names the container, and cleanup removes it."""
+    result, events, created = images(tmp_path, "succeeds", create="interrupted")
+    assert result.returncode != 0
+    assert created == ["container-1"]
+    assert [event.split()[-1] for event in events if event.startswith("rm ")] == created

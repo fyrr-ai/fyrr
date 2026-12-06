@@ -20,7 +20,7 @@ row over its size is `413 row_too_large`, a listing of too many names is
 `400 too_many_namespaces` and a filter write that matches too many documents is
 `409 rejected`. A connector document or batch over one of the first twelve
 limits is invalid ([How fyrr works](architecture.md#publication)). Sizes are in
-bytes unless it says codepoints. A row with `default` in its meaning is not a
+bytes unless it says codepoints; durations are in seconds. A row with `default` in its meaning is not a
 bound; it is what applies when the request names none.
 
 | Constant | Value | Meaning |
@@ -41,6 +41,10 @@ bound; it is what applies when the request names none.
 | `limits::MAX_GROUP_ROWS` | 1,000,000 | Rows a publication group collects, of at most `limits::MAX_PENDING_CONTENT_ENVELOPES` envelopes. A permission read, a members snapshot, the waiting parts of a listing and all that waits for the first publication are published whole, whatever they hold and in however many envelopes: one over a bound is the group alone. |
 | `limits::MAX_PENDING_CONTENT_ENVELOPES` | 1,000 | Content envelopes of a source that wait for a publication; at it, a content sync of the source is refused before it reads (`content_backpressure`), except `--full`. Also the envelopes, of every source and kind together, that a publication group collects (`limits::MAX_GROUP_ROWS`). |
 | `limits::MAX_PENDING_CONTENT_BYTES` | 17,179,869,184 | Content of a source that waits for a publication, with the same answer. |
+| `limits::LEASE_TTL` | 60 | Seconds a namespace or cursor lease lives after its last renewal. Processes agree on it: a deletion waits it out, twice, for leases that others hold. |
+| `limits::VERSION_GRACE` | 3,600 | Seconds a version stays after it stopped serving, for a request on it and a reader that prepares it. |
+| `limits::MAX_PREPARATION` | 900 | Seconds by which a reader ends preparing a new generation. |
+| `limits::MAX_ENVELOPE_AGE` | 259,200 | Seconds after which a pending envelope is rejected. Lance keeps the unreferenced fragment files that it names for 7 days. |
 | `limits::mcp::MAX_QUERY_BYTES` | 4,096 | The text of one `query`. |
 | `limits::mcp::DEFAULT_SEARCH_LIMIT` | 50 | `limit` of a `search` with one `query` or a listing, default. |
 | `limits::mcp::MAX_SEARCH_LIMIT` | 75 | `limit` of a `search` with a `query` or a `vector`, at most. |

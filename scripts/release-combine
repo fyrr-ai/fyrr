@@ -36,6 +36,7 @@ for input in "${INPUTS[@]}"; do
   [[ "$input" != "$DESTINATION" && "$input" != "$DESTINATION/"* ]] ||
     die "output directory would overwrite input: $input"
 done
+restore_interrupted_bundle "$DESTINATION"
 
 # Keep the previous bundle until the new one passes every check.
 mkdir -p -- "$OUT"
