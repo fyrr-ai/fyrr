@@ -355,3 +355,26 @@ def test_a_published_window_id_with_a_leading_zero_does_not_stop_the_listing(sla
     slack_index.revisions[alias] = slack_index.revisions.pop(key)
     slack.remove("C001", oldest["ts"])
     assert slack_index.listing()
+
+
+def test_a_window_across_the_recent_history_edge_is_rebuilt_from_its_anchor(slack, slack_index):
+    """Window A spans the hour before the last run's frontier, window B is
+    newer. Older windows come first in the rotation, so the next run reads
+    A only from the recent history: from A's anchor, A keeps every message."""
+    for n in range(6):
+        slack.post(text=f"Old {n}.", seconds=2400)
+    early = [slack.post(text="Early 0.", seconds=2400)["ts"]]
+    early += [slack.post(text=f"Early {n}.", seconds=180)["ts"] for n in range(1, 20)]
+    slack.post(text="Late 0.", seconds=1200)
+    for n in range(1, 5):
+        slack.post(text=f"Late {n}.", seconds=60)
+    slack_index.sync()
+    windows = sorted(key for key in slack_index.revisions if ":window:" in key)
+    assert len(windows) == 8
+    before = bodies({windows[6]: slack_index.published[windows[6]]})
+    assert all(f"Early {n}." in before for n in range(20))
+    slack.edit("C001", early[-1], "Early 19, edited.")
+    slack_index.sync()
+    after = bodies({windows[6]: slack_index.published[windows[6]]})
+    assert all(f"Early {n}." in after for n in range(19)), after
+    assert "Early 19, edited." in after
