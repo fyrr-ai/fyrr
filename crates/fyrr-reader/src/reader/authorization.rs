@@ -284,16 +284,25 @@ impl PreparedReader {
     /// the count failed (no grant is then taken to admit every document).
     /// Queries that need it at once await the one count.
     async fn content_rows(&self) -> Option<u64> {
-        let (incarnation, version) = (&self.manifest.incarnation, self.manifest.lance_version);
-        let kept = self
-            .admission_cache
-            .lock()
-            .ok()
-            .map(|mut cache| cache.content_rows(incarnation, version));
-        match kept {
-            Some(rows) => *rows.get_or_init(|| content_rows(&self.dataset)).await,
-            None => content_rows(&self.dataset).await,
-        }
+        // The publication's own cell first: its workers count at most once,
+        // whatever the cache keeps meanwhile; within it the cache's cell, shared
+        // with another publication of the same version.
+        let rows = self.content_rows.clone();
+        *rows
+            .get_or_init(|| async {
+                let (incarnation, version) =
+                    (&self.manifest.incarnation, self.manifest.lance_version);
+                let kept = self
+                    .admission_cache
+                    .lock()
+                    .ok()
+                    .map(|mut cache| cache.content_rows(incarnation, version));
+                match kept {
+                    Some(rows) => *rows.get_or_init(|| content_rows(&self.dataset)).await,
+                    None => content_rows(&self.dataset).await,
+                }
+            })
+            .await
     }
 
     fn cached(&self, key: &AuthorizationCacheKey) -> Result<Option<Arc<Admission>>> {
