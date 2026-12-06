@@ -33,6 +33,23 @@ archive_python_files() {
 log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+# A release run moves the previous bundle into its staging directory, as
+# previous, and then renames the new one in. A run killed between the two left
+# no bundle at $1 and the previous one in $1.tmp.*/previous: put it back, and
+# drop that run's staging directory, before anything can fail.
+restore_interrupted_bundle() {
+  local destination="$1" stranded=()
+  [[ ! -e "$destination" ]] || return 0
+  shopt -s nullglob
+  stranded=("$destination".tmp.*/previous)
+  shopt -u nullglob
+  ((${#stranded[@]})) || return 0
+  ((${#stranded[@]} == 1)) || die "several interrupted runs left a previous bundle: ${stranded[*]}"
+  mv -T -- "${stranded[0]}" "$destination"
+  rm -rf -- "$(dirname -- "${stranded[0]}")"
+  log "restored $destination, which a run interrupted between its two renames had moved aside"
+}
+
 # Keep fixture listeners outside Linux's outbound ephemeral ports. Rootless
 # Docker's port manager can otherwise race an outbound socket after allocation.
 # Docker still selects and binds one port from the supplied host range.

@@ -81,6 +81,7 @@ case "$(uname -m)" in
 esac
 DESTINATION="$OUT/fyrr-$VERSION"
 LOGS="$ROOT/target/release-logs/$VERSION"
+restore_interrupted_bundle "$DESTINATION"
 
 mkdir -p "$LOGS"
 log "assembling fyrr $VERSION in ${DESTINATION#"$ROOT"/}"

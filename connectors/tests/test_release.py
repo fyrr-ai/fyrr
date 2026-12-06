@@ -141,10 +141,15 @@ out="$5"
 mkdir -p "$out"
 date +%s%N > "$out/fyrr_connectors-0.0.0-py3-none-any.whl"
 """
-# Fails the swap's second rename, as a full disk or an interrupt would leave it.
+# Fails the swap's second rename, as a full disk or an interrupt would leave it,
+# or kills the script there, so that no exit trap runs.
 MV = """#!/usr/bin/env bash
 if [[ -e "$FAKE_ROOT/mv-fails" && "$1" == -T && "$3" == */release ]]; then
   echo 'mv: No space left on device' >&2
+  exit 1
+fi
+if [[ -e "$FAKE_ROOT/mv-killed" && "$1" == -T && "$3" == */release ]]; then
+  kill -KILL "$PPID"
   exit 1
 fi
 PATH="${PATH#*:}" exec mv "$@"
@@ -287,6 +292,39 @@ def test_failed_swap_restores_the_previous_bundle(release_root, tmp_path):
     assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
 
 
+def killed_between_the_renames(root, out, run):
+    """Runs `run` with a SIGKILL between the swap's two renames, which leaves no
+    bundle and the previous one in the staging directory."""
+    (root / "mv-killed").touch()
+    killed = run()
+    (root / "mv-killed").unlink()
+    assert killed.returncode == -9
+    assert not (out / "fyrr-1.2.3").exists()
+    assert [path.name for path in out.glob("fyrr-1.2.3.tmp.*/previous")] == ["previous"]
+
+
+def test_a_run_after_a_killed_swap_restores_the_previous_bundle(release_root, tmp_path):
+    root, tools, binaries = release_root
+    out = tmp_path / "out"
+    assert release(root, tools, binaries, out, "--no-images").returncode == 0
+    before = verified(out / "fyrr-1.2.3")
+    killed_between_the_renames(
+        root, out, lambda: release(root, tools, binaries, out, "--no-images")
+    )
+    # Even a run that fails in its preflight puts the previous bundle back first.
+    (root / "doctor-fails").touch()
+    failed = release(root, tools, binaries, out, "--no-images")
+    (root / "doctor-fails").unlink()
+    assert failed.returncode != 0
+    assert "restored" in failed.stderr
+    assert verified(out / "fyrr-1.2.3") == before
+    assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
+    rebuilt = release(root, tools, binaries, out, "--no-images")
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    assert verified(out / "fyrr-1.2.3") != before
+    assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
+
+
 def platform_bundle(directory, platform, payload):
     """A platform directory as scripts/release writes it, reduced to what the combiner reads."""
     directory.mkdir(parents=True)
@@ -347,3 +385,24 @@ def test_image_free_host_compile_still_requires_the_pinned_mbx(release_root, tmp
     assert "compiling the binaries needs mr-boxington 9.9.9" in failed.stderr
     assert (root / "events").read_text() == "doctor --local\n"
     assert not (tmp_path / "out").exists()
+
+
+def test_a_combine_after_a_killed_swap_restores_the_previous_bundle(release_root, tmp_path):
+    root, tools, _ = release_root
+    out = tmp_path / "out"
+    inputs = {
+        build: [platform_bundle(tmp_path / build / p, p, f"{p} {build}") for p in PLATFORMS]
+        for build in ("first", "second")
+    }
+    assert combine(root, tools, out, inputs["first"]).returncode == 0
+    before = verified(out / "fyrr-1.2.3")
+    killed_between_the_renames(root, out, lambda: combine(root, tools, out, inputs["second"]))
+    # A run that fails on its inputs puts the previous bundle back first.
+    failed = combine(root, tools, out, [tmp_path / "missing"])
+    assert failed.returncode != 0
+    assert verified(out / "fyrr-1.2.3") == before
+    assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
+    retried = combine(root, tools, out, inputs["second"])
+    assert retried.returncode == 0, retried.stderr
+    assert verified(out / "fyrr-1.2.3")["fyrr-1.2.3-linux-aarch64"] == b"linux-aarch64 second"
+    assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]

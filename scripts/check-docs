@@ -708,6 +708,21 @@ def self_check():
         "fyrr-image-0.1.0-linux-x86_64",
     ):
         assert stale_tags(text, "0.1.1"), text
+    limits = (
+        "pub const A: u64 = 2 * 1_024;\n"
+        "pub mod m {\n    pub const B: Duration = Duration::from_secs(3 * 60);\n}\n"
+    )
+    assert limit_constants(limits) == {"limits::A": 2048, "limits::m::B": 180}
+    for text in (
+        'pub const C: &str = "x";',
+        "pub const D: Duration = Duration::from_millis(5);",
+        "pub const E: u64 =\n    1;",
+    ):
+        try:
+            limit_constants(text)
+        except ValueError:
+            continue
+        raise AssertionError(f"limit_constants read {text!r}")
 
 
 def check_guarantees():
@@ -733,17 +748,36 @@ def check_guarantees():
                     fail(where, f"`{test}` is not a test")
 
 
-def check_limits():
-    where = "docs/limits.md"
-    module, expected = None, {}
-    for line in (ROOT / "crates/fyrr-core/src/limits.rs").read_text().splitlines():
+def limit_constants(text):
+    """{name: value} of every `pub const` of limits.rs, a `Duration` in seconds. A
+    constant whose value this cannot read raises: it is never left out."""
+    module, constants = None, {}
+    for line in text.splitlines():
         if m := re.match(r"pub mod (\w+) \{", line):
             module = m.group(1)
         elif line.startswith("}"):
             module = None
-        elif m := re.match(r"\s*pub const (\w+): \w+ = ([\d_ *e.]+);", line):
+        elif re.match(r"\s*pub const ", line):
+            m = re.match(
+                r"\s*pub const (\w+): \w+ = "
+                r"(?:Duration::from_secs\(([\d_ *]+)\)|([\d_ *e.]+));\s*(?://.*)?$",
+                line,
+            )
+            if not m:
+                raise ValueError(f"cannot read the value of `{line.strip()}`")
             name = "::".join(["limits", *([module] if module else []), m.group(1)])
-            expected[name] = math.prod(float(v.replace("_", "")) for v in m.group(2).split("*"))
+            value = m.group(2) or m.group(3)
+            constants[name] = math.prod(float(v.replace("_", "")) for v in value.split("*"))
+    return constants
+
+
+def check_limits():
+    where = "docs/limits.md"
+    try:
+        expected = limit_constants((ROOT / "crates/fyrr-core/src/limits.rs").read_text())
+    except ValueError as error:
+        fail(where, str(error))
+        return
     documented = {}
     for row in table((ROOT / where).read_text()):
         name = CODE.fullmatch(row["Constant"]).group(1)

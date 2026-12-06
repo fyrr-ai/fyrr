@@ -92,9 +92,23 @@ expect() {
 }
 
 embedding_pid=""
-# The temporary container this script created and has not removed yet.
+# The temporary container this script created and has not removed yet. docker
+# create writes its id to CIDFILE once the container exists, before it prints it:
+# an interrupt in between still leaves the container to cleanup.
 container=""
+CIDFILE="$OUT/container.cid"
+create_container() {
+  rm -f -- "$CIDFILE"
+  docker create --cidfile "$CIDFILE" "$1" >/dev/null
+  container="$(<"$CIDFILE")"
+}
+remove_container() {
+  docker rm "$container" >/dev/null
+  container=""
+  rm -f -- "$CIDFILE"
+}
 cleanup() {
+  if [[ -z "$container" && -s "$CIDFILE" ]]; then container="$(<"$CIDFILE")"; fi
   if [[ -n "$container" ]]; then docker rm "$container" >/dev/null 2>&1 || true; fi
   if [[ -n "$embedding_pid" ]]; then
     kill "$embedding_pid" 2>/dev/null || true
@@ -117,10 +131,9 @@ if [[ -n "$BINARIES" ]]; then
   # The images ship the supplied files, byte for byte.
   for pair in "$READER fyrr-reader" "$FULL fyrr"; do
     read -r image binary <<<"$pair"
-    container="$(docker create "$image")"
+    create_container "$image"
     docker cp --quiet "$container:/usr/local/bin/fyrr" "$OUT/packaged-$binary"
-    docker rm "$container" >/dev/null
-    container=""
+    remove_container
     cmp --silent "$BINARIES/$binary" "$OUT/packaged-$binary" || die "$image does not contain $BINARIES/$binary"
     rm -f "$OUT/packaged-$binary"
     echo "ok   $image packages the prebuilt $binary unchanged"
@@ -162,10 +175,9 @@ expect 69 'reader-only fyrr build.*no writer' "reader image: fyrr writer explain
 expect 0 'config OK' "reader image: config check" "${mounts[@]}" "$READER" --config /etc/fyrr/fyrr.toml config check
 [[ "$(docker image inspect -f '{{.Config.User}}' "$READER")" == 65532:65532 ]] || die "reader image does not run as non-root"
 echo "ok   reader image runs as uid 65532"
-container="$(docker create "$READER")"
+create_container "$READER"
 python_files="$(archive_python_files docker export "$container")" || die "cannot list the reader image file system"
-docker rm "$container" >/dev/null
-container=""
+remove_container
 [[ -z "$python_files" ]] || die "reader image contains Python: $python_files"
 echo "ok   reader image file system has no libpython or python executable"
 
