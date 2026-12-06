@@ -1162,7 +1162,22 @@ impl LocalStore {
                 self.flush_cleanup(&mut directories)?;
             }
             let directory = parent.file.try_clone().map_err(io)?;
-            directories.entry(parent.path.clone()).or_insert(directory);
+            match directories.entry(parent.path.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(directory);
+                }
+                // The directory recorded at this path was removed and made again
+                // since: what it owes is synced now, and the batch syncs the one
+                // that holds the path.
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let (held, now) = (entry.get().metadata(), parent.file.metadata());
+                    let (held, now) = (held.map_err(io)?, now.map_err(io)?);
+                    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
+                        sync_file(entry.get(), &parent.path).map_err(io)?;
+                        entry.insert(directory);
+                    }
+                }
+            }
             drop(directories);
             #[cfg(test)]
             tests::pause("unlinked");

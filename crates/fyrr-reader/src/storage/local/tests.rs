@@ -1957,3 +1957,52 @@ fn local_store_delete_run_again_after_its_unlink_syncs_the_directory() {
     runtime.block_on(batch.finish_cleanup()).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A cleanup batch syncs the directory that holds a path when it flushes, not one
+/// removed from there since: a delete of a missing object records the directory,
+/// another process removes it with its last object and a put makes it again, and
+/// the batch then deletes in the new directory.
+#[test]
+fn cleanup_batch_syncs_a_directory_made_again_after_it_recorded_it() {
+    let root = scratch("cleanup-remade");
+    let store = LocalStore::open(&root).unwrap();
+    put_at(&store, "namespaces/ns/x/last", b"x", PutMode::Create).unwrap();
+    let directory = store
+        .inner
+        .path_to_filesystem(&at(&store, "namespaces/ns/x/last"))
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let batch = store.clone().cleanup_batch();
+    batch
+        .delete_blocking(&at(&store, "namespaces/ns/x/missing"))
+        .unwrap();
+    store
+        .delete_blocking(&at(&store, "namespaces/ns/x/last"))
+        .unwrap();
+    assert!(!directory.exists(), "the emptied directory is removed");
+    put_at(&store, "namespaces/ns/x/again", b"x", PutMode::Create).unwrap();
+    batch
+        .delete_blocking(&at(&store, "namespaces/ns/x/again"))
+        .unwrap();
+    let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+    let held = {
+        let directories = batch.cleanup_directories.as_ref().unwrap().lock().unwrap();
+        let (_, held) = directories
+            .iter()
+            .find(|(path, _)| path.ends_with("namespaces/ns/x"))
+            .expect("the directory is owed to the batch");
+        identity(held.metadata().unwrap())
+    };
+    assert_eq!(
+        held,
+        identity(std::fs::metadata(&directory).unwrap()),
+        "the batch holds a directory no longer at the path"
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(batch.finish_cleanup()).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
