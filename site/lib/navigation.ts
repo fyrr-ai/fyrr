@@ -211,6 +211,9 @@ export const navigation = [
   ]
 ] as const;
 
+/** The production origin: absolute site URLs, and the base local links resolve against. */
+export const origin = 'https://fyrr.dev';
+
 type Groups = readonly (readonly [string, readonly (readonly [string, string, string])[]])[];
 export const slug = (file: string) => file.replace(/README\.md$/, 'index.md').replace(/\.md$/, '');
 // Fumadocs folder metadata for the prepared content tree. The search index takes
@@ -220,7 +223,12 @@ export function docsMeta(groups: Groups = navigation) {
   if (!connectors) throw new Error('Missing navigation group: Connectors');
   for (const [file] of connectors[1]) {
     const [folder, ...rest] = file.split('/');
-    if (folder !== 'connectors' || !rest.length || rest.some(part => ['', '.', '..'].includes(part))) throw new Error(`Connector page outside connectors/: ${file}`);
+    // The sidebar URL as a browser normalizes it: dot segments, encoded ones and
+    // backslashes included. It must name the page itself, below /docs/connectors.
+    const sidebar = `/docs/${slug(file)}`;
+    const normalized = new URL(sidebar, origin).pathname;
+    if (folder !== 'connectors' || !rest.length || rest.some(part => ['', '.', '..'].includes(part))
+      || normalized !== encodeURI(sidebar) || !normalized.startsWith('/docs/connectors/')) throw new Error(`Connector page outside connectors/: ${file}`);
   }
   return {
     root: { pages: groups.flatMap(([group, items]) => group === 'Connectors' ? ['connectors'] : [`---${group}---`, ...items.map(([file]) => slug(file))]) },
