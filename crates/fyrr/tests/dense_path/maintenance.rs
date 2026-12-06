@@ -287,6 +287,91 @@ async fn maintenance_restore_refuses_a_namespace_of_connector_sources_on_storage
     refused(&bare, &first.publication_id).await;
 }
 
+/// A head whose publication manifest is gone (#884) stops every command;
+/// `writer restore --missing-head` publishes the head's version again, in a namespace of
+/// connector sources too, after the newest publication still in storage and with a
+/// sequence above the missing one; the next commit takes the envelope of the missing one
+/// again and skips it, as the version holds it.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn maintenance_restore_publishes_again_past_a_missing_head_manifest_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let (_, first) = publication(&commit).await;
+    input(
+        &root,
+        json!({"epoch":2,"content":[[replacement("a","r2","r1","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    let (head, missing) = publication(&commit).await;
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let manifest = &head.content.as_ref().unwrap().manifest;
+    store
+        .delete(&object_store::path::Path::from(format!("{ns}/{manifest}")))
+        .await
+        .unwrap();
+    let status = run(&commit, &["writer", "status"]);
+    assert!(!status.status.success());
+    assert!(
+        String::from_utf8_lossy(&status.stderr).contains("storage_unavailable"),
+        "{}",
+        report(&status)
+    );
+
+    let restored = command(&commit, &["writer", "restore", "--missing-head"]);
+    assert_eq!(restored["restored"], true, "{restored}");
+    assert_eq!(restored["after_publication"], first.publication_id.as_str());
+    assert_eq!(
+        restored["missing_publication"],
+        missing.publication_id.as_str()
+    );
+    let (now, published) = publication(&commit).await;
+    assert!(
+        published.sequence > missing.sequence,
+        "{}",
+        published.sequence
+    );
+    // The version the missing publication held, no older one.
+    assert_eq!(published.lance_version, missing.lance_version);
+    assert_eq!(
+        now.content.as_ref().unwrap().lance_version,
+        missing.lance_version
+    );
+    assert_eq!(
+        published.previous_publication_id.as_deref(),
+        Some(first.publication_id.as_str())
+    );
+    // What only the missing publication took, the next commit takes again.
+    assert!(
+        !published
+            .envelope_ids
+            .iter()
+            .any(|id| missing.envelope_ids.contains(id))
+    );
+    publish(&commit);
+    let (_, again) = publication(&commit).await;
+    assert!(
+        missing
+            .envelope_ids
+            .iter()
+            .all(|id| again.envelope_ids.contains(id)),
+        "{:?} {:?}",
+        missing.envelope_ids,
+        again.envelope_ids
+    );
+    assert_eq!(command(&commit, &["writer", "verify"])["verified"], true);
+    // A head whose manifest is there is left as it is.
+    let head = publication(&commit).await.0;
+    assert_eq!(
+        command(&commit, &["writer", "restore", "--missing-head"])["restored"],
+        false
+    );
+    assert_eq!(publication(&commit).await.0, head);
+    assert_ne!(now, head);
+}
+
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_crash_boundaries_on_storage() {

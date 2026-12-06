@@ -1,0 +1,90 @@
+# Opus's probe on #905 (493a65c2): two permission reads after the publication a
+# restore would follow, a grant and then its revoke, published as two
+# publications whose manifests are then out of reach. 493a65c2 published the
+# head's version (revoked) after the older publication, and the next commit,
+# killed between its groups, published the grant again: the revoked reader read
+# the document. Here the restore refuses (`head_unrecoverable`) while a permission
+# or member read waits after the publication it would follow, and writes nothing.
+
+storage = ["local"]
+
+[origin]
+pr = 905
+base = "fb5c3c09"
+head = "493a65c2"
+finds = [{ match = '^commit again, killed after its second manifest \| state\.rows\.incremental/a', why = "the revoked grant is served again after the restore" }]
+
+[[expect]]
+match = '^restore \| (exit: 2 -> 1|messages(\[\d+\])?: .*|request (GET|HEAD|LIST) .*|requests by kind (GET|HEAD|LIST) .*)$'
+why = "main has no `--missing-head`; here the restore reads, finds a permission read waiting after the publication it would follow, and refuses with `head_unrecoverable`, writing nothing: a write (PUT, DELETE) would be undeclared"
+
+[fixture]
+documents = 1
+config = { commit = "# fyrr-test-group-rows = 1\n" }
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:deny"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "child", members = ["usr:u"] }, { id = "group", members = ["grp:child"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit initial"
+# One group of each row is what the commit host does; the member snapshot needs more.
+host = "worker"
+run = ["writer", "commit"]
+
+[[step]]
+name = "grant"
+input = { epoch = 2, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+  ]], permissions = [[
+    { id = "a", revision = "p2", readers = ["grp:group"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "revoke"
+input = { epoch = 3, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+  ]], permissions = [[
+    { id = "a", revision = "p3", readers = ["grp:deny"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit grant and revoke, both manifests lost"
+host = "commit"
+run = ["writer", "commit"]
+events = [
+  { phase = "after", method = "PUT", path = "/publications/", nth = 1, do = "replace", set = { "sequence" = 999999 } },
+  { phase = "after", method = "PUT", path = "/publications/", nth = 2, do = "delete" },
+]
+
+[[step]]
+name = "restore"
+host = "commit"
+run = ["writer", "restore", "--missing-head"]
+
+[[step]]
+name = "commit again, killed after its second manifest"
+host = "commit"
+run = ["writer", "commit"]
+# Fires only where the restore published (493a65c2): here the namespace stays stuck.
+events = [{ phase = "after", method = "PUT", path = "/publications/", nth = 2, do = "crash", optional = true }]
+
+[[step]]
+name = "the crashed lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "commit after"
+host = "commit"
+run = ["writer", "commit"]

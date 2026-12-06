@@ -169,6 +169,7 @@ writer_errors! {
     RestoreCommitFailed => ("restore_commit_failed", false),
     RestoreHorizonExpired => ("restore_horizon_expired", false),
     RestoreUnsupported => ("restore_unsupported", false),
+    HeadUnrecoverable => ("head_unrecoverable", false),
     TransactionInvalid => ("transaction_invalid", false),
     VerificationFailed => ("verification_failed", false),
     VersionCleanupFailed => ("version_cleanup_failed", false),

@@ -150,6 +150,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("restore_commit_failed", false),
         ("restore_horizon_expired", false),
         ("restore_unsupported", false),
+        ("head_unrecoverable", false),
         ("transaction_invalid", false),
         ("verification_failed", false),
         ("version_cleanup_failed", false),

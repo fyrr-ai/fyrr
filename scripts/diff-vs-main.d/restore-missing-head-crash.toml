@@ -1,0 +1,53 @@
+# Opus's probe on #905 (c79a6063): `writer restore --missing-head` killed after its Lance restore
+# and its manifest write, before the head names it; then run again.
+
+storage = ["local"]
+
+[[expect]]
+match = '^(restore crashed after its manifest|restore again|writer status after) \| '
+why = "main has no `--missing-head` and stays stuck; here the first restore dies after its manifest write, writes no version, and the second publishes the head's version"
+
+[[expect]]
+match = '^restore crashed after its manifest \| events\[0\]: - -> '
+why = "main refuses the flag before any request, so the crash never fires there"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit whose manifest goes"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+events = [{ phase = "after", method = "PUT", path = "/publications/", do = "delete" }]
+
+[[step]]
+name = "restore crashed after its manifest"
+host = "commit"
+run = ["writer", "restore", "--missing-head"]
+snapshot = false
+# Main refuses the flag before any request.
+events = [{ phase = "after", method = "PUT", path = "/publications/", do = "crash", optional = true }]
+
+[[step]]
+name = "the crashed lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "restore again"
+host = "commit"
+run = ["writer", "restore", "--missing-head"]
+snapshot = false
+
+[[step]]
+name = "writer status after"
+host = "commit"
+run = ["writer", "status"]
