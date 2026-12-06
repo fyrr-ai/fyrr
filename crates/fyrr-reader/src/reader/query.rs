@@ -195,7 +195,7 @@ impl PreparedReader {
         {
             self.route(&mut telemetry).await?;
         }
-        let fallback_needed = self.execution_slot.is_some()
+        let fallback_wanted = self.execution_slot.is_some()
             && self.config.embedding.reader_live
             && self.selected_rows().max_len().unwrap_or(0) != 0
             && vectors.vectors.iter().any(Result::is_err);
@@ -206,16 +206,21 @@ impl PreparedReader {
         };
         // Extra retained output and candidate copies share the serving budget.
         // Cache-only and process-cache hits keep their original path and claims.
-        let _fallback_claim = if fallback_needed {
+        // The lexical answer is what a request answers with when it gives its
+        // slot up for the provider and cannot take one back. Without room for
+        // its copies the request keeps its slot through the provider wait
+        // instead, and needs no such answer.
+        let fallback_claim = if fallback_wanted {
             let bytes = (max_documents.min(queries.len() * k)) as u64 * 1024 * 1024
                 + queries.len() as u64
                     * LEXICAL_CANDIDATES as u64
                     * (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES)
                         as u64;
-            Some(self.preparation_budget.try_claim(bytes).ok_or(Busy)?)
+            self.preparation_budget.try_claim(bytes)
         } else {
             None
         };
+        let fallback_needed = fallback_claim.is_some();
         let fallback_telemetry = telemetry.clone();
         let start = Instant::now();
         let counters = self.mirror.counters();
@@ -234,6 +239,7 @@ impl PreparedReader {
                 embedding_deadline,
                 &runtime,
                 &mut vectors,
+                fallback_needed,
                 &mut telemetry
             ),
         );
@@ -699,6 +705,7 @@ impl PreparedReader {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dense_batch(
         &self,
         args: &SearchInput,
@@ -706,12 +713,15 @@ impl PreparedReader {
         embedding_deadline: Instant,
         runtime: &embedding::QueryEmbeddings,
         vectors: &mut embedding::QueryWork,
+        park: bool,
         telemetry: &mut Telemetry,
     ) -> Result<(Vec<DenseQuery>, bool)> {
         self.authorization()?;
         let attribute = args.vector_attribute.as_deref();
         self.vector_dimensions(attribute)?;
-        let waiting = self.config.embedding.reader_live
+        // Only a request with a lexical answer to fall back to gives its slot up.
+        let waiting = park
+            && self.config.embedding.reader_live
             && self.selected_rows().max_len().unwrap_or(0) != 0
             && vectors.vectors.iter().any(Result::is_err);
         if waiting && let Some(slot) = &self.execution_slot {
