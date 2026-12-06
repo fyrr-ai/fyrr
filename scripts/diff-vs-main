@@ -1169,9 +1169,11 @@ fixture = "{self.root / "input.json"}"
             ]
         # A process that stops ends a life of background work (prewarm, version
         # checks, ticks) that runs by the clock: its requests are compared only
-        # with `requests = true`; those of its HTTP steps are compared anyway.
+        # with `requests = true` (or "local"); those of its HTTP steps are
+        # compared anyway.
         if "stop" in step:
-            compared = step.get("requests") is True
+            compared = step.get("requests", False)
+            compared = compared if compared in (True, "local") else False
         else:
             compared = step.get("requests", not maintain)
         if "ignore_requests" in step and "requests" in result:
