@@ -163,19 +163,35 @@ class Slack(Connector[Settings, Scope]):
                 result.append(item)
         return result
 
-    def _change(self, channel, kind, stamp, messages):
+    def _render(self, channel, kind, stamp, messages, as_is):
+        return render.document(
+            self.identity,
+            channel,
+            kind,
+            stamp,
+            messages,
+            self._name,
+            self.labels,
+            self.context.limits.document_max_bytes,
+            as_is=as_is,
+        )
+
+    def _change(self, channel, kind, stamp, messages, twice=False):
+        """The change of a window or a thread. A window's messages are rendered
+        already (`_messages`). Taken as they are, a window's text can be longer
+        than with them rendered again, as earlier releases did (`twice`): where
+        only that text fits the bounds, the window takes it, so it is never
+        quarantined where it was not, whatever its new text's size."""
         identity = root(self.identity.workspace, channel.id, kind, stamp)
         try:
-            rendered = render.document(
-                self.identity,
-                channel,
-                kind,
-                stamp,
-                messages,
-                self._name,
-                self.labels,
-                self.context.limits.document_max_bytes,
-            )
+            try:
+                rendered = self._render(
+                    channel, kind, stamp, messages, kind == "window" and not twice
+                )
+            except render.InvalidDocument:
+                if kind != "window" or twice:
+                    raise
+                rendered = self._render(channel, kind, stamp, messages, False)
         except render.InvalidDocument:
             return Upsert(
                 root_id=identity,
@@ -532,7 +548,7 @@ class Slack(Connector[Settings, Scope]):
                     target not in candidates
                     or not isinstance(candidates[target], Upsert)
                     or any(section.text == "\0" for section in candidates[target].sections)
-                    or self.known.get(target) != candidates[target].source_revision
+                    or not self._published_as(target, candidates[target], windows, channel)
                     for target in replacements
                 )
             ):
@@ -550,6 +566,26 @@ class Slack(Connector[Settings, Scope]):
         if Channel.read(self.client, channel.id) != channel:
             raise ValueError("slack_channel_changed_during_listing")
         return roots
+
+    def _published_as(self, target, candidate, windows, channel):
+        """Whether `target` is published as `candidate`: with its revision, or,
+        for a window, with the revision of its messages rendered twice, as an
+        earlier release published it."""
+        known = self.known.get(target)
+        if known == candidate.source_revision:
+            return True
+        parts = decode(target, self.identity.workspace)
+        if known is None or not parts or parts[1] != "window":
+            return False
+        window = next((item for item in windows if item.start == parts[2]), None)
+        if window is None:
+            return False
+        earlier = self._change(channel, "window", window.start, window.messages, twice=True)
+        return (
+            isinstance(earlier, Upsert)
+            and not any(section.text == "\0" for section in earlier.sections)
+            and known == earlier.source_revision
+        )
 
     def _listing_ids(self):
         previous = None

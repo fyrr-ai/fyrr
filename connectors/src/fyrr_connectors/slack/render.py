@@ -66,7 +66,9 @@ class Rendered:
     sections: tuple[Section, ...]
 
 
-def document(identity, channel, kind, anchor, messages, users, channels, limit):
+def document(identity, channel, kind, anchor, messages, users, channels, limit, as_is=False):
+    """The document of `messages`. With `as_is`, their bodies are taken as
+    `mentions` rendered them already (a window's); otherwise each is rendered."""
     eligible = [item for item in messages if item.eligible]
     if not eligible:
         return None
@@ -78,7 +80,7 @@ def document(identity, channel, kind, anchor, messages, users, channels, limit):
         author = display(item.bot_name) if item.bot else users(item.user)
         if author:
             authors.add(author)
-        body = mentions(item.body, users, channels)
+        body = item.body if as_is else mentions(item.body, users, channels)
         stamp = date(item.ts)
         rendered = body
         text(rendered, UNIT)
