@@ -55,6 +55,25 @@ struct Holdings {
     cursors: Vec<object_store::path::Path>,
 }
 
+/// The envelopes of `unreadable` (IDs of envelopes that do not parse) that
+/// are the source's: those its chains name (`named`), and those whose ID
+/// states the source. A walk of a chain stops at the first envelope that does
+/// not parse, so an older one of the same chain is named by its ID alone. The
+/// ID is read from its end ([`chain_position`]): a source whose ID is the
+/// start of another's (`a` of `a-content`) is told from it.
+///
+/// [`chain_position`]: fyrr_core::envelope::chain_position
+fn unreadable_of<'a>(
+    unreadable: &'a std::collections::BTreeSet<String>,
+    named: &'a std::collections::BTreeSet<String>,
+    source: &'a str,
+) -> impl Iterator<Item = &'a String> {
+    unreadable.iter().filter(move |id| {
+        named.contains(*id)
+            || fyrr_core::envelope::chain_position(id).is_some_and(|at| at.source_id == source)
+    })
+}
+
 async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<Holdings> {
     let (store, root) = namespace_store(config)?;
     let rows = if head.content.is_some() {
@@ -73,12 +92,10 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
         .filter(|(_, envelope)| envelope.source_id == source)
         .collect();
     let mut unparsed = Vec::new();
-    // One that does not parse is the source's when its chains name it.
     if !unreadable.is_empty() {
         let named = commit::named_by(config, head, source).await?;
         unparsed.extend(
-            unreadable
-                .intersection(&named)
+            unreadable_of(&unreadable, &named, source)
                 .map(|id| root.clone().join("envelopes").join(format!("{id}.json"))),
         );
     }
@@ -232,4 +249,57 @@ pub async fn purge(config: &Config, source: &str, confirm: bool) -> Result<serde
         Ok(plan)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fyrr_core::envelope::envelope_id;
+    use std::collections::BTreeSet;
+
+    /// An unreadable envelope is the source's when its chain names it or its
+    /// ID states the source, and never one of a source whose ID only starts or
+    /// ends like it (#966).
+    #[test]
+    fn unreadable_envelopes_are_of_the_source_their_id_states() {
+        let id = |source: &str, sequence| {
+            envelope_id("acme", source, SyncKind::Permissions, sequence, 0, None)
+        };
+        let unreadable: BTreeSet<String> = [
+            id("incremental", 5),
+            id("incremental", 6),
+            id("incremental-x", 5),
+            id("inc", 5),
+            id("a", 1),
+            id("a-content", 1),
+            id("x-incremental", 1),
+            "not-an-envelope-id".to_owned(),
+        ]
+        .into();
+        let of = |source: &str, named: &BTreeSet<String>| {
+            unreadable_of(&unreadable, named, source)
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        let none = BTreeSet::new();
+        assert_eq!(
+            of("incremental", &none),
+            [id("incremental", 5), id("incremental", 6)].into()
+        );
+        assert_eq!(of("inc", &none), [id("inc", 5)].into());
+        assert_eq!(of("a", &none), [id("a", 1)].into());
+        assert_eq!(of("a-content", &none), [id("a-content", 1)].into());
+        // What a chain names stays the source's, also an ID that states no
+        // position.
+        let named = ["not-an-envelope-id".to_owned()].into();
+        assert_eq!(
+            of("incremental", &named),
+            [
+                id("incremental", 5),
+                id("incremental", 6),
+                "not-an-envelope-id".to_owned()
+            ]
+            .into()
+        );
+    }
 }
