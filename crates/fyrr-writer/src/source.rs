@@ -8,7 +8,7 @@ use crate::{Result, WriterError};
 use crate::{apply, commit, lease::LeaseGuard, maintenance};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
-use fyrr_core::envelope::PreparedEnvelope;
+use fyrr_core::envelope::{PreparedEnvelope, chain_position};
 use fyrr_core::publication::{MAX_RETIRED_SOURCES, PolicyArtifact, RetiredSource, ServingHead};
 use fyrr_reader::storage::{artifact, namespace_store, optional_head, pinned, sql};
 use object_store::ObjectStoreExt;
@@ -85,7 +85,13 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
     } else {
         0
     };
-    let objects = commit::envelope_objects(config).await?;
+    let mut objects = commit::envelope_objects(config).await?;
+    // An ID states its source: an envelope of another source is not read. One whose
+    // name states none is read, as is any that does not parse.
+    objects.retain(|object| {
+        let at = commit::envelope_id_of(&object.location).and_then(chain_position);
+        at.is_none_or(|at| at.source_id == source)
+    });
     let (read, unreadable) = commit::read_envelopes(config, &objects).await?;
     let envelopes = read
         .into_iter()
@@ -145,6 +151,17 @@ async fn mark(config: &Config, lease: &LeaseGuard, source: &str, purged: bool) -
     Ok(true)
 }
 
+/// Whether this namespace knows a source: configured, or with rows, envelopes or
+/// cursors. A mistyped ID must not take one of the retirement entries. A
+/// configured source is known without a read.
+async fn is_known(config: &Config, head: &ServingHead, source: &str) -> Result<()> {
+    fyrr_core::limits::check_id("source", source).map_err(|_| WriterError::SourceInvalid)?;
+    if config.sources.iter().any(|s| s.id == source) {
+        return Ok(());
+    }
+    known(config, head, source).await.map(drop)
+}
+
 /// What is held of a source this namespace knows: configured, or with rows,
 /// envelopes or cursors. A mistyped ID must not take one of the retirement
 /// entries.
@@ -166,7 +183,7 @@ async fn known(config: &Config, head: &ServingHead, source: &str) -> Result<Hold
 
 pub async fn retire(config: &Config, source: &str) -> Result<serde_json::Value> {
     LeaseGuard::with(config, |lease| async move {
-        known(config, &lease.head().await?, source).await?;
+        is_known(config, &lease.head().await?, source).await?;
         let changed = mark(config, &lease, source, false).await?;
         Ok(serde_json::json!({"source_id":source,"retired":true,"changed":changed}))
     })

@@ -26,6 +26,10 @@ why = "the purge deletes the older unreadable envelope too: 8 envelopes, not 7"
 match = '^(commit|status) after the purge \| '
 why = "main fails both steps with publication_invalid; here they commit and report, with the requests that takes"
 
+[[expect]]
+match = '^purge incremental \| (request GET ok envelopes/env:(allowed|denied)/[^:]+: 1 -> 0|requests by kind GET envelopes: 13 -> 9)$'
+why = "an envelope of another source is not read (#912 W5-13)"
+
 [fixture]
 documents = 4
 
