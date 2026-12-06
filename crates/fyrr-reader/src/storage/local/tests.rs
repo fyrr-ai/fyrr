@@ -2050,3 +2050,73 @@ async fn local_store_conditional_delete_of_a_missing_object_syncs_the_directory(
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A listing whose caller stopped waiting, as a request past its deadline does,
+/// stops between entries: it does not go on holding the only blocking thread
+/// that another request's read waits for.
+#[test]
+fn local_store_listing_stops_once_its_caller_went_away() {
+    type Gate = Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>;
+    let root = scratch("abandoned-listing");
+    let store = LocalStore::open(&root).unwrap();
+    for name in ["namespaces/a/head.json", "namespaces/b/head.json"] {
+        put_at(&store, name, b"{}", PutMode::Create).unwrap();
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let directory = |name: &str| {
+        store
+            .inner
+            .path_to_filesystem(&at(&store, &format!("namespaces/{name}")))
+            .unwrap()
+    };
+    // The check of the first prefix, whichever it is, waits until the caller
+    // went away; the check of the other one is recorded.
+    let (entered, entering) = std::sync::mpsc::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    let first: Arc<std::sync::Mutex<Gate>> =
+        Arc::new(std::sync::Mutex::new(Some((entered, going))));
+    let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = |first: Arc<std::sync::Mutex<Gate>>, checked: Arc<std::sync::atomic::AtomicBool>| {
+        Box::new(move || {
+            let waiting = first.lock().unwrap().take();
+            match waiting {
+                Some((entered, going)) => {
+                    entered.send(()).unwrap();
+                    going.recv().unwrap();
+                }
+                None => checked.store(true, std::sync::atomic::Ordering::SeqCst),
+            }
+        }) as Box<dyn FnOnce() + Send>
+    };
+    DIRECTORY_HOOKS.lock().unwrap().extend([
+        (directory("a"), hook(first.clone(), checked.clone())),
+        (directory("b"), hook(first, checked.clone())),
+    ]);
+    let listing = {
+        let store = store.clone();
+        runtime.spawn(async move {
+            let prefix = at(&store, "namespaces");
+            store.list_with_delimiter(Some(&prefix)).await
+        })
+    };
+    entering.recv_timeout(Duration::from_secs(30)).unwrap();
+    listing.abort();
+    assert!(runtime.block_on(listing).unwrap_err().is_cancelled());
+    go.send(()).unwrap();
+    // The one blocking thread runs this once the listing let it go.
+    runtime.block_on(store.blocking(|_| Ok(()))).unwrap();
+    assert!(
+        !checked.load(std::sync::atomic::Ordering::SeqCst),
+        "the listing went on after its caller went away"
+    );
+    let (a, b) = (directory("a"), directory("b"));
+    DIRECTORY_HOOKS
+        .lock()
+        .unwrap()
+        .retain(|(path, _)| path != &a && path != &b);
+    std::fs::remove_dir_all(root).unwrap();
+}
