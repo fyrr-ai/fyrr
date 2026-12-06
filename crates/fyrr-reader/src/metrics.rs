@@ -284,6 +284,47 @@ mod tests {
         }
     }
 
+    /// A local measurement for #925, not a check: the time of one update with
+    /// 64 threads updating at once, as the requests of a busy reader do. Run
+    /// by `scripts/ci --row=units --case=<this case>`; it prints to stderr.
+    #[test]
+    #[ignore = "a measurement"]
+    #[allow(clippy::print_stderr)]
+    fn update_microbench() {
+        static BENCH_LATENCY: Metric = Metric::histogram("bench_latency_seconds", "A bench.");
+        static BENCH_COUNT: Metric = Metric::counter("bench_total", "A bench.");
+        const THREADS: usize = 64;
+        const UPDATES: u32 = 20_000;
+        for (name, single) in [("histogram", true), ("counter", false)] {
+            let started = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for thread in 0..THREADS {
+                    scope.spawn(move || {
+                        let code = if thread % 2 == 0 { "200" } else { "503" };
+                        for _ in 0..UPDATES {
+                            if single {
+                                observe(
+                                    &BENCH_LATENCY,
+                                    &[("route", "query"), ("code", code)],
+                                    Duration::from_millis(3),
+                                );
+                            } else {
+                                add(&BENCH_COUNT, &[("outcome", code)], 1);
+                            }
+                        }
+                    });
+                }
+            });
+            let total = started.elapsed();
+            let updates = u32::try_from(THREADS).unwrap() * UPDATES;
+            eprintln!(
+                "{name}: {THREADS} threads, {:?} per update across them, {:?} of thread time each",
+                total / updates,
+                total * u32::try_from(THREADS).unwrap() / updates
+            );
+        }
+    }
+
     /// The metrics listener serves through the one accept loop: a scrape after
     /// an accept error is answered, and aborting the task closes the port.
     #[tokio::test(flavor = "multi_thread")]
