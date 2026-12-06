@@ -966,7 +966,10 @@ impl PagedFixture {
     }
     /// The object at `relative` to the dataset root.
     async fn at(name: &str, max_bytes: u64, relative: &str) -> Self {
-        let directory = temporary_directory(name);
+        Self::in_directory(temporary_directory(name), max_bytes, relative).await
+    }
+    /// The same, with the mirror in `directory`.
+    async fn in_directory(directory: PathBuf, max_bytes: u64, relative: &str) -> Self {
         let mirror = bound_mirror(&directory, max_bytes);
         let source = Arc::new(object_store::memory::InMemory::new());
         let path = Path::from(format!("dataset.lance/{relative}"));
@@ -1693,6 +1696,204 @@ async fn a_complete_copy_of_another_length_than_the_manifest_is_removed_not_serv
     // With the manifest right again, the read is served from the object.
     crate::sync::lock(&f.mirror.manifest_sizes).insert(name, PAGED_SIZE as u64);
     assert_eq!(f.read(0..10).await.unwrap(), PagedFixture::bytes(0)[..10]);
+}
+
+/// A reader that found a copy of another length than the manifest's discards
+/// only that copy: one another reader repaired meanwhile is served, not
+/// removed and downloaded again.
+#[tokio::test]
+async fn a_copy_repaired_while_a_reader_waits_to_discard_it_is_kept() {
+    let mut f = PagedFixture::at("blob-repaired", 1 << 20, "_indices/u/aux.idx").await;
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    // The object is created again with another length, which the manifest
+    // now states: the kept copy is stale.
+    let mut longer = PagedFixture::bytes(3);
+    longer.push(7);
+    f.source.put(&f.path, longer.clone().into()).await.unwrap();
+    f.files[0].size_bytes = longer.len() as u64;
+    let name = f.blob.file_name().unwrap().to_string_lossy().into_owned();
+    crate::sync::lock(&f.mirror.manifest_sizes).insert(name, longer.len() as u64);
+    // One reader opens the stale copy and waits before it takes the locks.
+    let gate = f.mirror.verified_read.clone();
+    gate.enabled.store(true, Ordering::SeqCst);
+    let reading = tokio::spawn({
+        let store = f.store.clone();
+        let path = f.path.clone();
+        async move { store.get_range(&path, 0..10).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+        .await
+        .unwrap();
+    // Another reader repairs it.
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    let repaired = std::fs::metadata(&f.blob).unwrap().ino();
+    let requests = f.mirror.totals().requests;
+    gate.release.add_permits(1);
+    assert_eq!(reading.await.unwrap().unwrap(), longer[..10]);
+    assert!(f.exists("blob"), "the repaired copy is not discarded");
+    assert_eq!(
+        std::fs::metadata(&f.blob).unwrap().ino(),
+        repaired,
+        "the repaired copy is kept"
+    );
+    assert!(f.exists("checksum"));
+    assert_eq!(
+        f.mirror.totals().requests,
+        requests,
+        "the waiting reader is served by the repaired copy"
+    );
+}
+
+/// A directory for a test on a disk file system, where a freed inode number is
+/// given to the next file made, unlike on tmpfs; `None` without one.
+fn disk_directory(name: &str) -> Option<PathBuf> {
+    const TMPFS: u64 = 0x0102_1994;
+    const RAMFS: u64 = 0x8584_58f6;
+    let deps = std::env::current_exe().ok()?.parent()?.to_owned();
+    [PathBuf::from("/var/tmp"), deps]
+        .into_iter()
+        .find_map(|parent| {
+            let kind = (rustix::fs::statfs(&parent).ok()?.f_type as u64) & 0xffff_ffff;
+            (kind != TMPFS && kind != RAMFS).then(|| {
+                parent.join(format!(
+                    "fyrr-mirror-{name}-{}-{}",
+                    std::process::id(),
+                    fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+                ))
+            })
+        })
+}
+
+/// A reader that found a copy stale holds it open while it waits for the
+/// locks, so the copy another process publishes meanwhile cannot take its
+/// inode number and be discarded in its place. On a disk file system the next
+/// file made takes the lowest free inode, so a reader that closed the copy
+/// first discards the repaired one.
+#[tokio::test]
+#[allow(clippy::print_stderr)]
+async fn a_repaired_copy_never_takes_the_inode_a_waiting_reader_checked() {
+    let Some(directory) = disk_directory("blob-inode") else {
+        eprintln!("skipped: no disk file system for inode reuse (only tmpfs)");
+        return;
+    };
+    let mut f = PagedFixture::in_directory(directory, 1 << 20, "_indices/u/aux.idx").await;
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    let stale = std::fs::metadata(&f.blob).unwrap().ino();
+    // Written out, so that writeback holds no reference to the inode later.
+    std::fs::File::open(&f.blob).unwrap().sync_all().unwrap();
+    let checksum = f.blob.with_extension("checksum");
+    std::fs::File::open(&checksum).unwrap().sync_all().unwrap();
+    let mut longer = PagedFixture::bytes(3);
+    longer.push(7);
+    f.source.put(&f.path, longer.clone().into()).await.unwrap();
+    f.files[0].size_bytes = longer.len() as u64;
+    let name = f.blob.file_name().unwrap().to_string_lossy().into_owned();
+    crate::sync::lock(&f.mirror.manifest_sizes).insert(name, longer.len() as u64);
+    // The reader finds the copy stale and waits for the process lock.
+    let held = f.mirror.lock.clone().lock_owned().await;
+    let reading = tokio::spawn({
+        let store = f.store.clone();
+        let path = f.path.clone();
+        async move { store.get_range(&path, 0..10).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!reading.is_finished());
+    // Another process, under the host lock, discards the stale copy and
+    // publishes the object again, as `populate` does. Files are made for up
+    // to three seconds, each kept, until one gets the stale copy's number.
+    let host = f.mirror.host_lock().await.unwrap();
+    std::fs::remove_file(&checksum).unwrap();
+    std::fs::remove_file(&f.blob).unwrap();
+    let mut spares = Vec::new();
+    let started = std::time::Instant::now();
+    let (published, reused) = loop {
+        let path = f.directory.join(format!("made-{}", spares.len()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let reused = file.metadata().unwrap().ino() == stale;
+        if reused || started.elapsed() > std::time::Duration::from_secs(3) {
+            file.write_all(&longer).unwrap();
+            break (path, reused);
+        }
+        spares.push(path);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let mut proof = MirrorStore::private_file(&checksum, true).unwrap();
+    write!(proof, "{}", hex::encode(Sha256::digest(&longer))).unwrap();
+    drop(proof);
+    std::fs::rename(published, &f.blob).unwrap();
+    for spare in spares {
+        std::fs::remove_file(spare).unwrap();
+    }
+    let repaired = std::fs::metadata(&f.blob).unwrap().ino();
+    let requests = f.mirror.totals().requests;
+    drop(host);
+    drop(held);
+    assert_eq!(reading.await.unwrap().unwrap(), longer[..10]);
+    assert!(
+        !reused,
+        "the stale copy's inode was reused while a reader waited"
+    );
+    assert!(f.exists("blob"), "the repaired copy is not discarded");
+    assert_eq!(std::fs::metadata(&f.blob).unwrap().ino(), repaired);
+    assert!(f.exists("checksum"));
+    assert_eq!(f.mirror.totals().requests, requests);
+}
+
+/// A copy put in place of a stale one while a reader waits to discard it, and
+/// stale for that reader too, is discarded as the first: a range is then read
+/// in pages, as main reads it, not by downloading the whole object.
+#[tokio::test]
+async fn a_replacement_stale_for_the_waiting_reader_keeps_its_range_read_paged() {
+    let budget = 16 << 20;
+    let f = PagedFixture::at("blob-replaced-stale", budget, "_indices/u/aux.idx").await;
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    // The object is created again with another length: the kept copy is stale.
+    let mut files = f.files.clone();
+    let first = vec![1u8; 3 << 20];
+    f.source.delete(&f.path).await.unwrap();
+    f.source.put(&f.path, first.clone().into()).await.unwrap();
+    files[0].size_bytes = first.len() as u64;
+    let _older = f.mirror.pin(&files).await.unwrap();
+    // One reader opens the stale copy and waits before it takes the locks.
+    let gate = f.mirror.verified_read.clone();
+    gate.enabled.store(true, Ordering::SeqCst);
+    let reading = tokio::spawn({
+        let store = f.store.clone();
+        let path = f.path.clone();
+        async move { store.get_range(&path, 0..10).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+        .await
+        .unwrap();
+    // Another process pins a later object of another length and keeps it.
+    let newer = bound_mirror(&f.directory, budget);
+    let second = vec![2u8; first.len() + 1];
+    f.source.delete(&f.path).await.unwrap();
+    f.source.put(&f.path, second.into()).await.unwrap();
+    files[0].size_bytes = first.len() as u64 + 1;
+    let _newer = newer.pin(&files).await.unwrap();
+    newer.prewarm(f.source.clone(), &files).await.unwrap();
+    // The object of the waiting reader's length is created again.
+    f.source.delete(&f.path).await.unwrap();
+    f.source
+        .put(&f.path, vec![3u8; first.len()].into())
+        .await
+        .unwrap();
+    let before = f.mirror.totals();
+    gate.release.add_permits(1);
+    assert_eq!(reading.await.unwrap().unwrap().as_ref(), &[3u8; 10]);
+    let after = f.mirror.totals();
+    assert_eq!(after.requests - before.requests, 1);
+    assert_eq!(
+        after.bytes - before.bytes,
+        4096,
+        "one page, as main reads it"
+    );
 }
 
 /// An object whose size is not the manifest's is never kept, so no later read
