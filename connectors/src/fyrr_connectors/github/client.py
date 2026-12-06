@@ -128,8 +128,8 @@ class Client:
         # Checked right before sending: getting the credential may itself have
         # been the answer that ended the rate limit.
         if self._limited is not None:
-            limited, self._limited = self._limited, None
-            raise limited
+            pending, self._limited = self._limited, None
+            raise pending
         with _http.response(
             self.session, method, self.origin + path, credential, params=params, json=body
         ) as response:
