@@ -1332,7 +1332,7 @@ pub(crate) async fn drain_authorization(
     let mut groups = 0;
     loop {
         // As before: the links a walk read by ID may be of any kind.
-        let mut remaining: Vec<_> = pending_of(config, &lease.head().await?, None, read, true)
+        let remaining: Vec<_> = pending_of(config, &lease.head().await?, None, read, true)
             .await?
             .into_iter()
             .filter(|e| e.kind.is_authorization())
@@ -1341,11 +1341,6 @@ pub(crate) async fn drain_authorization(
             return Ok(groups);
         }
         let policy = crate::envelopes::discard_purged(config, lease).await?;
-        // Those of a purged source were just deleted: none is rejected.
-        remaining.retain(|e| {
-            let retired = policy.retired_sources.get(&e.source_id);
-            !retired.is_some_and(|source| source.purged_at.is_some())
-        });
         let head = lease.head().await?;
         if head.content.is_none() {
             return Ok(groups);

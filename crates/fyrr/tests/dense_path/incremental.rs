@@ -1692,47 +1692,6 @@ async fn incremental_a_purge_of_the_blocked_source_deletes_its_unreadable_envelo
     assert!(source_roots(&worker, "incremental").await.is_empty());
 }
 
-/// An authorization envelope of a purged source that a late worker writes is
-/// deleted by the next maintenance, which writes no rejection marker for it.
-#[tokio::test]
-#[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_late_permissions_envelope_of_a_purged_source_is_deleted_unrejected_on_storage()
- {
-    let (worker, commit, root) = fixture();
-    publish_initial(&worker, &commit, &root);
-    input(
-        &root,
-        json!({"epoch":2,"permissions":[[{"id":"a","revision":"p2","readers":[]},{"id":"b","revision":"p1","readers":["grp:group"]}]]}),
-    );
-    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
-    let last = cursor_of(&worker, SyncKind::Permissions)
-        .await
-        .last
-        .unwrap();
-    let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let path = ns
-        .clone()
-        .join("envelopes")
-        .join(format!("{}.json", last.id));
-    let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
-    let purged = command(
-        &commit,
-        &["writer", "source", "purge", "incremental", "--confirm"],
-    );
-    assert_eq!(purged["purged"], true, "{purged}");
-    assert!(store.head(&path).await.is_err(), "the purge deletes it");
-    // The worker read before the purge and writes after it.
-    store.put(&path, bytes.into()).await.unwrap();
-    command(&commit, &["writer", "maintain"]);
-    assert!(store.head(&path).await.is_err(), "maintenance deletes it");
-    let marker = ns.join("rejections").join(format!("{}.json", last.id));
-    assert!(
-        store.head(&marker).await.is_err(),
-        "no marker names a deleted envelope"
-    );
-}
-
 /// A source that is retired while an envelope of it is unreadable, or its chain
 /// is lost behind one, stops no other source, and its purge works (#425).
 #[tokio::test]
