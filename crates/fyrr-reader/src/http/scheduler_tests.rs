@@ -309,3 +309,43 @@ async fn a_taken_request_is_answered_by_the_scheduler_after_its_deadline_on_stor
         .unwrap();
     assert!(answer.is_ok(), "{answer:?}");
 }
+
+/// `fyrr_reader_open_namespaces` counts the namespaces that opened: a place
+/// whose open is under way, or failed, is not one (#925, E595-02).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication for the configured namespace"]
+async fn an_open_under_way_is_not_an_open_namespace_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let reader = crate::search::PreparedReader::open(&config).await.unwrap();
+    let api_keys = crate::storage::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE);
+    let admission = Served::admission_of(&reader, api_keys.clone());
+    let (process, budget) = (
+        reader.process_config.clone(),
+        reader.preparation_budget.clone(),
+    );
+    let service = crate::serve::start(reader).await.unwrap();
+    let namespaces = Namespaces::new(
+        process,
+        budget,
+        api_keys,
+        Arc::new(Served {
+            config: Arc::new(config),
+            admission,
+            service,
+        }),
+        tokio::sync::mpsc::unbounded_channel().0,
+    );
+    let gauge = || {
+        crate::metrics::render()
+            .lines()
+            .find_map(|line| line.strip_prefix("fyrr_reader_open_namespaces "))
+            .map(|value| value.parse::<i64>().unwrap())
+    };
+    // A place is made for an open that has not ended, as for one that failed.
+    let place = namespaces.cell("elsewhere", true).unwrap().unwrap();
+    assert!(place.get().is_none());
+    assert_eq!(gauge(), Some(1), "only the configured namespace is open");
+}
