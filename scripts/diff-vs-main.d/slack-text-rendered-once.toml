@@ -1,0 +1,92 @@
+# Slack (#930): a window's text is rendered once. Slack escapes `&`, `<` and
+# `>`: a typed `&lt;` arrives as `&amp;lt;` and a typed `<@U001>` that is no
+# mention as `&lt;@U001&gt;`; main rendered them twice, as `<` and as a
+# mention. Only such a window's text and revision may differ from main's;
+# every window, its replacement and its deletion come when they do on main.
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_SLACK_TOKEN = "xoxp-synthetic-only" }
+
+[fixture.fake]
+script = "slack/fake_slack.py"
+source = """
+[[sources]]
+id = "slack"
+type = "slack"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+workspace_id = "T001"
+token = { env = "FYRR_TEST_SLACK_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+include = ["*"]
+"""
+
+[[expect]]
+match = '^commit the (first|second) sync \| state\.rows\.slack/slack:T001:C001:window:1767225601000000: '
+why = "the window holding typed entities and a typed mention is indexed as typed"
+required = true
+
+[[expect]]
+match = '^commit the listing \| state\.rows\.slack/slack:T001:C001:window:1767225601000000: '
+why = "as above, after the listing"
+
+[[expect]]
+match = '^(first|second) sync \| report\[0\]: '
+why = "the window's text is longer as typed than rendered twice (text bytes)"
+
+[[step]]
+name = "a window of typed entities, a plain window"
+snapshot = false
+fake = [
+  { op = "post", args = { text = "a &amp;lt; b, &lt;@U001&gt; and <@U001>", seconds = 1 } },
+  { op = "post", args = { text = "x &amp;gt; y", seconds = 10 } },
+  { op = "post", args = { text = "fixture document 0", seconds = 600 } },
+]
+
+[[step]]
+name = "first sync"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the first sync"
+host = "commit"
+run = ["writer", "commit"]
+# The reader warms the index in the background: its reads depend on timing.
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "the second message edited, the plain window's message deleted"
+snapshot = false
+fake = [
+  { op = "edit", args = { channel = "C001", ts = "1767225611.000000", text = "x &amp;gt; y, edited" } },
+  { op = "remove", args = { channel = "C001", ts = "1767226211.000000" } },
+]
+
+[[step]]
+name = "second sync"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the second sync"
+host = "commit"
+run = ["writer", "commit"]
+# The reader warms the index in the background: its reads depend on timing.
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "listing"
+run = ["writer", "sync", "slack", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "commit the listing"
+host = "commit"
+run = ["writer", "commit"]
+# The reader warms the index in the background: its reads depend on timing.
+ignore_requests = ['auxiliary\.idx$']
