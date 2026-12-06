@@ -33,8 +33,13 @@ class ResponseLimit(ValueError):
 
 
 class ApiError(_http.ApiError):
-    def __init__(self, status: int, *, transient: bool = False, moved: bool = False):
+    def __init__(
+        self, status: int, *, transient: bool = False, moved: bool = False, path: str | None = None
+    ):
         self.moved = moved
+        # The path whose own answer this is: none for a refusal on the way (a
+        # token refresh, a retry given up).
+        self.path = path
         super().__init__(f"github_http_{status}", status=status, transient=transient)
 
 
@@ -173,7 +178,7 @@ class Client:
                 and not location.query
                 and not location.fragment
             )
-            raise ApiError(status, moved=moved)
+            raise ApiError(status, moved=moved, path=path)
 
     def get(self, path: str, params=None) -> dict[str, Any]:
         result, _ = self.request("GET", path, params=params)

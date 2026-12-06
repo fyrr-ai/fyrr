@@ -9,6 +9,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A GitHub source no longer stalls when a hinted issue or pull request answers 404 for
+  good: the run completes, and the hint is kept in the source's cursor and read again by
+  each next run until its parent answers. Only the parent read's own 404 counts; any other
+  404 on the way (a token refresh) fails the run as before. A run with such a 404 deletes
+  no conversation for answering 404, as the failed run did not
+  ([#399](https://github.com/fyrr-ai/fyrr/issues/399), N81).
+
 - Write API requests are received, checked and written beside each other while their
   bodies together fit the body limit, instead of one at a time: a small write no longer
   waits for a large one whose texts are embedded. A request that creates a namespace or

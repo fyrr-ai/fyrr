@@ -36,6 +36,7 @@ from .auth import AppAuth
 from .client import ApiError, Client, ResponseLimit, instant, object_id
 from .config import RepositoryScope, Scope, Settings
 from .feeds import (
+    MAX_UNRESOLVED,
     ConversationRef,
     Cursor,
     FeedKind,
@@ -45,6 +46,7 @@ from .feeds import (
     conversations,
     inventory,
     refresh_budget,
+    retried,
 )
 from .permissions import AccessSnapshot, container
 from .tree import Tree
@@ -276,15 +278,41 @@ class GitHub(Connector[Settings, Scope]):
         # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
         weights: dict[str, int] = {}
 
+        # Where a hint's parent answers 404, a run used to fail: none of the
+        # deletes for a conversation that answered 404 (`absent`) pending then
+        # was handed over, nor any later in the run. They are dropped and
+        # withheld as they were; a later run finds them again.
+        doubted = False
+        # The pending `absent` deletes, with the revision each replaced.
+        absent: dict[str, str | None] = {}
+
         def flush(frontier: str) -> ContentBatch:
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=frontier)
             pending.clear()
             weights.clear()
+            absent.clear()
             return batch
+
+        def doubt(unresolved: list) -> None:
+            nonlocal doubted
+            if doubted or not unresolved:
+                return
+            doubted = True
+            for root, revision in absent.items():
+                pending.pop(root, None)
+                weights.pop(root, None)
+                self.missed.discard(root)
+                if revision is not None:
+                    self.known[root] = revision
+            absent.clear()
 
         def hand(change: Upsert | Delete | None):
             if change is None:
                 return
+            if isinstance(change, Delete) and change.source_revision == "absent":
+                if doubted:
+                    return
+                absent[change.root_id] = self._lookup(change.root_id)
             known = self._lookup(change.root_id)
             if isinstance(change, Upsert) and change.source_revision == known:
                 return
@@ -331,14 +359,27 @@ class GitHub(Connector[Settings, Scope]):
             repo = self.repos[item.id]
             previous = state.repos.get(item.id, RepoCursor())
             frontier = self.client.server_time.isoformat()
-            refs = list(conversations(self.client, repo, item, previous.since))
+            # A hinted conversation whose parent answers 404 is kept for the next
+            # run instead of failing this one at the same cursor every time.
+            unresolved: list[tuple[str, int]] = []
+            refs = list(conversations(self.client, repo, item, previous.since, unresolved))
             if len(refs) > MAX_ENTRIES:
                 raise ValueError("github_conversation_limit")
+            doubt(unresolved)
             # Hints are not deduplicated: a later canonical read can contradict an earlier one.
             for ref in refs:
                 yield from hand(self._read(repo, ref))
-            for ref in comment_hints(self.client, repo, item, previous.since):
+            for ref in comment_hints(self.client, repo, item, previous.since, unresolved):
+                doubt(unresolved)
                 yield from hand(self._read(repo, ref))
+            doubt(unresolved)
+            for ref in retried(self.client, repo, item, previous.unresolved, unresolved):
+                doubt(unresolved)
+                yield from hand(self._read(repo, ref))
+            doubt(unresolved)
+            unresolved = list(dict.fromkeys(unresolved))
+            if len(unresolved) > MAX_UNRESOLVED:
+                raise ValueError("github_unresolved_limit")
             refresh = sorted(
                 (
                     ref
@@ -438,6 +479,7 @@ class GitHub(Connector[Settings, Scope]):
                 finished
                 if completed
                 else (previous.rotation_start if previous.rotation_start is not None else now),
+                tuple(unresolved),
             )
             state.observed.add(item.id)
         yield flush(state.encode())

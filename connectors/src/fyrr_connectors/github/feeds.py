@@ -11,7 +11,7 @@ from enum import StrEnum
 from typing import Any
 
 from ..validate import MAX_CURSOR_BYTES
-from .client import Client, instant, number, object_id
+from .client import ApiError, Client, instant, number, object_id
 from .config import RepositoryScope, Scope
 
 
@@ -100,6 +100,32 @@ class RepoCursor:
     rotate: tuple[int, int] = (0, 0)
     refresh_step: int | None = None
     rotation_start: int | None = None
+    # Hinted conversations whose parent answered 404 (`[endpoint, number]`): read
+    # again by the next run, whatever its feed cursor.
+    unresolved: tuple[tuple[str, int], ...] = ()
+
+
+# The most hinted conversations a repository keeps unresolved; more fail the run.
+MAX_UNRESOLVED = 1000
+
+
+def missing(error: ApiError, path: str) -> bool:
+    """Whether `error` is the 404 of the GET of `path` itself, not of a token
+    refresh or another call on its way."""
+    return error.status == 404 and not error.moved and error.path == path
+
+
+def parent(client: Client, path: str, endpoint: str, ordinal: int, unresolved: list | None):
+    """The resource at `path`, or none when it answers 404: then the hint
+    `[endpoint, ordinal]` is kept in `unresolved` for the next run. Without
+    `unresolved` the 404 fails the read."""
+    try:
+        return client.get(path)
+    except ApiError as error:
+        if unresolved is not None and missing(error, path):
+            unresolved.append((endpoint, ordinal))
+            return None
+        raise
 
 
 REFRESH_TARGET = 12 * 60 * 60
@@ -149,12 +175,26 @@ class Cursor:
                 return fresh
             for key, value in body["repos"].items():
                 repo_id = number(int(key))
+                fields = {"since", "commit", "rotate", "refresh_step", "rotation_start"}
                 if (
                     key != str(repo_id)
                     or not isinstance(value, dict)
-                    or set(value) != {"since", "commit", "rotate", "refresh_step", "rotation_start"}
+                    or set(value) not in (fields, fields | {"unresolved"})
                 ):
                     raise ValueError
+                unresolved = value.get("unresolved", [])
+                if (
+                    not isinstance(unresolved, list)
+                    or (not 0 < len(unresolved) <= MAX_UNRESOLVED and "unresolved" in value)
+                    or any(
+                        not isinstance(entry, list)
+                        or len(entry) != 2
+                        or entry[0] not in ("issues", "pulls")
+                        for entry in unresolved
+                    )
+                ):
+                    raise ValueError
+                unresolved = tuple((entry[0], number(entry[1])) for entry in unresolved)
                 since, commit, rotate = value["since"], value["commit"], value["rotate"]
                 if since is not None and instant(since) is None:
                     raise ValueError
@@ -184,7 +224,14 @@ class Cursor:
                     for stamp in timestamps
                 ):
                     raise ValueError
-                fresh.repos[repo_id] = RepoCursor(since, commit, tuple(rotate), *timestamps)
+                fresh.repos[repo_id] = RepoCursor(
+                    since,
+                    commit,
+                    (rotate[0], rotate[1]),
+                    timestamps[0],
+                    timestamps[1],
+                    unresolved,
+                )
             if len(fresh.repos) > 64 or set(fresh.repos) - {r.id for r in scope.repositories}:
                 raise ValueError
             return fresh
@@ -204,6 +251,8 @@ class Cursor:
                         "rotate": r.rotate,
                         "refresh_step": r.refresh_step,
                         "rotation_start": r.rotation_start,
+                        # Only while there are any: a cursor is otherwise as it was.
+                        **({"unresolved": [list(e) for e in r.unresolved]} if r.unresolved else {}),
                     }
                     for key, r in sorted(self.repos.items())
                 },
@@ -216,7 +265,15 @@ class Cursor:
         return text
 
 
-def conversations(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
+def conversations(
+    client: Client,
+    repo: Repository,
+    scope: RepositoryScope,
+    since: str | None,
+    unresolved: list | None = None,
+):
+    """`unresolved`: where a hint whose parent answers 404 is kept; without it
+    such a 404 fails the read."""
     bound = instant(since)
     overlap = (bound - timedelta(hours=1)).isoformat() if bound else None
     if scope.issues or scope.pull_requests:
@@ -232,12 +289,17 @@ def conversations(client: Client, repo: Repository, scope: RepositoryScope, sinc
                     )
                 elif "pull_request" in entry and scope.pull_requests:
                     ordinal = number(entry.get("number"))
-                    parent = client.get(repo.path + f"/pulls/{ordinal}")
+                    found = parent(
+                        client, repo.path + f"/pulls/{ordinal}", "pulls", ordinal, unresolved
+                    )
                     repo.verify(client)
-                    yield ConversationRef(repo.id, FeedKind.PR, object_id(parent), ordinal)
+                    if found is not None:
+                        yield ConversationRef(repo.id, FeedKind.PR, object_id(found), ordinal)
 
 
-def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, since: str | None):
+def comment_hints(
+    client: Client, repo: Repository, scope: RepositoryScope, since: str | None, unresolved: list
+):
     if since is None:
         return
     start = instant(since)
@@ -265,15 +327,32 @@ def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, sinc
                 if match is None:
                     raise ValueError("github_response_invalid")
                 kind, ordinal = match.groups()
-                parent = client.get(repo.path + f"/{kind}/{ordinal}")
-                is_pr = kind == "pulls" or "pull_request" in parent
-                if is_pr and scope.pull_requests:
-                    if kind != "pulls":
-                        parent = client.get(repo.path + f"/pulls/{ordinal}")
-                    yield ConversationRef(
-                        repo.id, FeedKind.PR, object_id(parent), number(int(ordinal))
-                    )
-                elif not is_pr and scope.issues:
-                    yield ConversationRef(
-                        repo.id, FeedKind.ISSUE, object_id(parent), number(int(ordinal))
-                    )
+                ref = hinted(client, repo, scope, kind, number(int(ordinal)), unresolved)
+                if ref is not None:
+                    yield ref
+
+
+def hinted(client, repo, scope, kind: str, ordinal: int, unresolved: list):
+    """The conversation a hint of `kind` (`issues` or `pulls`) names, if the
+    scope has it; none when it does not, or when a parent answers 404."""
+    found = parent(client, repo.path + f"/{kind}/{ordinal}", kind, ordinal, unresolved)
+    if found is None:
+        return None
+    is_pr = kind == "pulls" or "pull_request" in found
+    if is_pr and scope.pull_requests:
+        if kind != "pulls":
+            found = parent(client, repo.path + f"/pulls/{ordinal}", "pulls", ordinal, unresolved)
+            if found is None:
+                return None
+        return ConversationRef(repo.id, FeedKind.PR, object_id(found), ordinal)
+    if not is_pr and scope.issues:
+        return ConversationRef(repo.id, FeedKind.ISSUE, object_id(found), ordinal)
+    return None
+
+
+def retried(client, repo, scope, previous, unresolved: list):
+    """The hints the previous run left unresolved, read again."""
+    for kind, ordinal in previous:
+        ref = hinted(client, repo, scope, kind, ordinal, unresolved)
+        if ref is not None:
+            yield ref

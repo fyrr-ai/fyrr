@@ -2,6 +2,7 @@
 does not hold is asked for once, until the run changes it."""
 
 import contextlib
+import json
 from dataclasses import replace
 
 import pytest
@@ -137,17 +138,19 @@ def test_two_transient_404s_keep_an_issue_the_listing_and_a_comment_name(github,
 @pytest.mark.parametrize(
     ("path", "outcome"),
     [
-        ("comment", "fails"),
+        ("comment", "kept"),
         ("listed-issue", "deleted"),
-        ("listed-pull-request", "fails"),
+        ("listed-pull-request", "kept"),
         ("refresh", "deleted"),
     ],
 )
 def test_a_404_means_at_each_read_path_what_it_did_before(github, index, path, outcome):
     """A conversation that answers 404 from then on, named once in a run:
     a comment on it, the listing (as an issue or a pull request), or only
-    its refresh. A run that read it at each mention fails or deletes it the
-    same way."""
+    its refresh. Where the parent of a hint answers 404, the run used to fail
+    at the same cursor every time (N81): it now completes, keeps the
+    conversation and the hint for the next run, and deletes nothing that a
+    404 shows, as the failed run did not. Elsewhere it deletes as before."""
     for number in (1, 2, 3):
         github.topic(number=number)
     github.topic(kind="pr", number=4)
@@ -172,10 +175,12 @@ def test_a_404_means_at_each_read_path_what_it_did_before(github, index, path, o
     elif path == "listed-pull-request":
         github.topic(kind="pr", number=4)
     github.fail("/repos/synthetic/repo-1" + target, 404, times=1000)
-    if outcome == "fails":
-        with pytest.raises(ApiError):
-            index.sync()
-        assert root in index.published
+    if outcome == "kept":
+        for _ in range(2):
+            changes = index.sync()
+            assert root in index.published
+            assert changes.get(root, {}).get("op") != "delete"
+            assert '"unresolved"' in index.cursor
     else:
         assert index.sync()[root]["op"] == "delete"
 
@@ -200,3 +205,39 @@ def test_a_404_on_the_check_after_the_comments_fails_the_run(github, index):
         github._tick += 180
         index.sync()
         assert issue in index.published
+
+
+def test_a_pull_request_whose_hint_answers_404_once_is_read_by_the_next_run(github, index):
+    """The listing names a new pull request whose read answers 404 once: the run
+    completes with what else it read, and a later run, whose feeds no longer
+    name it, reads the pull request from the kept hint."""
+    github.topic(number=1, body="Issue body.")
+    index.sync()
+    github._tick += 180
+    github.topic(kind="pr", number=4, body="New pull request.")
+    github.topic(number=1, body="Issue body, edited.")
+    # The run comes over an hour later: the next one's feeds start after them.
+    github._tick += 120
+    github.fail("/repos/synthetic/repo-1/pulls/4", 404, times=1)
+    changes = index.sync()
+    assert "Issue body, edited." in json.dumps(changes)
+    pr = "github:repo:1:pr:1004:4"
+    assert pr not in index.published
+    assert '"unresolved"' in index.cursor
+    github._tick += 15
+    changes = index.sync()
+    assert pr in changes and pr in index.published
+    assert '"unresolved"' not in index.cursor
+
+
+def test_only_the_parent_reads_own_404_is_kept_for_the_next_run():
+    """A 404 of another call on the way, such as a token refresh, is no answer
+    of the parent: it fails the run as before."""
+    from fyrr_connectors.github.feeds import missing
+
+    parent = "/repos/synthetic/repo-1/issues/1"
+    assert missing(ApiError(404, path=parent), parent)
+    assert not missing(ApiError(404, path="/app/installations/20/access_tokens"), parent)
+    assert not missing(ApiError(404), parent)
+    assert not missing(ApiError(301, moved=True, path=parent), parent)
+    assert not missing(ApiError(410, path=parent), parent)
