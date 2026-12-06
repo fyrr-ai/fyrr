@@ -1,0 +1,60 @@
+# Fable's probe on #882 (55deb555): a permission read lands while a settled
+# `writer maintain` is inside its merge phase, after it listed the indexes (one
+# segment each). The next `boundary` publishes it, which adds index segments: the
+# skip must not use the count of the older version. Each index is passed over
+# only at the version it was listed at.
+
+storage = ["local"]
+
+[[expect]]
+match = '^maintain with a revoke in the merge phase \| (request (GET|HEAD) ok dataset\.lance/_versions/63\.manifest: (15 -> 9|14 -> 8)|request HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 68 -> 62|requests by kind GET dataset\.lance: 374 -> 368|requests by kind HEAD dataset\.lance: 196 -> 184)$'
+why = "the indexes passed over before the revoke publishes are counted at the version listed (63) without opening it; after it, every one is opened at the new version as on main"
+
+[fixture]
+documents = 8
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "child", members = ["usr:u"] }, { id = "group", members = ["grp:child"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit initial"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "settle"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+
+[[step]]
+name = "settle"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+
+[[step]]
+name = "maintain with a revoke in the merge phase"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [
+  { phase = "before", method = "LIST", path = "envelopes", nth = 10, do = "run", steps = [
+    { name = "revoke a", input = { epoch = 2, permissions = [[{ id = "a", revision = "p2", readers = [] }]] }, run = ["writer", "sync", "incremental", "--kind", "permissions"], snapshot = false },
+  ] },
+]
+
+[[step]]
+name = "maintain after"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"

@@ -899,7 +899,7 @@ async fn turn_held(
         }
     }
     while let Some(name) = manifest.as_ref().and_then(|m| crowded(config, run, m)) {
-        match Box::pin(merge_once(config, lease, run, log_read, &name)).await? {
+        match Box::pin(merge_once(config, lease, run, log_read, &name, None)).await? {
             Some("skip") => {}
             Some(_) => run.join = true,
             None => drop(run.skipped.insert(name)),
@@ -1010,13 +1010,12 @@ async fn turn_held(
     let head = boundary(config, lease, log_read).await?;
     if head.content.is_some() {
         let dataset = pinned(config, &head).await?;
-        let names: BTreeSet<_> = dataset
-            .load_indices()
-            .await?
-            .iter()
-            .map(|i| i.name.clone())
-            .collect();
-        for name in names {
+        let mut names = BTreeMap::<String, usize>::new();
+        for index in dataset.load_indices().await?.iter() {
+            *names.entry(index.name.clone()).or_default() += 1;
+        }
+        let listed = (head.incarnation.as_str(), version(&head));
+        for (name, segments) in names {
             // An index that ran out of time on this version waits for a new publication.
             if run.merged.contains(&name)
                 || run.skipped.contains(&name)
@@ -1031,7 +1030,16 @@ async fn turn_held(
             }
             // Each step merges the newest segments only, so the next one finds
             // the step's output among them.
-            while let Some(kind) = Box::pin(merge_once(config, lease, run, log_read, &name)).await?
+            let mut listed = Some((listed, segments));
+            while let Some(kind) = Box::pin(merge_once(
+                config,
+                lease,
+                run,
+                log_read,
+                &name,
+                listed.take(),
+            ))
+            .await?
             {
                 if turn.step() {
                     // What is written until the next turn adds a segment, which waits for the
@@ -1214,15 +1222,23 @@ fn crowded(config: &Config, run: &Run, manifest: &ContentManifest) -> Option<Str
 }
 
 /// One merge step of an index, and its kind, `skip` if it ran out of time; none if the index has
-/// one segment, or no step for it.
+/// one segment, or no step for it. `listed` is the incarnation and Lance version at which the
+/// caller counted the index's segments, and their number: at that version the dataset is not
+/// opened again to count them.
 async fn merge_once(
     config: &Config,
     lease: &LeaseGuard,
     run: &mut Run,
     log_read: &mut commit::Read,
     name: &str,
+    listed: Option<((&str, u64), usize)>,
 ) -> Result<Option<&'static str>> {
     let head = boundary(config, lease, log_read).await?;
+    if listed.is_some_and(|(at, segments)| {
+        at == (head.incarnation.as_str(), version(&head)) && segments <= 1
+    }) {
+        return Ok(None);
+    }
     let dataset = pinned(config, &head).await?;
     let segments = dataset
         .load_indices()
