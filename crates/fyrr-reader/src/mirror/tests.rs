@@ -1750,16 +1750,18 @@ fn disk_directory(name: &str) -> Option<PathBuf> {
     const TMPFS: u64 = 0x0102_1994;
     const RAMFS: u64 = 0x8584_58f6;
     let deps = std::env::current_exe().ok()?.parent()?.to_owned();
-    [PathBuf::from("/var/tmp"), deps].into_iter().find_map(|parent| {
-        let kind = (rustix::fs::statfs(&parent).ok()?.f_type as u64) & 0xffff_ffff;
-        (kind != TMPFS && kind != RAMFS).then(|| {
-            parent.join(format!(
-                "fyrr-mirror-{name}-{}-{}",
-                std::process::id(),
-                fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-            ))
+    [PathBuf::from("/var/tmp"), deps]
+        .into_iter()
+        .find_map(|parent| {
+            let kind = (rustix::fs::statfs(&parent).ok()?.f_type as u64) & 0xffff_ffff;
+            (kind != TMPFS && kind != RAMFS).then(|| {
+                parent.join(format!(
+                    "fyrr-mirror-{name}-{}-{}",
+                    std::process::id(),
+                    fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+                ))
+            })
         })
-    })
 }
 
 /// A reader that found a copy stale holds it open while it waits for the
@@ -1768,6 +1770,7 @@ fn disk_directory(name: &str) -> Option<PathBuf> {
 /// file made takes the lowest free inode, so a reader that closed the copy
 /// first discards the repaired one.
 #[tokio::test]
+#[allow(clippy::print_stderr)]
 async fn a_repaired_copy_never_takes_the_inode_a_waiting_reader_checked() {
     let Some(directory) = disk_directory("blob-inode") else {
         eprintln!("skipped: no disk file system for inode reuse (only tmpfs)");
@@ -1831,7 +1834,10 @@ async fn a_repaired_copy_never_takes_the_inode_a_waiting_reader_checked() {
     drop(host);
     drop(held);
     assert_eq!(reading.await.unwrap().unwrap(), longer[..10]);
-    assert!(!reused, "the stale copy's inode was reused while a reader waited");
+    assert!(
+        !reused,
+        "the stale copy's inode was reused while a reader waited"
+    );
     assert!(f.exists("blob"), "the repaired copy is not discarded");
     assert_eq!(std::fs::metadata(&f.blob).unwrap().ino(), repaired);
     assert!(f.exists("checksum"));
@@ -1874,13 +1880,20 @@ async fn a_replacement_stale_for_the_waiting_reader_keeps_its_range_read_paged()
     newer.prewarm(f.source.clone(), &files).await.unwrap();
     // The object of the waiting reader's length is created again.
     f.source.delete(&f.path).await.unwrap();
-    f.source.put(&f.path, vec![3u8; first.len()].into()).await.unwrap();
+    f.source
+        .put(&f.path, vec![3u8; first.len()].into())
+        .await
+        .unwrap();
     let before = f.mirror.totals();
     gate.release.add_permits(1);
     assert_eq!(reading.await.unwrap().unwrap().as_ref(), &[3u8; 10]);
     let after = f.mirror.totals();
     assert_eq!(after.requests - before.requests, 1);
-    assert_eq!(after.bytes - before.bytes, 4096, "one page, as main reads it");
+    assert_eq!(
+        after.bytes - before.bytes,
+        4096,
+        "one page, as main reads it"
+    );
 }
 
 /// An object whose size is not the manifest's is never kept, so no later read
