@@ -397,6 +397,40 @@ async fn maintenance_lets_a_write_that_adds_an_attribute_pass_after_one_step_on_
     fixture.intact(&["w0", "w1"]).await;
 }
 
+/// A schema change waits for the lease as a write does: behind a step of maintenance that holds it
+/// for longer than a few seconds, it is answered after that step, not refused as busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_lets_a_schema_change_pass_after_a_long_step_on_storage() {
+    let fixture = Fixture::new().await;
+    let first = fixture.pending;
+    let watch = Watch::new(first);
+    let (_guard, writer) = fixture.serve(&watch).await;
+    post(&writer, &row("w0")).await;
+    watch.held().await;
+    let body = json!({"settings": {"attributes": {"stock": "int"}}});
+    let change = async {
+        let answer = writer.post(WRITE_KEY, NAMESPACE, &body).await;
+        (answer, Instant::now())
+    };
+    let ((answer, answered), went) = tokio::join!(change, async {
+        fixture.logged("writer_busy holder=", 1).await;
+        // Longer than a schema change waited before it was refused.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let went = Instant::now();
+        watch.go();
+        went
+    });
+    assert_eq!(answer, (200, json!({"upserted": 0, "deleted": 0})));
+    assert!(answered > went, "answered before the step ended");
+    let (_, manifest) = publication(&fixture.config).await;
+    let attributes = &manifest.settings.namespace.attributes;
+    assert!(attributes.contains_key("stock"), "{attributes:?}");
+    fixture.completed().await;
+    drop(writer);
+    fixture.intact(&["w0"]).await;
+}
+
 /// `writer maintain` of another process gives the lease up after ten seconds at the next step,
 /// so a write of `writer serve` is the publication after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

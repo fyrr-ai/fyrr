@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
 
 /// How long a request waits for its publication before the outcome is unknown.
-const ANSWER_DEADLINE: Duration = Duration::from_secs(600);
+pub(super) const ANSWER_DEADLINE: Duration = Duration::from_secs(600);
 
 fn api_source() -> SourceConfig {
     SourceConfig {

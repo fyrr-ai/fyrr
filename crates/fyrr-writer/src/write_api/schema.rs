@@ -3,8 +3,7 @@ use crate::commit::takes_row_key;
 use crate::lease::rewritten;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// How long a schema change waits for the lease: tries, and the pause between them.
-const LEASE_WAIT_TRIES: u32 = 50;
+/// How often a schema change tries the lease while another holds it.
 const LEASE_WAIT: Duration = Duration::from_millis(100);
 
 fn merge(into: &mut Value, patch: &Value) {
@@ -242,19 +241,29 @@ impl Drop for Waits {
     }
 }
 
-/// Changes the schema of the namespace under the lease. The committer holds the
-/// lease while it publishes, and a request it answered may not have released it
-/// yet: it waits for it a moment. A namespace that was replaced since `incarnation`
-/// is refused.
-/// Maintenance gives it up at its next boundary.
+/// Changes the schema of the namespace under the lease. While another holds the
+/// lease, it waits for it as a write waits for its publication, at most
+/// [`ANSWER_DEADLINE`](super::execute::ANSWER_DEADLINE): the committer of this
+/// process holds it while it publishes, and maintenance gives it up at its next
+/// boundary. A namespace that was replaced since `incarnation` is refused.
 /// Boxed: the future of `execute` is at the compiler's depth limit.
 pub(super) fn change_schema_waiting<'a>(
     config: &'a Config,
     incarnation: &'a str,
     change: impl Fn(&NamespaceSettings) -> Result<NamespaceSettings> + Send + Sync + 'a,
 ) -> futures::future::BoxFuture<'a, Result<()>> {
+    change_schema_within(config, incarnation, super::execute::ANSWER_DEADLINE, change)
+}
+
+/// [`change_schema_waiting`], which tries the lease until `deadline` has passed.
+fn change_schema_within<'a>(
+    config: &'a Config,
+    incarnation: &'a str,
+    deadline: Duration,
+    change: impl Fn(&NamespaceSettings) -> Result<NamespaceSettings> + Send + Sync + 'a,
+) -> futures::future::BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        let mut waited = 0;
+        let until = tokio::time::Instant::now() + deadline;
         let mut waits = None;
         loop {
             let changed = crate::commit::change_schema(config, |held, current| {
@@ -263,8 +272,7 @@ pub(super) fn change_schema_waiting<'a>(
             })
             .await;
             match changed {
-                Err(WriterError::CommitterBusy) if waited < LEASE_WAIT_TRIES => {
-                    waited += 1;
+                Err(WriterError::CommitterBusy) if tokio::time::Instant::now() < until => {
                     waits.get_or_insert_with(Waits::new);
                     tokio::time::sleep(LEASE_WAIT).await;
                 }
@@ -277,6 +285,30 @@ pub(super) fn change_schema_waiting<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A schema change that waits for a lease that another holds past its deadline is
+    /// refused as busy, and counts as waiting meanwhile, so that maintenance yields.
+    #[tokio::test]
+    async fn a_schema_change_that_waits_past_its_deadline_is_busy() {
+        let (config, root) = crate::lease::tests::local_config("schema-deadline");
+        let head = crate::lease::tests::put_head(&config).await;
+        let other = crate::lease::Held::acquire(&config).await.unwrap();
+        let began = std::time::Instant::now();
+        let deadline = Duration::from_secs(1);
+        let change = change_schema_within(&config, &head.incarnation, deadline, |current| {
+            Ok(current.clone())
+        });
+        let (changed, waited) = tokio::join!(change, async {
+            tokio::time::sleep(deadline / 2).await;
+            schema_change_waits()
+        });
+        assert_eq!(changed, Err(WriterError::CommitterBusy));
+        assert!(waited, "it did not count as waiting");
+        let took = began.elapsed();
+        assert!(took >= deadline && took < deadline * 3, "{took:?}");
+        other.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// The name of a row's key is refused wherever a request declares it, before
     /// the namespace exists.

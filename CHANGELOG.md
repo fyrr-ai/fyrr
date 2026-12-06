@@ -9,6 +9,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A schema change of the write API, also one that a row's new attribute makes, waits for the
+  namespace lease as a write does, behind at most one step of maintenance and for at most 10
+  minutes. Before, it was `503 busy` after about 5 seconds, also behind a single long step
+  ([#399](https://github.com/fyrr-ai/fyrr/issues/399), N118).
+
 - Write API requests are received, checked and written beside each other while their
   bodies together fit the body limit, instead of one at a time: a small write no longer
   waits for a large one whose texts are embedded. A request that creates a namespace or
