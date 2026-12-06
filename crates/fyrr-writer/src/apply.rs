@@ -104,9 +104,10 @@ pub async fn reject(
 }
 /// What it means that the rows of `envelope` cannot be read now. That refuses no write
 /// of the API. A connector's envelope is refused and prepared again: it waits for days,
-/// and would hold the other sources that long.
-fn unread(envelope: &PreparedEnvelope) -> WriterError {
-    match envelope.source_id == fyrr_core::connector::API_SOURCE_ID {
+/// and would hold the other sources that long. With `retry`, of the first publication
+/// of connectors, which a refusal fails whole, the commit is tried again.
+fn unread(envelope: &PreparedEnvelope, retry: bool) -> WriterError {
+    match retry || envelope.source_id == fyrr_core::connector::API_SOURCE_ID {
         true => WriterError::StorageUnavailable,
         false => WriterError::ChangedRowsInvalid,
     }
@@ -115,6 +116,7 @@ pub async fn verify_files(
     config: &Config,
     envelope: &PreparedEnvelope,
     payload: &ContentPayload,
+    retry: bool,
 ) -> Result<()> {
     let (store, root) = namespace_store(config)?;
     for fragment in &payload.fragments {
@@ -136,7 +138,7 @@ pub async fn verify_files(
                 // It was read when it was written, and storage shows a written file
                 // from then on: it was deleted.
                 object_store::Error::NotFound { .. } => WriterError::ChangedRowsInvalid,
-                _ => unread(envelope),
+                _ => unread(envelope, retry),
             })?;
         if files != fragment.files || fragment.digest != binding {
             return Err(WriterError::ChangedRowsInvalid);
@@ -161,8 +163,9 @@ async fn fragment_rows(
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     payload: &ContentPayload,
+    retry: bool,
 ) -> Result<RecordBatch> {
-    verify_files(config, envelope, payload).await?;
+    verify_files(config, envelope, payload, retry).await?;
     let fragments = payload
         .fragments
         .iter()
@@ -182,7 +185,11 @@ async fn fragment_rows(
         .with_fragments(fragments)
         .try_into_batch()
         .await
-        .map_err(|_| unread(envelope))
+        .map_err(|error| match error {
+            // Bound just now and gone: deleted, as `verify_files` judges it.
+            lance::Error::NotFound { .. } if retry => WriterError::ChangedRowsInvalid,
+            _ => unread(envelope, retry),
+        })
 }
 /// Writes `rows` in [`Steps`]: the caller stages them as one change of the
 /// dataset, so what it rewrites is never refused for its size.
@@ -346,15 +353,17 @@ pub async fn initial_deletes(
 }
 
 /// The exact prepared fragments, including undeclared rows, are checked on both publication paths.
+/// `retry`: rows that cannot be read now are `StorageUnavailable`, whatever the source.
 pub async fn verified_staged(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
+    retry: bool,
 ) -> Result<RecordBatch> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
-    let staged = fragment_rows(config, dataset, envelope, payload).await?;
+    let staged = fragment_rows(config, dataset, envelope, payload, retry).await?;
     let documents: BTreeMap<_, _> = payload
         .documents
         .iter()
@@ -863,16 +872,18 @@ pub async fn verify_publication(
             let mut scan = dataset.scan();
             scan.filter(&keys_filter(source_id, page))
                 .map_err(|_| WriterError::ChangedRowsInvalid)?;
+            // A read that fails says nothing of the rows: storage did not give them.
+            // A file of the table that is gone is.
+            let unread = |error: lance::Error| match error {
+                lance::Error::NotFound { .. } => WriterError::ChangedRowsInvalid,
+                _ => WriterError::StorageUnavailable,
+            };
             let mut stream = in_steps(&mut scan)
                 .try_into_stream()
                 .await
-                .map_err(|_| WriterError::ChangedRowsInvalid)?;
+                .map_err(unread)?;
             let mut found = BTreeMap::<String, Found>::new();
-            while let Some(batch) = stream
-                .try_next()
-                .await
-                .map_err(|_| WriterError::ChangedRowsInvalid)?
-            {
+            while let Some(batch) = stream.try_next().await.map_err(unread)? {
                 for row in 0..batch.num_rows() {
                     let root = strings(&batch, "root_id")?.value(row);
                     let record = strings(&batch, "record_id")?.value(row);

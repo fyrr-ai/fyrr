@@ -1115,6 +1115,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A write API request whose publication fails for a reason no retry passes, one answered
+  without `Retry-After`, is answered at once instead of tried every 500 ms until its
+  deadline. A storage read that fails while the first publication of connectors is checked
+  fails that commit, which is tried again, instead of rejecting every content envelope
+  ([#906](https://github.com/fyrr-ai/fyrr/issues/906)).
+
 - A delete is never quarantined for its size, from a connector or the write API: it
   carries only an ID.
 

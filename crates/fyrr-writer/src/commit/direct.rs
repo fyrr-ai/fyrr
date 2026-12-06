@@ -349,8 +349,8 @@ fn answer(begun: &mut Vec<Write>, outcome: &Outcome) {
 /// turn of the process ends: after one group when it is to go to another namespace, or with
 /// `one_group`, when a step of maintenance is to come after each.
 /// When a publication fails, or another holds the lease, what is not published
-/// stays in `queue` and is tried again until its requests give up, unless only a
-/// newer release can publish it. The caller ends the turn.
+/// stays in `queue` and is tried again until its requests give up, unless the
+/// failure is one a retry cannot pass. The caller ends the turn.
 pub(crate) async fn direct(
     config: &Config,
     queue: &mut Queue,
@@ -420,7 +420,7 @@ pub(crate) async fn direct(
                 write.answer(Err(refused));
             }
         };
-        if error == WriterError::NewerReleaseRequired {
+        if !ApiError::from(error).retryable() {
             // The head of an earlier try may hold one that is still taken.
             refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
                 true => ApiError(503, "outcome_unknown"),
@@ -766,6 +766,53 @@ pub(crate) mod tests {
             let ApiError(status, answered) = answer.try_recv().unwrap().unwrap_err();
             assert_eq!((status, answered), (503, code));
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A publication that fails for a reason a retry cannot pass answers its writes
+    /// at once, rather than trying again until their requests give up.
+    #[tokio::test]
+    async fn a_write_that_no_retry_can_publish_does_not_wait() {
+        let (_, root) = crate::lease::tests::local_config("sources");
+        // Its configuration is not checked: one that is takes no [[sources]].
+        let config = &fyrr_core::config::parse(&format!(
+            "[namespace]\nname='sources'\n[storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [[sources]]\nid='docs'\ntype='test'\npermissions='sync'\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        let (store, ns) = namespace_store(config).unwrap();
+        let policy = PolicyArtifact {
+            fixed_grants: Default::default(),
+            row_acl_sequence: None,
+            retired_sources: Default::default(),
+            read_only: false,
+            schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
+            namespace: "sources".into(),
+            generation: 1,
+            settings: namespace_settings(config),
+        };
+        let mut head = crate::lease::tests::put_head(config).await;
+        head.policy = crate::prepare::put_generation(store.as_ref(), &ns, "policy", 1, &policy)
+            .await
+            .unwrap();
+        store
+            .put(&ns.join("head.json"), write_contract(&head).into())
+            .await
+            .unwrap();
+        let (writes, mut queue) = Queue::new();
+        let (write, mut answer) = write(config, &head.incarnation);
+        assert!(writes.send(write).is_ok());
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            direct(config, &mut queue, false, &stop).await.err(),
+            Some(WriterError::ApiNamespaceHasSources)
+        );
+        let ApiError(status, code) = answer.try_recv().unwrap().unwrap_err();
+        assert_eq!((status, code), (409, "namespace_not_writable"));
+        assert!(queue.waiting.is_empty() && !ApiError(status, code).retryable());
         std::fs::remove_dir_all(root).unwrap();
     }
 

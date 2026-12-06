@@ -1,0 +1,28 @@
+# From the review of #945 (Astra): the first publication of connectors, where the
+# seventh read of a data file fails, in the staged-file check of `verified_staged`.
+# Main rejected both content envelopes for it (`changed_rows_invalid`), and a
+# commit after storage recovered published nothing. The branch fails that commit
+# with `storage_unavailable` and the next one publishes both.
+
+[[expect]]
+match = '^first publication with a single refused read \| '
+why = "main rejects env:allowed/content/1/0 and env:denied/content/1/0 (two rejection markers, a head); the branch exits 1 with storage_unavailable and rejects nothing"
+
+[[expect]]
+match = '^retry after storage recovers \| '
+why = "the branch's retry publishes the four envelopes (sequence 1, Lance version 20); main's publishes nothing, its content envelopes rejected"
+
+[fixture]
+documents = 1
+publish = false
+
+[[step]]
+name = "first publication with a single refused read"
+host = "commit"
+run = ["writer", "commit"]
+events = [{ phase = "before", method = "GET", path = "/data/", nth = 7, do = "fail" }]
+
+[[step]]
+name = "retry after storage recovers"
+host = "commit"
+run = ["writer", "commit"]

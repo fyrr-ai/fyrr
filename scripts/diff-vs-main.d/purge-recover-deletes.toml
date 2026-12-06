@@ -1,0 +1,90 @@
+# From the review of #945 (round 1, Astra): a worker's permissions envelope of
+# `incremental` lands while the source is purged, then maintenance, a commit, a
+# publication of `allowed`, and five deletions of `allowed` and `denied` whose
+# commit crashes after its first group. On 68cd0fb2 the purged source's
+# envelopes were left out of `drain_authorization`'s group: one publication
+# fewer moved the source rotation of `commit_group`, and the first group no
+# longer held `allowed`'s deletions, which became visible a publication later
+# than on main. The branch keeps main's drain.
+
+[origin]
+pr = 945
+base = "f0f1756a"
+head = "68cd0fb2"
+finds = [
+  { match = '^reader view after first deletion group \| state\.rows\.allowed/0\.txt: - -> ', why = "allowed/0.txt, deleted on main after the first group, is still served on 68cd0fb2" },
+]
+
+[fixture]
+documents = 8
+config = { all = "# fyrr-test-group-rows = 8\n" }
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "child", members = ["usr:u"] }, { id = "group", members = ["grp:child"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit initial"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "sync permissions across a purge"
+input = { epoch = 2, permissions = [[
+    { id = "a", revision = "p2", readers = [] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+events = [
+  { phase = "before", method = "PUT", path = "envelopes/env:incremental/permissions/", nth = 1, do = "run", steps = [ { host = "commit", run = ["writer", "source", "purge", "incremental", "--confirm"] } ] },
+]
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+
+[[step]]
+name = "writer commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "advance by one publication for a visible source"
+files = { "sources/7.txt" = "modified fixture document" }
+run = ["writer", "sync", "allowed", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish the modified document"
+host = "commit"
+run = ["writer", "commit"]
+snapshot_parts = ["history","rows"]
+
+[[step]]
+name = "sync five deletions from both live sources"
+files = { "sources/0.txt" = false, "sources/1.txt" = false, "sources/2.txt" = false, "sources/3.txt" = false, "sources/4.txt" = false }
+run = ["writer", "sync", "allowed", "denied", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "reader view after first deletion group"
+host = "commit"
+run = ["writer", "commit"]
+events = [{ phase = "after", method = "PUT", path = '/head\.json$', nth = 2, do = "crash" }]
+snapshot_parts = ["history","rows"]
+
+[[step]]
+name = "resume after the interrupted lease expires"
+host = "commit"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+run = ["writer", "commit"]
+snapshot_parts = ["history","rows"]

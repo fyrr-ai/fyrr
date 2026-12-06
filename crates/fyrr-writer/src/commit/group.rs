@@ -366,7 +366,7 @@ async fn verify_content(
     if bulk {
         for envelope in envelopes {
             if matches!(envelope.payload, EnvelopePayload::Content(_)) {
-                verification = crate::apply::verified_staged(config, dataset, envelope)
+                verification = crate::apply::verified_staged(config, dataset, envelope, true)
                     .await
                     .map(|_| BTreeMap::new());
                 if verification.is_err() {
@@ -382,7 +382,8 @@ async fn verify_content(
         .await;
     }
     if let Err(reason) = verification {
-        if !bulk {
+        // Storage that failed a read judges no envelope: the commit is tried again.
+        if !bulk || reason == WriterError::StorageUnavailable {
             return Err(reason);
         }
         // A failed genesis bulk is still invisible. Reject and rewind its source
@@ -444,7 +445,7 @@ async fn refusal(
                 {
                     Some("envelope_profile_mismatch")
                 } else {
-                    crate::apply::verify_files(config, envelope, p)
+                    crate::apply::verify_files(config, envelope, p, false)
                         .await
                         .err()
                         .map(WriterError::as_str)
@@ -1303,6 +1304,167 @@ mod tests {
             .await;
             assert_eq!(stats["indices"][0]["num_partitions"], partitions, "{stats}");
         }
+    }
+
+    /// A first publication of connectors whose check cannot read the table rejects
+    /// none of its envelopes: the commit fails, and the next one passes.
+    #[tokio::test]
+    async fn a_read_that_fails_in_the_check_of_a_first_publication_rejects_nothing() {
+        let (config, root) = crate::lease::tests::local_config("verify-read");
+        let head = crate::lease::tests::put_head(&config).await;
+        assert!(head.content.is_none() && config.namespace.settings.write_api.is_none());
+        // The table holds a row of another document than the one deleted.
+        let row = crate::apply::marker_row(
+            config.embedding.dimensions,
+            config.namespace.settings.dense_element,
+            "docs",
+            "other",
+            &crate::apply::DocumentState::default(),
+        )
+        .unwrap();
+        let table = root.join("verify-read.lance");
+        let schema = row.schema();
+        let rows = RecordBatchIterator::new([Ok(row)], schema);
+        let dataset = Dataset::write(rows, table.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let mut envelope = crate::commit::direct::tests::envelope(&config);
+        envelope.source_id = "docs".into();
+        let envelopes = [envelope];
+        let written = crate::apply::Written::default();
+        let verify = async |rejected: &mut Vec<String>| {
+            let verified =
+                verify_content(&config, &dataset, &head, &envelopes, rejected, 1, &written).await;
+            verified.map(|verified| verified.is_some())
+        };
+        let data = std::fs::read_dir(table.join("data"))
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .collect::<Vec<_>>();
+        // Storage refuses their reads for now; a file that is gone is another thing.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| {
+            for file in &data {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        mode(0o000);
+        if std::fs::File::open(&data[0]).is_ok() {
+            // Root reads them anyway: nothing to refuse.
+            mode(0o644);
+            return;
+        }
+        let mut rejected = Vec::new();
+        let refused = verify(&mut rejected).await;
+        mode(0o644);
+        assert_eq!(refused, Err(WriterError::StorageUnavailable));
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert_eq!(verify(&mut rejected).await, Ok(true));
+        assert!(rejected.is_empty() && !root.join("namespaces/verify-read/rejections").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A first publication of connectors whose staged rows storage fails to give
+    /// rejects none of its envelopes: the commit fails, and is tried again.
+    #[tokio::test]
+    async fn a_staged_read_that_fails_in_a_first_publication_rejects_nothing() {
+        let (config, root) = crate::lease::tests::local_config("staged-read");
+        let head = crate::lease::tests::put_head(&config).await;
+        assert!(head.content.is_none() && config.namespace.settings.write_api.is_none());
+        let (dimensions, element) = (
+            config.embedding.dimensions,
+            config.namespace.settings.dense_element,
+        );
+        // A row of `root` as staged by its source `docs`, of revision `rev-0`.
+        let row = |root: &str| {
+            let state = crate::apply::DocumentState {
+                revision: Some("rev-0".into()),
+                ..Default::default()
+            };
+            let row = crate::apply::marker_row(dimensions, element, "docs", root, &state).unwrap();
+            let mut columns = row.columns().to_vec();
+            for (name, value) in [("source_id", "docs"), ("searchable_text", "text")] {
+                let at = row.schema().index_of(name).unwrap();
+                columns[at] = Arc::new(arrow_array::StringArray::from(vec![value]));
+            }
+            let at = row.schema().index_of("vector").unwrap();
+            let ones = vec![1.0f32; dimensions as usize];
+            columns[at] =
+                crate::prepare::vector_column(element, dimensions, [&ones[..]].into_iter());
+            RecordBatch::try_new(row.schema(), columns).unwrap()
+        };
+        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let params = lance::dataset::WriteParams {
+            store_params: Some(store_params(&config).unwrap()),
+            ..Default::default()
+        };
+        let table = row("other");
+        let schema = table.schema();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(table)], schema.clone()),
+            &uri,
+            Some(params.clone()),
+        )
+        .await
+        .unwrap();
+        let fragment = lance::dataset::fragment::write::FragmentCreateBuilder::new(&uri)
+            .write_params(&params)
+            .write(RecordBatchIterator::new([Ok(row("d"))], schema), None)
+            .await
+            .unwrap();
+        let paths: Vec<_> = (fragment.files.iter())
+            .map(|file| format!("data/{}", file.path))
+            .collect();
+        let (store, ns) = namespace_store(&config).unwrap();
+        let (files, digest) = crate::prepare::bind_files(store.as_ref(), &ns, &paths)
+            .await
+            .unwrap();
+        let mut envelope = crate::commit::direct::tests::envelope(&config);
+        envelope.source_id = "docs".into();
+        if let EnvelopePayload::Content(payload) = &mut envelope.payload {
+            payload.documents[0].intent = DocumentIntent::Replace;
+            payload.documents[0].records = 1;
+            payload.fragments = vec![PreparedFragment {
+                rows: 1,
+                files,
+                lance_fragment: serde_json::to_value(&fragment).unwrap(),
+                digest,
+            }];
+        }
+        let dataset = Dataset::open(&uri).await.unwrap();
+        // Storage refuses the staged file's read for now.
+        use std::os::unix::fs::PermissionsExt;
+        let file = root
+            .join("namespaces/staged-read/dataset.lance")
+            .join(&paths[0]);
+        let mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode));
+        mode(0o000).unwrap();
+        if std::fs::File::open(&file).is_ok() {
+            // Root reads it anyway: nothing to refuse.
+            mode(0o644).unwrap();
+            return;
+        }
+        let envelopes = [envelope];
+        let mut rejected = Vec::new();
+        let written = crate::apply::Written::default();
+        let verified = verify_content(
+            &config,
+            &dataset,
+            &head,
+            &envelopes,
+            &mut rejected,
+            1,
+            &written,
+        )
+        .await;
+        mode(0o644).unwrap();
+        assert_eq!(verified.err(), Some(WriterError::StorageUnavailable));
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert!(!root.join("namespaces/staged-read/rejections").exists());
+        // Read again, the rows are those staged.
+        let staged = crate::apply::verified_staged(&config, &dataset, &envelopes[0], true);
+        assert_eq!(staged.await.map(|rows| rows.num_rows()).ok(), Some(1));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
