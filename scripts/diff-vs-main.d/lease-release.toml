@@ -1,0 +1,155 @@
+# The namespace lease around a commit, and a cursor lease (#904), at each of
+# their boundaries: a plain commit; the head of a publication written with
+# its answer lost; the release written with its answer lost; the lease taken
+# over just before the release by a process that commits a change; the
+# process killed after the publication; and a cursor write the store
+# refuses. Each is followed by the next commit once the lease expired. What
+# is published, the lease left behind and every exit code (`want`) must stay
+# main's.
+
+[fixture]
+documents = 4
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit initial"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "change a 2"
+input = { epoch = 2, content = [[{ id = "a", revision = "r2", texts = ["fixture document 0, changed"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "change b 3"
+input = { epoch = 3, content = [[{ id = "b", revision = "r3", texts = ["fixture document 1, changed"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+want = 0
+snapshot = false
+
+# The head of the publication is written; its answer is lost.
+[[step]]
+name = "commit with the publication's answer lost"
+host = "commit"
+run = ["writer", "commit"]
+want = 1
+events = [{ phase = "after", method = "PUT", path = 'head\.json$', nth = 2, do = "fail" }]
+
+[[step]]
+name = "its lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "commit after the lost publication answer"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "change a 4"
+input = { epoch = 4, content = [[{ id = "a", revision = "r4", texts = ["fixture document 0, again"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+want = 0
+snapshot = false
+
+# The release is written; its answer is lost.
+[[step]]
+name = "commit with the release's answer lost"
+host = "commit"
+run = ["writer", "commit"]
+want = 1
+events = [{ phase = "after", method = "PUT", path = 'head\.json$', nth = 3, do = "fail" }]
+
+[[step]]
+name = "the lease of the lost release expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "commit after the lost release answer"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "change b 5"
+input = { epoch = 5, content = [[{ id = "b", revision = "r5", texts = ["fixture document 1, again"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+want = 0
+snapshot = false
+
+# Just before the release is written, the lease runs out; another process
+# syncs a change, takes the lease and commits it.
+[[step]]
+name = "commit taken over before its release"
+host = "commit"
+run = ["writer", "commit"]
+want = 1
+events = [
+  { method = "PUT", path = 'head\.json$', nth = 3, do = ["replace", "run"], target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [
+    { name = "a change meanwhile", input = { epoch = 6, content = [[{ id = "a", revision = "r6", texts = ["fixture document 0, meanwhile"] }]] }, run = ["writer", "sync", "incremental", "--kind", "content"], want = 0 },
+    { name = "the other commit", host = "commit", run = ["writer", "commit"], want = 0 },
+  ] },
+]
+
+[[step]]
+name = "the taken lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "change a 7"
+input = { epoch = 7, content = [[{ id = "a", revision = "r7", texts = ["fixture document 0, fourth"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+want = 0
+snapshot = false
+
+# The process dies once the head of its publication is written.
+[[step]]
+name = "commit killed after its publication"
+host = "commit"
+run = ["writer", "commit"]
+want = -9
+events = [{ phase = "after", method = "PUT", path = 'head\.json$', nth = 2, do = "crash" }]
+
+[[step]]
+name = "the killed lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "commit after the kill"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+# A write of the content cursor is refused by the store.
+[[step]]
+name = "sync with a cursor write refused"
+input = { epoch = 8, content = [[{ id = "b", revision = "r8", texts = ["fixture document 1, fifth"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+want = 1
+events = [{ method = "PUT", path = 'cursors/incremental-content\.json$', nth = 2, do = "fail" }]
