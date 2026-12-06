@@ -723,7 +723,8 @@ impl Scheduler {
                     self.next_check = self.next_check.min(Instant::now() + Duration::from_secs(1));
                 }
                 self.handover = false;
-                self.handing_over.store(false, std::sync::atomic::Ordering::Release);
+                self.handing_over
+                    .store(false, std::sync::atomic::Ordering::Release);
                 *self.served.write().await = reader.readiness_state();
                 log_refresh("ready", reader.manifest.sequence);
                 self.next_warm = Instant::now();
@@ -744,7 +745,8 @@ impl Scheduler {
                 // Pause before draining, including mandatory ACL/restore switches.
                 // Running requests own their old pins and claims independently.
                 self.handover = true;
-                self.handing_over.store(true, std::sync::atomic::Ordering::Release);
+                self.handing_over
+                    .store(true, std::sync::atomic::Ordering::Release);
                 self.warm_cancel.cancel();
                 self.served.write().await.ready = false;
                 emit(format_args!(
@@ -1015,7 +1017,8 @@ impl Scheduler {
         };
         // Taken as on main also when its caller already answered it: it then
         // leaves at the next sweep, as it would have.
-        job.queued.store(false, std::sync::atomic::Ordering::Release);
+        job.queued
+            .store(false, std::sync::atomic::Ordering::Release);
         self.wake();
         #[cfg(feature = "test-store")]
         if crate::storage::test_store::version_check()

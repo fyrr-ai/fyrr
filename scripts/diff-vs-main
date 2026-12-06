@@ -1963,7 +1963,10 @@ SCENARIO = {
     "origin": {"pr": None, "base": None, "head": None, "finds": [MATCH]},
     "fixture": {
         **dict.fromkeys(
-            ["documents", "namespace", "publish", "sources", "incremental", "reader", "append", "env", "copy"]
+            [
+                *("documents", "namespace", "publish", "sources", "incremental"),
+                *("reader", "append", "env", "copy"),
+            ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
         "keycloak": dict.fromkeys(["users", "groups", "delay_ms"]),
