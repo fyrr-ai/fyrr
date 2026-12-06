@@ -66,6 +66,10 @@ match = '^the dead writer \| events\[0\]: "crash at after PUT namespaces/diff-fi
 why = "the same first version of the four writes' publication, at a lower number: the eight writes before it left fewer versions"
 
 [[expect]]
+match = '^stop the restarted writer \| (request HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest|requests by kind (GET|HEAD) dataset\.lance): \d+ -> \d+$'
+why = "the restarted writer's timer rounds probe for a newer Lance version and read the dataset; how many rounds its life holds is timing, also from main to main (16 against 17 probes, 51 against 54 HEAD requests)"
+
+[[expect]]
 match = '^stop the restarted writer \| request \S+ \S+ dataset\.lance/(_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
 why = "the same requests at lower version numbers (the requests by kind are main's)"
 
