@@ -1323,6 +1323,7 @@ async fn contains_scan(
         query,
         segments,
         unindexed,
+        documents: None,
         array,
         terms,
         positions: 0,
@@ -1613,6 +1614,7 @@ fn a_contains_claims_the_frequency_capacity_and_phrase_positions() {
         query,
         segments: vec![(1, 98_304)],
         unindexed: 0,
+        documents: None,
         array: false,
         terms,
         positions,
@@ -1679,4 +1681,130 @@ fn admissions_of_a_fragmented_namespace_stay_within_the_row_state_allowance() {
         "{workers} admissions hold {resident} bytes; the allowance is {allowance}"
     );
     drop(std::hint::black_box(held));
+}
+
+/// A `contains` claims for the documents that hold one of its terms, which the
+/// posting lists of its index count, not for every selected row: 20,000 rows of
+/// `common`, 10 of them with `rare` too. Two scans of `rare` fit a pool that
+/// one scan of `common`, or of the selection alone, does not.
+#[tokio::test]
+async fn a_contains_of_a_rare_term_claims_for_the_documents_that_hold_it() {
+    use arrow_array::RecordBatchIterator;
+    use arrow_schema::{DataType, Field, Schema};
+    use lance::index::DatasetIndexExt;
+    use lance_index::scalar::{
+        InvertedIndexParams,
+        inverted::query::{FtsQuery, MatchQuery, Operator, PhraseQuery},
+    };
+    let rows = 20_000u64;
+    let schema = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, false)]));
+    let texts: Vec<String> = (0..rows)
+        .map(|row| {
+            if row % 2_000 == 0 {
+                format!("common rare filler{}", row % 97)
+            } else {
+                format!("common filler{}", row % 97)
+            }
+        })
+        .collect();
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(texts))]).unwrap();
+    let root = crate::repo().join("target/lance-pin").join(format!(
+        "contains-documents-{}-{}",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+    ));
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        root.to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["body"],
+            IndexType::Inverted,
+            Some("attrfts_body_idx".into()),
+            &InvertedIndexParams::default().with_position(true),
+            false,
+        )
+        .await
+        .unwrap();
+    let indexes = dataset.load_indices().await.unwrap();
+    let scan = async |query: FtsQuery, text: &str, terms: u64, positions: u64| {
+        let (segments, unindexed) =
+            PreparedReader::index_segments(&dataset, &indexes, "attrfts_body_idx", "body")
+                .await
+                .unwrap();
+        crate::tools::ContainsScan {
+            query,
+            segments,
+            unindexed,
+            documents: PreparedReader::term_documents(
+                &dataset,
+                &indexes,
+                "attrfts_body_idx",
+                "body",
+                text,
+            )
+            .await,
+            array: false,
+            terms,
+            positions,
+        }
+    };
+    let matching = |text: &str, operator| {
+        FtsQuery::Match(
+            MatchQuery::new(text.into())
+                .with_column(Some("body".into()))
+                .with_operator(operator),
+        )
+    };
+    let rare = scan(matching("rare", Operator::Or), "rare", 1, 0).await;
+    let common = scan(matching("common", Operator::Or), "common", 1, 0).await;
+    let both = scan(matching("common rare", Operator::And), "common rare", 2, 0).await;
+    let phrase = scan(
+        FtsQuery::Phrase(PhraseQuery::new("common rare".into()).with_column(Some("body".into()))),
+        "common rare",
+        2,
+        4,
+    )
+    .await;
+    // The posting lists: every term counted, whatever the operator.
+    assert_eq!(rare.documents, Some(10));
+    assert_eq!(common.documents, Some(rows));
+    assert_eq!(both.documents, Some(rows + 10));
+    assert_eq!(phrase.documents, Some(rows + 10));
+    let bound = rows + 1;
+    let (small, large) = (rare.claim(bound), common.claim(bound));
+    assert_eq!(small, 16 * 1024 * 1024 + 170 * 10);
+    assert_eq!(large, 16 * 1024 * 1024 + 170 * rows);
+    assert!(both.claim(bound) <= 16 * 1024 * 1024 + 180 * bound);
+    // Room for two scans of `rare`, in whole pages, not for one of `common`.
+    let pool = contains_pool(2 * small.div_ceil(4096) * 4096);
+    let selected = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..rows));
+    let held = pool.try_claim(small).expect("room for the first scan");
+    let found = PreparedReader::contains_rows(&dataset, rare, &selected, &pool)
+        .await
+        .unwrap();
+    assert_eq!(found.max_len(), Some(10));
+    assert_eq!(
+        PreparedReader::contains_rows(&dataset, common, &selected, &pool).await,
+        Err(Busy)
+    );
+    let second = pool.try_claim(small).expect("room for the second scan");
+    assert_eq!(
+        PreparedReader::contains_rows(
+            &dataset,
+            scan(matching("rare", Operator::Or), "rare", 1, 0).await,
+            &selected,
+            &pool,
+        )
+        .await,
+        Err(Busy),
+        "a third scan has no room"
+    );
+    drop((held, second));
+    std::fs::remove_dir_all(root).unwrap();
 }

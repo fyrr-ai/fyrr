@@ -623,8 +623,13 @@ The limit starts at one match per row of the selection, plus one. A string or
 a phrase matches a selected row once, so its scan holds at most that limit,
 whatever the segments. An array attribute matches once per element. Each index
 partition keeps up to the limit, so a segment holds the lesser of its
-partitions times the limit and its elements. A scan that reaches the limit runs
-again with four times the claim. Without room the request is answered `busy`.
+partitions times the limit and its elements. No scan holds more matches than
+the index has documents with one of its terms: the sum of the terms' posting
+lists over the segments, which counts every term whatever the operator, and the
+deleted rows the index still lists. A rare term claims for its documents, so
+scans of rare terms run beside each other where a scan of a common one runs
+alone. A scan that reaches the limit runs again with four times the claim.
+Without room the request is answered `busy`.
 For example, a `contains` of every row of 300,000 single-element array rows in
 64 segments claims 65 MiB.
 

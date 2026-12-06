@@ -332,6 +332,10 @@ pub(crate) struct ContainsScan {
     pub(crate) segments: Vec<(u64, u64)>,
     /// The rows no segment covers, which Lance searches flat.
     pub(crate) unindexed: u64,
+    /// The documents of the segments that hold one of the query's terms, the
+    /// sum of the terms' posting lists: no more can match, whatever the
+    /// operator, a phrase or the deletions since. None when not known.
+    pub(crate) documents: Option<u64>,
     /// Whether a row can match once per element of an array.
     pub(crate) array: bool,
     /// The terms of the query, each repeat counted.
@@ -345,11 +349,14 @@ impl ContainsScan {
     /// bound, one more than the selection; an array's elements can match more,
     /// up to the bound in each partition and the documents of each segment.
     pub(crate) fn claim(&self, bound: u64) -> u64 {
-        let indexed = self
+        let mut indexed = self
             .segments
             .iter()
             .map(|&(partitions, documents)| partitions.saturating_mul(bound).min(documents))
             .fold(0u64, u64::saturating_add);
+        if let Some(documents) = self.documents {
+            indexed = indexed.min(documents);
+        }
         let unindexed = if self.array && self.unindexed > 0 {
             bound
         } else {
@@ -646,6 +653,61 @@ impl PreparedReader {
             .fold(0u64, u64::saturating_add);
         Ok((out, unindexed))
     }
+    /// The documents of the full-text index `name` of `column` that hold one of
+    /// the terms the index's own tokenizer cuts `text` into, as Lance looks them
+    /// up: the sum of their posting lists over every segment. None when there
+    /// is no segment, no term, or the lengths are not read.
+    pub(crate) async fn term_documents(
+        dataset: &lance::Dataset,
+        indexes: &[lance_table::format::IndexMetadata],
+        name: &str,
+        column: &str,
+        text: &str,
+    ) -> Option<u64> {
+        use lance::index::DatasetIndexInternalExt;
+        use lance_index::metrics::NoOpMetricsCollector;
+        use lance_index::scalar::inverted::{
+            InvertedIndex, prepare_bm25_query,
+            query::{FtsSearchParams, Tokens},
+            tokenizer::document_tokenizer::DocType,
+        };
+        let mut segments = Vec::new();
+        for segment in indexes.iter().filter(|i| i.name == name) {
+            let index = dataset
+                .open_generic_index(column, &segment.uuid, &NoOpMetricsCollector)
+                .await
+                .ok()?;
+            let inverted = index.as_any().downcast_ref::<InvertedIndex>()?;
+            segments.push(std::sync::Arc::new(inverted.clone()));
+        }
+        let mut tokenizer = segments.first()?.tokenizer();
+        let mut terms = Vec::new();
+        let mut stream = tokenizer.token_stream_for_search(text);
+        while let Some(token) = stream.try_next().ok()? {
+            terms.push(token.text.clone());
+        }
+        drop(stream);
+        terms.sort_unstable();
+        terms.dedup();
+        if terms.is_empty() {
+            return None;
+        }
+        let prepared = prepare_bm25_query(
+            &segments,
+            Tokens::new(terms, DocType::Text),
+            &FtsSearchParams::new(),
+            None,
+            None,
+        )
+        .await
+        .ok()?;
+        let documents = prepared.scorer().token_docs.values();
+        Some(
+            documents
+                .map(|&count| count as u64)
+                .fold(0, u64::saturating_add),
+        )
+    }
     /// The scan of a condition on the full-text index `index` of `column`,
     /// whose analyzer cuts `text` into the terms the scan looks up.
     async fn contains_scan(
@@ -658,6 +720,8 @@ impl PreparedReader {
     ) -> Result<ContainsScan> {
         let (segments, unindexed) =
             Self::index_segments(&self.dataset, &self.indexes, index, column).await?;
+        let documents =
+            Self::term_documents(&self.dataset, &self.indexes, index, column, text).await;
         let positions = if matches!(query, FtsQuery::Phrase(_)) {
             // A row is one unit of text; a term and a separator take two bytes.
             u64::from(self.manifest.chunk_profile.max_unit_bytes).div_ceil(2)
@@ -672,6 +736,7 @@ impl PreparedReader {
             query,
             segments,
             unindexed,
+            documents,
             array,
             terms: crate::excerpt::search_tokens(&*tokenizer, text)
                 .map_err(|_| IncompatibleIndex)?,
