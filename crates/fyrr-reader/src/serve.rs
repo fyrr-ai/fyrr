@@ -196,8 +196,6 @@ pub(crate) struct McpService {
     reload: mpsc::Sender<oneshot::Sender<Result<Value>>>,
     prewarm: mpsc::Sender<Instant>,
     publication: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
-    /// The scheduler's `handover`, for the answer of a job still queued.
-    handover: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // These gates observe the real scheduler and native scan, without product knobs.

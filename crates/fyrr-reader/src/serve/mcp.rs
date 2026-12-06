@@ -264,10 +264,12 @@ impl McpService {
         // The scheduler takes a job from the channel only while fewer than
         // `cap` wait for a worker, and answers one whose deadline passed or
         // whose caller left only once it took it. Such a job still in the
-        // channel is answered here instead, when that happens, with what the
-        // scheduler would answer it; it keeps its place in the channel and
-        // its admission slot until the scheduler takes it, so which jobs run,
-        // in which order, is the same.
+        // channel is answered here instead, when that happens: `Cancelled` for
+        // a caller that left, else `DeadlineExceeded`, which is what its
+        // deadline means, whatever the scheduler does by the time it takes the
+        // job. The job keeps its place in the channel and its admission slot
+        // until the scheduler takes it, so which jobs run, in which order, is
+        // the same.
         tokio::select! {
             biased;
             answer = &mut response => return answer.unwrap_or(Err(StorageUnavailable)),
@@ -281,8 +283,6 @@ impl McpService {
         if queued.swap(false, std::sync::atomic::Ordering::AcqRel) {
             return Err(if left.is_cancelled() {
                 Cancelled
-            } else if self.handover.load(std::sync::atomic::Ordering::Acquire) {
-                Busy
             } else {
                 DeadlineExceeded
             });

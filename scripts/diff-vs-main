@@ -1922,7 +1922,7 @@ def declared(line, expected):
 # does not know is an error: dropped silently, it would leave the scenario
 # testing less than it says. `--self-test` checks this schema against the keys
 # the runner reads and against README.md.
-MATCH = {"match": None, "why": None}
+MATCH = {"match": None, "why": None, "required": None}
 CHANGE = dict.fromkeys(["do", "target", "pick", "bytes", "set", "seconds", "steps"])
 EVENT = {**CHANGE, **dict.fromkeys(["phase", "method", "path", "body", "nth", "after_gate"])}
 KEYCLOAK_EVENT = dict.fromkeys(["path", "nth", "do", "user", "group", "seconds", "optional"])
@@ -2425,6 +2425,15 @@ def main():
                 for r in results[side]
                 for u in r.get("unfired", [])
             ]
+            # A difference the change is for: its absence is a failure, so the
+            # scenario fails main against main.
+            missing = [
+                e
+                for e in scenario.get("expect", [])
+                if e.get("required") and not any(re.search(e["match"], line) for line in found)
+            ]
+            for expectation in missing:
+                print(f"  MISSING   {expectation['match']}  ({expectation.get('why', '')})")
             for line in unfired:
                 print(f"  UNFIRED   {line}")
             for line in unexpected:
@@ -2434,7 +2443,7 @@ def main():
                 if found
                 else "no differences"
             )
-            failed |= undeclared > 0 or bool(unfired) or bool(unexpected)
+            failed |= undeclared > 0 or bool(missing) or bool(unfired) or bool(unexpected)
     # Binaries of revisions this run did not use: each is about 1 GB. Shared
     # entries are pruned only by the cache, by age, never by a run.
     for old in (WORK / "bin").glob("*"):

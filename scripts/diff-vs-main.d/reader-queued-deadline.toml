@@ -2,12 +2,21 @@
 # pending requests (#399 N115): with a concurrency of 1, a strong read A waits
 # for a version check whose read of the head takes 5 s, and C, with a deadline
 # of 500 ms, waits in the queue behind A. Main answers C only when A leaves,
-# about 5 s later; C's own deadline passed long before. Which requests run, in which order, and every answer must stay
-# main's; only C may be answered sooner, with the error main gives it later.
+# about 5 s later; C's own deadline passed long before. Which requests run,
+# in which order, and every other answer must stay main's; C is answered at
+# its deadline, with the error its deadline means.
+
+# C is answered when its deadline passes, with the error main gives it once A
+# leaves, about 5 s later (here past the 3 s the client waits). Required: main
+# against main fails.
+[[expect]]
+match = '^C waits behind A \| status: null -> 408$'
+why = "C answers 408 at its deadline; main has not answered it within 3 s"
+required = true
 
 [[expect]]
-match = '^C waits behind A \| (answer: "timed out" -> -|answer\.error: - -> "deadline_exceeded"|status: null -> 408)$'
-why = "C is answered when its deadline passes, with the error main gives it once A leaves, about 5 s later (here past the 3 s the client waits)"
+match = '^C waits behind A \| (answer: "timed out" -> -|answer\.error: - -> "deadline_exceeded")$'
+why = "the same answer: main's is still to come when the client stops waiting"
 
 [fixture]
 documents = 8

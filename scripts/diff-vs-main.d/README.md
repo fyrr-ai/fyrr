@@ -107,6 +107,7 @@ copy = true                   # a `copy` host: the commit host's configuration o
 [[expect]]                    # a difference this scenario allows
 match = '^writer maintain \| request GET ok envelopes/'
 why = "the branch reads each envelope once"
+required = true               # and needs: the run fails without it (so main against main fails)
 
 [[step]]
 name = "writer maintain"
