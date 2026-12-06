@@ -10,8 +10,37 @@
       "full:fyrr-writer:lib:fyrr_writer/maintenance::local_staging::": {"tier": "full", "seconds": 2}
     },
     "cases": {
-      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_waiter_across_delete_and_recreate_acts_on_the_new_object": {"tier": "full", "seconds": 26.0},
       "full:fyrr-writer:lib:fyrr_writer/embedding::tests::local_cache_runtime_io_measurement": {"tier": "full", "seconds": 2.0}
+    },
+    "children": {
+      "full:fyrr-writer:lib:fyrr_writer/embedding::tests::local_cache_write_child_process": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr-writer:lib:fyrr_writer/embedding::tests::local_cache_crash_boundaries_recover_as_misses"
+        ]
+      }
+    }
+  },
+  "units-subprocesses": {
+    "title": "unit tests (subprocesses)",
+    "kind": "rust",
+    "batch": true,
+    "owns": {
+      "full:fyrr-reader:lib:fyrr_reader/auth::refresh_tests::": {"tier": "quick", "seconds": 1}
+    },
+    "cases": {
+      "full:fyrr-reader:lib:fyrr_reader/mirror::tests::mirror_population_crash_boundaries_recover_verified_bytes": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::cleanup_batch_prunes_after_it_lets_its_descriptors_go": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::lance_commits_on_a_local_root_are_exclusive": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_cleanup_process_restart_converges_and_preserves_referenced_objects": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_native_process_restart_preserves_unpublished_reference": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_crash_after_publication_leaves_a_complete_object": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_crash_before_publication_keeps_the_old_object": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_delete_run_again_after_its_unlink_syncs_the_directory": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_frozen_holder_bounds_lock_acquisition": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_processes_stress_the_same_and_different_objects": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_updates_are_compare_and_swap_across_processes": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_store_waiter_across_delete_and_recreate_acts_on_the_new_object": {"tier": "full", "seconds": 26.0}
     },
     "children": {
       "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::lance_append_child_process": {
@@ -44,12 +73,6 @@
         "tier": "quick",
         "parents": [
           "full:fyrr-reader:lib:fyrr_reader/mirror::tests::mirror_population_crash_boundaries_recover_verified_bytes"
-        ]
-      },
-      "full:fyrr-writer:lib:fyrr_writer/embedding::tests::local_cache_write_child_process": {
-        "tier": "quick",
-        "parents": [
-          "full:fyrr-writer:lib:fyrr_writer/embedding::tests::local_cache_crash_boundaries_recover_as_misses"
         ]
       }
     }
