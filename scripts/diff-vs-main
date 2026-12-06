@@ -528,7 +528,10 @@ class Observer:
         self.steps = {}
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(str(path))
-        self.server.listen(64)
+        # A connect finds a full backlog refused at once (EAGAIN), which the
+        # process reports as storage unavailable: under IO load the accept
+        # thread can lag behind a burst of operations.
+        self.server.listen(4096)
         self.endpoint = f"local-store:{path}"
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -866,6 +869,7 @@ class Run:
         fixture = scenario.get("fixture", {})
         self.keycloak = Keycloak(fixture["keycloak"]) if "keycloak" in fixture else None
         self.namespace = fixture.get("namespace", "diff-fixture")
+        self.history_mode = scenario.get("history")
         self.root.mkdir(parents=True)
         (directory / "diagnostics").mkdir()
         self.environment = dict(os.environ)
@@ -1540,13 +1544,38 @@ fixture = "{self.root / "input.json"}"
                     state["settings"] = normalized(body.get("settings"))
                 files = [f["path"] for f in body.get("files", [])]
                 deletions = sum("_deletions/" in f for f in files)
-                history.append(
-                    f"#{body['sequence']} v{body['lance_version']} rows={body['stats']['rows']} "
-                    f"files={len(files)} deletions={deletions} "
-                    + " ".join(text(e) for e in body["envelope_ids"])
-                )
+                envelopes = " ".join(text(e) for e in body["envelope_ids"])
+                if self.history_mode == "added":
+                    # The versions it added are known once the older one is read.
+                    rows = body["stats"]["rows"]
+                    history.append(
+                        (
+                            body["lance_version"],
+                            f"#{body['sequence']} +",
+                            f" rows={rows} deletions={deletions} {envelopes}",
+                        )
+                    )
+                else:
+                    history.append(
+                        f"#{body['sequence']} v{body['lance_version']} rows={body['stats']['rows']} "
+                        f"files={len(files)} deletions={deletions} " + envelopes
+                    )
                 previous = body.get("previous_publication_id")
                 manifest = f"{Path(manifest).parent}/{previous}.json" if previous else None
+            if self.history_mode == "added":
+                # How many Lance versions each publication added, not their
+                # numbers; the layout of files is left out.
+                lines = []
+                for n, entry in enumerate(history):
+                    if isinstance(entry, str):
+                        lines.append(entry)
+                        continue
+                    older = next((e for e in history[n + 1 :] if isinstance(e, tuple)), None)
+                    added = entry[0] - (older[0] if older else 0)
+                    lines.append(f"{entry[1]}{added}{entry[2]}")
+                history = lines
+                if state.get("head"):
+                    state["head"]["content"].pop("lance_version", None)
             if "history" in parts:
                 state["history"] = list(reversed(history))
             else:
@@ -1880,6 +1909,9 @@ CHANGE["steps"] = [STEP]
 EVENT["steps"] = [STEP]
 SCENARIO = {
     "storage": None,
+    # "added": the history shows how many Lance versions each publication
+    # added instead of their numbers, and no file counts.
+    "history": None,
     "origin": {"pr": None, "base": None, "head": None, "finds": [MATCH]},
     "fixture": {
         **dict.fromkeys(

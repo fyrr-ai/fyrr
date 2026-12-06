@@ -86,6 +86,8 @@ head = "e9a1072e"             # the PR head the review probed
 finds = [{ match = 'regex over a difference line', why = "..." }]
 
 storage = ["local"]           # where it runs (default: local and s3)
+history = "added"             # history shows the Lance versions each publication added, not
+                              # their numbers, and no file counts
 
 [fixture]
 documents = 8                 # sources/N.txt of `allowed` and `denied`

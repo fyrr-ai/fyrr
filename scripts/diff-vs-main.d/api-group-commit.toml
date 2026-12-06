@@ -6,6 +6,9 @@
 # upsert of what is stored. What each write answers and what is published
 # must stay main's.
 
+# Publications are compared by the Lance versions each added.
+history = "added"
+
 [fixture]
 sources = false
 env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
@@ -32,8 +35,14 @@ match = '^.* \| (request GET ok api-keys\.json|requests by kind GET api-keys\.js
 why = "the writer reads its API keys again on a timer: how many of those reads fall in a step is timing, also from main to main"
 
 [[expect]]
-match = '^eight writes at once \| (state\.history|state\.head\.content\.lance_version|request \S+ \S+ dataset\.lance/\S+|requests by kind \S+ dataset\.lance): '
-why = "a run of plain writes in one publication is one Lance commit, not one per write: the same publications and rows, fewer Lance versions, and the manifests, transactions and version probes of the commits left out"
+match = '^eight writes at once \| (request \S+ \S+ dataset\.lance/\S+|requests by kind \S+ dataset\.lance): '
+why = "a run of plain writes in one publication is one Lance commit, not one per write: the manifests, transactions and version probes of the commits left out"
+
+# The publication of the seven writes adds 2 Lance versions instead of 8; every
+# other publication, their number, order and rows are main's.
+[[expect]]
+match = '^(eight writes at once|stop the writer at the end) \| state\.history: \[(.*)"#3 \+8( rows=9 [^"]*)"(.*)\] -> \[\2"#3 \+2\3"\4\]$'
+why = "the seven plain writes of the third publication are one Lance commit (2 versions with the index update) instead of seven (8)"
 
 [[expect]]
 match = '^the dead writer \| events\[0\]: "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest" -> "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest"$'
@@ -161,4 +170,4 @@ stop = "writer"
 # Whether the writer went idle, and how many publications the writes took,
 # is timing on RustFS, also from main to main.
 ignore_messages = ["^writer_service event=(idle|published)$"]
-snapshot_parts = ["settings", "rows"]
+snapshot_parts = ["history", "settings", "rows"]
