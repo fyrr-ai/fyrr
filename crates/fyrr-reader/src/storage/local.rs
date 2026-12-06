@@ -475,41 +475,50 @@ impl LocalStore {
         let mut chain = vec![self.root_directory()?];
         for name in names {
             let above = chain.last().expect("the chain starts at the root");
-            let open = || {
-                rustix::fs::openat(
-                    &above.file,
-                    name.as_str(),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-            };
-            let opened = match open() {
-                Err(rustix::io::Errno::NOENT) if create => {
-                    match rustix::fs::mkdirat(&above.file, name.as_str(), Mode::RWXU) {
-                        Ok(()) | Err(rustix::io::Errno::EXIST) => open(),
-                        Err(error) => Err(error),
-                    }
-                }
-                opened => opened,
-            };
-            let file = match opened {
-                Ok(file) => File::from(file),
-                // Missing when it was opened, whoever creates it meanwhile.
-                Err(error @ rustix::io::Errno::NOENT) => return Err(error.into()),
-                Err(error) => {
-                    return Err(match above.entry(name) {
-                        Ok(Some(entry)) if is_symlink(&entry) => {
-                            std::io::Error::other("symlink in storage path")
-                        }
-                        Ok(Some(_)) => std::io::Error::from(ErrorKind::NotADirectory),
-                        _ => error.into(),
-                    });
-                }
-            };
-            let path = above.path.join(name);
-            chain.push(Directory { file, path });
+            let below = Self::descend(above, name, create)?;
+            chain.push(below);
         }
         Ok(chain)
+    }
+
+    /// The directory `name` in `above`, never through a symlink; `create` makes
+    /// it private when it is missing. One step of [`chain`](Self::chain).
+    fn descend(above: &Directory, name: &str, create: bool) -> std::io::Result<Directory> {
+        let open = || {
+            rustix::fs::openat(
+                &above.file,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        };
+        let opened = match open() {
+            Err(rustix::io::Errno::NOENT) if create => {
+                match rustix::fs::mkdirat(&above.file, name, Mode::RWXU) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => open(),
+                    Err(error) => Err(error),
+                }
+            }
+            opened => opened,
+        };
+        let file = match opened {
+            Ok(file) => File::from(file),
+            // Missing when it was opened, whoever creates it meanwhile.
+            Err(error @ rustix::io::Errno::NOENT) => return Err(error.into()),
+            Err(error) => {
+                return Err(match above.entry(name) {
+                    Ok(Some(entry)) if is_symlink(&entry) => {
+                        std::io::Error::other("symlink in storage path")
+                    }
+                    Ok(Some(_)) => std::io::Error::from(ErrorKind::NotADirectory),
+                    _ => error.into(),
+                });
+            }
+        };
+        Ok(Directory {
+            file,
+            path: above.path.join(name),
+        })
     }
 
     fn place(&self, location: &Path, create: bool) -> Result<Place> {
@@ -1540,7 +1549,9 @@ impl ObjectStore for LocalStore {
             .boxed()
     }
 
-    /// Ordered by path, as S3 lists; no prefix lists the root.
+    /// Ordered by path, as S3 lists; no prefix lists the root. This listing and
+    /// the delimited one check their entries on a blocking thread of the Tokio
+    /// runtime, so they need one (#399, N78).
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         let listing = self.inner.list(Some(prefix.unwrap_or(&self.root)));
         let store = self.clone();
@@ -1572,18 +1583,36 @@ impl ObjectStore for LocalStore {
                 .common_prefixes
                 .retain(|prefix| !store.is_internal(prefix));
             let mut kept = Vec::with_capacity(result.common_prefixes.len());
+            // The prefixes share the directory they are in: walk to it once, as
+            // `current` does for objects, and open each prefix in it as `chain`
+            // opens a directory, not again from the root for each (#916, R1-13).
+            let mut walked: Option<(Vec<String>, Vec<Directory>)> = None;
             for prefix in std::mem::take(&mut result.common_prefixes) {
                 stop_if(abandoned)?;
                 #[cfg(test)]
                 tests::directory_hook(&store.inner.path_to_filesystem(&prefix)?);
-                let names = store.names(&prefix)?;
-                match store.chain(&names, false) {
+                let mut names = store.names(&prefix)?;
+                let name = names.pop().expect("a prefix has a name");
+                let failed = |error| match store.inner.path_to_filesystem(&prefix) {
+                    Ok(path) => failure(&path, error),
+                    Err(error) => error,
+                };
+                if walked.as_ref().is_none_or(|(known, _)| *known != names) {
+                    walked = match store.chain(&names, false) {
+                        Ok(chain) => Some((names, chain)),
+                        // Removed since the walk: not listed, as a removed file is not.
+                        Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                        Err(error) => return Err(failed(error)),
+                    };
+                }
+                let above = walked
+                    .as_ref()
+                    .and_then(|(_, chain)| chain.last())
+                    .expect("the chain starts at the root");
+                match Self::descend(above, &name, false) {
                     Ok(_) => kept.push(prefix),
-                    // Removed since the walk: not listed, as a removed file is not.
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(failure(&store.inner.path_to_filesystem(&prefix)?, error));
-                    }
+                    Err(error) => return Err(failed(error)),
                 }
             }
             result.common_prefixes = kept;
