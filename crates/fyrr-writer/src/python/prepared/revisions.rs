@@ -1,6 +1,6 @@
 //! Bounded published revisions, pending overlays and row counts for one source.
 use super::*;
-use arrow_array::StringArray;
+use arrow_array::{Array, StringArray};
 
 pub(super) type RevisionStream = futures::stream::BoxStream<'static, Result<Vec<(String, String)>>>;
 
@@ -200,7 +200,25 @@ pub(super) async fn published_revisions(
     source: &str,
     roots: &[String],
 ) -> Result<std::collections::BTreeMap<String, (String, u64)>> {
-    let mut result = std::collections::BTreeMap::new();
+    Ok(published_rows(dataset, source, roots).await?.revisions)
+}
+
+/// What one scan of the published rows of `roots` finds.
+struct PublishedRows {
+    /// The revision of each root, of its last row that has one.
+    revisions: BTreeMap<String, (String, u64)>,
+    /// The record rows of each root, as [`source_counts`] counts them; `None` once
+    /// a row has no root.
+    counts: Option<BTreeMap<String, u64>>,
+}
+
+async fn published_rows(
+    dataset: Option<&lance::Dataset>,
+    source: &str,
+    roots: &[String],
+) -> Result<PublishedRows> {
+    let mut revisions = BTreeMap::new();
+    let mut counts = Some(BTreeMap::<String, u64>::new());
     if let Some(dataset) = dataset
         && !roots.is_empty()
     {
@@ -214,12 +232,31 @@ pub(super) async fn published_revisions(
         let root = strings(&batch, "root_id")?;
         let rev = strings(&batch, "source_revision")?;
         for i in 0..batch.num_rows() {
-            if !rev.value(i).is_empty() {
-                result.insert(root.value(i).into(), (rev.value(i).into(), 0));
+            // A root and its revision are copied once, not for each of its rows.
+            let id = root.value(i);
+            if root.is_null(i) {
+                counts = None;
+            } else if let Some(counts) = &mut counts {
+                match counts.get_mut(id) {
+                    Some(count) => *count += 1,
+                    None => {
+                        counts.insert(id.to_owned(), 1);
+                    }
+                }
+            }
+            let revision = rev.value(i);
+            if !revision.is_empty() {
+                match revisions.get_mut(id) {
+                    Some((held, _)) if held == revision => {}
+                    Some((held, _)) => revision.clone_into(held),
+                    None => {
+                        revisions.insert(id.to_owned(), (revision.to_owned(), 0));
+                    }
+                }
             }
         }
     }
-    Ok(result)
+    Ok(PublishedRows { revisions, counts })
 }
 
 /// Effective revisions from one published lookup and an exact disposable overlay.
@@ -240,9 +277,25 @@ pub(super) async fn revision_views(
     BTreeMap<String, (String, u64)>,
     BTreeMap<String, (String, u64)>,
 )> {
-    let published = published_revisions(dataset, &pending.source, roots).await?;
-    let effective = overlay_revisions(pending, roots, published.clone()).await?;
+    let (published, effective, _) = revision_views_and_counts(dataset, pending, roots).await?;
     Ok((published, effective))
+}
+
+/// [`revision_views`], and the record rows of each root that [`source_counts`] would
+/// count in the same pinned version: from the one scan. `None` where it would fail.
+pub(super) async fn revision_views_and_counts(
+    dataset: Option<&lance::Dataset>,
+    pending: &PendingRevisions,
+    roots: &[String],
+) -> Result<(
+    BTreeMap<String, (String, u64)>,
+    BTreeMap<String, (String, u64)>,
+    Option<BTreeMap<String, u64>>,
+)> {
+    let PublishedRows { revisions, counts } =
+        published_rows(dataset, &pending.source, roots).await?;
+    let effective = overlay_revisions(pending, roots, revisions.clone()).await?;
+    Ok((revisions, effective, counts))
 }
 
 async fn overlay_revisions(

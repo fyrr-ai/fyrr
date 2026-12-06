@@ -12,8 +12,9 @@ pub(crate) struct CommandCache {
 struct Snapshot {
     identity: ServingHead,
     published: Arc<crate::commit::Taken>,
-    /// The envelopes this command read, by path and listing stamp.
-    index: Arc<crate::scratch::index::Index>,
+    /// The envelopes this command read, by path and listing stamp: created by the
+    /// first pass that lists them, never by one that only finds the kind not due.
+    index: Option<Arc<crate::scratch::index::Index>>,
 }
 
 /// The head without what does not change what is served: the lease and
@@ -36,19 +37,36 @@ impl CommandCache {
         if self
             .snapshot
             .as_ref()
-            .is_some_and(|old| old.identity == identity && old.index.is_valid())
+            .is_some_and(|old| old.identity == identity)
         {
             return Ok(());
         }
         self.snapshot = None;
         let published = rt.block_on(crate::commit::taken(config, head))?;
-        let index = Arc::new(crate::scratch::index::Index::command(config)?);
         self.snapshot = Some(Snapshot {
             identity,
             published,
-            index,
+            index: None,
         });
         Ok(())
+    }
+
+    /// The index of the envelopes read under the head of the last `refresh`: a new
+    /// one once that head changes or the index failed.
+    fn index(
+        &mut self,
+        config: &fyrr_core::config::Config,
+    ) -> Result<Arc<crate::scratch::index::Index>> {
+        let snapshot = self
+            .snapshot
+            .as_mut()
+            .ok_or(WriterError::PublicationInvalid)?;
+        if let Some(index) = snapshot.index.as_ref().filter(|index| index.is_valid()) {
+            return Ok(index.clone());
+        }
+        let index = Arc::new(crate::scratch::index::Index::command(config)?);
+        snapshot.index = Some(index.clone());
+        Ok(index)
     }
 
     /// What the head's publication took.
@@ -198,9 +216,8 @@ impl Preparation<'_> {
         let mut content_paths = Vec::new();
         let mut source_pending = false;
         cache.refresh(self.config, self.rt, head)?;
-        let Snapshot {
-            published, index, ..
-        } = cache
+        let index = &cache.index(self.config)?;
+        let Snapshot { published, .. } = cache
             .snapshot
             .as_ref()
             .ok_or(WriterError::PublicationInvalid)?;
@@ -427,51 +444,40 @@ mod tests {
         head.content = None;
         head.rejected_envelope_ids.clear();
         let mut cache = CommandCache::default();
+        // A pass that only asks what was published, as one that finds the kind
+        // not due, creates no index.
         cache.refresh(&config, &rt, &head).unwrap();
-        cache
-            .snapshot
-            .as_ref()
-            .unwrap()
-            .index
-            .put(Evidence::Preparation, "body", &1)
-            .unwrap();
+        cache.published(&config, &rt, &head).unwrap();
+        assert!(cache.snapshot.as_ref().unwrap().index.is_none());
+        let index = cache.index(&config).unwrap();
+        index.put(Evidence::Preparation, "body", &1).unwrap();
+        // The lease and its renewal are not what is served: the same index.
         head.updated_at += chrono::TimeDelta::seconds(1);
         cache.refresh(&config, &rt, &head).unwrap();
+        let index = cache.index(&config).unwrap();
         assert_eq!(
-            cache
-                .snapshot
-                .as_ref()
-                .unwrap()
-                .index
-                .get::<u64>(Evidence::Preparation, "body")
-                .unwrap(),
+            index.get::<u64>(Evidence::Preparation, "body").unwrap(),
             Some(1)
         );
-        cache.snapshot.as_ref().unwrap().index.invalidate();
-        cache.refresh(&config, &rt, &head).unwrap();
-        assert!(cache.snapshot.as_ref().unwrap().index.is_valid());
+        // An index that failed is replaced by an empty one.
+        index.invalidate();
+        let index = cache.index(&config).unwrap();
+        assert!(index.is_valid());
         assert_eq!(
-            cache
-                .snapshot
-                .as_ref()
-                .unwrap()
-                .index
-                .get::<u64>(Evidence::Preparation, "body")
-                .unwrap(),
+            index.get::<u64>(Evidence::Preparation, "body").unwrap(),
             None
         );
+        index.put(Evidence::Preparation, "body", &1).unwrap();
+        // Another head: another index.
         head.incarnation.push('x');
         cache.refresh(&config, &rt, &head).unwrap();
+        assert!(cache.snapshot.as_ref().unwrap().index.is_none());
+        let index = cache.index(&config).unwrap();
         assert_eq!(
-            cache
-                .snapshot
-                .as_ref()
-                .unwrap()
-                .index
-                .get::<u64>(Evidence::Preparation, "body")
-                .unwrap(),
+            index.get::<u64>(Evidence::Preparation, "body").unwrap(),
             None
         );
+        drop(index);
         drop(cache);
         let _ = std::fs::remove_dir_all(root);
     }
