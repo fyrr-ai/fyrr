@@ -9,6 +9,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A filter time whose year in UTC falls outside 0000–9999, also one that only its offset
+  moves out, is refused with `400 invalid_argument` before the reader reads anything. Lance
+  cannot plan such a time, and the reader answered `503 incompatible_index` (before that,
+  `503 storage_unavailable`)
+  ([#399](https://github.com/fyrr-ai/fyrr/issues/399), N129).
+
 - A connector batch that the worker refuses for a reason of its own is reported with that
   code instead of `batch_rejected`: `batch_header_exceeds_limit` for a header longer than a
   batch holds, `batch_rows_exceed_limit` for more entries than a batch holds,
