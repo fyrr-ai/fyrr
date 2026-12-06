@@ -596,6 +596,11 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
         ("aggregate", json!({"aggregations":[{"op":"count"}]})),
         ("search", json!({"order":"updated_at"})),
     ] {
+        // The admission read is held while a whole `writer commit` runs; on a
+        // loaded host that outlasts the default deadline of a call, which then
+        // ends without the output recheck this test waits for (#399, N104).
+        let mut args = args;
+        args["deadline_ms"] = json!(fyrr_core::limits::mcp::MAX_DEADLINE_MS);
         success(&config, &["writer", "commit"]);
         let hold_background = Arc::new(AtomicBool::new(false));
         let (gate, background_gate) = super::corrections::RequestGate::new(|_, _, _| true);
