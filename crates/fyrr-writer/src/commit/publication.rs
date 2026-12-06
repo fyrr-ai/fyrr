@@ -11,6 +11,7 @@ use lance_index::metrics::NoOpMetricsCollector;
 /// manifest before's by default. An index that is not in it was built by this
 /// work, with the analyzer of the settings. `checked` is the manifest a
 /// caller has read with [`rewritable_manifest`], and the head pointer it read it by.
+/// It returns the manifest it wrote, and the pointer the head names it by.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish(
     config: &Config,
@@ -23,7 +24,7 @@ pub(crate) async fn publish(
     maintenance_completed: bool,
     carry: Option<&AttributeIndexes>,
     checked: Option<(&ContentPointer, &ContentManifest)>,
-) -> Result<u64> {
+) -> Result<(ContentPointer, ContentManifest)> {
     // Reading the manifest again stopped a writer whose lease ran out, as the
     // next one may have removed it: without that read, the lease stops it first.
     if checked.is_some() {
@@ -44,9 +45,13 @@ pub(crate) async fn publish(
     )
     .await?;
     verify_lineage(dataset, &lineage).await?;
+    let pointer = head
+        .content
+        .clone()
+        .ok_or(WriterError::PublicationUnavailable)?;
     lease.publish(head).await?;
     fyrr_reader::metrics::add(&crate::telemetry::PUBLICATIONS, &[], 1);
-    Ok(manifest.lance_version)
+    Ok((pointer, manifest))
 }
 
 /// Writes the immutable manifest of `dataset` and points `head` at it, without

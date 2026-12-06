@@ -1,6 +1,7 @@
 # Astra's case on #882 (55deb555): while a `writer maintain` deletes the files
 # of older versions, another process takes the lease and publishes, and the
-# maintaining process's next renewal (every 20 s) finds the lease gone. Main
+# maintaining process's next renewal (every 10 s with the 30 s TTL set here; the
+# harness's 15 min TTL renews every 5 min) finds the lease gone. Main
 # checks the lease before each delete and stops there; 55deb555 deleted the rest
 # of a local batch of 64, one file at a time after one check. Every deletion
 # stays main's.
@@ -11,10 +12,16 @@ storage = ["local"]
 pr = 882
 base = "debab4fe"             # 55deb555's base 8d2f57d2 differs from it in lease tests only
 head = "55deb555"
-finds = [{ match = '^writer maintain( again)? \| (report|request DELETE)', why = "the branch deleted more files than main before it saw the lease lost, so the next run deletes fewer" }]
+finds = [{ match = '^writer maintain again \| report\[0\]: .*"deleted_files"', why = "the branch deleted more files than main before it saw the lease lost, so the next run deletes fewer" }]
+
+[[expect]]
+match = '^writer maintain \| events\[0\]: ".* at after DELETE namespaces/diff-fixture/[^"]+" -> ".* at after DELETE namespaces/diff-fixture/[^"]+"$'
+why = "main deletes 8 files at once, so which one is the second DELETE, the one that lets the other process take the lease, depends on timing on both sides"
+
 
 [fixture]
 documents = 8
+config = { commit = "# fyrr-test-lease-ttl = 30s\n" }
 publish = true
 
 [[step]]
@@ -33,9 +40,10 @@ snapshot = false
 name = "writer maintain"
 host = "commit"
 run = ["writer", "maintain"]
-requests = "local"
+# Renewals every 10 s: the requests depend on time.
+requests = false
 events = [
-  { phase = "after", method = "DELETE", path = "/dataset\\.lance/|/publications/", nth = 2, do = ["replace", "run", "sleep"], seconds = 21, target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [
+  { phase = "after", method = "DELETE", path = "/dataset\\.lance/|/publications/", nth = 2, do = ["replace", "run", "sleep"], seconds = 11, target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [
     { name = "change another file", files = { "sources/2.txt" = "fixture document changed" }, run = ["writer", "sync", "allowed"], snapshot = false },
     { name = "commit the change", host = "commit", run = ["writer", "commit"] },
   ] },
@@ -45,4 +53,4 @@ events = [
 name = "writer maintain again"
 host = "commit"
 run = ["writer", "maintain"]
-requests = "local"
+requests = false

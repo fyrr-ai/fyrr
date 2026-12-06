@@ -1,0 +1,37 @@
+# #756: a maintenance step publishes a manifest, and on main the next step reads
+# it back: the authorization discovery before each step (`taken`), the publish
+# of the next step (the manifest before it) and the merge loop of a turn. Here
+# the process holds the manifest it wrote, keyed by its object, as it holds one
+# it read. What is kept, deleted and served stays main's.
+
+[[expect]]
+match = '^(writer maintain( \(2\))?) \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): \d+ -> \d+$'
+why = "no step reads back the manifest the step before it wrote"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"

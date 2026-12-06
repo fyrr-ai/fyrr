@@ -551,7 +551,9 @@ async fn restore_held(
         Some(&target.settings.namespace.attribute_indexes),
         None,
     )
-    .await?;
+    .await?
+    .1
+    .lance_version;
     Ok(serde_json::json!({
         "restored": true,
         "lance_version": version,
@@ -890,8 +892,7 @@ async fn turn_held(
     // Recover the previous command's private suffix and reconcile configuration
     // once. Quiet native boundaries need only fresh authorization discovery.
     let head = command_recover(config, lease, run, log_read).await?;
-    let (store, root) = namespace_store(config)?;
-    let mut manifest = commit::previous_manifest(store.as_ref(), &root, &head).await?;
+    let mut manifest = commit::served_manifest(config, &head).await?;
     if let Some(manifest) = manifest.as_ref().filter(|m| lacks_index(config, m)) {
         build_indexes(config, lease, head, manifest).await?;
         if turn.step() {
@@ -908,7 +909,7 @@ async fn turn_held(
             return Ok(Outcome::GoesOn);
         }
         let head = lease.head().await?;
-        manifest = commit::previous_manifest(store.as_ref(), &root, &head).await?;
+        manifest = commit::served_manifest(config, &head).await?;
     }
     if turn.one_step {
         if run.join {
@@ -1143,19 +1144,7 @@ async fn turn_held(
     if head.content.is_some() {
         let dataset = pinned(config, &head).await?;
         let work = lineage(lease, &head);
-        commit::publish(
-            config,
-            lease,
-            &dataset,
-            head,
-            work,
-            &[],
-            false,
-            true,
-            None,
-            None,
-        )
-        .await?;
+        publish(config, lease, &dataset, head, work, false, true, None).await?;
     }
     Ok(Outcome::Completed)
 }
@@ -1182,20 +1171,56 @@ async fn build_indexes(
     .await?;
     // What was built again carries the analyzer of the settings.
     built.retain(|name, _| !rebuilt.contains(name));
-    commit::publish(
+    publish(
         config,
         lease,
         &dataset,
         head,
         work,
-        &[],
         false,
         false,
         Some(&built),
-        None,
     )
     .await?;
     Ok(())
+}
+
+/// `commit::publish` of a maintenance step. The manifest the head serves is taken from
+/// what this process holds of it, and the one it writes is held: the next step does not
+/// read back what this one wrote. Each manifest is immutable.
+#[allow(clippy::too_many_arguments)]
+async fn publish(
+    config: &Config,
+    lease: &LeaseGuard,
+    dataset: &Dataset,
+    head: ServingHead,
+    work: CommitLineage,
+    acl_changed: bool,
+    maintenance_completed: bool,
+    carry: Option<&fyrr_core::attributes::AttributeIndexes>,
+) -> Result<()> {
+    let served = commit::served_manifest(config, &head).await?;
+    if let Some(manifest) = &served {
+        crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
+    }
+    let checked = head.content.clone().zip(served);
+    let incarnation = head.incarnation.clone();
+    let (pointer, manifest) = commit::publish(
+        config,
+        lease,
+        dataset,
+        head,
+        work,
+        &[],
+        acl_changed,
+        maintenance_completed,
+        carry,
+        checked
+            .as_ref()
+            .map(|(pointer, manifest)| (pointer, &**manifest)),
+    )
+    .await?;
+    commit::hold_published(config, incarnation, &pointer, manifest)
 }
 
 /// The index to merge before anything else: the one with the most segments of those above the
@@ -1883,19 +1908,7 @@ async fn merge_step(
     if dataset.version().version == before {
         return Ok(None);
     }
-    commit::publish(
-        config,
-        lease,
-        &dataset,
-        head,
-        work,
-        &[],
-        false,
-        false,
-        None,
-        None,
-    )
-    .await?;
+    publish(config, lease, &dataset, head, work, false, false, None).await?;
     Ok(Some(rows))
 }
 
@@ -1950,16 +1963,14 @@ async fn purge_denied(
         )
         .await?;
         commit::record_transaction(dataset, &mut work, before).await?;
-        commit::publish(
+        publish(
             config,
             lease,
             dataset,
             head.clone(),
             work,
-            &[],
             true,
             false,
-            None,
             None,
         )
         .await?;
@@ -3528,19 +3539,7 @@ async fn compact_step(
     )
     .await?;
     commit::record_transaction(&dataset, &mut work, before).await?;
-    commit::publish(
-        config,
-        lease,
-        &dataset,
-        head,
-        work,
-        &[],
-        false,
-        false,
-        None,
-        None,
-    )
-    .await?;
+    publish(config, lease, &dataset, head, work, false, false, None).await?;
     crate::telemetry::compaction_done(rewritten, start.elapsed());
     Ok(true)
 }

@@ -1047,6 +1047,48 @@ pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
     Ok(served(config, head, pointer).await?.1)
 }
 
+/// The manifest `head` serves, as [`previous_manifest`] reads it: what [`served`] holds
+/// of it, or read once and held. One too large to be held is read each time.
+pub(crate) async fn served_manifest(
+    config: &Config,
+    head: &ServingHead,
+) -> Result<Option<Arc<ContentManifest>>> {
+    let Some(pointer) = &head.content else {
+        return Ok(None);
+    };
+    let Some(manifest) = served(config, head, pointer).await?.0 else {
+        let (store, root) = namespace_store(config)?;
+        return Ok(previous_manifest(store.as_ref(), &root, head)
+            .await?
+            .map(Arc::new));
+    };
+    if manifest.chunk_profile != chunk_identity() {
+        return Err(WriterError::ChunkProfileMismatch);
+    }
+    Ok(Some(manifest))
+}
+
+/// Holds `manifest`, which this process wrote and published by `pointer` in `incarnation`,
+/// as [`served`] holds one it read: the manifest is immutable, so the next read of it is
+/// not sent.
+pub(crate) fn hold_published(
+    config: &Config,
+    incarnation: String,
+    pointer: &ContentPointer,
+    manifest: ContentManifest,
+) -> Result<()> {
+    let namespace = (namespace_location(config)?, incarnation);
+    let taken = Arc::new(Taken::of(&manifest));
+    hold_taken(
+        &mut *TAKEN.lock().map_err(|_| WriterError::RuntimeUnavailable)?,
+        namespace,
+        &pointer.manifest,
+        &Arc::new(manifest),
+        &taken,
+    );
+    Ok(())
+}
+
 /// A receipt is a projection of a published manifest, never a stored artifact.
 #[derive(Debug, serde::Serialize)]
 pub struct CommitReceipt {
