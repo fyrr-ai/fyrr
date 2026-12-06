@@ -207,7 +207,10 @@ class Connector(Generic[SettingsT, ScopeT]):
         takes every entry that fits it, measured as final only for the final
         entry. `entries` is read lazily: a part is yielded as soon as the next
         entry cannot join it, and one entry more is read only to learn whether
-        an entry that fits only as final is the last. `make(..., last=True)`
+        an entry that fits only as final is the last. An entry that fits no
+        earlier part alone takes every entry left with it into the final part,
+        if they fit it, reading at most one part's entries more.
+        `make(..., last=True)`
         may measure such a candidate before `entries` is exhausted, and must
         then encode no longer than the final batch it builds afterwards.
         Raises `ContractViolation` for an entry that cannot fit a batch alone."""
@@ -258,7 +261,15 @@ class Connector(Generic[SettingsT, ScopeT]):
             pending = [entry]
             estimate = size(make(pending, part, False))
             if estimate > limit and not is_last():
-                raise ContractViolation("an entry exceeds limits.max_bytes alone")
+                # Too long for an earlier part, as a resume's start cursor that is
+                # longer than the cursors this splitter emits can make it: the
+                # entries left may still all fit the final part together.
+                while len(pending) <= width and (pulled := pull()):
+                    pending.extend(pulled)
+                if len(pending) > width or size(make(pending, part, True)) > limit:
+                    raise ContractViolation("an entry exceeds limits.max_bytes alone")
+                yield make(pending, part, True)
+                return
         final = make(pending, part, True)
         if size(final) > limit and len(pending) > 1:
             # The last entry joined as a non-final part, and the final one

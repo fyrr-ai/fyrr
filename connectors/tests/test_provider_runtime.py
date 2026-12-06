@@ -425,6 +425,10 @@ def _greedy(entries, make, limit, width, cursor=None):
                 break
             end += 1
         if end == start and start < len(entries):
+            # An entry too long for an earlier part: the rest as the final part.
+            rest = entries[start:]
+            if len(rest) <= width and size(make(rest, part, True)) <= limit:
+                return [*parts, make(rest, part, True)]
             return "refused"
         batch = make(entries[start:end], part, end == len(entries))
         if size(batch) > limit:
@@ -435,8 +439,9 @@ def _greedy(entries, make, limit, width, cursor=None):
         cursor, start, part = batch.cursor, end, part + 1
 
 
-def _make(tail: int, complete: bool, listing_id: str = "L"):
-    """Listing parts whose final cursor is `tail` bytes longer."""
+def _make(tail: int, complete: bool, listing_id: str = "L", earlier: int = 0):
+    """Listing parts whose final cursor is `tail` bytes longer, and whose earlier
+    parts' cursors are `earlier` bytes longer."""
 
     def make(ids, part, last):
         return ListingBatch(
@@ -445,7 +450,7 @@ def _make(tail: int, complete: bool, listing_id: str = "L"):
             last=last,
             complete=last and complete,
             root_ids=list(ids),
-            cursor=f"{listing_id}:{part}" + "f" * (tail if last else 0),
+            cursor=f"{listing_id}:{part}" + ("f" * tail if last else "e" * earlier),
         )
 
     return make
@@ -458,6 +463,36 @@ def test_a_longer_final_cursor_cuts_the_final_part() -> None:
     parts = _parts(_connector(256, limit), iter(roots), make)
     assert [part.root_ids for part in parts] == [roots[:1], roots[1:]]
     assert [part.last for part in parts] == [False, True]
+
+
+def test_an_entry_too_long_for_an_earlier_part_goes_with_the_rest_as_the_final_part() -> None:
+    # As a members snapshot resumed from a long start cursor: an earlier part
+    # repeats that cursor, the final one carries a short one. The first root does
+    # not fit an earlier part alone, both fit the final part together.
+    roots, make = ["a" * 300, "b" * 300], _make(0, True, earlier=400)
+
+    def size(batch):
+        return runtime.header_bytes("testkit-source", SyncKind.RECONCILE, None, batch)
+
+    limit = size(make(roots, 0, True))
+    assert size(make(roots[:1], 0, False)) > limit
+    parts = _parts(_connector(256, limit), iter(roots), make)
+    assert [(part.root_ids, part.last) for part in parts] == [(roots, True)]
+    assert _parts(_connector(256, limit - 1), iter(roots), make) == "refused"
+    # More entries left than one part holds: refused, having read one part more.
+    read = []
+
+    def counted():
+        for root in [*roots, "c" * 300]:
+            read.append(root)
+            yield root
+
+    assert _parts(_connector(2, limit), counted(), make) == "refused"
+    assert len(read) == 3
+    # After an earlier part too, as the reference cuts.
+    roots = ["x", *roots]
+    parts = _parts(_connector(256, limit), iter(roots), make)
+    assert parts == _greedy(roots, make, limit, 256)
 
 
 def test_a_full_part_is_yielded_before_the_next_entry_is_read() -> None:
@@ -489,7 +524,7 @@ def check_greedy_reference(cases: int, seed: int = 598) -> None:
             for _ in range(rng.randint(0, 12))
         ]
         width, tail, complete = rng.randint(1, 5), rng.choice([0, 0, 3, 60]), rng.random() < 0.5
-        make = _make(tail, complete)
+        make = _make(tail, complete, earlier=rng.choice([0, 0, 0, 60, 400]))
         base = runtime.header_bytes("testkit-source", SyncKind.RECONCILE, None, make([], 0, True))
         limit = base + rng.randint(0, 400)
         expected = _greedy(roots, make, limit, width)

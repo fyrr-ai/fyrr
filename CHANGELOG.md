@@ -1103,6 +1103,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The connector SDK's batch splitter no longer refuses a resume whose start cursor is
+  longer than the cursors it emits when the entries left fit the final part together: they
+  go out as that part, as before the split of Drive and Jira snapshots
+  ([#399](https://github.com/fyrr-ai/fyrr/issues/399), N98).
+
 - The reader keeps serving after a failed accept, where it used to exit with
   `transport_unavailable`. A peer that left before its accept is skipped; any other error,
   such as running out of file descriptors, is logged as `telemetry listener=accept_failed`
