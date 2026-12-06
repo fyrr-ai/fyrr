@@ -117,7 +117,12 @@ mod tests {
     #[test]
     fn a_completed_sample_counts_once() {
         let before = completed();
-        recall_telemetry(1, 1, 0, Ok(json!({"recall_started":1,"recall_in_flight":1})));
+        recall_telemetry(
+            1,
+            1,
+            0,
+            Ok(json!({"recall_started":1,"recall_in_flight":1})),
+        );
         recall_telemetry(1, 1, 1, Ok(json!({"recall_at_10":1.0})));
         assert_eq!(completed() - before, 1);
     }

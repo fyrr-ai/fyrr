@@ -87,7 +87,13 @@ impl Value {
     fn merge(&mut self, other: &Self) {
         match (self, other) {
             (Self::Number(number), Self::Number(more)) => *number = number.saturating_add(*more),
-            (Self::Histogram { counts, sum }, Self::Histogram { counts: more, sum: extra }) => {
+            (
+                Self::Histogram { counts, sum },
+                Self::Histogram {
+                    counts: more,
+                    sum: extra,
+                },
+            ) => {
                 for (count, more) in counts.iter_mut().zip(more) {
                     *count += more;
                 }
@@ -110,10 +116,10 @@ thread_local! {
 }
 
 fn shard(metric: &Metric) -> &Mutex<Samples> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     if matches!(metric.kind, Kind::Gauge) {
         return &metric.shards[0];
     }
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let index = SHARD.with(|shard| {
         shard.get().unwrap_or_else(|| {
             let index = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
@@ -185,11 +191,7 @@ pub(crate) fn render() -> String {
             Kind::Histogram => "histogram",
         };
         let name = metric.name;
-        let _ = writeln!(
-            text,
-            "# HELP {name} {}\n# TYPE {name} {kind}",
-            metric.help
-        );
+        let _ = writeln!(text, "# HELP {name} {}\n# TYPE {name} {kind}", metric.help);
         let mut samples = Samples::new();
         for shard in &metric.shards {
             for (labels, value) in crate::sync::lock(shard).iter() {
@@ -400,7 +402,10 @@ mod tests {
             );
             eprint!("{line}");
             // The CI runner keeps no output of a passing case.
-            let out = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/metrics-bench.txt");
+            let out = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../target/metrics-bench.txt"
+            );
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -427,7 +432,10 @@ mod tests {
             }
         });
         let text = render();
-        assert!(text.contains("test_many_total{outcome=\"ok\"} 1000\n"), "{text}");
+        assert!(
+            text.contains("test_many_total{outcome=\"ok\"} 1000\n"),
+            "{text}"
+        );
         assert!(text.contains("test_many_seconds_count 1000\n"), "{text}");
         assert_eq!(text.matches("# TYPE test_many_total counter").count(), 1);
     }
