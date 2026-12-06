@@ -7,7 +7,7 @@
 storage = ["local"]
 
 [[expect]]
-match = '^restore with one failed read \| (exit: 2 -> 1|messages(\[\d+\])?: .*|request (GET|HEAD|LIST) .*|requests by kind (GET|HEAD|LIST) .*)$'
+match = '^restore with one failed read \| (exit: 2 -> 1|messages\[0\]: "" -> "error: storage_unavailable"|messages\[[1-9]\]: .*|request (GET|HEAD|LIST) .*|requests by kind (GET|HEAD|LIST) .*)$'
 why = "main has no `--missing-head`; here the refused read ends the restore with `storage_unavailable`, and it writes nothing: a PUT or DELETE would be undeclared"
 
 [[expect]]

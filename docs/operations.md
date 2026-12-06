@@ -308,11 +308,13 @@ document already gone is refused as `revision_conflict`, so the document stays
 deleted. The longest list of a multi-vector attribute is not known after it, so
 the reader sizes the memory of its searches as for a namespace an older release
 wrote. It fails with
-`head_unrecoverable`, writing nothing, not even the lease, when no such
-publication is left, when a file of the head's version is gone, when a version
-was written after it, or when a permission or member read is pending after that
-publication: permission reads are applied by revision, not in order, so the next
-commit could publish an older right over the head's.
+`head_unrecoverable` when no such publication is left, when a file of the
+head's version is gone, when a version was written after it, or when a permission
+or member read is pending after that publication: permission reads are applied by
+revision, not in order, so the next commit could publish an older right over the
+head's. It checks this before it takes the lease and writes nothing then; only a
+state that changes between that check and the lease is refused under the lease,
+which writes and releases the lease as other commands do.
 
 ## Backup and copy
 

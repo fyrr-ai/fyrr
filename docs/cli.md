@@ -93,7 +93,7 @@ See [provider installation and discovery](deployment.md#providers-in-the-image).
 | --- | --- |
 | `restore_horizon_expired` | The publication is not retained, or older than `writer.purge_window`. Nothing was published. |
 | `restore_unsupported` | The namespace holds connector sources, or a source is retired and its purged rows would come back. A namespace of connector sources is a derived index: sync it again, or copy a backup back with `writer namespace copy`. Nothing was written. |
-| `head_unrecoverable` | `writer restore --missing-head` found no publication manifest left whose chain is whole, a file of the head's version gone, a version written after the head's, or a permission or member read pending after the publication it would follow, which the next commit could publish over newer rights. Nothing was written. Delete the namespace and build it again, or copy a backup back. |
+| `head_unrecoverable` | `writer restore --missing-head` found no publication manifest left whose chain is whole, a file of the head's version gone, a version written after the head's, or a permission or member read pending after the publication it would follow, which the next commit could publish over newer rights. Nothing but the lease was written. Delete the namespace and build it again, or copy a backup back. |
 
 ### Namespace copy failures
 
