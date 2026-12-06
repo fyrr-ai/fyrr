@@ -571,6 +571,103 @@ async fn a_walk_past_its_deadline_publishes_no_maps(
     );
 }
 
+/// A hybrid sub-query whose walk of the partition maps stalls while its
+/// lexical lane fails answers the lexical error at once, as when the lexical
+/// lane ran before the walk, and not `deadline_exceeded` when the stalled walk
+/// reaches the deadline (#920). The index of the text is gone from storage
+/// after the reader opened, and its mirror holds nothing.
+async fn a_lexical_failure_answers_before_a_stalled_walk(
+    config: &fyrr_core::config::Config,
+    subject: &crate::auth::AuthenticatedSubject,
+) {
+    let mut config = over_http(config);
+    config.reader.mirror_path = (config.reader.mirror_path).map(|path| format!("{path}-lexical"));
+    let reader = PreparedReader::open(&config).await.unwrap();
+    let indices = std::path::Path::new(config.storage.uri.strip_prefix("file://").unwrap())
+        .join("namespaces")
+        .join(&config.namespace.name)
+        .join("dataset.lance/_indices");
+    let text_index: Vec<_> = (reader.manifest.indexes.iter())
+        .filter(|index| index.name == Layout::FTS_INDEX)
+        .map(|index| indices.join(&index.uuid))
+        .collect();
+    assert!(!text_index.is_empty());
+    for path in &text_index {
+        std::fs::rename(path, path.with_extension("hidden")).unwrap();
+    }
+    let hooks = reader.test_hooks.clone();
+    let service = crate::serve::start(reader).await.unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    let mut args: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+    args.members.sub_queries = Some(vec![
+        serde_json::from_value(
+            serde_json::json!({"query": "fixture query", "vector": vector, "limit": 5}),
+        )
+        .unwrap(),
+    ]);
+    hooks.partition_walk.enabled.store(true, Ordering::SeqCst);
+    let within = std::time::Duration::from_secs(20);
+    let reply = crate::serve::cache_test_enqueue_for(
+        &service,
+        ToolCall::Search(Box::new(args)),
+        subject.clone(),
+        within,
+    )
+    .await
+    .await
+    .unwrap();
+    // A walk that never reached the gate leaves it for nobody else.
+    hooks.partition_walk.enabled.store(false, Ordering::SeqCst);
+    for path in &text_index {
+        std::fs::rename(path.with_extension("hidden"), path).unwrap();
+    }
+    assert_eq!(reply.is_error, Some(true));
+    assert_eq!(
+        reply.structured_content.unwrap()["code"],
+        "storage_unavailable"
+    );
+}
+
+/// The storage counts of a `sub_queries` answer charge the reads of its
+/// concurrent lanes once, to `retrieval_concurrent`, as a batch does: no dense
+/// stage, which overlaps the lexical lane and nests in another, and no more
+/// requests over the stages than the request made (#920).
+async fn sub_query_stages_count_each_request_once(
+    config: &fyrr_core::config::Config,
+    subject: &crate::auth::AuthenticatedSubject,
+) {
+    let mut config = over_http(config);
+    config.reader.mirror_max_bytes = 0;
+    config.reader.mirror_path = (config.reader.mirror_path).map(|path| format!("{path}-stages"));
+    let reader = PreparedReader::open(&config).await.unwrap();
+    let mut worker = reader.worker().await.unwrap();
+    worker.bind_subject(subject, true).await.unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    let mut args: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+    let sub = serde_json::json!({"query": "fixture query", "vector": vector, "limit": 5});
+    args.members.sub_queries = Some(vec![serde_json::from_value(sub).unwrap(); 2]);
+    let answer = worker.search(&args).await.unwrap();
+    let telemetry = &answer.metadata.telemetry;
+    let stages = &telemetry.stage_s3_requests;
+    eprintln!(
+        "sub-query stages: {stages:?} bytes {:?} total {} {}",
+        telemetry.stage_s3_bytes, telemetry.s3_requests, telemetry.s3_bytes
+    );
+    assert!(!answer.hits.is_empty());
+    assert!(
+        (stages.keys().chain(telemetry.stage_s3_bytes.keys()))
+            .all(|name| !name.starts_with("dense_") && name != "float16_rescore"),
+        "{stages:?}"
+    );
+    assert!(stages.get("retrieval_concurrent").is_some_and(|n| *n > 0), "{stages:?}");
+    assert!(stages.values().sum::<u64>() <= telemetry.s3_requests, "{stages:?}");
+    assert!(
+        telemetry.stage_s3_bytes.values().sum::<u64>() <= telemetry.s3_bytes,
+        "{:?}",
+        telemetry.stage_s3_bytes
+    );
+}
+
 fn served_memory(reader: &PreparedReader) -> (Arc<PreparationReservation>, MemoryPool) {
     (
         reader.preparation_reservation.clone(),
@@ -950,6 +1047,8 @@ async fn authorization_cache_budget_on_storage() {
     no_claim_waits_for_a_dense_search(&config, &subjects[0]).await;
     maps_come_with_the_first_dense_search(&reader, &subjects[0]).await;
     a_walk_past_its_deadline_publishes_no_maps(&config, &subjects[0]).await;
+    a_lexical_failure_answers_before_a_stalled_walk(&config, &subjects[0]).await;
+    sub_query_stages_count_each_request_once(&config, &subjects[0]).await;
     cache.lock().unwrap().entries.clear();
     let service = crate::serve::start(reader).await.unwrap();
     filters(&service, &subjects[0]).await;
