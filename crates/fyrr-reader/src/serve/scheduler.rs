@@ -634,7 +634,6 @@ impl Scheduler {
                     if let Some(subject) = &job.subject
                         && !matches!(job.request, ToolCall::Report)
                     {
-                        let granted = grant(&reader.head);
                         let rows = match &job.request {
                             ToolCall::Aggregate(_) | ToolCall::ListFilters(_) => false,
                             ToolCall::Search(args) => !args.is_listing(),
@@ -642,12 +641,11 @@ impl Scheduler {
                         };
                         let bound = bounded(&timing, reader.bind_subject(subject, rows)).await;
                         if let Err(code) = bound {
-                            let Err(code) = settle::<()>(&mut reader, granted, Err(code)).await
-                            else {
-                                unreachable!("a refused binding cannot settle successfully");
-                            };
-                            reader.execution_slot.take();
                             let _ = job.reply.send(Err(code));
+                            if matches!(code, Cancelled | DeadlineExceeded) {
+                                clean_up(&mut reader).await;
+                            }
+                            reader.execution_slot.take();
                             return (reader, None);
                         }
                     }
