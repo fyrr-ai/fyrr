@@ -79,10 +79,10 @@ snapshot = false
 [[step]]
 name = "interrupted batch"
 sleep = 0.6
-# On RustFS how far the earlier write's publication got when the writer dies
-# moves the head, policy and publication reads: requests are compared on
-# local storage.
-requests = "local"
+# How far the earlier write's publication got when the writer dies moves the
+# head, policy, envelope and version reads of this step, also on local
+# storage: the writer's whole life is compared at its stop instead.
+requests = false
 parallel = [
 { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "ok0", text = "valid0", vector = { "$vector" = 0 } }] } },
 { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "ok1", text = "valid1", vector = { "$vector" = 0 } }] } },
