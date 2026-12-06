@@ -120,22 +120,49 @@ fn shard(metric: &Metric) -> &Mutex<Samples> {
     if matches!(metric.kind, Kind::Gauge) {
         return &metric.shards[0];
     }
-    let index = SHARD.with(|shard| {
-        shard.get().unwrap_or_else(|| {
-            let index = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
-            shard.set(Some(index));
-            index
+    // A thread whose part is gone, as while its thread-locals are dropped,
+    // writes into the first.
+    let index = SHARD
+        .try_with(|shard| {
+            shard.get().unwrap_or_else(|| {
+                let index = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+                shard.set(Some(index));
+                index
+            })
         })
-    });
+        .unwrap_or(0);
     &metric.shards[index]
 }
 
 fn update(metric: &'static Metric, labels: &[(&str, &str)], change: impl FnOnce(&mut Value)) {
-    if !metric.registered.load(Ordering::Acquire) && !metric.registered.swap(true, Ordering::AcqRel)
-    {
-        crate::sync::lock(&REGISTRY).push(metric);
+    // A metric's first sample is written under the registry's lock, with the
+    // metric put into it: a scrape shows a family only with its samples, as
+    // one lock over both did.
+    let registering = (!metric.registered.load(Ordering::Acquire))
+        .then(|| crate::sync::lock(&REGISTRY))
+        .filter(|_| !metric.registered.load(Ordering::Acquire));
+    with_key(labels, |key| {
+        let mut samples = crate::sync::lock(shard(metric));
+        if let Some(value) = samples.get_mut(key) {
+            change(value);
+        } else {
+            let mut value = Value::new(metric.kind);
+            change(&mut value);
+            samples.insert(key.to_owned(), value);
+        }
+    });
+    if let Some(mut registry) = registering {
+        registry.push(metric);
+        metric.registered.store(true, Ordering::Release);
     }
-    LABELS.with_borrow_mut(|key| {
+}
+
+/// Runs `use_key` on `labels` written as in the exposition, in the thread's
+/// buffer. A thread whose buffer is gone, as when a value of another
+/// thread-local writes a metric as it is dropped, or in use, writes them into
+/// a buffer of its own.
+fn with_key<R>(labels: &[(&str, &str)], use_key: impl FnOnce(&str) -> R) -> R {
+    fn write(key: &mut String, labels: &[(&str, &str)]) {
         key.clear();
         for (index, (name, value)) in labels.iter().enumerate() {
             if index > 0 {
@@ -143,15 +170,22 @@ fn update(metric: &'static Metric, labels: &[(&str, &str)], change: impl FnOnce(
             }
             let _ = write!(key, "{name}=\"{value}\"");
         }
-        let mut samples = crate::sync::lock(shard(metric));
-        if let Some(value) = samples.get_mut(key.as_str()) {
-            change(value);
-            return;
-        }
-        let mut value = Value::new(metric.kind);
-        change(&mut value);
-        samples.insert(key.clone(), value);
+    }
+    let mut use_key = Some(use_key);
+    let used = LABELS.try_with(|buffer| {
+        let mut key = buffer.try_borrow_mut().ok()?;
+        write(&mut key, labels);
+        Some(use_key.take()?(&key))
     });
+    if let Ok(Some(result)) = used {
+        return result;
+    }
+    let mut key = String::new();
+    write(&mut key, labels);
+    let Some(use_key) = use_key else {
+        unreachable!("the buffer was not used")
+    };
+    use_key(&key)
 }
 
 /// Adds to a counter, or to a gauge when `by` is negative.
@@ -438,6 +472,32 @@ mod tests {
         );
         assert!(text.contains("test_many_seconds_count 1000\n"), "{text}");
         assert_eq!(text.matches("# TYPE test_many_total counter").count(), 1);
+    }
+
+    /// A metric written by a thread-local value as its thread drops it, after
+    /// the thread's label buffer is gone, is counted: the update does not
+    /// panic in the destructor, which would abort the process.
+    #[test]
+    fn a_metric_written_while_thread_locals_are_dropped_is_counted() {
+        static LATE: Metric = Metric::counter("test_late_total", "A test.");
+        struct WritesWhenDropped;
+        impl Drop for WritesWhenDropped {
+            fn drop(&mut self) {
+                add(&LATE, &[("when", "dropped")], 1);
+            }
+        }
+        thread_local!(static GUARD: WritesWhenDropped = const { WritesWhenDropped });
+        std::thread::spawn(|| {
+            // Its destructor is registered before the label buffer's, so it
+            // runs after that one.
+            GUARD.with(|_| {});
+            add(&LATE, &[("when", "running")], 1);
+        })
+        .join()
+        .unwrap();
+        let text = render();
+        assert!(text.contains("test_late_total{when=\"running\"} 1\n"), "{text}");
+        assert!(text.contains("test_late_total{when=\"dropped\"} 1\n"), "{text}");
     }
 
     /// The metrics listener serves through the one accept loop: a scrape after

@@ -318,8 +318,9 @@ impl Namespaces {
             unreachable!("a place is made on request");
         };
         let (this, name) = (self.clone(), name.to_owned());
+        let namespaces = self.clone();
         tokio::spawn(async move {
-            cell.get_or_try_init(|| async move {
+            let opened = cell.get_or_try_init(|| async move {
                 // A namespace that is closing holds its place until it is gone.
                 let permit = tokio::time::timeout(IO_TIMEOUT, this.slots.clone().acquire_owned())
                     .await
@@ -374,14 +375,16 @@ impl Namespaces {
                 }))
             })
             .await
-            .cloned()
+            .cloned();
+            // Here, not in the caller, which may have stopped waiting.
+            if opened.is_ok() {
+                report_open(&crate::sync::lock(&namespaces.open));
+            }
+            opened
         })
         .await
         .map_err(|_| StorageUnavailable)?
-        .map(|served| {
-            report_open(&crate::sync::lock(&self.open));
-            Some((served, true))
-        })
+        .map(|served| Some((served, true)))
     }
     /// The namespace `name` for a request to prewarm it, which does not wait for
     /// its open: the open one, or what admits callers to one that is not, read
