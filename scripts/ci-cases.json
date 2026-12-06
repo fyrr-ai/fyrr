@@ -678,7 +678,8 @@
       "full:fyrr:test:integration/dense_path::http_mcp::tools_failed_scheduler_refuses_readiness_on_storage": {"tier": "full", "seconds": 29.653},
       "full:fyrr:test:integration/dense_path::http_mcp::tools_first_admission_past_the_deadline_answers_deadline_exceeded_on_storage": {"tier": "quick", "seconds": 9.725},
       "full:fyrr:test:integration/dense_path::http_mcp::tools_taken_request_is_answered_by_the_scheduler_after_its_deadline_on_storage": {"tier": "quick", "seconds": 10},
-      "full:fyrr:test:integration/dense_path::http_mcp::tools_queued_request_is_answered_at_its_deadline_on_storage": {"tier": "quick", "seconds": 10}
+      "full:fyrr:test:integration/dense_path::http_mcp::tools_queued_request_is_answered_at_its_deadline_on_storage": {"tier": "quick", "seconds": 10},
+      "full:fyrr:test:integration/dense_path::http_mcp::tools_open_under_way_is_not_an_open_namespace_on_storage": {"tier": "quick", "seconds": 10}
     },
     "children": {
       "full:fyrr-reader:lib:fyrr_reader/http::scheduler_tests::readiness_refuses_failed_scheduler_on_storage": {
@@ -703,6 +704,12 @@
         "tier": "quick",
         "parents": [
           "full:fyrr:test:integration/dense_path::http_mcp::tools_queued_request_is_answered_at_its_deadline_on_storage"
+        ]
+      },
+      "full:fyrr-reader:lib:fyrr_reader/http::scheduler_tests::an_open_under_way_is_not_an_open_namespace_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::http_mcp::tools_open_under_way_is_not_an_open_namespace_on_storage"
         ]
       }
     }

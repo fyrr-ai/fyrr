@@ -206,6 +206,17 @@ fn place<T>(
     open.push_back(entry);
     Ok(Some(cell))
 }
+/// Sets `fyrr_reader_open_namespaces`: the configured namespace, which is
+/// always open, and those of `open` that opened, not one whose open is under
+/// way or failed.
+fn report_open<T>(open: &Open<T>) {
+    let opened = open.iter().filter(|(_, cell)| cell.get().is_some()).count();
+    crate::metrics::set(
+        &crate::metrics::OPEN_NAMESPACES,
+        &[],
+        i64::try_from(opened + 1).unwrap_or(i64::MAX),
+    );
+}
 impl Namespaces {
     fn new(
         process: Arc<Config>,
@@ -239,12 +250,7 @@ impl Namespaces {
     ) -> Result<Option<Arc<tokio::sync::OnceCell<Arc<Served>>>>> {
         let mut open = crate::sync::lock(&self.open);
         let cell = place(&mut open, name, create, MAX_OPEN_NAMESPACES);
-        // The configured namespace is always open.
-        crate::metrics::set(
-            &crate::metrics::OPEN_NAMESPACES,
-            &[],
-            i64::try_from(open.len() + 1).unwrap_or(i64::MAX),
-        );
+        report_open(&open);
         cell
     }
     /// Closes the least recently used namespace that serves nothing, except
@@ -254,11 +260,7 @@ impl Namespaces {
         let Some(name) = close_idle(&mut open, except) else {
             return false;
         };
-        crate::metrics::set(
-            &crate::metrics::OPEN_NAMESPACES,
-            &[],
-            i64::try_from(open.len() + 1).unwrap_or(i64::MAX),
-        );
+        report_open(&open);
         crate::telemetry::emit(format_args!(
             "telemetry namespace=closed reason={reason} name={name}"
         ));
@@ -376,7 +378,10 @@ impl Namespaces {
         })
         .await
         .map_err(|_| StorageUnavailable)?
-        .map(|served| Some((served, true)))
+        .map(|served| {
+            report_open(&crate::sync::lock(&self.open));
+            Some((served, true))
+        })
     }
     /// The namespace `name` for a request to prewarm it, which does not wait for
     /// its open: the open one, or what admits callers to one that is not, read

@@ -6,9 +6,11 @@
 //! word or a number of the code: never a namespace, a principal, a document or
 //! a query. Each label has a handful of values, which bounds the series.
 use axum::{Router, http::header, routing::get};
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
@@ -18,34 +20,43 @@ enum Kind {
     Histogram,
 }
 
-/// One metric family: its name, help text and kind.
+/// Counters and histograms are kept in this many parts, each with its own
+/// lock, and added up when rendered: concurrent requests updating one metric
+/// do not wait for each other. A gauge, which `set` replaces, has one part.
+const SHARDS: usize = 16;
+
+/// The samples of one part: by the labels, written as in the exposition:
+/// `route="mcp",code="200"`.
+type Samples = BTreeMap<String, Value>;
+
+/// One metric family: its name, help text and kind, and its samples.
 #[derive(Debug)]
 pub struct Metric {
     name: &'static str,
     help: &'static str,
     kind: Kind,
+    shards: [Mutex<Samples>; SHARDS],
+    /// Whether it is in the registry that `render` walks.
+    registered: AtomicBool,
 }
 impl Metric {
-    pub const fn counter(name: &'static str, help: &'static str) -> Self {
+    const fn new(name: &'static str, help: &'static str, kind: Kind) -> Self {
         Self {
             name,
             help,
-            kind: Kind::Counter,
+            kind,
+            shards: [const { Mutex::new(BTreeMap::new()) }; SHARDS],
+            registered: AtomicBool::new(false),
         }
+    }
+    pub const fn counter(name: &'static str, help: &'static str) -> Self {
+        Self::new(name, help, Kind::Counter)
     }
     pub const fn gauge(name: &'static str, help: &'static str) -> Self {
-        Self {
-            name,
-            help,
-            kind: Kind::Gauge,
-        }
+        Self::new(name, help, Kind::Gauge)
     }
     pub const fn histogram(name: &'static str, help: &'static str) -> Self {
-        Self {
-            name,
-            help,
-            kind: Kind::Histogram,
-        }
+        Self::new(name, help, Kind::Histogram)
     }
 }
 
@@ -54,6 +65,7 @@ const BOUNDS: [f64; 13] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 120.0,
 ];
 
+#[derive(Debug, Clone)]
 enum Value {
     Number(i64),
     Histogram {
@@ -61,36 +73,85 @@ enum Value {
         sum: f64,
     },
 }
-struct Family {
-    metric: &'static Metric,
-    /// By the labels, written as in the exposition: `route="mcp",code="200"`.
-    samples: BTreeMap<String, Value>,
+impl Value {
+    fn new(kind: Kind) -> Self {
+        match kind {
+            Kind::Histogram => Self::Histogram {
+                counts: [0; BOUNDS.len() + 1],
+                sum: 0.0,
+            },
+            Kind::Counter | Kind::Gauge => Self::Number(0),
+        }
+    }
+    /// Adds the part `other` of the same sample.
+    fn merge(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Number(number), Self::Number(more)) => *number = number.saturating_add(*more),
+            (
+                Self::Histogram { counts, sum },
+                Self::Histogram {
+                    counts: more,
+                    sum: extra,
+                },
+            ) => {
+                for (count, more) in counts.iter_mut().zip(more) {
+                    *count += more;
+                }
+                *sum += extra;
+            }
+            _ => {}
+        }
+    }
 }
-static REGISTRY: Mutex<BTreeMap<&'static str, Family>> = Mutex::new(BTreeMap::new());
+
+/// The metrics updated at least once, for `render`; written once per metric.
+static REGISTRY: Mutex<Vec<&'static Metric>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// The labels of the update in hand, written into a buffer of the thread:
+    /// a sample that exists is updated without an allocation.
+    static LABELS: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The part of the counters and histograms this thread updates.
+    static SHARD: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn shard(metric: &Metric) -> &Mutex<Samples> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    if matches!(metric.kind, Kind::Gauge) {
+        return &metric.shards[0];
+    }
+    let index = SHARD.with(|shard| {
+        shard.get().unwrap_or_else(|| {
+            let index = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+            shard.set(Some(index));
+            index
+        })
+    });
+    &metric.shards[index]
+}
 
 fn update(metric: &'static Metric, labels: &[(&str, &str)], change: impl FnOnce(&mut Value)) {
-    let labels = labels
-        .iter()
-        .map(|(name, value)| format!("{name}=\"{value}\""))
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut registry = crate::sync::lock(&REGISTRY);
-    let family = registry.entry(metric.name).or_insert_with(|| Family {
-        metric,
-        samples: BTreeMap::new(),
+    if !metric.registered.load(Ordering::Acquire) && !metric.registered.swap(true, Ordering::AcqRel)
+    {
+        crate::sync::lock(&REGISTRY).push(metric);
+    }
+    LABELS.with_borrow_mut(|key| {
+        key.clear();
+        for (index, (name, value)) in labels.iter().enumerate() {
+            if index > 0 {
+                key.push(',');
+            }
+            let _ = write!(key, "{name}=\"{value}\"");
+        }
+        let mut samples = crate::sync::lock(shard(metric));
+        if let Some(value) = samples.get_mut(key.as_str()) {
+            change(value);
+            return;
+        }
+        let mut value = Value::new(metric.kind);
+        change(&mut value);
+        samples.insert(key.clone(), value);
     });
-    change(
-        family
-            .samples
-            .entry(labels)
-            .or_insert_with(|| match metric.kind {
-                Kind::Histogram => Value::Histogram {
-                    counts: [0; BOUNDS.len() + 1],
-                    sum: 0.0,
-                },
-                Kind::Counter | Kind::Gauge => Value::Number(0),
-            }),
-    );
 }
 
 /// Adds to a counter, or to a gauge when `by` is negative.
@@ -120,19 +181,29 @@ pub fn observe(metric: &'static Metric, labels: &[(&str, &str)], elapsed: Durati
 
 pub(crate) fn render() -> String {
     let mut text = String::new();
-    for family in crate::sync::lock(&REGISTRY).values() {
-        let kind = match family.metric.kind {
+    let mut metrics = crate::sync::lock(&REGISTRY).clone();
+    metrics.sort_by_key(|metric| metric.name);
+    metrics.dedup_by_key(|metric| metric.name);
+    for metric in metrics {
+        let kind = match metric.kind {
             Kind::Counter => "counter",
             Kind::Gauge => "gauge",
             Kind::Histogram => "histogram",
         };
-        let name = family.metric.name;
-        let _ = writeln!(
-            text,
-            "# HELP {name} {}\n# TYPE {name} {kind}",
-            family.metric.help
-        );
-        for (labels, value) in &family.samples {
+        let name = metric.name;
+        let _ = writeln!(text, "# HELP {name} {}\n# TYPE {name} {kind}", metric.help);
+        let mut samples = Samples::new();
+        for shard in &metric.shards {
+            for (labels, value) in crate::sync::lock(shard).iter() {
+                match samples.get_mut(labels) {
+                    Some(sum) => sum.merge(value),
+                    None => {
+                        samples.insert(labels.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        for (labels, value) in &samples {
             let braces = |extra: &str| match (labels.is_empty(), extra.is_empty()) {
                 (true, true) => String::new(),
                 (true, false) => format!("{{{extra}}}"),
@@ -282,6 +353,91 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line}\n{text}");
         }
+    }
+
+    /// A local measurement for #925, not a check: the time of one update with
+    /// 64 threads updating at once, as the requests of a busy reader do. Run
+    /// by `scripts/ci --row=units --case=<this case>`; it appends to
+    /// `target/metrics-bench.txt`.
+    #[test]
+    #[ignore = "a measurement"]
+    #[allow(clippy::print_stderr)]
+    fn update_microbench() {
+        static BENCH_LATENCY: Metric = Metric::histogram("bench_latency_seconds", "A bench.");
+        static BENCH_COUNT: Metric = Metric::counter("bench_total", "A bench.");
+        static BENCH_WAIT: Metric = Metric::histogram("bench_wait_seconds", "A bench.");
+        static BENCH_GAUGE: Metric = Metric::gauge("bench_gauge", "A bench.");
+        const THREADS: usize = 64;
+        const UPDATES: u32 = 20_000;
+        // One histogram, one counter, and four metrics in turn, as a request
+        // updates several.
+        for (name, mode) in [("histogram", 0), ("counter", 1), ("four metrics", 2)] {
+            let started = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for thread in 0..THREADS {
+                    scope.spawn(move || {
+                        let code = if thread % 2 == 0 { "200" } else { "503" };
+                        for update in 0..UPDATES {
+                            let which = if mode == 2 { update % 4 } else { mode };
+                            match which {
+                                0 => observe(
+                                    &BENCH_LATENCY,
+                                    &[("route", "query"), ("code", code)],
+                                    Duration::from_millis(3),
+                                ),
+                                1 => add(&BENCH_COUNT, &[("outcome", code)], 1),
+                                2 => observe(&BENCH_WAIT, &[], Duration::from_micros(80)),
+                                _ => set(&BENCH_GAUGE, &[], i64::from(update)),
+                            }
+                        }
+                    });
+                }
+            });
+            let total = started.elapsed();
+            let updates = u32::try_from(THREADS).unwrap() * UPDATES;
+            let line = format!(
+                "{name}: {THREADS} threads, {:?} per update across them, {:?} of thread time each\n",
+                total / updates,
+                total * u32::try_from(THREADS).unwrap() / updates
+            );
+            eprint!("{line}");
+            // The CI runner keeps no output of a passing case.
+            let out = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../target/metrics-bench.txt"
+            );
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(out)
+                .unwrap();
+            std::io::Write::write_all(&mut file, line.as_bytes()).unwrap();
+        }
+    }
+
+    /// Updates from many threads land in different parts of a counter and a
+    /// histogram; the endpoint shows their sum.
+    #[test]
+    fn updates_of_many_threads_are_rendered_as_their_sum() {
+        static MANY: Metric = Metric::counter("test_many_total", "A test.");
+        static MANY_LATENCY: Metric = Metric::histogram("test_many_seconds", "A test.");
+        std::thread::scope(|scope| {
+            for _ in 0..40 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        add(&MANY, &[("outcome", "ok")], 1);
+                        observe(&MANY_LATENCY, &[], Duration::from_millis(1));
+                    }
+                });
+            }
+        });
+        let text = render();
+        assert!(
+            text.contains("test_many_total{outcome=\"ok\"} 1000\n"),
+            "{text}"
+        );
+        assert!(text.contains("test_many_seconds_count 1000\n"), "{text}");
+        assert_eq!(text.matches("# TYPE test_many_total counter").count(), 1);
     }
 
     /// The metrics listener serves through the one accept loop: a scrape after

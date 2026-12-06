@@ -37,11 +37,16 @@ pub(super) fn recall_telemetry(
     else {
         unreachable!("recall metrics are numeric objects");
     };
-    let outcome = result
-        .as_ref()
-        .err()
-        .map_or("completed", |reason| reason.label());
-    crate::metrics::add(&crate::metrics::RECALL_SAMPLES, &[("outcome", outcome)], 1);
+    // A sample is counted once, when it ends: completed, or skipped for a
+    // reason. Its start is reported, but not counted.
+    let outcome = match &result {
+        Err(reason) => Some(reason.label()),
+        Ok(Value::Object(values)) if values.contains_key("recall_started") => None,
+        Ok(_) => Some("completed"),
+    };
+    if let Some(outcome) = outcome {
+        crate::metrics::add(&crate::metrics::RECALL_SAMPLES, &[("outcome", outcome)], 1);
+    }
     match result {
         Ok(Value::Object(values)) => metrics.extend(values),
         Err(reason) => {
@@ -91,5 +96,34 @@ impl SampleWork {
             }
         }; // Drop the waiter; Lance's bounded native residue has no public join.
         (reader, result, expires)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The samples counted as completed, from the metrics endpoint's text.
+    fn completed() -> u64 {
+        crate::metrics::render()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("fyrr_reader_recall_samples_total{outcome=\"completed\"} ")
+            })
+            .map_or(0, |count| count.parse().unwrap())
+    }
+
+    /// A sample that starts and completes counts once (#925, E595-01).
+    #[test]
+    fn a_completed_sample_counts_once() {
+        let before = completed();
+        recall_telemetry(
+            1,
+            1,
+            0,
+            Ok(json!({"recall_started":1,"recall_in_flight":1})),
+        );
+        recall_telemetry(1, 1, 1, Ok(json!({"recall_at_10":1.0})));
+        assert_eq!(completed() - before, 1);
     }
 }
