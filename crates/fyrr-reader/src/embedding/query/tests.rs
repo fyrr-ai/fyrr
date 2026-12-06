@@ -11,6 +11,12 @@ fn process_query_keys_include_the_profile_and_exact_utf8() {
     .unwrap()
     .config
     .embedding;
+    // Only a live reader keys its queries: without live calls the cache is empty.
+    config.reader_live = true;
+    config.spend = Some(fyrr_core::config::SpendConfig {
+        limit_microusd: 1000,
+        max_call_microusd: 10,
+    });
     let pool = Arc::new(Semaphore::new(128));
     let cache = QueryEmbeddings::new(&config, pool.clone()).unwrap();
     let baseline = cache.prepare(&["é", "e\u{301}"]).unwrap();
@@ -20,6 +26,27 @@ fn process_query_keys_include_the_profile_and_exact_utf8() {
     let prefixed = QueryEmbeddings::new(&config, pool).unwrap();
     let changed = prefixed.prepare(&["é"]).unwrap();
     assert_ne!(baseline.keys[0], changed.keys[0]);
+}
+
+/// Without live calls nothing fills the cache: a query computes no key and takes
+/// no lock, and is answered without its vector, as before (#922, R4-18).
+#[test]
+fn a_reader_without_live_calls_keys_no_query() {
+    let config = fyrr_core::config::parse(
+        "[namespace]\nname='no-live'\n[storage]\nuri='s3://no-live'\n[embedding]\n\
+            endpoint='https://fake.invalid'\n",
+    )
+    .unwrap()
+    .config
+    .embedding;
+    assert!(!config.reader_live);
+    let cache = QueryEmbeddings::new(&config, Arc::new(Semaphore::new(0))).unwrap();
+    let work = cache.prepare(&["a", "b", "a"]).unwrap();
+    assert!(work.keys.is_empty());
+    assert_eq!(
+        work.vectors,
+        vec![Err(ReaderError::EmbeddingUnavailable); 3]
+    );
 }
 
 #[test]

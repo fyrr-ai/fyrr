@@ -1017,6 +1017,21 @@ fixture = "{self.root / "input.json"}"
             path.write_text(config)
             configs["copy"] = path
             self.environment["FYRR_DVM_COPY_CONFIG"] = str(path)
+        if sibling := fixture.get("sibling"):
+            # Another namespace on the same storage, for steps on `host = "sibling"`:
+            # the commit host's configuration under that name.
+            directory = self.root / "sibling-host"
+            directory.mkdir()
+            config = (
+                configs["commit"]
+                .read_text()
+                .replace(str(self.root / "commit-host" / "mirror"), str(directory / "mirror"))
+            )
+            name = f'name = "{self.namespace}"\n'
+            assert config.count(name) == 1, "the sibling's namespace"
+            path = directory / "fyrr.toml"
+            path.write_text(config.replace(name, f'name = "{sibling}"\n'))
+            configs["sibling"] = path
         return configs
 
     def ported(self, value):
@@ -1980,7 +1995,7 @@ SCENARIO = {
         **dict.fromkeys(
             [
                 *("documents", "namespace", "publish", "sources", "incremental"),
-                *("reader", "append", "env", "copy"),
+                *("reader", "append", "env", "copy", "sibling"),
             ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),

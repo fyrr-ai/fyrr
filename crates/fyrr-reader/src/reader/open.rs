@@ -148,11 +148,9 @@ impl PreparedReader {
         let query_embeddings = match query_embeddings {
             Some(shared) if shared.serves(&config.embedding) => shared,
             // The first open, or a namespace recreated with another profile.
-            _ => embedding::QueryEmbeddings::charging(
-                &config.embedding,
-                preparation_budget.permits.clone(),
-                preparation_budget.spent.embedding.clone(),
-            )?,
+            _ => preparation_budget
+                .spent
+                .query_embeddings(&config.embedding, preparation_budget.permits.clone())?,
         };
         let mirror = Arc::new(mirror.for_publication(&manifest));
         if config.reader.http.is_none() {
@@ -201,10 +199,7 @@ impl PreparedReader {
             .namespace
             .rerank
             .as_ref()
-            .map(|_| {
-                crate::rerank::Reranker::charging(preparation_budget.spent.rerank.clone())
-                    .map(Arc::new)
-            })
+            .map(|_| preparation_budget.spent.reranker())
             .transpose()?;
         let mut reader = Self {
             #[cfg(test)]

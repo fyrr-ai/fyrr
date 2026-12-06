@@ -103,6 +103,8 @@ env = { FYRR_TEST_KEY = "..." }        # more environment for every process
 keycloak = { users = 40, groups = 5, delay_ms = 20 }  # a fake Keycloak realm and [identity.directory] on every host
 copy = true                   # a `copy` host: the commit host's configuration on storage of its
                               # own, at `$FYRR_DVM_COPY_CONFIG` for `run`; its requests show as `copy:<path>`
+sibling = "diff-second"       # a `sibling` host: the commit host's configuration for another
+                              # namespace on the same storage
 
 [[expect]]                    # a difference this scenario allows
 match = '^writer maintain \| request GET ok envelopes/'
