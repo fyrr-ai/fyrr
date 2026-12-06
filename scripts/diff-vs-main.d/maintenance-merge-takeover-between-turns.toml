@@ -7,10 +7,6 @@
 # either side: no other process runs between the turns there.
 storage = ["local"]
 
-[[expect]]
-match = '^writer maintain \| (request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): 37 -> 2$'
-why = "one `delete_stream` call per batch of up to 64 objects; local storage counts the calls"
-
 [fixture]
 documents = 8
 publish = true

@@ -41,8 +41,6 @@ use std::sync::Arc;
 
 // Bound catalog-wide index opens.
 pub(crate) const INDEX_SEGMENT_LIMIT: usize = 64;
-/// Objects deleted in one request, and between two fresh authorization discoveries.
-const DELETE_BATCH: usize = 64;
 // Rows × partitions × dimensions that a step encodes per second: a row is compared with every
 // centroid of the model. The slowest step measured on #319, its own work included: 150,000 rows
 // of 128 dimensions against 4,096 partitions in 104.0 s (350,000 rows took 80-108 s), on `writer
@@ -2368,20 +2366,12 @@ async fn delete_each(
     deleted: &mut usize,
 ) -> Result<bool> {
     let served = |head: &ServingHead| head.content.as_ref().map(|p| p.publication_id.clone());
-    // Fused: a batch that the listing's end cut short is followed by one more poll, which
-    // the S3 listing does not allow once it has ended.
-    let mut objects = std::pin::pin!(objects.fuse());
-    while start.elapsed() < config.writer.maintenance.step_max_duration.as_duration() {
-        let mut batch = Vec::new();
-        while batch.len() < DELETE_BATCH - *deleted % DELETE_BATCH
-            && let Some(object) = objects.try_next().await?
-        {
-            batch.push(object);
-        }
-        if batch.is_empty() {
+    let mut objects = std::pin::pin!(objects);
+    while let Some(object) = objects.try_next().await? {
+        if start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration() {
             break;
         }
-        let current = if deleted.is_multiple_of(DELETE_BATCH) {
+        let current = if deleted.is_multiple_of(64) {
             boundary(config, lease, log_read).await?
         } else {
             lease.head().await?
@@ -2389,24 +2379,13 @@ async fn delete_each(
         if served(&current) != served(head) {
             return Ok(false);
         }
-        *deleted += delete_batch(store, batch).await?;
-    }
-    Ok(true)
-}
-
-/// Deletes `paths` with one `delete_stream` call and returns their number; one already
-/// gone counts as deleted. S3 sends them in one request, local storage one at a time, so
-/// nothing is in flight when the first error ends the call.
-async fn delete_batch(store: &dyn ObjectStore, paths: Vec<Path>) -> Result<usize> {
-    let count = paths.len();
-    let mut results = store.delete_stream(futures::stream::iter(paths.into_iter().map(Ok)).boxed());
-    while let Some(result) = results.next().await {
-        match result {
-            Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+        match store.delete(&object).await {
+            Ok(()) => *deleted += 1,
+            Err(object_store::Error::NotFound { .. }) => {}
             Err(_) => return Err(WriterError::StorageUnavailable),
         }
     }
-    Ok(count)
+    Ok(true)
 }
 
 /// The keys of the `grants/`, `directory/` and `members/` objects that nothing
@@ -2702,22 +2681,17 @@ async fn cleanup_versions(
         }
         candidates.push(relative);
     }
-    let mut candidates_left = candidates.iter();
-    loop {
+    let deletion_store = store.as_ref();
+    for chunk in candidates.chunks(crate::io::CONCURRENCY) {
         let remaining =
             crate::narrow_usize(fyrr_reader::storage::group_max_rows()).saturating_sub(removed);
-        let batch: Vec<_> = candidates_left
-            .by_ref()
-            .take(remaining.min(DELETE_BATCH - removed % DELETE_BATCH))
-            .map(|relative| Path::from(format!("{dataset_root}/{relative}")))
-            .collect();
-        if batch.is_empty()
+        if remaining == 0
             || start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration()
         {
             break;
         }
         // Keep the 64-delete revocation boundary and the row/time budgets.
-        let current = if removed % DELETE_BATCH == 0 {
+        let current = if removed % 64 == 0 {
             boundary(config, lease, log_read).await?
         } else {
             lease.head().await?
@@ -2725,7 +2699,27 @@ async fn cleanup_versions(
         if current.content.as_ref().map(|p| p.lance_version) != Some(plan.read_version) {
             break;
         }
-        removed += delete_batch(store.as_ref(), batch).await?;
+        let dataset_root = &dataset_root;
+        let read_version = plan.read_version;
+        let results = crate::io::bounded(
+            &chunk[..chunk.len().min(remaining)],
+            |relative| async move {
+                let current = lease.head().await?;
+                if current.content.as_ref().map(|p| p.lance_version) != Some(read_version) {
+                    return Ok(false);
+                }
+                deletion_store
+                    .delete(&Path::from(format!("{dataset_root}/{relative}")))
+                    .await?;
+                Ok(true)
+            },
+        )
+        .await?;
+        let changed = results.iter().any(|deleted| !deleted);
+        removed += results.into_iter().filter(|deleted| *deleted).count();
+        if changed {
+            break;
+        }
     }
     durability.finish().await?;
     // Complete: nothing the plan found remains, protected files aside.

@@ -1,0 +1,44 @@
+# #756: the version manifest of the dataset deleted and written again with the
+# same bytes while a `writer maintain` reads it, in its merge phase. The listing
+# of the merge phase is of the same version on both sides.
+
+storage = ["local"]
+
+[[expect]]
+match = '^writer maintain settled \| (request (GET|HEAD) ok dataset\.lance/_versions/61\.manifest: 26 -> 8|request HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 25 -> 7|requests by kind GET dataset\.lance: 141 -> 123|requests by kind HEAD dataset\.lance: 53 -> 17)$'
+why = "a settled namespace: the merge phase does not open the dataset again for each of its 18 one-segment indexes"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [{ phase = "before", method = "GET", path = "/_versions/", nth = 3, do = "recreate" }]
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+
+[[step]]
+name = "writer maintain settled"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"

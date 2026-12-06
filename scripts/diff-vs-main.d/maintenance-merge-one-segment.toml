@@ -1,14 +1,8 @@
 # #756: the merge phase of a `writer maintain` loads the index list once and,
 # while the Lance version is the one it listed at, does not open the dataset
 # again for an index with one segment. Main opened it once per index name. The
-# fresh authorization discovery before each name stays. The cleanup deletes up
-# to 64 objects per `delete_stream` call (one request on S3), with the same
-# discovery every 64 deletes and the lease checked before each call. What is
-# kept, deleted and served stays main's.
-
-[[expect]]
-match = '^writer maintain \| (request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): 37 -> 2$'
-why = "one `delete_stream` call per batch of up to 64 objects; local storage counts the calls"
+# fresh authorization discovery before each name stays. What is kept, deleted
+# and served stays main's.
 
 [[expect]]
 match = '^writer maintain \(3\) \| (request (GET|HEAD) ok dataset\.lance/_versions/61\.manifest: 26 -> 8|request HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 25 -> 7|requests by kind GET dataset\.lance: 141 -> 123|requests by kind HEAD dataset\.lance: 53 -> 17)$'

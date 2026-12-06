@@ -1,0 +1,46 @@
+# #756: a `writer maintain` killed in its merge phase, after a merge step wrote
+# its index. The next run lists the indexes at the version it finds, and counts
+# what it passes over at that version, as main counts it.
+
+storage = ["local"]
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain crashed in a merge"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [{ phase = "after", method = "PUT", path = "/_indices/", nth = 3, do = "crash" }]
+
+# The killed process held the lease: it expires.
+[[step]]
+name = "the crashed lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "writer maintain after the crash"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"

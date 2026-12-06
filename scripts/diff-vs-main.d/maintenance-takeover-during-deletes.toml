@@ -1,0 +1,48 @@
+# Astra's case on #882 (55deb555): while a `writer maintain` deletes the files
+# of older versions, another process takes the lease and publishes, and the
+# maintaining process's next renewal (every 20 s) finds the lease gone. Main
+# checks the lease before each delete and stops there; 55deb555 deleted the rest
+# of a local batch of 64, one file at a time after one check. Every deletion
+# stays main's.
+
+storage = ["local"]
+
+[origin]
+pr = 882
+base = "debab4fe"             # 55deb555's base 8d2f57d2 differs from it in lease tests only
+head = "55deb555"
+finds = [{ match = '^writer maintain( again)? \| (report|request DELETE)', why = "the branch deleted more files than main before it saw the lease lost, so the next run deletes fewer" }]
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [
+  { phase = "after", method = "DELETE", path = "/dataset\\.lance/|/publications/", nth = 2, do = ["replace", "run", "sleep"], seconds = 21, target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [
+    { name = "change another file", files = { "sources/2.txt" = "fixture document changed" }, run = ["writer", "sync", "allowed"], snapshot = false },
+    { name = "commit the change", host = "commit", run = ["writer", "commit"] },
+  ] },
+]
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
