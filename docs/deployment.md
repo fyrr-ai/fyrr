@@ -104,7 +104,9 @@ and a writer that runs on its own.
    the same file. Over HTTP it listens on plain HTTP: put a TLS-terminating
    proxy in front of it ([start the reader](http-users.md#3-start-the-writer-and-the-reader)). Check readiness
    with `fyrr reader check` or `/readyz`, which answers health probes under
-   any `Host` with the status code alone.
+   any `Host` with the status code alone. Before the namespace's first
+   content publication it answers `503 {"error":"publication_unavailable"}`
+   under any `Host`.
 
 ## Downloadable binaries
 
@@ -231,7 +233,10 @@ helm install fyrr deploy/helm/fyrr --values my-values.yaml
   `fyrr reader serve`. Readiness is `GET /readyz` on `reader.port`, which
   must be the port of `reader.http.listen` in the configuration (bind
   `0.0.0.0`); each probe, every 10 s, answers from the head the version check
-  holds and reads no storage. A reader whose scheduler fails exits, and the
+  holds and reads no storage. Before the namespace's first content
+  publication a reader answers every request, `/readyz` included, `503
+  publication_unavailable` and looks again every `version_check_interval`;
+  it does not exit. A reader whose scheduler fails exits, and the
   kubelet restarts it; there is no liveness probe. The
   `Service` forwards that port. On `SIGTERM` a reader drains its requests for
   up to 302 s, within a grace period of 305 s

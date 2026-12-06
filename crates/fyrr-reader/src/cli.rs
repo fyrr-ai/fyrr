@@ -61,7 +61,17 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
         return ExitCode::from(exit::FAILURE);
     };
     finish(runtime.block_on(async {
-        let mut reader = crate::search::PreparedReader::open(&loaded.config).await?;
+        let mut reader = match crate::search::PreparedReader::open(&loaded.config).await {
+            // Over HTTP a reader is not ready, and does not exit, until its
+            // namespace has a first content publication (#926).
+            Err(PublicationUnavailable)
+                if matches!(command, ReaderCommand::Serve)
+                    && loaded.config.reader.http.is_some() =>
+            {
+                return crate::http::serve_once_published(&loaded.config).await;
+            }
+            opened => opened?,
+        };
         match command {
             ReaderCommand::Check => {
                 println!("{}", reader.readiness());

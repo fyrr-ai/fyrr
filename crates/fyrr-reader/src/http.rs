@@ -1299,7 +1299,84 @@ async fn refresh(State(state): State<Arc<HttpState>>, request: Request) -> Respo
         Err(code) => error(StatusCode::SERVICE_UNAVAILABLE, code),
     }
 }
-pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
+/// The listener and the SIGTERM stream of a reader that waited for its
+/// namespace's first content publication ([`serve_once_published`]).
+pub(crate) type Waited = (tokio::net::TcpListener, tokio::signal::unix::Signal);
+
+/// `reader serve` over HTTP for a namespace that has no content publication
+/// yet (#926). Until it has one, the listener answers every request `503
+/// publication_unavailable`, `/readyz` included, and the namespace is opened
+/// again at each version check, or at once on SIGHUP; then the reader serves on
+/// the same listener. The metrics listener is bound only then. SIGTERM ends
+/// the wait, and any other failure to open ends the process, as at a start
+/// with a publication.
+pub(crate) async fn serve_once_published(config: &fyrr_core::config::Config) -> Result<()> {
+    let h = config.reader.http.as_ref().ok_or(ConfigurationInvalid)?;
+    let listener = tokio::net::TcpListener::bind(&h.listen)
+        .await
+        .map_err(|_| TransportUnavailable)?;
+    // One stream for the whole process: a SIGTERM while the reader starts
+    // stops it once it serves.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| TransportUnavailable)?;
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|_| TransportUnavailable)?;
+    crate::telemetry::emit(format_args!(
+        "telemetry namespace=waiting reason=publication_unavailable"
+    ));
+    let interval = config.reader.version_check_interval.as_duration();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let opened = {
+        let router = Router::new()
+            .fallback(|| async { error(StatusCode::SERVICE_UNAVAILABLE, PublicationUnavailable) });
+        let waiting = crate::listener::serve_from(
+            "reader",
+            |cx| listener.poll_accept(cx).map_ok(|(socket, _)| socket),
+            router,
+            crate::listener::Connections::Reader,
+            stop.clone(),
+        );
+        tokio::pin!(waiting);
+        // The listener ends only once `stop` is cancelled.
+        let mut ended = false;
+        let opened = loop {
+            // SIGHUP opens at once, as it forces a version check once serving.
+            let open = async {
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
+                    _ = hangup.recv() => {}
+                }
+                crate::search::PreparedReader::open(config).await
+            };
+            tokio::select! {
+                () = &mut waiting => {
+                    ended = true;
+                    break Err(TransportUnavailable);
+                }
+                _ = terminate.recv() => break Ok(None),
+                opened = open => match opened {
+                    Ok(reader) => break Ok(Some(reader)),
+                    Err(PublicationUnavailable) => {}
+                    Err(code) => break Err(code),
+                },
+            }
+        };
+        stop.cancel();
+        if !ended {
+            (&mut waiting).await;
+        }
+        opened
+    };
+    match opened? {
+        Some(reader) => serve(reader, Some((listener, terminate))).await,
+        None => Ok(()),
+    }
+}
+
+pub(crate) async fn serve(
+    reader: crate::search::PreparedReader,
+    waited: Option<Waited>,
+) -> Result<()> {
     let config = reader.config.clone();
     let h = config.reader.http.as_ref().ok_or(ConfigurationInvalid)?;
     let public: reqwest::Url = h.public_url.parse().map_err(|_| ConfigurationInvalid)?;
@@ -1309,9 +1386,15 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
         .is_some()
         .then(|| crate::auth::Authenticator::new(&config))
         .transpose()?;
-    let listener = tokio::net::TcpListener::bind(&h.listen)
-        .await
-        .map_err(|_| TransportUnavailable)?;
+    let (listener, terminate) = match waited {
+        Some((listener, terminate)) => (listener, Some(terminate)),
+        None => (
+            tokio::net::TcpListener::bind(&h.listen)
+                .await
+                .map_err(|_| TransportUnavailable)?,
+            None,
+        ),
+    };
     let metrics = match &h.metrics_listen {
         Some(address) => Some(
             crate::metrics::listen(address)
@@ -1437,7 +1520,7 @@ pub(crate) async fn serve(reader: crate::search::PreparedReader) -> Result<()> {
     let router = router
         .layer(middleware::from_fn_with_state(state.clone(), boundary))
         .with_state(state);
-    accept(listener, router, metrics, &scheduler).await
+    accept(listener, router, metrics, &scheduler, terminate).await
 }
 
 /// Serves `router` on `listener` until SIGTERM, or until the scheduler of the
@@ -1450,9 +1533,13 @@ pub(crate) async fn accept(
     router: Router,
     metrics: Option<tokio::task::JoinHandle<()>>,
     scheduler: &crate::serve::McpService,
+    terminate: Option<tokio::signal::unix::Signal>,
 ) -> Result<()> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|_| TransportUnavailable)?;
+    let mut terminate = match terminate {
+        Some(terminate) => terminate,
+        None => tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|_| TransportUnavailable)?,
+    };
     // SIGTERM, or the failure of the configured scheduler, stops the listener
     // and the metrics, and the connections in flight drain.
     let stop = tokio_util::sync::CancellationToken::new();
