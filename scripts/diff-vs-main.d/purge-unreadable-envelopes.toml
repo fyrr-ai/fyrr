@@ -3,6 +3,29 @@
 # purge of the source deletes both; main left the older one behind, and then
 # failed every commit and status of the namespace with publication_invalid.
 
+[[expect]]
+match = '^commit after the purge \| exit: 1 -> 0$'
+why = "the namespace commits once its source is purged; main failed it with publication_invalid"
+required = true
+
+[[expect]]
+match = '^status after the purge \| exit: 1 -> 0$'
+why = "and its status reads"
+required = true
+
+[[expect]]
+match = '^commit after the purge \| state\.objects: .*"envelopes/env:incremental/permissions/5/0\.json".* -> (?!.*env:incremental/).*$'
+why = "no envelope of the purged source is left; main left the older unreadable one"
+required = true
+
+[[expect]]
+match = '^purge incremental \| (report\[0\]: \{"cursors": 3, "deleted_staging_files": 0, "envelopes": 7, .*\} -> \{"cursors": 3, "deleted_staging_files": 0, "envelopes": 8, .*\}|request DELETE_STREAM ok namespaces/diff-fixture: 11 -> 12|requests by kind DELETE_STREAM namespaces: 11 -> 12)$'
+why = "the purge deletes the older unreadable envelope too: 8 envelopes, not 7"
+
+[[expect]]
+match = '^(commit|status) after the purge \| '
+why = "main fails both steps with publication_invalid; here they commit and report, with the requests that takes"
+
 [fixture]
 documents = 4
 
