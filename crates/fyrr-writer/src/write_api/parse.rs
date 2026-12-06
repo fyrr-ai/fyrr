@@ -431,7 +431,7 @@ fn vector_in(value: Value, dimensions: u32, config: &Config) -> Result<Vec<f32>,
 /// `vector`, when it has `dimensions` numbers that the namespace's element type stores.
 fn valid(vector: Vec<f32>, dimensions: u32, config: &Config) -> Result<Vec<f32>, ApiError> {
     fyrr_reader::embedding::validate(&vector, dimensions, config.namespace.settings.dense_element)
-        .map(|_| vector)
+        .map(|()| vector)
         .map_err(|_| ApiError(400, "vector_invalid"))
 }
 
@@ -786,7 +786,9 @@ mod tests {
         for row in ["null", "[1]", "\"row\"", "1"] {
             let raw: Box<RawValue> = serde_json::from_str(row).expect("raw");
             assert_eq!(
-                Row::keyed(raw, &config, "text").map(|(id, _)| id).map_err(code),
+                Row::keyed(raw, &config, "text")
+                    .map(|(id, _)| id)
+                    .map_err(code),
                 serde_json::from_str::<Map<String, Value>>(row)
                     .map(|_| String::new())
                     .map_err(|_| (400, "body_invalid")),
