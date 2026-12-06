@@ -1,6 +1,7 @@
-# A request the reader has taken and its deadline stops (#399 N126): the
-# reads of the head it makes take 2 s each, so its deadline of 700 ms passes
-# while it runs, and the read of the head by the cleanup after it is as slow.
+# A request the reader has taken and its deadline stops (#399 N126): with no
+# mirror, its first read of a data file takes 2 s, so its deadline of 700 ms
+# passes while it runs, and the read of the head by the cleanup after it, the
+# second of the step, takes 2 s too.
 # Main answers once the cleanup gives up, 1 s after the deadline (here past
 # the 1.3 s the client waits); the branch answers at the deadline. The next
 # request answers as on main. Required: main against main fails.
@@ -15,6 +16,7 @@ match = '^stopped by its deadline \| (answer: "timed out" -> -|answer\.error: - 
 why = "the same answer: main's is still to come when the client stops waiting"
 
 [fixture]
+mirror_max_bytes = 0
 documents = 8
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
 append = """
@@ -63,7 +65,7 @@ snapshot = false
 name = "stopped by its deadline"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 700 }, timeout = 1.3 }
 events = [
-  { method = "GET", path = 'head\.json$', nth = 1, do = "sleep", seconds = 2 },
+  { method = "GET", path = 'dataset\.lance/data/', nth = 1, do = "sleep", seconds = 2 },
   { method = "GET", path = 'head\.json$', nth = 2, do = "sleep", seconds = 2 },
 ]
 requests = false

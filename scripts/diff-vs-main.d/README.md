@@ -96,6 +96,7 @@ publish = true                # commit the local files first
 sources = false               # no sources and no setup steps: a write API namespace
 incremental = "row_error = 100\n"      # more keys of the `incremental` source
 reader = "concurrency = 1\n"   # more keys of `[reader]`
+mirror_max_bytes = 0          # the reader's mirror (default 16 MiB); 0 reads every file from storage
 config = { all = "# fyrr-test-envelope-bytes = 16\n", commit = "" }  # prepended per host
 append = "\n[reader.http]\nlisten = '127.0.0.1:{port2}'\n"          # appended to every host;
                               # {port} = {port1}, {port2}, {port3}: free local ports
