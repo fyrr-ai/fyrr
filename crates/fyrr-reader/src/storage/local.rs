@@ -1076,9 +1076,10 @@ impl LocalStore {
         Ok(objects)
     }
 
-    /// Syncs the directory of `location` when the object is not in it: a delete
-    /// that unlinked it may have stopped before that sync. An object that is
-    /// there is left as it is, and a missing directory needs nothing.
+    /// Syncs the directory of `location`, and the one that holds it, when the
+    /// object is not in it: a delete that unlinked it may have stopped before
+    /// that sync. An object that is there is left as it is, and a missing
+    /// directory needs nothing.
     pub(super) async fn sync_absent(&self, location: Path) -> Result<()> {
         self.blocking(move |store| {
             let place = match store.place(&location, false) {
@@ -1090,6 +1091,9 @@ impl LocalStore {
             let parent = place.parent();
             if parent.entry(&place.name).map_err(io)?.is_none() {
                 parent.sync().map_err(io)?;
+                if let Some(above) = place.chain.len().checked_sub(2) {
+                    place.chain[above].sync().map_err(io)?;
+                }
             }
             Ok(())
         })

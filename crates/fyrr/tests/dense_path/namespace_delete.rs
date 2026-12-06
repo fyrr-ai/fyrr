@@ -747,18 +747,17 @@ async fn delete_run_again_after_the_fence_was_removed_syncs_the_directory_on_loc
         .unwrap();
     assert!(again.status.success(), "{}", report(&again));
     assert!(String::from_utf8_lossy(&again.stdout).contains("\"deleted\":true"));
-    let synced = std::fs::read_to_string(&log)
+    let synced: Vec<PathBuf> = std::fs::read_to_string(&log)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .any(|event| {
-            event["event"] == "sync"
-                && event["directory"] == true
-                && PathBuf::from(event["path"].as_str().unwrap())
-                    .ends_with(format!("namespaces/{name}"))
-        });
-    assert!(
-        synced,
-        "the namespace's directory was not synced before the answer"
-    );
+        .filter(|event| event["event"] == "sync" && event["directory"] == true)
+        .map(|event| PathBuf::from(event["path"].as_str().unwrap()))
+        .collect();
+    for directory in [format!("namespaces/{name}"), "namespaces".to_owned()] {
+        assert!(
+            synced.iter().any(|path| path.ends_with(&directory)),
+            "{directory} was not synced before the answer: {synced:?}"
+        );
+    }
 }

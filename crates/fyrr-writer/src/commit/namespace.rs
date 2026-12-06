@@ -446,12 +446,7 @@ pub async fn delete(
     // Without a head, a fence marks a deletion that is still under way, and
     // objects without one are the debris of an interrupted creation.
     if !published && !fenced && store.list(Some(&root)).try_next().await?.is_none() {
-        // A deletion that stopped right after it removed the fence may have left
-        // that removal unsynced: it is made durable before the namespace is
-        // answered deleted.
-        fyrr_reader::storage::sync_removed(config, DELETE_FENCE)
-            .await
-            .map_err(|_| WriterError::StorageUnavailable)?;
+        fence_removed(config).await?;
         return Ok(serde_json::json!({"deleted":true}));
     }
     if export.is_none() && confirm.is_none() {
@@ -636,7 +631,7 @@ async fn purge(
     verified: Option<&BTreeSet<Path>>,
 ) -> Result<()> {
     let Some((_, held, written)) = deletion_fence(config, store, root).await? else {
-        return Ok(());
+        return fence_removed(config).await;
     };
     let ttl = fyrr_reader::storage::lease_ttl();
     if let Ok(wait) = (written + ttl - fyrr_core::clock::now()).to_std() {
@@ -647,7 +642,7 @@ async fn purge(
     let mut last = Vec::new();
     loop {
         if !fence_held(config, store, root, &held).await? {
-            return Ok(());
+            return fence_removed(config).await;
         }
         let objects: Vec<_> = store.list(Some(root)).try_collect().await?;
         let rest: Vec<_> = objects
@@ -672,7 +667,7 @@ async fn purge(
         }
         for batch in rest.chunks(crate::io::CONCURRENCY) {
             if !fence_held(config, store, root, &held).await? {
-                return Ok(());
+                return fence_removed(config).await;
             }
             crate::io::bounded(batch, |path| async move { remove(store, path).await }).await?;
         }
@@ -688,6 +683,15 @@ async fn purge(
         }
         Err(_) => Err(WriterError::StorageUnavailable),
     }
+}
+
+/// A deletion that finds the fence gone, which a run that stopped right after
+/// it removed the fence leaves, makes that removal durable before it answers:
+/// it may not have reached the namespace's directory on disk.
+async fn fence_removed(config: &Config) -> Result<()> {
+    fyrr_reader::storage::sync_removed(config, DELETE_FENCE)
+        .await
+        .map_err(|_| WriterError::StorageUnavailable)
 }
 
 pub(crate) async fn remove(store: &dyn ObjectStore, path: &Path) -> Result<()> {
