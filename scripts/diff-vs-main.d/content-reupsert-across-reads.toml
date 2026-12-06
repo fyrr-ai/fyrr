@@ -1,0 +1,56 @@
+# #915, the other side of the owner's decision (2026-12-06: last emitted wins
+# within one read; redelivery across reads unchanged): a read stages `a` gone and
+# is killed before it ends; the next read delivers `a` at the published revision.
+# What a read staged is known to the next one only through the pending envelopes,
+# as on main: every request, the commit and the served rows equal main's.
+
+storage = ["local"]
+
+[fixture]
+documents = 8
+# The killed read's source lease lapses before the next read.
+config = { worker = "# fyrr-test-lease-ttl = 5s\n" }
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "read gone, killed after the delete is staged"
+input = { epoch = 2, content = [
+  [{ id = "a", delete = true }],
+  [{ id = "b", revision = "r1", texts = ["fixture document 1"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+events = [{ phase = "after", method = "PUT", path = "envelopes/env:incremental/content/", nth = 1, do = "crash" }]
+
+[[step]]
+name = "read a again"
+sleep = 6
+input = { epoch = 3, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit both reads"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "permissions read again"
+input = { epoch = 4, permissions = [[{ id = "a", revision = "p2", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the permissions"
+host = "commit"
+run = ["writer", "commit"]

@@ -254,7 +254,11 @@ impl Preparation<'_> {
                     .block_on(WriterEmbedding::open(self.config, &self.source.id))?,
             );
             self.rt.block_on(cache.start())?;
-            Some((cache, self.row_budget(dataset, &view.pending)?))
+            Some((
+                cache,
+                self.row_budget(dataset, &view.pending)?,
+                content::Staged::default(),
+            ))
         } else {
             None
         };
@@ -311,7 +315,7 @@ impl Preparation<'_> {
                 policy,
                 errors,
                 |mut batch, stats| {
-                    if let Some((cache, budget)) = &mut content {
+                    if let Some((cache, budget, staged)) = &mut content {
                         // The checker made the changes of the rows; the batch goes on
                         // without them, as its header was.
                         let BatchBody::DocumentChanges { changes } = &mut batch.body else {
@@ -329,6 +333,7 @@ impl Preparation<'_> {
                             cache,
                             permission_stream,
                             budget,
+                            staged,
                         )
                     } else if self.kind == SyncKind::Members {
                         // The whole snapshot is held until the read completes: an

@@ -1,6 +1,12 @@
 //! Content preparation, pending row overlays and per-batch staging.
 use super::*;
 
+/// What the earlier batches of this read staged, by root: the revision a staged write
+/// leaves, none after a delete or a write without one. The pending summary is read
+/// before the provider starts and does not hold them (#915).
+#[derive(Default)]
+pub(super) struct Staged(BTreeMap<String, Option<String>>);
+
 pub(super) struct RowBudget {
     limited: bool,
     source_rows: u64,
@@ -64,6 +70,7 @@ impl Preparation<'_> {
         cache: &mut WriterEmbedding,
         permission_stream: bool,
         budget: &mut RowBudget,
+        staged: &mut Staged,
     ) -> Result<()> {
         let config = self.config;
         let source = self.source;
@@ -95,6 +102,12 @@ impl Preparation<'_> {
                 change.attributes.clear();
             }
         }
+        // What an upsert follows: what an earlier batch of this read staged, else what
+        // is pending or published. A delete expects what it did on main.
+        let effective = |root: &str| match staged.0.get(root) {
+            Some(revision) => revision.as_ref(),
+            None => known.get(root).map(|(revision, _)| revision),
+        };
         let mut prepared_changes = Vec::new();
         changes.retain(|change| {
             let unchanged = change.op == fyrr_core::connector::ChangeOp::Upsert
@@ -102,12 +115,10 @@ impl Preparation<'_> {
                     published
                         .get(&change.root_id)
                         .is_some_and(|(old, _)| old == revision)
-                        // A pending replacement or delete can change the
-                        // published revision before this intent applies.
+                        // A pending or staged replacement or delete can change
+                        // the published revision before this intent applies.
                         // Restoring it requires rows, not just presence.
-                        && known
-                            .get(&change.root_id)
-                            .is_some_and(|(effective, _)| effective == revision)
+                        && effective(&change.root_id) == Some(revision)
                 });
             if unchanged {
                 prepared_changes.push(crate::prepare::ContentChange::Present(EnvelopeDocument {
@@ -139,7 +150,10 @@ impl Preparation<'_> {
         }
         for change in &mut changes {
             if change.expected_prior_revision.is_none() {
-                change.expected_prior_revision = known.get(&change.root_id).map(|(r, _)| r.clone());
+                change.expected_prior_revision = match change.op {
+                    fyrr_core::connector::ChangeOp::Upsert => effective(&change.root_id).cloned(),
+                    _ => known.get(&change.root_id).map(|(r, _)| r.clone()),
+                };
             }
             if budget.limited && crate::prepare::quarantine_reason(config, source, change).is_none()
             {
@@ -163,6 +177,16 @@ impl Preparation<'_> {
                 }
                 budget.known_counts.insert(change.root_id.clone(), rows);
                 budget.source_rows = projected;
+            }
+        }
+        // What this batch stages, a quarantined change aside, which writes nothing.
+        for change in &changes {
+            if crate::prepare::quarantine_reason(config, source, change).is_none() {
+                let left = match change.op {
+                    fyrr_core::connector::ChangeOp::Upsert => change.source_revision.clone(),
+                    _ => None,
+                };
+                staged.0.insert(change.root_id.clone(), left);
             }
         }
         prepared_changes.extend(

@@ -1,6 +1,7 @@
 //! A delivery of a document "as it is served" is prepared without rows. One that
 //! no longer holds when it is applied is refused, and stops no commit. Nor does
-//! one revision that is delivered with several row counts.
+//! one revision that is delivered with several row counts. Within one read, a
+//! delivery follows what the read staged before it: the last one wins (#915).
 use super::*;
 
 /// What happens to the document of a case before the commit, in order.
@@ -301,27 +302,30 @@ fn cases() -> Vec<Case> {
         ])]
     };
     vec![
-        // The same read deletes it. A replayed delete without an order is applied
-        // again, and the delivery's order is not above the one applied before it.
+        // The same read deletes it and delivers it again (#915, owner 2026-12-06: what
+        // the source sent last in one read wins): it is published, with no readers until a
+        // permissions read names them. The maintenance of a later case purges its text, so
+        // the last change read again, as it is served, leaves it purged, and so does a
+        // replay whose order is not above the one applied.
         (
             Some(5),
             deleted(Some(5), None, Some(6)),
-            None,
-            true,
             r1,
+            false,
+            None,
             None,
         ),
         (
             Some(5),
             deleted(Some(5), Some(6), Some(7)),
+            r1,
+            false,
             None,
-            true,
-            r1,
-            r1,
+            None,
         ),
-        (None, deleted(None, Some(5), Some(6)), None, true, r1, r1),
-        (None, deleted(None, None, None), None, true, r1, r1),
-        (Some(5), deleted(Some(5), None, None), None, true, r1, r1),
+        (None, deleted(None, Some(5), Some(6)), r1, false, None, None),
+        (None, deleted(None, None, None), r1, false, None, r1),
+        (Some(5), deleted(Some(5), None, None), r1, false, None, r1),
         // An order that is not above the applied one is skipped, whatever it claims.
         (
             Some(5),
@@ -331,18 +335,19 @@ fn cases() -> Vec<Case> {
             None,
             None,
         ),
-        // The same read replaces it, and a replay without an order does again.
+        // The same read replaces it and delivers it again: the last delivery wins (#915),
+        // and a replay without an order replaces it again.
         (
             Some(5),
             replaced(Some(5), Some(6), Some(7)),
-            r2,
-            true,
+            r1,
+            false,
             r1,
             r1,
         ),
-        (None, replaced(None, Some(6), Some(7)), r2, true, r1, r1),
-        (Some(5), replaced(Some(5), None, Some(7)), r2, true, r1, r2),
-        (None, replaced(None, None, None), r2, true, r1, r1),
+        (None, replaced(None, Some(6), Some(7)), r1, false, r1, r1),
+        (Some(5), replaced(Some(5), None, Some(7)), r1, false, r1, r2),
+        (None, replaced(None, None, None), r1, false, r1, r1),
         (
             Some(5),
             replaced(Some(5), Some(6), Some(6)),
@@ -351,20 +356,22 @@ fn cases() -> Vec<Case> {
             r2,
             r2,
         ),
-        // A commit while the source is read publishes the delete or the other revision.
+        // A commit while the source is read publishes the delete or the other revision;
+        // the read's last delivery, committed after, wins (#915). Delivered again after a
+        // delete, it has no readers, and a later case's maintenance purges its text.
         (
             Some(5),
             vec![During(vec![gone(6), at("r1", 7)], Box::new(Commit))],
+            r1,
+            false,
             None,
-            true,
-            r1,
-            r1,
+            None,
         ),
         (
             Some(5),
             vec![During(vec![at("r2", 6), at("r1", 7)], Box::new(Commit))],
-            r2,
-            true,
+            r1,
+            false,
             r1,
             r1,
         ),
@@ -420,11 +427,12 @@ fn cases() -> Vec<Case> {
             r1,
             r1,
         ),
-        // The change before it is refused, the one before that is not.
+        // The change before it is refused, the one before that is not: the last delivery
+        // follows the one staged before it and wins (#915).
         (
             Some(5),
             vec![Read(vec![at("r2", 6), refused("r3"), at("r1", 7)])],
-            r2,
+            r1,
             true,
             r1,
             r1,
@@ -457,7 +465,8 @@ fn cases() -> Vec<Case> {
             r1,
             r1,
         ),
-        // So does a delivery that is refused.
+        // So does a delivery that follows another of its read, which is no longer refused
+        // (#915).
         (
             Some(5),
             vec![
@@ -466,11 +475,12 @@ fn cases() -> Vec<Case> {
                 Read(vec![at("r1", 9)]),
             ],
             r1,
-            true,
+            false,
             r1,
             r1,
         ),
-        // A copy holds what was published, not what waits, and reads from the start.
+        // A copy holds what was published, not what waits, and reads from the start; the
+        // read's last delivery wins (#915).
         (
             Some(5),
             vec![
@@ -478,8 +488,8 @@ fn cases() -> Vec<Case> {
                 Copy,
                 Read(vec![at("r1", 5), at("r2", 6), at("r1", 7)]),
             ],
-            r2,
-            true,
+            r1,
+            false,
             r1,
             r1,
         ),

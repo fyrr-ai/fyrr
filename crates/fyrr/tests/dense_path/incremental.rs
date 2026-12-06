@@ -3947,6 +3947,31 @@ async fn replace_a(
     manifest.publication_id
 }
 
+/// #915: one content read finds `a` as published, then gone, then again at the
+/// published revision, each in its own batch. The read is committed as the source
+/// emitted it last: `a` stays with its rows. Before, the last batch was judged against
+/// the revisions pending before the read began, staged as presence only, and the
+/// delete before it removed `a`.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_document_read_again_after_its_delete_in_one_read_stays_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    assert_eq!(revisions(&rows(&worker).await, "a"), ["r1"]);
+    input(
+        &root,
+        json!({"epoch":2,"content":[
+            [doc("a","r1","fixture document 0")],
+            [{"id":"a","delete":true}],
+            [doc("a","r1","fixture document 0")],
+        ]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(revisions(&rows(&worker).await, "a"), ["r1"]);
+    assert_eq!(revisions(&rows(&worker).await, "b"), ["r1"]);
+}
+
 /// The revision of each row of `root`.
 fn revisions(batch: &arrow_array::RecordBatch, root: &str) -> Vec<String> {
     let revisions = batch
