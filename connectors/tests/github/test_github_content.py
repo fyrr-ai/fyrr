@@ -195,8 +195,12 @@ def test_changed_files_request_count(github, index):
         f"repository={verification} total={len(github.requests)}"
     )
     assert blobs == commits == 10
-    assert verification == 5
-    assert len(github.requests) == 33
+    # The installation listing describes the repository; later reads verify it.
+    assert verification == 4
+    assert len(github.requests) == 32
+    # One commit, the latest, per changed file.
+    pages = [params for _, path, params in github.requests if path.endswith("/commits")]
+    assert {page["per_page"] for page in pages} == {"1"}
 
 
 def test_title_opens_the_first_section_so_it_is_searchable(github, index):

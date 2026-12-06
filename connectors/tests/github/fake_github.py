@@ -49,6 +49,8 @@ class FakeGitHub:
         #: converted to a pull request keeps its own.
         self.issue_ids: dict[tuple[int, int], int] = {}
         self.requests: list[tuple[str, str, dict]] = []
+        #: Commits each file's history holds.
+        self.file_history = 100
         self.sleeps: list[float] = []
         self._tick = 0
         self._hooks: list[tuple[Callable, Callable]] = []
@@ -397,19 +399,18 @@ class FakeGitHub:
             commit = self.heads.get((repo_id, tail[1]), tail[1])
             return (200, {"sha": commit}, {}) if commit in self.commits else (404, {}, {})
         if route == "commits":
-            return (
-                200,
-                [
-                    {
-                        "sha": params["sha"],
-                        "commit": {
-                            "author": {"name": "Synthetic Author"},
-                            "committer": {"date": "2026-01-01T00:00:00Z"},
-                        },
-                    }
-                ],
-                {},
-            )
+            # The file's history, newest first, one page of `per_page` (GitHub's default 30).
+            history = [
+                {
+                    "sha": params["sha"] if age == 0 else f"{age:040x}",
+                    "commit": {
+                        "author": {"name": "Synthetic Author"},
+                        "committer": {"date": "2026-01-01T00:00:00Z"},
+                    },
+                }
+                for age in range(self.file_history)
+            ]
+            return 200, history[: int(params.get("per_page", 30))], {}
         if tail[:2] == ["git", "commits"]:
             return 200, {"tree": {"sha": tail[2]}}, {}
         if tail[:2] == ["git", "trees"]:

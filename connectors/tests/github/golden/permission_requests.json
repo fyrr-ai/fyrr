@@ -27,11 +27,6 @@
   ],
   [
    "GET",
-   "/repositories/1",
-   {}
-  ],
-  [
-   "GET",
    "/repos/synthetic/repo-1/issues",
    {
     "state": "all",
@@ -170,11 +165,6 @@
     "per_page": "100",
     "page": "1"
    }
-  ],
-  [
-   "GET",
-   "/repositories/1",
-   {}
   ],
   [
    "GET",
