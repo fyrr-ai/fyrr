@@ -1029,11 +1029,16 @@ impl LocalStore {
 
     /// The listed objects with the metadata reads report. An object deleted
     /// since the directory walk is no longer part of the listing, as on S3.
-    fn current(&self, listed: Vec<ObjectMeta>) -> Result<Vec<ObjectMeta>> {
+    fn current(
+        &self,
+        listed: Vec<ObjectMeta>,
+        abandoned: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<ObjectMeta>> {
         let mut objects = Vec::with_capacity(listed.len());
         // Listings arrive grouped by directory: walk each directory once.
         let mut walked: Option<(Vec<String>, Vec<Directory>)> = None;
         for object in listed {
+            stop_if(abandoned)?;
             if self.is_internal(&object.location) {
                 continue;
             }
@@ -1224,6 +1229,26 @@ impl LocalStore {
         Ok(())
     }
 
+    /// `operation` off the runtime, as [`Self::blocking`], with a flag set once its
+    /// caller stops waiting for it: a listing checks the flag between entries,
+    /// so that one whose request went away, queued or running, stops instead of
+    /// holding a blocking thread that another request waits for.
+    async fn listing<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(Self, &std::sync::atomic::AtomicBool) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        struct Waiting(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _waiting = Waiting(abandoned.clone());
+        self.blocking(move |store| operation(store, &abandoned))
+            .await
+    }
+
     async fn blocking<T: Send + 'static>(
         &self,
         operation: impl FnOnce(Self) -> Result<T> + Send + 'static,
@@ -1258,6 +1283,17 @@ fn sync_children(directory: &Directory, skip: &str) -> std::io::Result<()> {
             }
             Err(error) => return Err(error.into()),
         }
+    }
+    Ok(())
+}
+
+/// Stops a listing whose caller no longer waits for it; nobody reads the error.
+fn stop_if(abandoned: &std::sync::atomic::AtomicBool) -> Result<()> {
+    if abandoned.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Error::Generic {
+            store: STORE,
+            source: "the listing's caller went away".into(),
+        });
     }
     Ok(())
 }
@@ -1447,8 +1483,8 @@ impl ObjectStore for LocalStore {
             // The checks open each directory and look at each file: off the runtime,
             // as every other filesystem call of this store.
             let objects = store
-                .blocking(move |store| {
-                    let mut objects = store.current(listed)?;
+                .listing(move |store, abandoned| {
+                    let mut objects = store.current(listed, abandoned)?;
                     objects.sort_by(|a, b| a.location.cmp(&b.location));
                     Ok(objects)
                 })
@@ -1463,14 +1499,15 @@ impl ObjectStore for LocalStore {
         let prefix = prefix.unwrap_or(&self.root);
         let mut result = self.inner.list_with_delimiter(Some(prefix)).await?;
         // The checks open each directory: off the runtime, as in `list`.
-        self.blocking(move |store| {
-            result.objects = store.current(result.objects)?;
+        self.listing(move |store, abandoned| {
+            result.objects = store.current(result.objects, abandoned)?;
             // Neither the staging directory nor a file of an older release is an object prefix.
             result
                 .common_prefixes
                 .retain(|prefix| !store.is_internal(prefix));
             let mut kept = Vec::with_capacity(result.common_prefixes.len());
             for prefix in std::mem::take(&mut result.common_prefixes) {
+                stop_if(abandoned)?;
                 #[cfg(test)]
                 tests::directory_hook(&store.inner.path_to_filesystem(&prefix)?);
                 let names = store.names(&prefix)?;
