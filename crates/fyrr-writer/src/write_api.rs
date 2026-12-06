@@ -195,8 +195,7 @@ impl ApiError {
             Json(json!({ "error": self.1 })),
         )
             .into_response();
-        // A retry of the latter meets the same writer.
-        if self.0 == 503 && self.1 != "newer_release_required" {
+        if self.retryable() {
             reply
                 .headers_mut()
                 .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
@@ -208,6 +207,12 @@ impl ApiError {
             );
         }
         reply
+    }
+
+    /// Whether a later try may pass: what `Retry-After` asks for. A retry of
+    /// `newer_release_required` meets the same writer.
+    pub(crate) fn retryable(self) -> bool {
+        self.0 == 503 && self.1 != "newer_release_required"
     }
 }
 impl From<WriterError> for ApiError {
@@ -224,6 +229,7 @@ impl From<WriterError> for ApiError {
                 Self(409, "conditional_delete_unsupported")
             }
             WriterError::NamespaceNotPublished => Self(409, "namespace_not_published"),
+            WriterError::ApiNamespaceHasSources => Self(409, "namespace_not_writable"),
             WriterError::CommitterBusy => Self(503, "busy"),
             WriterError::SettingsInvalid => Self(400, "settings_invalid"),
             WriterError::DocumentInvalid => Self(400, "document_invalid"),

@@ -382,7 +382,8 @@ async fn verify_content(
         .await;
     }
     if let Err(reason) = verification {
-        if !bulk {
+        // Storage that failed a read judges no envelope: the commit is tried again.
+        if !bulk || reason == WriterError::StorageUnavailable {
             return Err(reason);
         }
         // A failed genesis bulk is still invisible. Reject and rewind its source
@@ -1303,6 +1304,59 @@ mod tests {
             .await;
             assert_eq!(stats["indices"][0]["num_partitions"], partitions, "{stats}");
         }
+    }
+
+    /// A first publication of connectors whose check cannot read the table rejects
+    /// none of its envelopes: the commit fails, and the next one passes.
+    #[tokio::test]
+    async fn a_read_that_fails_in_the_check_of_a_first_publication_rejects_nothing() {
+        let (config, root) = crate::lease::tests::local_config("verify-read");
+        let head = crate::lease::tests::put_head(&config).await;
+        assert!(head.content.is_none() && config.namespace.settings.write_api.is_none());
+        // The table holds a row of another document than the one deleted.
+        let row = crate::apply::marker_row(
+            config.embedding.dimensions,
+            config.namespace.settings.dense_element,
+            "docs",
+            "other",
+            &crate::apply::DocumentState::default(),
+        )
+        .unwrap();
+        let table = root.join("verify-read.lance");
+        let schema = row.schema();
+        let rows = RecordBatchIterator::new([Ok(row)], schema);
+        let dataset = Dataset::write(rows, table.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let mut envelope = crate::commit::direct::tests::envelope(&config);
+        envelope.source_id = "docs".into();
+        let envelopes = [envelope];
+        let written = crate::apply::Written::default();
+        let verify = async |rejected: &mut Vec<String>| {
+            let verified =
+                verify_content(&config, &dataset, &head, &envelopes, rejected, 1, &written).await;
+            verified.map(|verified| verified.is_some())
+        };
+        let data = std::fs::read_dir(table.join("data"))
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .collect::<Vec<_>>();
+        let hidden = |file: &std::path::PathBuf| file.with_extension("hidden");
+        for file in &data {
+            std::fs::rename(file, hidden(file)).unwrap();
+        }
+        let mut rejected = Vec::new();
+        assert_eq!(
+            verify(&mut rejected).await,
+            Err(WriterError::StorageUnavailable)
+        );
+        assert!(rejected.is_empty(), "{rejected:?}");
+        for file in &data {
+            std::fs::rename(hidden(file), file).unwrap();
+        }
+        assert_eq!(verify(&mut rejected).await, Ok(true));
+        assert!(rejected.is_empty() && !root.join("verify-read/rejections").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

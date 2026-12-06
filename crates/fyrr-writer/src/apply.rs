@@ -863,15 +863,16 @@ pub async fn verify_publication(
             let mut scan = dataset.scan();
             scan.filter(&keys_filter(source_id, page))
                 .map_err(|_| WriterError::ChangedRowsInvalid)?;
+            // A read that fails says nothing of the rows: storage did not give them.
             let mut stream = in_steps(&mut scan)
                 .try_into_stream()
                 .await
-                .map_err(|_| WriterError::ChangedRowsInvalid)?;
+                .map_err(|_| WriterError::StorageUnavailable)?;
             let mut found = BTreeMap::<String, Found>::new();
             while let Some(batch) = stream
                 .try_next()
                 .await
-                .map_err(|_| WriterError::ChangedRowsInvalid)?
+                .map_err(|_| WriterError::StorageUnavailable)?
             {
                 for row in 0..batch.num_rows() {
                     let root = strings(&batch, "root_id")?.value(row);
