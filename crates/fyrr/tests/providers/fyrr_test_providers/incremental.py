@@ -112,9 +112,12 @@ class Incremental(Connector):
                                         if "section_readers" in doc
                                         else None
                                     ),
+                                    # `false` (TOML has no null): the
+                                    # section has no readers of its own.
                                     readers=(
                                         doc["section_readers"][section]
                                         if "section_readers" in doc
+                                        and doc["section_readers"][section] is not False
                                         else None
                                     ),
                                     vector=doc["vectors"][section] if "vectors" in doc else None,

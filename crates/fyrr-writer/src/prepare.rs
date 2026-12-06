@@ -301,21 +301,16 @@ fn weigh(
         ContentChange::Write(change, condition) => {
             let (work, estimate, column) = weigh_change(config, source, change)?;
             let condition = match condition {
-                Some(condition) => serde_json::to_vec(condition)
-                    .map_err(|_| WriterError::DocumentInvalid)?
-                    .len() as u64,
+                Some(condition) => json_bytes(condition)?,
                 None => 0,
             };
             Ok((work, estimate + condition, column))
         }
         // The documents it matches are not known yet: only the committer's
         // check of the records it really writes can refuse them.
-        ContentChange::Where(writes) => {
-            let encoded = serde_json::to_vec(writes).map_err(|_| WriterError::DocumentInvalid)?;
-            Ok((1, encoded.len() as u64, 0))
-        }
+        ContentChange::Where(writes) => Ok((1, json_bytes(writes)?, 0)),
         ContentChange::Present(document) => {
-            let encoded = serde_json::to_vec(document).map_err(|_| WriterError::DocumentInvalid)?;
+            let encoded = json_bytes(document)?;
             // The records a patch writes are weighed once for all patches of
             // an envelope, in `check_atomic`.
             let row = if document.intent == DocumentIntent::Patch {
@@ -323,7 +318,7 @@ fn weigh(
             } else {
                 record_estimate(config)
             };
-            Ok((1, encoded.len() as u64 + row, 0))
+            Ok((1, encoded + row, 0))
         }
     }
 }
@@ -333,16 +328,14 @@ fn weigh_change(
     source: &fyrr_core::config::SourceConfig,
     change: &DocumentChange,
 ) -> Result<(u64, u64, u64)> {
-    let encoded = serde_json::to_vec(change).map_err(|_| WriterError::DocumentInvalid)?;
+    let encoded = json_bytes(change)?;
     // Every record of the document holds its connector map.
     let map = match change
         .metadata
         .as_ref()
         .and_then(|m| m.connector_map.as_ref())
     {
-        Some(map) => serde_json::to_vec(map)
-            .map_err(|_| WriterError::DocumentInvalid)?
-            .len() as u64,
+        Some(map) => json_bytes(map)?,
         None => 0,
     };
     let (mut work, mut column) = (1, 0u64);
@@ -350,21 +343,20 @@ fn weigh_change(
         work = 0;
         // Every record holds the metadata of the document with its rights: the token of
         // each reader and container, and the ID of each container.
-        let json = |value: &[String]| serde_json::to_vec(value).map(|json| json.len() as u64);
         let distinct =
             |ids: &[String]| ids.iter().collect::<std::collections::BTreeSet<_>>().len() as u64;
         let tokens = distinct(&change.readers) + distinct(&change.containers);
         let metadata = RECORD_METADATA_BYTES
-            + serde_json::to_vec(&change.metadata).map_or(0, |json| json.len() as u64)
+            + json_bytes(&change.metadata).unwrap_or(0)
             + [&change.source_revision, &change.permission_revision]
                 .into_iter()
                 .flatten()
                 .map(|revision| 2 * revision.len() as u64)
                 .sum::<u64>()
             + TOKEN_BYTES * tokens
-            + json(&change.containers).map_err(|_| WriterError::DocumentInvalid)?;
+            + json_bytes(&change.containers)?;
         let fixed = source.permissions == PermissionsMode::Fixed;
-        let attributes = json(&change.attributes).map_err(|_| WriterError::DocumentInvalid)?;
+        let attributes = json_bytes(&change.attributes)?;
         for section in &change.sections {
             let records = crate::chunk::chunks(&section.text).len() as u64;
             // The readers of a row: the source's where they are fixed, and the
@@ -387,9 +379,17 @@ fn weigh_change(
     }
     Ok((
         work,
-        encoded.len() as u64 + work.saturating_mul(record_estimate(config).saturating_add(map)),
+        encoded + work.saturating_mul(record_estimate(config).saturating_add(map)),
         column,
     ))
+}
+
+/// The bytes of `value` as compact JSON, counted as they are written: a
+/// document is weighed with no copy of its text and vectors.
+fn json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Result<u64> {
+    fyrr_core::limits::try_json_len(value)
+        .map(|len| len as u64)
+        .map_err(|_| WriterError::DocumentInvalid)
 }
 
 /// A hashed reader as JSON, and the metadata of a record but for what its document

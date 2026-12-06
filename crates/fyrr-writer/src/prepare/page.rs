@@ -98,15 +98,23 @@ pub(super) async fn stage(
             return Err(WriterError::LocalFilesReadersInvalid);
         }
     }
-    let embedding_texts = changes
+    // Each change is judged once, as it is written: the texts it sends to embed
+    // and the rows it writes follow the same verdict.
+    let verdicts: Vec<_> = changes
         .iter()
-        .filter_map(|change| match change {
-            ContentChange::Write(change, _) => Some(change),
+        .map(|change| match change {
+            ContentChange::Write(change, _) => quarantine_reason(config, source, change),
             ContentChange::Present(_) | ContentChange::Where(_) => None,
         })
-        .filter(|change| {
-            change.op == ChangeOp::Upsert && quarantine_reason(config, source, change).is_none()
+        .collect();
+    let embedding_texts = changes
+        .iter()
+        .zip(&verdicts)
+        .filter_map(|(change, verdict)| match change {
+            ContentChange::Write(change, _) if verdict.is_none() => Some(change),
+            ContentChange::Write(..) | ContentChange::Present(_) | ContentChange::Where(_) => None,
         })
+        .filter(|change| change.op == ChangeOp::Upsert)
         .flat_map(|change| change.sections.iter())
         .filter(|section| section.vector.is_none())
         .flat_map(|section| crate::chunk::chunks(&section.text))
@@ -136,8 +144,8 @@ pub(super) async fn stage(
         staged,
     };
     let mut rows = PageRows::default();
-    for change in changes {
-        rows.append(&page, change, &mut embedded)?;
+    for (change, verdict) in changes.into_iter().zip(verdicts) {
+        rows.append(&page, change, verdict, &mut embedded)?;
     }
     let fragments = rows.columns.fragments(&page).await?;
     Ok(ContentPayload {
@@ -258,6 +266,12 @@ struct DocumentRows<'a> {
     map: Option<Vec<u8>>,
     section_ids: Vec<String>,
     silent: bool,
+    /// The stored metadata of every row of the document, but for what is the
+    /// row's own: its record revision, text size and own readers. None of a
+    /// change without sections, which has no rows.
+    base: Option<serde_json::Value>,
+    /// The reader tokens of the sections that state no readers of their own.
+    tokens: Option<Vec<String>>,
 }
 
 impl PageRows {
@@ -265,9 +279,9 @@ impl PageRows {
         &mut self,
         page: &Page<'_>,
         change: ContentChange,
+        verdict: Option<&'static str>,
         embedded: &mut impl Iterator<Item = Vec<f32>>,
     ) -> Result<()> {
-        let config = page.config;
         let (change, condition) = match change {
             ContentChange::Write(change, condition) => (*change, condition),
             ContentChange::Present(document) => {
@@ -279,7 +293,7 @@ impl PageRows {
                 return Ok(());
             }
         };
-        if let Some(reason) = quarantine_reason(config, page.source, &change) {
+        if let Some(reason) = verdict {
             self.quarantined.push(QuarantineEntry {
                 root_digest: digest(change.root_id.as_bytes()),
                 revision_digest: digest(change.source_revision.as_deref().unwrap_or("").as_bytes()),
@@ -373,37 +387,30 @@ impl<'a> DocumentRows<'a> {
             && change.permission_revision.is_none()
             && change.readers.is_empty()
             && change.containers.is_empty();
-        Ok(Self {
-            change,
-            common,
-            typed,
-            map,
-            section_ids,
-            silent,
-        })
-    }
-    fn metadata(
-        &self,
-        page: &Page<'_>,
-        records: &[String],
-        text: &str,
-        tokens: &[String],
-        own: bool,
-    ) -> Result<String> {
+        if change.sections.is_empty() {
+            return Ok(Self {
+                change,
+                common,
+                typed,
+                map,
+                section_ids,
+                silent,
+                base: None,
+                tokens: None,
+            });
+        }
         let config = page.config;
-        let source = page.source;
-        let base_head = page.base_head;
-        let change = self.change;
-        let silent = self.silent;
-        let mut value =
-            serde_json::to_value(&self.common).map_err(|_| WriterError::DocumentInvalid)?;
-        value["_fyrr"] = serde_json::to_value(crate::apply::DocumentState {
+        let mut base = serde_json::to_value(&common).map_err(|_| WriterError::DocumentInvalid)?;
+        base["_fyrr"] = serde_json::to_value(crate::apply::DocumentState {
             revision: change.source_revision.clone(),
             revision_order: change.revision_order,
             deleted: false,
             content_purged: false,
             delete_sequence: None,
-            publication_sequence: base_head.as_ref().map_or(1, |b| b.content_sequence + 1),
+            publication_sequence: page
+                .base_head
+                .as_ref()
+                .map_or(1, |b| b.content_sequence + 1),
             permission: if silent {
                 None
             } else {
@@ -420,6 +427,39 @@ impl<'a> DocumentRows<'a> {
             },
         })
         .map_err(|_| WriterError::DocumentInvalid)?;
+        let tokens = if change.sections.iter().any(|s| s.readers.is_none()) {
+            let mut tokens = section_tokens(page, &change.readers)?;
+            for container in &change.containers {
+                tokens.push(crate::apply::container_token(
+                    config, &source.id, container,
+                )?);
+            }
+            Some(tokens)
+        } else {
+            None
+        };
+        Ok(Self {
+            change,
+            common,
+            typed,
+            map,
+            section_ids,
+            silent,
+            base: Some(base),
+            tokens,
+        })
+    }
+    fn metadata(
+        &self,
+        page: &Page<'_>,
+        records: &[String],
+        text: &str,
+        tokens: &[String],
+        own: bool,
+    ) -> Result<String> {
+        let source = page.source;
+        let change = self.change;
+        let mut value = self.base.clone().ok_or(WriterError::DocumentInvalid)?;
         value["_fyrr_record_revision"] = fyrr_core::limits::record_revision(
             &source.id,
             &change.root_id,
@@ -436,6 +476,20 @@ impl<'a> DocumentRows<'a> {
         Ok(value.to_string())
     }
 }
+/// The reader tokens of a section that states `readers`: the source's where
+/// they are fixed.
+fn section_tokens(page: &Page<'_>, readers: &[String]) -> Result<Vec<String>> {
+    let source = page.source;
+    let readers = if source.permissions == PermissionsMode::Fixed {
+        &source.readers
+    } else {
+        readers
+    };
+    readers
+        .iter()
+        .map(|token| crate::apply::reader_token(page.config, &source.id, token))
+        .collect()
+}
 impl RowColumns {
     fn append(
         &mut self,
@@ -451,22 +505,17 @@ impl RowColumns {
         let silent = rows.silent;
         let mut count = 0;
         for (section_number, section) in change.sections.iter().enumerate() {
-            let section_readers = if source.permissions == PermissionsMode::Fixed {
-                &source.readers
-            } else {
-                section.readers.as_ref().unwrap_or(&change.readers)
-            };
-            let mut tokens = section_readers
-                .iter()
-                .map(|token| crate::apply::reader_token(config, &source.id, token))
-                .collect::<Result<Vec<_>, _>>()?;
-            if section.readers.is_none() {
-                for container in &change.containers {
-                    tokens.push(crate::apply::container_token(
-                        config, &source.id, container,
-                    )?);
+            // A section with readers of its own has its own tokens; the others
+            // share the document's.
+            let own;
+            let tokens = match (&section.readers, &rows.tokens) {
+                (Some(readers), _) => {
+                    own = section_tokens(page, readers)?;
+                    &own
                 }
-            }
+                (None, Some(shared)) => shared,
+                (None, None) => return Err(WriterError::DocumentInvalid),
+            };
             for (chunk_number, text) in crate::chunk::chunks(&section.text).into_iter().enumerate()
             {
                 let vector = section
@@ -490,14 +539,14 @@ impl RowColumns {
                         .ok_or(WriterError::DocumentRevisionMissing)?,
                 );
                 self.readers
-                    .push(if silent { Vec::new() } else { tokens.clone() });
+                    .push(if silent { Vec::new() } else { tokens.to_vec() });
                 self.vectors.push(vector);
                 self.texts.push(text.to_owned());
                 self.metadata.push(rows.metadata(
                     page,
                     &self.records,
                     text,
-                    &tokens,
+                    tokens,
                     section.readers.is_some(),
                 )?);
                 let common = common.as_ref().ok_or(WriterError::DocumentInvalid)?;
@@ -601,5 +650,76 @@ impl RowColumns {
             });
         }
         Ok(fragments)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The readers staged with each row: a section without readers of its own
+    /// takes the document's readers and containers, one with its own takes only
+    /// those, and its metadata keeps them; every row's metadata states the
+    /// document's rights. The committer recomputes the published readers of a
+    /// shared section from those rights, so a wrong token of one shows only here.
+    #[test]
+    fn a_section_takes_the_documents_readers_and_containers_or_only_its_own() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='tokens'\n[storage]\nuri='file:///nonexistent'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [identity]\nhashing_key={env='PATH'}\n\
+             [[sources]]\nid='s'\ntype='test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\n",
+        )
+        .unwrap()
+        .config;
+        let source = config.sources[0].clone();
+        let change: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "root_id": "boxed", "source_revision": "r1",
+            "permission_revision": "p1",
+            "metadata": {"source_uri": "u", "source_type": "t", "labels": []},
+            "readers": ["usr:other"], "containers": ["space-1"],
+            "sections": [
+                {"text": "shared", "location": {"kind": "heading", "label": "a"}},
+                {"text": "own", "location": {"kind": "heading", "label": "b"},
+                 "readers": ["usr:other"]},
+            ],
+        }))
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (root, staged) = (Path::from("tokens"), Arc::default());
+        let page = Page {
+            config: &config,
+            source: &source,
+            store: &store,
+            root: &root,
+            base_head: &None,
+            permission_stream: true,
+            attributes: &[],
+            staged: &staged,
+        };
+        let rows = DocumentRows::new(&page, &change).unwrap();
+        let mut columns = RowColumns::default();
+        let mut embedded = [vec![0.0; 4], vec![0.0; 4]].into_iter();
+        assert_eq!(columns.append(&page, &rows, &mut embedded).unwrap(), 2);
+
+        let reader = crate::apply::reader_token(&config, "s", "usr:other").unwrap();
+        let container = crate::apply::container_token(&config, "s", "space-1").unwrap();
+        assert_eq!(columns.readers[0], [reader.clone(), container]);
+        assert_eq!(columns.readers[1], std::slice::from_ref(&reader));
+        let permission =
+            crate::apply::permission_readers(&config, "s", &change.readers, &change.containers)
+                .unwrap();
+        for (row, own) in columns.metadata.iter().zip([None, Some(vec![reader])]) {
+            let metadata: serde_json::Value = serde_json::from_str(row).unwrap();
+            assert_eq!(
+                metadata["_fyrr"]["permission"]["readers"],
+                serde_json::json!(permission)
+            );
+            assert_eq!(
+                metadata.get(crate::apply::OWN_READERS),
+                own.map(|own| serde_json::json!(own)).as_ref()
+            );
+        }
     }
 }

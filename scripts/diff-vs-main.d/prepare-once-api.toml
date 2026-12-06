@@ -1,0 +1,74 @@
+# The preparation of write API requests (#741): a request's changes are judged
+# before it is ordered, then once more as they are staged, with the revision
+# they are written with, and their weight is counted as it is written. Upserts with their vectors and readers,
+# deletes, conditions, patches and filter writes; an upsert refused as invalid.
+# Answers, rows and requests must be main's.
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = false
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write", "admin"]
+[writer]
+threads = 2
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[expect]]
+match = '^[^|]+ \| (request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx|requests by kind GET dataset\.lance): \d+ -> \d+$'
+why = "Lance reads the index's auxiliary file once or twice in a publication, whichever build runs it: 1 -> 2 in one of four runs of the same two builds"
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "first"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "first", text = "first", vector = { "$vector" = 0 }, readers = ["grp:allow"] }] } }
+
+[[step]]
+name = "upserts with readers"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "a", text = "alpha", vector = { "$vector" = 1 }, price = 1.5, readers = ["grp:allow", "usr:x", "usr:y"] },
+  { id = "b", text = "beta", vector = { "$vector" = 2 }, price = 2.5, readers = ["grp:allow"] },
+  { id = "c", text = "gamma", vector = { "$vector" = 3 }, price = 3.5 },
+] } }
+
+[[step]]
+name = "conditions, patches and a delete"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "a", text = "alpha, again", vector = { "$vector" = 4 }, price = 4.5, readers = ["grp:allow", "usr:x"] }], patches = [{ id = "b", price = 9.0 }], deletes = ["c", "missing"], conditions = { a = { field = "price", op = "lt", value = 2 }, b = { field = "price", op = "eq", value = 2.5 } } } }
+
+[[step]]
+name = "filter writes"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d", text = "delta", vector = { "$vector" = 5 }, price = 7.0 }], patch_where = { filter = { field = "price", op = "gt", value = 5 }, set = { price = 6.0 } } } }
+
+[[step]]
+name = "an invalid upsert"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "e", text = "nul \u0000 inside", vector = { "$vector" = 6 }, price = 1.0 }] } }
+
+[[step]]
+name = "delete where"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { delete_where = { field = "price", op = "eq", value = 6.0 } } }
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+requests = false
+snapshot_parts = ["settings", "rows"]

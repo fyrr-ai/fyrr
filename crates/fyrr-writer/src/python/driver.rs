@@ -106,6 +106,9 @@ pub(super) fn drive_provider<E: Copy>(
             }
         }
         .map_err(errors.validation)?;
+        // The checked batch holds the changes: the Arrow frame they came in
+        // is not kept while the batch is embedded and written.
+        drop(rows);
         on_batch(batch, &mut checker.stats)?;
     }
     Ok(())
