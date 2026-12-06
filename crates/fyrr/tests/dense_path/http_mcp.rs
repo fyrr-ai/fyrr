@@ -1817,6 +1817,13 @@ async fn tools_queued_request_is_answered_at_its_deadline_on_storage() {
     scheduler_test("serve::tests::a_queued_request_is_answered_at_its_deadline_on_storage").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "local storage and a namespace whose open has not ended"]
+async fn tools_open_under_way_is_not_an_open_namespace_on_storage() {
+    scheduler_test("http::scheduler_tests::an_open_under_way_is_not_an_open_namespace_on_storage")
+        .await;
+}
+
 /// Runs the reader's scheduler test `name` on a published fixture, as an OIDC subject.
 async fn scheduler_test(name: &str) {
     let (_, issuer_root) = setup();

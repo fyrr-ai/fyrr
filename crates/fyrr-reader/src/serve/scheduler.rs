@@ -127,6 +127,8 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 warm_delay: Duration::from_secs(30),
                 handover: false,
                 reported_reserved: None,
+                reported_at: None,
+                unreported: false,
                 running: FuturesUnordered::new(),
                 sample_cancel: CancellationToken::new(),
                 successful_dense: 0,
@@ -196,6 +198,14 @@ const STALL: Duration = Duration::from_secs(1);
 /// not run. A dormant one has no tick: it answers no request before a check
 /// has read the head.
 const IDLE_TICK: Duration = Duration::from_millis(500);
+/// The shortest time between two accounting lines of the preparation budget.
+const ACCOUNTING_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether an accounting line may be written at `now`, the last one having
+/// been written at `reported`.
+fn accounting_due(reported: Option<Instant>, now: Instant) -> bool {
+    reported.is_none_or(|at| now >= at + ACCOUNTING_INTERVAL)
+}
 /// How long requests wait for the version check that follows such a gap
 /// before they are answered from the version the reader holds.
 const VERSION_WAIT: Duration = Duration::from_secs(2);
@@ -240,6 +250,10 @@ struct Scheduler {
     room_made: bool,
     handover: bool,
     reported_reserved: Option<u64>,
+    /// When the last accounting line was written.
+    reported_at: Option<Instant>,
+    /// Whether the reservation changed since the last accounting line.
+    unreported: bool,
     running: FuturesUnordered<tokio::task::JoinHandle<ExecutionResult>>,
     sample_cancel: CancellationToken,
     successful_dense: u64,
@@ -294,7 +308,13 @@ impl Scheduler {
                 self.context.budget.permits.available_permits() as u64
                     * crate::generation::PAGE_BYTES,
             );
-            if self.reported_reserved != Some(reserved) {
+            // At most one line, and one read of the resident memory, per
+            // `ACCOUNTING_INTERVAL`: a change within it is reported once it
+            // has passed, by the timer if nothing else wakes the loop.
+            self.unreported = self.reported_reserved != Some(reserved);
+            if self.unreported && accounting_due(self.reported_at, Instant::now()) {
+                self.unreported = false;
+                self.reported_at = Some(Instant::now());
                 emit(format_args!(
                     "telemetry generation_preparation=accounting reserved_bytes={reserved} \
                         capacity_bytes={} budget_bytes={} rss_bytes={}",
@@ -487,6 +507,10 @@ impl Scheduler {
             template
                 .and_then(PreparedReader::pin_expires_in)
                 .map(|left| now + left),
+            // A change of the reservation not yet reported.
+            self.unreported
+                .then(|| self.reported_at.map(|at| at + ACCOUNTING_INTERVAL))
+                .flatten(),
         ];
         due.into_iter().flatten().min()
     }
@@ -1038,6 +1062,21 @@ impl Scheduler {
         let _ = self.sample_events.send(event);
         #[cfg(not(test))]
         drop(event);
+    }
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+
+    /// One accounting line per interval at most (#925, R6-10).
+    #[test]
+    fn accounting_is_due_once_per_interval() {
+        let now = Instant::now();
+        assert!(accounting_due(None, now));
+        assert!(!accounting_due(Some(now), now));
+        assert!(!accounting_due(Some(now), now + ACCOUNTING_INTERVAL / 2));
+        assert!(accounting_due(Some(now), now + ACCOUNTING_INTERVAL));
     }
 }
 
