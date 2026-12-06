@@ -4118,8 +4118,12 @@ async fn a_reader_stopped_a_second_past_its_check_answers_from_the_new_publicati
 }
 
 /// A head read that the test holds on its first call until `release`, and
-/// fails on the call `failing`. A head read that comes while the first is
-/// held, as a request's own read of the head, is not counted.
+/// fails on the call `failing` a second after it came. A head read that comes
+/// while the first is held, as a request's own read of the head, is not
+/// counted. The second gives the scheduler, which takes a request in only
+/// when it holds fewer than `concurrency`, the time to take in the ones that
+/// wait: a check that failed at once could end before it took in the next one
+/// on a loaded host (#399 N127).
 fn held_head_reads(
     armed: Arc<AtomicBool>,
     failing: usize,
@@ -4152,6 +4156,9 @@ fn held_head_reads(
                 .recv_timeout(Duration::from_secs(60))
                 .unwrap();
             holding.store(false, Ordering::SeqCst);
+        }
+        if n == failing {
+            std::thread::sleep(Duration::from_secs(1));
         }
         n == failing
     });
