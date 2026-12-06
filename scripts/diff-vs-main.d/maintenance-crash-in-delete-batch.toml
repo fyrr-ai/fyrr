@@ -1,0 +1,68 @@
+# #756: a `writer maintain` killed in the middle of the cleanup's deletes, after
+# the fifth one on local storage (a batch deletes one object at a time there).
+# Main has up to 8 deletes in flight then. The next run deletes what is left of
+# the same files, and both sides end with the same history, objects and rows.
+
+# On S3 a batch is one request, which names no object to fire the event at.
+storage = ["local"]
+
+[[expect]]
+match = '^writer maintain crashed in a delete \| (request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): \d+ -> 0$'
+why = "one `delete_stream` call per batch of up to 64 objects; local storage counts the calls"
+
+[[expect]]
+match = '^writer maintain after the crash \| (request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): \d+ -> 2$'
+why = "one `delete_stream` call per batch of up to 64 objects; local storage counts the calls"
+
+[[expect]]
+match = '^writer maintain crashed in a delete \| events\[0\]: "crash at after DELETE namespaces/diff-fixture/dataset\.lance/_transactions/\d+-\{uuid\}\.txn" -> "crash at after DELETE namespaces/diff-fixture/dataset\.lance/_transactions/\d+-\{uuid\}\.txn"$'
+why = "main deletes 8 at once, so which delete is its fifth, and how many of the 8 are done when it dies, depend on timing; here they go one at a time in the plan's order"
+
+[[expect]]
+match = '^writer maintain after the crash \| report\[0\]: .*"deleted_files": \d+.* -> .*"deleted_files": 32,'
+why = "the run after the crash deletes the rest of the same 37 files: main had up to 8 deletes in flight when it died, this branch 5"
+
+[[expect]]
+match = '^writer maintain again \| (request (GET|HEAD) ok dataset\.lance/_versions/61\.manifest: 26 -> 8|request HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 25 -> 7|requests by kind GET dataset\.lance: 141 -> 123|requests by kind HEAD dataset\.lance: 53 -> 17)$'
+why = "a settled namespace: the merge phase does not open the dataset again for each of its 18 one-segment indexes"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain crashed in a delete"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [{ phase = "after", method = "DELETE", path = "/dataset\\.lance/", nth = 5, do = "crash" }]
+
+# The killed process held the lease: it expires.
+[[step]]
+name = "the crashed lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "writer maintain after the crash"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"

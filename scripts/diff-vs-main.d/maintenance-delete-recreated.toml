@@ -1,0 +1,47 @@
+# #756: objects of a `writer maintain` deleted and written again while it runs:
+# the version manifest its merge phase lists the indexes at, and the first
+# manifest its history cleanup deletes. A delete is unconditional on both sides;
+# the listing of the merge phase is of the same version.
+
+# On S3 a batch is one request, which names no object to fire the event at.
+storage = ["local"]
+
+[[expect]]
+match = '^writer maintain \| (request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): 37 -> 2$'
+why = "one `delete_stream` call per batch of up to 64 objects; local storage counts the calls"
+
+[[expect]]
+match = '^writer maintain \| events\[1\]: "recreate at before DELETE namespaces/diff-fixture/dataset\.lance/_transactions/\d+-\{uuid\}\.txn" -> "recreate at before DELETE namespaces/diff-fixture/dataset\.lance/_transactions/\d+-\{uuid\}\.txn"$'
+why = "main deletes 8 at once, so which delete is its second depends on timing; here they go in the plan's order"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [
+  { phase = "before", method = "GET", path = "/_versions/", nth = 3, do = "recreate" },
+  { phase = "before", method = "DELETE", path = "/dataset\\.lance/", nth = 2, do = "recreate" },
+]
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"

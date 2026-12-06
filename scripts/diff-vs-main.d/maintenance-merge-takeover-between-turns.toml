@@ -1,0 +1,47 @@
+# #756: a turn of `writer maintain` ends after a merge step, and while its head
+# write waits another process takes the lease and publishes. The next turn lists
+# the indexes at the new version, so what it skips without opening the dataset
+# is counted at that version, as main counted it.
+
+# On RustFS the head write that releases the lease never fires the event, on
+# either side: no other process runs between the turns there.
+storage = ["local"]
+
+[[expect]]
+match = '^writer maintain \| (request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): 37 -> 2$'
+why = "one `delete_stream` call per batch of up to 64 objects; local storage counts the calls"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [
+  { phase = "after", method = "PUT", path = "/_indices/", do = "sleep", seconds = 10.5 },
+  { phase = "after", method = "PUT", path = "/head\\.json$", body = "1970-01-01T00:00:00", do = "run", steps = [
+    { name = "change another file", files = { "sources/2.txt" = "fixture document changed" }, run = ["writer", "sync", "allowed"], snapshot = false },
+    { name = "commit the change", host = "commit", run = ["writer", "commit"] },
+  ] },
+]
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
