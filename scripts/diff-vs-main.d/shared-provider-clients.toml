@@ -5,6 +5,15 @@
 # and so must the moment a query whose embedding call is held is answered at its
 # deadline.
 
+# The reader warms a namespace's files in the background from its open on, and a
+# query reads from storage what the warming has not fetched yet: how much depends
+# on the moment, on main as here. So the queries' storage requests are not
+# compared here (`http-query` compares those of a query), and their counts in the
+# answers' telemetry may differ.
+[[expect]]
+match = '^[^|]+ \| answer\.metadata\.telemetry\.(s3_(requests|bytes)|stage_s3_(requests|bytes)\.[a-z_]+): '
+why = "a query races the background warming of its namespace for the same files; the race decides how many it reads from storage"
+
 [fixture]
 documents = 8
 sibling = "diff-second"
@@ -78,8 +87,7 @@ snapshot = false
 [[step]]
 name = "first namespace"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 60000 }, want = 200 }
-requests = "local"
-ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+requests = false
 snapshot = false
 
 [[step]]
