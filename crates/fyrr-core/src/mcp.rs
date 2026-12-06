@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -39,16 +39,14 @@ pub struct McpTime(pub DateTime<Utc>);
 
 impl fmt::Display for McpTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.timestamp_subsec_micros() == 0 {
-            write!(f, "{}", self.0.format("%Y-%m-%dT%H:%M:%SZ"))
+        // The microseconds of the second as `%.6f` writes them: a leap second
+        // (`:60`) holds its fraction above one second.
+        let format = if self.0.nanosecond() / 1_000 % 1_000_000 == 0 {
+            "%Y-%m-%dT%H:%M:%SZ"
         } else {
-            write!(
-                f,
-                "{}.{:06}Z",
-                self.0.format("%Y-%m-%dT%H:%M:%S"),
-                self.0.timestamp_subsec_micros()
-            )
-        }
+            "%Y-%m-%dT%H:%M:%S%.6fZ"
+        };
+        write!(f, "{}", self.0.format(format))
     }
 }
 
@@ -1847,5 +1845,19 @@ mod tests {
             "2026-09-30T09:41:12Z"
         );
         assert!(serde_json::from_value::<McpTime>(json!("2026-09-30 09:41")).is_err());
+    }
+
+    /// A leap second keeps its second and its fraction: `:60.5` is not
+    /// written as `:60.1500000` (#399 N132).
+    #[test]
+    fn a_leap_second_is_written_as_it_was_read() {
+        assert_eq!(
+            time("2016-12-31T23:59:60.5Z").to_string(),
+            "2016-12-31T23:59:60.500000Z"
+        );
+        assert_eq!(time("2016-12-31T23:59:60Z").to_string(), "2016-12-31T23:59:60Z");
+        let text = serde_json::to_value(time("2016-12-31T23:59:60.000001Z")).unwrap();
+        assert_eq!(text, json!("2016-12-31T23:59:60.000001Z"));
+        assert_eq!(time(text.as_str().unwrap()), time("2016-12-31T23:59:60.000001Z"));
     }
 }
