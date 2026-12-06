@@ -275,7 +275,7 @@ impl PreparedReader {
         let mut stream = scan
             .try_into_stream()
             .await
-            .map_err(|_| StorageUnavailable)?;
+            .map_err(|_| Self::scan_failed(&scan))?;
         let (mut allowed, mut admitted) = (RowAddrTreeMap::new(), 0u64);
         let mut matches = 0;
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
@@ -314,11 +314,11 @@ impl PreparedReader {
             {
                 let start = Instant::now();
                 let counters = self.mirror.counters();
-                let keys = self
-                    .locator_scan(&self.request_predicate()?, lookup)?
+                let scan = self.locator_scan(&self.request_predicate()?, lookup)?;
+                let keys = scan
                     .try_into_batch()
                     .await
-                    .map_err(|_| StorageUnavailable)?;
+                    .map_err(|_| Self::scan_failed(&scan))?;
                 self.stage(telemetry, "fetch_lookup", start, counters);
                 Some(keys)
             } else {

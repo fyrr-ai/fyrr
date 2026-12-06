@@ -98,7 +98,7 @@ impl PreparedReader {
                     .map_err(|_| IncompatibleIndex)?;
                 scan.try_into_batch()
                     .await
-                    .map_err(|_| StorageUnavailable)?
+                    .map_err(|_| Self::scan_failed(&scan))?
             };
             (keys, stage, counters)
         };
@@ -178,7 +178,7 @@ impl PreparedReader {
         let key = lookup
             .try_into_batch()
             .await
-            .map_err(|_| StorageUnavailable)?;
+            .map_err(|_| Self::scan_failed(&lookup))?;
         let positions = column::<UInt64Array>(&key, "record_order", IncompatibleIndex)?;
         if positions.len() != 1 || positions.is_null(0) {
             return Err(StaleCursor);

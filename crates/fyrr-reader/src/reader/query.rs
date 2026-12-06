@@ -29,7 +29,7 @@ impl PreparedReader {
     pub(crate) fn selected_rows(&self) -> &RowAddrMask {
         self.filter_selection
             .as_ref()
-            .map_or(&self.admission.eligible, |filter| &filter.eligible)
+            .map_or(&self.admission.eligible, |filter| &*filter.eligible)
     }
     pub(crate) fn request_predicate(&self) -> Result<String> {
         Ok(self.with_request_filter(&self.admission_predicate()?))
@@ -431,37 +431,45 @@ impl PreparedReader {
             let limit = sub.limit as usize;
             let (mut dense, mut lexical) = (Vec::new(), Vec::new());
             if self.selected_rows().max_len().unwrap_or(0) != 0 {
-                // The dense lane routes first; then both lanes run at once, under
-                // the claim the request holds for both lanes of every sub-query.
-                if vector.is_ok() && sub.vector_attribute.is_none() {
-                    self.route(&mut telemetry).await?;
-                }
+                // Both lanes run at once, under the claim the request holds for
+                // both lanes of every sub-query; the dense lane routes first.
+                // The lexical lane holds its own handles of the dataset and of
+                // the selection, whose rows routing does not change.
+                let (dataset, admission) = (self.dataset.clone(), self.admission.clone());
+                let filtered = self.filter_selection.as_ref().map(|f| f.eligible.clone());
+                let prefilter = Self::fts_requires_sql_prefilter(
+                    &self.dataset,
+                    &self.indexes,
+                    &TextMatch::default(),
+                );
                 let lexical_lane = async {
                     let Some(text) = &sub.query else {
-                        return None;
+                        return Ok(None);
                     };
-                    Some(
-                        Self::lexical(
-                            &self.dataset,
-                            self.selected_rows(),
-                            Self::fts_requires_sql_prefilter(
-                                &self.dataset,
-                                &self.indexes,
-                                &TextMatch::default(),
-                            )
-                            .then_some(predicate.as_str()),
-                            text,
-                            &TextMatch::default(),
-                            None,
-                            LEXICAL_CANDIDATES,
-                        )
-                        .await,
+                    Self::lexical(
+                        &dataset,
+                        filtered.as_deref().unwrap_or(&admission.eligible),
+                        prefilter.then_some(predicate.as_str()),
+                        text,
+                        &TextMatch::default(),
+                        None,
+                        LEXICAL_CANDIDATES,
                     )
+                    .await
+                    .map(Some)
                 };
+                let stages = (
+                    telemetry.stage_s3_requests.clone(),
+                    telemetry.stage_s3_bytes.clone(),
+                );
+                let (start, counters) = (Instant::now(), self.mirror.counters());
                 let dense_lane = async {
                     let Ok(vector) = &vector else {
                         return Ok(Vec::new());
                     };
+                    if sub.vector_attribute.is_none() {
+                        self.route(&mut telemetry).await?;
+                    }
                     self.dense_attribute(
                         sub.vector_attribute.as_deref(),
                         vector,
@@ -470,17 +478,23 @@ impl PreparedReader {
                     )
                     .await
                 };
-                let (lexical_rows, dense_rows) = tokio::join!(lexical_lane, dense_lane);
-                // A failed lexical lane answers first, as when it ran alone first.
-                if let Some(result) = lexical_rows {
-                    let (rows, fetched, bound_hits) = result?;
+                // A failed lexical lane answers first, as when it ran alone
+                // first, and stops the dense lane, a stalled walk included.
+                let (lexical_rows, dense_rows) =
+                    tokio::try_join!(lexical_lane, async { Ok::<_, ReaderError>(dense_lane.await) })?;
+                // Shared mirror counters cannot attribute overlapping reads to a
+                // lane, and the dense stages nest. Charge the lanes' I/O once,
+                // to this stage, as a batch does.
+                (telemetry.stage_s3_requests, telemetry.stage_s3_bytes) = stages;
+                self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
+                if let Some((rows, fetched, bound_hits)) = lexical_rows {
                     lexical = rows;
                     telemetry.lexical_candidates_fetched += fetched;
                     telemetry.lexical_tie_bound_hits += bound_hits;
                 }
                 dense = dense_rows?;
             }
-            let stage = Instant::now();
+            let (stage, counters) = (Instant::now(), self.mirror.counters());
             let depth = crate::rerank::configured(self, args.members.rerank.as_ref())
                 .map_or(limit, |rerank| limit.max(rerank.settings.candidates));
             ranked.push(if sub.query.is_some() {
@@ -495,7 +509,7 @@ impl PreparedReader {
             } else {
                 crate::retrieval::dense_only(dense, depth, &Bonus::new(), &Selection::default())?
             });
-            self.stage(&mut telemetry, "fusion", stage, self.mirror.counters());
+            self.stage(&mut telemetry, "fusion", stage, counters);
         }
         // Every row was admitted by the caller's permissions and its own
         // sub-query's filter; reranking and hydration check the permissions again.
@@ -793,7 +807,7 @@ impl PreparedReader {
         let mut ranked_queries = Vec::new();
         for (query_index, (lexical, dense)) in lexical.into_iter().zip(dense).enumerate() {
             let (dense, vector) = dense?;
-            let stage = Instant::now();
+            let (stage, counters) = (Instant::now(), self.mirror.counters());
             let (lexical, fetched, bound_hits) = lexical?;
             telemetry.lexical_candidates_fetched += fetched;
             telemetry.lexical_tie_bound_hits += bound_hits;
@@ -859,7 +873,7 @@ impl PreparedReader {
                         .collect::<Vec<_>>()
                 );
             });
-            self.stage(telemetry, "fusion", stage, self.mirror.counters());
+            self.stage(telemetry, "fusion", stage, counters);
             ranked_queries.push(selected);
         }
 

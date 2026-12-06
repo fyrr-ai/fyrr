@@ -199,7 +199,7 @@ impl PreparedReader {
         let batch = scan
             .try_into_batch()
             .await
-            .map_err(|_| StorageUnavailable)?;
+            .map_err(|_| Self::scan_failed(&scan))?;
         if ids(&batch)?
             .values()
             .iter()
