@@ -291,7 +291,10 @@ requests get `503 authorization_unavailable`.
   storage: it answers from the head the last version check read, and is 503
   once a check fails or that head is two check intervals old. With the public
   `Host` the body names the serving publication; with any other `Host`, as
-  health probes send it, the body is empty.
+  health probes send it, the body is empty. Until the namespace has a first
+  content publication, the reader answers every request, `/readyz` included,
+  `503 {"error":"publication_unavailable"}` under any `Host`, and opens the
+  namespace again at every version check.
 - `POST /admin/refresh` forces a head check, at most every 5 seconds
   (`429` with `Retry-After: 5` before that), with
   `Authorization: Bearer` and the value of `reader.http.operator_credential`;

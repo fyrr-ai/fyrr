@@ -72,7 +72,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
     let accepting = tokio::spawn({
         let (router, scheduler) = (router.clone(), service.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        async move { accept(listener, router, None, &scheduler).await }
+        async move { accept(listener, router, None, &scheduler, None).await }
     });
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let client = reqwest::Client::builder()
