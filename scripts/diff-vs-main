@@ -1374,15 +1374,22 @@ fixture = "{self.root / "input.json"}"
         return result
 
     def http_async(self, request):
-        """A request sent now and recorded by a later `collect` step."""
-        _, port = self.server(request)
+        """A request sent now and recorded by a later `collect` step; with
+        `measure = true`, with the server's storage requests from its sending
+        to its answer."""
+        record, port = self.server(request)
         outcome = concurrent.futures.Future()
         # The step's env as it is now: the thread may start after the step ended.
         variables = {**self.environment, **self.step_env}
+        start = record.stat().st_size if record.exists() else 0
 
         def send():
             status, answer = self.send(request, port, variables)
-            outcome.set_result({"status": status, "answer": answer})
+            result = {"status": status, "answer": answer}
+            if request.get("measure"):
+                end = record.stat().st_size if record.exists() else 0
+                result["requests"] = self.requests(record, start, end)
+            outcome.set_result(result)
 
         threading.Thread(target=send, daemon=True).start()
         return outcome
@@ -1882,7 +1889,7 @@ REQUEST = {
     **dict.fromkeys(
         [
             *("method", "path", "body", "headers", "async", "raw", "hold", "retry", "server"),
-            *("settle", "timeout", "want"),
+            *("settle", "timeout", "want", "measure"),
         ]
     ),
     "metrics": {"port": None, "prefixes": None},
