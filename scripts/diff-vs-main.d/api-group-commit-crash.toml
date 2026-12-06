@@ -1,0 +1,107 @@
+# From the review of #873 (Astra): six plain writes that one publication
+# takes after an earlier write, and a writer killed after the first Lance
+# version of that publication. On main that version holds the first write
+# alone; here it holds the six, so their data files were all prepared before
+# it. Nothing of the six is published on either; the requests the six
+# prepared are the price of the one commit, declared below.
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write", "admin"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "2s"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[expect]]
+match = '^.* \| (request GET ok api-keys\.json|requests by kind GET api-keys\.json): \d+ -> \d+$'
+why = "the writer reads its API keys again on a timer: how many of those reads fall in a step is timing, also from main to main"
+
+[[expect]]
+match = '^(interrupted batch|stop observed writer) \| (request (GET|PUT) ok dataset\.lance/data/\{hex\}\.lance|requests by kind (GET|PUT) dataset\.lance): \d+ -> \d+$'
+why = "the six writes are prepared together for their one commit, so all six wrote and read their data files when the writer dies after it; main prepared only the first write's before its own commit. Only a crash pays it: the same rows are published"
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+# The writer's first timer round finds no head.json on a namespace that has
+# none yet and ends with `commit_failed code=storage_unavailable`, on main
+# too (see api-group-commit). Whether it falls in this step is timing.
+[[step]]
+name = "first"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "first", text = "first", vector = { "$vector" = 0 } }] } , want = 200 }
+
+[[step]]
+name = "stop seed writer"
+stop = "writer"
+ignore_messages = ["^writer_service event=(idle|published)$", "^writer_service event=commit_failed code=storage_unavailable$"]
+snapshot = false
+
+[[step]]
+name = "start observed writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+events = [
+  { phase = "after", method = "PUT", path = "/_versions/", do = "sleep", seconds = 2.5 },
+  { phase = "after", method = "PUT", path = '/_versions/17\.manifest$', do = "crash" },
+]
+snapshot = false
+
+[[step]]
+name = "start an earlier write"
+http = { async = "earlier", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "lead", text = "earlier", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "interrupted batch"
+sleep = 0.6
+# How far the earlier write's publication got when the writer dies moves the
+# head, policy, envelope and version reads of this step, also on local
+# storage: the writer's whole life is compared at its stop instead.
+requests = false
+parallel = [
+{ method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "ok0", text = "valid0", vector = { "$vector" = 0 } }] } },
+{ method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "ok1", text = "valid1", vector = { "$vector" = 0 } }] } },
+{ method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "ok2", text = "valid2", vector = { "$vector" = 0 } }] } },
+{ method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "ok3", text = "valid3", vector = { "$vector" = 0 } }] } },
+{ method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "ok4", text = "valid4", vector = { "$vector" = 0 } }] } },
+{ method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "ok5", text = "valid5", vector = { "$vector" = 0 } }] } },
+]
+
+[[step]]
+name = "earlier answer"
+collect = "earlier"
+snapshot = false
+
+[[step]]
+name = "stop observed writer"
+stop = "writer"
+requests = "local"
+# Whether the writer went idle, and how many publications the writes took,
+# is timing on RustFS, also from main to main.
+ignore_messages = ["^writer_service event=(idle|published)$"]
+snapshot_parts = ["history","settings","rows"]

@@ -2655,6 +2655,67 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Writes to distinct ids that one publication takes, with nothing that reads
+/// what is stored (no condition, patch or filter write), are one Lance commit:
+/// eight of them add as many Lance versions as one write does.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on_storage() {
+    use super::coordination::publication;
+    const WRITERS: usize = 8;
+    // A maintenance step between the writes would be a publication of its own.
+    let (config, root, writer) = started("open = true\n[writer.serve]\nmaintenance = false").await;
+    let one = (200, json!({"upserted": 1, "deleted": 0}));
+    let request =
+        |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &request("first"))
+            .await,
+        one
+    );
+    let (_, manifest) = publication(&config).await;
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &request("second"))
+            .await,
+        one
+    );
+    let (_, after) = publication(&config).await;
+    assert_eq!(after.sequence, manifest.sequence + 1);
+    let one_write = after.lance_version - manifest.lance_version;
+
+    // All eight wait for the lease: one publication takes them.
+    let lease = held_lease(&config).await;
+    let before = objects(&config, "dataset.lance/data").len();
+    let posts = (0..WRITERS).map(|n| {
+        let body = request(&format!("held-{n}"));
+        let (config, writer) = (&config, &writer);
+        async move {
+            staged(config, before, n).await;
+            writer.post(WRITE_KEY, "dense-fixture", &body).await
+        }
+    });
+    let (replies, ()) = tokio::join!(futures::future::join_all(posts), async {
+        staged(&config, before, WRITERS).await;
+        lease.release().await.unwrap();
+    });
+    assert_eq!(replies, vec![one.clone(); WRITERS]);
+    let (_, eight) = publication(&config).await;
+    assert_eq!(eight.sequence, after.sequence + 1);
+    assert_eq!(eight.lance_version - after.lance_version, one_write);
+    assert_eq!(
+        stored(&config, "root_id LIKE 'held-%'").await.num_rows(),
+        WRITERS
+    );
+    drop(writer);
+    for prefix in ["envelopes", "cursors"] {
+        assert!(objects(&config, prefix).is_empty(), "{prefix}");
+    }
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Waits until the provider holds `count` embedding calls.
 /// Waits until the provider, which holds its calls, was asked for `text`:
 /// another call, such as a check of the model, does not count.

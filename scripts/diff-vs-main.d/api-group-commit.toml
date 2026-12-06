@@ -1,0 +1,417 @@
+# Concurrent writes of the API published together (#743). Eight one-row
+# upserts of distinct ids, held back by a lease until all are staged, so that
+# one publication takes them; four writes whose writer is killed after the
+# first Lance version of their publication, and a write once its lease has
+# expired; then eight held writes that mix plain upserts with a write under a
+# condition that is not met, a delete by filter (`delete_where`), a patch, an
+# upsert of what is stored and a delete. What each write answers and the
+# publication history (each publication, in order, with the Lance versions it
+# added and its rows) must stay main's, but for the versions declared below.
+
+# Publications are compared by the Lance versions each added.
+history = "added"
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write", "admin"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "2s"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[expect]]
+match = '^.* \| (request GET ok api-keys\.json|requests by kind GET api-keys\.json): \d+ -> \d+$'
+why = "the writer reads its API keys again on a timer: how many of those reads fall in a step is timing, also from main to main"
+
+[[expect]]
+match = '^(eight: answer 0|mixed: answer 0|stop the restarted writer) \| (request (GET ok head\.json|LIST ok envelopes)|requests by kind (GET head\.json|LIST envelopes)): \d+ -> \d+$'
+why = "a waiting write reads the head every 500 ms, and the writer lists the envelopes on its timer (while the lease is held, or while the restarted writer restores): how many fall in is timing, also from main to main"
+
+[[expect]]
+match = '^(eight|mixed): answer 0 \| (request \S+ \S+ dataset\.lance/\S+|requests by kind \S+ dataset\.lance): '
+why = "a run of plain writes in one publication is one Lance commit, not one per write: the manifests, transactions and version probes of the commits left out"
+
+# The publication of the eight writes adds 2 Lance versions instead of 9 (one
+# commit and its index update instead of eight). That of the mixed run adds
+# fewer than main's 8: one per write that reads what is stored (the
+# condition, the delete by filter, the patch) and one per run of plain writes
+# between them. The runs depend on the order in which the eight reach the
+# committer, which is the order their staging ends: sent a second apart they
+# make 2 runs (+5), but a slow staging on RustFS can move a plain write past
+# another write (+6 or +7). Every other publication, their number, order and
+# rows are main's.
+[[expect]]
+match = '^eight: answer 7 \| state\.history: \[(.*)"#2 \+9( rows=9 [^"]*)"\] -> \[\1"#2 \+2\2"\]$'
+why = "the eight plain writes of one publication are one Lance commit"
+
+[[expect]]
+match = '^(mixed: answer 7|stop the writer at the end) \| state\.history: \[(.*)"#2 \+9( rows=9 [^"]*)"(.*)"#5 \+8( rows=12 [^"]*)"\] -> \[\2"#2 \+2\3"\4"#5 \+[5-7]\5"\]$'
+why = "the eight plain writes are one Lance commit; the mixed run is one per write that reads what is stored and one per run of plain writes between them (+5 to +7 by arrival order), fewer than main's one per write (+8)"
+
+[[expect]]
+match = '^the dead writer \| events\[0\]: "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest" -> "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest"$'
+why = "the same first version of the four writes' publication, at a lower number: the eight writes before it left fewer versions"
+
+[[expect]]
+match = '^stop the restarted writer \| (request HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest|requests by kind (GET|HEAD) dataset\.lance): \d+ -> \d+$'
+why = "the restarted writer's timer rounds probe for a newer Lance version and read the dataset; how many rounds its life holds is timing, also from main to main (16 against 17 probes, 51 against 54 HEAD requests)"
+
+[[expect]]
+match = '^stop the restarted writer \| request \S+ \S+ dataset\.lance/(_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
+why = "the same requests at lower version numbers (the requests by kind are main's)"
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+# The writer's first timer round finds no head.json on a namespace that has
+# none yet: taking the lease reads it (`free_head`), and the round ends with
+# `commit_failed code=storage_unavailable`, on main too. Whether that round
+# falls in this step is timing: its requests are not compared.
+[[step]]
+name = "first"
+sleep = 3
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "first", text = "first", vector = { "$vector" = 0 } }] } , want = 200 }
+snapshot = false
+
+# eight: the lease is held, so every write is staged and waits; once it
+# is released one publication takes them all, in the order they came.
+[[step]]
+name = "eight: the writer has released its lease"
+sleep = 2
+snapshot = false
+
+[[step]]
+name = "eight: the lease is held"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "2999-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "eight: write 0"
+sleep = 0.2
+http = { async = "eight 0", measure = true, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d0", text = "d0", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "eight: write 1"
+sleep = 0.2
+http = { async = "eight 1", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d1", text = "d1", vector = { "$vector" = 1 } }] } }
+snapshot = false
+
+[[step]]
+name = "eight: write 2"
+sleep = 0.2
+http = { async = "eight 2", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d2", text = "d2", vector = { "$vector" = 2 } }] } }
+snapshot = false
+
+[[step]]
+name = "eight: write 3"
+sleep = 0.2
+http = { async = "eight 3", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d3", text = "d3", vector = { "$vector" = 3 } }] } }
+snapshot = false
+
+[[step]]
+name = "eight: write 4"
+sleep = 0.2
+http = { async = "eight 4", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d4", text = "d4", vector = { "$vector" = 4 } }] } }
+snapshot = false
+
+[[step]]
+name = "eight: write 5"
+sleep = 0.2
+http = { async = "eight 5", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d5", text = "d5", vector = { "$vector" = 5 } }] } }
+snapshot = false
+
+[[step]]
+name = "eight: write 6"
+sleep = 0.2
+http = { async = "eight 6", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d6", text = "d6", vector = { "$vector" = 6 } }] } }
+snapshot = false
+
+[[step]]
+name = "eight: write 7"
+sleep = 0.2
+http = { async = "eight 7", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d7", text = "d7", vector = { "$vector" = 7 } }] } }
+snapshot = false
+
+[[step]]
+name = "eight: the writes are staged"
+sleep = 3
+snapshot = false
+
+[[step]]
+name = "eight: the lease is released"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+# From its sending to its answer: the staging of all of them and their publication.
+[[step]]
+name = "eight: answer 0"
+collect = "eight 0"
+# On RustFS the envelope listings and head writes of the writer's rounds
+# during the hold are timing: requests are compared on local storage.
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "eight: answer 1"
+collect = "eight 1"
+requests = false
+snapshot = false
+
+[[step]]
+name = "eight: answer 2"
+collect = "eight 2"
+requests = false
+snapshot = false
+
+[[step]]
+name = "eight: answer 3"
+collect = "eight 3"
+requests = false
+snapshot = false
+
+[[step]]
+name = "eight: answer 4"
+collect = "eight 4"
+requests = false
+snapshot = false
+
+[[step]]
+name = "eight: answer 5"
+collect = "eight 5"
+requests = false
+snapshot = false
+
+[[step]]
+name = "eight: answer 6"
+collect = "eight 6"
+requests = false
+snapshot = false
+
+[[step]]
+name = "eight: answer 7"
+collect = "eight 7"
+requests = false
+snapshot_parts = ["history", "settings", "rows"]
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+# The first timer round's `commit_failed` (see "first") is timing as well.
+ignore_messages = ["^writer_service event=(idle|published|committer_busy)$", "^writer_busy holder=", "^writer_service event=commit_failed code=storage_unavailable$"]
+snapshot = false
+
+# A new writer is killed after Lance wrote the first version of the four
+# writes' publication: none of them is published, and each answers an error.
+[[step]]
+name = "start a writer that dies"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+events = [{ phase = "after", method = "PUT", path = "/_versions/", do = "crash" }]
+snapshot = false
+
+[[step]]
+name = "four writes, killed after a version"
+# What the dying process reads before the kill is timing.
+requests = false
+snapshot_parts = ["settings", "rows"]
+parallel = [
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k0", text = "k0", vector = { "$vector" = 20 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k1", text = "k1", vector = { "$vector" = 21 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k2", text = "k2", vector = { "$vector" = 22 } }] } },
+  { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k3", text = "k3", vector = { "$vector" = 23 } }] } },
+]
+
+[[step]]
+name = "the dead writer"
+stop = "writer"
+ignore_messages = ["^writer_service event=(idle|published|committer_busy)$", "^writer_busy holder="]
+snapshot = false
+
+[[step]]
+name = "the dead writer's lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "start the writer again"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+# The restarted writer first restores what the killed one left unpublished.
+# Whether that recovery publication lands before this write or inside its
+# step is timing, also from main to main: its requests are compared over the
+# restarted writer's life, at its stop.
+[[step]]
+name = "a write after the crash"
+sleep = 5
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "k0", text = "k0 again", vector = { "$vector" = 30 } }] }, want = 200 }
+snapshot_parts = ["settings", "rows"]
+
+[[step]]
+name = "stop the restarted writer"
+stop = "writer"
+requests = "local"
+ignore_messages = ["^writer_service event=(idle|published|committer_busy)$", "^writer_busy holder="]
+snapshot = false
+
+[[step]]
+name = "start the writer for the mixed run"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+# mixed: the lease is held, so every write is staged and waits; once it
+# is released one publication takes them all, in the order they came.
+[[step]]
+name = "mixed: the writer has released its lease"
+sleep = 2
+snapshot = false
+
+[[step]]
+name = "mixed: the lease is held"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "2999-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "mixed: write 0"
+sleep = 1
+http = { async = "mixed 0", measure = true, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "m0", text = "m0", vector = { "$vector" = 10 } }] } }
+snapshot = false
+
+[[step]]
+name = "mixed: write 1"
+sleep = 1
+http = { async = "mixed 1", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "m1", text = "m1", vector = { "$vector" = 11 } }] } }
+snapshot = false
+
+[[step]]
+name = "mixed: write 2"
+sleep = 1
+http = { async = "mixed 2", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d0", text = "d0 if it is d0", vector = { "$vector" = 12 } }], conditions = { d0 = { field = "root_id", op = "eq", value = "nope" } } } }
+snapshot = false
+
+[[step]]
+name = "mixed: write 3"
+sleep = 1
+http = { async = "mixed 3", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { delete_where = { field = "root_id", op = "eq", value = "d5" } } }
+snapshot = false
+
+[[step]]
+name = "mixed: write 4"
+sleep = 1
+http = { async = "mixed 4", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patches = [{ id = "d2", text = "d2 patched", vector = { "$vector" = 17 } }] } }
+snapshot = false
+
+[[step]]
+name = "mixed: write 5"
+sleep = 1
+http = { async = "mixed 5", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d3", text = "d3", vector = { "$vector" = 3 } }] } }
+snapshot = false
+
+[[step]]
+name = "mixed: write 6"
+sleep = 1
+http = { async = "mixed 6", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d1", text = "d1", vector = { "$vector" = 14 } }] } }
+snapshot = false
+
+[[step]]
+name = "mixed: write 7"
+sleep = 1
+http = { async = "mixed 7", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { deletes = ["d4"] } }
+snapshot = false
+
+[[step]]
+name = "mixed: the writes are staged"
+sleep = 3
+snapshot = false
+
+[[step]]
+name = "mixed: the lease is released"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+# From its sending to its answer: the staging of all of them and their publication.
+[[step]]
+name = "mixed: answer 0"
+collect = "mixed 0"
+# On RustFS the envelope listings and head writes of the writer's rounds
+# during the hold are timing: requests are compared on local storage.
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "mixed: answer 1"
+collect = "mixed 1"
+requests = false
+snapshot = false
+
+[[step]]
+name = "mixed: answer 2"
+collect = "mixed 2"
+requests = false
+snapshot = false
+
+[[step]]
+name = "mixed: answer 3"
+collect = "mixed 3"
+requests = false
+snapshot = false
+
+[[step]]
+name = "mixed: answer 4"
+collect = "mixed 4"
+requests = false
+snapshot = false
+
+[[step]]
+name = "mixed: answer 5"
+collect = "mixed 5"
+requests = false
+snapshot = false
+
+[[step]]
+name = "mixed: answer 6"
+collect = "mixed 6"
+requests = false
+snapshot = false
+
+[[step]]
+name = "mixed: answer 7"
+collect = "mixed 7"
+requests = false
+snapshot_parts = ["history", "settings", "rows"]
+
+[[step]]
+name = "stop the writer at the end"
+stop = "writer"
+ignore_messages = ["^writer_service event=(idle|published|committer_busy)$", "^writer_busy holder="]
+snapshot_parts = ["history", "settings", "rows"]

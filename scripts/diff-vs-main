@@ -528,7 +528,10 @@ class Observer:
         self.steps = {}
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(str(path))
-        self.server.listen(64)
+        # A connect finds a full backlog refused at once (EAGAIN), which the
+        # process reports as storage unavailable: under IO load the accept
+        # thread can lag behind a burst of operations.
+        self.server.listen(4096)
         self.endpoint = f"local-store:{path}"
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -866,6 +869,7 @@ class Run:
         fixture = scenario.get("fixture", {})
         self.keycloak = Keycloak(fixture["keycloak"]) if "keycloak" in fixture else None
         self.namespace = fixture.get("namespace", "diff-fixture")
+        self.history_mode = scenario.get("history")
         self.root.mkdir(parents=True)
         (directory / "diagnostics").mkdir()
         self.environment = dict(os.environ)
@@ -1165,9 +1169,11 @@ fixture = "{self.root / "input.json"}"
             ]
         # A process that stops ends a life of background work (prewarm, version
         # checks, ticks) that runs by the clock: its requests are compared only
-        # with `requests = true`; those of its HTTP steps are compared anyway.
+        # with `requests = true` (or "local"); those of its HTTP steps are
+        # compared anyway.
         if "stop" in step:
-            compared = step.get("requests") is True
+            compared = step.get("requests", False)
+            compared = compared if compared in (True, "local") else False
         else:
             compared = step.get("requests", not maintain)
         if "ignore_requests" in step and "requests" in result:
@@ -1321,6 +1327,9 @@ fixture = "{self.root / "input.json"}"
                 )
             except TimeoutError:
                 return None, "timed out"
+            except (ConnectionError, http.client.RemoteDisconnected):
+                # The server died with the request (a `crash` event).
+                return None, "disconnected"
             if status != 503 or b'"busy"' not in body or attempt == request.get("retry", 0):
                 break
             time.sleep(0.2)
@@ -1367,15 +1376,22 @@ fixture = "{self.root / "input.json"}"
         return result
 
     def http_async(self, request):
-        """A request sent now and recorded by a later `collect` step."""
-        _, port = self.server(request)
+        """A request sent now and recorded by a later `collect` step; with
+        `measure = true`, with the server's storage requests from its sending
+        to its answer."""
+        record, port = self.server(request)
         outcome = concurrent.futures.Future()
         # The step's env as it is now: the thread may start after the step ended.
         variables = {**self.environment, **self.step_env}
+        start = record.stat().st_size if record.exists() else 0
 
         def send():
             status, answer = self.send(request, port, variables)
-            outcome.set_result({"status": status, "answer": answer})
+            result = {"status": status, "answer": answer}
+            if request.get("measure"):
+                end = record.stat().st_size if record.exists() else 0
+                result["requests"] = self.requests(record, start, end)
+            outcome.set_result(result)
 
         threading.Thread(target=send, daemon=True).start()
         return outcome
@@ -1537,13 +1553,39 @@ fixture = "{self.root / "input.json"}"
                     state["settings"] = normalized(body.get("settings"))
                 files = [f["path"] for f in body.get("files", [])]
                 deletions = sum("_deletions/" in f for f in files)
-                history.append(
-                    f"#{body['sequence']} v{body['lance_version']} rows={body['stats']['rows']} "
-                    f"files={len(files)} deletions={deletions} "
-                    + " ".join(text(e) for e in body["envelope_ids"])
-                )
+                envelopes = " ".join(text(e) for e in body["envelope_ids"])
+                if self.history_mode == "added":
+                    # The versions it added are known once the older one is read.
+                    rows = body["stats"]["rows"]
+                    history.append(
+                        (
+                            body["lance_version"],
+                            f"#{body['sequence']} +",
+                            f" rows={rows} deletions={deletions} {envelopes}",
+                        )
+                    )
+                else:
+                    rows = body["stats"]["rows"]
+                    history.append(
+                        f"#{body['sequence']} v{body['lance_version']} rows={rows} "
+                        f"files={len(files)} deletions={deletions} " + envelopes
+                    )
                 previous = body.get("previous_publication_id")
                 manifest = f"{Path(manifest).parent}/{previous}.json" if previous else None
+            if self.history_mode == "added":
+                # How many Lance versions each publication added, not their
+                # numbers; the layout of files is left out.
+                lines = []
+                for n, entry in enumerate(history):
+                    if isinstance(entry, str):
+                        lines.append(entry)
+                        continue
+                    older = next((e for e in history[n + 1 :] if isinstance(e, tuple)), None)
+                    added = entry[0] - (older[0] if older else 0)
+                    lines.append(f"{entry[1]}{added}{entry[2]}")
+                history = lines
+                if state.get("head"):
+                    state["head"]["content"].pop("lance_version", None)
             if "history" in parts:
                 state["history"] = list(reversed(history))
             else:
@@ -1850,7 +1892,7 @@ REQUEST = {
     **dict.fromkeys(
         [
             *("method", "path", "body", "headers", "async", "raw", "hold", "retry", "server"),
-            *("settle", "timeout", "want"),
+            *("settle", "timeout", "want", "measure"),
         ]
     ),
     "metrics": {"port": None, "prefixes": None},
@@ -1877,6 +1919,9 @@ CHANGE["steps"] = [STEP]
 EVENT["steps"] = [STEP]
 SCENARIO = {
     "storage": None,
+    # "added": the history shows how many Lance versions each publication
+    # added instead of their numbers, and no file counts.
+    "history": None,
     "origin": {"pr": None, "base": None, "head": None, "finds": [MATCH]},
     "fixture": {
         **dict.fromkeys(

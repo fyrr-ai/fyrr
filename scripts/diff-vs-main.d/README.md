@@ -86,6 +86,8 @@ head = "e9a1072e"             # the PR head the review probed
 finds = [{ match = 'regex over a difference line', why = "..." }]
 
 storage = ["local"]           # where it runs (default: local and s3)
+history = "added"             # history shows the Lance versions each publication added, not
+                              # their numbers, and no file counts
 
 [fixture]
 documents = 8                 # sources/N.txt of `allowed` and `denied`
@@ -199,6 +201,7 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents",
          want = 200,          # any other status fails the run
          metrics = { port = 3, prefixes = ["fyrr_reader_filter_mask_"] } }
 http = { async = "A", ... }   # sent now; a later step `collect = "A"` records the answer
+http = { async = "A", measure = true, ... }  # and the server's storage requests until it is answered
 http = { raw = "POST ... HTTP/1.1\nContent-Length: 2048\n\n{", hold = 0.5 }  # sent, then dropped
 parallel = [{ ... }, { ... }]  # sent at once; answers in order
 ```
