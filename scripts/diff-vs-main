@@ -902,12 +902,17 @@ class Run:
             )
             self.observer = None
             self.store = self.s3
+            self.copy_prefix = f"{self.prefix}-copy"
+            self.copy_store = self.s3
         else:
             self.s3 = None
             self.storage = directory / "storage"
             self.prefix = str(self.storage).lstrip("/")
             self.store = LocalStore(self.storage)
             self.observer = Observer(directory / "observer.sock", self)
+            copy = directory / "copy-storage"
+            self.copy_prefix = str(copy).lstrip("/")
+            self.copy_store = LocalStore(copy)
             store = f'uri = "file://{self.storage}"\n# fyrr-test-store = {self.observer.endpoint}\n'
         # Lease renewals (every third of the TTL) would make writes depend on time.
         settings = "# fyrr-test-head-check = every\n# fyrr-test-lease-ttl = 15m\n"
@@ -992,6 +997,26 @@ fixture = "{self.root / "input.json"}"
             path = directory / "fyrr.toml"
             path.write_text(config)
             configs[host] = path
+        if fixture.get("copy"):
+            # The commit host's configuration on storage of its own, for `writer namespace
+            # copy --to-config $FYRR_DVM_COPY_CONFIG`; its requests are named `copy:<path>`.
+            directory = self.root / "copy-host"
+            directory.mkdir()
+            config = (
+                configs["commit"]
+                .read_text()
+                .replace(str(self.root / "commit-host" / "mirror"), str(directory / "mirror"))
+            )
+            config = re.sub(r"# fyrr-test-store = .*\n", "", config)
+            if self.s3:
+                config = config.replace(f'/{self.prefix}"', f'/{self.copy_prefix}"')
+            else:
+                config = config.replace(f'file://{self.storage}"', f'file:///{self.copy_prefix}"')
+            assert self.copy_prefix in config, "the copy's storage"
+            path = directory / "fyrr.toml"
+            path.write_text(config)
+            configs["copy"] = path
+            self.environment["FYRR_DVM_COPY_CONFIG"] = str(path)
         return configs
 
     def ported(self, value):
@@ -1002,6 +1027,8 @@ fixture = "{self.root / "input.json"}"
 
     def object_name(self, raw):
         """An object's path below the storage root."""
+        if raw.startswith(self.copy_prefix + "/"):
+            return "copy:" + raw[len(self.copy_prefix) + 1 :]
         return raw[len(self.prefix) + 1 :] if raw.startswith(self.prefix + "/") else raw
 
     # -- steps
@@ -1029,7 +1056,7 @@ fixture = "{self.root / "input.json"}"
             endpoint = os.environ["FYRR_TEST_S3_ENDPOINT"]
             original = self.configs[host].read_text()
             config.write_text(original.replace(f'"{endpoint}"', f'"{proxy.endpoint}"'))
-        argv = [str(binary), "--config", str(config), *step["run"]]
+        argv = [str(binary), "--config", str(config), *self.expanded(step["run"], environment)]
         return argv, environment, self.configs[host].parent, record, proxy
 
     def launched_as(self, child, events, proxy):
@@ -1494,6 +1521,7 @@ fixture = "{self.root / "input.json"}"
         with self.lock:
             paths = set(self.paths)
         paths.update(self.store.list(self.prefix + "/"))
+        paths.update(self.copy_store.list(self.copy_prefix + "/"))
         for raw in list(paths):
             parts = raw.split("/")
             paths.update("/".join(parts[:n]) for n in range(1, len(parts)))
@@ -1806,8 +1834,10 @@ def run_scenario(scenario, sides, side_name, storage, keep):
         if not keep:
             shutil.rmtree(directory, ignore_errors=True)
             if run.s3:
-                for key in run.s3.list(run.prefix + "/"):
-                    run.s3.request("DELETE", key)
+                # The fixture's storage and a copy's (`copy = true`).
+                for prefix in (run.prefix, run.copy_prefix):
+                    for key in run.s3.list(prefix + "/"):
+                        run.s3.request("DELETE", key)
     return run.results, run.unexpected
 
 
@@ -1925,7 +1955,7 @@ SCENARIO = {
     "origin": {"pr": None, "base": None, "head": None, "finds": [MATCH]},
     "fixture": {
         **dict.fromkeys(
-            ["documents", "namespace", "publish", "sources", "incremental", "append", "env"]
+            ["documents", "namespace", "publish", "sources", "incremental", "append", "env", "copy"]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
         "keycloak": dict.fromkeys(["users", "groups", "delay_ms"]),

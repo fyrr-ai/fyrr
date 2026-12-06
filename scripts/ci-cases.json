@@ -177,6 +177,7 @@
       "full:fyrr:test:integration/dense_path::dense_path_and_namespace_contracts_on_local_storage": {"tier": "full", "seconds": 32.088},
       "full:fyrr:test:integration/dense_path::local_storage::local_storage_publishes_and_serves_with_permission_filtering": {"tier": "quick", "seconds": 31.39},
       "full:fyrr:test:integration/dense_path::storage_budget::a_first_read_of_a_source_reads_no_envelope_of_another_source": {"tier": "full", "seconds": 14.2},
+      "full:fyrr:test:integration/dense_path::storage_budget::a_maintenance_run_reads_each_publication_once_on_storage": {"tier": "full", "seconds": 60},
       "full:fyrr:test:integration/dense_path::storage_budget::a_permissions_read_that_changes_nothing_writes_its_cursor_three_times": {"tier": "full", "seconds": 19.0},
       "full:fyrr:test:integration/dense_path::storage_budget::a_sync_with_nothing_due_reads_the_policy_once": {"tier": "full", "seconds": 17.8},
       "full:fyrr:test:integration/dense_path::storage_budget::a_sync_worker_reads_no_more_manifests_as_the_history_grows": {"tier": "full", "seconds": 23.8},
