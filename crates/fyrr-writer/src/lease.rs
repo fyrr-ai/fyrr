@@ -215,13 +215,27 @@ struct HeldHead {
 
 /// The head with no live lease on it, as this build writes it, and the version a
 /// write must replace.
-#[allow(clippy::print_stderr)]
 async fn free_head(
     config: &Config,
 ) -> Result<(Arc<dyn ObjectStore>, Path, UpdateVersion, ServingHead)> {
+    free_head_if_any(config)
+        .await?
+        .ok_or(WriterError::StorageUnavailable)
+}
+
+/// [`free_head`], or none when the namespace has no head yet, as one written
+/// only through the write API has none before its first write.
+#[allow(clippy::print_stderr)]
+async fn free_head_if_any(
+    config: &Config,
+) -> Result<Option<(Arc<dyn ObjectStore>, Path, UpdateVersion, ServingHead)>> {
     let (store, root) = namespace_store(config)?;
     let path = root.join("head.json");
-    let object = store.get(&path).await?;
+    let object = match store.get(&path).await {
+        Ok(object) => object,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let expected = version_of(&object.meta);
     let mut head: ServingHead = fyrr_reader::storage::parse_stored(
         &object.bytes().await?,
@@ -247,7 +261,7 @@ async fn free_head(
         }
         return Err(WriterError::CommitterBusy);
     }
-    Ok((store, path, expected, head))
+    Ok(Some((store, path, expected, head)))
 }
 
 /// A lease that is renewed until it is released.
@@ -306,9 +320,13 @@ impl LeaseGuard {
 
     /// The head, read without taking the lease: a committer that has nothing
     /// to commit never writes it. Fails as `acquire` does while another holds
-    /// the lease.
+    /// the lease, and as `namespace_unavailable` while the namespace has no
+    /// head: there is nothing to commit yet.
     pub(crate) async fn peek(config: &Config) -> Result<ServingHead> {
-        Ok(free_head(config).await?.3)
+        Ok(free_head_if_any(config)
+            .await?
+            .ok_or(WriterError::NamespaceUnavailable)?
+            .3)
     }
 
     pub async fn acquire(config: &Config) -> Result<Arc<Self>> {

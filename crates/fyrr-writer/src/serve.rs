@@ -289,6 +289,9 @@ pub async fn run(
                             eprintln!("writer_service event=committer_busy");
                             "busy"
                         }
+                        // A namespace written only through the API has no head
+                        // before its first write: the timer has nothing to commit.
+                        Err(WriterError::NamespaceUnavailable) if matches!(round, Round::Timer) => "idle",
                         Err(error) => {
                             eprintln!("writer_service event=commit_failed code={}", error.as_str());
                             "failed"

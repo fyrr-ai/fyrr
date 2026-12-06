@@ -4744,3 +4744,37 @@ async fn identity_write_api_delete_is_judged_with_its_revision_on_storage() {
         "the delete, too large with its revision, is quarantined"
     );
 }
+
+/// A namespace written only through the API has no head before its first write:
+/// the timer's turns until then have nothing to commit, and say nothing.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_timer_before_the_first_write_has_nothing_to_commit_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replacen("coalescing_timer='10m'", "coalescing_timer='1s'", 1),
+    )
+    .unwrap();
+    let mut writer = Writer::start(&config, &root, address).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        writer.child.try_wait().unwrap().is_none(),
+        "the writer runs"
+    );
+    let stderr = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    assert!(
+        !stderr.contains("commit_failed"),
+        "a timer turn before the first write failed: {stderr}"
+    );
+    assert!(
+        fyrr_reader::storage::optional_head(&fyrr_core::config::load(&config).unwrap().config)
+            .await
+            .unwrap()
+            .is_none(),
+        "no write came, so the namespace has no head"
+    );
+}
