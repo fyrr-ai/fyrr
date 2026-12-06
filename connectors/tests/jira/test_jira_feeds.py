@@ -269,3 +269,17 @@ def test_jira_first_batch_is_durable_before_a_later_document_failure(jira, jira_
     with pytest.raises(ApiError):
         next(stream)
     assert len(jira_index.published) == 1
+
+
+def test_jira_a_later_scope_project_lost_is_known_from_its_published_issue(jira, jira_index):
+    """Both scope projects have published issues; the one whose issue comes
+    later in the revision view is gone: the run leaves its issues, it does not
+    fail."""
+    jira.project(2)
+    jira.issue(101)
+    jira.issue(102, project=2)
+    jira_index.scope = {"projects": [1, 2]}
+    jira_index.sync()
+    del jira.projects[2]
+    jira_index.sync()
+    assert jira_index.listing() == {jira_index.world.cloud.join(["jira:", ":issue:101"])}

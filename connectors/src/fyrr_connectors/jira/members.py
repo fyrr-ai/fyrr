@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 
-from ..connector import EmailVerification, SourceUser
+from ..connector import EmailVerification, SourceUser, corporate_email
 
 
 def account_id(value: object) -> str:
@@ -40,13 +40,7 @@ class Directory:
         result = []
         for identity, body in sorted(self.accounts.items()):
             address = body.get("emailAddress")
-            approved = (
-                isinstance(address, str)
-                and len(address.encode()) <= 320
-                and address.count("@") == 1
-                and address.rsplit("@", 1)[1].lower() in settings.corporate_domains
-                and not any(c.isspace() or ord(c) < 32 for c in address)
-            )
+            approved = corporate_email(address, settings.corporate_domains)
             result.append(
                 SourceUser(
                     id=user_id(settings.cloud_id, identity),

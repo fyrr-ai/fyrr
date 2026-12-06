@@ -70,11 +70,14 @@ def document(identity, project, issue, comments, context, targets=(), dynamic=Fa
             value = str(value)
         if isinstance(value, str) or (isinstance(value, dict) and value.get("type") == "doc"):
             field_values[key] = value
+    # The bytes of every section's text, each body encoded once.
+    total = 0
     for key, value in field_values.items():
-        body = text(value)
-        if len(body.encode()) > context.limits.document_max_bytes:
+        data = text(value).encode()
+        if len(data) > context.limits.document_max_bytes:
             raise ADFError()
-        for partno, unit in enumerate(units(body)):
+        total += len(data)
+        for partno, unit in enumerate(units(data)):
             sections.append(
                 Section(text=unit, location=Location(kind="field", label=key, index=partno))
             )
@@ -98,9 +101,11 @@ def document(identity, project, issue, comments, context, targets=(), dynamic=Fa
                 readers = (
                     policy_token(identity.cloud, project.id, number_level(fields), target[1:]),
                 )
-        if len(body.encode()) > context.limits.document_max_bytes:
+        data = body.encode()
+        if len(data) > context.limits.document_max_bytes:
             raise ADFError()
-        for partno, unit in enumerate(units(body)):
+        total += len(data)
+        for partno, unit in enumerate(units(data)):
             sections.append(
                 Section(
                     text=unit,
@@ -110,7 +115,7 @@ def document(identity, project, issue, comments, context, targets=(), dynamic=Fa
                     ),
                 )
             )
-    if sum(len(section.text.encode()) for section in sections) > context.limits.document_max_bytes:
+    if total > context.limits.document_max_bytes:
         raise ADFError()
     author = (
         fields.get("reporter", {}).get("displayName")
@@ -155,16 +160,13 @@ def number_level(fields):
     return number(value["id"]) if value else None
 
 
-def units(body):
-    part: list[str] = []
-    used = 0
-    for character in body:
-        count = len(character.encode())
-        if used + count > 16384:
-            yield "".join(part)
-            part = []
-            used = 0
-        part.append(character)
-        used += count
-    if part:
-        yield "".join(part)
+def units(data):
+    """`data`, UTF-8, as text in parts of at most 16 KiB, each cut on a
+    character boundary."""
+    start = 0
+    while start < len(data):
+        end = min(start + 16384, len(data))
+        while end < len(data) and data[end] & 0xC0 == 0x80:
+            end -= 1
+        yield data[start:end].decode()
+        start = end

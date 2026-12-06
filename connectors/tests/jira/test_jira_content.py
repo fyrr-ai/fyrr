@@ -1,5 +1,7 @@
 """Fixed Cloud issue acquisition through the connector batch boundary."""
 
+import pytest
+
 
 def test_jira_content_golden(jira):
     from pathlib import Path
@@ -202,3 +204,32 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(jira
     limit = whole.get_total_buffer_size() - 1
     sizes = [changes.get_total_buffer_size() for changes in batches(limit)]
     assert len(sizes) == 2 and max(sizes) <= limit
+
+
+@pytest.mark.parametrize("before", [16383, 16382, 16381, 16380])
+def test_a_body_is_cut_into_parts_on_character_boundaries(before):
+    """Parts of at most 16 KiB, a multibyte character never split."""
+    from fyrr_connectors.jira.render import units
+
+    body = "a" * before + "𝄞é" + "ж" * 9000
+    parts = list(units(body.encode()))
+    assert "".join(parts) == body
+    assert all(len(part.encode()) <= 16384 for part in parts)
+    assert len(parts[0].encode()) > 16384 - 4
+
+
+@pytest.mark.parametrize("comment,published", [(700, True), (1300, False)])
+def test_the_fields_and_comments_together_are_bounded(jira, jira_index, comment, published):
+    """Each body fits the document bound alone; together, over it, the issue
+    is quarantined."""
+    from fake_jira import adf
+
+    from fyrr_connectors.connector import Limits
+
+    jira_index.limits = Limits(max_rows=100, max_bytes=1 << 20, document_max_bytes=2000)
+    jira.issue(101, description=adf("é" * 400))
+    jira.comment(101, 201, body="ж" * (comment // 2))
+    jira_index.sync()
+    root = jira_index.world.cloud.join(["jira:", ":issue:101"])
+    assert (root in jira_index.published) == published
+    assert root in jira_index.revisions or not published

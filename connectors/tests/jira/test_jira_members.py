@@ -15,6 +15,10 @@ from fyrr_connectors.jira.permissions import PolicyGraph
         (["corp.invalid"], "synthetic@corp.invalid", True),
         (["corp.invalid"], "synthetic@external.invalid", False),
         (["corp.invalid"], None, False),
+        (["corp.invalid"], "@corp.invalid", False),
+        (["corp.invalid"], "synthetic\ud800@corp.invalid", False),
+        (["corp.invalid"], "synthetic@sub@corp.invalid", False),
+        (["corp.invalid"], "synthetic user@corp.invalid", False),
     ],
 )
 def test_jira_email_evidence_is_opt_in_returned_corporate_only(
@@ -32,6 +36,27 @@ def test_jira_email_evidence_is_opt_in_returned_corporate_only(
     )
     assert email is None or all(email not in b.cursor for b in batches)
     assert all("U001" not in b.cursor for b in batches)
+
+
+def test_jira_an_address_that_cannot_be_encoded_grants_nothing_an_external_one_would_not(
+    jira, jira_index
+):
+    """A permissions run reads the directory too: an account whose address
+    cannot be encoded gets the grants of an account with an external address."""
+    jira_index.mode = "sync"
+    jira_index.settings["corporate_domains"] = ["corp.invalid"]
+    jira.issue(101)
+    jira.comment(101, 201, visibility={"type": "group", "identifier": "g1"})
+
+    def granted(email):
+        jira.users["U001"]["emailAddress"] = email
+        return [(b.documents, b.container_grants) for b in jira_index.run("permissions")]
+
+    assert granted("synthetic\ud800@corp.invalid") == granted("synthetic@external.invalid")
+    users = [u for b in jira_index.run("members") for u in b.users if u.id.endswith(":U001")]
+    assert [(u.email, u.email_verification) for u in users] == [
+        (None, EmailVerification.UNVERIFIED)
+    ]
 
 
 @pytest.mark.parametrize("active,kind", [(False, "atlassian"), (True, "app"), (True, "customer")])

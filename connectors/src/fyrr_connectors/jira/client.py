@@ -61,7 +61,10 @@ class Client:
             if isinstance(body, _http.Retry):
                 return body
             if response.headers.get("Date"):
-                clock = parsedate_to_datetime(response.headers["Date"])
+                try:
+                    clock = parsedate_to_datetime(response.headers["Date"])
+                except (ValueError, TypeError, OverflowError):
+                    raise ApiError("clock_header_invalid") from None
                 if clock.tzinfo is None:
                     raise ApiError("clock_header_invalid")
                 self.now = int(clock.timestamp())
