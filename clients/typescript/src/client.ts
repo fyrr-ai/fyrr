@@ -262,7 +262,7 @@ export class Client {
     let body: string | undefined;
     if (route.body !== undefined) {
       headers["Content-Type"] = "application/json";
-      body = JSON.stringify(route.body, serialize);
+      body = encode(route.body);
     }
     for (let attempt = 0; ; attempt++) {
       let response: TransportResponse | undefined;
@@ -397,7 +397,7 @@ function decode(response: TransportResponse): unknown {
   let body: unknown;
   let parsed = true;
   try {
-    body = JSON.parse(response.text, revive as Parameters<typeof JSON.parse>[1]);
+    body = parse(response.text);
   } catch {
     parsed = false;
   }
@@ -410,6 +410,29 @@ function decode(response: TransportResponse): unknown {
     code = (body as { error?: unknown }).error;
   }
   throw new FyrrError(response.status, typeof code === "string" ? code : undefined, retryAfterMs(response.retryAfter));
+}
+
+/**
+ * An integer token of 16 or more digits, outside a fraction and an exponent: every
+ * integer a `number` cannot hold exactly has one. A string may hold such digits too,
+ * which only takes the slower path.
+ */
+const LONG_INTEGER = /(?<![\d.eE+-])-?\d{16,}(?![\d.eE])/;
+
+/** The answer as JSON. The reviver, which runs once per value, only when it can change one. */
+function parse(text: string): unknown {
+  return LONG_INTEGER.test(text) ? JSON.parse(text, revive as Parameters<typeof JSON.parse>[1]) : JSON.parse(text);
+}
+
+/** A request body as JSON. The replacer, which runs once per value, only for a body with a `bigint`. */
+function encode(body: unknown): string {
+  try {
+    return JSON.stringify(body);
+  } catch (error) {
+    // `JSON.stringify` throws a TypeError on a bigint; any other failure fails again below.
+    if (!(error instanceof TypeError)) throw error;
+  }
+  return JSON.stringify(body, serialize);
 }
 
 /** An integer that a `number` cannot hold exactly is a `bigint`; the text of the answer says. */
