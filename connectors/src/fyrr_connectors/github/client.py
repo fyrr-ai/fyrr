@@ -95,6 +95,9 @@ class Client:
         self.refresh: Callable[[], None] | None = None
         self.server_time = datetime.now(UTC)
         self._wait = 0.0
+        # A rate limit that ran out on an answer and resets later than the wait
+        # budget: the answer stands, and the next call fails with it.
+        self._limited: ValueError | None = None
 
     def request(
         self,
@@ -122,6 +125,11 @@ class Client:
     def _request(self, method, path, params, body, token, *, _retry):
         self._wait = 0
         credential = token if token is not None else self.token() if self.token else None
+        # Checked right before sending: getting the credential may itself have
+        # been the answer that ended the rate limit.
+        if self._limited is not None:
+            pending, self._limited = self._limited, None
+            raise pending
         with _http.response(
             self.session, method, self.origin + path, credential, params=params, json=body
         ) as response:
@@ -144,7 +152,10 @@ class Client:
             )
             if 200 <= status < 300:
                 if response_headers.get("X-RateLimit-Remaining") == "0":
-                    self._wait = delay(response_headers, status, _retry.attempt)
+                    try:
+                        self._wait = delay(response_headers, status, _retry.attempt)
+                    except ValueError as error:
+                        self._limited = error
                 return _http.decode_json(
                     data, ValueError("github_response_invalid")
                 ), response_headers
@@ -233,7 +244,8 @@ class Client:
     def pages(
         self, path: str, params=None, *, key: str | None = None, repository: int | None = None
     ) -> Iterator[list[dict[str, Any]]]:
-        arguments = {**(params or {}), "per_page": 100}
+        arguments = {**(params or {})}
+        arguments.setdefault("per_page", 100)
         current = 1
         count = 0
         for _ in range(_http.MAX_PAGES):

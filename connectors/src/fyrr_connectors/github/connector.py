@@ -50,6 +50,16 @@ from .permissions import AccessSnapshot, container
 from .tree import Tree
 
 QUARANTINE = (Section(text="\0"),)
+_RENDERED = re.compile(r"[0-9a-f]{64}")
+
+
+def _stamped(known: str, stamp: str) -> bool:
+    """Whether `known` is a file's revision rendered at `stamp`."""
+    return (
+        known[64:65] == ":"
+        and known[65:] == stamp
+        and _RENDERED.fullmatch(known, 0, 64) is not None
+    )
 
 
 class GitHub(Connector[Settings, Scope]):
@@ -288,11 +298,13 @@ class GitHub(Connector[Settings, Scope]):
             known = self._lookup(change.root_id)
             if isinstance(change, Upsert) and change.source_revision == known:
                 return
+            encoded = None
             if isinstance(change, Upsert):
                 # A document the contract rejects, or that is too large, is
                 # replaced by the quarantine marker and keeps its revision.
                 try:
-                    rejected = document_changes([change]).get_total_buffer_size() > limits.max_bytes
+                    encoded = document_changes([change])
+                    rejected = encoded.get_total_buffer_size() > limits.max_bytes
                 except ContractViolation:
                     rejected = True
                 if rejected:
@@ -303,7 +315,9 @@ class GitHub(Connector[Settings, Scope]):
                             source_uri="https://github.com", source_type="github-document"
                         ),
                     )
-            encoded = document_changes([change])
+                    encoded = None
+            if encoded is None:
+                encoded = document_changes([change])
             if encoded.get_total_buffer_size() > limits.max_bytes:
                 raise ValueError("github_batch_limit")
             weight = batch_weight(encoded)
@@ -383,15 +397,16 @@ class GitHub(Connector[Settings, Scope]):
                 for file in files:
                     stamp = f"{file.blob}:{repository_revision}:{file.commit}"
                     known = self._lookup(file.root)
-                    if known and re.fullmatch(r"[0-9a-f]{64}:" + re.escape(stamp), known):
+                    if known and _stamped(known, stamp):
                         continue
                     try:
                         if file.size > limits.document_max_bytes:
                             raise render.InvalidDocument
                         body = self.tree.blob(repo, file)
+                        # Only the latest commit of the file is read.
                         commits = self.client.pages(
                             repo.path + "/commits",
-                            {"sha": commit, "path": file.path},
+                            {"sha": commit, "path": file.path, "per_page": 1},
                             repository=repo.id,
                         )
                         latest = next(commits, [])

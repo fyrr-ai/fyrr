@@ -1,5 +1,7 @@
 """App identity/auth, bounded rate waits and hostile REST responses."""
 
+import time
+
 import pytest
 
 from fyrr_connectors import _http
@@ -216,3 +218,56 @@ def test_cursor_contains_only_validated_ids_timestamps_digests(github, index, fi
     with pytest.raises(ValueError, match="cursor_invalid"):
         list(index.run(cursor=json.dumps(state)))
     assert "synthetic-author" not in index.cursor and "@" not in index.cursor
+
+
+def test_an_answer_that_ends_the_rate_limit_stands_and_the_next_call_waits_or_fails(
+    github, monkeypatch
+):
+    original = github._answer
+    reset = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 3600)}
+
+    def answer(method, path, params):
+        status, body, headers = original(method, path, params)
+        return status, body, {**headers, **reset}
+
+    monkeypatch.setattr(github, "_answer", answer)
+    api = Client(github.origin)
+    api.token = lambda: github.token
+    assert api.get("/repositories/1")["full_name"] == "synthetic/repo-1"
+    with pytest.raises(ValueError, match="rate_wait_budget"):
+        api.get("/repositories/1")
+    assert github.sleeps == []
+    assert [path for _, path, _ in github.requests] == ["/repositories/1"]
+    # A reset within the budget is waited for before the next call, as before.
+    reset["X-RateLimit-Reset"] = str(int(time.time()) + 10)
+    api.get("/repositories/1")
+    api.get("/repositories/1")
+    assert len(github.sleeps) == 1 and 9 <= github.sleeps[0] <= 11
+
+
+@pytest.mark.parametrize("refusal", [None, "/repos/synthetic/repo-1/issues/1"])
+def test_a_token_answer_that_ends_the_rate_limit_lets_no_request_leave(
+    github, index, monkeypatch, refusal
+):
+    """The first token, or one refreshed after a 401 at `refusal`: the call
+    that needed it is not sent."""
+    github.topic()
+    original = github._answer
+    refused = {"done": refusal is None}
+    reset = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 3600)}
+
+    def answer(method, path, params):
+        if path == refusal and not refused["done"]:
+            refused["done"] = True
+            return 401, {"message": "synthetic-auth-error"}, {}
+        status, body, headers = original(method, path, params)
+        if path.endswith("/access_tokens") and refused["done"]:
+            headers = {**headers, **reset}
+        return status, body, headers
+
+    monkeypatch.setattr(github, "_answer", answer)
+    with pytest.raises(ValueError, match="rate_wait_budget"):
+        index.sync()
+    method, path, _ = github.requests[-1]
+    assert (method, path) == ("POST", "/app/installations/20/access_tokens")
+    assert github.sleeps == []

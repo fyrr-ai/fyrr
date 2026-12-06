@@ -85,11 +85,12 @@ CONFIG
 }
 
 # Port 0 lets the kernel choose a free port at bind time. The child prints
-# its endpoint only after it owns the listener.
+# its endpoint only after it owns the listener. A loaded host can take more
+# than ten seconds to start Python; wait up to a minute.
 python3 "$EXAMPLE/toy-embeddings.py" 0 >"$WORK/embeddings.log" &
 EMBEDDINGS_PID=$!
 EMBEDDINGS_ENDPOINT=
-for _ in $(seq 1 50); do
+for _ in $(seq 1 300); do
   kill -0 "$EMBEDDINGS_PID" 2>/dev/null || fail "the toy embeddings service exited during startup"
   if [[ -s "$WORK/embeddings.log" ]] && IFS= read -r announcement <"$WORK/embeddings.log"; then
     EMBEDDINGS_ENDPOINT="${announcement#toy embeddings at }"
