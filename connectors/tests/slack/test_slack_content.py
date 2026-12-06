@@ -538,3 +538,63 @@ def test_a_quiet_run_emits_nothing_for_a_completed_window(slack, slack_index):
     slack.edit("C001", early[-1], "Early 19, edited.")
     assert any(key.endswith(early[0].replace(".", "")) for key in slack_index.sync())
     assert not any(key.endswith(early[0].replace(".", "")) for key in slack_index.sync())
+
+
+def test_a_completion_that_cannot_connect_waits_for_nothing(slack, slack_index, monkeypatch):
+    """The read of A before the edge cannot connect: no retry, no wait, and the
+    run ends with B's edit and the old window's delete."""
+    import requests
+
+    old, early, late = crossing_edge(slack)
+    slack_index.sync()
+    slack.remove("C001", old[0])
+    slack.edit("C001", late[-1], "Late 4, edited.")
+    original = slack.handle
+    refused = []
+
+    def unreachable(method, params, token):
+        if method == "conversations.history" and params.get("oldest") == early[0]:
+            refused.append(params)
+            raise requests.ConnectionError("synthetic connection failure")
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", unreachable)
+    slack_index.sync()
+    assert len(refused) == 1 and slack.sleeps == []
+    assert not any(key.endswith(old[0].replace(".", "")) for key in slack_index.revisions)
+    assert "Late 4, edited." in bodies(slack_index.published)
+
+
+def test_after_a_failed_completion_no_other_is_tried(slack, slack_index, monkeypatch):
+    """Two channels, each with a window across the edge: the first completion
+    cannot connect, and the second is not tried in that run."""
+    import requests
+
+    slack.channel("C002", "second")
+
+    def both(text, seconds):
+        ts = slack.post("C001", text, seconds=seconds)["ts"]
+        slack.post("C002", text, ts=ts)
+        return ts
+
+    for n in range(6):
+        both(f"Old {n}.", 2400)
+    first = both("Early 0.", 2400)
+    for n in range(1, 20):
+        both(f"Early {n}.", 180)
+    both("Late 0.", 1200)
+    for n in range(1, 5):
+        both(f"Late {n}.", 60)
+    slack_index.sync()
+    original = slack.handle
+    tried = []
+
+    def unreachable(method, params, token):
+        if method == "conversations.history" and params.get("oldest") == first:
+            tried.append(params["channel"])
+            raise requests.ConnectionError("synthetic connection failure")
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", unreachable)
+    slack_index.sync()
+    assert len(tried) == 1 and slack.sleeps == []

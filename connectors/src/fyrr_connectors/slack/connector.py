@@ -109,6 +109,8 @@ class Slack(Connector[Settings, Scope]):
         self.migrations = {}
         #: Windows a content run read in part, completed at its end (`_complete`).
         self.partial = []
+        #: Whether a completion failed this run: none is tried after it.
+        self.partial_failed = False
         self.names = {}
         self.labels = {key: item.name for key, item in self.channels.items()}
 
@@ -327,6 +329,8 @@ class Slack(Connector[Settings, Scope]):
             # The names of authors who wrote before the edge only are read here.
             return self._change(channel, "window", window.start, owners[0].messages)
         except (ApiError, ValueError):
+            # Slack refused or did not answer: no further completion this run.
+            self.partial_failed = True
             return None
         finally:
             self.client.patient = True
@@ -442,6 +446,8 @@ class Slack(Connector[Settings, Scope]):
         # after everything else: a further revision of each, or nothing where
         # the read fails or its channel left the run.
         for partial, prior in self.partial:
+            if self.partial_failed:
+                break
             if partial[0].id not in self.channels:
                 continue
             change = self._complete(*partial)

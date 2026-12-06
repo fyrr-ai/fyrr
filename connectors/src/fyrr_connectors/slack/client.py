@@ -3,11 +3,15 @@
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
+import requests
+
 from .. import _http
 from .._http import session as session
 from .._http import time as time
 
 GONE = frozenset({"channel_not_found", "not_in_channel"})
+#: Connect and read timeouts of an impatient call (`Client.patient`).
+IMPATIENT_TIMEOUT = (3, 10)
 
 
 class ApiError(_http.ApiError):
@@ -22,8 +26,9 @@ class Client:
         self.token = token
         self.session = session()
         self.now = int(datetime.now(UTC).timestamp()) * 1_000_000
-        #: False: an answer to retry (a rate limit, a server error) fails the
-        #: call at once instead of waiting for it.
+        #: False: a call that fails to connect, times out (after a short
+        #: wait), or is answered with a rate limit or a server error fails at
+        #: once, without a retry or a wait.
         self.patient = True
 
     def get(self, method, **params):
@@ -47,9 +52,22 @@ class Client:
         lambda: ApiError("rate_wait_budget"),
     )
     def _get(self, method, params, *, _retry):
+        if self.patient:
+            return self._answer(method, params, _retry, (10, 30))
+        try:
+            return self._answer(method, params, _retry, IMPATIENT_TIMEOUT)
+        except (requests.RequestException, OSError):
+            raise ApiError("transport_failure") from None
+
+    def _answer(self, method, params, _retry, timeout):
         verb = "POST" if method == "auth.test" else "GET"
         with _http.response(
-            self.session, verb, self.origin + "/api/" + method, self.token, params=params
+            self.session,
+            verb,
+            self.origin + "/api/" + method,
+            self.token,
+            params=params,
+            timeout=timeout,
         ) as response:
             body = _http.json_response(response, _retry, ApiError, _http.MAX_RESPONSE)
             if isinstance(body, _http.Retry):
