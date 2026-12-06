@@ -230,22 +230,21 @@ class Slack(Connector[Settings, Scope]):
             )
             for stamp in selected
         ]
+        changes = [self._change(channel, "window", item.start, item.messages) for item in windows]
         # A window that began before the edge and that no range read in full
-        # is rebuilt from the edge on, without its earlier messages. Its change
-        # waits until the run has read everything else (`_complete`).
-        partial = {
-            anchor.start: anchor
+        # is rebuilt from the edge on, without its earlier messages: emitted as
+        # it is, as main does, and completed after the run read the rest.
+        crossing = {
+            anchor.start
             for anchor in anchors
             if anchor.start < oldest <= anchor.end
             and not any(start <= anchor.start and anchor.end <= end for start, end in scanned)
         }
-        changes = []
-        for item in windows:
-            change = self._change(channel, "window", item.start, item.messages)
-            if item.start in partial:
-                self.partial.append((channel, oldest, anchors, known_threads, item, change))
-            else:
-                changes.append(change)
+        partial = [
+            (channel, oldest, anchors, known_threads, item)
+            for item in windows
+            if item.start in crossing
+        ]
         for anchor in anchors:
             if any(
                 start <= anchor.start and anchor.end <= end for start, end in scanned
@@ -289,38 +288,42 @@ class Slack(Connector[Settings, Scope]):
         ledger = {pair[0]: pair for pair in previous.anchors}
         for item in windows:
             ledger[item.start] = [item.start, item.end]
-        return thread_changes + changes, ChannelCursor(
-            frontier,
-            wmarker,
-            tmarker,
-            self.client.now,
-            self.client.now if wcomplete and tcomplete else (previous.start or frontier),
-            [ledger[key] for key in sorted(ledger)],
+        return (
+            thread_changes + changes,
+            partial,
+            ChannelCursor(
+                frontier,
+                wmarker,
+                tmarker,
+                self.client.now,
+                self.client.now if wcomplete and tcomplete else (previous.start or frontier),
+                [ledger[key] for key in sorted(ledger)],
+            ),
         )
 
-    def _complete(self, channel, oldest, anchors, known_threads, window, change):
-        """The change of `window`, which began at most `EXTENSION` before the
-        edge `oldest` of its run: its messages before the edge are read now, at
-        the end of the run, and it is rebuilt with them. Where that read fails,
-        its window began earlier, or the rebuilt window does not hold every
-        message of `window` alone, `change`: the window as the run built it."""
+    def _complete(self, channel, oldest, anchors, known_threads, window):
+        """`window` with its messages before the run's edge `oldest`, read now,
+        at the end of the run, if it began at most `EXTENSION` before the edge.
+        None, and the window stays as the run emitted it, where that read fails,
+        the channel changed, or the rebuilt window does not hold every message
+        of `window` alone."""
         if oldest - window.start > EXTENSION:
-            return change
+            return None
         try:
             earlier = self._messages(
                 history(self.client, channel, window.start, oldest - 1), known_threads
             )
             if Channel.read(self.client, channel.id) != channel:
-                return change
+                return None
         except (ApiError, ValueError):
-            return change
+            return None
         rebuilt = build(earlier + list(window.messages), anchors)
         held = {item.ts for item in window.messages}
         owners = [item for item in rebuilt if held & {m.ts for m in item.messages}]
         if len(owners) != 1 or owners[0].start != window.start:
-            return change
+            return None
         if not held <= {m.ts for m in owners[0].messages}:
-            return change
+            return None
         return self._change(channel, "window", window.start, owners[0].messages)
 
     def content(self, cursor):
@@ -403,7 +406,7 @@ class Slack(Connector[Settings, Scope]):
 
         for identity, channel in list(self.channels.items()):
             try:
-                changes, state = self._content_channel(
+                changes, partial, state = self._content_channel(
                     channel, self.state.channels.get(identity, ChannelCursor())
                 )
             except ApiError as error:
@@ -418,21 +421,37 @@ class Slack(Connector[Settings, Scope]):
                 if isinstance(change, Upsert)
                 and any(section.text == "\0" for section in change.sections)
             }
+            # What a window read in part was published as before the run.
+            prior = {
+                key: self.known.get(key)
+                for key in (
+                    root(self.identity.workspace, item[0].id, "window", item[4].start)
+                    for item in partial
+                )
+            }
             for change in changes:
                 yield from take(change, bad)
             self.state.channels[identity] = state
-        # The windows read in part, completed after everything else: their
-        # extra reads delay nothing else, and a failed one leaves the window as
-        # the run built it.
-        for partial in self.partial:
+            self.partial += [(item, prior) for item in partial]
+        # The windows read in part, emitted as main emits them, are completed
+        # after everything else: a further revision of each, or nothing where
+        # the read fails or its channel left the run.
+        for partial, prior in self.partial:
+            if partial[0].id not in self.channels:
+                continue
             change = self._complete(*partial)
-            bad = (
-                {change.root_id}
-                if isinstance(change, Upsert)
+            if change is None or (
+                isinstance(change, Upsert)
                 and any(section.text == "\0" for section in change.sections)
-                else set()
-            )
-            yield from take(change, bad)
+            ):
+                continue
+            if change.source_revision == prior[change.root_id] and change.root_id in pending:
+                # Completed as published before the run, and the run's own
+                # change not handed over yet: nothing changed.
+                del pending[change.root_id], weights[change.root_id]
+                self.known[change.root_id] = change.source_revision
+                continue
+            yield from take(change, set())
         self.state.channels = {
             key: value for key, value in self.state.channels.items() if key in self.channels
         }
