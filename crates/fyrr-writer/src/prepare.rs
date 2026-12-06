@@ -1897,7 +1897,7 @@ mod tests {
     }
     /// Roots of every shape a permission read holds: escapes, text outside
     /// ASCII, no readers, containers, and grants after documents.
-    fn held_roots(config: &Config) -> HeldPermissions {
+    fn held_roots() -> HeldPermissions {
         let mut held = HeldPermissions::new(crate::batch::Limits {
             max_rows: 256,
             max_bytes: u64::MAX,
@@ -1905,7 +1905,8 @@ mod tests {
             row_error: None,
             retention_days: None,
         });
-        let token = |t: &str| crate::apply::reader_token(config, "sync", t).unwrap();
+        // Readers as they are held: tokens of the hashing key's digest width.
+        let token = |t: &str| digest(t.as_bytes());
         let ids = ["a", "quote\"back\\slash", "line\nbreak\u{1}", "žluťoučký kůň 🐎", "x"];
         for (n, id) in ids.iter().enumerate() {
             let document = fyrr_core::connector::DocumentPermission {
@@ -1937,7 +1938,7 @@ mod tests {
     #[test]
     fn a_permission_part_holds_the_most_roots_whose_encoding_fits() {
         let config = with_sources(&["sync"]);
-        let mut held = held_roots(&config);
+        let mut held = held_roots();
         let state = initial_cursor(&config, "sync", SyncKind::Permissions);
         let header = permission_envelope(
             &config, "sync", (Vec::new(), Vec::new()), None, false, &state, &None,
