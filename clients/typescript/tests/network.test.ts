@@ -218,11 +218,17 @@ test("an answer without a long integer parses to the same values, and one with i
     '{"vector":[0.12345678901234567,-0.98765432109876543,1.2345678901234567e-7],"n":1234567890123456,"e":1e+1234567890123456}',
     '{"id":"12345678901234567890","digest":"sha256:0123456789012345678901234567890123456789","n":9007199254740993}',
     '{"vector":[0.12345678901234567],"nested":[{"deep":[-18446744073709551615]}],"safe":9007199254740991}',
+    // Alone in their answers: a negative one, and 2^53, the smallest beyond a
+    // `number`, with exactly 16 digits.
+    '{"n":-9007199254740993}',
+    '{"n":9007199254740992}',
   ];
   const expected = [
     { vector: [0.12345678901234567, -0.98765432109876543, 1.2345678901234567e-7], n: 1234567890123456, e: Infinity },
     { id: "12345678901234567890", digest: "sha256:0123456789012345678901234567890123456789", n: 9007199254740993n },
     { vector: [0.12345678901234567], nested: [{ deep: [-18446744073709551615n] }], safe: 9007199254740991 },
+    { n: -9007199254740993n },
+    { n: 9007199254740992n },
   ];
   let next = 0;
   const { url, server } = await serve((_request, response) => response.end(answers[next++]));
