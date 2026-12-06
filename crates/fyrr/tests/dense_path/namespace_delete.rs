@@ -761,3 +761,65 @@ async fn delete_run_again_after_the_fence_was_removed_syncs_the_directory_on_loc
         );
     }
 }
+
+/// A deletion killed between the unlink of an object in a subdirectory of the
+/// namespace, such as `policy/`, and the sync of that directory leaves the
+/// directory empty and the unlink unsynced; no listing shows it. Run again, the
+/// deletion syncs and removes such a directory before it removes the fence, so
+/// that no removed object can come back without the fence that marks the
+/// deletion.
+#[tokio::test]
+#[ignore = "real CLI namespace deletion and fsync recorder on local storage"]
+async fn delete_run_again_syncs_an_emptied_subdirectory_before_the_fence_on_local_storage() {
+    use futures::TryStreamExt;
+    let (_, commit, root) = without_sources();
+    let config = fyrr_core::config::load(&commit).unwrap().config;
+    let commit = quick_lease(&commit);
+    let name = config.namespace.name.clone();
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+    // A refused export leaves the fence; the objects removed but the fence, and
+    // `policy/` made again empty, are what the killed run leaves.
+    let missing = root.join("missing-export");
+    let refused = delete_command(&commit, &["delete", "--export", missing.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    let fence = namespace.clone().join(".namespace-delete.json");
+    let objects: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
+    for object in objects.iter().filter(|object| object.location != fence) {
+        store.delete(&object.location).await.unwrap();
+    }
+    let storage = PathBuf::from(config.storage.uri.strip_prefix("file://").unwrap());
+    let directory = storage.join("namespaces").join(&name);
+    std::fs::create_dir_all(directory.join("policy")).unwrap();
+    let log = root.join("delete-subdirectory-syncs.jsonl");
+    std::fs::write(&log, "").unwrap();
+    let again = coordination::host_command(&commit)
+        .env("FYRR_TEST_SYNC_LOG", &log)
+        .args(["writer", "namespace", "delete", "--delete-data", &name])
+        .output()
+        .unwrap();
+    assert!(again.status.success(), "{}", report(&again));
+    assert!(String::from_utf8_lossy(&again.stdout).contains("\"deleted\":true"));
+    let events: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let at = |wanted: &dyn Fn(&Value) -> bool| events.iter().position(wanted);
+    let policy = at(&|event| {
+        event["event"] == "sync"
+            && PathBuf::from(event["path"].as_str().unwrap())
+                .ends_with(format!("namespaces/{name}/policy"))
+    });
+    let unlinked = at(&|event| {
+        event["event"] == "unlink"
+            && PathBuf::from(event["path"].as_str().unwrap()).ends_with(".namespace-delete.json")
+    });
+    assert!(
+        matches!((policy, unlinked), (Some(policy), Some(unlinked)) if policy < unlinked),
+        "policy/ synced before the fence went: {policy:?} {unlinked:?}"
+    );
+    assert!(
+        !directory.exists(),
+        "the namespace's directories are removed"
+    );
+}

@@ -1081,6 +1081,25 @@ impl LocalStore {
         Ok(objects)
     }
 
+    /// Syncs every directory below the directory `location`, from the bottom up,
+    /// and removes the ones left empty: a delete that unlinked an object and
+    /// stopped before it synced the object's directory leaves the unlink in the
+    /// page cache, in a directory that no listing shows. `location` itself is
+    /// synced when one below it went.
+    pub(super) async fn settle_directories(&self, location: Path) -> Result<()> {
+        self.blocking(move |store| {
+            let names = store.names(&location)?;
+            let io = |error| failure(&store.root_path.join(names.join("/")), error);
+            let chain = match store.chain(&names, false) {
+                Ok(chain) => chain,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(io(error)),
+            };
+            settle_below(chain.last().expect("the chain starts at the root")).map_err(io)
+        })
+        .await
+    }
+
     /// Syncs the directory of `location`, and the one that holds it, when the
     /// object is not in it: a delete that unlinked it may have stopped before
     /// that sync. An object that is there is left as it is, and a missing
@@ -1261,6 +1280,53 @@ impl LocalStore {
                 source: Box::new(error),
             })?
     }
+}
+
+/// Syncs each directory below `directory`, deepest first, and removes the empty
+/// ones; `directory` is synced when one of its entries went.
+fn settle_below(directory: &Directory) -> std::io::Result<()> {
+    let mut removed = false;
+    for entry in rustix::fs::Dir::read_from(&directory.file)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), "." | "..") {
+            continue;
+        }
+        let below = match rustix::fs::openat(
+            &directory.file,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => Directory {
+                file: File::from(file),
+                path: directory.path.join(&name),
+            },
+            // Not a directory, a symlink, or removed since the read.
+            Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP | rustix::io::Errno::NOENT) => {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        settle_below(&below)?;
+        below.sync()?;
+        match rustix::fs::unlinkat(
+            &directory.file,
+            name.as_str(),
+            rustix::fs::AtFlags::REMOVEDIR,
+        ) {
+            Ok(()) => removed = true,
+            // Not empty, or removed since.
+            Err(
+                rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST | rustix::io::Errno::NOENT,
+            ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if removed {
+        directory.sync()?;
+    }
+    Ok(())
 }
 
 /// Flushes each directory that is an entry of `directory`, except `skip`.
