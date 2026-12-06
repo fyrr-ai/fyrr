@@ -1076,6 +1076,30 @@ impl LocalStore {
         Ok(objects)
     }
 
+    /// Syncs the directory of `location`, and the one that holds it, when the
+    /// object is not in it: a delete that unlinked it may have stopped before
+    /// that sync. An object that is there is left as it is, and a missing
+    /// directory needs nothing.
+    pub(super) async fn sync_absent(&self, location: Path) -> Result<()> {
+        self.blocking(move |store| {
+            let place = match store.place(&location, false) {
+                Ok(place) => place,
+                Err(Error::NotFound { .. }) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let io = |error| failure(&place.path, error);
+            let parent = place.parent();
+            if parent.entry(&place.name).map_err(io)?.is_none() {
+                parent.sync().map_err(io)?;
+                if let Some(above) = place.chain.len().checked_sub(2) {
+                    place.chain[above].sync().map_err(io)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub(super) async fn delete_if_match(&self, location: Path, expected: String) -> Result<()> {
         self.blocking(move |store| {
             let place = store.place(&location, false)?;
@@ -1083,6 +1107,10 @@ impl LocalStore {
             let (root, parent) = (&place.chain[0], place.parent());
             store.reap(root).map_err(io)?;
             let Some(key) = store.key(&place).map_err(io)? else {
+                // Possibly unlinked by a delete that stopped before it synced the
+                // directory: the directory is owed that sync before the object is
+                // answered missing, as by `delete_blocking`.
+                parent.sync().map_err(io)?;
                 return Err(io(ErrorKind::NotFound.into()));
             };
             if version_tag(read_version(&key.file).map_err(io)?) != expected {

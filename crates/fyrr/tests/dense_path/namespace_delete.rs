@@ -719,3 +719,45 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
     let left: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// A deletion that stopped right after it removed the fence, before it synced the
+/// namespace's directory, leaves that directory without objects. Run again, it
+/// finds no head, no fence and no object, and answers the namespace deleted only
+/// after it synced the directory, so that the removal of the fence is durable.
+#[tokio::test]
+#[ignore = "real CLI namespace deletion and fsync recorder on local storage"]
+async fn delete_run_again_after_the_fence_was_removed_syncs_the_directory_on_local_storage() {
+    let (_, commit, root) = without_sources();
+    let config = fyrr_core::config::load(&commit).unwrap().config;
+    let commit = quick_lease(&commit);
+    let name = config.namespace.name.clone();
+    let deleted = delete_command(&commit, &["delete", "--delete-data", &name]);
+    assert!(deleted.status.success(), "{}", report(&deleted));
+    // The directory the stopped deletion left: its fence unlinked, and the
+    // directory neither synced nor removed.
+    let storage = PathBuf::from(config.storage.uri.strip_prefix("file://").unwrap());
+    let directory = storage.join("namespaces").join(&name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let log = root.join("delete-again-syncs.jsonl");
+    std::fs::write(&log, "").unwrap();
+    let again = coordination::host_command(&commit)
+        .env("FYRR_TEST_SYNC_LOG", &log)
+        .args(["writer", "namespace", "delete", "--delete-data", &name])
+        .output()
+        .unwrap();
+    assert!(again.status.success(), "{}", report(&again));
+    assert!(String::from_utf8_lossy(&again.stdout).contains("\"deleted\":true"));
+    let synced: Vec<PathBuf> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "sync" && event["directory"] == true)
+        .map(|event| PathBuf::from(event["path"].as_str().unwrap()))
+        .collect();
+    for directory in [format!("namespaces/{name}"), "namespaces".to_owned()] {
+        assert!(
+            synced.iter().any(|path| path.ends_with(&directory)),
+            "{directory} was not synced before the answer: {synced:?}"
+        );
+    }
+}
