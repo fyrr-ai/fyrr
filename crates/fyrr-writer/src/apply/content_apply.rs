@@ -924,6 +924,78 @@ mod tests {
         std::fs::remove_dir_all(storage).ok();
     }
 
+    /// A condition on a stored document whose time has a year in UTC outside
+    /// 0000-9999 has no answer, as one that is not of the schema, so the
+    /// committer refuses its envelope (`document_invalid`): Lance cannot plan
+    /// such a time, and main's scan of it failed the commit at every retry
+    /// (#399 N129). A time inside the range is answered.
+    #[tokio::test]
+    async fn a_condition_of_a_year_lance_cannot_plan_has_no_answer() {
+        let (mut config, storage) = crate::lease::tests::local_config("condition-years");
+        config.namespace.settings.attributes.insert(
+            "modified".into(),
+            fyrr_core::attributes::AttributeType::Datetime,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, false),
+            Field::new(
+                "modified",
+                DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["s"])),
+                Arc::new(StringArray::from(vec!["first"])),
+                Arc::new(
+                    arrow_array::TimestampMicrosecondArray::from(vec![1_767_225_600_000_000])
+                        .with_timezone("UTC"),
+                ),
+            ],
+        )
+        .unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            storage.join("rows.lance").to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let change = |op: &str, value: &str| EnvelopeDocument {
+            root_id: "first".into(),
+            intent: DocumentIntent::Replace,
+            source_revision: Some("r".into()),
+            revision_order: None,
+            expected_prior_revision: None,
+            permission_revision: None,
+            records: 1,
+            patch: None,
+            condition: Some(
+                serde_json::from_value(
+                    serde_json::json!({"field": "modified", "op": op, "value": value}),
+                )
+                .unwrap(),
+            ),
+        };
+        let previous = BTreeMap::from([("first".to_owned(), DocumentState::default())]);
+        for (condition, answer) in [
+            (change("gte", "0000-01-01T00:00:00+01:00"), None),
+            (change("lt", "9999-12-31T23:59:59-01:00"), None),
+            (change("gte", "0000-01-01T00:00:00Z"), Some(true)),
+            (change("gt", "9999-12-31T23:59:59Z"), Some(false)),
+        ] {
+            let met = conditions_met(&config, &dataset, "s", &[condition], &previous)
+                .await
+                .unwrap();
+            assert_eq!(met[&0], answer);
+        }
+        std::fs::remove_dir_all(storage).ok();
+    }
+
     /// What a page held of roots that were skipped is let go before the next page
     /// is read: one page of stored rows at a time. Each root taken has its own rows.
     #[tokio::test]

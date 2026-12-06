@@ -1,0 +1,70 @@
+# Times of a year Lance cannot plan in the write API (#399 N129), the probe of
+# the review of #964: `filter_sql` also checks conditions, `delete_where` and
+# `patch_where`. A time whose year in UTC leaves 0000-9999 is refused when the
+# request arrives: `condition_invalid` or `filter_invalid`. On main, a condition
+# on a new document passed with 200 and wrote it, and a `delete_where` was
+# accepted and then failed the commit at every retry, which stuck the
+# namespace: its request has no answer within 15 s, and the writes after it
+# none either.
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = false
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write", "admin"]
+[writer]
+threads = 2
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "first"
+http = { retry = 100, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { settings = { attributes = { modified = "datetime" } }, upserts = [{ id = "first", text = "first", vector = { "$vector" = 0 }, modified = "2026-01-01T00:00:00Z", readers = ["grp:allow"] }] } }
+snapshot = false
+
+[[step]]
+name = "condition on a new document"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "n", text = "new", vector = { "$vector" = 1 }, modified = "2026-01-01T00:00:00Z", readers = ["grp:allow"] }], conditions = { n = { field = "modified", op = "gte", value = "0000-01-01T00:00:00+01:00" } } } }
+snapshot = false
+
+[[step]]
+name = "delete where"
+http = { want = 400, timeout = 15, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { delete_where = { field = "modified", op = "lt", value = "9999-12-31T23:59:59-01:00" } } }
+snapshot = false
+
+[[step]]
+name = "condition on a live document"
+http = { timeout = 15, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "first", text = "again", vector = { "$vector" = 2 }, modified = "2026-02-01T00:00:00Z", readers = ["grp:allow"] }], conditions = { first = { field = "modified", op = "lt", value = "0000-01-01T00:00:00+01:00" } } } }
+snapshot = false
+
+[[step]]
+name = "a later write"
+http = { timeout = 15, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "later", text = "later", vector = { "$vector" = 3 }, modified = "2026-03-01T00:00:00Z", readers = ["grp:allow"] }] } }
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+requests = false
+snapshot_parts = ["settings", "rows", "history"]

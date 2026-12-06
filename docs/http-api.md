@@ -1002,9 +1002,10 @@ An upsert that writes only when the stored `modified` is older than its own:
 The answer of a request with a patch or a condition adds `"skipped":q`, the
 changes that were skipped, and `upserted`, `deleted` and `patched` count the
 changes that applied. The filter is checked as the request arrives: a field,
-operator or value it does not allow, a reference to an attribute the namespace
-does not declare, a condition for an `id` that is not in the request or a
-reference to a row in the condition of a delete is `400 condition_invalid`.
+operator or value it does not allow (a `datetime` whose year in UTC is not
+0000–9999 included), a reference to an attribute the namespace does not
+declare, a condition for an `id` that is not in the request or a reference to
+a row in the condition of a delete is `400 condition_invalid`.
 The counts are those of the publication that holds the request, whatever a
 later one writes. Like the counts of patches, these are best effort: a change that a later
 request of the same publication replaces or deletes counts as skipped.
@@ -1025,7 +1026,9 @@ the row says: an upsert or a delete is not changed by a filter, and a patch by
 `id` is applied over the patch by filter, except that the patch by `id` of a
 document `delete_where` deletes finds it deleted. The answer does not count the
 documents a filter matched. The request is `400 filter_invalid` when a filter
-names a field or a value that the namespace's schema does not allow.
+names a field or a value that the namespace's schema does not allow, a
+`datetime` whose year in UTC is not 0000–9999 included. The filters of
+`query` take the same values ([filters](mcp-tools.md#filters)).
 
 A patch changes the text only together with the `vector` of the new text, which
 replaces the stored one; nothing is embedded. A `null` `vector` is as if it was
