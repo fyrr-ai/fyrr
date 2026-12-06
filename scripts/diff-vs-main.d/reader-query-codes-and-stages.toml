@@ -21,11 +21,11 @@ public_url = "http://127.0.0.1:{port}/mcp"
 """
 
 [[expect]]
-match = '^sub-queries \| http\.answer\.metadata\.telemetry\.stage_s3_(requests|bytes)\.(dense_[a-z_]+|float16_rescore|retrieval_concurrent|admission|fusion): '
+match = '^sub-queries \| answer\.metadata\.telemetry\.stage_s3_(requests|bytes)\.(dense_[a-z_]+|float16_rescore|retrieval_concurrent|admission|fusion): '
 why = "the lanes' reads are charged once, to retrieval_concurrent; the dense stages are gone (#920)"
 
 [[expect]]
-match = '^refused filter \| http\.answer\.error: "storage_unavailable" -> "incompatible_index"$'
+match = '^refused filter \| answer\.error: "storage_unavailable" -> "incompatible_index"$'
 why = "a predicate Lance refuses at planning is incompatible_index (#920)"
 
 [[step]]

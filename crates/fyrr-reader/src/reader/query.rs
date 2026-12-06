@@ -480,8 +480,9 @@ impl PreparedReader {
                 };
                 // A failed lexical lane answers first, as when it ran alone
                 // first, and stops the dense lane, a stalled walk included.
-                let (lexical_rows, dense_rows) =
-                    tokio::try_join!(lexical_lane, async { Ok::<_, ReaderError>(dense_lane.await) })?;
+                let (lexical_rows, dense_rows) = tokio::try_join!(lexical_lane, async {
+                    Ok::<_, ReaderError>(dense_lane.await)
+                })?;
                 // Shared mirror counters cannot attribute overlapping reads to a
                 // lane, and the dense stages nest. Charge the lanes' I/O once,
                 // to this stage, as a batch does.

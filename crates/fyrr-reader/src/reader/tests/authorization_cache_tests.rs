@@ -637,18 +637,21 @@ async fn sub_query_stages_count_each_request_once(
     let answer = worker.search(&args).await.unwrap();
     let telemetry = &answer.metadata.telemetry;
     let stages = &telemetry.stage_s3_requests;
-    eprintln!(
-        "sub-query stages: {stages:?} bytes {:?} total {} {}",
-        telemetry.stage_s3_bytes, telemetry.s3_requests, telemetry.s3_bytes
-    );
     assert!(!answer.hits.is_empty());
     assert!(
         (stages.keys().chain(telemetry.stage_s3_bytes.keys()))
             .all(|name| !name.starts_with("dense_") && name != "float16_rescore"),
         "{stages:?}"
     );
-    assert!(stages.get("retrieval_concurrent").is_some_and(|n| *n > 0), "{stages:?}");
-    assert!(stages.values().sum::<u64>() <= telemetry.s3_requests, "{stages:?}");
+    assert!(
+        stages.get("retrieval_concurrent").is_some_and(|n| *n > 0),
+        "{stages:?}"
+    );
+    assert!(
+        stages.values().sum::<u64>() <= telemetry.s3_requests,
+        "{stages:?} over {} requests",
+        telemetry.s3_requests
+    );
     assert!(
         telemetry.stage_s3_bytes.values().sum::<u64>() <= telemetry.s3_bytes,
         "{:?}",
