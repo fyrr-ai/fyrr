@@ -23,6 +23,19 @@ pub(super) fn pause(stage: &str) {
     }
 }
 
+thread_local! {
+    /// The files and directories this thread synced, oldest first.
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn synced(path: &std::path::Path) {
+    SYNCED.with(|synced| synced.borrow_mut().push(path.to_owned()));
+}
+
+fn take_synced() -> Vec<PathBuf> {
+    SYNCED.with(|synced| synced.take())
+}
+
 /// Callbacks by directory: a delimited listing runs one before it checks a
 /// common prefix, a put before it stages an object in the directory. Each runs
 /// once, and only the test that set it sees it.
@@ -1876,5 +1889,71 @@ fn cleanup_batch_prunes_after_it_lets_its_descriptors_go() {
     assert!(status.success(), "{status}");
     assert!(!dataset.join("_indices").exists());
     assert!(dataset.join("_versions/1.manifest").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A delete that unlinked the last object of a directory and was killed before
+/// it synced that directory leaves the unlink to the page cache. The delete run
+/// again finds the object gone and must still sync the directory before it
+/// answers, or a power loss could bring the object back after a success.
+#[test]
+fn local_store_delete_run_again_after_its_unlink_syncs_the_directory() {
+    let root = scratch("delete-again");
+    let store = LocalStore::open(&root).unwrap();
+    put(&store, b"retired", PutMode::Create).unwrap();
+    let file = store.inner.path_to_filesystem(&object(&store)).unwrap();
+    let directory = file.parent().unwrap().to_owned();
+    let marker = root.join("removed");
+    let mut process = child(
+        &root,
+        "delete",
+        &[("FYRR_TEST_LOCAL_PAUSE_REMOVED", marker.as_os_str())],
+    );
+    reached(&marker, &mut process);
+    process.kill().unwrap();
+    process.wait().unwrap();
+    assert!(!file.exists() && directory.exists());
+    take_synced();
+    store.delete_blocking(&object(&store)).unwrap();
+    let synced = take_synced();
+    assert!(
+        synced
+            .iter()
+            .any(|path| path.ends_with(directory.strip_prefix(&root).unwrap())),
+        "the directory of the unlink was not synced: {synced:?}"
+    );
+    // A delete of an object that is gone and was synced so is still a success.
+    store.delete_blocking(&object(&store)).unwrap();
+    // In a cleanup batch the delete run again owes the directory to the batch's
+    // sync, as an unlink does.
+    put(&store, b"retired", PutMode::Create).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    let mut process = child(
+        &root,
+        "delete",
+        &[("FYRR_TEST_LOCAL_PAUSE_REMOVED", marker.as_os_str())],
+    );
+    reached(&marker, &mut process);
+    process.kill().unwrap();
+    process.wait().unwrap();
+    assert!(!file.exists() && directory.exists());
+    let location = object(&store);
+    let batch = store.cleanup_batch();
+    batch.delete_blocking(&location).unwrap();
+    let owed = batch
+        .cleanup_directories
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+    assert_eq!(
+        owed, 1,
+        "the directory of the unlink is not owed to the batch"
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(batch.finish_cleanup()).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

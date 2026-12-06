@@ -1123,6 +1123,8 @@ impl LocalStore {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         };
+        // Only the test fault points and the sync recorder tell the two apart.
+        #[cfg_attr(not(any(test, feature = "test-store")), allow(unused_variables))]
         let removed = if self.is_native_file(location) {
             // Lance's files are immutable and never replaced through this
             // store, so there is no comparison to protect.
@@ -1143,18 +1145,17 @@ impl LocalStore {
                 None => false,
             }
         };
-        if !removed {
-            // A delete run again after a crash between the unlink and the
-            // removal of the emptied directories finishes the removal.
-            if self.cleanup_directories.is_none() {
-                self.remove_empty(&place.chain, &place.names);
-            }
-            return Ok(());
+        // A missing object may be one an earlier delete unlinked and stopped
+        // before its parent was synced: the parent is owed the same sync as
+        // for a fresh unlink before the delete answers, and the emptied
+        // directories are removed after it.
+        #[cfg(any(test, feature = "test-store"))]
+        if removed {
+            #[cfg(test)]
+            tests::pause("removed");
+            #[cfg(feature = "test-store")]
+            super::test_store::sync::unlinked(&place.path).map_err(io)?;
         }
-        #[cfg(test)]
-        tests::pause("removed");
-        #[cfg(feature = "test-store")]
-        super::test_store::sync::unlinked(&place.path).map_err(io)?;
         if let Some(directories) = &self.cleanup_directories {
             let mut directories = directories.lock().expect("cleanup directories lock");
             if !directories.contains_key(&parent.path) && directories.len() >= CLEANUP_DIRECTORIES {
@@ -1166,12 +1167,16 @@ impl LocalStore {
             #[cfg(test)]
             tests::pause("unlinked");
             #[cfg(feature = "test-store")]
-            super::test_store::sync::acknowledged("deferred", &place.path).map_err(io)?;
+            if removed {
+                super::test_store::sync::acknowledged("deferred", &place.path).map_err(io)?;
+            }
         } else {
             parent.sync().map_err(io)?;
             self.remove_empty(&place.chain, &place.names);
             #[cfg(feature = "test-store")]
-            super::test_store::sync::acknowledged("delete", &place.path).map_err(io)?;
+            if removed {
+                super::test_store::sync::acknowledged("delete", &place.path).map_err(io)?;
+            }
         }
         Ok(())
     }
@@ -1306,6 +1311,8 @@ fn micros(at: SystemTime) -> u128 {
 
 fn sync_file(file: &File, path: &std::path::Path) -> std::io::Result<()> {
     file.sync_all()?;
+    #[cfg(test)]
+    tests::synced(path);
     #[cfg(feature = "test-store")]
     if std::env::var_os("FYRR_TEST_SYNC_LOG").is_some() {
         super::test_store::sync::synced(path, file.metadata()?.is_dir())?;
