@@ -1,0 +1,74 @@
+# The connector SDK's boundary (#927): the host parses a source once, entries are
+# encoded without a deep copy, local files replace control characters through one
+# table, and the splitter measures each entry once. What sources emit, and when
+# access, content and deletions become visible, must be main's.
+#
+# The local-files source reads a file with control characters, and a file changes
+# while a sync runs: its envelope is written before the next read finds it. The
+# incremental source sends permissions with containers and grants, members with
+# and without an email, unverified and verified, a group, and a listing that the
+# SDK cuts into parts; then a group loses its member, a user its email, and a
+# document leaves the listing.
+
+[fixture]
+documents = 4
+
+[[step]]
+name = "controls"
+files = { "sources/ctrl.txt" = "fixture\u0001document\u0007with\tcontrols\nand\u001Flines" }
+snapshot = false
+
+[[step]]
+name = "first read of the sources"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"], containers = ["space-1"] },
+    { id = "b", revision = "p1", readers = ["usr:u"] },
+  ]], container_grants = [[
+    { container_id = "space-1", container_kind = "space", permission_revision = "g1", readers = ["grp:allow", "usr:v"] },
+  ]], members = [{ users = [
+    { id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true },
+    { id = "v", active = true },
+    { id = "w", email = "w@example.test", email_verification = "unverified", active = false },
+  ], groups = [{ id = "group", members = ["usr:u", "usr:v"] }] }], split_listing = ["a", "b"] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "read the files while one changes"
+run = ["writer", "sync", "allowed", "--kind", "content", "--kind", "reconcile"]
+snapshot = false
+events = [
+  { phase = "after", method = "PUT", path = "/envelopes/", nth = 1, do = "run", steps = [
+    { name = "change a file", files = { "sources/1.txt" = "fixture document 1 changed" }, snapshot = false },
+  ] },
+]
+
+[[step]]
+name = "commit the first reads"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "second read of the sources"
+input = { epoch = 2, permissions = [[
+    { id = "a", revision = "p2", readers = ["grp:group"], containers = ["space-1"] },
+  ]], members = [{ users = [
+    { id = "u", active = true },
+    { id = "v", active = true },
+  ], groups = [{ id = "group", members = ["usr:v"] }] }], split_listing = ["a"] }
+run = ["writer", "sync", "incremental", "--kind", "permissions", "--kind", "members", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "read the changed file"
+files = { "sources/2.txt" = false }
+run = ["writer", "sync", "allowed", "--kind", "content", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "commit the second reads"
+host = "commit"
+run = ["writer", "commit"]

@@ -260,6 +260,10 @@ class Connector(Generic[SettingsT, ScopeT]):
                 empty = size(make([], part, False))
             pending = [entry]
             estimate = size(make(pending, part, False))
+            if estimate > limit and size(make(pending, part, True)) > limit:
+                # Not even alone as the final part: more entries could only add to
+                # it, so none is read before the refusal.
+                raise ContractViolation("an entry exceeds limits.max_bytes alone")
             if estimate > limit and not is_last():
                 # Too long for an earlier part, as a resume's start cursor that is
                 # longer than the cursors this splitter emits can make it: the

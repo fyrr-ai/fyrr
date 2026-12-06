@@ -162,40 +162,67 @@ class MarkdownConnector(Connector[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def _files(self) -> list[tuple[int, str, Path]]:
+    def _files(self) -> list[tuple[int, str, Path, str | None]]:
+        """The files in scope, oldest first: modification time, root ID, path, and
+        the file's URI unless it is a symlink, whose target is resolved as it is
+        read. No directory below the root is a symlink, so a file's URI is its
+        path below the resolved root."""
         root = Path(self.context.scope.root)
         if not root.is_dir():
             raise ValueError("source_unavailable")
+        pattern = PurePath(self.context.scope.pattern).parts
 
         def unavailable(error: OSError) -> None:
             raise error
 
         found = []
         try:
+            resolved = root.resolve()
             for parent, directories, names in os.walk(root, onerror=unavailable):
                 # `os.walk` lists a directory symlink with the directories, not
                 # the files; it must still refuse the read.
                 for name in (*directories, *names):
                     path = Path(parent, name)
                     relative = path.relative_to(root)
-                    if path.is_symlink() and stat.S_ISDIR(path.stat().st_mode):
+                    try:
+                        # One `lstat`, which stands for the `stat` of a file that is
+                        # not a symlink.
+                        own: os.stat_result | None = path.lstat()
+                    except OSError:
+                        own = None
+                    linked = own is not None and stat.S_ISLNK(own.st_mode)
+                    if linked and stat.S_ISDIR(path.stat().st_mode):
                         raise ValueError("source_unavailable")
-                    if not _matches(
-                        relative.parts, PurePath(self.context.scope.pattern).parts
-                    ) or not _is_root_id(relative.as_posix()):
+                    if not _matches(relative.parts, pattern) or not _is_root_id(
+                        relative.as_posix()
+                    ):
                         continue
-                    info = path.stat()
+                    info = own if own is not None and not linked else path.stat()
                     if (
                         stat.S_ISREG(info.st_mode)
                         and info.st_size <= self.context.settings.max_file_bytes
                     ):
-                        found.append((info.st_mtime_ns, relative.as_posix(), path))
+                        uri = None if linked else (resolved / relative).as_uri()
+                        found.append((info.st_mtime_ns, relative.as_posix(), path, uri))
         except OSError as error:
             raise ValueError("source_unavailable") from error
         return sorted(found)
 
-    def _document(self, relative: str, path: Path) -> Upsert | Delete:
-        raw = path.read_bytes()
+    def _document(self, relative: str, path: Path, uri: str | None) -> Upsert | Delete:
+        # Read with one open and one `fstat`, which gives the modification time
+        # after the read, as a `stat` of the path did.
+        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            chunks = []
+            while chunk := os.read(descriptor, 1 << 20):
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+            try:
+                info: os.stat_result | None = os.fstat(descriptor)
+            except OSError:
+                info = None
+        finally:
+            os.close(descriptor)
         fields, body = _front_matter(raw.decode("utf-8", errors="replace"))
         sections = _sections(body)
         if not sections:
@@ -211,7 +238,9 @@ class MarkdownConnector(Connector[Settings, Scope]):
         title = title or _fit(path.stem) or relative
         labels = [label for part in fields.get("labels", "").split(",") if (label := _fit(part))]
         try:
-            modified: datetime | None = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+            if info is None:
+                raise OSError
+            modified: datetime | None = datetime.fromtimestamp(info.st_mtime, tz=UTC)
         except (OverflowError, OSError, ValueError):
             # A modification time no datetime holds (before year 1, after 9999) is
             # no reason to refuse the read: the document goes without `updated_at`.
@@ -220,7 +249,7 @@ class MarkdownConnector(Connector[Settings, Scope]):
         # value would name another directory in a filter.
         directory = f"markdown.directory={Path(relative).parent.as_posix()}"
         fits = len(directory.encode()) <= MAX_ATTRIBUTE_BYTES and directory == directory.strip()
-        uri = path.resolve().as_uri()
+        uri = uri or path.resolve().as_uri()
         if len(uri.encode()) > MAX_URI_BYTES:
             # A file below a root too deep for a URI cannot be linked to: it is sent
             # as an invalid document, which fyrr quarantines, under a URI of its
@@ -250,10 +279,10 @@ class MarkdownConnector(Connector[Settings, Scope]):
         # A batch holds at most `batch_size` changes and the writer's limits.
         batcher = ContentBatcher(self.context.limits, max_rows=self.context.settings.batch_size)
         last = ""
-        for mtime, relative, path in self._files():
+        for mtime, relative, path, uri in self._files():
             if after is not None and (mtime, relative) <= after:
                 continue
-            change = self._document(relative, path)
+            change = self._document(relative, path, uri)
             encoded = batcher.encode(change)
             if batcher.oversized(encoded) and isinstance(change, Upsert):
                 # Its own row is over a batch, say of many short sections: it is sent
@@ -271,5 +300,5 @@ class MarkdownConnector(Connector[Settings, Scope]):
             yield ContentBatch(changes=batcher.take()[1], cursor=last)
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
-        roots = (relative for _, relative, _ in self._files())
+        roots = (relative for _, relative, _, _ in self._files())
         yield from self.listing_batches(cursor, roots, lambda: True)

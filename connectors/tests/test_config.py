@@ -86,6 +86,14 @@ def test_unset_secrets_name_the_variable(monkeypatch) -> None:
         Secret("lower-case")
 
 
+def test_an_environment_name_with_a_trailing_newline_is_refused() -> None:
+    # `$` of the pattern matches before a final newline; the name must match whole.
+    with pytest.raises(ConfigError):
+        Secret("SAMPLE_TOKEN\n")
+    with pytest.raises(ConfigError, match=r"settings\.api_token"):
+        Settings.parse({"api_token": {"env": "SAMPLE_TOKEN\n"}}, "settings")
+
+
 def test_unsupported_field_types_fail_at_class_definition() -> None:
     from fyrr_connectors import ConfigModel
 

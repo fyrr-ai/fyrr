@@ -105,7 +105,7 @@ def check_metadata(metadata: Mapping[str, Any]) -> None:
     if connector_map is not None:
         if not isinstance(connector_map, Mapping):
             raise ContractViolation("metadata.connector_map is not a JSON object")
-        size = len(json.dumps(connector_map, separators=(",", ":")).encode())
+        size = len(json.dumps(connector_map, separators=(",", ":"), ensure_ascii=False).encode())
         if size > MAX_CONNECTOR_MAP_BYTES:
             raise ContractViolation(
                 f"metadata.connector_map exceeds {MAX_CONNECTOR_MAP_BYTES} bytes"
