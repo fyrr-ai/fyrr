@@ -336,7 +336,7 @@ async fn holds(
     let batch = scan
         .try_into_batch()
         .await
-        .map_err(|_| StorageUnavailable)?;
+        .map_err(|_| PreparedReader::scan_failed(&scan))?;
     Ok(batch.num_rows() > 0)
 }
 
@@ -484,7 +484,7 @@ impl PreparedReader {
             let batch = scan
                 .try_into_batch()
                 .await
-                .map_err(|_| StorageUnavailable)?;
+                .map_err(|_| Self::scan_failed(&scan))?;
             let scores = column::<Float32Array>(&batch, "_score", SearchResultInvalid)?;
             let mut rows = Vec::with_capacity(batch.num_rows());
             for (id, score) in ids(&batch)?.values().iter().zip(scores.values()) {

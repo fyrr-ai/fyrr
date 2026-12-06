@@ -440,7 +440,7 @@ impl PreparedReader {
         let mut stream = scan
             .try_into_stream()
             .await
-            .map_err(|_| StorageUnavailable)?;
+            .map_err(|_| Self::scan_failed(&scan))?;
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
             let batch = ids(&batch)?.values();
             scanned += batch.len() as u64;
@@ -464,6 +464,18 @@ impl PreparedReader {
                 &[("kind", kind)],
                 i64::try_from(rows).unwrap_or(i64::MAX),
             );
+        }
+    }
+    /// What a scan that takes a request's predicate answers when it fails:
+    /// `incompatible_index` when Lance refuses the predicate, which Lance 15
+    /// parses only when it plans the scan (`Scanner::filter` keeps the SQL),
+    /// else `storage_unavailable`. A refused predicate fails every plan, so
+    /// the check runs after a failure only.
+    pub(crate) fn scan_failed(scan: &lance::dataset::scanner::Scanner) -> ReaderError {
+        if scan.get_expr_filter().is_err() {
+            IncompatibleIndex
+        } else {
+            StorageUnavailable
         }
     }
     /// The scan of `filter_rows`: no projection and no row mask.
@@ -504,7 +516,7 @@ impl PreparedReader {
             Self::filter_rows(&self.dataset, &predicate, &self.admission.eligible).await?;
         self.filter_selection = Some(FilterSelection {
             predicate: filter,
-            eligible: RowAddrMask::from_allowed(allowed),
+            eligible: std::sync::Arc::new(RowAddrMask::from_allowed(allowed)),
             masked: false,
         });
         Ok(())
@@ -540,7 +552,7 @@ impl PreparedReader {
                 .filter_selection
                 .as_ref()
                 .map_or_else(|| "true".into(), |filter| filter.predicate.clone()),
-            eligible: selected,
+            eligible: std::sync::Arc::new(selected),
             masked: true,
         });
         Ok(())
@@ -799,7 +811,7 @@ impl PreparedReader {
         let mut stream = scan
             .try_into_stream()
             .await
-            .map_err(|_| StorageUnavailable)?;
+            .map_err(|_| Self::scan_failed(&scan))?;
         let mut selected = Vec::new();
         let mut roots = BTreeSet::new();
         let limit = args.effective_limit() as usize;
@@ -889,7 +901,7 @@ impl PreparedReader {
             let mut stream = scan
                 .try_into_stream()
                 .await
-                .map_err(|_| StorageUnavailable)?;
+                .map_err(|_| Self::scan_failed(&scan))?;
             let mut seen = Documents::default();
             let mut rows = Vec::new();
             let mut cost = 0;

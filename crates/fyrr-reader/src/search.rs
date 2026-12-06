@@ -472,7 +472,8 @@ type SharedReaderResources = (
 #[derive(Debug)]
 pub(crate) struct FilterSelection {
     pub(crate) predicate: String,
-    pub(crate) eligible: RowAddrMask,
+    /// Shared with a lexical lane that runs while the dense lane routes.
+    pub(crate) eligible: Arc<RowAddrMask>,
     /// `eligible` holds rows that `predicate` does not describe (`contains`), so
     /// a scan by predicate must also take the mask.
     pub(crate) masked: bool,

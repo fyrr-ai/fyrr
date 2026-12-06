@@ -1,0 +1,83 @@
+# Error codes and storage counts of HTTP JSON queries (#920). A hybrid
+# `sub_queries` request keeps main's hits and storage requests, and its storage
+# counts per stage charge the reads of its concurrent lanes once, to
+# `retrieval_concurrent`, as a batch does, with no dense stage. A filter whose
+# time Lance refuses when it plans the scan answers `incompatible_index`, not
+# `storage_unavailable`; both are 503.
+
+storage = ["local"]
+
+[fixture]
+documents = 8
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[expect]]
+match = '^sub-queries \| answer\.metadata\.telemetry\.stage_s3_(requests|bytes)\.(dense_[a-z_]+|float16_rescore|retrieval_concurrent|admission|fusion): '
+why = "the lanes' reads are charged once, to retrieval_concurrent; the dense stages are gone (#920)"
+
+[[expect]]
+match = '^refused filter \| answer\.error: "storage_unavailable" -> "incompatible_index"$'
+why = "a predicate Lance refuses at planning is incompatible_index (#920)"
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:deny"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "sub-queries"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { sub_queries = [
+    { query = "fixture document 0", vector = { "$vector" = 0 }, limit = 4 },
+    { query = "document", vector = { "$vector" = 1 }, limit = 4 },
+    { vector = { "$vector" = 2 }, limit = 2 },
+  ], output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "refused filter"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", filter = { field = "updated_at", op = "gte", value = "0000-01-01T00:00:00+01:00" }, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

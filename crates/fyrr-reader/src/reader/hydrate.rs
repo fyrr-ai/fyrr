@@ -251,7 +251,7 @@ impl PreparedReader {
                 .hydration_rows(selected, recency_text, &columns)
                 .await?;
             self.stage(&mut telemetry, "hydration", start, before);
-            let start = Instant::now();
+            let (start, before) = (Instant::now(), self.mirror.counters());
             let scores = fields.is_some_and(|fields| fields.scores);
             let queries: Vec<(&str, u64)> = selected
                 .iter()
@@ -331,7 +331,7 @@ impl PreparedReader {
                     }
                 }
             }
-            self.stage(&mut telemetry, "excerpts", start, self.mirror.counters());
+            self.stage(&mut telemetry, "excerpts", start, before);
             hits = rendered.hits;
             omitted_bytes = rendered.omitted_bytes;
         }

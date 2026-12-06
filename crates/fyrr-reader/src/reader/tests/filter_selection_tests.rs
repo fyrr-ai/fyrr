@@ -1118,3 +1118,24 @@ async fn an_or_is_answered_from_indexes_only_when_every_side_is_indexed() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A filter whose SQL Lance refuses when it plans the scan answers
+/// `incompatible_index`, not `storage_unavailable` (#920): Lance 15 keeps the
+/// SQL of `Scanner::filter` and parses it only then. A time whose year in UTC
+/// leaves 0000-9999 is such a filter; one inside the range still selects rows.
+#[tokio::test]
+async fn a_predicate_lance_refuses_is_an_incompatible_index() {
+    let (dataset, root) = fixture("refused", true).await;
+    let admitted = admission(&dataset, "true", &[]).await;
+    for value in ["0000-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"] {
+        for field in ["seen", "updated_at"] {
+            let sql = compiled(json!({"field": field, "op": "gte", "value": value}));
+            let refused = PreparedReader::filter_rows(&dataset, &sql, &admitted).await;
+            assert_eq!(refused.err(), Some(IncompatibleIndex), "{sql}");
+        }
+    }
+    let sql = compiled(json!({"field": "seen", "op": "gte", "value": "0000-01-01T00:00:00Z"}));
+    let selected = PreparedReader::filter_rows(&dataset, &sql, &admitted).await;
+    assert!(!rows_of(&selected.unwrap()).is_empty(), "{sql}");
+    std::fs::remove_dir_all(root).unwrap();
+}

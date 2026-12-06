@@ -571,6 +571,94 @@ async fn a_walk_past_its_deadline_publishes_no_maps(
     );
 }
 
+/// A hybrid sub-query whose walk of the partition maps stalls while its
+/// lexical lane fails answers the lexical error at once, as when the lexical
+/// lane ran before the walk, and does not wait out the stalled walk (#920).
+/// The data files are gone from storage after the binding, and the reader
+/// keeps nothing in a mirror, so the lexical lane fails when it reads the keys
+/// of its rows.
+async fn a_lexical_failure_answers_before_a_stalled_walk(
+    config: &fyrr_core::config::Config,
+    subject: &crate::auth::AuthenticatedSubject,
+) {
+    let mut config = over_http(config);
+    config.reader.mirror_max_bytes = 0;
+    config.reader.mirror_path = (config.reader.mirror_path).map(|path| format!("{path}-lexical"));
+    let reader = PreparedReader::open(&config).await.unwrap();
+    let mut worker = reader.worker().await.unwrap();
+    worker.bind_subject(subject, true).await.unwrap();
+    assert!(!worker.maps_enabled, "the request walks");
+    let data = std::path::Path::new(config.storage.uri.strip_prefix("file://").unwrap())
+        .join("namespaces")
+        .join(&config.namespace.name)
+        .join("dataset.lance/data");
+    let hidden = data.with_extension("hidden");
+    std::fs::rename(&data, &hidden).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    let mut args: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+    args.members.sub_queries = Some(vec![
+        serde_json::from_value(
+            serde_json::json!({"query": "fixture query", "vector": vector, "limit": 5}),
+        )
+        .unwrap(),
+    ]);
+    let walk = &reader.test_hooks.partition_walk;
+    walk.enabled.store(true, Ordering::SeqCst);
+    let answer =
+        tokio::time::timeout(std::time::Duration::from_secs(20), worker.search(&args)).await;
+    // A walk that never reached the gate leaves it for nobody else.
+    walk.enabled.store(false, Ordering::SeqCst);
+    std::fs::rename(&hidden, &data).unwrap();
+    assert!(
+        matches!(answer, Ok(Err(StorageUnavailable))),
+        "{:?}",
+        answer.map(|answer| answer.map(|output| output.hits.len()))
+    );
+}
+
+/// The storage counts of a `sub_queries` answer charge the reads of its
+/// concurrent lanes once, to `retrieval_concurrent`, as a batch does: no dense
+/// stage, which overlaps the lexical lane and nests in another, and no more
+/// requests over the stages than the request made (#920).
+async fn sub_query_stages_count_each_request_once(
+    config: &fyrr_core::config::Config,
+    subject: &crate::auth::AuthenticatedSubject,
+) {
+    let mut config = over_http(config);
+    config.reader.mirror_max_bytes = 0;
+    config.reader.mirror_path = (config.reader.mirror_path).map(|path| format!("{path}-stages"));
+    let reader = PreparedReader::open(&config).await.unwrap();
+    let mut worker = reader.worker().await.unwrap();
+    worker.bind_subject(subject, true).await.unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    let mut args: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+    let sub = serde_json::json!({"query": "fixture query", "vector": vector, "limit": 5});
+    args.members.sub_queries = Some(vec![serde_json::from_value(sub).unwrap(); 2]);
+    let answer = worker.search(&args).await.unwrap();
+    let telemetry = &answer.metadata.telemetry;
+    let stages = &telemetry.stage_s3_requests;
+    assert!(!answer.hits.is_empty());
+    assert!(
+        (stages.keys().chain(telemetry.stage_s3_bytes.keys()))
+            .all(|name| !name.starts_with("dense_") && name != "float16_rescore"),
+        "{stages:?}"
+    );
+    assert!(
+        stages.get("retrieval_concurrent").is_some_and(|n| *n > 0),
+        "{stages:?}"
+    );
+    assert!(
+        stages.values().sum::<u64>() <= telemetry.s3_requests,
+        "{stages:?} over {} requests",
+        telemetry.s3_requests
+    );
+    assert!(
+        telemetry.stage_s3_bytes.values().sum::<u64>() <= telemetry.s3_bytes,
+        "{:?}",
+        telemetry.stage_s3_bytes
+    );
+}
+
 fn served_memory(reader: &PreparedReader) -> (Arc<PreparationReservation>, MemoryPool) {
     (
         reader.preparation_reservation.clone(),
@@ -950,6 +1038,8 @@ async fn authorization_cache_budget_on_storage() {
     no_claim_waits_for_a_dense_search(&config, &subjects[0]).await;
     maps_come_with_the_first_dense_search(&reader, &subjects[0]).await;
     a_walk_past_its_deadline_publishes_no_maps(&config, &subjects[0]).await;
+    a_lexical_failure_answers_before_a_stalled_walk(&config, &subjects[0]).await;
+    sub_query_stages_count_each_request_once(&config, &subjects[0]).await;
     cache.lock().unwrap().entries.clear();
     let service = crate::serve::start(reader).await.unwrap();
     filters(&service, &subjects[0]).await;
