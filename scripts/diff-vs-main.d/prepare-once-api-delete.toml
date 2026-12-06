@@ -1,9 +1,10 @@
 # From the review of #871 (Astra): a write API delete is checked without a
-# revision and gets one, 41 bytes more of it, once its request is ordered. Under
-# a commit group of exactly what the delete weighs without its revision (large
-# vectors make each record weigh much), main judges it again as it is written
-# and quarantines it: the document stays readable. #871 had skipped that
-# judgment and deleted it. Rows, versions and requests must be main's.
+# revision and gets one, 41 bytes more of it, once its request is ordered. The
+# commit group is exactly what the delete weighs without its revision (large
+# vectors make each record weigh much). Main quarantines the delete for its
+# size: the document stays readable. Since #895 a delete is never quarantined
+# for its size: it is published and the document is gone. That publication is
+# the only declared difference; everything else must be main's.
 
 [origin]
 pr = 871
@@ -97,3 +98,28 @@ name = "stop writer"
 stop = "writer"
 requests = false
 snapshot_parts = ["rows", "history", "status"]
+
+# The delete is published (#895); main quarantines it.
+[[expect]]
+match = '^(delete existing first at size limit|stop writer) \| state\.rows(\._api/first: \[.*\] -> -|: - -> \{\})$'
+why = "the deleted document is gone (#895)"
+
+[[expect]]
+match = '^(delete existing first at size limit|stop writer) \| state\.head\.content\.lance_version: 14 -> 17$'
+why = "the delete's publication is a new Lance version (#895)"
+
+[[expect]]
+match = '^(delete existing first at size limit|stop writer) \| state\.history: \[.*"#2 v14 rows=1 files=23 deletions=0 "\] -> \[.*"#2 v17 rows=1 files=38 deletions=0 "\]$'
+why = "publication #2 is the delete, not its quarantine (#895)"
+
+[[expect]]
+match = '^(delete existing first at size limit|stop writer) \| state\.status\.index_segments\.\w+: 1 -> 2$'
+why = "each index gets the delete's segment (#895)"
+
+[[expect]]
+match = '^delete existing first at size limit \| state\.objects: .* -> \[.*"policy/2-\{hex\}\.json"\]$'
+why = "the delete's publication writes policy generation 2 (#895)"
+
+[[expect]]
+match = '^delete existing first at size limit \| (request (GET|HEAD|PUT) (ok|not_found) (dataset\.lance|policy)/|requests by kind (GET|HEAD|PUT) (dataset\.lance|policy):)'
+why = "the requests of the delete's publication (#895)"
