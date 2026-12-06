@@ -1565,8 +1565,9 @@ fixture = "{self.root / "input.json"}"
                         )
                     )
                 else:
+                    rows = body["stats"]["rows"]
                     history.append(
-                        f"#{body['sequence']} v{body['lance_version']} rows={body['stats']['rows']} "
+                        f"#{body['sequence']} v{body['lance_version']} rows={rows} "
                         f"files={len(files)} deletions={deletions} " + envelopes
                     )
                 previous = body.get("previous_publication_id")
