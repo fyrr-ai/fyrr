@@ -758,12 +758,10 @@ mod latency {
         } = fixture("prewarm-rounds", 40, 10, 1024).await;
         let _lease = mirror.pin(&files).await.unwrap();
         let store = LatencyStore::new(source, LATENCY);
-        let start = tokio::time::Instant::now();
         mirror
             .prewarm(Arc::new(store.clone()), &files)
             .await
             .unwrap();
-        let elapsed = start.elapsed();
         assert_eq!(store.requests(), 40, "one object GET per file");
         assert_eq!(store.bytes(), 400);
         assert!(
@@ -773,10 +771,13 @@ mod latency {
                 .all(|read| !read.head && read.range.is_none())
         );
         assert_eq!(store.peak_in_flight(), MirrorStore::PREWARM_CONCURRENCY);
+        // Counted in reads, not in the paused clock: while a fill awaits its
+        // verification on a blocking thread, the clock skips through the lock
+        // polls of the others, seconds of time no read was in flight (#399, N107).
         assert_eq!(
-            store.rounds(elapsed),
-            40_u128.div_ceil(MirrorStore::PREWARM_CONCURRENCY as u128),
-            "a sequential pass takes 40 rounds: {elapsed:?}"
+            store.sequential_reads(),
+            40_usize.div_ceil(MirrorStore::PREWARM_CONCURRENCY),
+            "a sequential pass runs 40 reads one after another"
         );
         let totals = mirror.totals();
         assert_eq!((totals.requests, totals.bytes), (40, 400));
