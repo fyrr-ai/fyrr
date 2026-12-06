@@ -1362,18 +1362,80 @@ pub(crate) async fn bind_files(
     let mut files = Vec::new();
     let mut bound = Vec::new();
     for path in paths {
-        let bytes = store
-            .get(&Path::from(format!("{root}/dataset.lance/{path}")))
-            .await?
-            .bytes()
-            .await?;
-        bound.extend_from_slice(digest(&bytes).as_bytes());
+        let (file_digest, size_bytes) =
+            streamed_digest(store, &Path::from(format!("{root}/dataset.lance/{path}"))).await?;
+        bound.extend_from_slice(file_digest.as_bytes());
         files.push(FileRef {
             path: path.clone(),
-            size_bytes: bytes.len() as u64,
+            size_bytes,
         });
     }
     Ok((files, digest(&bound)))
+}
+
+/// What a read of a file takes at a time: the file is hashed as it is read,
+/// never held whole.
+const DIGEST_CHUNK_BYTES: usize = 64 * 1024;
+
+/// The digest and length of the object at `location`, read with one `GET` and
+/// hashed part by part. A read that ends before the length the `GET` answered
+/// fails, as a whole read of it did.
+async fn streamed_digest(
+    store: &dyn ObjectStore,
+    location: &Path,
+) -> object_store::Result<(String, u64)> {
+    use futures::TryStreamExt;
+    let read = store.get(location).await?;
+    let expected = read.range.end - read.range.start;
+    let short = |read: u64| object_store::Error::Generic {
+        store: "fyrr staged file",
+        source: format!("{read} of {expected} bytes read").into(),
+    };
+    let (digest, read) = match read.payload {
+        object_store::GetResultPayload::File(file, path) => {
+            let start = read.range.start;
+            tokio::task::spawn_blocking(move || {
+                use std::io::{Read, Seek, SeekFrom};
+                let failed = |error: std::io::Error| object_store::Error::Generic {
+                    store: "fyrr staged file",
+                    source: format!("{}: {error}", path.display()).into(),
+                };
+                let mut file = file;
+                file.seek(SeekFrom::Start(start)).map_err(failed)?;
+                let mut file = file.take(expected);
+                let (mut hash, mut read) = (fyrr_core::limits::Digester::default(), 0u64);
+                let mut buffer = vec![0; DIGEST_CHUNK_BYTES];
+                loop {
+                    let n = match file.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(failed(error)),
+                    };
+                    hash.update(&buffer[..n]);
+                    read += n as u64;
+                }
+                Ok((hash.finish(), read))
+            })
+            .await
+            .map_err(|error| object_store::Error::Generic {
+                store: "fyrr staged file",
+                source: Box::new(error),
+            })??
+        }
+        object_store::GetResultPayload::Stream(mut stream) => {
+            let (mut hash, mut read) = (fyrr_core::limits::Digester::default(), 0u64);
+            while let Some(part) = stream.try_next().await? {
+                hash.update(&part);
+                read += part.len() as u64;
+            }
+            (hash.finish(), read)
+        }
+    };
+    if read != expected {
+        return Err(short(read));
+    }
+    Ok((digest, read))
 }
 
 /// Typed attribute columns, built row by row from the values of a request, in
@@ -1501,6 +1563,206 @@ fn attribute_array(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store whose reads of `data/cut.lance` end early or fail part way.
+    #[derive(Debug)]
+    struct Cut {
+        inner: Arc<dyn ObjectStore>,
+        fail: bool,
+    }
+    impl std::fmt::Display for Cut {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("cut store")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for Cut {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: object_store::PutPayload,
+            options: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(path, payload, options).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            options: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(path, options).await
+        }
+        async fn get_opts(
+            &self,
+            path: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let mut read = self.inner.get_opts(path, options).await?;
+            if path.as_ref().ends_with("cut.lance") {
+                let bytes = read.bytes().await?;
+                let half = bytes.slice(..bytes.len() / 2);
+                let rest = if self.fail {
+                    Err(object_store::Error::Generic {
+                        store: "cut",
+                        source: "the read failed part way".into(),
+                    })
+                } else {
+                    Ok(half.slice(..0))
+                };
+                read = object_store::GetResult {
+                    payload: object_store::GetResultPayload::Stream(Box::pin(
+                        futures::stream::iter([Ok(half), rest]),
+                    )),
+                    ..read_meta(self.inner.as_ref(), path).await?
+                };
+            }
+            Ok(read)
+        }
+        fn delete_stream(
+            &self,
+            paths: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(paths)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+    /// A fresh `GET` of `path`, for its metadata and range.
+    async fn read_meta(
+        store: &dyn ObjectStore,
+        path: &Path,
+    ) -> object_store::Result<object_store::GetResult> {
+        store.get(path).await
+    }
+
+    /// The binding of staged files is computed as it was over each whole file:
+    /// the digest of each file, in order, their lengths, on a store that answers
+    /// with files (local) and one that answers with a stream (S3). A missing,
+    /// changed, cut or failing file is not bound as the one written.
+    #[tokio::test]
+    async fn staged_files_are_bound_part_by_part_as_whole() {
+        let directory = std::env::temp_dir().join(format!(
+            "fyrr-bind-{}-{}",
+            std::process::id(),
+            fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let local: Arc<dyn ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(&directory).unwrap());
+        let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let root = Path::from("ns");
+        // Empty, one byte, a chunk and one byte more, and three chunks and a half.
+        let sizes = [
+            0,
+            1,
+            DIGEST_CHUNK_BYTES + 1,
+            3 * DIGEST_CHUNK_BYTES + DIGEST_CHUNK_BYTES / 2,
+        ];
+        let contents: Vec<Vec<u8>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(n, &size)| (0..size).map(|i| (i * 31 + n * 7) as u8).collect())
+            .collect();
+        let paths: Vec<String> = (0..sizes.len())
+            .map(|n| format!("data/{n}.lance"))
+            .collect();
+        let mut whole = Vec::new();
+        for bytes in &contents {
+            whole.extend_from_slice(digest(bytes).as_bytes());
+        }
+        let expected = (
+            paths
+                .iter()
+                .zip(&sizes)
+                .map(|(path, &size)| FileRef {
+                    path: path.clone(),
+                    size_bytes: size as u64,
+                })
+                .collect::<Vec<_>>(),
+            digest(&whole),
+        );
+        for store in [&local, &memory] {
+            for (path, bytes) in paths.iter().zip(&contents) {
+                store
+                    .put(
+                        &Path::from(format!("{root}/dataset.lance/{path}")),
+                        bytes.clone().into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                bind_files(store.as_ref(), &root, &paths).await.unwrap(),
+                expected
+            );
+            // Another order binds otherwise.
+            let reversed: Vec<_> = paths.iter().rev().cloned().collect();
+            assert_ne!(
+                bind_files(store.as_ref(), &root, &reversed)
+                    .await
+                    .unwrap()
+                    .1,
+                expected.1
+            );
+            // A missing file.
+            let missing = [String::from("data/missing.lance")];
+            assert!(matches!(
+                bind_files(store.as_ref(), &root, &missing).await,
+                Err(object_store::Error::NotFound { .. })
+            ));
+            // A changed byte.
+            let mut changed = contents[3].clone();
+            changed[DIGEST_CHUNK_BYTES * 2] ^= 1;
+            store
+                .put(
+                    &Path::from(format!("{root}/dataset.lance/data/3.lance")),
+                    changed.into(),
+                )
+                .await
+                .unwrap();
+            let (files, binding) = bind_files(store.as_ref(), &root, &paths).await.unwrap();
+            assert_eq!(files, expected.0);
+            assert_ne!(binding, expected.1);
+        }
+        // A read that ends early, or fails part way, binds nothing.
+        for fail in [false, true] {
+            let cut = Cut {
+                inner: memory.clone(),
+                fail,
+            };
+            cut.put(
+                &Path::from(format!("{root}/dataset.lance/data/cut.lance")),
+                contents[3].clone().into(),
+            )
+            .await
+            .unwrap();
+            let cut_paths = [String::from("data/cut.lance")];
+            assert!(
+                bind_files(&cut, &root, &cut_paths).await.is_err(),
+                "fail {fail}"
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[test]
     fn a_patch_of_a_number_is_weighed_by_the_width_of_the_numbers_of_its_namespace() {
         use fyrr_core::attributes::{AttributeSchema, AttributeType, ElementType};
