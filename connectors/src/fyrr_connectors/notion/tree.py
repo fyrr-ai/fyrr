@@ -41,6 +41,15 @@ def ident(value: object) -> str:
         raise ValueError("notion_id_invalid") from None
 
 
+def _original(source: object) -> str | None:
+    """The block a synced copy shows, from its `synced_from`; None when Notion
+    names none that is valid."""
+    try:
+        return ident(source.get("block_id")) if isinstance(source, Mapping) else None
+    except ValueError:
+        return None
+
+
 def trashed(resource: Mapping[str, Any]) -> bool:
     return resource.get("in_trash") is True or resource.get("archived") is True
 
@@ -103,6 +112,12 @@ class Tree:
         self.roots: frozenset[str] = frozenset()
         self._parents: dict[str, tuple[str, str] | None] = {}
         self.ancestors: set[str] = set()
+        #: The pages and databases beneath a synced original that only a copy of it,
+        #: shown before it on the same page, reached: the walk passes them by as
+        #: seen. By ID, in the order they were met.
+        self.copied: dict[str, Ref] = {}
+        #: The pages read for `copied`.
+        self.shown: set[str] = set()
         self._nodes = 0
 
     def _take(self) -> None:
@@ -133,9 +148,12 @@ class Tree:
         list, and any other failure, raises."""
         children: list[Ref] = []
         seen = {page_id}
-        levels = [(self._blocks(page_id), 0, True)]
+        #: What a synced copy on this page showed, by the original it shows.
+        shown: dict[str, list[Ref]] = {}
+        levels: list[tuple[Iterator[Mapping[str, Any]], int, bool, str | None]]
+        levels = [(self._blocks(page_id), 0, True, None)]
         while levels:
-            blocks, indent, own = levels[-1]
+            blocks, indent, own, origin = levels[-1]
             try:
                 block = next(blocks, None)
             except ApiError as error:
@@ -157,22 +175,32 @@ class Tree:
             seen.add(block_id)
             if kind in ("child_page", "child_database"):
                 # Its blocks are its own document, never this page's text.
+                ref = Ref(kind.removeprefix("child_"), block_id)
                 if own:
-                    children.append(Ref(kind.removeprefix("child_"), block_id))
+                    children.append(ref)
                     self._parents.setdefault(block_id, ("pages", page_id))
+                elif origin is not None:
+                    shown.setdefault(origin, []).append(ref)
                 continue
+            if own and kind == "synced_block":
+                # The original, after a copy showed its blocks: they are seen.
+                for ref in shown.pop(block_id, ()):
+                    self.copied.setdefault(ref.id, ref)
             if text is not None:
                 text.block(indent, block)
             if block.get("has_children") is True:
                 data = block.get(kind) if isinstance(kind, str) else None
                 # A synced copy shows the original's blocks; what lies beneath
                 # them belongs to the original's page. A table holds only cells.
-                copy = isinstance(data, Mapping) and data.get("synced_from") is not None
+                source = data.get("synced_from") if isinstance(data, Mapping) else None
+                copy = source is not None
                 owns = own and kind != "table" and not copy
                 # Without text to render, blocks that own no page add nothing:
                 # a listing does not read them.
                 if owns or text is not None:
-                    levels.append((self._blocks(block_id), indent + (kind in NESTING), owns))
+                    inner = _original(source) if copy else origin
+                    nested = self._blocks(block_id)
+                    levels.append((nested, indent + (kind in NESTING), owns, inner))
         return children
 
     def rows(self, database_id: str) -> Iterator[list[Ref]]:
