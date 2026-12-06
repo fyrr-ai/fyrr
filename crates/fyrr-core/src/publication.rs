@@ -138,8 +138,11 @@ impl NamespaceSettings {
     /// Persisted types may not refuse it (a newer minor version adds fields),
     /// so the request is checked against the keys the schema declares.
     pub fn names_only_settings(request: &serde_json::Value) -> bool {
-        let schema = serde_json::Value::from(schemars::schema_for!(NamespaceSettings));
-        names_only(request, &schema, &schema)
+        // The schema of this build, built once.
+        static SCHEMA: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+            serde_json::Value::from(schemars::schema_for!(NamespaceSettings))
+        });
+        names_only(request, &SCHEMA, &SCHEMA)
     }
 
     /// Refuses a stored document that leaves a setting out, which this build
@@ -170,7 +173,7 @@ impl NamespaceSettings {
         let Some(stored) = stored else {
             return Err("settings are missing".into());
         };
-        if let Some(key) = missing(stored, &defaults) {
+        if let Some(key) = missing(stored, defaults) {
             return Err(format!("settings.{key} is missing"));
         }
         for key in COMPLETE_MEMBERS {

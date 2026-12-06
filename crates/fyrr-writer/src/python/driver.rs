@@ -1,6 +1,6 @@
 //! One provider boundary with explicit row and diagnostic policies.
 use super::host::{Bounds, Failure, Host, Revisions, Rows};
-use crate::batch::{BatchChecker, KindStats};
+use crate::batch::{BatchChecker, BatchRejection, KindStats};
 use crate::worker::Diagnostic;
 use crate::{Result, WriterError};
 use fyrr_core::connector::{ConnectorBatch, SyncKind};
@@ -16,7 +16,7 @@ pub(super) struct ErrMap<E> {
     provider: E,
     tuple: E,
     batch: E,
-    validation: fn(String) -> E,
+    pub(super) validation: fn(BatchRejection) -> E,
 }
 
 impl<E: Copy> ErrMap<E> {
@@ -43,7 +43,11 @@ impl ErrMap<WriterError> {
         provider: WriterError::ProviderFailure,
         tuple: WriterError::BatchInvalid,
         batch: WriterError::BatchInvalid,
-        validation: WriterError::from_provider,
+        validation: |rejection| match rejection {
+            // The checker's own code, which the host chose.
+            BatchRejection::Code(code) => code,
+            BatchRejection::Invalid(description) => WriterError::from_provider(description),
+        },
     };
     pub(super) const CONTENT: Self = Self {
         tuple: WriterError::ProviderFailure,

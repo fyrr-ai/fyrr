@@ -9,6 +9,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A connector batch that the worker refuses for a reason of its own is reported with that
+  code instead of `batch_rejected`: `batch_header_exceeds_limit` for a header longer than a
+  batch holds, `batch_rows_exceed_limit` for more entries than a batch holds,
+  `duplicate_document_change` for a document twice in a prepared content batch
+  ([#903](https://github.com/fyrr-ai/fyrr/issues/903)).
+
 - Write API requests are received, checked and written beside each other while their
   bodies together fit the body limit, instead of one at a time: a small write no longer
   waits for a large one whose texts are embedded. A request that creates a namespace or

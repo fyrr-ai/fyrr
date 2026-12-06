@@ -224,12 +224,18 @@ pub struct PersistedSettings {
 
 impl PersistedSettings {
     /// The settings of a file that sets none, as JSON: the names a stored
-    /// document must carry.
-    pub(crate) fn defaults() -> serde_json::Map<String, serde_json::Value> {
-        match serde_json::from_value::<Self>(serde_json::json!({})).map(serde_json::to_value) {
-            Ok(Ok(serde_json::Value::Object(settings))) => settings,
-            _ => unreachable!("every setting has a default and serializes"),
-        }
+    /// document must carry. Built once.
+    pub(crate) fn defaults() -> &'static serde_json::Map<String, serde_json::Value> {
+        static DEFAULTS: LazyLock<serde_json::Map<String, serde_json::Value>> =
+            LazyLock::new(|| {
+                match serde_json::from_value::<PersistedSettings>(serde_json::json!({}))
+                    .map(serde_json::to_value)
+                {
+                    Ok(Ok(serde_json::Value::Object(settings))) => settings,
+                    _ => unreachable!("every setting has a default and serializes"),
+                }
+            });
+        &DEFAULTS
     }
 
     /// The most vectors of the column `name` that `rows` rows hold in data files
