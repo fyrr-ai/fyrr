@@ -37,8 +37,8 @@ match = '^.* \| (request GET ok api-keys\.json|requests by kind GET api-keys\.js
 why = "the writer reads its API keys again on a timer: how many of those reads fall in a step is timing, also from main to main"
 
 [[expect]]
-match = '^(eight: answer 0|mixed: answer 0|a write after the crash) \| (request GET ok head\.json|requests by kind GET head\.json): \d+ -> \d+$'
-why = "a waiting write reads the head every 500 ms (while the lease is held, or while the restarted writer restores): how many reads fall in is timing, also from main to main"
+match = '^(eight: answer 0|mixed: answer 0|a write after the crash) \| (request (GET ok head\.json|LIST ok envelopes)|requests by kind (GET head\.json|LIST envelopes)): \d+ -> \d+$'
+why = "a waiting write reads the head every 500 ms, and the writer lists the envelopes on its timer (while the lease is held, or while the restarted writer restores): how many fall in is timing, also from main to main"
 
 [[expect]]
 match = '^(eight|mixed): answer 0 \| (request \S+ \S+ dataset\.lance/\S+|requests by kind \S+ dataset\.lance): '
@@ -74,6 +74,11 @@ snapshot = false
 
 # eight: the lease is held, so every write is staged and waits; once it
 # is released one publication takes them all, in the order they came.
+[[step]]
+name = "eight: the writer has released its lease"
+sleep = 2
+snapshot = false
+
 [[step]]
 name = "eight: the lease is held"
 storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "2999-01-01T00:00:00Z" } }]
@@ -247,6 +252,11 @@ snapshot_parts = ["settings", "rows"]
 
 # mixed: the lease is held, so every write is staged and waits; once it
 # is released one publication takes them all, in the order they came.
+[[step]]
+name = "mixed: the writer has released its lease"
+sleep = 2
+snapshot = false
+
 [[step]]
 name = "mixed: the lease is held"
 storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "2999-01-01T00:00:00Z" } }]
