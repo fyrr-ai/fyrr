@@ -28,8 +28,24 @@ thread_local! {
     static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The same, of every thread: for a call that syncs on a blocking thread.
+static SYNCED_ANYWHERE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 pub(super) fn synced(path: &std::path::Path) {
     SYNCED.with(|synced| synced.borrow_mut().push(path.to_owned()));
+    SYNCED_ANYWHERE.lock().unwrap().push(path.to_owned());
+}
+
+/// The syncs below the scratch directory `root` of any thread, taken out of the
+/// record.
+fn take_synced_below(root: &std::path::Path) -> Vec<PathBuf> {
+    let name = root.file_name().expect("a scratch directory");
+    let mut synced = SYNCED_ANYWHERE.lock().unwrap();
+    let (below, others) = std::mem::take(&mut *synced)
+        .into_iter()
+        .partition(|path| path.components().any(|part| part.as_os_str() == name));
+    *synced = others;
+    below
 }
 
 fn take_synced() -> Vec<PathBuf> {
@@ -2004,5 +2020,33 @@ fn cleanup_batch_syncs_a_directory_made_again_after_it_recorded_it() {
         .build()
         .unwrap();
     runtime.block_on(batch.finish_cleanup()).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A conditional delete of `head.json`, as `namespace delete` makes, that finds
+/// it gone in a directory that is there, as after a delete killed between its
+/// unlink and the sync of the directory, syncs the directory before it answers
+/// the head missing (which a run again takes for deleted).
+#[tokio::test]
+async fn local_store_conditional_delete_of_a_missing_object_syncs_the_directory() {
+    let root = scratch("conditional-again");
+    let store = LocalStore::open(&root).unwrap();
+    put(&store, b"{}", PutMode::Create).unwrap();
+    put_at(&store, "namespaces/ns/kept.json", b"{}", PutMode::Create).unwrap();
+    let tag = current(&store);
+    let file = store.inner.path_to_filesystem(&object(&store)).unwrap();
+    // The unlink of the killed delete, which no sync of the directory followed.
+    std::fs::remove_file(&file).unwrap();
+    take_synced_below(&root);
+    let deleted = store.delete_if_match(object(&store), tag).await;
+    assert!(
+        matches!(deleted, Err(Error::NotFound { .. })),
+        "{deleted:?}"
+    );
+    let synced = take_synced_below(&root);
+    assert!(
+        synced.iter().any(|path| path.ends_with("namespaces/ns")),
+        "the directory was not synced: {synced:?}"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

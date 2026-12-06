@@ -1083,6 +1083,10 @@ impl LocalStore {
             let (root, parent) = (&place.chain[0], place.parent());
             store.reap(root).map_err(io)?;
             let Some(key) = store.key(&place).map_err(io)? else {
+                // Possibly unlinked by a delete that stopped before it synced the
+                // directory: the directory is owed that sync before the object is
+                // answered missing, as by `delete_blocking`.
+                parent.sync().map_err(io)?;
                 return Err(io(ErrorKind::NotFound.into()));
             };
             if version_tag(read_version(&key.file).map_err(io)?) != expected {
