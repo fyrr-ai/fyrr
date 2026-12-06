@@ -36,6 +36,10 @@ from .feeds import Channel, ChannelCursor, Cursor, catalog, history, rotation
 from .permissions import AccessSnapshot, container
 from .windows import Message, WindowAnchor, build
 
+#: How far before a run's edge a window it reads in part may begin to be
+#: completed: the hour the run reads anyway, so its extra read is at most that.
+EXTENSION = 3600_000_000
+
 
 def root(workspace, channel, kind, stamp):
     return f"slack:{workspace}:{channel}:{kind}:{stamp}"
@@ -103,6 +107,8 @@ class Slack(Connector[Settings, Scope]):
             if key in self.channels and key in live
         }
         self.migrations = {}
+        #: Windows a content run read in part, completed at its end (`_complete`).
+        self.partial = []
         self.names = {}
         self.labels = {key: item.name for key, item in self.channels.items()}
 
@@ -206,10 +212,6 @@ class Slack(Connector[Settings, Scope]):
         anchors = [WindowAnchor(*pair) for pair in previous.anchors]
         tail = max((pair[0] for pair in previous.anchors), default=previous.since)
         oldest = min(tail, max(0, previous.since - 3600_000_000)) if previous.since else 0
-        # A window that began before the edge is read from its anchor: from the
-        # edge on, it would be rebuilt without its earlier messages.
-        while crossing := [a.start for a in anchors if a.start < oldest <= a.end]:
-            oldest = min(crossing)
         payloads = history(self.client, channel, oldest, frontier)
         for stamp in selected:
             position = positions[stamp]
@@ -217,7 +219,6 @@ class Slack(Connector[Settings, Scope]):
             payloads.update(history(self.client, channel, stamp, end))
         messages = self._messages(payloads, known_threads)
         windows = build(messages, anchors)
-        changes = [self._change(channel, "window", item.start, item.messages) for item in windows]
         # Tracked empty windows can be deleted authoritatively. Beyond the ledger
         # cap, a lost first timestamp is re-keyed and its orphan waits for listing.
         scanned = [(oldest, frontier)] + [
@@ -229,6 +230,22 @@ class Slack(Connector[Settings, Scope]):
             )
             for stamp in selected
         ]
+        # A window that began before the edge and that no range read in full
+        # is rebuilt from the edge on, without its earlier messages. Its change
+        # waits until the run has read everything else (`_complete`).
+        partial = {
+            anchor.start: anchor
+            for anchor in anchors
+            if anchor.start < oldest <= anchor.end
+            and not any(start <= anchor.start and anchor.end <= end for start, end in scanned)
+        }
+        changes = []
+        for item in windows:
+            change = self._change(channel, "window", item.start, item.messages)
+            if item.start in partial:
+                self.partial.append((channel, oldest, anchors, known_threads, item, change))
+            else:
+                changes.append(change)
         for anchor in anchors:
             if any(
                 start <= anchor.start and anchor.end <= end for start, end in scanned
@@ -281,6 +298,31 @@ class Slack(Connector[Settings, Scope]):
             [ledger[key] for key in sorted(ledger)],
         )
 
+    def _complete(self, channel, oldest, anchors, known_threads, window, change):
+        """The change of `window`, which began at most `EXTENSION` before the
+        edge `oldest` of its run: its messages before the edge are read now, at
+        the end of the run, and it is rebuilt with them. Where that read fails,
+        its window began earlier, or the rebuilt window does not hold every
+        message of `window` alone, `change`: the window as the run built it."""
+        if oldest - window.start > EXTENSION:
+            return change
+        try:
+            earlier = self._messages(
+                history(self.client, channel, window.start, oldest - 1), known_threads
+            )
+            if Channel.read(self.client, channel.id) != channel:
+                return change
+        except (ApiError, ValueError):
+            return change
+        rebuilt = build(earlier + list(window.messages), anchors)
+        held = {item.ts for item in window.messages}
+        owners = [item for item in rebuilt if held & {m.ts for m in item.messages}]
+        if len(owners) != 1 or owners[0].start != window.start:
+            return change
+        if not held <= {m.ts for m in owners[0].messages}:
+            return change
+        return self._change(channel, "window", window.start, owners[0].messages)
+
     def content(self, cursor):
         self._open(cursor)
         durable = cursor or Cursor(self.state.scope).encode()
@@ -294,6 +336,70 @@ class Slack(Connector[Settings, Scope]):
             pending.clear()
             weights.clear()
             return batch
+
+        def take(change, bad):
+            if (
+                isinstance(change, Upsert)
+                and self.known.get(change.root_id) == change.source_revision
+            ):
+                return
+            if (
+                document_changes([change]).get_total_buffer_size() > self.context.limits.max_bytes
+                or document_changes([change]).num_rows > self.context.limits.max_rows
+            ) and isinstance(change, Upsert):
+                change = replace(
+                    change,
+                    source_revision=hashlib.sha256(
+                        ("envelope_bad:" + change.source_revision).encode()
+                    ).hexdigest()
+                    + ":quarantine",
+                    metadata=Metadata(source_uri=self.identity.url, source_type="slack-document"),
+                    sections=(Section(text="\0"),),
+                )
+            if isinstance(change, Upsert) and any(
+                section.text == "\0" for section in change.sections
+            ):
+                bad.add(change.root_id)
+            encoded = document_changes([change])
+            if encoded.get_total_buffer_size() > self.context.limits.max_bytes:
+                raise ValueError("slack_batch_limit")
+            weight = batch_weight(encoded)
+            candidate = {**pending, change.root_id: change}
+            bound = sum(weights.values()) - weights.get(change.root_id, 0) + weight
+
+            def over(candidate=candidate, bound=bound) -> bool:
+                limit = self.context.limits.max_bytes
+                return (
+                    len(candidate) > self.context.limits.max_rows
+                    or batch_bytes(candidate.values(), bound, limit) > limit
+                )
+
+            targets = (
+                self.migrations.get(change.root_id, set()) if isinstance(change, Delete) else set()
+            )
+            if targets & bad:
+                return
+            # Keep a replacement and its delete together, in that order.
+            # If they cannot fit, defer deletion until the replacement's
+            # acknowledged envelope is available on the next pass.
+            if targets - acknowledged and (
+                not targets.issubset(pending)
+                or any(
+                    not isinstance(prepared := pending[key], Upsert)
+                    or any(section.text == "\0" for section in prepared.sections)
+                    for key in targets
+                )
+                or over()
+            ):
+                return
+            if pending and over():
+                yield flush(durable)
+            pending[change.root_id] = change
+            weights[change.root_id] = weight
+            if isinstance(change, Upsert):
+                self.known[change.root_id] = change.source_revision
+            else:
+                self.known.pop(change.root_id, None)
 
         for identity, channel in list(self.channels.items()):
             try:
@@ -313,74 +419,20 @@ class Slack(Connector[Settings, Scope]):
                 and any(section.text == "\0" for section in change.sections)
             }
             for change in changes:
-                if (
-                    isinstance(change, Upsert)
-                    and self.known.get(change.root_id) == change.source_revision
-                ):
-                    continue
-                if (
-                    document_changes([change]).get_total_buffer_size()
-                    > self.context.limits.max_bytes
-                    or document_changes([change]).num_rows > self.context.limits.max_rows
-                ) and isinstance(change, Upsert):
-                    change = replace(
-                        change,
-                        source_revision=hashlib.sha256(
-                            ("envelope_bad:" + change.source_revision).encode()
-                        ).hexdigest()
-                        + ":quarantine",
-                        metadata=Metadata(
-                            source_uri=self.identity.url, source_type="slack-document"
-                        ),
-                        sections=(Section(text="\0"),),
-                    )
-                if isinstance(change, Upsert) and any(
-                    section.text == "\0" for section in change.sections
-                ):
-                    bad.add(change.root_id)
-                encoded = document_changes([change])
-                if encoded.get_total_buffer_size() > self.context.limits.max_bytes:
-                    raise ValueError("slack_batch_limit")
-                weight = batch_weight(encoded)
-                candidate = {**pending, change.root_id: change}
-                bound = sum(weights.values()) - weights.get(change.root_id, 0) + weight
-
-                def over(candidate=candidate, bound=bound) -> bool:
-                    limit = self.context.limits.max_bytes
-                    return (
-                        len(candidate) > self.context.limits.max_rows
-                        or batch_bytes(candidate.values(), bound, limit) > limit
-                    )
-
-                targets = (
-                    self.migrations.get(change.root_id, set())
-                    if isinstance(change, Delete)
-                    else set()
-                )
-                if targets & bad:
-                    continue
-                # Keep a replacement and its delete together, in that order.
-                # If they cannot fit, defer deletion until the replacement's
-                # acknowledged envelope is available on the next pass.
-                if targets - acknowledged and (
-                    not targets.issubset(pending)
-                    or any(
-                        not isinstance(prepared := pending[key], Upsert)
-                        or any(section.text == "\0" for section in prepared.sections)
-                        for key in targets
-                    )
-                    or over()
-                ):
-                    continue
-                if pending and over():
-                    yield flush(durable)
-                pending[change.root_id] = change
-                weights[change.root_id] = weight
-                if isinstance(change, Upsert):
-                    self.known[change.root_id] = change.source_revision
-                else:
-                    self.known.pop(change.root_id, None)
+                yield from take(change, bad)
             self.state.channels[identity] = state
+        # The windows read in part, completed after everything else: their
+        # extra reads delay nothing else, and a failed one leaves the window as
+        # the run built it.
+        for partial in self.partial:
+            change = self._complete(*partial)
+            bad = (
+                {change.root_id}
+                if isinstance(change, Upsert)
+                and any(section.text == "\0" for section in change.sections)
+                else set()
+            )
+            yield from take(change, bad)
         self.state.channels = {
             key: value for key, value in self.state.channels.items() if key in self.channels
         }

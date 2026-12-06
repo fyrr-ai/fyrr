@@ -378,3 +378,48 @@ def test_a_window_across_the_recent_history_edge_is_rebuilt_from_its_anchor(slac
     after = bodies({windows[6]: slack_index.published[windows[6]]})
     assert all(f"Early {n}." in after for n in range(19)), after
     assert "Early 19, edited." in after
+
+
+def crossing_edge(slack, early_gap=180, count=20):
+    """Six old windows, window A across the coming edge, a newer window B:
+    the stamps of the old windows, of A and of B's last message."""
+    old = [slack.post(text=f"Old {n}.", seconds=2400)["ts"] for n in range(6)]
+    early = [slack.post(text="Early 0.", seconds=2400)["ts"]]
+    early += [slack.post(text=f"Early {n}.", seconds=early_gap)["ts"] for n in range(1, count)]
+    slack.post(text="Late 0.", seconds=1200)
+    late = [slack.post(text=f"Late {n}.", seconds=60)["ts"] for n in range(1, 5)]
+    return old, early, late
+
+
+def test_a_failed_read_before_the_edge_delays_nothing_else(slack, slack_index, monkeypatch):
+    """The read of A before the edge is refused with a wait over the budget:
+    the run still deletes the old window it read in full and publishes B's
+    edit, and A keeps what the run read."""
+    old, early, late = crossing_edge(slack)
+    slack_index.sync()
+    old_window = next(k for k in slack_index.revisions if k.endswith(old[0].replace(".", "")))
+    slack.remove("C001", old[0])
+    slack.edit("C001", late[-1], "Late 4, edited.")
+    original = slack.handle
+
+    def refused(method, params, token):
+        if method == "conversations.history" and params.get("oldest") == early[0]:
+            slack.fail(method, status=429, headers={"Retry-After": "301"})
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", refused)
+    slack_index.sync()
+    assert old_window not in slack_index.revisions
+    assert "Late 4, edited." in bodies(slack_index.published)
+
+
+def test_a_window_that_began_over_an_hour_before_the_edge_is_read_as_before(slack, slack_index):
+    """A spans more than an hour before the edge: the run reads nothing before
+    the edge."""
+    early = crossing_edge(slack, early_gap=290, count=30)[1]
+    slack_index.sync()
+    slack.edit("C001", early[-1], "Early 19, edited.")
+    slack.requests.clear()
+    slack_index.sync()
+    starts = {params.get("oldest") for method, params in slack.requests if "history" in method}
+    assert early[0] not in starts
