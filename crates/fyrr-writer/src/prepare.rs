@@ -190,11 +190,18 @@ pub async fn put_immutable<T: Contract>(
     value
         .validate()
         .map_err(|_| WriterError::PublicationInvalid)?;
-    let bytes = write_contract(value);
+    put_encoded(store, path, write_contract(value)).await
+}
+
+/// Puts `bytes`, the encoding of a checked contract, once: an object that is
+/// already there must hold exactly these bytes.
+async fn put_encoded(store: &dyn ObjectStore, path: &Path, bytes: Vec<u8>) -> Result<()> {
+    // One buffer: the payload shares it, and the comparison reads it.
+    let payload = object_store::PutPayload::from(bytes);
     match store
         .put_opts(
             path,
-            bytes.clone().into(),
+            payload.clone(),
             PutOptions {
                 mode: PutMode::Create,
                 ..Default::default()
@@ -206,7 +213,8 @@ pub async fn put_immutable<T: Contract>(
         Err(object_store::Error::AlreadyExists { .. })
         | Err(object_store::Error::Precondition { .. }) => {
             let existing = store.get(path).await?.bytes().await?;
-            if existing.as_ref() == bytes {
+            // A payload made from one buffer is one part.
+            if payload.as_ref() == std::slice::from_ref(&existing) {
                 Ok(())
             } else {
                 Err(WriterError::ImmutableObjectConflict)
@@ -817,12 +825,18 @@ type PermissionRoots = (
 
 /// What `item` adds to an envelope as `write_contract` lays it out: its lines,
 /// each indented by the three levels above it, and the separator after it.
+/// The first item of a list adds [`LIST_OPEN`] more.
 fn item_bytes<T: serde::Serialize>(item: &T) -> u64 {
     let pretty = serde_json::to_vec_pretty(item)
         .unwrap_or_else(|error| unreachable!("permission roots serialize to JSON: {error}"));
     let lines = pretty.iter().filter(|b| **b == b'\n').count() as u64 + 1;
     pretty.len() as u64 + lines * 6 + 2
 }
+
+/// What a list of a permissions payload grows by when it stops being empty:
+/// `[]` becomes `[`, a line break, its items with a separator after each but
+/// the last, a line break and the indent of its `]`.
+const LIST_OPEN: u64 = 4;
 
 impl HeldPermissions {
     pub fn new(limits: crate::batch::Limits) -> Self {
@@ -858,29 +872,18 @@ impl HeldPermissions {
                 .map(|t| crate::apply::reader_token(config, source, t))
                 .collect()
         };
+        let largest = self.largest_header(config, source, state, base)?;
         for mut document in documents {
             document.readers = tokens(&document.readers)?;
-            self.alone(
-                config,
-                source,
-                (vec![document.clone()], Vec::new()),
-                state,
-                base,
-            )?;
             let bytes = item_bytes(&document);
+            self.alone(largest, bytes)?;
             self.documents
                 .insert(document.root_id.clone(), (document, bytes));
         }
         for mut grant in container_grants {
             grant.readers = tokens(&grant.readers)?;
-            self.alone(
-                config,
-                source,
-                (Vec::new(), vec![grant.clone()]),
-                state,
-                base,
-            )?;
             let bytes = item_bytes(&grant);
+            self.alone(largest, bytes)?;
             self.container_grants
                 .insert(grant.container_id.clone(), (grant, bytes));
         }
@@ -888,18 +891,16 @@ impl HeldPermissions {
         Ok(())
     }
 
-    /// Refuses `root` when it does not fit an otherwise empty part with the
-    /// largest header a part of this read can have: a `previous` and a
-    /// sequence of the most digits, its other fields as they stay through the
-    /// read. A root that passes fits any part it is put in.
-    fn alone(
+    /// The bytes of the largest header a part of this read can have, its
+    /// lists empty: a `previous` and a sequence of the most digits, its other
+    /// fields as they stay through the read.
+    fn largest_header(
         &self,
         config: &Config,
         source: &str,
-        root: PermissionRoots,
         state: &CursorState,
         base: &Option<BaseHead>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let mut largest = state.clone();
         largest.sequence = u64::MAX - 1;
         largest.last = Some(fyrr_core::connector::LastEnvelope {
@@ -913,8 +914,24 @@ impl HeldPermissions {
                 None,
             ),
         });
-        let part = permission_envelope(config, source, root, None, false, &largest, base)?;
-        if !self.fits(&part, 1) {
+        let part = permission_envelope(
+            config,
+            source,
+            (Vec::new(), Vec::new()),
+            None,
+            false,
+            &largest,
+            base,
+        )?;
+        Ok(write_contract(&part).len() as u64)
+    }
+
+    /// Refuses a root of `bytes` when it does not fit an otherwise empty part
+    /// with the `largest` header. A root that passes fits any part it is put in.
+    fn alone(&self, largest: u64, bytes: u64) -> Result<()> {
+        if self.limits.max_rows < 1
+            || largest.saturating_add(LIST_OPEN + bytes) > self.limits.max_bytes
+        {
             return Err(WriterError::PermissionRootOversized);
         }
         Ok(())
@@ -951,69 +968,30 @@ impl HeldPermissions {
         self.parted = true;
     }
 
-    /// Whether `envelope`, of `roots` roots, fits an envelope, its bytes as
-    /// they encode: what the committer checks, inclusive.
-    fn fits(&self, envelope: &PreparedEnvelope, roots: usize) -> bool {
-        roots as u64 <= self.limits.max_rows
-            && write_contract(envelope).len() as u64 <= self.limits.max_bytes
-    }
-
-    /// The part of the first roots that fits an envelope, the most that do,
-    /// with how many it holds: proposed by the estimates, then grown or shrunk
-    /// by a root on the envelope as it encodes. None when not even the first
-    /// root fits.
-    fn largest_part(
-        &self,
-        config: &Config,
-        source: &str,
-        state: &CursorState,
-        base: &Option<BaseHead>,
-    ) -> Result<Option<(PreparedEnvelope, usize)>> {
-        let build = |count: usize| {
-            permission_envelope(config, source, self.first(count), None, false, state, base)
-        };
-        let mut total = write_contract(&build(0)?).len() as u64;
+    /// How many of the first roots a part whose header, its lists empty, is
+    /// `header` bytes holds: the most that keep it within the bounds of an
+    /// envelope, its bytes as `write_contract` lays them out, what the
+    /// committer checks, inclusive. Each root adds what [`item_bytes`] counted
+    /// and the first of each list [`LIST_OPEN`].
+    fn fitting(&self, header: u64) -> usize {
+        let documents = self.documents.values().map(|(_, b)| *b);
+        let grants = self.container_grants.values().map(|(_, b)| *b);
+        let mut total = header;
         let mut count = 0;
-        for bytes in self
-            .documents
-            .values()
-            .map(|(_, b)| *b)
-            .chain(self.container_grants.values().map(|(_, b)| *b))
-        {
-            if count as u64 >= self.limits.max_rows
-                || total.saturating_add(bytes) > self.limits.max_bytes
-            {
+        for (at, bytes) in documents.enumerate().chain(grants.enumerate()) {
+            let open = if at == 0 { LIST_OPEN } else { 0 };
+            let next = total.saturating_add(open + bytes);
+            if count as u64 >= self.limits.max_rows || next > self.limits.max_bytes {
                 break;
             }
-            total += bytes;
+            total = next;
             count += 1;
         }
-        let mut count = count.clamp(1, self.len());
-        let mut fit = None;
-        while count > 0 {
-            let envelope = build(count)?;
-            if self.fits(&envelope, count) {
-                fit = Some(envelope);
-                break;
-            }
-            count -= 1;
-        }
-        let Some(mut fit) = fit else {
-            return Ok(None);
-        };
-        while count < self.len() {
-            let envelope = build(count + 1)?;
-            if !self.fits(&envelope, count + 1) {
-                break;
-            }
-            fit = envelope;
-            count += 1;
-        }
-        Ok(Some((fit, count)))
+        count
     }
 
     /// Puts parts while what is held does not fit one, or, with `all`, until
-    /// nothing is held.
+    /// nothing is held. Each part holds the most of the first roots that fit.
     async fn put_parts(
         &mut self,
         config: &Config,
@@ -1024,26 +1002,26 @@ impl HeldPermissions {
         all: bool,
     ) -> Result<()> {
         while self.len() > 0 {
-            let whole = permission_envelope(
+            let mut part = permission_envelope(
                 config,
                 source,
-                self.first(self.len()),
+                (Vec::new(), Vec::new()),
                 None,
                 false,
                 state,
                 base,
             )?;
-            if self.fits(&whole, self.len()) {
-                if !all {
-                    return Ok(());
-                }
-                put_envelope(config, whole, false, state, lease).await?;
-                self.drop_first(self.len());
+            let count = self.fitting(write_contract(&part).len() as u64);
+            if count == self.len() && !all {
                 return Ok(());
             }
-            let (part, count) = self
-                .largest_part(config, source, state, base)?
-                .ok_or(WriterError::PermissionRootOversized)?;
+            if count == 0 {
+                return Err(WriterError::PermissionRootOversized);
+            }
+            let EnvelopePayload::Permissions(payload) = &mut part.payload else {
+                unreachable!("a permissions envelope");
+            };
+            (payload.documents, payload.container_grants) = self.first(count);
             put_envelope(config, part, false, state, lease).await?;
             self.drop_first(count);
         }
@@ -1319,7 +1297,12 @@ pub(crate) fn generation_object<T: Contract>(
     generation: u64,
     value: &T,
 ) -> (String, String) {
-    let digest = digest(&write_contract(value));
+    named(kind, generation, &write_contract(value))
+}
+
+/// The key and the digest of a generation encoded as `bytes`.
+fn named(kind: &str, generation: u64, bytes: &[u8]) -> (String, String) {
+    let digest = digest(bytes);
     (format!("{kind}/{generation}-{}.json", &digest[7..]), digest)
 }
 
@@ -1330,8 +1313,13 @@ pub(crate) async fn put_generation<T: Contract>(
     generation: u64,
     value: &T,
 ) -> Result<fyrr_core::publication::GenerationPointer> {
-    let (object, digest) = generation_object(kind, generation, value);
-    put_immutable(store, &Path::from(format!("{root}/{object}")), value).await?;
+    value
+        .validate()
+        .map_err(|_| WriterError::PublicationInvalid)?;
+    // Encoded once: the digest names the bytes that are put.
+    let bytes = write_contract(value);
+    let (object, digest) = named(kind, generation, &bytes);
+    put_encoded(store, &Path::from(format!("{root}/{object}")), bytes).await?;
     Ok(fyrr_core::publication::GenerationPointer {
         generation,
         object,
@@ -1904,6 +1892,122 @@ mod tests {
             );
         }
     }
+    /// Roots of every shape a permission read holds: escapes, text outside
+    /// ASCII, no readers, containers, and grants after documents.
+    fn held_roots() -> HeldPermissions {
+        let mut held = HeldPermissions::new(crate::batch::Limits {
+            max_rows: 256,
+            max_bytes: u64::MAX,
+            document_max_bytes: u64::MAX,
+            row_error: None,
+            retention_days: None,
+        });
+        // Readers as they are held: tokens of the hashing key's digest width.
+        let token = |t: &str| digest(t.as_bytes());
+        let ids = [
+            "a",
+            "quote\"back\\slash",
+            "line\nbreak\u{1}",
+            "žluťoučký kůň 🐎",
+            "x",
+        ];
+        for (n, id) in ids.iter().enumerate() {
+            let document = fyrr_core::connector::DocumentPermission {
+                root_id: (*id).into(),
+                permission_revision: format!("r{n}é"),
+                readers: (0..n).map(|r| token(&format!("grp:g{r}"))).collect(),
+                containers: (0..n % 3).map(|c| format!("folder/{c}ü")).collect(),
+            };
+            let bytes = item_bytes(&document);
+            held.documents
+                .insert(document.root_id.clone(), (document, bytes));
+        }
+        for (n, id) in ["f1", "ß/\"\t"].iter().enumerate() {
+            let grant = fyrr_core::connector::ContainerGrant {
+                container_id: (*id).into(),
+                container_kind: "folder".into(),
+                permission_revision: format!("g{n}"),
+                readers: (0..n * 2).map(|r| token(&format!("usr:u{r}"))).collect(),
+            };
+            let bytes = item_bytes(&grant);
+            held.container_grants
+                .insert(grant.container_id.clone(), (grant, bytes));
+        }
+        held
+    }
+
+    /// A part's bytes are its header's, its lists empty, and what its roots
+    /// add, to the byte: `fitting` takes, for any bound on bytes or rows, the
+    /// most roots whose envelope, as it is put, is within it, as main found
+    /// by encoding each candidate part.
+    #[test]
+    fn a_permission_part_holds_the_most_roots_whose_encoding_fits() {
+        let config = with_sources(&["sync"]);
+        let mut held = held_roots();
+        let state = initial_cursor(&config, "sync", SyncKind::Permissions);
+        let header = permission_envelope(
+            &config,
+            "sync",
+            (Vec::new(), Vec::new()),
+            None,
+            false,
+            &state,
+            &None,
+        )
+        .unwrap();
+        let header_bytes = write_contract(&header).len() as u64;
+        let encoded: Vec<u64> = (0..=held.len())
+            .map(|count| {
+                let mut part = header.clone();
+                let EnvelopePayload::Permissions(payload) = &mut part.payload else {
+                    unreachable!()
+                };
+                (payload.documents, payload.container_grants) = held.first(count);
+                write_contract(&part).len() as u64
+            })
+            .collect();
+        for max_rows in [1, 3, 5, 6, 256] {
+            for &size in &encoded {
+                for max_bytes in [size - 1, size, size + 1] {
+                    held.limits.max_rows = max_rows;
+                    held.limits.max_bytes = max_bytes;
+                    let most = (0..=held.len())
+                        .filter(|&k| k as u64 <= max_rows && encoded[k] <= max_bytes)
+                        .max()
+                        .unwrap_or(0);
+                    assert_eq!(
+                        held.fitting(header_bytes),
+                        most,
+                        "{max_rows} rows, {max_bytes} bytes"
+                    );
+                }
+            }
+        }
+        // A root alone: the largest header and the root, as main encoded it.
+        let largest = held.largest_header(&config, "sync", &state, &None).unwrap();
+        for (document, bytes) in held
+            .documents
+            .values()
+            .map(|(d, b)| (d.clone(), *b))
+            .collect::<Vec<_>>()
+        {
+            let mut part = header.clone();
+            let EnvelopePayload::Permissions(payload) = &mut part.payload else {
+                unreachable!()
+            };
+            payload.documents = vec![document];
+            let alone = write_contract(&part).len() as u64 - write_contract(&header).len() as u64;
+            assert_eq!(alone, LIST_OPEN + bytes);
+            held.limits.max_bytes = largest + LIST_OPEN + bytes;
+            assert!(held.alone(largest, bytes).is_ok());
+            held.limits.max_bytes -= 1;
+            assert_eq!(
+                held.alone(largest, bytes),
+                Err(WriterError::PermissionRootOversized)
+            );
+        }
+    }
+
     /// A delete carries only its ID, so no size quarantines it, while an upsert that
     /// weighs as much is quarantined. A delete that is invalid still is.
     #[test]
