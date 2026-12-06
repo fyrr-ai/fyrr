@@ -652,7 +652,7 @@ async fn make_room_scans_only_when_a_fill_does_not_fit() {
     let files = numbered_files(&source, 8, 10).await;
     mirror.prewarm(source.clone(), &files).await.unwrap();
     let (listings, stats, scans) = probes(&mirror);
-    assert_eq!(listings, 8, "one names-only listing per miss");
+    assert_eq!(listings, 1, "one listing, then the changes reported");
     assert_eq!(scans, 0, "nothing needed eviction, so nothing was scanned");
     assert!(
         stats <= 16,
@@ -718,6 +718,111 @@ async fn make_room_sees_files_another_process_added_since_its_last_call() {
         1,
         "the stale view did not fit and was scanned"
     );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A file another process adds or removes is counted from the kernel's
+/// report of it, without a listing; one written while the watch is lost is
+/// counted by the listing after.
+#[tokio::test]
+async fn the_count_follows_files_another_process_adds_without_a_listing() {
+    let directory = temporary_directory("room-reported");
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 2, 100).await;
+    let mirror = bound_mirror(&directory, 10_000);
+    mirror.prewarm(source.clone(), &files).await.unwrap();
+    assert_eq!(mirror.used_bytes().unwrap(), 200);
+    let listings = probes(&mirror).0;
+    // As another process writes them, under its own host lock.
+    let foreign = directory.join(format!("{}.blob", "a".repeat(64)));
+    let write = |path: &std::path::Path, len: u64| {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.set_len(len).unwrap();
+    };
+    write(&foreign, 700);
+    assert_eq!(mirror.used_bytes().unwrap(), 900);
+    std::fs::remove_file(&foreign).unwrap();
+    assert_eq!(mirror.used_bytes().unwrap(), 200);
+    assert_eq!(probes(&mirror).0, listings, "no listing");
+    // After a lost report, the directory is listed again.
+    crate::sync::lock(&mirror.usage).count_failed();
+    write(&foreign, 300);
+    assert_eq!(mirror.used_bytes().unwrap(), 500);
+    assert_eq!(probes(&mirror).0, listings + 1);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// On a mirror full of pinned files, a read that cannot make room scans the
+/// directory and the leases once; later reads find that scan standing until
+/// a counted file or a lease changes, or a lease or download it found held
+/// is no longer held, as when another process dies holding one.
+#[tokio::test]
+async fn a_full_mirror_is_scanned_again_only_once_its_scan_could_differ() {
+    let directory = temporary_directory("room-full");
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 8, 100).await;
+    let mirror = bound_mirror(&directory, 400);
+    mirror.prewarm(source.clone(), &files[..4]).await.unwrap();
+    // Another process pins the four files and holds its lease.
+    let blobs: Vec<_> = files[..4]
+        .iter()
+        .map(|file| {
+            mirror
+                .blob_name("s3$bucket", &format!("dataset.lance/{}", file.path))
+                .unwrap()
+        })
+        .collect();
+    let lease = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join(format!("{}.lease", "b".repeat(64))))
+        .unwrap();
+    lease.lock().unwrap();
+    serde_json::to_writer(&lease, &blobs).unwrap();
+    let store = mirror.wrap("s3$bucket", source.clone());
+    let read = async |index: usize| {
+        let path = Path::from(format!("dataset.lance/{}", files[index].path));
+        let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(bytes.as_ref(), vec![u8::try_from(index).unwrap(); 100]);
+    };
+    read(4).await;
+    read(5).await;
+    read(4).await;
+    assert_eq!(
+        probes(&mirror).2,
+        1,
+        "one scan, standing for the later reads"
+    );
+    // An unpinned file appears: a scan evicts it.
+    let foreign = directory.join(format!("{}.blob", "c".repeat(64)));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&foreign)
+        .unwrap()
+        .set_len(10)
+        .unwrap();
+    read(5).await;
+    assert_eq!(probes(&mirror).2, 2);
+    assert!(!foreign.exists());
+    read(5).await;
+    assert_eq!(probes(&mirror).2, 2);
+    // The lease's holder ends: the directory is unchanged, the lock is gone.
+    drop(lease);
+    read(6).await;
+    assert_eq!(
+        probes(&mirror).2,
+        3,
+        "the lease no longer held, a scan evicts"
+    );
+    assert_eq!(blob_bytes(&directory), 400);
     std::fs::remove_dir_all(directory).unwrap();
 }
 

@@ -992,7 +992,7 @@ encryption_key = {{ env = "FYRR_TEST_ENCRYPTION_KEY" }}
 [reader]
 nprobes = 1
 mirror_path = "{self.root / "mirror"}"
-mirror_max_bytes = 16777216
+mirror_max_bytes = {fixture.get("mirror_max_bytes", 16777216)}
 {fixture.get("reader", "")}[[sources]]
 id = "allowed"
 type = "local-files"
@@ -2064,7 +2064,7 @@ SCENARIO = {
         **dict.fromkeys(
             [
                 *("documents", "namespace", "publish", "sources", "incremental"),
-                *("reader", "append", "env", "copy", "sibling"),
+                *("reader", "mirror_max_bytes", "append", "env", "copy", "sibling"),
             ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),

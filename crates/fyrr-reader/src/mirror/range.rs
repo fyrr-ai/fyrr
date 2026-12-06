@@ -566,7 +566,9 @@ impl MirrorStore {
             let path = blob.with_extension(extension);
             Self::remove_partial(&path)?;
             if let Some(name) = path.file_name() {
-                crate::sync::lock(&self.sizes).remove(name.to_string_lossy().as_ref());
+                crate::sync::lock(&self.usage)
+                    .sizes
+                    .remove(name.to_string_lossy().as_ref());
             }
         }
         crate::sync::lock(&self.verified_pages).remove(blob);

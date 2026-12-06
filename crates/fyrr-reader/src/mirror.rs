@@ -51,8 +51,8 @@ pub struct MirrorStore {
     totals: Arc<IoCounters>,
     reported: Arc<ReportedBytes>,
     verified: Arc<std::sync::Mutex<BTreeMap<PathBuf, CachedFile>>>,
-    /// Apparent sizes of the `.blob` and `.partial` files seen by `make_room`.
-    sizes: Arc<std::sync::Mutex<BTreeMap<String, (u64, u64)>>>,
+    /// The counted files of the directory, shared by every mirror kept there.
+    usage: Arc<std::sync::Mutex<watch::Usage>>,
     dataset_cache_key: Arc<std::sync::Mutex<Option<(String, String)>>>,
     /// Object sizes stated by the pinned manifests, by blob name.
     manifest_sizes: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
@@ -484,6 +484,7 @@ impl MirrorStore {
             Err(_) => return Err(StorageUnavailable),
         }
         let reported = ReportedBytes::of(&directory);
+        let usage = watch::Usage::of(&directory);
         Ok(Self {
             #[cfg(test)]
             sample_read: Arc::default(),
@@ -510,7 +511,7 @@ impl MirrorStore {
             totals: Arc::default(),
             reported,
             verified: Arc::default(),
-            sizes: Arc::default(),
+            usage,
             dataset_cache_key: Arc::default(),
             manifest_sizes: Arc::default(),
             verified_pages: Arc::default(),
@@ -613,7 +614,12 @@ impl MirrorStore {
         }
     }
     fn live_files(&self) -> std::io::Result<std::collections::BTreeSet<String>> {
+        Ok(self.live_leases()?.0)
+    }
+    /// The files pinned by live leases, and the leases that pin them.
+    fn live_leases(&self) -> std::io::Result<(std::collections::BTreeSet<String>, Vec<PathBuf>)> {
         let mut live = std::collections::BTreeSet::new();
+        let mut leases = Vec::new();
         for entry in std::fs::read_dir(&self.directory)? {
             let entry = entry?;
             // A partial that a cancelled download removed may be gone by now.
@@ -643,11 +649,12 @@ impl MirrorStore {
                         return Err(std::io::Error::other("storage_unavailable"));
                     }
                     live.extend(paths);
+                    leases.push(entry.path());
                 }
                 Err(std::fs::TryLockError::Error(error)) => return Err(error),
             }
         }
-        Ok(live)
+        Ok((live, leases))
     }
     pub(crate) async fn pin(
         self: &Arc<Self>,
@@ -1201,6 +1208,7 @@ impl MirrorStore {
 
 mod backend;
 mod range;
+mod watch;
 
 /// A file read whose second read is interrupted once, for tests.
 #[cfg(test)]
