@@ -23,6 +23,7 @@ from xml.etree import ElementTree
 
 from openpyxl import load_workbook
 
+from .. import markdown
 from ..arrow import Location, Section
 from ..validate import MAX_METADATA_VALUE_BYTES
 from .config import MIME_TYPES
@@ -35,8 +36,6 @@ ARCHIVE_MAX_BYTES = 256 << 20
 #: most 10 million; a sparse sheet from elsewhere can declare billions.
 WORKBOOK_MAX_CELLS = 20_000_000
 
-_HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
-_FENCE = re.compile(r"^\s*(```|~~~)")
 # The Markdown export appends every image as a base64 reference definition.
 _IMAGE_DEFINITION = re.compile(r"^\[[^\]]+\]:\s*<?data:")
 _IMAGE_REFERENCE = re.compile(r"!\[[^\]]*\]\[[^\]]*\]")
@@ -84,7 +83,6 @@ def document(data: bytes, limit: int, title: str | None = None) -> list[Section]
     sections: list[Section] = []
     label: str | None = None
     lines: list[str] = []
-    fenced = False
 
     def close() -> None:
         nonlocal title
@@ -97,13 +95,10 @@ def document(data: bytes, limit: int, title: str | None = None) -> list[Section]
             sections.append(Section(text=budget.take(body), location=location))
         lines.clear()
 
-    for line in text.splitlines():
-        if _FENCE.match(line):
-            fenced = not fenced
-        heading = None if fenced else _HEADING.match(line)
-        if heading:
+    for line, heading, fenced in markdown.lines(text.splitlines()):
+        if heading is not None:
             close()
-            label = clean(heading.group(1))
+            label = clean(heading)
         elif not fenced and _IMAGE_DEFINITION.match(line):
             continue
         lines.append(_IMAGE_REFERENCE.sub("", line))

@@ -6,9 +6,11 @@ import hashlib
 import json
 import unicodedata
 from dataclasses import asdict, dataclass
+from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
+from .. import markdown
 from ..arrow import Location, Metadata, Section
 from ..validate import MAX_LABELS, MAX_METADATA_VALUE_BYTES
 from .client import instant
@@ -16,6 +18,10 @@ from .feeds import ConversationRef, Repository
 from .tree import FileRef
 
 FORMAT = "1"
+#: How a file becomes sections; a new value republishes every file once.
+FILE_FORMAT = "2"
+#: The files split at their Markdown headings; any other file is one section.
+MARKDOWN = {".md", ".markdown"}
 
 
 class InvalidDocument(Exception):
@@ -176,8 +182,9 @@ def file(
     buffer: list[str] = []
     start = 1
     heading = ref.path
-    for ordinal, line in enumerate(source.splitlines(), 1):
-        if line.startswith("#") and buffer:
+    split = PurePosixPath(ref.path).suffix.lower() in MARKDOWN
+    for ordinal, (line, title, _) in enumerate(markdown.lines(source.splitlines()), 1):
+        if split and title is not None and buffer:
             sections.append(
                 Section(
                     text="\n".join(buffer),
