@@ -63,7 +63,7 @@ class Client:
             if response.headers.get("Date"):
                 try:
                     clock = parsedate_to_datetime(response.headers["Date"])
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     raise ApiError("clock_header_invalid") from None
                 if clock.tzinfo is None:
                     raise ApiError("clock_header_invalid")

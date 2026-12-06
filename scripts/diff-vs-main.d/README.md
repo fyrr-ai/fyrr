@@ -101,6 +101,8 @@ append = "\n[reader.http]\nlisten = '127.0.0.1:{port2}'\n"          # appended t
                               # {port} = {port1}, {port2}, {port3}: free local ports
 env = { FYRR_TEST_KEY = "..." }        # more environment for every process
 keycloak = { users = 40, groups = 5, delay_ms = 20 }  # a fake Keycloak realm and [identity.directory] on every host
+fake = { script = "jira/fake_jira.py", source = "[[sources]] … api_endpoint = '{endpoint}' …" }
+                              # a synthetic connector API of connectors/tests, and its source on every host
 copy = true                   # a `copy` host: the commit host's configuration on storage of its
                               # own, at `$FYRR_DVM_COPY_CONFIG` for `run`; its requests show as `copy:<path>`
 
@@ -134,6 +136,11 @@ events = [
     do = "run", steps = [ { host = "commit", run = ["writer", "commit"] } ] },
 ]
 ```
+
+With `fake`, the head's script of `connectors/tests` runs on both sides, a fresh
+world for each; `{endpoint}` in `source` is its address. A step's
+`fake = [{ op = "issue", args = { identity = 101 } }]` calls that method of the
+world (`POST /fake/issue`) before the step runs, also in a step an event runs.
 
 With `keycloak`, the realm has users `u00000`… (`user-N@example.test`) and
 top-level groups `g000`…, user N in groups N % groups and 7N % groups; each

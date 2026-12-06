@@ -38,6 +38,27 @@ def test_jira_email_evidence_is_opt_in_returned_corporate_only(
     assert all("U001" not in b.cursor for b in batches)
 
 
+def test_jira_an_address_that_cannot_be_encoded_grants_nothing_an_external_one_would_not(
+    jira, jira_index
+):
+    """A permissions run reads the directory too: an account whose address
+    cannot be encoded gets the grants of an account with an external address."""
+    jira_index.mode = "sync"
+    jira_index.settings["corporate_domains"] = ["corp.invalid"]
+    jira.issue(101)
+    jira.comment(101, 201, visibility={"type": "group", "identifier": "g1"})
+
+    def granted(email):
+        jira.users["U001"]["emailAddress"] = email
+        return [(b.documents, b.container_grants) for b in jira_index.run("permissions")]
+
+    assert granted("synthetic\ud800@corp.invalid") == granted("synthetic@external.invalid")
+    users = [u for b in jira_index.run("members") for u in b.users if u.id.endswith(":U001")]
+    assert [(u.email, u.email_verification) for u in users] == [
+        (None, EmailVerification.UNVERIFIED)
+    ]
+
+
 @pytest.mark.parametrize("active,kind", [(False, "atlassian"), (True, "app"), (True, "customer")])
 def test_jira_inactive_app_and_portal_accounts_never_receive_policy_groups(
     jira, jira_index, active, kind

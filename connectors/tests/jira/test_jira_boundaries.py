@@ -212,11 +212,26 @@ def test_jira_continuous_comment_movement_fails_after_one_retry(jira, jira_index
         "Thu, 01 Jan 2026 00:00:03 GMT, Thu, 01 Jan 2026 00:00:03 GMT",
         "Thu, 01 Jan 2026 00:00:03",
         "not a date",
+        "Thu, 01 Jan 2147483648 00:00:00 GMT",
     ],
 )
 def test_jira_ambiguous_clock_header_fails_before_any_cursor(jira, jira_index, date):
     jira.issue(101)
     jira.fail("/serverInfo", 200, headers={"Date": date})
+    with pytest.raises(ApiError, match="clock_header_invalid"):
+        list(jira_index.run())
+    assert not jira_index.published
+
+
+def test_jira_a_clock_header_out_of_range_fails_with_its_code(jira, jira_index, monkeypatch):
+    """Python 3.11 and 3.12 raise OverflowError for a year past 2**31."""
+    from fyrr_connectors.jira import client
+
+    def overflow(value):
+        raise OverflowError("timestamp out of range")
+
+    monkeypatch.setattr(client, "parsedate_to_datetime", overflow)
+    jira.issue(101)
     with pytest.raises(ApiError, match="clock_header_invalid"):
         list(jira_index.run())
     assert not jira_index.published

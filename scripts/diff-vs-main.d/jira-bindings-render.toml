@@ -1,0 +1,125 @@
+# Jira (#928): a run opens with one pass over the published bindings (a scope
+# project without a published issue among them), a body is encoded once and cut
+# on character boundaries, and Jira approves a corporate address by the rule
+# Slack uses. Content, permissions, deletions and the moments they become
+# visible must be main's; the members snapshot differs only for an account
+# whose address has no local part.
+#
+# The fake Jira serves both sources: `jira` with synced readers (content,
+# permissions, members) and `jira-fixed` with fixed readers (links and
+# restricted comments render differently). An issue is edited while a sync
+# writes its first envelope.
+
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_JIRA_TOKEN = "jira-synthetic-only" }
+
+[fixture.fake]
+script = "jira/fake_jira.py"
+source = """
+[[sources]]
+id = "jira"
+type = "jira"
+permissions = "sync"
+intervals = { permissions = "15m", members = "15m" }
+[sources.settings]
+site_url = "https://synthetic.atlassian.net"
+cloud_id = "11111111-1111-4111-8111-111111111111"
+api_token = { env = "FYRR_TEST_JIRA_TOKEN" }
+api_endpoint = "{endpoint}"
+corporate_domains = ["corp.invalid"]
+[sources.scope]
+projects = [1, 2, 3]
+[[sources]]
+id = "jira-fixed"
+type = "jira"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+site_url = "https://synthetic.atlassian.net"
+cloud_id = "11111111-1111-4111-8111-111111111111"
+api_token = { env = "FYRR_TEST_JIRA_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+projects = [1, 2, 3]
+"""
+
+[[expect]]
+match = 'U003'
+why = "an address without a local part (@corp.invalid) is no longer a verified corporate address"
+
+[[step]]
+name = "a Jira with three projects, one without an issue"
+snapshot = false
+fake = [
+  { op = "user", args = { identity = "U002", emailAddress = "ann@corp.invalid" } },
+  { op = "user", args = { identity = "U003", emailAddress = "@corp.invalid" } },
+  { op = "user", args = { identity = "U004", emailAddress = "bob@other.invalid" } },
+  { op = "group", args = { identity = "g2", members = ["U001", "U002", "U003"] } },
+  { op = "project", args = { identity = 2 } },
+  { op = "project", args = { identity = 3 } },
+  { op = "issue", args = { identity = 101, summary = "fixture document 0", description = { type = "doc", version = 1, content = [
+    { type = "paragraph", content = [{ type = "text", text = "Žluťoučký kůň úpěl ďábelské ódy 𝄞 — příliš žluťoučký kůň. Ünïcödé € ж 漢字 and ASCII." }] },
+  ] } } },
+  { op = "issue", args = { identity = 102, project = 2, summary = "fixture document 1", labels = ["x"] } },
+  { op = "comment", args = { issue = 101, identity = 201, body = "A comment with é and 𝄞." } },
+  { op = "comment", args = { issue = 102, identity = 202, body = "Restricted to g2.", visibility = { type = "group", identifier = "g2" } } },
+]
+
+[[step]]
+name = "first sync"
+run = ["writer", "sync", "jira", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "first fixed sync"
+run = ["writer", "sync", "jira-fixed", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the first syncs"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "an edit, a new issue in the empty project, a member leaves"
+snapshot = false
+fake = [
+  { op = "edit", args = { identity = 102, summary = "fixture document 1, edited", labels = ["y"] } },
+  { op = "issue", args = { identity = 103, project = 3, summary = "fixture document 0, in project 3" } },
+  { op = "group", args = { identity = "g2", members = ["U001", "U002"] } },
+]
+
+[[step]]
+name = "second sync, an issue edited while its envelope is written"
+run = ["writer", "sync", "jira", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+events = [
+  { phase = "after", method = "PUT", path = "/envelopes/", nth = 1, do = "run", steps = [
+    { name = "edit during the sync", snapshot = false, fake = [
+      { op = "edit", args = { identity = 101, summary = "fixture document 0, edited during the sync" } },
+    ] },
+  ] },
+]
+
+[[step]]
+name = "second fixed sync"
+run = ["writer", "sync", "jira-fixed", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the second syncs"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "third sync, listings"
+run = ["writer", "sync", "jira", "--kind", "content", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "commit the third sync"
+host = "commit"
+run = ["writer", "commit"]
