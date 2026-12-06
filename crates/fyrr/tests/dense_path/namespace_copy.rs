@@ -211,6 +211,19 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     let (head, manifest) = super::coordination::publication(&backup).await;
     assert_eq!(manifest.sequence, source_manifest.sequence);
     assert_ne!(head.incarnation, source_head.incarnation);
+    // The same index segments, with the partition counts of the source's, and the
+    // same data, deletion and index files with their sizes.
+    assert_eq!(manifest.indexes, source_manifest.indexes);
+    let whole = |manifest: &fyrr_core::publication::ContentManifest| {
+        let files = manifest.files.iter();
+        let whole =
+            |path: &str| !path.starts_with("_versions/") && !path.starts_with("_transactions/");
+        files
+            .filter(|file| whole(&file.path))
+            .map(|file| (file.path.clone(), file.size_bytes))
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(whole(&manifest), whole(&source_manifest));
     success(&backup, &["reader", "check"]);
     assert_eq!(success(&backup, &["writer", "verify"])["verified"], true);
     assert_eq!(

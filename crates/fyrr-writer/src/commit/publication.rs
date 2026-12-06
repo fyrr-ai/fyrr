@@ -104,9 +104,10 @@ pub(crate) async fn write_manifest(
         }
         let uuid = index.uuid.to_string();
         let partitions = if let Some(column) = vector {
-            // A segment's partitions never change, so the previous manifest's
-            // count stands; only a segment it does not know is read from Lance.
-            let known = previous_manifest.and_then(|m| {
+            // A segment's partitions never change, so the count of the previous
+            // manifest, or of a copy's source, stands; only a segment neither knows
+            // is read from Lance.
+            let known = previous_manifest.or(copied_from).and_then(|m| {
                 m.indexes
                     .iter()
                     .find(|previous| previous.uuid == uuid)

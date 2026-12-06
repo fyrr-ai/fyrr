@@ -4118,3 +4118,104 @@ async fn a_failed_check_fails_the_strong_reads_main_holds_beside_a_cached_one() 
         [200, 503, 200, 503]
     );
 }
+
+/// The storage requests of one `writer maintain` of a namespace with `publications`
+/// publications, by kind, of its first run and of a second, settled one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Maintained {
+    /// `GET publications/`.
+    manifests: usize,
+    /// The most `GET`s of one of them.
+    most_of_one: usize,
+    /// `LIST envelopes/`.
+    envelope_listings: usize,
+    /// `GET dataset.lance/_versions/`: the dataset opened, and older versions read.
+    versions: usize,
+    /// Every `DELETE`.
+    deletes: usize,
+}
+
+fn maintain_requests(publications: usize) -> [Maintained; 2] {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    let mut texts = Vec::new();
+    for i in 0..publications {
+        texts.push((format!("{i}.txt"), format!("ledger entry {i}")));
+        let shown: Vec<_> = texts
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .collect();
+        sync_texts(&config, &root, &shown);
+        success(&config, &["writer", "commit"]);
+    }
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
+    let proxied = super::corrections::proxied(&config, &observed);
+    let run = || {
+        let mark = seen.len();
+        success(&proxied, &["writer", "maintain"]);
+        let requests = seen.all(mark);
+        let count = |part: &str| requests.iter().filter(|r| r.starts_with(part)).count();
+        let mut manifests = std::collections::BTreeMap::<_, usize>::new();
+        for request in &requests {
+            if let Some(path) = request.strip_prefix("GET publications/") {
+                *manifests.entry(path.to_owned()).or_default() += 1;
+            }
+        }
+        Maintained {
+            manifests: count("GET publications/"),
+            most_of_one: manifests.into_values().max().unwrap_or(0),
+            envelope_listings: count("LIST envelopes/"),
+            versions: count("GET dataset.lance/_versions/"),
+            deletes: count("DELETE "),
+        }
+    };
+    let runs = [run(), run()];
+    stop.store(true, Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    runs
+}
+
+/// What one `writer maintain` asks of storage at two history lengths (#756), measured
+/// on main after #862, #882 and #893. Raise a figure only on purpose.
+///
+/// - The publication chain is read once: each further publication adds one `GET
+///   publications/` (main walked it twice), and no manifest is read more than three
+///   times in a run (the served one: before #893 maintenance read back each
+///   manifest it wrote).
+/// - The envelope listings do not grow with the history.
+/// - A settled run deletes nothing, and the merge phase opens no index with one
+///   segment (#882): its version reads stay at what the history costs.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_maintenance_run_reads_each_publication_once_on_storage() {
+    let [short_first, short_settled] = maintain_requests(4);
+    let [long_first, long_settled] = maintain_requests(12);
+    let all = [short_first, short_settled, long_first, long_settled];
+    for (first, settled) in [(short_first, short_settled), (long_first, long_settled)] {
+        assert!(first.deletes > 0 && settled.deletes == 0, "{all:?}");
+    }
+    for (short, long) in [(short_first, long_first), (short_settled, long_settled)] {
+        assert!(long.manifests <= short.manifests + (12 - 4), "{all:?}");
+        assert_eq!(long.envelope_listings, short.envelope_listings, "{all:?}");
+    }
+    assert!(all.iter().all(|run| run.most_of_one <= 3), "{all:?}");
+    // Measured: 25, 26, 33 and 34 manifests; 300, 94, 354 and 143 version reads.
+    assert!(
+        short_first.manifests <= 25 && long_settled.manifests <= 34,
+        "{all:?}"
+    );
+    assert!(
+        short_first.versions <= 300 && long_first.versions <= 354,
+        "{all:?}"
+    );
+    assert!(
+        short_settled.versions <= 94 && long_settled.versions <= 143,
+        "{all:?}"
+    );
+}

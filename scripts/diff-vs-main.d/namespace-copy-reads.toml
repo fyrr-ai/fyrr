@@ -1,0 +1,102 @@
+# `writer namespace copy` (#756): the copy takes the partition count of each
+# vector segment from the source's manifest instead of opening the segment. Six
+# writes through the API with no maintenance leave a version of many files and
+# six vector segments. The copy's report, `writer status` and `writer verify` of
+# the copy must be main's; its requests differ only by the segment reads.
+
+[fixture]
+sources = false
+copy = true
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "write 0"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d0", text = "zero", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "write 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d1", text = "one", vector = { "$vector" = 1 } }] } }
+snapshot = false
+
+[[step]]
+name = "write 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d2", text = "two", vector = { "$vector" = 2 } }], deletes = ["d0"] } }
+snapshot = false
+
+[[step]]
+name = "write 3"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d3", text = "three", vector = { "$vector" = 3 } }] } }
+snapshot = false
+
+[[step]]
+name = "write 4"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d4", text = "four", vector = { "$vector" = 4 } }] } }
+snapshot = false
+
+[[step]]
+name = "write 5"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "d5", text = "five", vector = { "$vector" = 5 } }] } }
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+requests = false
+
+[[step]]
+name = "copy"
+host = "commit"
+run = ["writer", "namespace", "copy", "--to-config", "$FYRR_DVM_COPY_CONFIG"]
+snapshot = false
+
+[[step]]
+name = "status of the copy"
+host = "copy"
+run = ["writer", "status"]
+snapshot = false
+requests = false
+
+[[step]]
+name = "verify the copy"
+host = "copy"
+run = ["writer", "verify"]
+snapshot = false
+requests = false
+
+# The bytes of a source's Lance files differ from run to run, on main too (a
+# version manifest records its time): the copy's other figures must be equal.
+[[expect]]
+match = '^copy \| report\[0\]: \{"bytes": \d+, "copied": true, "files": (\d+), "lance_version": (\d+), "namespace": "diff-fixture", "publication_sequence": (\d+), "seconds": [\d.e-]+\} -> \{"bytes": \d+, "copied": true, "files": \1, "lance_version": \2, "namespace": "diff-fixture", "publication_sequence": \3, "seconds": [\d.e-]+\}$'
+why = "the bytes of the source's files vary between runs; files, version and sequence are equal"
+
+[[expect]]
+match = '^copy \| (request GET ok copy:dataset\.lance/_indices/\{uuid\}/(index|auxiliary)\.idx: |requests by kind GET copy:dataset\.lance: )'
+why = "no vector segment opened for its partition count (#756)"

@@ -100,6 +100,8 @@ append = "\n[reader.http]\nlisten = '127.0.0.1:{port2}'\n"          # appended t
                               # {port} = {port1}, {port2}, {port3}: free local ports
 env = { FYRR_TEST_KEY = "..." }        # more environment for every process
 keycloak = { users = 40, groups = 5, delay_ms = 20 }  # a fake Keycloak realm and [identity.directory] on every host
+copy = true                   # a `copy` host: the commit host's configuration on storage of its
+                              # own, at `$FYRR_DVM_COPY_CONFIG` for `run`; its requests show as `copy:<path>`
 
 [[expect]]                    # a difference this scenario allows
 match = '^writer maintain \| request GET ok envelopes/'
@@ -107,8 +109,8 @@ why = "the branch reads each envelope once"
 
 [[step]]
 name = "writer maintain"
-host = "commit"               # worker (default: has the source files) or commit
-run = ["writer", "maintain"]  # the CLI; `bin = "reader"` for the reader-only build
+host = "commit"               # worker (default: has the source files), commit, or copy
+run = ["writer", "maintain"]  # the CLI, with `$VAR`s; `bin = "reader"` for the reader-only build
 env = { FYRR_TEST_KEY = "..." }  # more environment for this step's process and its `$VAR`s,
                               # such as another key for `writer keys` between two requests
 input = { epoch = 1, content = [...] }   # input.json of the `incremental` test provider:
