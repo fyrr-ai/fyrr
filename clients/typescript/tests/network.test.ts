@@ -211,6 +211,36 @@ test("an integer beyond 2^53 is a bigint in an answer and exact in a request", a
   }
 });
 
+test("an answer without a long integer parses to the same values, and one with it keeps it exact", async () => {
+  // Long fractions and exponents are not integers; a long digit run inside a string
+  // only takes the slower path. Each answer, as main's reviver reads it.
+  const answers = [
+    '{"vector":[0.12345678901234567,-0.98765432109876543,1.2345678901234567e-7],"n":1234567890123456,"e":1e+1234567890123456}',
+    '{"id":"12345678901234567890","digest":"sha256:0123456789012345678901234567890123456789","n":9007199254740993}',
+    '{"vector":[0.12345678901234567],"nested":[{"deep":[-18446744073709551615]}],"safe":9007199254740991}',
+    // Alone in their answers: a negative one, and 2^53, the smallest beyond a
+    // `number`, with exactly 16 digits.
+    '{"n":-9007199254740993}',
+    '{"n":9007199254740992}',
+  ];
+  const expected = [
+    { vector: [0.12345678901234567, -0.98765432109876543, 1.2345678901234567e-7], n: 1234567890123456, e: Infinity },
+    { id: "12345678901234567890", digest: "sha256:0123456789012345678901234567890123456789", n: 9007199254740993n },
+    { vector: [0.12345678901234567], nested: [{ deep: [-18446744073709551615n] }], safe: 9007199254740991 },
+    { n: -9007199254740993n },
+    { n: 9007199254740992n },
+  ];
+  let next = 0;
+  const { url, server } = await serve((_request, response) => response.end(answers[next++]));
+  try {
+    const client = new Client({ readerUrl: url, apiKey: "k" });
+    for (const value of expected) assert.deepEqual(await client.query("ns", {}), value);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
 test("a compressed answer is refused with a clear error, once", async () => {
   const accepted: (string | undefined)[] = [];
   const { url, server } = await serve((request, response) => {

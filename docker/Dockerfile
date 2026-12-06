@@ -15,7 +15,6 @@
 #             release pipeline packages scripts/release's binaries this way.
 ARG BINARIES=builder
 ARG RUST_IMAGE=rust:1.97.1-trixie@sha256:b1b3c9c0d921d7fa0a6d1f9ec7e4eab87f8c8ec97644c3d791450f131dec813f
-ARG PYTHON_BUILD_IMAGE=python:3.13.17-trixie@sha256:d5a186865324088bd10d1671801b42297a8fe3f8059143fb22b2e2b776ffa6dd
 ARG PYTHON_IMAGE=python:3.13.17-slim-trixie@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962
 ARG READER_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.12.21@sha256:a7aed3216253ee804de3e2d8afa5073baa1a177335345d43845cd4165e43b711
@@ -50,7 +49,9 @@ FROM ${BINARIES} AS binaries
 # The connector SDK wheel and its pinned runtime requirements (uv.lock, with
 # hashes): the SDK's own and those of the bundled providers that are built
 # (google-drive, notion, github, slack and jira extras). The testkit extra and dev tools stay out.
-FROM ${PYTHON_BUILD_IMAGE} AS sdk
+# The SDK is pure Python: the runtime's slim base builds it, and a builder pulls
+# no second Python image.
+FROM ${PYTHON_IMAGE} AS sdk
 COPY --from=uv /uv /usr/local/bin/uv
 # The image pins Python independently of the development interpreter.
 ENV UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
@@ -72,11 +73,14 @@ ENTRYPOINT ["/usr/local/bin/fyrr"]
 CMD ["--help"]
 
 FROM ${PYTHON_IMAGE} AS fyrr
-RUN --mount=type=bind,from=sdk,source=/dist,target=/dist \
+RUN useradd --uid 10001 --create-home --home-dir /home/fyrr --shell /usr/sbin/nologin fyrr
+# The third-party wheels in a layer of their own, which only a change of
+# requirements.txt rebuilds; a change of the SDK alone rebuilds the small one below.
+RUN --mount=type=bind,from=sdk,source=/dist/requirements.txt,target=/tmp/requirements.txt \
     pip install --no-cache-dir --disable-pip-version-check --require-hashes --no-deps \
-        -r /dist/requirements.txt \
-    && pip install --no-cache-dir --disable-pip-version-check --no-deps /dist/fyrr_connectors-*.whl \
-    && useradd --uid 10001 --create-home --home-dir /home/fyrr --shell /usr/sbin/nologin fyrr
+        -r /tmp/requirements.txt
+RUN --mount=type=bind,from=sdk,source=/dist,target=/dist \
+    pip install --no-cache-dir --disable-pip-version-check --no-deps /dist/fyrr_connectors-*.whl
 COPY --from=binaries /out/fyrr /usr/local/bin/fyrr
 COPY LICENSE NOTICE /usr/share/doc/fyrr/
 COPY docker/fyrr-entrypoint /usr/local/bin/fyrr-entrypoint
