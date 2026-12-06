@@ -291,7 +291,31 @@ def test_markdown_headings_are_fitted(github, index):
     github.branch(1, {"a.md": "Intro.\n#\n# Ta\tb\x01c\n# Title\nEnd."})
     index.sync()
     labels = [s["location"]["label"] for s in index.published[file_root("a.md")]["sections"]]
-    assert labels == ["a.md (line 1)", "(line 2)", "Ta b c (line 3)", "Title (line 4)"]
+    assert labels == ["a.md (line 1)", "Ta b c (line 3)", "Title (line 4)"]
+
+
+def test_only_markdown_headings_outside_fenced_blocks_open_a_section(github, index):
+    markdown = (
+        "Intro.\n```sh\n# not a heading\n```\n#hashtag\n####### seven\n"
+        "## Žluťoučký kůň ##\n~~~\n# fenced\n~~~\nText.\n# Last"
+    )
+    code = "#!/bin/sh\n# comment\necho 1\n# another\n"
+    github.branch(1, {"a.md": markdown, "b.MARKDOWN": "x\n# B", "c.py": code, "d.txt": "# T\nx"})
+    index.scope = {"repositories": [{"id": 1, "branch": "main", "code": True}]}
+    index.sync()
+
+    def sections(path):
+        published = index.published[file_root(path)]["sections"]
+        return [(s["location"]["label"], s["text"]) for s in published]
+
+    assert sections("a.md") == [
+        ("a.md (line 1)", "Intro.\n```sh\n# not a heading\n```\n#hashtag\n####### seven"),
+        ("Žluťoučký kůň ## (line 7)", "## Žluťoučký kůň ##\n~~~\n# fenced\n~~~\nText."),
+        ("Last (line 12)", "# Last"),
+    ]
+    assert sections("b.MARKDOWN") == [("b.MARKDOWN (line 1)", "x"), ("B (line 2)", "# B")]
+    assert sections("c.py") == [("c.py (line 1)", code.rstrip("\n"))]
+    assert sections("d.txt") == [("d.txt (line 1)", "# T\nx")]
 
 
 def test_control_character_in_an_inline_comment_path_only_changes_the_label(github, index):

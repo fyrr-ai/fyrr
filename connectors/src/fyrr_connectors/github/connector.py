@@ -375,7 +375,9 @@ class GitHub(Connector[Settings, Scope]):
                 files = list(self.tree.files(repo, item, commit))
                 current = {ref.root for ref in files}
                 repository_revision = hashlib.sha256(
-                    json.dumps([render.FORMAT, repo.name, repo.visibility, repo.archived]).encode()
+                    json.dumps(
+                        [render.FILE_FORMAT, repo.name, repo.visibility, repo.archived]
+                    ).encode()
                 ).hexdigest()[:32]
                 acquired = []
                 for file in files:
