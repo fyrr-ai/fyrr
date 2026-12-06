@@ -41,6 +41,10 @@ use std::sync::Arc;
 
 // Bound catalog-wide index opens.
 pub(crate) const INDEX_SEGMENT_LIMIT: usize = 64;
+/// At most the keys of one page of an S3 listing: the history cleanup takes what a listing
+/// has answered, up to this many, and reads the head in storage once before it deletes from
+/// them.
+const LISTING_PAGE: usize = 1000;
 // Rows × partitions × dimensions that a step encodes per second: a row is compared with every
 // centroid of the model. The slowest step measured on #319, its own work included: 150,000 rows
 // of 128 dimensions against 4,096 partitions in 104.0 s (350,000 rows took 80-108 s), on `writer
@@ -2447,7 +2451,9 @@ async fn verify_history(
 /// history no restore or receipt reaches. Like the other steps, the pass is
 /// bounded by `step_max_duration`, listing included, meets the revocation
 /// boundary every 64 deletes and ends when the head publishes; what it leaves,
-/// the next `writer maintain` removes.
+/// the next `writer maintain` removes. Before it deletes from a page of a listing it reads
+/// the head in storage: it deletes nothing more once that names another holder, and never
+/// the manifest it names (#884).
 async fn superseded_history(
     config: &Config,
     lease: &LeaseGuard,
@@ -2546,36 +2552,54 @@ async fn superseded_history(
                     )
                 }),
         );
+        // What a listing has answered so far at a time (an S3 page, of up to 1,000 keys), the
+        // head is read in storage before anything of it goes: a holder that took the lease since
+        // this run's last check, with a clock ahead of this run's, has written its head by
+        // then, and the deletion stops. A slow page holds up only what it lists.
         let mut deleted = 0;
-        for (prefix, floor) in [
+        'prefixes: for (prefix, floor) in [
             ("publications", None),
             ("policy", Some(policy_floor)),
             ("identity", Some(identity_floor)),
         ] {
-            let objects = store
-                .list(Some(&root.clone().join(prefix)))
-                .map_err(WriterError::from)
-                .try_filter_map(|object| {
-                    let relative = fyrr_reader::storage::relative_path(&object.location, &root);
-                    let superseded = !named.contains(&relative)
-                        && floor.is_none_or(|floor| {
-                            matches!(generation_of(&relative, prefix), Some((None, g)) if g < floor)
-                        });
-                    std::future::ready(Ok(superseded.then_some(object.location)))
-                });
-            if !delete_each(
-                config,
-                lease,
-                log_read,
-                head,
-                &store,
-                start,
-                objects,
-                &mut deleted,
-            )
-            .await?
-            {
-                break;
+            let superseded = |object: &object_store::ObjectMeta, named: &BTreeSet<String>| {
+                let relative = fyrr_reader::storage::relative_path(&object.location, &root);
+                !named.contains(&relative)
+                    && floor.is_none_or(|floor| {
+                        matches!(generation_of(&relative, prefix), Some((None, g)) if g < floor)
+                    })
+            };
+            let mut pages = std::pin::pin!(
+                store
+                    .list(Some(&root.clone().join(prefix)))
+                    .map_err(WriterError::from)
+                    .try_ready_chunks(LISTING_PAGE)
+            );
+            while let Some(page) = pages.try_next().await.map_err(|error| error.1)? {
+                if !page.iter().any(|object| superseded(object, &named)) {
+                    continue;
+                }
+                let stored = lease.held_in_storage().await?;
+                named.extend(stored.content.map(|pointer| pointer.manifest));
+                let objects: Vec<_> = page
+                    .iter()
+                    .filter(|object| superseded(object, &named))
+                    .map(|object| Ok(object.location.clone()))
+                    .collect();
+                if !delete_each(
+                    config,
+                    lease,
+                    log_read,
+                    head,
+                    &store,
+                    start,
+                    futures::stream::iter(objects),
+                    &mut deleted,
+                )
+                .await?
+                {
+                    break 'prefixes;
+                }
             }
         }
         durability.finish().await?;

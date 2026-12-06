@@ -123,6 +123,7 @@ record = ["revisions-seen.json"]         # fixture files the provider writes
 snapshot = true               # false skips state.*
 snapshot_parts = ["history", "settings", "objects", "rows", "status"]  # parts of state.* (default all)
 timeout = 600                 # seconds before the step's process is killed
+want = { base = 1, head = 0 } # the exit code the step must end with (or `want = 0` on both sides)
 requests = true               # false: requests depend on time; "local": only on local storage.
                               # `stop` and `writer maintain` steps default to false: background
                               # work and maintenance turns run by the clock

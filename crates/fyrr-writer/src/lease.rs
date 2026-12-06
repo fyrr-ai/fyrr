@@ -363,10 +363,10 @@ impl LeaseGuard {
 
     /// [`head`](Self::head), and the stored head still names this holder: a
     /// clock that disagrees with the next holder's cannot keep a lease that
-    /// storage gave to another.
-    pub(crate) async fn held_in_storage(&self) -> Result<()> {
+    /// storage gave to another. It returns the stored head.
+    pub(crate) async fn held_in_storage(&self) -> Result<ServingHead> {
         self.head().await?;
-        self.stored().await.map(|_| ())
+        self.stored().await.map(|(head, _)| head)
     }
 
     /// The stored head and its version, while it names this holder.

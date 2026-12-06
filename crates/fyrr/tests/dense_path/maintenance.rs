@@ -231,6 +231,78 @@ async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
     );
 }
 
+/// #884: another process whose clock is ahead takes the lease while a `writer maintain`
+/// deletes old files, and publishes. The maintaining run has not noticed: its lease looks
+/// live by its own clock. Before it deletes a publication manifest it reads the head in
+/// storage, ends with `lease_lost`, and the new head's manifest stays; on main it deleted
+/// that manifest and every command then failed with `storage_unavailable`.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn maintenance_that_missed_a_takeover_keeps_the_new_head_manifest_on_storage() {
+    use super::corrections::{RequestGate, proxy_at_boundary};
+    use std::os::unix::fs::PermissionsExt;
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    input(
+        &root,
+        json!({"epoch":2,"content":[[replacement("a","r2","r1","fixture document 2")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    // Pending for the other process to publish.
+    input(
+        &root,
+        json!({"epoch":3,"content":[[replacement("a","r3","r2","fixture document 3")]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    let (gate, hook) = RequestGate::new(|request, _, after| {
+        after && request.starts_with("DELETE ") && request.contains("dataset.lance/")
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) =
+        proxy_at_boundary(endpoint.clone(), Arc::new(AtomicBool::new(false)), hook);
+    let lagging = commit.with_file_name("lagging.toml");
+    let text = std::fs::read_to_string(&commit).unwrap();
+    std::fs::write(&lagging, text.replace(&endpoint, &proxy)).unwrap();
+    let maintaining = host_command(&lagging)
+        .args(["writer", "maintain"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    gate.entered();
+    // The other process's clock is past the maintaining run's lease.
+    let shared = std::env::var_os("FYRR_TEST_CLOCK_FILE").unwrap();
+    let offset: i64 = std::fs::read_to_string(shared)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let ahead = commit.with_file_name("clock-ahead");
+    let skew = i64::try_from(fyrr_core::limits::LEASE_TTL.as_millis()).unwrap() + 1000;
+    std::fs::write(&ahead, (offset + skew).to_string()).unwrap();
+    std::fs::set_permissions(&ahead, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let taken = host_command(&commit)
+        .args(["writer", "commit"])
+        .env("FYRR_TEST_CLOCK_FILE", &ahead)
+        .output()
+        .unwrap();
+    assert!(taken.status.success(), "{}", report(&taken));
+    let (head, published) = publication(&commit).await;
+    gate.release();
+    let maintained = maintaining.wait_with_output().unwrap();
+    assert!(!maintained.status.success(), "{}", report(&maintained));
+    assert!(
+        String::from_utf8_lossy(&maintained.stderr).contains("lease_lost"),
+        "{}",
+        report(&maintained)
+    );
+    // The head and its manifest are as the other process published them.
+    assert_eq!(publication(&commit).await, (head, published));
+    let status = run(&commit, &["writer", "status"]);
+    assert!(status.status.success(), "{}", report(&status));
+}
+
 /// A namespace of connector sources is not restored: a sync or a copy
 /// recovers it. The refusal writes nothing, not even the lease, and so does
 /// the refusal of a copy whose configuration lists no source.

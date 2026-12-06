@@ -1,0 +1,91 @@
+# #884 with a real clock skew: the process that takes the lease over runs with
+# its clock 1,000 s ahead (`FYRR_TEST_CLOCK_FILE`), past the 15 min lease the
+# maintaining process holds, so it takes the lease as expired by its own clock;
+# nothing edits `head.json`. On main the maintaining run then deletes the new
+# head's manifest; here it deletes none.
+
+# Local only. On RustFS the event fires too (it matches the bulk delete, which names no
+# object), but a run there takes 40-70 s in turns of 10 s: its history cleanup comes in a
+# later turn than the takeover, and a turn takes the lease again and reads the head, so
+# main is not stuck there (every later step exits 0 on both sides). The case needs the
+# takeover and the history listing in one turn.
+storage = ["local"]
+
+[[expect]]
+match = '^writer maintain \| (messages\[0\]: "error: foreign_lineage" -> "error: lease_lost"|request (GET|HEAD|LIST|LIST_OFFSET|LIST_DELIMITER|PUT) [a-z_]+ .*: \d+ -> \d+|requests by kind (GET|HEAD|LIST|PUT) .*: \d+ -> \d+|(request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): 38 -> 36)$'
+why = "here the run reads the head in storage after its `publications/` listing, finds the other holder and stops (`lease_lost`) without deleting a manifest (two deletes fewer: the new head's manifest and its older one); main deleted the new head's manifest, went on, and failed to publish (`foreign_lineage`)"
+
+[[expect]]
+match = '^(writer status|writer maintain again|change a third file|commit after|writer status after) \| '
+why = "main's namespace is stuck: its head names the manifest main's run deleted, so every command fails with `storage_unavailable`; here each works"
+
+[[expect]]
+match = '^writer maintain \| events\[0\]: ".* at after DELETE namespaces/diff-fixture/[^"]+" -> ".* at after DELETE namespaces/diff-fixture/[^"]+"$'
+why = "main deletes 8 files at once, so which one is the second DELETE depends on timing on both sides"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+# Main leaves a head that names a deleted manifest, which the snapshot cannot read.
+snapshot = false
+events = [
+  { phase = "after", method = "DELETE", path = "/dataset\\.lance/|^$", nth = 2, do = "run", steps = [
+    { name = "change another file", files = { "sources/2.txt" = "fixture document changed" }, run = ["writer", "sync", "allowed"], snapshot = false },
+    { name = "commit the change", host = "commit", run = ["writer", "commit"], files = { "commit-host/clock-offset" = "1000000" }, env = { FYRR_TEST_CLOCK_FILE = "clock-offset" }, snapshot = false },
+  ] },
+]
+want = 1
+
+[[step]]
+name = "writer status"
+host = "commit"
+run = ["writer", "status"]
+snapshot = false
+want = { base = 1, head = 0 }
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+snapshot = false
+want = { base = 1, head = 0 }
+
+[[step]]
+name = "change a third file"
+files = { "sources/3.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+want = { base = 1, head = 0 }
+
+[[step]]
+name = "commit after"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+want = { base = 1, head = 0 }
+
+[[step]]
+name = "writer status after"
+host = "commit"
+run = ["writer", "status"]
+snapshot = false
+want = { base = 1, head = 0 }

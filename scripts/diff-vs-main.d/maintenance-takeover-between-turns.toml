@@ -5,6 +5,10 @@
 # lease and publishes. The next turn reads the chain as main does, and keeps,
 # deletes and serves what main does.
 
+[[expect]]
+match = '^writer maintain( again)? \| (request GET ok head\.json|requests by kind GET head\.json): (3 -> 4|5 -> 6)$'
+why = "#884: the history cleanup reads the head in storage before it deletes from a prefix (publications, policy, identity)"
+
 [fixture]
 documents = 8
 publish = true
