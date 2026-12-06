@@ -573,30 +573,27 @@ async fn a_walk_past_its_deadline_publishes_no_maps(
 
 /// A hybrid sub-query whose walk of the partition maps stalls while its
 /// lexical lane fails answers the lexical error at once, as when the lexical
-/// lane ran before the walk, and not `deadline_exceeded` when the stalled walk
-/// reaches the deadline (#920). The index of the text is gone from storage
-/// after the reader opened, and its mirror holds nothing.
+/// lane ran before the walk, and does not wait out the stalled walk (#920).
+/// The data files are gone from storage after the binding, and the reader
+/// keeps nothing in a mirror, so the lexical lane fails when it reads the keys
+/// of its rows.
 async fn a_lexical_failure_answers_before_a_stalled_walk(
     config: &fyrr_core::config::Config,
     subject: &crate::auth::AuthenticatedSubject,
 ) {
     let mut config = over_http(config);
+    config.reader.mirror_max_bytes = 0;
     config.reader.mirror_path = (config.reader.mirror_path).map(|path| format!("{path}-lexical"));
     let reader = PreparedReader::open(&config).await.unwrap();
-    let indices = std::path::Path::new(config.storage.uri.strip_prefix("file://").unwrap())
+    let mut worker = reader.worker().await.unwrap();
+    worker.bind_subject(subject, true).await.unwrap();
+    assert!(!worker.maps_enabled, "the request walks");
+    let data = std::path::Path::new(config.storage.uri.strip_prefix("file://").unwrap())
         .join("namespaces")
         .join(&config.namespace.name)
-        .join("dataset.lance/_indices");
-    let text_index: Vec<_> = (reader.manifest.indexes.iter())
-        .filter(|index| index.name == Layout::FTS_INDEX)
-        .map(|index| indices.join(&index.uuid))
-        .collect();
-    assert!(!text_index.is_empty());
-    for path in &text_index {
-        std::fs::rename(path, path.with_extension("hidden")).unwrap();
-    }
-    let hooks = reader.test_hooks.clone();
-    let service = crate::serve::start(reader).await.unwrap();
+        .join("dataset.lance/data");
+    let hidden = data.with_extension("hidden");
+    std::fs::rename(&data, &hidden).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     let mut args: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
     args.members.sub_queries = Some(vec![
@@ -605,26 +602,17 @@ async fn a_lexical_failure_answers_before_a_stalled_walk(
         )
         .unwrap(),
     ]);
-    hooks.partition_walk.enabled.store(true, Ordering::SeqCst);
-    let within = std::time::Duration::from_secs(20);
-    let reply = crate::serve::cache_test_enqueue_for(
-        &service,
-        ToolCall::Search(Box::new(args)),
-        subject.clone(),
-        within,
-    )
-    .await
-    .await
-    .unwrap();
+    let walk = &reader.test_hooks.partition_walk;
+    walk.enabled.store(true, Ordering::SeqCst);
+    let answer =
+        tokio::time::timeout(std::time::Duration::from_secs(20), worker.search(&args)).await;
     // A walk that never reached the gate leaves it for nobody else.
-    hooks.partition_walk.enabled.store(false, Ordering::SeqCst);
-    for path in &text_index {
-        std::fs::rename(path.with_extension("hidden"), path).unwrap();
-    }
-    assert_eq!(reply.is_error, Some(true));
-    assert_eq!(
-        reply.structured_content.unwrap()["code"],
-        "storage_unavailable"
+    walk.enabled.store(false, Ordering::SeqCst);
+    std::fs::rename(&hidden, &data).unwrap();
+    assert!(
+        matches!(answer, Ok(Err(StorageUnavailable))),
+        "{:?}",
+        answer.map(|answer| answer.map(|output| output.hits.len()))
     );
 }
 
