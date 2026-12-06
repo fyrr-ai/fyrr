@@ -1,0 +1,26 @@
+# `writer namespace list` over local storage checks each namespace in the
+# directory the namespaces share, walked to once, instead of opening the storage
+# root and every directory below it again for each name (#916). The listed names,
+# with and without a prefix, and the storage requests must stay main's. (A
+# namespace that vanishes during a listing is `local_store_delimited_listing_drops_a_prefix_that_vanished`.)
+
+[fixture]
+documents = 2
+
+[[step]]
+name = "list"
+host = "commit"
+run = ["writer", "namespace", "list"]
+snapshot = false
+
+[[step]]
+name = "list with a prefix"
+host = "commit"
+run = ["writer", "namespace", "list", "--prefix", "diff-f"]
+snapshot = false
+
+[[step]]
+name = "list with a prefix nothing has"
+host = "commit"
+run = ["writer", "namespace", "list", "--prefix", "none-"]
+snapshot = false

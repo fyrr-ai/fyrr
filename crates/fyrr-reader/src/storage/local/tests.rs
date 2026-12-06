@@ -1755,6 +1755,48 @@ async fn local_store_delimited_listing_drops_a_prefix_that_vanished() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The prefixes of a delimited listing are checked in the directory they share,
+/// walked to once (#916): a namespace that is a symlink still fails the listing,
+/// wherever it sorts, and the others are listed as they were.
+#[tokio::test]
+async fn local_store_delimited_listing_checks_each_prefix_in_their_directory() {
+    let root = scratch("prefix-directory");
+    let store = LocalStore::open(&root).unwrap();
+    let names: Vec<String> = (0..20).map(|n| format!("ns{n:02}")).collect();
+    for name in &names {
+        store
+            .put(
+                &at(&store, &format!("namespaces/{name}/head.json")),
+                b"{}".to_vec().into(),
+            )
+            .await
+            .unwrap();
+    }
+    let listed = store
+        .list_with_delimiter(Some(&at(&store, "namespaces")))
+        .await
+        .unwrap();
+    let expected: Vec<_> = names
+        .iter()
+        .map(|name| at(&store, &format!("namespaces/{name}")))
+        .collect();
+    assert_eq!(listed.common_prefixes, expected);
+    let outside = scratch("prefix-directory-outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("head.json"), b"{}").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("namespaces/ns10-link")).unwrap();
+    let refused = store
+        .list_with_delimiter(Some(&at(&store, "namespaces")))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("symlink in storage path"),
+        "{refused}"
+    );
+    std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A cleanup batch holds a bounded number of directory descriptors however
 /// many directories it deletes in, and a directory emptied by the batch, as
 /// that of a retired index segment, is gone once the batch finishes.
