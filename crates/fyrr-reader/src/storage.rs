@@ -539,22 +539,32 @@ pub fn namespace_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), 
             Ok((diagnostics::wrap(store, true, &root), root))
         }
         Some(StorageBackend::S3 { .. }) => {
-            let (built, root) = s3_store(config)?;
-            Ok((
-                diagnostics::wrap(Arc::new(built.0.clone()), false, &root),
-                root,
-            ))
+            let (store, root, _) = s3_namespace_store(config)?;
+            Ok((diagnostics::wrap(Arc::new(store), false, &root), root))
         }
         None => Err(StorageError::StorageConfigurationInvalid),
     }
 }
 
-/// An S3 store with the client of its conditional deletes, and whether its
-/// server has shown that it honors `If-Match` on DELETE: proven once per store.
+fn s3_namespace_store(
+    config: &Config,
+) -> Result<
+    (
+        object_store::aws::AmazonS3,
+        Path,
+        object_store::client::HttpClient,
+    ),
+    StorageError,
+> {
+    let (built, root) = s3_store(config)?;
+    let (store, client) = (*built).clone();
+    Ok((store, root, client))
+}
+
+/// An S3 store with the client of its conditional deletes.
 type BuiltStore = Arc<(
     object_store::aws::AmazonS3,
     object_store::client::HttpClient,
-    tokio::sync::OnceCell<()>,
 )>;
 
 /// The proxy variables the HTTP client of an S3 store reads when it is built,
@@ -676,7 +686,7 @@ fn s3_store_of(
     let client = transport
         .client()
         .map_err(|_| StorageError::StorageConfigurationInvalid)?;
-    let built = Arc::new((store, client, tokio::sync::OnceCell::new()));
+    let built = Arc::new((store, client));
     if let Some(holder) = holder {
         return Ok((hold_store(holder, inputs, built, started)?, root));
     }
@@ -833,11 +843,12 @@ pub async fn conditional_delete_supported(config: &Config) -> object_store::Resu
     match config.storage.backend() {
         Some(StorageBackend::Local { .. }) => Ok(()),
         Some(StorageBackend::S3 { .. }) => {
-            let (built, root) = s3_store(config).map_err(|_| object_store::Error::Generic {
-                store: "fyrr namespace head",
-                source: "conditional head deletion failed".into(),
-            })?;
-            conditional::proven(&built, &root).await
+            let (store, root, client) =
+                s3_namespace_store(config).map_err(|_| object_store::Error::Generic {
+                    store: "fyrr namespace head",
+                    source: "conditional head deletion failed".into(),
+                })?;
+            conditional::probe(&store, &client, &root).await
         }
         None => Err(object_store::Error::Generic {
             store: "fyrr namespace head",
@@ -932,8 +943,8 @@ pub async fn delete_if_match(
             }
         }
         Some(StorageBackend::S3 { .. }) => {
-            let (built, root) = s3_store(config).map_err(|_| failure())?;
-            conditional::delete_file(&built, &root, file, tag).await
+            let (store, root, client) = s3_namespace_store(config).map_err(|_| failure())?;
+            conditional::delete_file(&store, &client, &root, file, tag).await
         }
         None => Err(failure()),
     }

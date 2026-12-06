@@ -126,27 +126,14 @@ pub(super) async fn probe(
     Ok(())
 }
 
-/// [`probe`], once per built store: a store whose server passed it is not
-/// probed again; a failed probe is run again by the next call.
-pub(super) async fn proven(
-    built: &(AmazonS3, HttpClient, tokio::sync::OnceCell<()>),
-    root: &Path,
-) -> object_store::Result<()> {
-    let (store, client, proven) = built;
-    proven
-        .get_or_try_init(|| probe(store, client, root))
-        .await
-        .copied()
-}
-
 pub(super) async fn delete_file(
-    built: &(AmazonS3, HttpClient, tokio::sync::OnceCell<()>),
+    store: &AmazonS3,
+    client: &HttpClient,
     root: &Path,
     file: &str,
     tag: &str,
 ) -> object_store::Result<()> {
-    proven(built, root).await?;
-    let (store, client, _) = built;
+    probe(store, client, root).await?;
     let path = file.split('/').fold(root.clone(), Path::join);
     match delete(store, client, &path, tag).await? {
         200..=299 => Ok(()),
@@ -172,20 +159,16 @@ mod tests {
     async fn capability_probe_rejects_ignored_conditions_and_reuses_store_transport() {
         for supported in [false, true] {
             let heads = Arc::new(AtomicUsize::new(0));
-            let probes = Arc::new(AtomicUsize::new(0));
-            let observed = (heads.clone(), probes.clone());
+            let observed = heads.clone();
             let app = Router::new()
                 .fallback(
-                    move |State((heads, probes)): State<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
+                    move |State(heads): State<Arc<AtomicUsize>>,
                           method: Method,
                           uri: axum::http::Uri,
                           headers: HeaderMap| async move {
                         assert_eq!(headers.get("x-store-transport").unwrap(), "shared");
                         if method == Method::DELETE && uri.path().ends_with("head.json") {
                             heads.fetch_add(1, Ordering::SeqCst);
-                        }
-                        if method == Method::PUT {
-                            probes.fetch_add(1, Ordering::SeqCst);
                         }
                         let wrong = headers
                             .get("if-match")
@@ -226,36 +209,21 @@ mod tests {
                 .with_http_connector(transport.clone())
                 .build()
                 .unwrap();
-            let built = (
-                store,
-                transport.client().unwrap(),
-                tokio::sync::OnceCell::new(),
-            );
-            // A store that passed the probe is not probed again; one that
-            // failed it is, by every call.
-            for deletes in 1..=2 {
-                let result = delete_file(
-                    &built,
-                    &Path::from("namespace"),
-                    "head.json",
-                    "\"head-version\"",
-                )
-                .await;
-                assert_eq!(result.is_ok(), supported);
-                assert_eq!(
-                    heads.load(Ordering::SeqCst),
-                    if supported { deletes } else { 0 }
-                );
-                assert_eq!(
-                    probes.load(Ordering::SeqCst),
-                    if supported { 1 } else { deletes }
-                );
-                if !supported {
-                    assert!(matches!(
-                        result,
-                        Err(object_store::Error::NotSupported { .. })
-                    ));
-                }
+            let result = delete_file(
+                &store,
+                &transport.client().unwrap(),
+                &Path::from("namespace"),
+                "head.json",
+                "\"head-version\"",
+            )
+            .await;
+            assert_eq!(result.is_ok(), supported);
+            assert_eq!(heads.load(Ordering::SeqCst), usize::from(supported));
+            if !supported {
+                assert!(matches!(
+                    result,
+                    Err(object_store::Error::NotSupported { .. })
+                ));
             }
             server.abort();
         }

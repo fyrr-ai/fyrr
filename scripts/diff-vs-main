@@ -119,6 +119,8 @@ def text(value):
     value = UUID.sub("{uuid}", value)
     # Lance numbers the parts of a full-text index by the thread that wrote them.
     value = re.sub(r"/part_\d+_", "/part_{n}_", value)
+    # A conditional-delete probe object is named by the process that writes it.
+    value = re.sub(r"\.conditional-delete-probe-\d+-", ".conditional-delete-probe-{pid}-", value)
     return HEX.sub("{hex}", value)
 
 
