@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 
 from .._http import MAX_ENTRIES
-from ..connector import EmailVerification, SourceGroup, SourceUser
+from ..connector import EmailVerification, SourceGroup, SourceUser, corporate_email
 from ..validate import MAX_READERS
 from .client import ApiError
 from .feeds import Channel
@@ -39,16 +39,7 @@ def account(body, settings):
     if raw is not None:
         if not isinstance(raw, str):
             raise ValueError("slack_member_email_invalid")
-        try:
-            valid = len(raw.encode()) <= 320
-        except UnicodeError:
-            valid = False
-        if (
-            valid
-            and re.fullmatch(r"[^@\s\x00-\x1f]+@[^@\s\x00-\x1f]+", raw)
-            and raw.rsplit("@", 1)[1].lower() in settings.corporate_domains
-            and not flags[3]
-        ):
+        if corporate_email(raw, settings.corporate_domains) and not flags[3]:
             email = raw
     return SourceUser(
         id=user_id(settings.workspace_id, identity),

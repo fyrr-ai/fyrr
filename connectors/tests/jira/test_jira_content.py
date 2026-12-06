@@ -1,5 +1,7 @@
 """Fixed Cloud issue acquisition through the connector batch boundary."""
 
+import pytest
+
 
 def test_jira_content_golden(jira):
     from pathlib import Path
@@ -202,3 +204,15 @@ def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(jira
     limit = whole.get_total_buffer_size() - 1
     sizes = [changes.get_total_buffer_size() for changes in batches(limit)]
     assert len(sizes) == 2 and max(sizes) <= limit
+
+
+@pytest.mark.parametrize("before", [16383, 16382, 16381, 16380])
+def test_a_body_is_cut_into_parts_on_character_boundaries(before):
+    """Parts of at most 16 KiB, a multibyte character never split."""
+    from fyrr_connectors.jira.render import units
+
+    body = "a" * before + "𝄞é" + "ж" * 9000
+    parts = list(units(body.encode()))
+    assert "".join(parts) == body
+    assert all(len(part.encode()) <= 16384 for part in parts)
+    assert len(parts[0].encode()) > 16384 - 4

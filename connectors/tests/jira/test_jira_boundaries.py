@@ -206,13 +206,17 @@ def test_jira_continuous_comment_movement_fails_after_one_retry(jira, jira_index
     assert len([p for _, p, _ in jira.requests if p == "/issue/101/comment"]) < 20
 
 
-def test_jira_ambiguous_clock_header_fails_before_any_cursor(jira, jira_index):
+@pytest.mark.parametrize(
+    "date",
+    [
+        "Thu, 01 Jan 2026 00:00:03 GMT, Thu, 01 Jan 2026 00:00:03 GMT",
+        "Thu, 01 Jan 2026 00:00:03",
+        "not a date",
+    ],
+)
+def test_jira_ambiguous_clock_header_fails_before_any_cursor(jira, jira_index, date):
     jira.issue(101)
-    jira.fail(
-        "/serverInfo",
-        200,
-        headers={"Date": "Thu, 01 Jan 2026 00:00:03 GMT, Thu, 01 Jan 2026 00:00:03 GMT"},
-    )
+    jira.fail("/serverInfo", 200, headers={"Date": date})
     with pytest.raises(ApiError, match="clock_header_invalid"):
         list(jira_index.run())
     assert not jira_index.published

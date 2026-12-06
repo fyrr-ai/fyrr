@@ -73,17 +73,22 @@ class Jira(Connector[Settings, Scope]):
                 self.known.update(page)
                 if len(self.known) > MAX_ENTRIES:
                     raise ValueError("jira_revision_view_limit")
-        self.ids = {
-            self._id(key): value for key, value in self.known.items() if self._id(key) is not None
-        }
+        self.ids = {}
+        for key, value in self.known.items():
+            identity = self._id(key)
+            if identity is not None:
+                self.ids[identity] = value
+        # The scope's projects a published issue is bound to: one pass over the
+        # bindings, which ends once every one is found.
+        wanted, bound = set(self.scope.projects), set()
+        for value in self.ids.values() if wanted else ():
+            binding = IssueBinding.from_revision(value)
+            if binding and binding.project in wanted:
+                bound.add(binding.project)
+                if len(bound) == len(wanted):
+                    break
         for identity in self.scope.projects:
-            self._project(
-                identity,
-                known=any(
-                    (b := IssueBinding.from_revision(v)) and b.project == identity
-                    for v in self.ids.values()
-                ),
-            )
+            self._project(identity, known=identity in bound)
 
     def _root(self, identity):
         return f"jira:{self.identity.cloud}:issue:{identity}"
@@ -496,15 +501,14 @@ class Jira(Connector[Settings, Scope]):
             identity: IssueBinding.from_revision(revision)
             for identity, revision in self.ids.items()
         }
-        projects = set(self.scope.projects) | {b.project for b in descriptors.values() if b}
+        bound = {b.project for b in descriptors.values() if b}
+        projects = set(self.scope.projects) | bound
         if self.scope.projects:
             self.gone.update(projects - set(self.scope.projects))
         for project in sorted(projects):
             if project in self.gone:
                 continue
-            current = self._project(
-                project, known=any(b and b.project == project for b in descriptors.values())
-            )
+            current = self._project(project, known=project in bound)
             if current is None:
                 continue
             graph.project(project)

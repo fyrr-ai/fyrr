@@ -10,7 +10,8 @@ within `context.limits`.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+import re
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cache
@@ -119,6 +120,26 @@ class EmailVerification(StrEnum):
     UNVERIFIED = "unverified"
     VERIFIED_CORPORATE = "verified_corporate"
     VERIFIED_PERSONAL = "verified_personal"
+
+
+_CORPORATE_EMAIL = re.compile(r"[^@\s\x00-\x1f]+@[^@\s\x00-\x1f]+")
+
+
+def corporate_email(address: object, domains: Collection[str]) -> bool:
+    """Whether a source may report `address` as `VERIFIED_CORPORATE`: one
+    address of at most 320 bytes, a local part and a domain without spaces or
+    control characters, the domain one of `domains` (lowercase)."""
+    if not isinstance(address, str):
+        return False
+    try:
+        if len(address.encode()) > 320:
+            return False
+    except UnicodeError:
+        return False
+    return (
+        _CORPORATE_EMAIL.fullmatch(address) is not None
+        and address.rsplit("@", 1)[1].lower() in domains
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
