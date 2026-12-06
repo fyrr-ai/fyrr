@@ -966,7 +966,10 @@ impl PagedFixture {
     }
     /// The object at `relative` to the dataset root.
     async fn at(name: &str, max_bytes: u64, relative: &str) -> Self {
-        let directory = temporary_directory(name);
+        Self::in_directory(temporary_directory(name), max_bytes, relative).await
+    }
+    /// The same, with the mirror in `directory`.
+    async fn in_directory(directory: PathBuf, max_bytes: u64, relative: &str) -> Self {
         let mirror = bound_mirror(&directory, max_bytes);
         let source = Arc::new(object_store::memory::InMemory::new());
         let path = Path::from(format!("dataset.lance/{relative}"));
@@ -1739,6 +1742,100 @@ async fn a_copy_repaired_while_a_reader_waits_to_discard_it_is_kept() {
         requests,
         "the waiting reader is served by the repaired copy"
     );
+}
+
+/// A directory for a test on a disk file system, where a freed inode number is
+/// given to the next file made, unlike on tmpfs; `None` without one.
+fn disk_directory(name: &str) -> Option<PathBuf> {
+    const TMPFS: u64 = 0x0102_1994;
+    const RAMFS: u64 = 0x8584_58f6;
+    let deps = std::env::current_exe().ok()?.parent()?.to_owned();
+    [PathBuf::from("/var/tmp"), deps].into_iter().find_map(|parent| {
+        let kind = (rustix::fs::statfs(&parent).ok()?.f_type as u64) & 0xffff_ffff;
+        (kind != TMPFS && kind != RAMFS).then(|| {
+            parent.join(format!(
+                "fyrr-mirror-{name}-{}-{}",
+                std::process::id(),
+                fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+            ))
+        })
+    })
+}
+
+/// A reader that found a copy stale holds it open while it waits for the
+/// locks, so the copy another process publishes meanwhile cannot take its
+/// inode number and be discarded in its place. On a disk file system the next
+/// file made takes the lowest free inode, so a reader that closed the copy
+/// first discards the repaired one.
+#[tokio::test]
+async fn a_repaired_copy_never_takes_the_inode_a_waiting_reader_checked() {
+    let Some(directory) = disk_directory("blob-inode") else {
+        eprintln!("skipped: no disk file system for inode reuse (only tmpfs)");
+        return;
+    };
+    let mut f = PagedFixture::in_directory(directory, 1 << 20, "_indices/u/aux.idx").await;
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    let stale = std::fs::metadata(&f.blob).unwrap().ino();
+    // Written out, so that writeback holds no reference to the inode later.
+    std::fs::File::open(&f.blob).unwrap().sync_all().unwrap();
+    let checksum = f.blob.with_extension("checksum");
+    std::fs::File::open(&checksum).unwrap().sync_all().unwrap();
+    let mut longer = PagedFixture::bytes(3);
+    longer.push(7);
+    f.source.put(&f.path, longer.clone().into()).await.unwrap();
+    f.files[0].size_bytes = longer.len() as u64;
+    let name = f.blob.file_name().unwrap().to_string_lossy().into_owned();
+    crate::sync::lock(&f.mirror.manifest_sizes).insert(name, longer.len() as u64);
+    // The reader finds the copy stale and waits for the process lock.
+    let held = f.mirror.lock.clone().lock_owned().await;
+    let reading = tokio::spawn({
+        let store = f.store.clone();
+        let path = f.path.clone();
+        async move { store.get_range(&path, 0..10).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!reading.is_finished());
+    // Another process, under the host lock, discards the stale copy and
+    // publishes the object again, as `populate` does. Files are made for up
+    // to three seconds, each kept, until one gets the stale copy's number.
+    let host = f.mirror.host_lock().await.unwrap();
+    std::fs::remove_file(&checksum).unwrap();
+    std::fs::remove_file(&f.blob).unwrap();
+    let mut spares = Vec::new();
+    let started = std::time::Instant::now();
+    let (published, reused) = loop {
+        let path = f.directory.join(format!("made-{}", spares.len()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let reused = file.metadata().unwrap().ino() == stale;
+        if reused || started.elapsed() > std::time::Duration::from_secs(3) {
+            file.write_all(&longer).unwrap();
+            break (path, reused);
+        }
+        spares.push(path);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let mut proof = MirrorStore::private_file(&checksum, true).unwrap();
+    write!(proof, "{}", hex::encode(Sha256::digest(&longer))).unwrap();
+    drop(proof);
+    std::fs::rename(published, &f.blob).unwrap();
+    for spare in spares {
+        std::fs::remove_file(spare).unwrap();
+    }
+    let repaired = std::fs::metadata(&f.blob).unwrap().ino();
+    let requests = f.mirror.totals().requests;
+    drop(host);
+    drop(held);
+    assert_eq!(reading.await.unwrap().unwrap(), longer[..10]);
+    assert!(!reused, "the stale copy's inode was reused while a reader waited");
+    assert!(f.exists("blob"), "the repaired copy is not discarded");
+    assert_eq!(std::fs::metadata(&f.blob).unwrap().ino(), repaired);
+    assert!(f.exists("checksum"));
+    assert_eq!(f.mirror.totals().requests, requests);
 }
 
 /// A copy put in place of a stale one while a reader waits to discard it, and
