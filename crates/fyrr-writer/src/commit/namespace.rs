@@ -446,6 +446,12 @@ pub async fn delete(
     // Without a head, a fence marks a deletion that is still under way, and
     // objects without one are the debris of an interrupted creation.
     if !published && !fenced && store.list(Some(&root)).try_next().await?.is_none() {
+        // A deletion that stopped right after it removed the fence may have left
+        // that removal unsynced: it is made durable before the namespace is
+        // answered deleted.
+        fyrr_reader::storage::sync_removed(config, DELETE_FENCE)
+            .await
+            .map_err(|_| WriterError::StorageUnavailable)?;
         return Ok(serde_json::json!({"deleted":true}));
     }
     if export.is_none() && confirm.is_none() {

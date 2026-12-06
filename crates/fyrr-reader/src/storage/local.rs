@@ -1076,6 +1076,26 @@ impl LocalStore {
         Ok(objects)
     }
 
+    /// Syncs the directory of `location` when the object is not in it: a delete
+    /// that unlinked it may have stopped before that sync. An object that is
+    /// there is left as it is, and a missing directory needs nothing.
+    pub(super) async fn sync_absent(&self, location: Path) -> Result<()> {
+        self.blocking(move |store| {
+            let place = match store.place(&location, false) {
+                Ok(place) => place,
+                Err(Error::NotFound { .. }) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let io = |error| failure(&place.path, error);
+            let parent = place.parent();
+            if parent.entry(&place.name).map_err(io)?.is_none() {
+                parent.sync().map_err(io)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub(super) async fn delete_if_match(&self, location: Path, expected: String) -> Result<()> {
         self.blocking(move |store| {
             let place = store.place(&location, false)?;

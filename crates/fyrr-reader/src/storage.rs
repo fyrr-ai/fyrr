@@ -830,6 +830,31 @@ pub async fn conditional_delete_supported(config: &Config) -> object_store::Resu
     }
 }
 
+/// Makes the removal of the namespace's object `file` durable where a deletion
+/// that stopped part way may have left it in the page cache: on local storage,
+/// the object's directory is synced when the object is not in it. An S3 delete
+/// is durable once answered.
+pub async fn sync_removed(config: &Config, file: &str) -> object_store::Result<()> {
+    match config.storage.backend() {
+        Some(StorageBackend::Local { root }) => {
+            let store =
+                local::LocalStore::open(&root).map_err(|_| object_store::Error::Generic {
+                    store: "fyrr namespace",
+                    source: "the local storage root did not open".into(),
+                })?;
+            let path = store
+                .root()
+                .clone()
+                .join("namespaces")
+                .join(config.namespace.name.as_str());
+            store
+                .sync_absent(file.split('/').fold(path, Path::join))
+                .await
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Delete only the current object `file` of the namespace (a path below its
 /// root: `head.json`, the deletion fence or a cursor) matching the holder's CAS token. S3 deletes the current key
 /// without versionId so an older object cannot revive.
