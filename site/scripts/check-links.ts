@@ -1,6 +1,7 @@
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { load } from 'cheerio';
+import { origin } from '../lib/navigation';
 
 async function walk(dir: string): Promise<string[]> {
   return (await Promise.all((await readdir(dir, { withFileTypes: true })).map(entry => entry.isDirectory()
@@ -10,14 +11,18 @@ async function walk(dir: string): Promise<string[]> {
 const exported = new Set((await walk('dist')).map(file => path.relative('dist', file).split(path.sep).join('/')));
 const pages = new Map<string, ReturnType<typeof load>>();
 for (const file of exported) if (file.endsWith('.html')) pages.set(file, load(await readFile(path.join('dist', file), 'utf8')));
-// The static asset host serves dir/index.html at /dir/ and name.html at /name.
-const pageUrl = (file: string) => new URL(`/${file.replace(/(^|\/)index\.html$/, '$1').replace(/\.html$/, '')}`, 'https://export.invalid');
+// The static asset host serves dir/index.html at /dir/ and name.html at /name, on the
+// production origin: a link that resolves to that origin, however written, is local.
+const pageUrl = (file: string) => new URL(`/${file.replace(/(^|\/)index\.html$/, '$1').replace(/\.html$/, '')}`, origin);
 const targets = new Map<string, string | undefined>();
 function resolve(pathname: string) {
   if (!targets.has(pathname)) {
     const file = decodeURIComponent(pathname).slice(1);
-    // With auto-trailing-slash, /name/ also redirects to a sibling name.html.
-    const candidates = file === '' ? ['index.html'] : file.endsWith('/') ? [`${file}index.html`, `${file.slice(0, -1)}.html`] : [file, `${file}.html`, `${file}/index.html`];
+    // With auto-trailing-slash, /name/ also redirects to a sibling name.html, unless
+    // an extensionless file `name` exists: then the host answers 404.
+    const sibling = file.slice(0, -1);
+    const candidates = file === '' ? ['index.html'] : file.endsWith('/')
+      ? [`${file}index.html`, ...(exported.has(sibling) ? [] : [`${sibling}.html`])] : [file, `${file}.html`, `${file}/index.html`];
     targets.set(pathname, candidates.find(candidate => exported.has(candidate)));
   }
   return targets.get(pathname);
@@ -36,10 +41,11 @@ for (const [file, $] of pages) {
   const base = pageUrl(file);
   for (const el of $('a[href], img[src], script[src], link[rel="stylesheet"][href]').toArray()) {
     const url = $(el).attr('href') ?? $(el).attr('src')!;
-    if (!url || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(url)) continue;
+    if (!url) continue;
     try {
       const resolved = new URL(url, base);
-      // The URL parser turns some relative-looking strings into another host.
+      // Another origin, or another scheme (mailto:, data:), is external. The URL parser
+      // also turns some relative-looking strings into another host.
       if (resolved.origin !== base.origin) continue;
       checked++;
       const target = resolve(resolved.pathname);

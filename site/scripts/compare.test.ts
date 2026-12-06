@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { type Results, readResults, parseResults, runKey, assertPublishable, headlineVerdict, comparisonScope, headlineSystems, renderMetric, renderSections, renderProducts, renderScoreboard, renderStories, renderSupportingDetails, renderDetailView, renderControls, renderLambdaProjection, lambdaProjectionCost, renderMethodology, renderProvenance, clientResults, verifyEvidenceArchive, relativeValue } from '../lib/compare';
 import { spawnSync } from 'node:child_process';
 import { docsMeta, navigation } from '../lib/navigation';
+import { trackShipFrames } from './ship-frames.mjs';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -873,10 +874,33 @@ test('connector folder metadata lists the Connectors group in order, wherever th
   const reordered = docsMeta([...navigation].reverse());
   assert.deepEqual(reordered.connectors, connectors);
   assert.deepEqual(new Set(reordered.root.pages), new Set(root.pages));
-  for (const file of ['connectors/../architecture.md', 'connectors/./notion.md', 'connectors//notion.md', 'guides/connectors/notion.md']) {
+  // Each resolves, as a sidebar URL, outside /docs/connectors or onto another page (#399, N63).
+  for (const file of ['connectors/../architecture.md', 'connectors/./notion.md', 'connectors//notion.md', 'guides/connectors/notion.md',
+    'connectors/.review/%2e%2e/%2e%2e/architecture.md', 'connectors/..\\architecture.md', 'connectors/github/%2E%2E/notion.md', 'connectors/notion%2F..%2F..%2Farchitecture.md',
+    // The sidebar drops a README's /index: these end in a trailing space, which the URL parser trims.
+    'connectors/.. /README.md', 'connectors/notion/.. /README.md', 'connectors/. /README.md']) {
     const escaped = navigation.map(([group, items]) => [group, group === 'Connectors' ? [...items, [file, 'Escaped', ''] as const] : items] as const);
-    assert.throws(() => docsMeta(escaped), new RegExp(`outside connectors/: ${file.replaceAll('.', '\\.')}`), file);
+    assert.throws(() => docsMeta(escaped), new RegExp(`outside connectors/: ${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), file);
   }
+});
+test('the link checker checks links to the production origin and serves a trailing slash as the asset host does', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fyrr-site-links-'));
+  try {
+    mkdirSync(join(dir, 'dist/docs'), { recursive: true });
+    writeFileSync(join(dir, 'dist/docs/guide.html'), '<h2 id="setup">Setup</h2>');
+    // Both an extensionless file and a page of the same name: the asset host answers
+    // /docs/both/ with 404 instead of redirecting to the page.
+    writeFileSync(join(dir, 'dist/docs/both'), 'extensionless');
+    writeFileSync(join(dir, 'dist/docs/both.html'), '<p>page</p>');
+    writeFileSync(join(dir, 'dist/index.html'), ['//FYRR.DEV:443/docs/missing/', 'https://fyrr.dev/docs/also-missing', 'HTTPS://fyrr.dev/docs/guide#nope',
+      'https://fyrr.dev/docs/guide#setup', '//fyrr.dev/docs/guide/', '/docs/both/', '/docs/both', 'docs/both.html', 'https://www.fyrr.dev/docs/missing', 'mailto:hi@fyrr.dev']
+      .map(href => `<a href="${href}">x</a>`).join(''));
+    const child = spawnSync(process.execPath, [join(process.cwd(), 'scripts/check-links.ts')], { cwd: dir, encoding: 'utf8' });
+    assert.notEqual(child.status, 0);
+    const errors = child.stderr.match(/^(?:error: )?\S+: (?:missing|malformed) .*$/gm)!.map(line => line.replace(/^error: /, ''));
+    assert.deepEqual(errors.sort(), ['index.html: missing anchor HTTPS://fyrr.dev/docs/guide#nope', 'index.html: missing file //FYRR.DEV:443/docs/missing/',
+      'index.html: missing file /docs/both/', 'index.html: missing file https://fyrr.dev/docs/also-missing']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test('the link checker resolves exported links with public URL semantics', () => {
   const dir = mkdtempSync(join(tmpdir(), 'fyrr-site-links-'));
@@ -1062,4 +1086,37 @@ test('a sole incomplete product attempt stays visible without a fictional defaul
       }
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('the ship frame counter follows a ship loop through the callbacks it schedules', () => {
+  const frames = new Map<number, (now: number) => void>();
+  let next = 1;
+  const page = {
+    requestAnimationFrame(callback: (now: number) => void) { frames.set(next, callback); return next++; },
+    cancelAnimationFrame(id: number) { frames.delete(id); },
+  } as unknown as Window & { __shipFrames: Set<number> };
+  const runFrames = () => { const due = [...frames]; frames.clear(); for (const [, callback] of due) callback(0); };
+  const saved = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = page;
+  try {
+    trackShipFrames();
+    // A ship loop that hands each frame to a separate idle callback, which keeps
+    // scheduling frames of its own once the picture is off screen (#399, N68).
+    const drawSprite = () => undefined;
+    const idle = () => { page.requestAnimationFrame(idle); };
+    const draw = () => { drawSprite(); page.requestAnimationFrame(idle); };
+    page.requestAnimationFrame(draw);
+    assert.equal(page.__shipFrames.size, 1);
+    for (let frame = 0; frame < 3; frame++) {
+      runFrames();
+      assert.equal(page.__shipFrames.size, 1, `frame ${frame}: the idle callback is the ship loop's pending frame`);
+    }
+    // Frames of other code are not ship frames, also when one runs between ship frames.
+    page.requestAnimationFrame(() => undefined);
+    assert.equal(page.__shipFrames.size, 1);
+    runFrames();
+    assert.equal(page.__shipFrames.size, 1);
+    // A cancelled ship frame is pending no more.
+    page.cancelAnimationFrame([...page.__shipFrames][0]!);
+    assert.equal(page.__shipFrames.size, 0);
+  } finally { (globalThis as { window?: unknown }).window = saved; }
 });

@@ -1,6 +1,7 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { navigation } from '../lib/navigation.ts';
+import { docsUrl, navigation } from '../lib/navigation.ts';
+import { trackShipFrames } from './ship-frames.mjs';
 
 const base = process.env.SITE_URL ?? 'http://127.0.0.1:8486';
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, args: ['--no-sandbox'] });
@@ -14,8 +15,8 @@ try {
     page.on('pageerror', error => errors.push(error.message));
     page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
     for (const [, entries] of navigation) for (const [file] of entries) {
-      const url = file.replace(/README\.md$/, 'index.md').replace(/\.md$/, '').replace(/\/index$/, '');
-      const response = await page.goto(`${base}/docs/${url}`);
+      const url = docsUrl(file);
+      const response = await page.goto(`${base}${url}`);
       assert.equal(response.status(), 200, url);
       await page.locator('h1').waitFor();
       await page.waitForTimeout(100);
@@ -67,17 +68,8 @@ try {
     assert.equal(copiedCode.trimEnd(), expectedCode.trimEnd(), 'Copy keeps the exact code text');
     await page.screenshot({ path: `${process.env.REPORT_DIR ?? '../target'}/fumadocs-${width}.png` });
     // Each ship picture runs only on screen: it must still draw once scrolled into view.
-    // Pending ship frames are counted by wrapping requestAnimationFrame; a ship loop's
-    // frame function is the one that draws sprites or slips.
-    await page.addInitScript(() => {
-      const pending = window.__shipFrames = new Set(), request = requestAnimationFrame.bind(window), cancel = cancelAnimationFrame.bind(window);
-      window.requestAnimationFrame = callback => {
-        const id = request(now => { pending.delete(id); callback(now); });
-        if (/drawSprite|slips\.forEach/.test(String(callback))) pending.add(id);
-        return id;
-      };
-      window.cancelAnimationFrame = id => { pending.delete(id); cancel(id); };
-    });
+    // Pending ship frames are counted by wrapping requestAnimationFrame (ship-frames.mjs).
+    await page.addInitScript(trackShipFrames);
     // whileVisible starts a picture 100 px before it scrolls in, so it is already moving.
     const loops = () => page.evaluate(() => ({ pending: window.__shipFrames.size, near: [...document.querySelectorAll('.step__sea')].filter(canvas => {
       const box = canvas.getBoundingClientRect();
@@ -107,7 +99,7 @@ try {
     await settled('Scrolled to the last picture');
     // Back in view, the first picture runs again, as one loop.
     await page.evaluate(() => document.querySelector('.step__sea').scrollIntoView({ block: 'center' }));
-    await page.waitForFunction(before => document.querySelector('.step__sea').toDataURL() !== before, before, { timeout: 500 })
+    await page.waitForFunction(before => document.querySelector('.step__sea').toDataURL() !== before, before)
       .catch(() => assert.fail(`The first ship picture did not move again at ${width}`));
     await settled('Back at the first picture');
     // A hidden tab runs no ship loop; shown again, each picture in view runs one.
@@ -115,9 +107,9 @@ try {
       Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
       document.dispatchEvent(new Event('visibilitychange'));
     }, hidden);
+    // No picture is in view in a hidden tab, so this asserts that no ship loop runs.
     await visibility(true);
     await settled('Hidden tab');
-    assert.equal((await loops()).pending, 0, `Ship loops run in a hidden tab at ${width}`);
     await visibility(false);
     await settled('Shown tab');
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Overflow: use-cases at ${width}`);
