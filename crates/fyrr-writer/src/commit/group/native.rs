@@ -403,8 +403,11 @@ mod tests {
         };
         payload.filter_writes = None;
         for document in &mut payload.documents {
-            (document.patch, document.condition, document.expected_prior_revision) =
-                (None, None, None);
+            (
+                document.patch,
+                document.condition,
+                document.expected_prior_revision,
+            ) = (None, None, None);
         }
         change(payload);
         envelope
