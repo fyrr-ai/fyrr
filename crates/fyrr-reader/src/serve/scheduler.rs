@@ -1005,6 +1005,10 @@ impl Scheduler {
             self.eof = true;
             return;
         };
+        // Taken as on main also when its caller already answered it: it then
+        // leaves at the next sweep, as it would have.
+        job.queued
+            .store(false, std::sync::atomic::Ordering::Release);
         self.wake();
         #[cfg(feature = "test-store")]
         if crate::storage::test_store::version_check()

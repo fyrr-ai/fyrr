@@ -67,6 +67,7 @@ async fn submit(
             response_claims: Arc::default(),
             recall_query_index: 0,
             strong: false,
+            queued: Arc::default(),
             timing: RequestTiming {
                 arrived: now,
                 deadline: now + deadline,
@@ -418,4 +419,103 @@ async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
     drop(taken);
     assert!(late.try_resume());
     assert!(late.provider_answered());
+}
+
+/// A request that waits in the channel, behind `cap` requests that wait for a
+/// worker, is answered `DeadlineExceeded` when its deadline passes, not only
+/// once one in front of it leaves (#399 N115). With a concurrency of 1, A's
+/// answer is held on the one worker, B waits for it, and C, with a deadline
+/// of 500 ms, waits in the channel behind B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication and an answer held past a queued request's deadline"]
+async fn a_queued_request_is_answered_at_its_deadline_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let mut config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    config.reader.concurrency = 1;
+    config.embedding.reader_live = false;
+    let reader = PreparedReader::open(&config).await.unwrap();
+    let hooks = reader.test_hooks.clone();
+    let subject = crate::auth::AuthenticatedSubject {
+        read_storage: false,
+        key: std::env::var("FYRR_TEST_SCHEDULER_SUBJECT").unwrap(),
+        identity: Some(reader.head.identity.clone()),
+        api_key: None,
+        expires: fyrr_core::clock::now().timestamp() + 600,
+    };
+    let service = start(reader).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while service.publication().await["warm_ready"] != true {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reader warms its namespace");
+    let search = |deadline_ms: u64| {
+        ToolCall::Search(Box::new(
+            serde_json::from_value(json!({
+                "query":"exactneedle", "limit":1, "output":"metadata", "deadline_ms": deadline_ms
+            }))
+            .unwrap(),
+        ))
+    };
+    // A and B come in with admission slots of their own, so that C's is free.
+    let send = |request: ToolCall| {
+        let permit = Arc::new(
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        );
+        let (reply, receiver) = oneshot::channel();
+        let now = Instant::now();
+        let job = Job {
+            request,
+            reply,
+            sent: crate::response_budget::Sent::Json,
+            subject: Some(subject.clone()),
+            _permit: permit,
+            response_claims: Arc::default(),
+            recall_query_index: 0,
+            strong: false,
+            queued: Arc::default(),
+            timing: RequestTiming {
+                arrived: now,
+                deadline: now + Duration::from_secs(60),
+                cancelled: CancellationToken::new(),
+                authorization_build_us: 0,
+            },
+        };
+        (job, receiver)
+    };
+    // Every answer is held once it is computed, until released.
+    hooks.completion.enabled.store(true, Ordering::SeqCst);
+    let (a, a_reply) = send(search(60_000));
+    service.sender.send(a).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), hooks.completion.entered.notified())
+        .await
+        .expect("A is answered and held on the one worker");
+    let (b, b_reply) = send(search(60_000));
+    service.sender.send(b).await.unwrap();
+    // B leaves the channel for the scheduler's pending requests.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let arrived = tokio::time::Instant::now();
+    let c = service.call_json(
+        search(500),
+        Some(subject.clone()),
+        arrived,
+        Arc::default(),
+        false,
+    );
+    let answered = tokio::time::timeout(Duration::from_secs(3), c).await;
+    let waited = arrived.elapsed();
+    hooks.completion.enabled.store(false, Ordering::SeqCst);
+    hooks.completion.release.add_permits(2);
+    assert_eq!(
+        answered.expect("C is answered while A's answer is still held"),
+        Err(DeadlineExceeded)
+    );
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    assert!(a_reply.await.unwrap().is_ok());
+    assert!(b_reply.await.unwrap().is_ok());
 }

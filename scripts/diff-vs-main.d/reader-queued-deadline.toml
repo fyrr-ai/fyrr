@@ -1,0 +1,91 @@
+# A request that waits in the reader's queue behind `reader.concurrency`
+# pending requests (#399 N115): with a concurrency of 1, a strong read A waits
+# for a version check whose read of the head takes 5 s, and C, with a deadline
+# of 500 ms, waits in the queue behind A. Main answers C only when A leaves,
+# about 5 s later; C's own deadline passed long before. Which requests run,
+# in which order, and every other answer must stay main's; C is answered at
+# its deadline, with the error its deadline means.
+
+# C is answered when its deadline passes, with the error main gives it once A
+# leaves, about 5 s later (here past the 3 s the client waits). Required: main
+# against main fails.
+[[expect]]
+match = '^C waits behind A \| status: null -> 408$'
+why = "C answers 408 at its deadline; main has not answered it within 3 s"
+required = true
+
+[[expect]]
+match = '^C waits behind A \| (answer: "timed out" -> -|answer\.error: - -> "deadline_exceeded")$'
+why = "the same answer: main's is still to come when the client stops waiting"
+
+[fixture]
+documents = 8
+reader = "concurrency = 1\n"
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+# A strong read waits for a version check that started after it arrived; the
+# check's read of the head takes 5 s.
+[[step]]
+name = "A waits for a slow check"
+http = { async = "a", method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 60000 } }
+events = [{ method = "GET", path = 'head\.json$', nth = 2, do = "sleep", seconds = 5 }]
+snapshot = false
+
+# C's deadline passes after 0.5 s; an answer later than 3 s is "timed out".
+[[step]]
+name = "C waits behind A"
+sleep = 0.5
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 500 }, timeout = 3 }
+requests = false
+snapshot = false
+
+[[step]]
+name = "A's answer"
+collect = "a"
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
