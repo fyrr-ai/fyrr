@@ -132,10 +132,13 @@ class Tree:
         order. A nested block list that is gone is left out; the page's own
         list, and any other failure, raises."""
         children: list[Ref] = []
-        seen = {page_id}
-        levels = [(self._blocks(page_id), 0, True)]
+        # Every block met, and those met where they belong to this page: a synced
+        # copy shows its original's blocks, with the same IDs, so a copy before
+        # its original meets them first where they own no page.
+        seen, owned = {page_id}, {page_id}
+        levels = [(self._blocks(page_id), 0, True, True)]
         while levels:
-            blocks, indent, own = levels[-1]
+            blocks, indent, own, render = levels[-1]
             try:
                 block = next(blocks, None)
             except ApiError as error:
@@ -152,16 +155,22 @@ class Tree:
             if trashed(block):
                 continue
             block_id = ident(block.get("id"))
-            if block_id in seen:
+            again = block_id in seen
+            if again and (not own or block_id in owned):
                 continue
             seen.add(block_id)
+            if own:
+                owned.add(block_id)
+            # Met again where it belongs to the page: its text is already there,
+            # only the pages beneath it are looked for, as a listing does.
+            render = render and not again
             if kind in ("child_page", "child_database"):
                 # Its blocks are its own document, never this page's text.
                 if own:
                     children.append(Ref(kind.removeprefix("child_"), block_id))
                     self._parents.setdefault(block_id, ("pages", page_id))
                 continue
-            if text is not None:
+            if text is not None and render:
                 text.block(indent, block)
             if block.get("has_children") is True:
                 data = block.get(kind) if isinstance(kind, str) else None
@@ -171,8 +180,9 @@ class Tree:
                 owns = own and kind != "table" and not copy
                 # Without text to render, blocks that own no page add nothing:
                 # a listing does not read them.
-                if owns or text is not None:
-                    levels.append((self._blocks(block_id), indent + (kind in NESTING), owns))
+                if owns or (text is not None and render):
+                    nested = self._blocks(block_id)
+                    levels.append((nested, indent + (kind in NESTING), owns, render))
         return children
 
     def rows(self, database_id: str) -> Iterator[list[Ref]]:

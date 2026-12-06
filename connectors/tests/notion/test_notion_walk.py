@@ -360,3 +360,36 @@ def test_a_row_edited_while_its_database_was_briefly_unreadable_is_published(
     notion.page("root", blocks=_note("Root, edited."))
     notion.fail(lambda path, _: path == f"/v1/databases/{ident('rows')}", 404, "x", times=1)
     assert "row-2" in index.sync()
+
+
+def _synced(notion: FakeNotion, copy_first: bool) -> None:
+    """Page `c` holds a synced block whose original has a column and a toggle with
+    a page in each, and a copy of it, before or after the original. Search shows
+    nothing, so no hint leads to the pages: only the walk finds them."""
+    notion.lag = True
+    notion.hidden.add(ident("root"))
+    original = block(
+        "synced_block",
+        "",
+        block("paragraph", "Shared text."),
+        block("column_list", "", block("column", "", name="col"), name="cols"),
+        block("toggle", "Open", name="tg"),
+        name="orig",
+    )
+    copy = block("synced_block", synced_from="c/orig", name="copy")
+    notion.page("c", "root", blocks=[copy, original] if copy_first else [original, copy])
+    notion.page("in-column", "c", under="col", blocks=_note("In a column."))
+    notion.page("in-toggle", "c", under="tg", blocks=_note("In a toggle."))
+    notion.page("deeper", "in-toggle", blocks=_note("Beneath it."))
+
+
+@pytest.mark.parametrize("copy_first", [True, False])
+def test_pages_under_a_synced_original_are_found_wherever_its_copy_is(
+    notion: FakeNotion, index: Index, copy_first: bool
+) -> None:
+    _synced(notion, copy_first)
+    published = index.sync()
+    assert {"in-column", "in-toggle", "deeper"} <= set(published)
+    # The page's text shows the synced blocks once, where the first of them is.
+    assert text(published["c"]) == "c\n\nShared text.\n\nOpen"
+    assert {"c", "in-column", "in-toggle", "deeper"} <= set(index.listing())

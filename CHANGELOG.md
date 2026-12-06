@@ -1103,6 +1103,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A Notion page whose synced block is copied above its original on the same page
+  publishes the pages beneath the original. The copy shows the original's blocks first,
+  and the content sync skipped them where they belong to the page, so those pages were
+  published only once a search hint led to them
+  ([#399](https://github.com/fyrr-ai/fyrr/issues/399), N77).
+
 - The reader keeps serving after a failed accept, where it used to exit with
   `transport_unavailable`. A peer that left before its accept is skipped; any other error,
   such as running out of file descriptors, is logged as `telemetry listener=accept_failed`
