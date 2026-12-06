@@ -294,23 +294,29 @@ mod tests {
     fn update_microbench() {
         static BENCH_LATENCY: Metric = Metric::histogram("bench_latency_seconds", "A bench.");
         static BENCH_COUNT: Metric = Metric::counter("bench_total", "A bench.");
+        static BENCH_WAIT: Metric = Metric::histogram("bench_wait_seconds", "A bench.");
+        static BENCH_GAUGE: Metric = Metric::gauge("bench_gauge", "A bench.");
         const THREADS: usize = 64;
         const UPDATES: u32 = 20_000;
-        for (name, single) in [("histogram", true), ("counter", false)] {
+        // One histogram, one counter, and four metrics in turn, as a request
+        // updates several.
+        for (name, mode) in [("histogram", 0), ("counter", 1), ("four metrics", 2)] {
             let started = std::time::Instant::now();
             std::thread::scope(|scope| {
                 for thread in 0..THREADS {
                     scope.spawn(move || {
                         let code = if thread % 2 == 0 { "200" } else { "503" };
-                        for _ in 0..UPDATES {
-                            if single {
-                                observe(
+                        for update in 0..UPDATES {
+                            let which = if mode == 2 { update % 4 } else { mode };
+                            match which {
+                                0 => observe(
                                     &BENCH_LATENCY,
                                     &[("route", "query"), ("code", code)],
                                     Duration::from_millis(3),
-                                );
-                            } else {
-                                add(&BENCH_COUNT, &[("outcome", code)], 1);
+                                ),
+                                1 => add(&BENCH_COUNT, &[("outcome", code)], 1),
+                                2 => observe(&BENCH_WAIT, &[], Duration::from_micros(80)),
+                                _ => set(&BENCH_GAUGE, &[], i64::from(update)),
                             }
                         }
                     });
