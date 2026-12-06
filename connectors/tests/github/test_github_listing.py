@@ -146,38 +146,3 @@ def test_truncated_nonrecursive_tree_fails(github, index, monkeypatch):
     monkeypatch.setattr(github, "_answer", answer)
     with pytest.raises(ValueError, match="tree_incomplete"):
         index.listing()
-
-
-@pytest.mark.parametrize("kind", ["content", "reconcile"])
-def test_the_installation_listing_describes_the_repositories_it_lists(github, index, kind):
-    for repo_id in (2, 3):
-        github.repo(repo_id)
-        github.branch(repo_id, {})
-    index.scope = {"repositories": [{"id": i, "branch": "main"} for i in (1, 2, 3)]}
-    list(index.run(kind))
-    paths = [path for _, path, _ in github.requests]
-    listed = len(paths) - paths[::-1].index("/installation/repositories")
-    opened = paths[listed : next(i for i, p in enumerate(paths) if p.startswith("/repos/"))]
-    assert opened == []
-
-
-def test_a_listed_repository_without_its_visibility_is_read_alone(github, index):
-    github.topic()
-    original = github._answer
-
-    def answer(method, path, params):
-        status, body, headers = original(method, path, params)
-        if path == "/installation/repositories":
-            body = {
-                **body,
-                "repositories": [
-                    {k: v for k, v in entry.items() if k != "visibility"}
-                    for entry in body["repositories"]
-                ],
-            }
-        return status, body, headers
-
-    github._answer = answer
-    assert index.sync()
-    paths = [path for _, path, _ in github.requests]
-    assert paths[paths.index("/installation/repositories") + 1] == "/repositories/1"

@@ -72,19 +72,12 @@ class GitHub(Connector[Settings, Scope]):
         self.client = Client(settings.api_endpoint)
         self.auth = AppAuth(self.client, settings)
         self.tree = Tree(self.client)
-        self.installed, listed = inventory(self.client, {item.id for item in scope.repositories})
+        self.installed = inventory(self.client)
         self.scope = scope
-
-        def described(repo_id: int) -> Repository:
-            # The listing's entry is the repository object a read alone answers;
-            # one without every field the connector needs is read alone.
-            try:
-                return Repository.parse(listed[repo_id], repo_id)
-            except ValueError:
-                return Repository.read(self.client, repo_id)
-
         self.repos = {
-            item.id: described(item.id) for item in scope.repositories if item.id in self.installed
+            item.id: Repository.read(self.client, item.id)
+            for item in scope.repositories
+            if item.id in self.installed
         }
         if any(repo.owner_id != self.auth.installation.account_id for repo in self.repos.values()):
             raise ValueError("github_repository_account_mismatch")
@@ -520,7 +513,7 @@ class GitHub(Connector[Settings, Scope]):
                 and self.tree.head(self.repos[item.id], item) != self._listing_heads[item.id]
             ):
                 raise ValueError("github_branch_moved_during_listing")
-        if inventory(self.client)[0] != self.installed:
+        if inventory(self.client) != self.installed:
             raise ValueError("github_inventory_changed_during_listing")
         return roots
 

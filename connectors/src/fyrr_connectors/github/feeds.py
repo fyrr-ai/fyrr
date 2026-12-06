@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
@@ -40,12 +39,7 @@ class Repository:
 
     @classmethod
     def read(cls, client: Client, repo_id: int) -> Repository:
-        return cls.parse(client.get(f"/repositories/{repo_id}"), repo_id)
-
-    @classmethod
-    def parse(cls, body: dict[str, Any], repo_id: int) -> Repository:
-        """Repository `repo_id` as `body` describes it: GitHub's repository
-        object, read alone or listed by the installation."""
+        body = client.get(f"/repositories/{repo_id}")
         name, owner = body.get("full_name"), body.get("owner")
         if (
             object_id(body) != repo_id
@@ -66,21 +60,15 @@ class Repository:
         return cls(repo_id, name, visibility, object_id(owner), owner["type"], body["archived"])
 
 
-def inventory(
-    client: Client, wanted: Collection[int] = ()
-) -> tuple[set[int], dict[int, dict[str, Any]]]:
-    """The installation's repository IDs, and the listing's entries of those in `wanted`."""
+def inventory(client: Client) -> set[int]:
     found: set[int] = set()
-    listed: dict[int, dict[str, Any]] = {}
     for entries in client.pages("/installation/repositories", key="repositories"):
         for entry in entries:
             repo_id = object_id(entry)
             if repo_id in found:
                 raise ValueError("github_inventory_duplicate")
             found.add(repo_id)
-            if repo_id in wanted:
-                listed[repo_id] = entry
-    return found, listed
+    return found
 
 
 @dataclass(frozen=True)
