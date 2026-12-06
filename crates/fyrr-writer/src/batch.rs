@@ -83,6 +83,38 @@ pub struct BatchChecker {
     pub stats: KindStats,
 }
 
+/// Why the checker refused a batch: a code of its own, which the worker reports
+/// as it is, or a description, which it reports as `batch_rejected`. A
+/// description never selects a code.
+#[derive(Debug)]
+pub enum BatchRejection {
+    Code(WriterError),
+    Invalid(String),
+}
+impl From<WriterError> for BatchRejection {
+    fn from(code: WriterError) -> Self {
+        Self::Code(code)
+    }
+}
+impl From<String> for BatchRejection {
+    fn from(description: String) -> Self {
+        Self::Invalid(description)
+    }
+}
+impl From<&str> for BatchRejection {
+    fn from(description: &str) -> Self {
+        Self::Invalid(description.to_owned())
+    }
+}
+impl std::fmt::Display for BatchRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Code(code) => f.write_str(code.as_str()),
+            Self::Invalid(description) => f.write_str(description),
+        }
+    }
+}
+
 impl BatchChecker {
     pub fn new(source_id: &str, kind: SyncKind, limits: Limits, cursor: Option<String>) -> Self {
         Self {
@@ -102,7 +134,7 @@ impl BatchChecker {
         &mut self,
         header: &str,
         rows: Option<&RecordBatch>,
-    ) -> Result<ConnectorBatch, String> {
+    ) -> Result<ConnectorBatch, BatchRejection> {
         self.check_inner(header, rows, false)
     }
 
@@ -110,7 +142,7 @@ impl BatchChecker {
         &mut self,
         header: &str,
         rows: Option<&RecordBatch>,
-    ) -> Result<ConnectorBatch, String> {
+    ) -> Result<ConnectorBatch, BatchRejection> {
         self.check_inner(header, rows, true)
     }
 
@@ -119,7 +151,7 @@ impl BatchChecker {
         header: &str,
         rows: Option<&RecordBatch>,
         quarantine: bool,
-    ) -> Result<ConnectorBatch, String> {
+    ) -> Result<ConnectorBatch, BatchRejection> {
         if header.len() as u64 > self.limits.max_bytes {
             return Err(WriterError::BatchHeaderExceedsLimit.into());
         }
@@ -132,7 +164,8 @@ impl BatchChecker {
             return Err(format!(
                 "kind differs from the sync being run ({})",
                 self.kind.as_str()
-            ));
+            )
+            .into());
         }
         if batch.cursor.start != self.cursor {
             return Err("cursor.start does not continue from the previous cursor".into());
@@ -214,13 +247,14 @@ impl BatchChecker {
         Ok(batch)
     }
 
-    fn count_content(&mut self, changes: &[DocumentChange]) -> Result<(), String> {
+    fn count_content(&mut self, changes: &[DocumentChange]) -> Result<(), BatchRejection> {
         if changes.len() as u64 > self.limits.max_rows {
             return Err(format!(
                 "a content batch has {} rows, more than {}",
                 changes.len(),
                 self.limits.max_rows
-            ));
+            )
+            .into());
         }
         let mut batch_bytes = 0u64;
         for change in changes {
@@ -243,7 +277,8 @@ impl BatchChecker {
             return Err(format!(
                 "a content batch holds {batch_bytes} text bytes, more than {}",
                 self.limits.max_bytes
-            ));
+            )
+            .into());
         }
         self.stats.text_bytes += batch_bytes;
         Ok(())
@@ -317,61 +352,151 @@ fn optional(array: &StringArray, row: usize) -> Option<String> {
     array.is_valid(row).then(|| array.value(row).to_owned())
 }
 
-/// The strings of a list cell; `nullable_cell` decides whether a null list is
-/// allowed (then `None`). List items are never nullable in the contract.
-fn string_list(
-    array: &ListArray,
-    row: usize,
-    field: &str,
-    nullable_cell: bool,
-) -> Result<Option<Vec<String>>, String> {
-    if array.is_null(row) {
-        if nullable_cell {
-            return Ok(None);
-        }
-        return Err(format!("field {field} is not nullable but holds a null"));
-    }
-    let values = array.value(row);
-    let items = strings(values.as_ref(), field)?;
-    (0..items.len())
-        .map(|index| required(items, index, &format!("{field}[]")))
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
+/// The positions in a list's values of the items of its cell `row`.
+fn cell(array: &ListArray, row: usize) -> std::ops::Range<usize> {
+    let offsets = array.value_offsets();
+    offsets[row] as usize..offsets[row + 1] as usize
 }
 
-/// The numbers of a nullable list cell of float32, whose items are never null.
-fn float_list(array: &ListArray, row: usize, field: &str) -> Result<Option<Vec<f32>>, String> {
-    if array.is_null(row) {
-        return Ok(None);
+/// A list of strings, with its items' array resolved once.
+#[derive(Clone, Copy)]
+struct StringLists<'a> {
+    lists: &'a ListArray,
+    items: &'a StringArray,
+    field: &'static str,
+}
+
+impl<'a> StringLists<'a> {
+    fn new(lists: &'a ListArray, field: &'static str) -> Result<Self, String> {
+        let items = strings(lists.values().as_ref(), field)?;
+        Ok(Self {
+            lists,
+            items,
+            field,
+        })
     }
-    let values = array.value(row);
-    let items = values
-        .as_primitive_opt::<Float32Type>()
-        .ok_or_else(|| format!("field {field} is not float32"))?;
-    if items.null_count() > 0 {
-        return Err(format!("field {field}[] is not nullable but holds a null"));
+
+    /// The strings of the cell `row`; `nullable_cell` decides whether a null list
+    /// is allowed (then `None`). List items are never nullable in the contract.
+    fn cell(&self, row: usize, nullable_cell: bool) -> Result<Option<Vec<String>>, String> {
+        let field = self.field;
+        if self.lists.is_null(row) {
+            if nullable_cell {
+                return Ok(None);
+            }
+            return Err(format!("field {field} is not nullable but holds a null"));
+        }
+        let mut values = Vec::new();
+        for index in cell(self.lists, row) {
+            if self.items.is_null(index) {
+                return Err(format!("field {field}[] is not nullable but holds a null"));
+            }
+            values.push(self.items.value(index).to_owned());
+        }
+        Ok(Some(values))
     }
-    Ok(Some(items.values().to_vec()))
+}
+
+/// A list of float32, with its items' array resolved once.
+#[derive(Clone, Copy)]
+struct FloatLists<'a> {
+    lists: &'a ListArray,
+    items: &'a arrow_array::Float32Array,
+    field: &'static str,
+}
+
+impl<'a> FloatLists<'a> {
+    fn new(lists: &'a ListArray, field: &'static str) -> Result<Self, String> {
+        let items = lists
+            .values()
+            .as_primitive_opt::<Float32Type>()
+            .ok_or_else(|| format!("field {field} is not float32"))?;
+        Ok(Self {
+            lists,
+            items,
+            field,
+        })
+    }
+
+    /// The numbers of a nullable list cell, whose items are never null.
+    fn cell(&self, row: usize) -> Result<Option<Vec<f32>>, String> {
+        if self.lists.is_null(row) {
+            return Ok(None);
+        }
+        let at = cell(self.lists, row);
+        if self.items.null_count() > 0 && at.clone().any(|index| self.items.is_null(index)) {
+            return Err(format!(
+                "field {}[] is not nullable but holds a null",
+                self.field
+            ));
+        }
+        Ok(Some(self.items.values()[at].to_vec()))
+    }
+}
+
+/// The sections of every row: their list, and the arrays of all its items.
+struct Sections<'a> {
+    lists: &'a ListArray,
+    items: &'a StructArray,
+    text: &'a StringArray,
+    kind: &'a StringArray,
+    label: &'a StringArray,
+    index: &'a arrow_array::UInt32Array,
+    readers: StringLists<'a>,
+    vectors: FloatLists<'a>,
+}
+
+impl<'a> Sections<'a> {
+    fn new(list: &'a ListArray) -> Result<Self, String> {
+        let items: &StructArray = list
+            .values()
+            .as_struct_opt()
+            .ok_or("field sections[] is not a struct")?;
+        let field = |name: &str| {
+            items
+                .column_by_name(name)
+                .ok_or_else(|| format!("missing field sections[].{name}"))
+        };
+        Ok(Self {
+            lists: list,
+            items,
+            text: strings(field("text")?.as_ref(), "sections[].text")?,
+            kind: strings(field("location_kind")?.as_ref(), "sections[].location_kind")?,
+            label: strings(
+                field("location_label")?.as_ref(),
+                "sections[].location_label",
+            )?,
+            index: field("location_index")?.as_primitive::<UInt32Type>(),
+            readers: StringLists::new(
+                lists(field("readers")?.as_ref(), "sections[].readers")?,
+                "sections[].readers",
+            )?,
+            vectors: FloatLists::new(
+                lists(field("vector")?.as_ref(), "sections[].vector")?,
+                "sections[].vector",
+            )?,
+        })
+    }
 }
 
 struct Columns<'a> {
     op: &'a StringArray,
     root_id: &'a StringArray,
     source_revision: &'a StringArray,
-    revision_order: &'a dyn Array,
+    revision_order: &'a arrow_array::Int64Array,
     expected_prior_revision: &'a StringArray,
     permission_revision: &'a StringArray,
-    readers: &'a ListArray,
-    containers: &'a ListArray,
+    readers: StringLists<'a>,
+    containers: StringLists<'a>,
     source_uri: &'a StringArray,
     source_type: &'a StringArray,
     texts: [(&'static str, &'a StringArray); 5],
-    labels: &'a ListArray,
+    labels: StringLists<'a>,
     created_at: &'a dyn Array,
     updated_at: &'a dyn Array,
     connector_map: &'a StringArray,
-    attributes: &'a ListArray,
-    sections: &'a ListArray,
+    attributes: StringLists<'a>,
+    sections: Sections<'a>,
 }
 
 impl<'a> Columns<'a> {
@@ -379,14 +504,14 @@ impl<'a> Columns<'a> {
         let text = |name: &'static str| -> Result<&'a StringArray, String> {
             strings(column(rows, name)?.as_ref(), name)
         };
-        let list = |name: &'static str| -> Result<&'a ListArray, String> {
-            lists(column(rows, name)?.as_ref(), name)
+        let list = |name: &'static str| -> Result<StringLists<'a>, String> {
+            StringLists::new(lists(column(rows, name)?.as_ref(), name)?, name)
         };
         Ok(Self {
             op: text("op")?,
             root_id: text("root_id")?,
             source_revision: text("source_revision")?,
-            revision_order: column(rows, "revision_order")?.as_ref(),
+            revision_order: column(rows, "revision_order")?.as_primitive::<Int64Type>(),
             expected_prior_revision: text("expected_prior_revision")?,
             permission_revision: text("permission_revision")?,
             readers: list("readers")?,
@@ -405,7 +530,7 @@ impl<'a> Columns<'a> {
             updated_at: column(rows, "updated_at")?.as_ref(),
             connector_map: text("connector_map")?,
             attributes: list("attributes")?,
-            sections: list("sections")?,
+            sections: Sections::new(lists(column(rows, "sections")?.as_ref(), "sections")?)?,
         })
     }
 
@@ -415,15 +540,13 @@ impl<'a> Columns<'a> {
             "delete" => ChangeOp::Delete,
             _ => return Err("op must be upsert or delete".into()),
         };
-        let revision_order = self.revision_order.as_primitive::<Int64Type>();
-        let list = |array: &ListArray, field: &str| {
-            string_list(array, row, field, false).map(Option::unwrap_or_default)
-        };
+        let revision_order = self.revision_order;
+        let list = |lists: StringLists<'_>| lists.cell(row, false).map(Option::unwrap_or_default);
         let source_uri = optional(self.source_uri, row);
         let source_type = optional(self.source_type, row);
         let [title, author, team, project, status] =
             self.texts.map(|(_, array)| optional(array, row));
-        let labels = list(self.labels, "labels")?;
+        let labels = list(self.labels)?;
         let created_at = instant(self.created_at, row, "created_at")?;
         let updated_at = instant(self.updated_at, row, "updated_at")?;
         let connector_map = match optional(self.connector_map, row) {
@@ -469,62 +592,54 @@ impl<'a> Columns<'a> {
                 .then(|| revision_order.value(row)),
             expected_prior_revision: optional(self.expected_prior_revision, row),
             permission_revision: optional(self.permission_revision, row),
-            readers: list(self.readers, "readers")?,
-            containers: list(self.containers, "containers")?,
+            readers: list(self.readers)?,
+            containers: list(self.containers)?,
             metadata,
-            attributes: list(self.attributes, "attributes")?,
+            attributes: list(self.attributes)?,
             sections: self.sections(row)?,
         })
     }
 
     fn sections(&self, row: usize) -> Result<Vec<Section>, String> {
-        if self.sections.is_null(row) {
+        let Sections {
+            lists,
+            items,
+            text,
+            kind,
+            label,
+            index,
+            readers,
+            vectors,
+        } = &self.sections;
+        if lists.is_null(row) {
             return Err("field sections is not nullable but holds a null".into());
         }
-        let cell = self.sections.value(row);
-        let items: &StructArray = cell
-            .as_struct_opt()
-            .ok_or("field sections[] is not a struct")?;
-        if items.null_count() > 0 {
+        let at = cell(lists, row);
+        if items.null_count() > 0 && at.clone().any(|at| items.is_null(at)) {
             return Err("field sections[] is not nullable but holds a null".into());
         }
-        let field = |name: &str| {
-            items
-                .column_by_name(name)
-                .ok_or_else(|| format!("missing field sections[].{name}"))
-        };
-        let text = strings(field("text")?.as_ref(), "sections[].text")?;
-        let kind = strings(field("location_kind")?.as_ref(), "sections[].location_kind")?;
-        let label = strings(
-            field("location_label")?.as_ref(),
-            "sections[].location_label",
-        )?;
-        let index = field("location_index")?.as_primitive::<UInt32Type>();
-        let readers = lists(field("readers")?.as_ref(), "sections[].readers")?;
-        let vectors = lists(field("vector")?.as_ref(), "sections[].vector")?;
-        (0..items.len())
-            .map(|at| {
-                let location = match optional(kind, at) {
-                    Some(kind) => Some(Location {
-                        kind,
-                        label: optional(label, at),
-                        index: index.is_valid(at).then(|| index.value(at)),
-                    }),
-                    None if label.is_valid(at) || index.is_valid(at) => {
-                        return Err(
-                            "sections[]: a location label or index needs location_kind".to_owned()
-                        );
-                    }
-                    None => None,
-                };
-                Ok(Section {
-                    text: required(text, at, "sections[].text")?,
-                    location,
-                    readers: string_list(readers, at, "sections[].readers", true)?,
-                    vector: float_list(vectors, at, "sections[].vector")?,
-                })
+        at.map(|at| {
+            let location = match optional(kind, at) {
+                Some(kind) => Some(Location {
+                    kind,
+                    label: optional(label, at),
+                    index: index.is_valid(at).then(|| index.value(at)),
+                }),
+                None if label.is_valid(at) || index.is_valid(at) => {
+                    return Err(
+                        "sections[]: a location label or index needs location_kind".to_owned()
+                    );
+                }
+                None => None,
+            };
+            Ok(Section {
+                text: required(text, at, "sections[].text")?,
+                location,
+                readers: readers.cell(at, true)?,
+                vector: vectors.cell(at)?,
             })
-            .collect()
+        })
+        .collect()
     }
 }
 
@@ -824,7 +939,8 @@ mod tests {
         ] {
             let error = checker()
                 .check(&header(None, "c1"), Some(&build(&[row])))
-                .expect_err(expected);
+                .expect_err(expected)
+                .to_string();
             assert!(error.contains(expected), "{error}");
             assert!(!error.contains(SENTINEL), "{error}");
         }
@@ -833,7 +949,8 @@ mod tests {
                 &header(None, "c1"),
                 Some(&build(&[Row::default(), Row::default()])),
             )
-            .expect_err("duplicate");
+            .expect_err("duplicate")
+            .to_string();
         assert!(error.contains("appears twice"), "{error}");
     }
 
@@ -844,7 +961,8 @@ mod tests {
         let rows = build(&[Row::default(), Row::default()]);
         let error = checker()
             .check_prepared(&header(None, "c1"), Some(&rows))
-            .expect_err("duplicate");
+            .expect_err("duplicate")
+            .to_string();
         assert_eq!(error, "duplicate_document_change");
     }
 
@@ -856,7 +974,8 @@ mod tests {
                 &header(Some("elsewhere"), "c1"),
                 Some(&build(&[Row::default()])),
             )
-            .expect_err("broken chain");
+            .expect_err("broken chain")
+            .to_string();
         assert!(error.contains("cursor.start"), "{error}");
         let many: Vec<Row> = (0..11)
             .map(|index| Row {
@@ -866,11 +985,13 @@ mod tests {
             .collect();
         let error = checker
             .check(&header(None, "c1"), Some(&build(&many)))
-            .expect_err("too many rows");
+            .expect_err("too many rows")
+            .to_string();
         assert!(error.contains("too many rows"), "{error}");
         let error = checker
             .check(&header(None, "c1"), None)
-            .expect_err("no rows");
+            .expect_err("no rows")
+            .to_string();
         assert!(error.contains("needs Arrow rows"), "{error}");
     }
 
@@ -908,13 +1029,17 @@ mod tests {
         let mut checker = BatchChecker::new("src", SyncKind::Reconcile, limits(), None);
         let error = checker
             .check(&listing, Some(&empty_document_changes()))
-            .expect_err("rows");
+            .expect_err("rows")
+            .to_string();
         assert!(error.contains("only content batches"), "{error}");
         let mut checker = BatchChecker::new("other", SyncKind::Reconcile, limits(), None);
         assert!(checker.check(&listing, None).is_err());
         let late = listing.replace("\"part\":0", "\"part\":1");
         let mut checker = BatchChecker::new("src", SyncKind::Reconcile, limits(), None);
-        let error = checker.check(&late, None).expect_err("no part 0");
+        let error = checker
+            .check(&late, None)
+            .expect_err("no part 0")
+            .to_string();
         assert!(error.contains("starts at part 0"), "{error}");
         let part = |id: &str, part: u32, start: serde_json::Value| {
             json!({
@@ -939,7 +1064,8 @@ mod tests {
                 .expect("part 0");
             let error = checker
                 .check(&part(id, at, json!("l0")), None)
-                .expect_err("not the next part");
+                .expect_err("not the next part")
+                .to_string();
             assert!(error.contains("does not follow"), "{id} {at}: {error}");
         }
         // One that goes on from its cursor is judged by the commit.

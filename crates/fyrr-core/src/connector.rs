@@ -604,6 +604,14 @@ fn utf8_list(nullable: bool) -> DataType {
 /// metadata flattened). Connectors build it with pyarrow; the worker checks it
 /// with [`check_document_changes_schema`].
 pub fn document_changes_arrow_schema() -> Schema {
+    DOCUMENT_CHANGES_SCHEMA.clone()
+}
+
+/// [`document_changes_arrow_schema`], built once.
+static DOCUMENT_CHANGES_SCHEMA: std::sync::LazyLock<Schema> =
+    std::sync::LazyLock::new(build_document_changes_arrow_schema);
+
+fn build_document_changes_arrow_schema() -> Schema {
     let timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
     let section = DataType::Struct(Fields::from(vec![
         Field::new("text", DataType::Utf8, false),
@@ -696,12 +704,7 @@ pub fn check_document_changes_schema(schema: &Schema) -> Result<SchemaVersion, C
         .parse()
         .map_err(|_| ContractError::MalformedVersion { contract: NAME })?;
     check_compatible(NAME, CONNECTOR_CONTRACT_VERSION, version)?;
-    check_fields(
-        document_changes_arrow_schema().fields(),
-        schema.fields(),
-        "",
-    )
-    .map_err(invalid)?;
+    check_fields(DOCUMENT_CHANGES_SCHEMA.fields(), schema.fields(), "").map_err(invalid)?;
     Ok(version)
 }
 

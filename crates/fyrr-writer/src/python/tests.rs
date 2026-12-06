@@ -78,6 +78,15 @@ while True:
             send(b"H", b"\xff\xfe")
         elif mode == "unsolicited-lookup":
             say({"t": "lookup_revisions", "roots": ["a"]})
+        elif mode == "two-documents":
+            document = {"permission_revision": "p1", "readers": ["grp:a"], "containers": []}
+            send(b"H", json.dumps({
+                "schema_version": "1.0", "source_id": "fixture", "kind": "permissions",
+                "cursor": {"start": None, "end": "c1"},
+                "body": {"type": "permission_changes", "container_grants": [], "documents": [
+                    dict(document, root_id="a"), dict(document, root_id="b"),
+                ]},
+            }).encode())
 "#;
 
 struct Scripted {
@@ -351,6 +360,13 @@ fn the_row_and_error_policies_map_each_failure_to_its_own_diagnostic() {
             "exit-early",
             W::ProviderFailure,
         ),
+        // The checker's own code (#903 W5-06): one entry over `max_rows`.
+        (
+            RowPolicy::Forbidden,
+            ErrMap::NON_CONTENT,
+            "two-documents",
+            W::BatchRowsExceedLimit,
+        ),
     ] {
         let mut peer = Scripted::start(mode).unwrap();
         let kind = if matches!(policy, RowPolicy::Required) {
@@ -434,6 +450,42 @@ fn a_host_that_hangs_in_cleanup_is_killed_and_leaves_no_process() {
     assert!(
         !std::path::Path::new(&format!("/proc/{pid}")).exists(),
         "the peer outlived its host"
+    );
+}
+
+/// A batch the checker refuses with a code of its own is reported with that code;
+/// a description is read as provider text, which never selects a host-only code.
+#[test]
+fn a_rejected_batch_reports_the_checkers_own_code() {
+    use crate::batch::BatchRejection;
+    for code in [
+        WriterError::BatchHeaderExceedsLimit,
+        WriterError::BatchRowsExceedLimit,
+        WriterError::DuplicateDocumentChange,
+    ] {
+        assert_eq!(
+            (ErrMap::NON_CONTENT.validation)(BatchRejection::Code(code)),
+            code
+        );
+        assert_eq!(
+            (ErrMap::CONTENT.validation)(BatchRejection::Code(code)),
+            code
+        );
+        assert_eq!(
+            (ErrMap::DRY_RUN.validation)(BatchRejection::Code(code)),
+            Diagnostic::BatchRejected
+        );
+        // The same text from a description selects nothing.
+        let text = BatchRejection::Invalid(code.as_str().to_owned());
+        assert_eq!(
+            (ErrMap::NON_CONTENT.validation)(text),
+            WriterError::BatchRejected
+        );
+    }
+    let text = BatchRejection::Invalid("storage_unavailable".to_owned());
+    assert_eq!(
+        (ErrMap::NON_CONTENT.validation)(text),
+        WriterError::StorageUnavailable
     );
 }
 
