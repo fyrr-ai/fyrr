@@ -673,6 +673,12 @@ async fn purge(
         }
         last = rest;
     }
+    // A run that stopped between the unlink of an object and the sync of its
+    // directory left that unlink unsynced, in a directory no listing shows: it
+    // is made durable, and the directory removed, before the fence goes.
+    fyrr_reader::storage::settle_directories(config)
+        .await
+        .map_err(|_| WriterError::StorageUnavailable)?;
     match fyrr_reader::storage::delete_if_match(config, DELETE_FENCE, &held).await {
         Ok(())
         | Err(object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. }) => {

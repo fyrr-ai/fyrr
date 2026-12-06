@@ -855,6 +855,29 @@ pub async fn sync_removed(config: &Config, file: &str) -> object_store::Result<(
     }
 }
 
+/// Makes durable the removals under the namespace's root that a deletion which
+/// stopped part way may have left in the page cache: on local storage every
+/// directory below the root is synced, deepest first, and the empty ones are
+/// removed. An S3 delete is durable once answered, and S3 has no directories.
+pub async fn settle_directories(config: &Config) -> object_store::Result<()> {
+    match config.storage.backend() {
+        Some(StorageBackend::Local { root }) => {
+            let store =
+                local::LocalStore::open(&root).map_err(|_| object_store::Error::Generic {
+                    store: "fyrr namespace",
+                    source: "the local storage root did not open".into(),
+                })?;
+            let path = store
+                .root()
+                .clone()
+                .join("namespaces")
+                .join(config.namespace.name.as_str());
+            store.settle_directories(path).await
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Delete only the current object `file` of the namespace (a path below its
 /// root: `head.json`, the deletion fence or a cursor) matching the holder's CAS token. S3 deletes the current key
 /// without versionId so an older object cannot revive.
