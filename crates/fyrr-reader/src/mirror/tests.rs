@@ -748,8 +748,30 @@ mod latency {
         }
     }
 
+    /// Runs in a process of its own: between its fork and `execve`, a process
+    /// another test of this executable spawns holds every descriptor of this
+    /// one, `mirror.lock` included, and the paused clock skips through the
+    /// lock polls of the fills meanwhile, minutes of time in which no read is
+    /// in flight (#399, N107).
+    #[test]
+    fn prewarm_fills_files_within_the_concurrency_bound() {
+        let child = "mirror::tests::latency::prewarm_rounds_child_process";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored", child])
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{report}");
+        assert!(report.contains("test result: ok. 1 passed"), "{report}");
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn prewarm_fills_files_within_the_concurrency_bound() {
+    #[ignore = "child of prewarm_fills_files_within_the_concurrency_bound"]
+    async fn prewarm_rounds_child_process() {
         let Fixture {
             directory,
             mirror,

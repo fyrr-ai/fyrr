@@ -34,6 +34,12 @@
           "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::cleanup_batch_prunes_after_it_lets_its_descriptors_go"
         ]
       },
+      "full:fyrr-reader:lib:fyrr_reader/mirror::tests::latency::prewarm_rounds_child_process": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr-reader:lib:fyrr_reader/mirror::tests::latency::prewarm_fills_files_within_the_concurrency_bound"
+        ]
+      },
       "full:fyrr-reader:lib:fyrr_reader/mirror::tests::mirror_population_child_process": {
         "tier": "quick",
         "parents": [
