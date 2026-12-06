@@ -6,12 +6,13 @@
 
 [fixture]
 documents = 2
-# A short lease on the deleting host only: the fixture's commit keeps the long one,
-# so that no renewal by the clock falls into its requests.
-config = { worker = "# fyrr-test-lease-ttl = 3s\n" }
+# The deletion waits out a lease twice: 90 s keep that short, and a lease is
+# renewed every 30 s, after any setup step on S3 has finished, so that no
+# renewal by the clock falls into their requests.
+config = { all = "# fyrr-test-lease-ttl = 90s\n" }
 
 [[step]]
 name = "delete the namespace"
-host = "worker"
+host = "commit"
 run = ["writer", "namespace", "delete", "--delete-data", "diff-fixture"]
-timeout = 300
+timeout = 600

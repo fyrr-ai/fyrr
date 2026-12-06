@@ -1293,3 +1293,40 @@ fn a_listing_shows_the_read_object_only_by_its_e_tag() {
     assert!(!held(None).listed_as(&listed(None)));
     assert!(!held(None).listed_as(&listed(Some("a"))));
 }
+
+/// A read whose caller gives up after its GET, while the bytes are hashed and
+/// parsed, leaves the artifact held, as on main: the next read of it makes no
+/// request (review of #953).
+#[tokio::test]
+async fn a_read_given_up_after_its_get_is_held() {
+    use fyrr_core::publication::PolicyArtifact;
+    use object_store::ObjectStoreExt;
+    let config = &located("s3://given-up", None);
+    let store = object_store::memory::InMemory::new();
+    let root = Path::from("namespaces/given-up");
+    let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    let bytes = fyrr_core::write_contract(&policy);
+    let pointer = GenerationPointer {
+        generation: policy.generation,
+        object: format!("policy/{}-given-up.json", policy.generation),
+        digest: digest(&bytes),
+    };
+    let path = Path::from(format!("{root}/{}", pointer.object));
+    store.put(&path, bytes.into()).await.unwrap();
+    {
+        // The in-memory GET answers at once: the first poll reaches the
+        // parse, and the caller gives up there.
+        let read = artifact::<PolicyArtifact>(config, &store, &root, "given-up", &pointer);
+        tokio::pin!(read);
+        let _ = futures::poll!(&mut read);
+    }
+    // The parse finishes without its caller.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    store.delete(&path).await.unwrap();
+    artifact::<PolicyArtifact>(config, &store, &root, "given-up", &pointer)
+        .await
+        .expect("held by the read given up");
+}

@@ -1438,20 +1438,24 @@ async fn read_artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
         .bytes()
         .await
         .map_err(|_| StorageError::StorageUnavailable)?;
-    let size = bytes.len() as u64;
     let expected = pointer.digest.clone();
     // A directory's identity takes a second or more to hash and parse: off the
-    // runtime, whose other requests it would hold up meanwhile.
-    let parsed: Arc<T> = tokio::task::spawn_blocking(move || {
+    // runtime, whose other requests it would hold up meanwhile. It is held
+    // there too, as main holds it once read: a caller that gives up meanwhile
+    // leaves it held for the next one.
+    tokio::task::spawn_blocking(move || {
         if digest(&bytes) != expected {
             return Err(StorageError::AuthorizationUnavailable);
         }
-        parse_stored(&bytes, StorageError::AuthorizationUnavailable).map(Arc::new)
+        let parsed: Arc<T> = Arc::new(parse_stored(
+            &bytes,
+            StorageError::AuthorizationUnavailable,
+        )?);
+        hold_artifact(key, bytes.len() as u64, parsed.clone())?;
+        Ok(parsed)
     })
     .await
-    .map_err(|_| StorageError::AuthorizationUnavailable)??;
-    hold_artifact(key, size, parsed.clone())?;
-    Ok(parsed)
+    .map_err(|_| StorageError::AuthorizationUnavailable)?
 }
 
 #[derive(PartialEq)]

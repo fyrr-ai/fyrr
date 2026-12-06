@@ -71,29 +71,31 @@ snapshot = false
 [[step]]
 name = "a namespace that does not exist"
 http = { method = "POST", path = "/v1/namespaces/diff-missing/query", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { limit = 1, deadline_ms = 120000, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] } }
-# The configured namespace checks its version by the clock.
-ignore_requests = ['^GET ok head\.json$']
+# The configured namespace checks its version and warms its files by the clock.
+ignore_requests = ['^\S+ \S+ (head\.json|dataset\.lance/)']
 snapshot = false
 
 [[step]]
 name = "it again"
 http = { method = "POST", path = "/v1/namespaces/diff-missing/query", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { limit = 1, deadline_ms = 120000, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] } }
-# The configured namespace checks its version by the clock.
-ignore_requests = ['^GET ok head\.json$']
+# The configured namespace checks its version and warms its files by the clock.
+ignore_requests = ['^\S+ \S+ (head\.json|dataset\.lance/)']
 snapshot = false
 
 [[step]]
 name = "the first query of another namespace"
 http = { method = "POST", path = "/v1/namespaces/diff-second/query", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { limit = 1, deadline_ms = 120000, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] }, timeout = 300, want = 200, settle = 3 }
 # The open namespace checks its version a second after it opens: inside this step.
-# The reader warms its index files up in the background while the request runs.
-ignore_requests = ['^GET ok namespaces/diff-second/dataset\.lance/_indices/']
+# The reader warms the index files up in the background while the request runs,
+# and the configured namespace checks its version and warms its files by the clock.
+ignore_requests = ['^GET ok namespaces/diff-second/dataset\.lance/_indices/', '^\S+ \S+ (head\.json|dataset\.lance/)']
 snapshot = false
 
 [[step]]
 name = "a query of it once open"
 http = { method = "POST", path = "/v1/namespaces/diff-second/query", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { limit = 1, deadline_ms = 120000, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] }, want = 200 }
-ignore_requests = ['^GET ok namespaces/diff-second/dataset\.lance/_indices/']
+# As in the step before.
+ignore_requests = ['^GET ok namespaces/diff-second/dataset\.lance/_indices/', '^\S+ \S+ (head\.json|dataset\.lance/)']
 snapshot = false
 
 [[step]]
