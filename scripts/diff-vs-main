@@ -245,7 +245,8 @@ class Fake:
     """A synthetic connector API of `connectors/tests` (`[fixture.fake]`): the
     head's script on both sides, a fresh world for each. Its first line names
     its endpoint, which `source` (a `[[sources]]` table added to every host)
-    names as `{endpoint}`. A step's `fake` calls change its world before the
+    names as `{endpoint}`; `env` passes other fields of that line to every
+    process, by variable name. A step's `fake` calls change its world before the
     step runs: `{ op = "issue", args = { identity = 101 } }` posts the arguments
     to `/fake/issue`, which calls that method of the world."""
 
@@ -259,8 +260,12 @@ class Fake:
             stdout=subprocess.PIPE,
             text=True,
         )
-        self.endpoint = json.loads(self.child.stdout.readline())["endpoint"]
+        #: The first line the script prints: its endpoint, and what else it
+        #: names (a key), which `env` passes to every process.
+        self.connection = json.loads(self.child.stdout.readline())
+        self.endpoint = self.connection["endpoint"]
         self.source = table.get("source", "").replace("{endpoint}", self.endpoint)
+        self.env = {name: self.connection[key] for name, key in table.get("env", {}).items()}
 
     def call(self, operation, arguments):
         request = urllib.request.Request(
@@ -933,6 +938,8 @@ class Run:
         )
         self.environment.pop("PYTHONHOME", None)
         self.environment.update(fixture.get("env", {}))
+        if self.fake:
+            self.environment.update(self.fake.env)
         if self.keycloak:
             self.environment["FYRR_TEST_KEYCLOAK_TOKEN"] = "diff-fixture-token"
         if storage == "s3":
@@ -2069,7 +2076,7 @@ SCENARIO = {
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
         "keycloak": dict.fromkeys(["users", "groups", "delay_ms"]),
-        "fake": dict.fromkeys(["script", "source"]),
+        "fake": {"script": None, "source": None, "env": None},
     },
     "step": [STEP],
     "expect": [MATCH],
