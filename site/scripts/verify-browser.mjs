@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { navigation } from '../lib/navigation.ts';
+import { docsUrl, navigation } from '../lib/navigation.ts';
 import { trackShipFrames } from './ship-frames.mjs';
 
 const base = process.env.SITE_URL ?? 'http://127.0.0.1:8486';
@@ -15,8 +15,8 @@ try {
     page.on('pageerror', error => errors.push(error.message));
     page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
     for (const [, entries] of navigation) for (const [file] of entries) {
-      const url = file.replace(/README\.md$/, 'index.md').replace(/\.md$/, '').replace(/\/index$/, '');
-      const response = await page.goto(`${base}/docs/${url}`);
+      const url = docsUrl(file);
+      const response = await page.goto(`${base}${url}`);
       assert.equal(response.status(), 200, url);
       await page.locator('h1').waitFor();
       await page.waitForTimeout(100);

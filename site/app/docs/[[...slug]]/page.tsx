@@ -1,5 +1,5 @@
 import { source } from '@/lib/source';
-import { navigation } from '@/lib/navigation';
+import { docsUrl, navigation } from '@/lib/navigation';
 import { getMDXComponents } from '@/components/mdx';
 import { Contents, Fog, OnThisPage, Sidebar } from '@/components/docs-controls';
 import { notFound } from 'next/navigation';
@@ -15,7 +15,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 }
 const entries = navigation.flatMap(([group, items]) => items.map(([file, label, description]) => ({
   group, file, label, description,
-  url: `/docs/${file.replace(/README\.md$/, 'index.md').replace(/\.md$/, '').replace(/\/index$/, '')}`,
+  url: docsUrl(file),
 })));
 export default async function Page({ params }: Props) {
   const page = source.getPage((await params).slug);

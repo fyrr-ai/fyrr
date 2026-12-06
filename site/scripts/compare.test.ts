@@ -876,7 +876,9 @@ test('connector folder metadata lists the Connectors group in order, wherever th
   assert.deepEqual(new Set(reordered.root.pages), new Set(root.pages));
   // Each resolves, as a sidebar URL, outside /docs/connectors or onto another page (#399, N63).
   for (const file of ['connectors/../architecture.md', 'connectors/./notion.md', 'connectors//notion.md', 'guides/connectors/notion.md',
-    'connectors/.review/%2e%2e/%2e%2e/architecture.md', 'connectors/..\\architecture.md', 'connectors/github/%2E%2E/notion.md', 'connectors/notion%2F..%2F..%2Farchitecture.md']) {
+    'connectors/.review/%2e%2e/%2e%2e/architecture.md', 'connectors/..\\architecture.md', 'connectors/github/%2E%2E/notion.md', 'connectors/notion%2F..%2F..%2Farchitecture.md',
+    // The sidebar drops a README's /index: these end in a trailing space, which the URL parser trims.
+    'connectors/.. /README.md', 'connectors/notion/.. /README.md', 'connectors/. /README.md']) {
     const escaped = navigation.map(([group, items]) => [group, group === 'Connectors' ? [...items, [file, 'Escaped', ''] as const] : items] as const);
     assert.throws(() => docsMeta(escaped), new RegExp(`outside connectors/: ${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), file);
   }
