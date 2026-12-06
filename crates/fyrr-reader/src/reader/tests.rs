@@ -1107,6 +1107,141 @@ fn filtered_index_search_reads_fewer_bytes_than_the_exact_scan() {
     assert_eq!(plan(&full, 100_100).target(&full[0], 16), 8_800);
 }
 
+/// The shortlist of the merged rows is that of a full sort in `(distance, id)`
+/// order, its order included, whatever the order the rows come in: also with
+/// tied distances, a negative zero, a NaN, fewer rows than either pool, and
+/// exactly one row more than [`super::dense::flat`] reads (#919).
+#[test]
+fn a_shortlist_is_the_prefix_of_a_full_sort() {
+    let full = |mut rows: Vec<(u64, f32)>, k: usize, shortlist: usize, deepest: usize| {
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let pool = if super::dense::flat(&rows, k) {
+            deepest
+        } else {
+            shortlist
+        };
+        rows.truncate(pool);
+        (rows, pool)
+    };
+    let mut state = 11u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 33
+    };
+    let mut cases = 0;
+    for k in [1usize, 2, 75] {
+        let pool = k * RESCORE_INITIAL;
+        for count in [
+            0,
+            1,
+            k,
+            pool - 1,
+            pool,
+            pool + 1,
+            pool + 2,
+            16 * k,
+            16 * k + 1,
+            5_000,
+        ] {
+            for (shortlist, deepest) in [
+                (pool, pool),
+                (pool, 16 * k),
+                (pool + 3, 16 * k),
+                (16 * k, 16 * k),
+            ] {
+                for spread in [3u64, 1_000_000] {
+                    let mut ids = std::collections::BTreeSet::new();
+                    while ids.len() < count {
+                        ids.insert(((next() % 40) << 32) | (next() % 100_000));
+                    }
+                    let mut rows: Vec<(u64, f32)> = ids
+                        .into_iter()
+                        .map(|id| (id, (next() % spread) as f32 / 7.0 - 0.1))
+                        .collect();
+                    if let Some(first) = rows.first_mut() {
+                        first.1 = -0.0;
+                    }
+                    if count > 2 {
+                        rows[count / 2].1 = f32::NAN;
+                    }
+                    // Any order of arrival, as a hash map gives it.
+                    for row in (1..rows.len()).rev() {
+                        rows.swap(row, (next() % (row as u64 + 1)) as usize);
+                    }
+                    let (got, got_pool) =
+                        super::dense::shortlisted(rows.clone(), k, shortlist, deepest);
+                    let (want, want_pool) = full(rows, k, shortlist, deepest);
+                    assert_eq!(
+                        got_pool, want_pool,
+                        "k={k} count={count} {shortlist} {deepest}"
+                    );
+                    let bits = |rows: &[(u64, f32)]| -> Vec<(u64, u32)> {
+                        rows.iter().map(|(id, d)| (*id, d.to_bits())).collect()
+                    };
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want),
+                        "k={k} count={count} {shortlist} {deepest}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 3 * 10 * 4 * 2);
+}
+
+/// The unindexed rows a request selects, counted from the bitmaps, are those a
+/// count row by row finds, for allow and block lists with rows and whole
+/// fragments, and none when the tail itself holds a whole fragment (#919).
+#[test]
+fn selected_unindexed_rows_are_counted_as_row_by_row() {
+    let by_row = |unindexed: &RowAddrTreeMap, selected: &RowAddrMask| {
+        (unindexed.row_addrs().into_iter().flatten())
+            .filter(|addr| selected.selected(u64::from(*addr)))
+            .count() as u64
+    };
+    let rows = |fragment: u64, range: std::ops::Range<u64>, step: usize| {
+        range
+            .step_by(step)
+            .map(|offset| (fragment << 32) | offset)
+            .collect::<RowAddrTreeMap>()
+    };
+    let mut tail = rows(7, 0..5_000, 1);
+    tail |= rows(8, 100..90_000, 3);
+    let mut whole = tail.clone();
+    whole.insert_fragment(9);
+    let mut listed = rows(7, 1_000..3_000, 2);
+    listed |= rows(8, 0..200_000, 5);
+    listed |= rows(3, 0..10, 1);
+    let mut with_fragment = listed.clone();
+    with_fragment.insert_fragment(7);
+    let masks = [
+        RowAddrMask::from_allowed(listed.clone()),
+        RowAddrMask::from_allowed(with_fragment.clone()),
+        RowAddrMask::from_allowed(RowAddrTreeMap::new()),
+        RowAddrMask::from_block(listed),
+        RowAddrMask::from_block(with_fragment),
+        RowAddrMask::all_rows(),
+    ];
+    for unindexed in [&tail, &whole, &RowAddrTreeMap::new()] {
+        for mask in &masks {
+            assert_eq!(
+                super::dense::selected_unindexed(unindexed, mask),
+                by_row(unindexed, mask),
+                "{mask:?}"
+            );
+        }
+    }
+    assert_eq!(
+        super::dense::selected_unindexed(&whole, &RowAddrMask::all_rows()),
+        0
+    );
+    assert!(super::dense::selected_unindexed(&tail, &masks[0]) > 0);
+}
+
 #[test]
 fn a_rescore_pool_is_flat_from_halfway_to_its_last_row() {
     let flat = |count: usize, distance: fn(f32) -> f32| {

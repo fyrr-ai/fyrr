@@ -1,0 +1,74 @@
+# Dense searches through the HTTP JSON API over 768 documents (#919): the
+# merged candidates of the index segments are put in order only as far as a
+# pool reaches, and the unindexed rows a request selects are counted from the
+# bitmaps. Answers, their order and scores, telemetry and storage requests are
+# main's: the scenario declares no difference.
+
+storage = ["local"]
+
+[fixture]
+documents = 768
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "vector"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 3 }, limit = 75, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+ignore_requests = ['auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "hybrid"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 3", vector = { "$vector" = 3 }, limit = 75, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+ignore_requests = ['auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "filtered vector"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 5 }, limit = 75, sources = ["allowed"], output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+ignore_requests = ['auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "filtered hybrid"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", vector = { "$vector" = 9 }, limit = 40, filter = { field = "root_id", op = "starts_with", value = "1" }, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+ignore_requests = ['auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "sub-queries"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { sub_queries = [{ vector = { "$vector" = 1 }, limit = 20 }, { query = "fixture document 2", vector = { "$vector" = 2 }, limit = 20 }], output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+ignore_requests = ['auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
