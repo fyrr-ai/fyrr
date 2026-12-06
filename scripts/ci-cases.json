@@ -30,6 +30,7 @@
     },
     "cases": {
       "full:fyrr-reader:lib:fyrr_reader/mirror::tests::mirror_population_crash_boundaries_recover_verified_bytes": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/mirror::tests::latency::prewarm_fills_files_within_the_concurrency_bound": {"tier": "quick", "seconds": 1},
       "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::cleanup_batch_prunes_after_it_lets_its_descriptors_go": {"tier": "quick", "seconds": 1},
       "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::lance_commits_on_a_local_root_are_exclusive": {"tier": "quick", "seconds": 1},
       "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::local_cleanup_process_restart_converges_and_preserves_referenced_objects": {"tier": "quick", "seconds": 1},
