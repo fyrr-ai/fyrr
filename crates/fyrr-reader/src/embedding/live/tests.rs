@@ -2,7 +2,7 @@ use super::*;
 use crate::embedding::EmbeddingError;
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
@@ -19,6 +19,8 @@ struct Fake {
     attempts: Mutex<Vec<std::time::Instant>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
+    /// The client addresses that sent requests: one per TCP connection.
+    peers: Mutex<std::collections::BTreeSet<std::net::SocketAddr>>,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -31,6 +33,7 @@ impl Default for Fake {
             attempts: Mutex::new(Vec::new()),
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Semaphore::new(0),
+            peers: Mutex::default(),
         }
     }
 }
@@ -98,7 +101,11 @@ async fn server() -> Server {
         (StatusCode::OK, Json(response))
     }
 
-    async fn models(State(fake): State<Arc<Fake>>) -> (StatusCode, Json<serde_json::Value>) {
+    async fn models(
+        State(fake): State<Arc<Fake>>,
+        ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        fake.peers.lock().unwrap().insert(peer);
         fake.probes.fetch_add(1, Ordering::Relaxed);
         if fake.no_catalog.load(Ordering::Relaxed) {
             return (StatusCode::NOT_FOUND, Json(serde_json::json!({})));
@@ -116,8 +123,10 @@ async fn server() -> Server {
 
     async fn with_retry_after(
         State(fake): State<Arc<Fake>>,
+        ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
         Json(body): Json<serde_json::Value>,
     ) -> axum::response::Response {
+        fake.peers.lock().unwrap().insert(peer);
         let (status, body) = embeddings(State(fake.clone()), Json(body)).await;
         let retry = fake.retry_after.lock().unwrap().take();
         match retry {
@@ -141,7 +150,8 @@ async fn server() -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+        axum::serve(listener, service).await.unwrap();
     });
     Server {
         fake,
@@ -476,4 +486,83 @@ fn retry_after_accepts_http_date_forms_and_saturates_numeric_overflow() {
     ] {
         assert_eq!(retry_after_delay(date), Some(Duration::ZERO));
     }
+}
+
+/// The namespaces of a process share one HTTP client to the provider, where each
+/// opened its own connections (#922, R4-07). Each still checks the model itself,
+/// as each did: a model the catalog drops while the process runs fails a
+/// namespace that has not checked it yet with main's error, and returns nothing
+/// main would not.
+#[tokio::test]
+async fn the_namespaces_of_a_process_share_one_http_client_and_each_checks_the_model() {
+    use crate::embedding::QueryEmbeddings;
+    let server = server().await;
+    let config = config(&server);
+    let memory = Arc::new(Semaphore::new(1 << 16));
+    let query = async |embeddings: &QueryEmbeddings, text: &str| {
+        let mut work = embeddings.prepare(&[text]).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        embeddings
+            .complete(&mut work, &[text], true, deadline, DenseElement::F32)
+            .await;
+        work.vectors.remove(0)
+    };
+    let connections = || server.fake.peers.lock().unwrap().len();
+    // As each namespace opened them before: a client each.
+    let separate: Vec<_> = (0..3)
+        .map(|_| QueryEmbeddings::charging(&config, memory.clone(), Arc::default()).unwrap())
+        .collect();
+    let mut answers = Vec::new();
+    for (n, embeddings) in separate.iter().enumerate() {
+        answers.push(query(embeddings, &format!("query {n}")).await);
+    }
+    assert!(answers.iter().all(|answer| answer.is_ok()));
+    assert_eq!(server.fake.probes.swap(0, Ordering::Relaxed), 3);
+    assert_eq!(connections(), 3);
+    server.fake.peers.lock().unwrap().clear();
+    let spent = crate::provider::Spent::default();
+    let shared: Vec<_> = (0..3)
+        .map(|_| spent.query_embeddings(&config, memory.clone()).unwrap())
+        .collect();
+    for (n, embeddings) in shared.iter().enumerate() {
+        assert_eq!(query(embeddings, &format!("query {n}")).await, answers[n]);
+    }
+    assert_eq!(
+        server.fake.probes.swap(0, Ordering::Relaxed),
+        3,
+        "a check each"
+    );
+    assert_eq!(connections(), 1, "one connection");
+    // Another timeout builds another HTTP client.
+    let mut slower = config.clone();
+    slower.timeout = fyrr_core::units::ConfigDuration::from_secs(61);
+    let other = spent.query_embeddings(&slower, memory.clone()).unwrap();
+    assert!(query(&other, "query 0").await.is_ok());
+    assert_eq!(connections(), 2);
+    // The catalog drops the model; the provider still embeds with it.
+    server.fake.case.store(12, Ordering::Relaxed);
+    let main = QueryEmbeddings::charging(&config, memory.clone(), Arc::default()).unwrap();
+    let late = spent.query_embeddings(&config, memory.clone()).unwrap();
+    let refused = query(&main, "query 5").await;
+    assert!(refused.is_err());
+    assert_eq!(query(&late, "query 5").await, refused);
+    // A namespace that checked before keeps embedding, as main's does.
+    assert_eq!(
+        query(&separate[0], "query 6").await.is_ok(),
+        query(&shared[0], "query 6").await.is_ok()
+    );
+}
+
+/// Every publication and namespace of a process reranks with one client, where
+/// each publication built its own (#922, R4-07).
+#[test]
+fn the_publications_of_a_process_share_one_reranker() {
+    let spent = crate::provider::Spent::default();
+    let first = spent.reranker().unwrap();
+    assert!(Arc::ptr_eq(&first, &spent.reranker().unwrap()));
+    assert!(Arc::ptr_eq(&first, &spent.clone().reranker().unwrap()));
+    let gone = Arc::downgrade(&first);
+    drop(first);
+    assert!(gone.upgrade().is_none());
+    assert!(spent.reranker().is_ok());
 }

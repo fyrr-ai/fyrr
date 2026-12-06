@@ -87,6 +87,23 @@ fn retry_after_delay(value: &str) -> Option<Duration> {
 
 impl EmbeddingClient {
     pub fn new(config: &EmbeddingConfig, pool: Option<Arc<Semaphore>>) -> Result<Self> {
+        Self::with_http(config, pool, Self::http)
+    }
+    /// The HTTP client of a provider whose attempts time out after `timeout`.
+    pub(crate) fn http(timeout: Duration) -> Option<reqwest::Client> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()
+            .ok()
+    }
+    /// [`new`](Self::new) over the HTTP client `http` gives for the timeout of
+    /// `config`, which other clients may share.
+    pub(crate) fn with_http(
+        config: &EmbeddingConfig,
+        pool: Option<Arc<Semaphore>>,
+        http: impl FnOnce(Duration) -> Option<reqwest::Client>,
+    ) -> Result<Self> {
         if config.batch_size == 0
             || u64::from(config.batch_size) > fyrr_core::config::BATCH_SIZE_MAX
             || config.timeout.as_duration().is_zero()
@@ -101,11 +118,7 @@ impl EmbeddingClient {
             return Err(EmbeddingSpendConfigurationInvalid);
         }
         super::check_profile(config)?;
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(config.timeout.as_duration())
-            .build()
-            .map_err(|_| EmbeddingConfigurationInvalid)?;
+        let http = http(config.timeout.as_duration()).ok_or(EmbeddingConfigurationInvalid)?;
         Ok(Self {
             config: config.clone(),
             http,

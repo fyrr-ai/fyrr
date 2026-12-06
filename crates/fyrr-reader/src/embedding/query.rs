@@ -67,10 +67,21 @@ impl QueryEmbeddings {
         Self::charging(config, memory, Arc::default())
     }
     /// A cache whose live calls are charged to `spent`, shared with other caches.
+    #[cfg(test)]
     pub(crate) fn charging(
         config: &EmbeddingConfig,
         memory: Arc<Semaphore>,
         spent: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<Arc<Self>> {
+        Self::charging_with(config, memory, spent, EmbeddingClient::http)
+    }
+    /// [`charging`](Self::charging) over the HTTP client `http` gives, which
+    /// other caches may share.
+    pub(crate) fn charging_with(
+        config: &EmbeddingConfig,
+        memory: Arc<Semaphore>,
+        spent: Arc<std::sync::atomic::AtomicU64>,
+        http: impl FnOnce(std::time::Duration) -> Option<reqwest::Client>,
     ) -> Result<Arc<Self>> {
         if config.reader_live && config.spend.is_none() {
             return Err(EmbeddingSpendLimitRequired);
@@ -78,7 +89,7 @@ impl QueryEmbeddings {
         Ok(Arc::new(Self {
             config: config.clone(),
             profile_fingerprint: identity(config).fingerprint,
-            client: EmbeddingClient::new(config, Some(memory.clone()))?.charging(spent),
+            client: EmbeddingClient::with_http(config, Some(memory.clone()), http)?.charging(spent),
             memory,
             capacity: Arc::new(Semaphore::new(
                 (CACHE_BYTES / crate::generation::PAGE_BYTES) as usize,
@@ -129,6 +140,16 @@ impl QueryEmbeddings {
     }
 
     pub(crate) fn prepare(&self, queries: &[&str]) -> Result<QueryWork> {
+        if !self.config.reader_live {
+            // Only a live call fills the cache: without one it holds nothing, and
+            // every query is answered without its vector, as `complete` does.
+            return Ok(QueryWork {
+                vectors: queries.iter().map(|_| Err(EmbeddingUnavailable)).collect(),
+                provider: ProviderStats::default(),
+                keys: Vec::new(),
+                _copies: None,
+            });
+        }
         // Four f32 copies cover a decoded vector, provider return, alias
         // expansion and the one recall sample. Stored entries have separate
         // owned claims.
@@ -141,16 +162,12 @@ impl QueryEmbeddings {
         // retrieval when the shared pool has nothing left.
         // Live calls add provider buffers and parked requests, so their copies
         // keep a separate claim even when the process cache supplies a vector.
-        let copies = if self.config.reader_live {
-            Some(
-                self.memory
-                    .clone()
-                    .try_acquire_many_owned(crate::generation::pages(bytes))
-                    .map_err(|_| Busy)?,
-            )
-        } else {
-            None
-        };
+        let copies = Some(
+            self.memory
+                .clone()
+                .try_acquire_many_owned(crate::generation::pages(bytes))
+                .map_err(|_| Busy)?,
+        );
         let mut work = QueryWork {
             vectors: Vec::with_capacity(queries.len()),
             provider: ProviderStats::default(),
@@ -218,11 +235,13 @@ impl QueryEmbeddings {
                     if usable {
                         self.remember(&key, &vector);
                     }
-                    for index in indices {
-                        work.vectors[index] = if usable {
-                            Ok(vector.clone())
-                        } else {
-                            Err(EmbeddingUnavailable)
+                    // Queries asked twice get copies; the last one takes the vector.
+                    let mut vector = usable.then_some(vector);
+                    for (n, &index) in indices.iter().enumerate() {
+                        work.vectors[index] = match &mut vector {
+                            Some(kept) if n + 1 < indices.len() => Ok(kept.clone()),
+                            Some(_) => Ok(vector.take().expect("kept for the last query")),
+                            None => Err(EmbeddingUnavailable),
                         };
                     }
                 }
