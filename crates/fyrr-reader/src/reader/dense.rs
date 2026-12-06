@@ -96,6 +96,52 @@ pub(super) fn flat(ranked: &[(u64, f32)], k: usize) -> bool {
     ranked.len() > pool && (ranked[k - 1].1 - ranked[0].1) * 2.0 >= ranked[pool - 1].1 - ranked[0].1
 }
 
+/// The rows to rescore of `rows`, one distance per row id: the first `deepest`
+/// in `(distance, id)` order when they are [`flat`], else the first
+/// `shortlist`, and how many that is. Only the rows that either pool or
+/// [`flat`] can reach are put in order (#919).
+pub(super) fn shortlisted(
+    mut rows: Vec<(u64, f32)>,
+    k: usize,
+    shortlist: usize,
+    deepest: usize,
+) -> (Vec<(u64, f32)>, usize) {
+    let order = |a: &(u64, f32), b: &(u64, f32)| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0));
+    // [`flat`] reads the first `k * RESCORE_INITIAL` rows and whether there are more.
+    let reached = shortlist.max(deepest).max(k * RESCORE_INITIAL + 1);
+    if reached < rows.len() {
+        rows.select_nth_unstable_by(reached, order);
+        rows.truncate(reached);
+    }
+    // The ids are distinct, so the order is total and the sort stable.
+    rows.sort_unstable_by(order);
+    let pool = if flat(&rows, k) { deepest } else { shortlist };
+    rows.truncate(pool);
+    (rows, pool)
+}
+
+/// The rows of the unindexed tail that `selected` admits, as many as a count
+/// of the rows `row_addrs` lists would find: none when the tail holds a whole
+/// fragment, which `row_addrs` does not list. Counted from the bitmaps, not
+/// row by row (#919).
+pub(super) fn selected_unindexed(unindexed: &RowAddrTreeMap, selected: &RowAddrMask) -> u64 {
+    if unindexed.row_addrs().is_none() {
+        return 0;
+    }
+    let count = |rows: RowAddrTreeMap| RowAddrMask::from_allowed(rows).max_len();
+    let counted = match selected {
+        RowAddrMask::AllowList(allowed) => count(unindexed.clone() & allowed),
+        RowAddrMask::BlockList(blocked) => count(unindexed.clone())
+            .zip(count(unindexed.clone() & blocked))
+            .map(|(all, blocked)| all - blocked),
+    };
+    counted.unwrap_or_else(|| {
+        (unindexed.row_addrs().into_iter().flatten())
+            .filter(|addr| selected.selected(u64::from(*addr)))
+            .count() as u64
+    })
+}
+
 enum DenseRefinement {
     Expand(usize),
     Rows(Vec<Candidate>),
@@ -439,14 +485,8 @@ impl PreparedReader {
                 return Err(StorageUnavailable);
             }
             self.stage(telemetry, "dense_refinement", refine_start, refine_counters);
-            telemetry.unindexed_rows_scanned += self
-                .admission
-                .unindexed
-                .row_addrs()
-                .into_iter()
-                .flatten()
-                .filter(|addr| self.selected_rows().selected(u64::from(*addr)))
-                .count() as u64;
+            telemetry.unindexed_rows_scanned +=
+                selected_unindexed(&self.admission.unindexed, self.selected_rows());
             return Ok((rows, by_index));
         }
     }
@@ -679,7 +719,7 @@ impl PreparedReader {
             indexes.as_ref(),
             Some(Box::new(RowAdmission(self.selected_rows().clone()))),
         ));
-        let mut candidates = BTreeMap::<u64, f32>::new();
+        let mut candidates = std::collections::HashMap::<u64, f32>::new();
         let metric = self.config.namespace.settings.dense_metric;
         let maps = self
             .admission
@@ -804,10 +844,7 @@ impl PreparedReader {
                     .or_insert(distance.value(row));
             }
         }
-        let mut ranked: Vec<_> = candidates.into_iter().collect();
-        ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        let pool = if flat(&ranked, k) { deepest } else { shortlist };
-        ranked.truncate(pool);
+        let (ranked, pool) = shortlisted(candidates.into_iter().collect(), k, shortlist, deepest);
         let found = !ranked.is_empty();
         let mut result: BTreeSet<_> = ranked.into_iter().map(|(id, _)| id).collect();
         result.extend(
