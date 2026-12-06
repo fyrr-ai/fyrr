@@ -1,11 +1,12 @@
 # Write API rows read with their vector apart (#911): the numbers of a row's
 # `vector` go straight to float32, without a tree of values, and a declared
 # attribute's value no longer copies its name. Upserts whose vector stands
-# first, last or between attributes, a vector of integers, of negative zero and
-# of numbers float32 rounds; vectors refused for a string, a list inside, the
-# wrong count or an object; a row without a vector, which is embedded; patches of declared
-# attributes of every type, one with text and vector, and one refused for an
-# undeclared attribute. Answers, stored envelopes, rows and requests must be main's.
+# first, last or between attributes; a vector of integers, and one of negative
+# zero and numbers float32 rounds; vectors refused for a string, a list inside,
+# the wrong count or an object; a row without a vector, which is embedded;
+# patches of declared attributes of every type, one with text and vector; a
+# patch of an attribute not declared before. Answers, stored envelopes, rows
+# and requests must be main's.
 
 [fixture]
 sources = false
