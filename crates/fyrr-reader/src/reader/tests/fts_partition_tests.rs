@@ -810,4 +810,25 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
     }
     // The version's count served every later query.
     assert_eq!(CONTENT_COUNTS.with(std::cell::Cell::get), 1);
+    // A refresh to a newer version drops the cache's cell of this one, while
+    // queries pinned to this publication still run: they count no more.
+    reader
+        .admission_cache
+        .lock()
+        .unwrap()
+        .retain_content(reader.manifest.lance_version + 1);
+    let mut worker = reader.worker().await.unwrap();
+    worker
+        .bind_subject(&subject("FYRR_TEST_FUZZY_FULL"), true)
+        .await
+        .unwrap();
+    FUZZY_HOLDS.with(|count| count.set(0));
+    worker.search(&args).await.unwrap();
+    assert!(worker.every_content_row().await);
+    assert_eq!(FUZZY_HOLDS.with(std::cell::Cell::get), 0);
+    assert_eq!(
+        CONTENT_COUNTS.with(std::cell::Cell::get),
+        1,
+        "counted again after the cache dropped the version"
+    );
 }
