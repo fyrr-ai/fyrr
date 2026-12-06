@@ -246,18 +246,18 @@ class Fake:
     step runs: `{ op = "issue", args = { identity = 101 } }` posts the arguments
     to `/fake/issue`, which calls that method of the world."""
 
-    def __init__(self, checkout, spec):
+    def __init__(self, checkout, table):
         self.child = subprocess.Popen(
             [
                 str(checkout / "connectors/.venv/bin/python"),
-                str(checkout / "connectors/tests" / spec["script"]),
+                str(checkout / "connectors/tests" / table["script"]),
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
         )
         self.endpoint = json.loads(self.child.stdout.readline())["endpoint"]
-        self.source = spec.get("source", "").replace("{endpoint}", self.endpoint)
+        self.source = table.get("source", "").replace("{endpoint}", self.endpoint)
 
     def call(self, operation, arguments):
         request = urllib.request.Request(
