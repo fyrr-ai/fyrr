@@ -10,6 +10,10 @@ storage = ["local"]
 match = '^maintain with a revoke in the merge phase \| (request (GET|HEAD) ok dataset\.lance/_versions/63\.manifest: (15 -> 9|14 -> 8)|request HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 68 -> 62|requests by kind GET dataset\.lance: 374 -> 368|requests by kind HEAD dataset\.lance: 196 -> 184)$'
 why = "the indexes passed over before the revoke publishes are counted at the version listed (63) without opening it; after it, every one is opened at the new version as on main"
 
+[[expect]]
+match = '^(settle( \(2\))?|maintain with a revoke in the merge phase|maintain after) \| (request GET ok head\.json|requests by kind GET head\.json): (3 -> 4|5 -> 6)$'
+why = "#884: the history cleanup reads the head in storage before it deletes from a prefix (publications, policy, identity)"
+
 [fixture]
 documents = 8
 

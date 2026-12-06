@@ -134,6 +134,15 @@ versions named, and the member, container grant and directory objects that no
 head of the last hour names.
 Whether a version that leaves the window while a run is under way is deleted by
 that run or the next one depends on when the run reads its history.
+Before it deletes from what a listing of publication manifests, policy or
+identity objects has answered, a run reads the head in storage: if another
+process holds the lease, it deletes none of them, and it never deletes the
+manifest that head names. A process that takes the lease after that read does
+not stop the deletion of what the run listed before it, as before; the manifest
+it publishes is not in that listing. Hosts that share a namespace so
+need no common clock to keep the served manifest; one whose clock runs behind
+can still delete other old files until its next lease renewal fails, a third of
+the lease time later.
 `fyrr writer serve` runs it when
 the served version has a vector index with more than 64 segments and two neighbors that fit one merge step (see `writer.maintenance.step_max_duration`), or, at most once
 an hour, has fragments with deletions or has gone

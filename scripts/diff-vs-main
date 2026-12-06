@@ -43,6 +43,7 @@ import hashlib
 import hmac
 import http.client
 import http.server
+import inspect
 import json
 import math
 import os
@@ -1083,9 +1084,20 @@ fixture = "{self.root / "input.json"}"
         outer step's own environment and name intact."""
         outer = (self.step_env, self.step_name)
         try:
-            return self.one_step(step, prefix)
+            result = self.one_step(step, prefix)
         finally:
             self.step_env, self.step_name = outer
+        self.check_exit(step, result)
+        return result
+
+    def check_exit(self, step, result):
+        """`want = 0`, or `want = { base = 1, head = 0 }`: the exit code a step, one
+        that an event runs included, must end with, on both sides or on each."""
+        want = step.get("want")
+        if isinstance(want, dict):
+            want = want.get(getattr(self, "side_name", None))
+        if want is not None and result.get("exit") != want:
+            self.unexpected.append(f"{result['step']} exited {result.get('exit')}, not {want}")
 
     def one_step(self, step, prefix):
         name = prefix + step.get("name", " ".join(step.get("run", ["storage"])))
@@ -1832,6 +1844,7 @@ def run_scenario(scenario, sides, side_name, storage, keep):
     directory.mkdir(parents=True, mode=0o700)
     directory = directory.resolve()
     run = Run(scenario, side, sides, storage, directory)
+    run.side_name = side_name
     try:
         for step in setup_steps(scenario.get("fixture", {})) + scenario.get("step", []):
             result = run.run_step(step)
@@ -1942,6 +1955,7 @@ STEP = {
             *("snapshot_parts", "requests", "ignore_messages", "ignore_requests", "timeout"),
             *("env", "embeddings", "wait_held", "sleep", "background", "port", "stop"),
             "collect",
+            "want",
         ]
     ),
     "storage": [CHANGE],
@@ -2046,6 +2060,14 @@ def self_test():
                 failures.append(f"a typo at {where or 'the top'} loads")
             if "tyop_key" not in keys and found:
                 failures.append(f"the keys of {where or 'the top'} fail: {found}")
+    # `want` is judged in `run_step`, which also runs the steps of an event (`do = "run"`).
+    probe = type("Probe", (), {"side_name": "head", "unexpected": []})()
+    Run.check_exit(probe, {"want": {"base": 1, "head": 0}}, {"step": "a > nested", "exit": 2})
+    Run.check_exit(probe, {"want": 2}, {"step": "b", "exit": 2})
+    if probe.unexpected != ["a > nested exited 2, not 0"]:
+        failures.append(f"`want` judged {probe.unexpected}")
+    if "self.check_exit(step, result)" not in inspect.getsource(Run.run_step):
+        failures.append("run_step does not judge `want`")
     for failure in failures:
         print(f"self-test: {failure}")
     print(f"self-test: {'FAILED' if failures else 'passed'}")

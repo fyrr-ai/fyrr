@@ -4,6 +4,10 @@
 # manifest that the next walk reads. Here the walks take what the run read before.
 # What is kept, deleted and served stays main's.
 
+[[expect]]
+match = '^writer maintain( \(2\))? \| (request GET ok head\.json|requests by kind GET head\.json): 3 -> 4$'
+why = "#884: the history cleanup reads the head in storage before it deletes from a prefix (publications, policy, identity)"
+
 [fixture]
 documents = 8
 publish = true

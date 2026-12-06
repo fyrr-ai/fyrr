@@ -8,6 +8,10 @@
 match = '^(writer maintain( \(2\))?) \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): \d+ -> \d+$'
 why = "no step reads back the manifest the step before it wrote"
 
+[[expect]]
+match = '^writer maintain( \(2\))? \| (request GET ok head\.json|requests by kind GET head\.json): 3 -> 4$'
+why = "#884: the history cleanup reads the head in storage before it deletes from a prefix (publications, policy, identity)"
+
 [fixture]
 documents = 8
 publish = true

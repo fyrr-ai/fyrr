@@ -8,6 +8,10 @@
 match = '^writer maintain \(3\) \| (request (GET|HEAD) ok dataset\.lance/_versions/61\.manifest: 26 -> 8|request HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 25 -> 7|requests by kind GET dataset\.lance: 141 -> 123|requests by kind HEAD dataset\.lance: 53 -> 17)$'
 why = "a settled namespace: the merge phase does not open the dataset again for each of its 18 one-segment indexes"
 
+[[expect]]
+match = '^writer maintain( \([23]\))? \| (request GET ok head\.json|requests by kind GET head\.json): 3 -> 4$'
+why = "#884: the history cleanup reads the head in storage before it deletes from a prefix (publications, policy, identity)"
+
 [fixture]
 documents = 8
 publish = true
