@@ -163,12 +163,12 @@ def retry(policy: RetryPolicy, transport_error, budget_error=None):
     return decorate
 
 
-def response(opened, method, url, token=None, **kwargs):
+def response(opened, method, url, token=None, *, timeout=(10, 30), **kwargs):
     return opened.request(
         method,
         url,
         headers={"Authorization": f"Bearer {token}"} if token is not None else {},
-        timeout=(10, 30),
+        timeout=timeout,
         stream=True,
         allow_redirects=False,
         **kwargs,

@@ -9,6 +9,7 @@ from slack_kit import Index
 
 from fyrr_connectors import testkit
 from fyrr_connectors.arrow import rows_to_json
+from fyrr_connectors.connector import Limits
 from fyrr_connectors.provider import provider_info
 from fyrr_connectors.slack import Slack
 from fyrr_connectors.slack.client import ApiError
@@ -355,3 +356,245 @@ def test_a_published_window_id_with_a_leading_zero_does_not_stop_the_listing(sla
     slack_index.revisions[alias] = slack_index.revisions.pop(key)
     slack.remove("C001", oldest["ts"])
     assert slack_index.listing()
+
+
+def test_a_window_across_the_recent_history_edge_is_rebuilt_from_its_anchor(slack, slack_index):
+    """Window A spans the hour before the last run's frontier, window B is
+    newer. Older windows come first in the rotation, so the next run reads
+    A only from the recent history: from A's anchor, A keeps every message."""
+    for n in range(6):
+        slack.post(text=f"Old {n}.", seconds=2400)
+    early = [slack.post(text="Early 0.", seconds=2400)["ts"]]
+    early += [slack.post(text=f"Early {n}.", seconds=180)["ts"] for n in range(1, 20)]
+    slack.post(text="Late 0.", seconds=1200)
+    for n in range(1, 5):
+        slack.post(text=f"Late {n}.", seconds=60)
+    slack_index.sync()
+    windows = sorted(key for key in slack_index.revisions if ":window:" in key)
+    assert len(windows) == 8
+    before = bodies({windows[6]: slack_index.published[windows[6]]})
+    assert all(f"Early {n}." in before for n in range(20))
+    slack.edit("C001", early[-1], "Early 19, edited.")
+    slack_index.sync()
+    after = bodies({windows[6]: slack_index.published[windows[6]]})
+    assert all(f"Early {n}." in after for n in range(19)), after
+    assert "Early 19, edited." in after
+
+
+def crossing_edge(slack, early_gap=180, count=20):
+    """Six old windows, window A across the coming edge, a newer window B:
+    the stamps of the old windows' messages, of A's and of B's."""
+    old = [slack.post(text=f"Old {n}.", seconds=2400)["ts"] for n in range(6)]
+    early = [slack.post(text="Early 0.", seconds=2400)["ts"]]
+    early += [slack.post(text=f"Early {n}.", seconds=early_gap)["ts"] for n in range(1, count)]
+    late = [slack.post(text="Late 0.", seconds=1200)["ts"]]
+    late += [slack.post(text=f"Late {n}.", seconds=60)["ts"] for n in range(1, 5)]
+    return old, early, late
+
+
+def test_a_failed_read_before_the_edge_delays_nothing_else(slack, slack_index, monkeypatch):
+    """The read of A before the edge is refused with a wait over the budget:
+    the run still deletes the old window it read in full and publishes B's
+    edit, and A keeps what the run read."""
+    old, early, late = crossing_edge(slack)
+    slack_index.sync()
+    old_window = next(k for k in slack_index.revisions if k.endswith(old[0].replace(".", "")))
+    slack.remove("C001", old[0])
+    slack.edit("C001", late[-1], "Late 4, edited.")
+    original = slack.handle
+
+    def refused(method, params, token):
+        if method == "conversations.history" and params.get("oldest") == early[0]:
+            slack.fail(method, status=429, headers={"Retry-After": "301"})
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", refused)
+    slack_index.sync()
+    assert old_window not in slack_index.revisions
+    assert "Late 4, edited." in bodies(slack_index.published)
+
+
+def test_a_window_that_began_over_an_hour_before_the_edge_is_read_as_before(slack, slack_index):
+    """A spans more than an hour before the edge: the run reads nothing before
+    the edge."""
+    early = crossing_edge(slack, early_gap=290, count=30)[1]
+    slack_index.sync()
+    slack.edit("C001", early[-1], "Early 19, edited.")
+    slack.requests.clear()
+    slack_index.sync()
+    starts = {params.get("oldest") for method, params in slack.requests if "history" in method}
+    assert early[0] not in starts
+
+
+def test_a_channel_gone_at_its_check_completes_no_window(slack, slack_index, monkeypatch):
+    """The channel is gone when the run checks it after its reads: the run
+    emits nothing of it, A keeps its revision, and no completion follows."""
+    old, early, _late = crossing_edge(slack)
+    slack_index.sync()
+    window = next(k for k in slack_index.revisions if k.endswith(early[0].replace(".", "")))
+    before = slack_index.revisions[window]
+    slack.edit("C001", early[-1], "Early 19, edited.")
+    original = slack.handle
+    state = {"rotated": False}
+
+    def gone(method, params, token):
+        if method == "conversations.history" and params.get("oldest") == old[0]:
+            state["rotated"] = True
+        elif method == "conversations.info" and state["rotated"]:
+            slack.channels.pop("C001", None)
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", gone)
+    slack_index.sync()
+    assert slack_index.revisions[window] == before
+
+
+def test_a_failed_completion_keeps_main_order_in_one_row_batches(slack, slack_index, monkeypatch):
+    """One change a batch, and the read of A before the edge refused on its
+    fourth page: A, B's edit and the old window's delete come in main's order."""
+    old, early, late = crossing_edge(slack)
+    slack_index.sync()
+    cursor = slack_index.cursor
+    slack_index.limits = Limits(max_rows=1, max_bytes=1 << 20, document_max_bytes=1 << 16)
+    slack.remove("C001", old[0])
+    slack.edit("C001", early[-1], "Early 19, edited.")
+    slack.edit("C001", late[-1], "Late 4, edited.")
+    original = slack.handle
+
+    def refused(method, params, token):
+        if (
+            method == "conversations.history"
+            and params.get("oldest") == early[0]
+            and params.get("cursor") == "6"
+        ):
+            slack.fail(method, status=429, headers={"Retry-After": "301"})
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", refused)
+    order = [
+        [(change["op"], change["root_id"].rsplit(":", 1)[1]) for change in rows_to_json(b.changes)]
+        for b in slack_index.run(cursor=cursor)
+    ]
+    assert [c for batch in order for c in batch] == [
+        ("upsert", early[0].replace(".", "")),
+        ("upsert", late[0].replace(".", "")),
+        ("delete", old[0].replace(".", "")),
+    ]
+
+
+def test_a_name_unreadable_for_the_completion_adds_nothing(slack, slack_index, monkeypatch):
+    """A's first message is by an author nobody wrote after the edge, and
+    reading their name fails in the next run: the run still deletes the old
+    window and publishes B's edit."""
+    slack.user("U009", profile={"display_name": "Early author"})
+    old = [slack.post(text=f"Old {n}.", seconds=2400)["ts"] for n in range(6)]
+    slack.post(text="Early 0.", seconds=2400, user="U009")
+    for n in range(1, 20):
+        slack.post(text=f"Early {n}.", seconds=180)
+    slack.post(text="Late 0.", seconds=1200)
+    late = slack.post(text="Late 1.", seconds=60)["ts"]
+    slack_index.sync()
+    slack.remove("C001", old[0])
+    slack.edit("C001", late, "Late 1, edited.")
+    original = slack.handle
+
+    def refused(method, params, token):
+        if method == "users.info" and params.get("user") == "U009":
+            slack.fail(method, code="fatal_error")
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", refused)
+    slack_index.sync()
+    assert not any(key.endswith(old[0].replace(".", "")) for key in slack_index.revisions)
+    assert "Late 1, edited." in bodies(slack_index.published)
+
+
+def test_a_rate_limited_completion_waits_for_nothing(slack, slack_index, monkeypatch):
+    """The read of A before the edge answers 429 with a two-minute wait: the
+    run waits for nothing and ends with B's edit and the old window's delete."""
+    old, early, late = crossing_edge(slack)
+    slack_index.sync()
+    slack.remove("C001", old[0])
+    slack.edit("C001", late[-1], "Late 4, edited.")
+    original = slack.handle
+
+    def limited(method, params, token):
+        if method == "conversations.history" and params.get("oldest") == early[0]:
+            slack.fail(method, status=429, headers={"Retry-After": "120"})
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", limited)
+    slack_index.sync()
+    assert slack.sleeps == []
+    assert not any(key.endswith(old[0].replace(".", "")) for key in slack_index.revisions)
+    assert "Late 4, edited." in bodies(slack_index.published)
+
+
+def test_a_quiet_run_emits_nothing_for_a_completed_window(slack, slack_index):
+    """A is completed once; a later run that finds it unchanged takes back the
+    run's own change of it and emits nothing for it."""
+    early = crossing_edge(slack)[1]
+    slack_index.sync()
+    slack.edit("C001", early[-1], "Early 19, edited.")
+    assert any(key.endswith(early[0].replace(".", "")) for key in slack_index.sync())
+    assert not any(key.endswith(early[0].replace(".", "")) for key in slack_index.sync())
+
+
+def test_a_completion_that_cannot_connect_waits_for_nothing(slack, slack_index, monkeypatch):
+    """The read of A before the edge cannot connect: no retry, no wait, and the
+    run ends with B's edit and the old window's delete."""
+    import requests
+
+    old, early, late = crossing_edge(slack)
+    slack_index.sync()
+    slack.remove("C001", old[0])
+    slack.edit("C001", late[-1], "Late 4, edited.")
+    original = slack.handle
+    refused = []
+
+    def unreachable(method, params, token):
+        if method == "conversations.history" and params.get("oldest") == early[0]:
+            refused.append(params)
+            raise requests.ConnectionError("synthetic connection failure")
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", unreachable)
+    slack_index.sync()
+    assert len(refused) == 1 and slack.sleeps == []
+    assert not any(key.endswith(old[0].replace(".", "")) for key in slack_index.revisions)
+    assert "Late 4, edited." in bodies(slack_index.published)
+
+
+def test_after_a_failed_completion_no_other_is_tried(slack, slack_index, monkeypatch):
+    """Two channels, each with a window across the edge: the first completion
+    cannot connect, and the second is not tried in that run."""
+    import requests
+
+    slack.channel("C002", "second")
+
+    def both(text, seconds):
+        ts = slack.post("C001", text, seconds=seconds)["ts"]
+        slack.post("C002", text, ts=ts)
+        return ts
+
+    for n in range(6):
+        both(f"Old {n}.", 2400)
+    first = both("Early 0.", 2400)
+    for n in range(1, 20):
+        both(f"Early {n}.", 180)
+    both("Late 0.", 1200)
+    for n in range(1, 5):
+        both(f"Late {n}.", 60)
+    slack_index.sync()
+    original = slack.handle
+    tried = []
+
+    def unreachable(method, params, token):
+        if method == "conversations.history" and params.get("oldest") == first:
+            tried.append(params["channel"])
+            raise requests.ConnectionError("synthetic connection failure")
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", unreachable)
+    slack_index.sync()
+    assert len(tried) == 1 and slack.sleeps == []
