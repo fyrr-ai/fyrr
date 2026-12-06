@@ -333,6 +333,53 @@ async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
     fixture.close().await;
 }
 
+/// A query whose pool has no room for the lexical answer it would fall back to
+/// is not refused (`busy`): it keeps its native slot through the provider wait,
+/// so it needs no such answer, and is answered once the provider is. The pool
+/// is back where it was when it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication, native scheduler and a gated provider"]
+async fn a_query_without_room_for_its_fallback_keeps_its_slot_on_storage() {
+    let mut fixture = ParkedEmbedding::open("10s").await;
+    // 40 MiB free: room for the provider's model check (32 MiB) and call, not
+    // for the fallback of 50 documents (50 MiB and its candidates).
+    let free = u32::try_from((40 << 20) / crate::generation::PAGE_BYTES).unwrap();
+    let available = u32::try_from(fixture.memory.available_permits()).unwrap();
+    let held = fixture
+        .memory
+        .clone()
+        .try_acquire_many_owned(available - free)
+        .unwrap();
+    let args = json!({"query": ParkedEmbedding::query(1), "limit": 50, "output": "metadata"});
+    let reply = enqueue(
+        &fixture.service,
+        ToolCall::parse("search", args).unwrap(),
+        false,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(8), fixture.provider.entered.notified())
+        .await
+        .expect("the query waits for the provider rather than being refused");
+    assert_eq!(
+        fixture.service.native_slots.available_permits(),
+        0,
+        "the query keeps its slot while it waits"
+    );
+    fixture.provider.release.add_permits(1);
+    let reply = tokio::time::timeout(Duration::from_secs(8), reply)
+        .await
+        .unwrap()
+        .unwrap();
+    let answer = reply.structured_content.unwrap();
+    assert_ne!(reply.is_error, Some(true), "{answer}");
+    assert_eq!(answer["metadata"]["degraded"], json!([]), "{answer}");
+    assert!(!answer["hits"].as_array().unwrap().is_empty(), "{answer}");
+    drop(held);
+    fixture.embedded += 1;
+    fixture.settled(0, 1, 2).await;
+    fixture.close().await;
+}
+
 /// A request of sub-queries that waits for the provider gives its native slot
 /// up meanwhile, as a single query does, and takes one back before it reads:
 /// a fetch is answered while the provider stays blocked, and with the slot

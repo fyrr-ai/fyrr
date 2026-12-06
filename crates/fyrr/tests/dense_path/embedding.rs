@@ -464,6 +464,14 @@ fn tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
 
 #[test]
 #[ignore = "real publication, native scheduler and a gated provider"]
+fn tools_a_query_without_room_for_its_fallback_keeps_its_slot_on_storage() {
+    parked_reader_test(
+        "serve::tests::embedding::a_query_without_room_for_its_fallback_keeps_its_slot_on_storage",
+    );
+}
+
+#[test]
+#[ignore = "real publication, native scheduler and a gated provider"]
 fn tools_parked_sub_queries_leave_the_native_slot_on_storage() {
     parked_reader_test(
         "serve::tests::embedding::parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage",
