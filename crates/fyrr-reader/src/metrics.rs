@@ -286,7 +286,8 @@ mod tests {
 
     /// A local measurement for #925, not a check: the time of one update with
     /// 64 threads updating at once, as the requests of a busy reader do. Run
-    /// by `scripts/ci --row=units --case=<this case>`; it prints to stderr.
+    /// by `scripts/ci --row=units --case=<this case>`; it appends to
+    /// `target/metrics-bench.txt`.
     #[test]
     #[ignore = "a measurement"]
     #[allow(clippy::print_stderr)]
@@ -317,11 +318,20 @@ mod tests {
             });
             let total = started.elapsed();
             let updates = u32::try_from(THREADS).unwrap() * UPDATES;
-            eprintln!(
-                "{name}: {THREADS} threads, {:?} per update across them, {:?} of thread time each",
+            let line = format!(
+                "{name}: {THREADS} threads, {:?} per update across them, {:?} of thread time each\n",
                 total / updates,
                 total * u32::try_from(THREADS).unwrap() / updates
             );
+            eprint!("{line}");
+            // The CI runner keeps no output of a passing case.
+            let out = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/metrics-bench.txt");
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(out)
+                .unwrap();
+            std::io::Write::write_all(&mut file, line.as_bytes()).unwrap();
         }
     }
 
