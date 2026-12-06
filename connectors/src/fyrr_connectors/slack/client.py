@@ -22,6 +22,9 @@ class Client:
         self.token = token
         self.session = session()
         self.now = int(datetime.now(UTC).timestamp()) * 1_000_000
+        #: False: an answer to retry (a rate limit, a server error) fails the
+        #: call at once instead of waiting for it.
+        self.patient = True
 
     def get(self, method, **params):
         if method not in {
@@ -50,6 +53,8 @@ class Client:
         ) as response:
             body = _http.json_response(response, _retry, ApiError, _http.MAX_RESPONSE)
             if isinstance(body, _http.Retry):
+                if not self.patient:
+                    raise ApiError("retry_refused")
                 return body
             try:
                 if response.headers.get("Date"):

@@ -480,3 +480,61 @@ def test_a_failed_completion_keeps_main_order_in_one_row_batches(slack, slack_in
         ("upsert", late[0].replace(".", "")),
         ("delete", old[0].replace(".", "")),
     ]
+
+
+def test_a_name_unreadable_for_the_completion_adds_nothing(slack, slack_index, monkeypatch):
+    """A's first message is by an author nobody wrote after the edge, and
+    reading their name fails in the next run: the run still deletes the old
+    window and publishes B's edit."""
+    slack.user("U009", profile={"display_name": "Early author"})
+    old = [slack.post(text=f"Old {n}.", seconds=2400)["ts"] for n in range(6)]
+    slack.post(text="Early 0.", seconds=2400, user="U009")
+    for n in range(1, 20):
+        slack.post(text=f"Early {n}.", seconds=180)
+    slack.post(text="Late 0.", seconds=1200)
+    late = slack.post(text="Late 1.", seconds=60)["ts"]
+    slack_index.sync()
+    slack.remove("C001", old[0])
+    slack.edit("C001", late, "Late 1, edited.")
+    original = slack.handle
+
+    def refused(method, params, token):
+        if method == "users.info" and params.get("user") == "U009":
+            slack.fail(method, code="fatal_error")
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", refused)
+    slack_index.sync()
+    assert not any(key.endswith(old[0].replace(".", "")) for key in slack_index.revisions)
+    assert "Late 1, edited." in bodies(slack_index.published)
+
+
+def test_a_rate_limited_completion_waits_for_nothing(slack, slack_index, monkeypatch):
+    """The read of A before the edge answers 429 with a two-minute wait: the
+    run waits for nothing and ends with B's edit and the old window's delete."""
+    old, early, late = crossing_edge(slack)
+    slack_index.sync()
+    slack.remove("C001", old[0])
+    slack.edit("C001", late[-1], "Late 4, edited.")
+    original = slack.handle
+
+    def limited(method, params, token):
+        if method == "conversations.history" and params.get("oldest") == early[0]:
+            slack.fail(method, status=429, headers={"Retry-After": "120"})
+        return original(method, params, token)
+
+    monkeypatch.setattr(slack, "handle", limited)
+    slack_index.sync()
+    assert slack.sleeps == []
+    assert not any(key.endswith(old[0].replace(".", "")) for key in slack_index.revisions)
+    assert "Late 4, edited." in bodies(slack_index.published)
+
+
+def test_a_quiet_run_emits_nothing_for_a_completed_window(slack, slack_index):
+    """A is completed once; a later run that finds it unchanged takes back the
+    run's own change of it and emits nothing for it."""
+    early = crossing_edge(slack)[1]
+    slack_index.sync()
+    slack.edit("C001", early[-1], "Early 19, edited.")
+    assert any(key.endswith(early[0].replace(".", "")) for key in slack_index.sync())
+    assert not any(key.endswith(early[0].replace(".", "")) for key in slack_index.sync())

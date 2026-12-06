@@ -309,22 +309,27 @@ class Slack(Connector[Settings, Scope]):
         of `window` alone."""
         if oldest - window.start > EXTENSION:
             return None
+        # Its reads never wait: a rate limit or a server error ends it at once.
+        self.client.patient = False
         try:
             earlier = self._messages(
                 history(self.client, channel, window.start, oldest - 1), known_threads
             )
             if Channel.read(self.client, channel.id) != channel:
                 return None
+            rebuilt = build(earlier + list(window.messages), anchors)
+            held = {item.ts for item in window.messages}
+            owners = [item for item in rebuilt if held & {m.ts for m in item.messages}]
+            if len(owners) != 1 or owners[0].start != window.start:
+                return None
+            if not held <= {m.ts for m in owners[0].messages}:
+                return None
+            # The names of authors who wrote before the edge only are read here.
+            return self._change(channel, "window", window.start, owners[0].messages)
         except (ApiError, ValueError):
             return None
-        rebuilt = build(earlier + list(window.messages), anchors)
-        held = {item.ts for item in window.messages}
-        owners = [item for item in rebuilt if held & {m.ts for m in item.messages}]
-        if len(owners) != 1 or owners[0].start != window.start:
-            return None
-        if not held <= {m.ts for m in owners[0].messages}:
-            return None
-        return self._change(channel, "window", window.start, owners[0].messages)
+        finally:
+            self.client.patient = True
 
     def content(self, cursor):
         self._open(cursor)
