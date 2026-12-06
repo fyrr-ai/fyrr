@@ -1774,6 +1774,21 @@ async fn tools_first_admission_past_the_deadline_answers_deadline_exceeded_on_st
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "local storage and an answer held past the deadline"]
+async fn tools_taken_request_is_answered_by_the_scheduler_after_its_deadline_on_storage() {
+    scheduler_test(
+        "http::scheduler_tests::a_taken_request_is_answered_by_the_scheduler_after_its_deadline_on_storage",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "local storage and an answer held past a queued request's deadline"]
+async fn tools_queued_request_is_answered_at_its_deadline_on_storage() {
+    scheduler_test("serve::tests::a_queued_request_is_answered_at_its_deadline_on_storage").await;
+}
+
 /// Runs the reader's scheduler test `name` on a published fixture, as an OIDC subject.
 async fn scheduler_test(name: &str) {
     let (_, issuer_root) = setup();

@@ -231,3 +231,81 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
         .unwrap();
     assert!(next.is_ok(), "{next:?}");
 }
+
+/// A request the scheduler has taken is answered by the scheduler, also once
+/// its deadline passes: its caller answers it only while it still waits in
+/// the channel (#399 N115). Here the answer, computed in time, is held after
+/// the deadline; the caller waits for it instead of answering
+/// `DeadlineExceeded` itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication and an answer held past the deadline"]
+async fn a_taken_request_is_answered_by_the_scheduler_after_its_deadline_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
+    let mut config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    config.reader.concurrency = 1;
+    config.embedding.reader_live = false;
+    let reader = crate::search::PreparedReader::open(&config).await.unwrap();
+    let hooks = reader.test_hooks.clone();
+    let subject = crate::auth::AuthenticatedSubject {
+        read_storage: false,
+        key: std::env::var("FYRR_TEST_SCHEDULER_SUBJECT").unwrap(),
+        identity: Some(reader.head.identity.clone()),
+        api_key: None,
+        expires: fyrr_core::clock::now().timestamp() + 600,
+    };
+    let service = crate::serve::start(reader).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while service.publication().await["warm_ready"] != true {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reader warms its namespace");
+    // Every answer is held once it is computed, until released.
+    hooks
+        .completion
+        .enabled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let deadline = Duration::from_millis(2_000);
+    let arrived = tokio::time::Instant::now();
+    let mut reply = tokio::spawn({
+        let (service, subject) = (service.clone(), subject.clone());
+        let call = crate::serve::ToolCall::Search(Box::new(
+            serde_json::from_value(json!({
+                "query":"exactneedle", "limit":1, "output":"metadata",
+                "deadline_ms": deadline.as_millis()
+            }))
+            .unwrap(),
+        ));
+        async move {
+            service
+                .call_json(call, Some(subject), arrived, Arc::default(), false)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            () = hooks.completion.entered.notified() => {},
+            response = &mut reply => panic!("request ended before its answer was held: {response:?}"),
+        }
+    })
+    .await
+    .expect("the request is answered in time and held");
+    tokio::time::sleep_until(arrived + deadline + Duration::from_millis(500)).await;
+    assert!(
+        !reply.is_finished(),
+        "the caller answered a request the scheduler had taken"
+    );
+    hooks
+        .completion
+        .enabled
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    hooks.completion.release.add_permits(1);
+    let answer = tokio::time::timeout(Duration::from_secs(10), reply)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(answer.is_ok(), "{answer:?}");
+}
