@@ -5,6 +5,10 @@
 # about 5 s later; C's own deadline passed long before. Which requests run, in which order, and every answer must stay
 # main's; only C may be answered sooner, with the error main gives it later.
 
+[[expect]]
+match = '^C waits behind A \| (answer: "timed out" -> -|answer\.error: - -> "deadline_exceeded"|status: null -> 408)$'
+why = "C is answered when its deadline passes, with the error main gives it once A leaves, about 5 s later (here past the 3 s the client waits)"
+
 [fixture]
 documents = 8
 reader = "concurrency = 1\n"
