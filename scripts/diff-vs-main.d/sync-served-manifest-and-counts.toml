@@ -1,0 +1,66 @@
+# A content sync of a source with a row limit (#913): each batch counts the rows
+# of its roots from the scan of their published revisions (W6-11), and a kind
+# that is not due creates no scratch index (W6-12), which storage does not show.
+# What is published, and when, and every storage request must be main's.
+#
+# The second read changes one document, keeps one, adds one and deletes one, in
+# two batches; a commit lands between its batches, so the head moves while the
+# kind reads its pinned version.
+
+[fixture]
+documents = 2
+incremental = "row_error = 1000\n"
+
+[[step]]
+name = "first read"
+input = { epoch = 1, content = [
+  [
+    { id = "long", revision = "r1", texts = ["fixture document 0 has a first section", "fixture document 0 has a second section", "fixture document 0 has a third section"] },
+    { id = "kept", revision = "r1", texts = ["fixture document 1 stays as it is"] },
+  ],
+  [
+    { id = "gone", revision = "r1", texts = ["fixture document 2 goes later"] },
+  ],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the first read"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "second read, with a commit between its batches"
+input = { epoch = 2, content = [
+  [
+    { id = "long", revision = "r2", texts = ["fixture document 0 changed its first section", "fixture document 0 has a second section"] },
+    { id = "kept", revision = "r1", texts = ["fixture document 1 stays as it is"] },
+  ],
+  [
+    { id = "new", revision = "r1", texts = ["fixture document 3 is new"] },
+    { id = "gone", revision = "r2", delete = true },
+  ],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+events = [
+  { phase = "after", method = "PUT", path = "/envelopes/", nth = 1, do = "run", steps = [
+    { name = "commit the first batch", host = "commit", run = ["writer", "commit"] },
+  ] },
+]
+
+[[step]]
+name = "commit the second read"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "a read that is not due"
+run = ["writer", "sync", "incremental", "--kind", "content", "--due"]
+snapshot = false
+
+[[step]]
+name = "commit after it"
+host = "commit"
+run = ["writer", "commit"]

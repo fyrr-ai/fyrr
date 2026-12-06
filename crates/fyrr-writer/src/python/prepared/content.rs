@@ -73,8 +73,11 @@ impl Preparation<'_> {
             .iter()
             .map(|c| c.root_id.clone())
             .collect::<Vec<_>>();
-        let (published, known) =
-            rt.block_on(revision_views(dataset.as_deref(), revisions, &roots))?;
+        let (published, known, counts) = rt.block_on(revision_views_and_counts(
+            dataset.as_deref(),
+            revisions,
+            &roots,
+        ))?;
         for change in &mut changes {
             if change.op == fyrr_core::connector::ChangeOp::Upsert
                 && source.retention_days.is_some_and(|days| {
@@ -130,7 +133,9 @@ impl Preparation<'_> {
                 .filter(|root| !budget.known_counts.contains_key(*root))
                 .cloned()
                 .collect();
-            let counts = rt.block_on(source_counts(dataset.as_deref(), &source.id, &unknown))?;
+            // The rows of the scan above, in the same pinned version: what
+            // `source_counts` would count.
+            let counts = counts.ok_or(WriterError::PublicationInvalid)?;
             for root in unknown {
                 budget
                     .known_counts

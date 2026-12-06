@@ -14,7 +14,8 @@ use fyrr_core::envelope::{
 use fyrr_core::publication::ServingHead;
 use object_store::{ObjectStore, path::Path};
 use revisions::{
-    PendingRevisions, RevisionStream, RevisionView, lookup_revisions, revision_views, source_counts,
+    PendingRevisions, RevisionStream, RevisionView, lookup_revisions, revision_views_and_counts,
+    source_counts,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

@@ -1,0 +1,55 @@
+# Sol's review of #950 (round 1): a content kind reads the served manifest for
+# its chunk profile at main's moment. `writer maintain` supersedes the version
+# the kind opened and prunes its manifest while the Lance version stays. Main's
+# read fails (`storage_unavailable`), so the kind writes no cursor and the next
+# `--due` read finds the new content. Round 1 took the manifest from the process
+# cache instead, completed an empty read, stamped the cursor, and the next `--due`
+# read was `interval_not_due`: the content came one interval later. Everything
+# must be main's.
+
+storage = ["local"]
+
+[origin]
+pr = 950
+base = "86b21e75882071663a21bbf3d72098f2f5ee1bf0"
+head = "5b4da7c54fe595d5f3af16826427aaf49a5721bc"
+finds = [
+  { match = '^publish the retry \| state\.rows\.incremental/due-content: ', why = "the new content is not published by the retry" },
+]
+
+
+[fixture]
+documents = 2
+config = { all = "# fyrr-test-lease-ttl = 2h\n" }
+append = "\n[writer]\npurge_window = '61m'\n"
+
+[[step]]
+name = "prepare a clean Lance version"
+run = ["writer", "maintain"]
+snapshot_parts = ["history"]
+
+[[step]]
+name = "open a version just before it is superseded and pruned"
+files = { "clock-ms" = "0" }
+env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }
+input = { epoch = 1, content = [] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--timeout", "4h"]
+snapshot = false
+events = [
+  { phase = "after", method = "GET", path = "/dataset\\.lance/_versions/[^/]+\\.manifest$", nth = 1, do = "run", steps = [
+    { name = "supersede the old publication without adding content", run = ["writer", "maintain"], snapshot_parts = ["history"] },
+    { name = "advance fixture time and prune retained versions", files = { "clock-ms" = "3720000" }, env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }, run = ["writer", "maintain"], snapshot_parts = ["history"], requests = true },
+  ] },
+]
+
+[[step]]
+name = "look for newly available source content"
+env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }
+input = { epoch = 2, content = [[{ id = "due-content", revision = "r1", texts = ["new source content"], readers = ["grp:allow"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--due"]
+snapshot = false
+
+[[step]]
+name = "publish the retry"
+env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }
+run = ["writer", "commit"]
