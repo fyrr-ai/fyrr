@@ -44,7 +44,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: clients/typescript/.node-version
 
@@ -90,7 +90,7 @@ jobs:
 
       - name: Shared Cargo compilation cache
         if: steps.binary.outputs.cache-hit != 'true'
-        uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
         with:
           version: ${{ steps.mbx.outputs.version }}
           backend: github
