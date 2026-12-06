@@ -978,10 +978,7 @@ impl HeldPermissions {
         let grants = self.container_grants.values().map(|(_, b)| *b);
         let mut total = header;
         let mut count = 0;
-        for (at, bytes) in documents
-            .enumerate()
-            .chain(grants.enumerate())
-        {
+        for (at, bytes) in documents.enumerate().chain(grants.enumerate()) {
             let open = if at == 0 { LIST_OPEN } else { 0 };
             let next = total.saturating_add(open + bytes);
             if count as u64 >= self.limits.max_rows || next > self.limits.max_bytes {
@@ -1907,7 +1904,13 @@ mod tests {
         });
         // Readers as they are held: tokens of the hashing key's digest width.
         let token = |t: &str| digest(t.as_bytes());
-        let ids = ["a", "quote\"back\\slash", "line\nbreak\u{1}", "žluťoučký kůň 🐎", "x"];
+        let ids = [
+            "a",
+            "quote\"back\\slash",
+            "line\nbreak\u{1}",
+            "žluťoučký kůň 🐎",
+            "x",
+        ];
         for (n, id) in ids.iter().enumerate() {
             let document = fyrr_core::connector::DocumentPermission {
                 root_id: (*id).into(),
@@ -1916,7 +1919,8 @@ mod tests {
                 containers: (0..n % 3).map(|c| format!("folder/{c}ü")).collect(),
             };
             let bytes = item_bytes(&document);
-            held.documents.insert(document.root_id.clone(), (document, bytes));
+            held.documents
+                .insert(document.root_id.clone(), (document, bytes));
         }
         for (n, id) in ["f1", "ß/\"\t"].iter().enumerate() {
             let grant = fyrr_core::connector::ContainerGrant {
@@ -1926,7 +1930,8 @@ mod tests {
                 readers: (0..n * 2).map(|r| token(&format!("usr:u{r}"))).collect(),
             };
             let bytes = item_bytes(&grant);
-            held.container_grants.insert(grant.container_id.clone(), (grant, bytes));
+            held.container_grants
+                .insert(grant.container_id.clone(), (grant, bytes));
         }
         held
     }
@@ -1941,7 +1946,13 @@ mod tests {
         let mut held = held_roots();
         let state = initial_cursor(&config, "sync", SyncKind::Permissions);
         let header = permission_envelope(
-            &config, "sync", (Vec::new(), Vec::new()), None, false, &state, &None,
+            &config,
+            "sync",
+            (Vec::new(), Vec::new()),
+            None,
+            false,
+            &state,
+            &None,
         )
         .unwrap();
         let header_bytes = write_contract(&header).len() as u64;
@@ -1964,13 +1975,22 @@ mod tests {
                         .filter(|&k| k as u64 <= max_rows && encoded[k] <= max_bytes)
                         .max()
                         .unwrap_or(0);
-                    assert_eq!(held.fitting(header_bytes), most, "{max_rows} rows, {max_bytes} bytes");
+                    assert_eq!(
+                        held.fitting(header_bytes),
+                        most,
+                        "{max_rows} rows, {max_bytes} bytes"
+                    );
                 }
             }
         }
         // A root alone: the largest header and the root, as main encoded it.
         let largest = held.largest_header(&config, "sync", &state, &None).unwrap();
-        for (document, bytes) in held.documents.values().map(|(d, b)| (d.clone(), *b)).collect::<Vec<_>>() {
+        for (document, bytes) in held
+            .documents
+            .values()
+            .map(|(d, b)| (d.clone(), *b))
+            .collect::<Vec<_>>()
+        {
             let mut part = header.clone();
             let EnvelopePayload::Permissions(payload) = &mut part.payload else {
                 unreachable!()
@@ -1981,7 +2001,10 @@ mod tests {
             held.limits.max_bytes = largest + LIST_OPEN + bytes;
             assert!(held.alone(largest, bytes).is_ok());
             held.limits.max_bytes -= 1;
-            assert_eq!(held.alone(largest, bytes), Err(WriterError::PermissionRootOversized));
+            assert_eq!(
+                held.alone(largest, bytes),
+                Err(WriterError::PermissionRootOversized)
+            );
         }
     }
 
