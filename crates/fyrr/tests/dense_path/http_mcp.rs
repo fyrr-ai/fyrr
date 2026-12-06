@@ -210,6 +210,16 @@ impl Reader {
     pub(super) fn exited(&mut self) -> Option<std::process::ExitStatus> {
         self.child.try_wait().unwrap()
     }
+    /// Sends the signal `name` (`HUP`, `TERM`) to the reader process.
+    pub(super) fn signal(&self, name: &str) {
+        assert!(
+            Command::new("kill")
+                .args([format!("-{name}"), self.child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     /// Starts `reader serve` on `config` with the text `appended` builds for
     /// the reserved listen address and public base URL.
     pub(super) async fn start_appended(

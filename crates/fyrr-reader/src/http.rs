@@ -1306,9 +1306,10 @@ pub(crate) type Waited = (tokio::net::TcpListener, tokio::signal::unix::Signal);
 /// `reader serve` over HTTP for a namespace that has no content publication
 /// yet (#926). Until it has one, the listener answers every request `503
 /// publication_unavailable`, `/readyz` included, and the namespace is opened
-/// again at each version check; then the reader serves on the same listener.
-/// SIGTERM ends the wait, and any other failure to open ends the process, as
-/// at a start with a publication.
+/// again at each version check, or at once on SIGHUP; then the reader serves on
+/// the same listener. The metrics listener is bound only then. SIGTERM ends
+/// the wait, and any other failure to open ends the process, as at a start
+/// with a publication.
 pub(crate) async fn serve_once_published(config: &fyrr_core::config::Config) -> Result<()> {
     let h = config.reader.http.as_ref().ok_or(ConfigurationInvalid)?;
     let listener = tokio::net::TcpListener::bind(&h.listen)
@@ -1317,6 +1318,8 @@ pub(crate) async fn serve_once_published(config: &fyrr_core::config::Config) -> 
     // One stream for the whole process: a SIGTERM while the reader starts
     // stops it once it serves.
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| TransportUnavailable)?;
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|_| TransportUnavailable)?;
     crate::telemetry::emit(format_args!(
         "telemetry namespace=waiting reason=publication_unavailable"
@@ -1337,8 +1340,12 @@ pub(crate) async fn serve_once_published(config: &fyrr_core::config::Config) -> 
         // The listener ends only once `stop` is cancelled.
         let mut ended = false;
         let opened = loop {
+            // SIGHUP opens at once, as it forces a version check once serving.
             let open = async {
-                tokio::time::sleep(interval).await;
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
+                    _ = hangup.recv() => {}
+                }
                 crate::search::PreparedReader::open(config).await
             };
             tokio::select! {

@@ -104,7 +104,9 @@ and a writer that runs on its own.
    the same file. Over HTTP it listens on plain HTTP: put a TLS-terminating
    proxy in front of it ([start the reader](http-users.md#3-start-the-writer-and-the-reader)). Check readiness
    with `fyrr reader check` or `/readyz`, which answers health probes under
-   any `Host` with the status code alone.
+   any `Host` with the status code alone. Before the namespace's first
+   content publication it answers `503 {"error":"publication_unavailable"}`
+   under any `Host`.
 
 ## Downloadable binaries
 

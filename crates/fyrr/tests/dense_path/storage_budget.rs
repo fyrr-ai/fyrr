@@ -527,6 +527,54 @@ async fn a_reader_started_before_the_first_commit_waits_for_it() {
     reader.stop().await;
 }
 
+/// SIGHUP makes a reader that waits for the first content publication open the
+/// namespace at once, and does not end it (#926): its next version check is
+/// ten minutes away, yet it serves the first commit within seconds of the
+/// signal.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn sighup_makes_a_waiting_reader_look_at_once() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let key = format!("fyrr_key_{:064}", 6);
+    let text = format!(
+        "{}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nreaders=['usr:budget']\n",
+        checked_every(&config, "10m")
+    );
+    std::fs::write(&config, &text).unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    let mut reader = super::http_mcp::Reader::spawn_http(&config, &root);
+    let readyz = |reader: &super::http_mcp::Reader| {
+        reader.client.get(format!("{}/readyz", reader.base)).send()
+    };
+    let status = async |reader: &mut super::http_mcp::Reader| loop {
+        assert!(reader.exited().is_none(), "{}", reader.stderr_text());
+        if let Ok(response) = readyz(reader).await {
+            return response.status().as_u16();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(status(&mut reader).await, 503);
+    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
+    with_budget_key(&config, &["writer", "commit"], &key);
+    with_budget_key(&config, &["writer", "keys"], &key);
+    // Without the signal the reader looks again in ten minutes.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(status(&mut reader).await, 503);
+    reader.signal("HUP");
+    let ready = std::time::Instant::now() + Duration::from_secs(60);
+    while status(&mut reader).await != 200 {
+        assert!(
+            std::time::Instant::now() < ready,
+            "{}",
+            reader.stderr_text()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    reader.stop().await;
+}
+
 /// `/readyz` answers from what the version checks hold: probes read no
 /// storage. It answers not-ready after a check that failed, here one that
 /// cannot read a new publication's manifest while the head stays readable, and

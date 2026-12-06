@@ -108,7 +108,11 @@ namespace. The answer holds counts and recall, never a document's key or text.
 
 Readers check the serving head every `reader.version_check_interval` (30 s),
 or on `SIGHUP`, or HTTP `POST /admin/refresh` when
-`reader.http.operator_credential` is set (rate-limited to once per five seconds). A new version is
+`reader.http.operator_credential` is set (rate-limited to once per five seconds). An HTTP
+reader started before the namespace's first content publication answers `503
+publication_unavailable` and tries to open the namespace at each of those intervals, or at once on
+`SIGHUP`; its metrics listener is bound only once it serves. When the namespace is deleted while it
+waits, it exits with `storage_unavailable`, as a reader started without a namespace does. A new version is
 prepared in the background and activated between requests; a failed
 preparation keeps the old version and retries. A pinned version older than
 `writer.purge_window` stops serving. When the namespace at the reader's
