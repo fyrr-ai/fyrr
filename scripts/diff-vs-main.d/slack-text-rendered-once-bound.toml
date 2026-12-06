@@ -1,9 +1,9 @@
 # Slack (#930), the bound case of #874: with a 64-byte document bound, a
-# window rendered once (103 bytes) is over it and rendered twice (28 bytes)
-# within it. The window then takes the twice rendered text, so it is never
-# quarantined where main publishes it: the first sync must not differ. After
-# its first message is deleted and the second edited, the window rendered once
-# fits (15 bytes): it is published as typed, in the run main publishes it.
+# window as typed (103 bytes) is over it and rendered twice (28 bytes) within
+# it. Rendered once (owner, 6 Dec: no fallback to rendering twice), the window
+# is quarantined where main publishes it; after its first message is deleted
+# and the second edited, it is published as typed. Declared, every difference.
+
 storage = ["local"]
 
 [fixture]
@@ -28,13 +28,9 @@ include = ["*"]
 """
 
 [[expect]]
-match = '^commit the (second sync|listing) \| state\.rows\.slack/slack:T001:C001:window:1767225601000000: '
-why = "after the edit the window fits the bound rendered once: published as typed"
+match = '^(first sync|commit the first sync|second sync|commit the second sync|listing|commit the listing) \| '
+why = "rendered once, the window is quarantined over the bound where main publishes it rendered twice; then published as typed"
 required = true
-
-[[expect]]
-match = '^second sync \| report\[0\]: .*"text_bytes": 9, .* -> .*"text_bytes": 15, '
-why = "as typed, the edited text is 15 bytes; rendered twice, 9"
 
 [[step]]
 name = "a window whose single render is over the bound"

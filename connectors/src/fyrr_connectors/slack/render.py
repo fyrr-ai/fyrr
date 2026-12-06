@@ -11,7 +11,10 @@ from datetime import UTC, datetime, timedelta
 from ..arrow import Location, Metadata, Section
 from .windows import UNIT
 
-FORMAT = "1"
+#: How messages become documents. "2": a window's text is rendered once, so
+#: a typed entity or mention is indexed as typed; every window and thread is
+#: published again once.
+FORMAT = "2"
 
 
 class InvalidDocument(Exception):

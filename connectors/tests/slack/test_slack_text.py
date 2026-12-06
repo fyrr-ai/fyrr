@@ -1,7 +1,6 @@
-"""Window text rendered once, and windows published by earlier releases."""
+"""Window text rendered once, and what that changes."""
 
 from fyrr_connectors.connector import Limits
-from fyrr_connectors.slack import connector
 from fyrr_connectors.slack.connector import root
 from fyrr_connectors.slack.feeds import timestamp
 
@@ -15,70 +14,36 @@ def bodies(published):
     )
 
 
-def rendered_twice(monkeypatch):
-    """Windows rendered as earlier releases rendered them, twice, until the
-    returned call renders them once again."""
-    original = connector.Slack._change
-
-    def twice(self, channel, kind, stamp, messages, twice=False):
-        return original(self, channel, kind, stamp, messages, twice=True)
-
-    monkeypatch.setattr(connector.Slack, "_change", twice)
-    return lambda: monkeypatch.setattr(connector.Slack, "_change", original)
-
-
 def test_a_typed_entity_and_a_typed_mention_are_indexed_as_typed(slack, slack_index):
     slack.post(text="a &amp;lt; b, &lt;@U001&gt; and <@U001>")
     slack_index.sync()
     assert bodies(slack_index.published) == "a &lt; b, <@U001> and @Fixture author"
 
 
-def test_a_window_whose_single_render_is_over_the_bound_takes_the_text_rendered_twice(
-    slack, slack_index
-):
-    """Rendered once, `&amp;lt;` is four bytes; rendered twice, one. Where only
-    the twice rendered text fits, the window takes it instead of a quarantine,
-    and an edit and a delete during a later run replace it as before."""
-    slack_index.limits = Limits(max_rows=100, max_bytes=1 << 20, document_max_bytes=40)
-    first = slack.post(text="&amp;lt;" * 8)
-    second = slack.post(text="&amp;lt;" * 6, seconds=10)
+def test_typed_mentions_within_the_bound_as_typed_are_published(slack, slack_index):
+    """Six typed `<@U001>` are 42 bytes as typed and 90 rendered as mentions:
+    with a 64-byte bound the window is published as typed, where rendering
+    them twice quarantined it."""
+    slack_index.limits = Limits(max_rows=100, max_bytes=1 << 20, document_max_bytes=64)
+    slack.post(text="Příliš žluťoučký kůň")
+    slack.post(text="&lt;@U001&gt;" * 6, seconds=600)
     slack_index.sync()
-    assert bodies(slack_index.published) == "<" * 8 + "\n" + "<" * 6
-    slack.after(
-        lambda method, params: method == "conversations.history",
-        lambda: (slack.remove("C001", first["ts"]), slack.edit("C001", second["ts"], "Edited.")),
-    )
-    slack_index.sync()
-    slack_index.sync()
-    assert bodies(slack_index.published) == "Edited."
+    assert bodies(slack_index.published) == "Příliš žluťoučký kůň\n" + "<@U001>" * 6
 
 
-def test_a_replacement_published_rendered_twice_still_drops_the_old_window(
-    slack, slack_index, monkeypatch
-):
-    """An earlier release publishes a window, then, its first message deleted
-    and its ledger lost, the replacement under the second message: the old
-    window waits for the listing, which drops it, also when a message arrives
-    during the listing."""
-    render_once = rendered_twice(monkeypatch)
-    first = slack.post(text="a &amp;lt; b")
-    second = slack.post(text="c &amp;gt; d", seconds=10)
-    # Eight newer windows: the older ones are no anchor of a run without a cursor.
+def test_a_stale_replacement_keeps_the_old_window_in_the_listing(slack, slack_index):
+    """The old window's first message is deleted and its replacement published;
+    the replacement then goes stale (the mentioned user's name changes): the
+    listing keeps the old window, as long as its replacement is not current."""
+    slack.user("U002", profile={"display_name": "A &amp;lt; B"})
+    first = slack.post(text="Old root", seconds=1)["ts"]
+    slack.post(text="<@U002>", seconds=10)
     for _ in range(8):
-        slack.post(text="Newer.", seconds=600)
+        slack.post(text="More recent window", seconds=600)
     slack_index.sync()
-    old = root("T001", "C001", "window", timestamp(first["ts"]))
-    assert old in slack_index.revisions
-    slack.remove("C001", first["ts"])
-    slack_index.cursor = None
+    old = root("T001", "C001", "window", timestamp(first))
+    slack.remove("C001", first)
+    slack.clock += 86400 * 1_000_000
     slack_index.sync()
-    window = root("T001", "C001", "window", timestamp(second["ts"]))
-    assert {old, window} <= set(slack_index.revisions)
-    render_once()
-    slack.after(
-        lambda method, params: method == "conversations.history",
-        lambda: slack.post(text="During the listing.", seconds=7200),
-    )
-    listed = slack_index.listing()
-    assert window in listed
-    assert old not in listed
+    slack.user("U002", profile={"display_name": "A &amp;amp;lt; B"})
+    assert old in slack_index.listing()

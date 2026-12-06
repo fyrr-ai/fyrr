@@ -13,7 +13,7 @@
         {
           "op": "upsert",
           "root_id": "slack:T001:C001:window:1767225601000000",
-          "source_revision": "745abed9f45c060e3b055d4181484690271d12e6f8c85711b82353eae72a326e:1767225601000000",
+          "source_revision": "c4576e3da72a502903972a4b0a80c30999197868a461ce8dcf0499fe570a29e3:1767225601000000",
           "readers": [
             "grp:testkit"
           ],

@@ -1,0 +1,99 @@
+# Slack (#930): an old window waits for the listing while its replacement is
+# published; the replacement then goes stale (the mentioned user's name
+# changes). The listing keeps the old window, as on main.
+
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_SLACK_TOKEN = "xoxp-synthetic-only" }
+
+[fixture.fake]
+script = "slack/fake_slack.py"
+source = """
+[[sources]]
+id = "slack"
+type = "slack"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+workspace_id = "T001"
+token = { env = "FYRR_TEST_SLACK_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+include = ["*"]
+"""
+
+[[expect]]
+match = '^(first sync|sync the replacement) \| report\[0\]: '
+why = "the windows' text as typed (bytes)"
+
+[[expect]]
+match = '^commit the (first sync|replacement with the orphan still present|listing with a stale replacement) \| state\.rows\.slack/'
+why = "render.FORMAT 2: every window's revision, and the text as typed"
+required = true
+
+[[step]]
+name = "post an old window and eight newer ones"
+snapshot = false
+fake = [
+  { op = "user", args = { identity = "U002", profile = { display_name = "A &amp;lt; B" } } },
+  { op = "post", args = { text = "Old root", seconds = 1 } },
+  { op = "post", args = { text = "<@U002>", seconds = 10 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+]
+
+[[step]]
+name = "first sync"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the first sync"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "delete first message from aged-out window"
+snapshot = false
+fake = [
+  { op = "remove", args = { channel = "C001", ts = "1767225601.000000" } },
+  { op = "advance", args = { seconds = 86400 } },
+]
+
+[[step]]
+name = "sync the replacement"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the replacement with the orphan still present"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "change the mentioned user's display name, making the replacement stale"
+snapshot = false
+fake = [
+  { op = "user", args = { identity = "U002", profile = { display_name = "A &amp;amp;lt; B" } } },
+]
+
+[[step]]
+name = "reconcile with a stale replacement"
+run = ["writer", "sync", "slack", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "commit the listing with a stale replacement"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']
