@@ -373,6 +373,74 @@ fn embedding_endpoints_that_calls_refuse_are_rejected() {
     }
 }
 
+/// A call's URL is built on the endpoint as parsed: a path never becomes its
+/// host, and an endpoint the load accepts gives the URL the string join gave.
+#[test]
+fn embedding_urls_join_the_path_to_the_parsed_endpoint() {
+    use fyrr_core::config::embedding_url;
+    // Joined as a string, `https://` + `/embeddings/models` parsed as the host
+    // `embeddings`.
+    for endpoint in ["https://", "http://"] {
+        assert_eq!(
+            embedding_url(endpoint, "embeddings/models"),
+            None,
+            "{endpoint}"
+        );
+    }
+    for (endpoint, path, url) in [
+        (
+            "https://embed.example",
+            "embeddings",
+            "https://embed.example/embeddings",
+        ),
+        (
+            "https://embed.example/",
+            "models",
+            "https://embed.example/models",
+        ),
+        (
+            "https://embed.example/v1",
+            "embeddings/models",
+            "https://embed.example/v1/embeddings/models",
+        ),
+        (
+            "https://embed.example/v1//",
+            "embeddings",
+            "https://embed.example/v1/embeddings",
+        ),
+        (
+            "http://embed.internal:8080/v1/",
+            "embeddings",
+            "http://embed.internal:8080/v1/embeddings",
+        ),
+        (
+            "https://embed.example/a%2Fb/v1",
+            "models",
+            "https://embed.example/a%2Fb/v1/models",
+        ),
+        (
+            "https://embed.example/a/../v1",
+            "models",
+            "https://embed.example/v1/models",
+        ),
+        (
+            "https://[::1]:9/v1",
+            "embeddings",
+            "https://[::1]:9/v1/embeddings",
+        ),
+    ] {
+        let joined = embedding_url(endpoint, path).map(String::from);
+        assert_eq!(joined.as_deref(), Some(url), "{endpoint} {path}");
+        // As the string join built it before.
+        let before = url::Url::parse(&format!("{}/{path}", endpoint.trim_end_matches('/')));
+        assert_eq!(
+            before.map(String::from).ok().as_deref(),
+            Some(url),
+            "{endpoint}"
+        );
+    }
+}
+
 #[test]
 fn secrets_in_the_file_are_refused_without_echo() {
     for literal in [
