@@ -8,7 +8,12 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// The pause after an accept error that is not one peer's.
+#[cfg(not(test))]
 pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
+/// Tests pause longer: a stop that waited for the pause then stands out from
+/// a loaded host, on which a stop and a drain can take a second (#399 N130).
+#[cfg(test)]
+pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_secs(5);
 /// How long the reader's connections in flight may finish once it stops.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(302);
 

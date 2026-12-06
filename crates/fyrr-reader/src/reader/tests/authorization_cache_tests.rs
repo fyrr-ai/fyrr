@@ -828,8 +828,10 @@ async fn no_claim_waits_for_a_dense_search(
             assert_ne!(
                 reply.is_error,
                 Some(true),
-                "case {case}: {:?}",
-                reply.structured_content
+                "case {case}: {:?}; reservation {} of {settled} settled, {} pages free, {claimed} claimed",
+                reply.structured_content,
+                reservation.bytes(),
+                pool.permits.available_permits(),
             );
         }
         assert_eq!(reservation.bytes(), settled);
