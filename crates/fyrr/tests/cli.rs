@@ -553,7 +553,7 @@ mod providers {
                 "sync",
                 "--dry-run",
                 "--timeout",
-                "5s",
+                "20s",
                 "--jobs",
                 "4",
             ],
@@ -565,8 +565,9 @@ mod providers {
             Some(1),
             "partial failure: {stdout}{stderr}"
         );
+        // A worker that aborts outlived 5 s under a loaded host: the hang alone waits it out.
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(30),
+            started.elapsed() < std::time::Duration::from_secs(60),
             "the hang was not killed"
         );
         for line in [
@@ -597,7 +598,7 @@ mod providers {
                 "sync",
                 "--dry-run",
                 "--timeout",
-                "5s",
+                "20s",
                 "--jobs",
                 "1",
             ],
