@@ -44,6 +44,12 @@ run = ["writer", "keys"]
 snapshot = false
 
 [[step]]
+name = "create the second namespace"
+host = "sibling"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
 name = "the second namespace"
 host = "sibling"
 run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
@@ -71,20 +77,20 @@ snapshot = false
 
 [[step]]
 name = "first namespace"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 60000 } }
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 60000 }, want = 200 }
 requests = "local"
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
 name = "second namespace, another query"
-http = { method = "POST", path = "/v1/namespaces/diff-second/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", consistency = "strong", deadline_ms = 60000 } }
+http = { method = "POST", path = "/v1/namespaces/diff-second/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", consistency = "strong", deadline_ms = 60000 }, want = 200 }
 requests = false
 snapshot = false
 
 [[step]]
 name = "second namespace, the first namespace's query"
-http = { method = "POST", path = "/v1/namespaces/diff-second/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 60000 } }
+http = { method = "POST", path = "/v1/namespaces/diff-second/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 60000 }, want = 200 }
 requests = false
 snapshot = false
 
@@ -94,14 +100,14 @@ snapshot = false
 [[step]]
 name = "held embedding"
 embeddings = "hold"
-http = { method = "POST", path = "/v1/namespaces/diff-second/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "a query nobody asked", output = "metadata", consistency = "strong", deadline_ms = 1500 }, timeout = 3 }
+http = { method = "POST", path = "/v1/namespaces/diff-second/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "a query nobody asked", output = "metadata", consistency = "strong", deadline_ms = 1500 }, timeout = 3, want = 200 }
 requests = false
 snapshot = false
 
 [[step]]
 name = "release"
 embeddings = "release"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", consistency = "strong", deadline_ms = 60000 } }
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", consistency = "strong", deadline_ms = 60000 }, want = 200 }
 requests = false
 snapshot = false
 
