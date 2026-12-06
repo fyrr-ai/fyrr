@@ -15,8 +15,8 @@ use fyrr_core::envelope::EnvelopePayload;
 use fyrr_core::identity::{IdentityArtifact, IdentityInputKind};
 use fyrr_core::limits::{MAX_ENVELOPE_AGE, VERSION_GRACE};
 use fyrr_core::publication::{
-    CommitLineage, ContentManifest, GenerationPointer, HISTORY_CUT_OBJECT, HistoryCut,
-    PolicyArtifact, ServingHead,
+    CommitLineage, ContentManifest, ContentPointer, GenerationPointer, HISTORY_CUT_OBJECT,
+    HistoryCut, PolicyArtifact, ServingHead,
 };
 use fyrr_reader::storage::{dataset_uri, namespace_store, pinned, read_contract};
 use lance::Dataset;
@@ -479,6 +479,228 @@ pub async fn restore(config: &Config, publication: &str) -> Result<serde_json::V
         Box::pin(restore_held(config, &lease, publication)).await
     })
     .await
+}
+
+/// Publishes the version of the head again when the manifest it names is missing (#884:
+/// a maintenance that missed a lease takeover could delete it, and nothing reads or writes
+/// the namespace then), in a namespace of either kind. No version is written and none goes
+/// back: the new publication holds the version the missing one did, so the writes of the
+/// API it holds stay, and follows the newest manifest still in storage whose chain is whole,
+/// with its chains: what a connector wrote after that one is taken again by the next commit,
+/// which skips a change the version holds and refuses a delete of a document already gone.
+/// The longest lists of multi-vector attributes are left unknown, as the chosen manifest's
+/// may be shorter than the version's. A head whose manifest is there is left as it is. It fails with
+/// `head_unrecoverable` when no such manifest is left, when a file of the version is gone,
+/// when a newer version than the head's was written, or when a permission or member read
+/// is pending after that manifest: the next commit could publish an older right than the
+/// head's version holds. Everything is judged before the lease, so a refusal writes
+/// nothing, and again under it.
+pub async fn restore_missing_head(config: &Config) -> Result<serde_json::Value> {
+    let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
+        return Ok(serde_json::json!({"restored": false}));
+    };
+    if !manifest_missing(config, &head).await? {
+        return Ok(serde_json::json!({"restored": false}));
+    }
+    recoverable(config, &head).await?;
+    crate::lease::LeaseGuard::with(config, |lease| async move {
+        Box::pin(restore_missing_held(config, &lease)).await
+    })
+    .await
+}
+
+/// Whether `head` names a publication manifest that storage does not have.
+async fn manifest_missing(config: &Config, head: &ServingHead) -> Result<bool> {
+    let Some(pointer) = head.content.as_ref() else {
+        return Ok(false);
+    };
+    let (store, root) = namespace_store(config)?;
+    match store
+        .head(&Path::from(format!("{root}/{}", pointer.manifest)))
+        .await
+    {
+        Ok(_) => Ok(false),
+        Err(object_store::Error::NotFound { .. }) => Ok(true),
+        Err(_) => Err(WriterError::StorageUnavailable),
+    }
+}
+
+/// The manifest the new publication follows and the head's version, if the head whose
+/// manifest is missing can be published again.
+async fn recoverable(config: &Config, head: &ServingHead) -> Result<(ContentManifest, Dataset)> {
+    let missing = head
+        .content
+        .as_ref()
+        .ok_or(WriterError::PublicationUnavailable)?;
+    let chosen = newest_whole(config, head, missing.sequence).await?;
+    let dataset = pinned(config, head).await?;
+    if dataset.latest_version_id().await? != missing.lance_version {
+        return Err(WriterError::HeadUnrecoverable);
+    }
+    version_whole(config, &dataset).await?;
+    // The rights of the head's version are at least those of every permission and member
+    // read up to it; one pending after the chosen manifest, taken again, could put an
+    // older one back. Permissions are applied by revision, not in order.
+    let mut after_chosen = head.clone();
+    after_chosen.content = Some(pointer_of(&chosen));
+    if commit::authorization_pending(config, &after_chosen).await? {
+        return Err(WriterError::HeadUnrecoverable);
+    }
+    Ok((chosen, dataset))
+}
+
+fn pointer_of(manifest: &ContentManifest) -> ContentPointer {
+    ContentPointer {
+        publication_id: manifest.publication_id.clone(),
+        sequence: manifest.sequence,
+        lance_version: manifest.lance_version,
+        manifest: format!("publications/{}.json", manifest.publication_id),
+        committed_at: manifest.committed_at,
+    }
+}
+
+async fn restore_missing_held(config: &Config, lease: &LeaseGuard) -> Result<serde_json::Value> {
+    let head = lease.head().await?;
+    if !manifest_missing(config, &head).await? {
+        return Ok(serde_json::json!({"restored": false}));
+    }
+    let missing = head
+        .content
+        .clone()
+        .ok_or(WriterError::PublicationUnavailable)?;
+    let (chosen, dataset) = recoverable(config, &head).await?;
+    // The new publication follows the chosen one, with a sequence above the missing one:
+    // readers that served that one see this one as newer.
+    let pointer = ContentPointer {
+        sequence: missing.sequence.max(chosen.sequence),
+        ..pointer_of(&chosen)
+    };
+    // Of the missing publication's version, which it publishes as it is.
+    let work = lineage(lease, &head);
+    let mut after = head;
+    after.content = Some(pointer.clone());
+    // What the version's longest lists are, the chosen manifest does not tell: writes after
+    // it may have added longer ones. Unknown, the reader sizes for any length.
+    let mut follows = chosen.clone();
+    follows.longest_lists.clear();
+    commit::publish(
+        config,
+        lease,
+        &dataset,
+        after,
+        work,
+        &[],
+        false,
+        false,
+        None,
+        Some((&pointer, &follows)),
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "restored": true,
+        "lance_version": missing.lance_version,
+        "after_publication": chosen.publication_id,
+        "missing_publication": missing.publication_id,
+    }))
+}
+
+/// Every data, deletion and index file of `dataset`'s version is in storage.
+async fn version_whole(config: &Config, dataset: &Dataset) -> Result<()> {
+    let (store, root) = namespace_store(config)?;
+    let dataset_root = root.join("dataset.lance");
+    let files: BTreeSet<String> = store
+        .list(Some(&dataset_root))
+        .map_ok(|object| fyrr_reader::storage::relative_path(&object.location, &dataset_root))
+        .try_collect()
+        .await?;
+    let indexes = dataset.load_indices().await?;
+    let whole = fyrr_reader::storage::data_paths(dataset)
+        .iter()
+        .all(|path| files.contains(path))
+        && indexes.iter().all(|index| {
+            let prefix = format!("_indices/{}/", index.uuid);
+            match &index.files {
+                Some(named) => named
+                    .iter()
+                    .all(|file| files.contains(&format!("{prefix}{}", file.path))),
+                None => files.iter().any(|file| file.starts_with(&prefix)),
+            }
+        });
+    if !whole {
+        return Err(WriterError::HeadUnrecoverable);
+    }
+    Ok(())
+}
+
+/// The newest manifest in storage of `head`'s namespace, below `sequence` or at it, whose
+/// chain is whole down to the cut: each manifest it names before the cut is listed, reads
+/// as a manifest, and has a lower sequence. A read that fails is an error, not a hole.
+async fn newest_whole(
+    config: &Config,
+    head: &ServingHead,
+    sequence: u64,
+) -> Result<ContentManifest> {
+    let (store, root) = namespace_store(config)?;
+    let objects: Vec<_> = store
+        .list(Some(&root.clone().join("publications")))
+        .try_collect()
+        .await?;
+    let mut manifests = BTreeMap::new();
+    for object in objects {
+        let relative = fyrr_reader::storage::relative_path(&object.location, &root);
+        match fyrr_reader::storage::read_manifest(store.as_ref(), &root, &relative).await {
+            Ok(manifest) => drop(manifests.insert(manifest.publication_id.clone(), manifest)),
+            // One that does not parse is no link of a chain.
+            Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let cut: Option<HistoryCut> = match store.get(&root.clone().join(HISTORY_CUT_OBJECT)).await {
+        Ok(object) => Some(fyrr_reader::storage::parse_stored(
+            &object
+                .bytes()
+                .await
+                .map_err(|_| WriterError::StorageUnavailable)?,
+            fyrr_reader::storage::StorageError::PublicationInvalid,
+        )?),
+        Err(object_store::Error::NotFound { .. }) => None,
+        Err(_) => return Err(WriterError::StorageUnavailable),
+    };
+    let fits = |manifest: &ContentManifest| {
+        manifest.incarnation == head.incarnation
+            && manifest.namespace == config.namespace.name
+            && manifest.chunk_profile == crate::prepare::chunk_identity()
+            && crate::lease::rewritten::<ContentManifest>(manifest.schema_version).is_ok()
+    };
+    let whole = |manifest: &ContentManifest| {
+        let mut link = manifest;
+        loop {
+            if cut
+                .as_ref()
+                .is_some_and(|cut| cut.publication_id == link.publication_id)
+            {
+                return true;
+            }
+            let Some(previous) = &link.previous_publication_id else {
+                return true;
+            };
+            match manifests.get(previous) {
+                Some(older) if older.sequence < link.sequence && fits(older) => link = older,
+                _ => return false,
+            }
+        }
+    };
+    let mut candidates: Vec<_> = manifests
+        .values()
+        .filter(|manifest| manifest.sequence <= sequence && fits(manifest))
+        .collect();
+    candidates
+        .sort_by_key(|manifest| std::cmp::Reverse((manifest.sequence, manifest.committed_at)));
+    candidates
+        .into_iter()
+        .find(|manifest| whole(manifest))
+        .cloned()
+        .ok_or(WriterError::HeadUnrecoverable)
 }
 
 /// The namespace kind is fixed at creation, so the policy of `head` tells a

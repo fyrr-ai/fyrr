@@ -155,7 +155,8 @@ An event matches a request of the step's own process tree by `method` (a regex),
 `namespaces/diff-fixture/envelopes/env:incremental/content/1/0.json`), `phase`
 (`before`, the default, or `after` the store answered), `body` (a substring of a
 JSON object's body) and `nth` (the nth such request, default 1); `after_gate`
-counts only after the gate. `do` is one action or a list of them:
+counts only after the gate; one with `optional = true` may never fire, such as
+one on a side that refuses the command before any request. `do` is one action or a list of them:
 
 | `do` | What happens while the request waits |
 |---|---|

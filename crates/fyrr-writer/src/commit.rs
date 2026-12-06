@@ -1047,6 +1047,14 @@ pub async fn taken(config: &Config, head: &ServingHead) -> Result<Arc<Taken>> {
     Ok(served(config, head, pointer).await?.1)
 }
 
+/// Whether a permission or member envelope waits after what `head`'s manifest took.
+pub(crate) async fn authorization_pending(config: &Config, head: &ServingHead) -> Result<bool> {
+    let pending = pending_of(config, head, None, &mut Read::default(), true).await?;
+    Ok(pending
+        .iter()
+        .any(|envelope| envelope.kind.is_authorization()))
+}
+
 /// The manifest `head` serves, as [`previous_manifest`] reads it: what [`served`] holds
 /// of it, or read once and held. One too large to be held is read each time.
 pub(crate) async fn served_manifest(

@@ -1,0 +1,52 @@
+# Fable's probe on #905 (493a65c2): one read of `writer restore --missing-head`, a
+# publication manifest's, is refused. 493a65c2 took it for a manifest that is not
+# there, ended `head_unrecoverable` and wrote the head twice (its lease). Here the
+# read fails the command with `storage_unavailable` before the lease, writing
+# nothing, and the restore run again publishes.
+
+storage = ["local"]
+
+[[expect]]
+match = '^restore with one failed read \| (exit: 2 -> 1|messages(\[\d+\])?: .*|request (GET|HEAD|LIST) .*|requests by kind (GET|HEAD|LIST) .*)$'
+why = "main has no `--missing-head`; here the refused read ends the restore with `storage_unavailable`, and it writes nothing: a PUT or DELETE would be undeclared"
+
+[[expect]]
+match = '^(restore again|writer status after) \| '
+why = "main stays stuck; here the restore run again publishes the head's version, and `writer status` works"
+
+[[expect]]
+match = '^restore with one failed read \| events(\[0\])?: '
+why = "main refuses the flag before any request, so the refused read happens here only"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit whose manifest goes"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+events = [{ phase = "after", method = "PUT", path = "/publications/", do = "delete" }]
+
+[[step]]
+name = "restore with one failed read"
+host = "commit"
+run = ["writer", "restore", "--missing-head"]
+events = [{ method = "GET", path = "/publications/", do = "fail", optional = true }]
+
+[[step]]
+name = "restore again"
+host = "commit"
+run = ["writer", "restore", "--missing-head"]
+
+[[step]]
+name = "writer status after"
+host = "commit"
+run = ["writer", "status"]

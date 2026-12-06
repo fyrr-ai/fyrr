@@ -532,6 +532,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- `writer restore --missing-head` publishes the head's version again when the publication
+  manifest it names is missing, in a namespace of either kind, after the newest publication
+  still in storage whose chain is whole; it fails with the new code `head_unrecoverable`
+  when it cannot, also while a permission or member read waits after that publication
+  ([#884](https://github.com/fyrr-ai/fyrr/issues/884)).
+
 - The connector SDK (0.1.4) offers `consistent_read`, which reads a paged listing until two
   consecutive reads agree, and `ConfirmedFacts`, which reads the facts a run reused again
   right before a batch is handed over. The GitHub connector reads its collaborator lists

@@ -1178,7 +1178,7 @@ fixture = "{self.root / "input.json"}"
                 f"{e['do']} at {e.get('phase', 'before')} "
                 f"{e.get('method', '.*')} {e.get('path', '')}"
                 for e in events.events
-                if not e["fired"]
+                if not e["fired"] and not e.get("optional")
             ]
             if self.keycloak:
                 counted, missed = self.keycloak.taken()
@@ -1640,7 +1640,10 @@ fixture = "{self.root / "input.json"}"
         if "status" in parts and head:
             state["status"] = snapshot.status()
         if "rows" in parts and head and head.get("content"):
-            state["rows"] = snapshot.rows()
+            try:
+                state["rows"] = snapshot.rows()
+            except ReaderEnded:
+                state["rows"] = {"error": "the reader ended before it answered"}
         return state
 
     def identity(self, name):
@@ -1681,6 +1684,10 @@ def lease_state(lease):
         return None
     expires = lease.get("expires_at", "")
     return "released" if expires.startswith("1970-") else "held"
+
+
+class ReaderEnded(Exception):
+    """The snapshot reader ended before it answered."""
 
 
 class Snapshot:
@@ -1732,7 +1739,12 @@ class Snapshot:
                 if not ready:
                     child.kill()
                     raise RuntimeError("the snapshot reader did not answer")
-                return json.loads(child.stdout.readline())
+                line = child.stdout.readline()
+                if not line:
+                    # It ended: a namespace it cannot read, such as one whose head
+                    # names a manifest that is gone. That is compared, as a state.
+                    raise ReaderEnded
+                return json.loads(line)
 
         try:
             call(
@@ -1924,7 +1936,10 @@ def declared(line, expected):
 # the runner reads and against README.md.
 MATCH = {"match": None, "why": None, "required": None}
 CHANGE = dict.fromkeys(["do", "target", "pick", "bytes", "set", "seconds", "steps"])
-EVENT = {**CHANGE, **dict.fromkeys(["phase", "method", "path", "body", "nth", "after_gate"])}
+EVENT = {
+    **CHANGE,
+    **dict.fromkeys(["phase", "method", "path", "body", "nth", "after_gate", "optional"]),
+}
 KEYCLOAK_EVENT = dict.fromkeys(["path", "nth", "do", "user", "group", "seconds", "optional"])
 REQUEST = {
     **dict.fromkeys(

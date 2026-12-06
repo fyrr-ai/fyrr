@@ -87,7 +87,12 @@ pub enum WriterCommand {
     /// Publish a retained version of a write API namespace again.
     Restore {
         /// Retained publication ID to restore through a new fenced Lance commit.
-        publication: String,
+        #[arg(required_unless_present = "missing_head")]
+        publication: Option<String>,
+        /// When the manifest the head names is missing, publish the newest whole
+        /// publication still in storage again, in a namespace of either kind.
+        #[arg(long, conflicts_with = "publication")]
+        missing_head: bool,
     },
     /// Verify the full published content on demand.
     Verify,
@@ -370,9 +375,13 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 )
             }
             WriterCommand::Status => runtime_command(runtime, crate::envelopes::status(config)),
-            WriterCommand::Restore { publication } => {
-                runtime_command(runtime, crate::maintenance::restore(config, publication))
-            }
+            WriterCommand::Restore {
+                publication: Some(publication),
+                ..
+            } => runtime_command(runtime, crate::maintenance::restore(config, publication)),
+            WriterCommand::Restore {
+                publication: None, ..
+            } => runtime_command(runtime, crate::maintenance::restore_missing_head(config)),
             WriterCommand::Source {
                 action: SourceAction::Retire { source },
             } => runtime_command(runtime, crate::source::retire(config, source)),

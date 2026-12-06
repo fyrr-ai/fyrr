@@ -1,0 +1,83 @@
+# #884, the stuck state of the original report: while a `writer maintain` deletes
+# old files, another process takes the lease and publishes, and the maintaining
+# run deletes the new head's manifest. `writer restore --missing-head` then
+# publishes the newest whole publication still in storage again, and the next
+# commit takes the envelopes of the missing one again. On main the namespace
+# stays stuck.
+
+storage = ["local"]
+
+[[expect]]
+match = '^(writer status|writer restore --missing-head|writer status after|commit again|writer maintain again|writer verify) \| '
+why = "main's namespace stays stuck (`storage_unavailable`) and has no `--missing-head`; here it is published again and every later command works"
+
+[[expect]]
+match = '^writer maintain \| events\[0\]: ".* at after DELETE namespaces/diff-fixture/[^"]+" -> ".* at after DELETE namespaces/diff-fixture/[^"]+"$'
+why = "main deletes 8 files at once, so which one is the second DELETE depends on timing on both sides"
+
+[[expect]]
+match = '^writer maintain \| messages\[0\]: "error: (lease_lost|foreign_lineage)" -> "error: (lease_lost|foreign_lineage)"$'
+why = "the maintenance that misses the takeover is main's on both sides: whether its renewal or its publication sees the other holder first depends on timing"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+snapshot = false
+events = [
+  { phase = "after", method = "DELETE", path = "/dataset\\.lance/", nth = 2, do = ["replace", "run"], target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [
+    { name = "change another file", files = { "sources/2.txt" = "fixture document changed" }, run = ["writer", "sync", "allowed"], snapshot = false },
+    { name = "commit the change", host = "commit", run = ["writer", "commit"], snapshot = false },
+  ] },
+]
+
+[[step]]
+name = "writer status"
+host = "commit"
+run = ["writer", "status"]
+snapshot = false
+
+[[step]]
+name = "writer restore --missing-head"
+host = "commit"
+run = ["writer", "restore", "--missing-head"]
+snapshot = false
+
+[[step]]
+name = "writer status after"
+host = "commit"
+run = ["writer", "status"]
+snapshot = false
+
+[[step]]
+name = "commit again"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain again"
+host = "commit"
+run = ["writer", "maintain"]
+snapshot = false
+
+[[step]]
+name = "writer verify"
+host = "commit"
+run = ["writer", "verify"]

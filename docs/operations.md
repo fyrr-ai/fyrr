@@ -296,6 +296,24 @@ purged rows a restore would bring back. `fyrr
 writer verify` scans the whole pinned publication and needs only namespace
 storage.
 
+A head that names a publication manifest missing from storage stops every
+command with `storage_unavailable`. `fyrr writer restore --missing-head`
+publishes the head's version again, for a namespace of either kind, under the
+namespace lease, after the newest publication still in storage whose chain is
+whole and with a sequence above the missing one. It writes no version and goes
+back to none: every write the version holds stays, those of the write API
+included. What a connector wrote after that publication is taken again by the
+next `writer commit`: a change the version holds is skipped, and a delete of a
+document already gone is refused as `revision_conflict`, so the document stays
+deleted. The longest list of a multi-vector attribute is not known after it, so
+the reader sizes the memory of its searches as for a namespace an older release
+wrote. It fails with
+`head_unrecoverable`, writing nothing, not even the lease, when no such
+publication is left, when a file of the head's version is gone, when a version
+was written after it, or when a permission or member read is pending after that
+publication: permission reads are applied by revision, not in order, so the next
+commit could publish an older right over the head's.
+
 ## Backup and copy
 
 ```sh

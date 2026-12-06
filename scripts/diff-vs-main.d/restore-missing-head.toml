@@ -1,0 +1,65 @@
+# #884: a namespace whose head names a missing publication manifest. Main has no
+# way back: every command fails with `storage_unavailable`, and `writer restore`
+# serves write API namespaces only. Here `writer restore --missing-head`
+# publishes the newest whole publication still in storage again, as a new
+# publication; the envelopes only the missing one took are taken again by the
+# next commit. (The manifest is deleted right after its commit writes it, as a
+# maintenance that missed a takeover did before #884's guard.)
+
+storage = ["local"]
+
+[[expect]]
+match = '^(writer status|writer restore --missing-head|writer status after|commit again|writer maintain|writer verify) \| '
+why = "main's namespace stays stuck (`storage_unavailable`) and has no `--missing-head`; here it is published again and every later command works"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit whose manifest goes"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+events = [{ phase = "after", method = "PUT", path = "/publications/", do = "delete" }]
+
+[[step]]
+name = "writer status"
+host = "commit"
+run = ["writer", "status"]
+snapshot = false
+
+[[step]]
+name = "writer restore --missing-head"
+host = "commit"
+run = ["writer", "restore", "--missing-head"]
+snapshot = false
+
+[[step]]
+name = "writer status after"
+host = "commit"
+run = ["writer", "status"]
+snapshot = false
+
+[[step]]
+name = "commit again"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+host = "commit"
+run = ["writer", "maintain"]
+snapshot = false
+
+[[step]]
+name = "writer verify"
+host = "commit"
+run = ["writer", "verify"]

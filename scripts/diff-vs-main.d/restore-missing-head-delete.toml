@@ -1,0 +1,52 @@
+# Fable's probe on #905 (493a65c2): the publication whose manifest goes deleted a
+# document. The restore publishes its version (the document gone) after the one
+# before, so the next commit takes the delete envelope again: it is refused as
+# `revision_conflict`, and the document stays deleted.
+
+storage = ["local"]
+
+[[expect]]
+match = '^(restore|commit again|sync again|commit the sync|writer verify) \| '
+why = "main stays stuck and has no `--missing-head`; here the restore publishes the version without the document, the delete taken again is refused, and the document stays deleted"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "delete a file"
+files = { "sources/1.txt" = false }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit whose manifest goes"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+events = [{ phase = "after", method = "PUT", path = "/publications/", do = "delete" }]
+
+[[step]]
+name = "restore"
+host = "commit"
+run = ["writer", "restore", "--missing-head"]
+
+[[step]]
+name = "commit again"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "sync again"
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit the sync"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "writer verify"
+host = "commit"
+run = ["writer", "verify"]
