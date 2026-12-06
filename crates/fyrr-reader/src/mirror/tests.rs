@@ -798,7 +798,7 @@ mod latency {
         assert_eq!(
             store.rounds(elapsed),
             40_u128.div_ceil(MirrorStore::PREWARM_CONCURRENCY as u128),
-            "a sequential pass takes 40 rounds: {elapsed:?}"
+            "40 fills at the concurrency bound take ceil(40 / bound) rounds: {elapsed:?}"
         );
         let totals = mirror.totals();
         assert_eq!((totals.requests, totals.bytes), (40, 400));
