@@ -24,7 +24,7 @@ pub async fn content(
         reject(config, envelope, "envelope_profile_mismatch", rejected).await?;
         return Ok((Vec::new(), Vec::new(), false));
     }
-    let staged = match verified_staged(config, dataset, envelope).await {
+    let staged = match verified_staged(config, dataset, envelope, false).await {
         Ok(rows) => rows,
         Err(WriterError::StorageUnavailable) => return Err(WriterError::StorageUnavailable),
         Err(reason) => {
