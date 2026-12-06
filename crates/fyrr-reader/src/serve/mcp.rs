@@ -104,12 +104,13 @@ pub(super) async fn execute(
     let request = &job.request;
     let wait = u64::try_from(context.arrived.elapsed().as_millis()).unwrap_or(u64::MAX);
     crate::metrics::observe(&crate::metrics::QUEUE_WAIT, &[], context.arrived.elapsed());
-    let mut interrupted = false;
+    let mut stopped = false;
     let outcome = if context.cancelled.is_cancelled() {
         Err(Cancelled)
     } else if Instant::now() >= context.deadline {
         Err(DeadlineExceeded)
     } else {
+        let granted = grant(&reader.head);
         let work = async {
             #[cfg(test)]
             reader.test_hooks.native_work.wait_once().await;
@@ -144,8 +145,10 @@ pub(super) async fn execute(
             }
         };
         let result = bounded(&context, work).await;
-        interrupted = matches!(result, Err(Cancelled | DeadlineExceeded));
-        result
+        // A request its deadline stopped is answered now; its cleanup runs
+        // once it is answered (#399 N126).
+        stopped = matches!(result, Err(DeadlineExceeded));
+        settle(&mut reader, granted, result).await
     };
     let outcome =
         if job.subject.as_ref().is_some_and(|s| {
@@ -181,7 +184,7 @@ pub(super) async fn execute(
     #[cfg(test)]
     reader.test_hooks.observe_admission(&reader, false);
     let sent = job.reply.send(result).is_ok();
-    if interrupted {
+    if stopped {
         clean_up(&mut reader).await;
     }
     reader.execution_slot.take();
