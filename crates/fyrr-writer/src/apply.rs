@@ -29,8 +29,8 @@ pub use row_state::{
     rows_filter, state, state_source, states, strings, tokens,
 };
 pub(crate) use row_state::{
-    OWN_READERS, SourceTokens, effective_readers, marker_row, own_readers, with_patch, with_state,
-    with_typed,
+    OWN_READERS, SourceTokens, effective_readers, has_readers, marker_row, own_readers, with_patch,
+    with_state, with_typed,
 };
 
 use arrow_array::{
@@ -430,7 +430,6 @@ pub async fn permissions(
         .map(|d| d.root_id.clone())
         .collect::<Vec<_>>();
     let previous = states(dataset, &envelope.source_id, &roots).await?;
-    let mut changed = Vec::new();
     let mut steps = Steps::default();
     // Each changed document, with its state and permission.
     let mut writes = Vec::new();
@@ -462,10 +461,6 @@ pub async fn permissions(
             containers: document.containers.clone(),
         };
         state.permission = Some(permission);
-        changed.push(keys_filter(
-            &envelope.source_id,
-            std::slice::from_ref(&document.root_id),
-        ));
         writes.push((document.root_id.clone(), state));
     }
     // The rows of the changed roots, a page of roots at a time.
@@ -523,7 +518,24 @@ pub async fn permissions(
             }
         }
     }
-    Ok((changed, steps.finish(config).await?))
+    let changed = writes
+        .iter()
+        .map(|(root, _)| root.clone())
+        .collect::<Vec<_>>();
+    Ok((
+        deleted(&envelope.source_id, &changed),
+        steps.finish(config).await?,
+    ))
+}
+
+/// The delete filter of the rows of `roots` in `source`: one for all of them, none
+/// without a root.
+fn deleted(source: &str, roots: &[String]) -> Vec<String> {
+    if roots.is_empty() {
+        Vec::new()
+    } else {
+        vec![keys_filter(source, roots)]
+    }
 }
 
 /// The rows that a scan of rows with their metadata reads at a time, and about the
@@ -765,16 +777,12 @@ pub async fn reconcile(
     if selected.is_empty() {
         return Ok(Some((Vec::new(), Vec::new(), true)));
     }
-    let mut changed = Vec::new();
-    let mut rows = Vec::new();
-    for (root, marker) in selected {
-        changed.push(keys_filter(
-            &envelope.source_id,
-            std::slice::from_ref(&root),
-        ));
-        rows.push(marker);
-    }
-    Ok(Some((changed, write_rows(config, rows).await?, false)))
+    let (roots, rows): (Vec<String>, Vec<_>) = selected.into_iter().unzip();
+    Ok(Some((
+        deleted(&envelope.source_id, &roots),
+        write_rows(config, rows).await?,
+        false,
+    )))
 }
 
 /// The rows of a source that a listing is held against: all of them, so the scan keeps
@@ -914,7 +922,7 @@ pub async fn verify_publication(
                         return Err(WriterError::DocumentStateInvalid);
                     }
                     if source == marker_source {
-                        if !tokens(&batch, row)?.is_empty()
+                        if has_readers(&batch, row)?
                             || !strings(&batch, "searchable_text")?.value(row).is_empty()
                         {
                             return Err(WriterError::TombstoneInvalid);
