@@ -218,6 +218,19 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
+/// [`digest`] of bytes that arrive in parts, none of them kept: the same
+/// `sha256:<hex>` as of the parts joined.
+#[derive(Debug, Default)]
+pub struct Digester(sha2::Sha256);
+impl Digester {
+    pub fn update(&mut self, part: &[u8]) {
+        sha2::Digest::update(&mut self.0, part);
+    }
+    pub fn finish(self) -> String {
+        format!("sha256:{}", hex::encode(sha2::Digest::finalize(self.0)))
+    }
+}
+
 /// Exact record-text revision, independent of document revisions and siblings:
 /// the digest of the compact JSON array `[source, root, record, text]`, written
 /// straight into the hash, with no copy of the text.
