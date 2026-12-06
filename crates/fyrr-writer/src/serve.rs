@@ -237,7 +237,9 @@ pub async fn run(
         tokio::select! {
             _ = &mut shutdown => break,
             _ = directory_timer.tick(), if matches!(loaded.config.identity.directory.provider, DirectoryProvider::Keycloak|DirectoryProvider::Snapshot) => {
-                if let Err(error) = crate::directory_pull::pull(&loaded.config, timeout).await {
+                // A stop ends the pull's read and releases the lease; an error
+                // of its publication is logged as without a stop.
+                if let Err(error) = crate::directory_pull::pull_until(&loaded.config, timeout, Some(&stop_admin)).await {
                     eprintln!("writer_service event=directory_pull_failed code={}", error.as_str());
                 }
             },

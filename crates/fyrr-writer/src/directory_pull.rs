@@ -386,6 +386,16 @@ async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
     Ok(snapshot)
 }
 pub async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value> {
+    Ok(pull_until(config, timeout, None).await?.unwrap_or_default())
+}
+/// A pull whose read `stop` ends: then none, and nothing is published. A stop
+/// never ends the publication, whose errors are returned as without one; the
+/// lease is released either way.
+pub(crate) async fn pull_until(
+    config: &Config,
+    timeout: std::time::Duration,
+    stop: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Option<Value>> {
     // The namespace lease is held from before the read until its publication, so
     // an older read can never publish after a newer one and restore a grant that
     // the newer one revoked.
@@ -398,9 +408,15 @@ pub async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value
                 _ => Err(WriterError::DirectoryPullUnsupported),
             }
         };
-        let mut snapshot = tokio::time::timeout(timeout, read)
-            .await
-            .map_err(|_| WriterError::DirectoryPullTimeout)??;
+        let read = tokio::time::timeout(timeout, read);
+        let read = match stop {
+            Some(stop) => tokio::select! {
+                read = read => read,
+                () = stop.cancelled() => return Ok(None),
+            },
+            None => read.await,
+        };
+        let mut snapshot = read.map_err(|_| WriterError::DirectoryPullTimeout)??;
         // The directory input carries the instant the read started.
         snapshot.built_at = read_started;
         // Keycloak links are kept from the snapshot published before: what is read
@@ -416,7 +432,7 @@ pub async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value
         };
         crate::directory::publish_read(config, &snapshot, &lease, prior)
             .await
-            .map(|published| published.report(config))
+            .map(|published| Some(published.report(config)))
     })
     .await
 }
