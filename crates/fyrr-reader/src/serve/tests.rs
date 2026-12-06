@@ -500,7 +500,13 @@ async fn a_queued_request_is_answered_at_its_deadline_on_storage() {
     // B leaves the channel for the scheduler's pending requests.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let arrived = tokio::time::Instant::now();
-    let c = service.call_json(search(500), Some(subject.clone()), arrived, Arc::default(), false);
+    let c = service.call_json(
+        search(500),
+        Some(subject.clone()),
+        arrived,
+        Arc::default(),
+        false,
+    );
     let answered = tokio::time::timeout(Duration::from_secs(3), c).await;
     let waited = arrived.elapsed();
     hooks.completion.enabled.store(false, Ordering::SeqCst);
