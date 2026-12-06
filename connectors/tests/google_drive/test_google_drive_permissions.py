@@ -385,6 +385,32 @@ def test_principals_are_plain_values() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "given",
+    [
+        "\u212aate@example.com",
+        "kate@example.com\x7f",
+        "\x85kate@example.com",
+        "ka\u200bte@example.com",
+        "ka\u00adte@example.com",
+        "\ufeffkate@example.com",
+        "mailto:kate@example.com",
+        "kåre@example.com",
+        "kate",
+        "@example.com",
+        "a@b@example.com",
+    ],
+)
+def test_a_directory_address_not_given_plainly_is_no_corporate_evidence(given) -> None:
+    """The user stays, under the address the principal form makes of it, but
+    with no address as evidence."""
+    users, _ = principals([{"primaryEmail": given}, {"primaryEmail": "Ann@Example.com"}], {})
+    assert [(u.email, u.email_verification) for u in users] == [
+        (None, EmailVerification.UNVERIFIED),
+        ("ann@example.com", EmailVerification.VERIFIED_CORPORATE),
+    ]
+
+
 # The writer takes 256 entries per batch: 255 users and their domain group fit
 # one part, one user more needs a second.
 @pytest.mark.parametrize(("people", "parts"), [(255, 1), (256, 2), (511, 2), (512, 3)])

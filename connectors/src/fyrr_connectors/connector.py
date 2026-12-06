@@ -126,17 +126,22 @@ class EmailVerification(StrEnum):
 _CORPORATE_EMAIL = re.compile(r"([\x21-\x3f\x41-\x7e]+)@([\x21-\x3f\x41-\x7e]+)")
 
 
-def corporate_email(address: object, domains: Collection[str]) -> bool:
-    """Whether a source may report `address` as `VERIFIED_CORPORATE`: one
-    address of at most 320 bytes of plain ASCII, a local part and a domain
-    without spaces, control or formatting characters, no scheme (no `:` in
-    the local part, as in `mailto:`), the domain, in ASCII lowercase, one of
-    `domains` (lowercase). Any other address is unverified and is not
-    reported, as one with an empty local part is not."""
+def plain_address(address: object) -> bool:
+    """Whether `address` is one address of at most 320 bytes of plain ASCII:
+    a local part and a domain without spaces, control or formatting
+    characters, and no scheme (no `:` in the local part, as in `mailto:`)."""
     if not isinstance(address, str) or not address.isascii() or len(address) > 320:
         return False
     parts = _CORPORATE_EMAIL.fullmatch(address)
-    return parts is not None and ":" not in parts[1] and parts[2].lower() in domains
+    return parts is not None and ":" not in parts[1]
+
+
+def corporate_email(address: object, domains: Collection[str]) -> bool:
+    """Whether a source may report `address` as `VERIFIED_CORPORATE`: a
+    `plain_address` whose domain, in ASCII lowercase, is one of `domains`
+    (lowercase). Any other address is unverified and is not reported, as one
+    with an empty local part is not."""
+    return plain_address(address) and str(address).rsplit("@", 1)[1].lower() in domains
 
 
 @dataclass(frozen=True, kw_only=True)
