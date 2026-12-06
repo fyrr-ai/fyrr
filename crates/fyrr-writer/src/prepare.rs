@@ -230,10 +230,12 @@ pub fn quarantine_reason(
     let Ok((work, estimate, column)) = weigh_change(config, source, change) else {
         return Some(WriterError::DocumentInvalid.as_str());
     };
-    if work > fyrr_reader::storage::group_max_rows()
-        || column > crate::apply::COLUMN_BYTES
-        || estimate.saturating_add(16384) > config.writer.commit.group_max_bytes.as_u64()
-        || text_bytes > config.writer.document_max_bytes.as_u64()
+    // A delete carries only its ID: it is never quarantined for its size.
+    if change.op != ChangeOp::Delete
+        && (work > fyrr_reader::storage::group_max_rows()
+            || column > crate::apply::COLUMN_BYTES
+            || estimate.saturating_add(16384) > config.writer.commit.group_max_bytes.as_u64()
+            || text_bytes > config.writer.document_max_bytes.as_u64())
     {
         return Some("document_oversized");
     }
@@ -1640,6 +1642,39 @@ mod tests {
             );
         }
     }
+    /// A delete carries only its ID, so no size quarantines it, while an upsert that
+    /// weighs as much is quarantined. A delete that is invalid still is.
+    #[test]
+    fn a_delete_is_never_quarantined_for_its_size() {
+        let mut config = with_sources(&["sync"]);
+        let source = config.sources[0].clone();
+        let change =
+            |value: serde_json::Value| -> DocumentChange { serde_json::from_value(value).unwrap() };
+        let delete = change(serde_json::json!({
+            "op": "delete", "root_id": "doc", "source_revision": "r2",
+        }));
+        let upsert = change(serde_json::json!({
+            "op": "upsert", "root_id": "doc", "source_revision": "r2",
+            "metadata": {"source_uri": "u", "source_type": "t"},
+            "sections": [{"text": "a"}],
+        }));
+        assert_eq!(quarantine_reason(&config, &source, &delete), None);
+        assert_eq!(quarantine_reason(&config, &source, &upsert), None);
+        // A group that holds no record.
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(1);
+        assert_eq!(quarantine_reason(&config, &source, &delete), None);
+        assert_eq!(
+            quarantine_reason(&config, &source, &upsert),
+            Some("document_oversized")
+        );
+        let mut invalid = delete.clone();
+        invalid.sections = upsert.sections.clone();
+        assert_eq!(
+            quarantine_reason(&config, &source, &invalid),
+            Some(WriterError::DocumentInvalid.as_str())
+        );
+    }
+
     /// Each record holds the rights of its document: what one Arrow array cannot hold of
     /// them is on no page, though the changes themselves are small.
     #[test]
