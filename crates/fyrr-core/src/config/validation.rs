@@ -477,10 +477,11 @@ fn storage(config: &Config, error: &mut impl FnMut(&str, String)) {
 
 fn embedding_endpoint(config: &Config, error: &mut impl FnMut(&str, String)) {
     let endpoint = &config.embedding.endpoint;
-    if !endpoint.is_empty() && embedding_url(endpoint, "").is_none() {
+    if !endpoint.is_empty() && embedding_base(endpoint).is_none() {
         error(
             "embedding.endpoint",
-            "must be an http:// or https:// URL without credentials, query or fragment".into(),
+            "must be an http:// or https:// URL with a host, without credentials, query or fragment"
+                .into(),
         );
     }
 }
