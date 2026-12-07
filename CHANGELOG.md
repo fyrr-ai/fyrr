@@ -1147,6 +1147,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A content batch whose Arrow schema names a field twice, at the top or inside
+  `sections`, is refused (`batch_rejected`, `field … appears twice`). Before, the writer
+  read the first column of that name and ignored the other, which another reader of the
+  same batch could take instead.
 - `fyrr writer source purge` deletes every envelope of the source that does not parse,
   also an older one behind another unreadable envelope of the same chain, which the
   chain no longer names: it finds them by the source their ID states. Before, such an
