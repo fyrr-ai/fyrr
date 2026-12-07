@@ -166,11 +166,12 @@ impl Hold {
             };
             if !after && named() {
                 hold.0.1.fetch_add(1, Ordering::SeqCst);
-                let deadline = std::time::Instant::now() + Duration::from_secs(120);
-                while named() {
-                    assert!(std::time::Instant::now() < deadline, "hold watchdog");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                wait_until(
+                    &format!("the hold on {request} is released"),
+                    Duration::from_secs(120),
+                    Duration::from_millis(10),
+                    || (!named()).then_some(()).ok_or("held"),
+                );
             }
             verdict
         })
@@ -181,11 +182,17 @@ impl Hold {
     }
     /// Waits until a request is held.
     pub(super) async fn entered(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        while self.0.1.load(Ordering::SeqCst) == 0 {
-            assert!(std::time::Instant::now() < deadline, "nothing was held");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_until_async(
+            "a request is held",
+            Duration::from_secs(120),
+            Duration::from_millis(10),
+            async || {
+                (self.0.1.load(Ordering::SeqCst) > 0)
+                    .then_some(())
+                    .ok_or("nothing held")
+            },
+        )
+        .await
     }
     pub(super) fn release(&self) {
         *self.0.0.lock().unwrap() = None;
@@ -430,9 +437,11 @@ pub(super) fn proxied(config: &Path, endpoint: &str) -> PathBuf {
     let path = config.parent().unwrap().join("fault.toml");
     std::fs::write(
         &path,
-        std::fs::read_to_string(config)
-            .unwrap()
-            .replace(&std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(), endpoint),
+        std::fs::read_to_string(config).unwrap().replace_exactly(
+            &std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+            endpoint,
+            1,
+        ),
     )
     .unwrap();
     path

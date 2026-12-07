@@ -19,8 +19,8 @@ fn configured(
     let name = format!("rerank-{weight}-{cap}-{deadline}");
     let text = std::fs::read_to_string(config)
         .unwrap()
-        .replace("[reader]\n", "[reader]\nconcurrency=1\n")
-        .replace("name = \"dense-fixture\"", &format!("name = \"{name}\""));
+        .replace_exactly("[reader]\n", "[reader]\nconcurrency=1\n", 1)
+        .replace_exactly("name = \"dense-fixture\"", &format!("name = \"{name}\""), 1);
     let path = config.with_file_name(format!("{name}.toml"));
     std::fs::write(&path, format!("{text}\n[namespace.rerank]\nendpoint='{}'\nmodel='fixture-rerank'\napi_key={{env='FYRR_TEST_SECRET'}}\ncandidates=10\nweight={weight}\ndeadline='{deadline}'\nspend_limit_microusd={cap}\nmax_call_cost_microusd=10\n{extra}", provider.endpoint)).unwrap();
     success(&path, &["writer", "namespace", "create"]);
@@ -48,7 +48,7 @@ async fn tools_rerank_text_window_and_response_budget_are_authorized_on_storage(
     let configured = configured(&config, &provider, 1.0, 1000, "5s", "text_chars=200\n");
     let text = std::fs::read_to_string(&configured)
         .unwrap()
-        .replace("[reader]\n", "[reader]\nmax_response_bytes=4096\n");
+        .replace_exactly("[reader]\n", "[reader]\nmax_response_bytes=4096\n", 1);
     std::fs::write(&configured, text).unwrap();
     let log = root.join("bounded-rerank.log");
     let mut reader = Mcp::open_logged(&configured, &log);
@@ -163,8 +163,8 @@ async fn tools_rerank_settings_come_from_the_namespace_on_storage() {
     let other = enabled.with_file_name("other-rerank.toml");
     std::fs::write(
         &other,
-        text.replace("candidates=10", "candidates=2")
-            .replace("weight=1\n", "weight=0\n"),
+        text.replace_exactly("candidates=10", "candidates=2", 1)
+            .replace_exactly("weight=1\n", "weight=0\n", 1),
     )
     .unwrap();
     let mut client = Mcp::open(&other);
@@ -308,7 +308,7 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
         &proxied,
         std::fs::read_to_string(&enabled)
             .unwrap()
-            .replace(&endpoint, &proxy),
+            .replace_exactly(&endpoint, &proxy, 1),
     )
     .unwrap();
     let admitted = hosts::publication(&enabled).await.0;

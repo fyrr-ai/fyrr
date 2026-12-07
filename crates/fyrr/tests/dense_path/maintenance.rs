@@ -33,6 +33,24 @@ fn fetch(client: &mut mcp::Mcp, root: &str) -> Value {
     client.call("fetch", json!({"source_id":"incremental","root_id":root}))
 }
 
+/// Waits until the hook `fired` on a request of the running `process`.
+fn reached(fired: &AtomicBool, process: &mut hosts::CommitProcess, boundary: &str) {
+    wait_until(
+        &format!("{boundary} is reached"),
+        Duration::from_secs(90),
+        Duration::from_millis(5),
+        || {
+            if fired.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            match process.child().try_wait().unwrap() {
+                Some(exit) => panic!("the process exited before {boundary}: {exit}"),
+                None => Err("running"),
+            }
+        },
+    )
+}
+
 #[tokio::test]
 #[ignore = "real CLI and RustFS; scripts/ci"]
 async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
@@ -233,7 +251,7 @@ async fn maintenance_that_missed_a_takeover_keeps_the_new_head_manifest_on_stora
         proxy_at_boundary(endpoint.clone(), Arc::new(AtomicBool::new(false)), hook);
     let lagging = commit.with_file_name("lagging.toml");
     let text = std::fs::read_to_string(&commit).unwrap();
-    std::fs::write(&lagging, text.replace(&endpoint, &proxy)).unwrap();
+    std::fs::write(&lagging, text.replace_exactly(&endpoint, &proxy, 1)).unwrap();
     let maintaining = host_command(&lagging)
         .args(["writer", "maintain"])
         .stdout(std::process::Stdio::piped())
@@ -471,22 +489,28 @@ async fn maintenance_crash_boundaries_on_storage() {
         let config = proxied(&commit, &endpoint);
         let args = ["writer", "maintain"];
         let mut process = hosts::CommitProcess::spawn_command(&config, &args, resume.clone());
-        let started = Instant::now();
-        while !fired.load(Ordering::SeqCst) {
-            assert!(
-                started.elapsed() < Duration::from_secs(90),
-                "boundary {boundary}/{after} was not reached"
+        let exited = wait_until(
+            &format!("maintain reaches boundary {boundary}/{after} or exits"),
+            Duration::from_secs(90),
+            Duration::from_millis(5),
+            || match fired.load(Ordering::SeqCst) {
+                true => Ok(false),
+                false => process
+                    .child()
+                    .try_wait()
+                    .unwrap()
+                    .map(|_| true)
+                    .ok_or("running"),
+            },
+        );
+        if exited {
+            let output = process.finish();
+            panic!(
+                "maintain {boundary}/{after} exited before boundary: status={}, stdout={}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
             );
-            if process.child().try_wait().unwrap().is_some() {
-                let output = process.finish();
-                panic!(
-                    "maintain {boundary}/{after} exited before boundary: status={}, stdout={}, stderr={}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(5));
         }
         process.child().kill().unwrap();
         assert!(!process.finish().status.success());
@@ -701,7 +725,7 @@ async fn maintenance_purge_killed_before_its_head_publication_converges_on_stora
         &faulty,
         std::fs::read_to_string(&commit)
             .unwrap()
-            .replace(&endpoint, &proxy),
+            .replace_exactly(&endpoint, &proxy, 1),
     )
     .unwrap();
     let mut purge = super::hosts::CommitProcess::spawn_command(
@@ -709,21 +733,27 @@ async fn maintenance_purge_killed_before_its_head_publication_converges_on_stora
         &["writer", "source", "purge", "incremental", "--confirm"],
         resume.clone(),
     );
-    let began = Instant::now();
-    while !fired.load(Ordering::SeqCst) {
-        assert!(
-            began.elapsed() < Duration::from_secs(120),
-            "native publication not reached"
+    let exited = wait_until(
+        "the purge reaches its native publication or exits",
+        Duration::from_secs(120),
+        Duration::from_millis(5),
+        || match fired.load(Ordering::SeqCst) {
+            true => Ok(false),
+            false => purge
+                .child()
+                .try_wait()
+                .unwrap()
+                .map(|_| true)
+                .ok_or("running"),
+        },
+    );
+    if exited {
+        let ended = purge.finish();
+        panic!(
+            "the purge ended before publishing its native delete: {} {}",
+            String::from_utf8_lossy(&ended.stdout),
+            String::from_utf8_lossy(&ended.stderr)
         );
-        if purge.child().try_wait().unwrap().is_some() {
-            let ended = purge.finish();
-            panic!(
-                "the purge ended before publishing its native delete: {} {}",
-                String::from_utf8_lossy(&ended.stdout),
-                String::from_utf8_lossy(&ended.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(5));
     }
     purge.child().kill().unwrap();
     assert!(!purge.finish().status.success());
@@ -1737,10 +1767,11 @@ async fn maintenance_repartitions_the_vector_index_of_a_growing_namespace_on_sto
         .split("[[sources]]")
         .next()
         .unwrap()
-        .replace("nprobes = 1", &format!("nprobes = {PROBES}"))
-        .replace(
+        .replace_exactly("nprobes = 1", &format!("nprobes = {PROBES}"), 1)
+        .replace_exactly(
             "[namespace]\n",
             &format!("[namespace]\ndense_partition_rows = {PARTITION_ROWS}\n"),
+            1,
         );
     let sources = root.join("sources");
     std::fs::remove_dir_all(&sources).unwrap();
@@ -1913,7 +1944,11 @@ async fn maintenance_trains_again_a_model_whose_segment_lost_its_rows_on_storage
         .split("[[sources]]")
         .next()
         .unwrap()
-        .replace("[namespace]\n", "[namespace]\ndense_partition_rows = 32\n");
+        .replace_exactly(
+            "[namespace]\n",
+            "[namespace]\ndense_partition_rows = 32\n",
+            1,
+        );
     let sources = root.join("sources");
     std::fs::remove_dir_all(&sources).unwrap();
     std::fs::create_dir_all(&sources).unwrap();
@@ -1981,7 +2016,11 @@ async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_
         .split("[[sources]]")
         .next()
         .unwrap()
-        .replace("[namespace]\n", "[namespace]\ndense_partition_rows = 32\n");
+        .replace_exactly(
+            "[namespace]\n",
+            "[namespace]\ndense_partition_rows = 32\n",
+            1,
+        );
     let sources = root.join("sources");
     std::fs::remove_dir_all(&sources).unwrap();
     std::fs::create_dir_all(&sources).unwrap();
@@ -2050,7 +2089,7 @@ async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
     let address = free_address();
     configure(&config, &address, "open = true");
     // Maintenance runs when the test asks for it.
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\ndense_partition_rows = 32\n",
         1,
@@ -2115,7 +2154,7 @@ async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
     let address = free_address();
     configure(&config, &address, "open = true");
     // Maintenance runs when the test asks for it.
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\ndense_partition_rows = 32\n",
         1,
@@ -2175,7 +2214,7 @@ async fn sparse_writer() -> (PathBuf, FixtureRoot, super::write_service::Writer)
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\ndense_partition_rows = 32\n",
         1,
@@ -2329,11 +2368,15 @@ async fn a_crowded_index_that_no_step_can_merge_makes_no_writes_on_storage() {
             .matches(&format!("writer_service event={event}"))
             .count()
     };
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while events("idle") < 5 {
-        assert!(Instant::now() < deadline, "the service did not tick");
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    wait_until(
+        "the service ticks idle five times",
+        Duration::from_secs(120),
+        Duration::from_millis(250),
+        || {
+            let idle = events("idle");
+            (idle >= 5).then_some(()).ok_or(idle)
+        },
+    );
     let _ = Command::new("kill")
         .args(["-TERM", &service.id().to_string()])
         .status();
@@ -2580,7 +2623,11 @@ async fn written(config: &Path, root: &Path, bodies: impl Iterator<Item = Value>
             .lines()
             .find(|line| line.starts_with("listen="))
             .unwrap();
-        std::fs::write(config, text.replace(listen, &format!("listen='{address}'"))).unwrap();
+        std::fs::write(
+            config,
+            text.replace_exactly(listen, &format!("listen='{address}'"), 1),
+        )
+        .unwrap();
     }
     let writer = super::write_service::Writer::start(config, root, address).await;
     for body in bodies {
@@ -3146,15 +3193,7 @@ async fn maintenance_killed_between_two_tiers_of_text_converges_on_storage() {
                 super::write_service::secret(super::write_service::READ_KEY),
             );
         let mut process = hosts::CommitProcess::from_command(maintain, resume.clone());
-        let began = Instant::now();
-        while !fired.load(Ordering::SeqCst) {
-            assert!(
-                began.elapsed() < Duration::from_secs(90)
-                    && process.child().try_wait().unwrap().is_none(),
-                "boundary {boundary} was not reached"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        reached(&fired, &mut process, &format!("boundary {boundary}"));
         process.child().kill().unwrap();
         let output = process.finish();
         assert!(!output.status.success());
@@ -3254,15 +3293,7 @@ async fn maintenance_killed_while_it_joins_neighbors_converges_on_storage() {
         let faulty = proxied(&config, &endpoint);
         let args = ["writer", "maintain"];
         let mut process = hosts::CommitProcess::spawn_command(&faulty, &args, resume.clone());
-        let began = Instant::now();
-        while !fired.load(Ordering::SeqCst) {
-            assert!(
-                began.elapsed() < Duration::from_secs(90)
-                    && process.child().try_wait().unwrap().is_none(),
-                "boundary {boundary} {nth} was not reached"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        reached(&fired, &mut process, &format!("boundary {boundary} {nth}"));
         process.child().kill().unwrap();
         assert!(!process.finish().status.success());
         resume.store(true, Ordering::SeqCst);

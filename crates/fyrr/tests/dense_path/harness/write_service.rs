@@ -115,21 +115,31 @@ impl Writer {
                 .build()
                 .unwrap(),
         };
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while Instant::now() < deadline {
-            assert!(
-                writer.child.try_wait().unwrap().is_none(),
-                "the writer exited: {}",
-                std::fs::read_to_string(root.join("service.stderr")).unwrap()
-            );
-            // Up when it answers, even a refusal: the namespace may not exist yet.
-            let probe = writer.documents("dense-fixture").send().await;
-            if probe.is_ok_and(|response| response.status() == 401) {
-                return writer;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("writer HTTP startup deadline");
+        wait_until_async(
+            "the writer answers HTTP",
+            Duration::from_secs(120),
+            Duration::from_millis(50),
+            async || {
+                assert!(
+                    writer.child.try_wait().unwrap().is_none(),
+                    "the writer exited: {}",
+                    std::fs::read_to_string(root.join("service.stderr")).unwrap()
+                );
+                // Up when it answers, even a refusal: the namespace may not exist yet.
+                let status = writer
+                    .documents("dense-fixture")
+                    .send()
+                    .await
+                    .map(|response| response.status());
+                status
+                    .as_ref()
+                    .is_ok_and(|status| *status == 401)
+                    .then_some(())
+                    .ok_or(status)
+            },
+        )
+        .await;
+        writer
     }
 
     /// `PATCH /v1/namespaces/{namespace}` with `read_only`, repeated while the
@@ -140,14 +150,20 @@ impl Writer {
         namespace: &str,
         read_only: bool,
     ) -> (u16, Value) {
-        for _ in 0..100 {
-            let answer = self.frozen(key, namespace, read_only).await;
-            if answer.0 != 503 {
-                return answer;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("the namespace lease stayed taken");
+        wait_until_async(
+            "the namespace lease is free to freeze",
+            Duration::from_secs(10),
+            Duration::from_millis(100),
+            async || {
+                let answer = self.frozen(key, namespace, read_only).await;
+                if answer.0 == 503 {
+                    Err(answer)
+                } else {
+                    Ok(answer)
+                }
+            },
+        )
+        .await
     }
 
     pub(super) async fn frozen(
@@ -171,14 +187,20 @@ impl Writer {
     /// `DELETE /v1/namespaces/{namespace}` with the name repeated in the body,
     /// repeated while the committer holds the namespace lease.
     pub(super) async fn delete(&self, key: usize, namespace: &str) -> (u16, Value) {
-        for _ in 0..100 {
-            let answer = self.deleted(key, namespace).await;
-            if answer.0 != 503 {
-                return answer;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("the namespace lease stayed taken");
+        wait_until_async(
+            "the namespace lease is free to delete",
+            Duration::from_secs(10),
+            Duration::from_millis(100),
+            async || {
+                let answer = self.deleted(key, namespace).await;
+                if answer.0 == 503 {
+                    Err(answer)
+                } else {
+                    Ok(answer)
+                }
+            },
+        )
+        .await
     }
 
     pub(super) async fn deleted(&self, key: usize, namespace: &str) -> (u16, Value) {
@@ -245,11 +267,16 @@ pub(super) fn objects(config: &Path, prefix: &str) -> std::collections::BTreeSet
 /// Waits until `count` requests wrote the data files of their rows, which a
 /// request does before it waits for its publication.
 pub(super) async fn staged(config: &Path, before: usize, count: usize) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while objects(config, "dataset.lance/data").len() < before + count {
-        assert!(Instant::now() < deadline, "the rows are not written");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        &format!("{count} requests wrote their rows"),
+        Duration::from_secs(60),
+        Duration::from_millis(20),
+        async || {
+            let written = objects(config, "dataset.lance/data").len();
+            (written >= before + count).then_some(()).ok_or(written)
+        },
+    )
+    .await
 }
 
 /// Waits until `count` requests wait for their publication. A request is handed to
@@ -314,19 +341,25 @@ pub(super) async fn stored(config: &Path, filter: &str) -> arrow_array::RecordBa
 /// Runs a writer command that needs the namespace's lease, which the service
 /// holds while it publishes: tries again until it is free.
 pub(super) async fn run_when_free(config: &Path, args: &[&str]) -> Value {
-    for _ in 0..40 {
-        let output = run(config, args);
-        if output.status.success() {
-            return serde_json::from_slice(&output.stdout).expect("JSON output");
-        }
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("committer_busy"),
-            "{}",
-            report(&output)
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("the namespace lease never came free");
+    let output = wait_until_async(
+        "the namespace lease comes free",
+        Duration::from_secs(40),
+        Duration::from_millis(250),
+        async || {
+            let output = run(config, args);
+            if output.status.success() {
+                return Ok(output);
+            }
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("committer_busy"),
+                "{}",
+                report(&output)
+            );
+            Err(report(&output))
+        },
+    )
+    .await;
+    serde_json::from_slice(&output.stdout).expect("JSON output")
 }
 
 /// A vector of `dimensions` numbers that no other `n` shares.

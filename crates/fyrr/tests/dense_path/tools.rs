@@ -203,9 +203,10 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     let renewed = root.join("renewed.toml");
     std::fs::write(
         &renewed,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:allow\",\"grp:extra\"]",
+            1,
         ),
     )
     .unwrap();
@@ -215,9 +216,10 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     let revoked_page = root.join("revoked-page.toml");
     std::fs::write(
         &revoked_page,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -268,7 +270,7 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     let bound = root.join("bounded.toml");
     std::fs::write(
         &bound,
-        text.replace("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1"),
+        text.replace_exactly("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1", 1),
     )
     .unwrap();
     error(
@@ -350,7 +352,11 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     // Another admitted subject cannot reuse the authenticated cursor.
     let fresh_split = body(fresh.call("fetch", json!({"source_id":"allowed","root_id":"split"})));
     let other = root.join("other.toml");
-    std::fs::write(&other, text.replace("fixture-subject", "other-subject")).unwrap();
+    std::fs::write(
+        &other,
+        text.replace_exactly("fixture-subject", "other-subject", 1),
+    )
+    .unwrap();
     let identity_only = success(&other, &["writer", "commit"]);
     assert_eq!(
         identity_only["publication_id"],
@@ -378,9 +384,10 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -463,9 +470,9 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
         let proxied = root.join("proxy.toml");
         std::fs::write(
             &proxied,
-            text.replace(&endpoint, &proxy)
-                .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0")
-                .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+            text.replace_exactly(&endpoint, &proxy, 1)
+                .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1)
+                .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
         )
         .unwrap();
         let mut client = Mcp::open(&proxied);
@@ -618,9 +625,10 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     let other = root.join("other-retrieval.toml");
     std::fs::write(
         &other,
-        text.replace(
+        text.replace_exactly(
             "name = \"dense-fixture\"",
             "name = \"dense-fixture\"\nretrieval = { dense_weight = 0.25, source_cap = 0 }",
+            1,
         ),
     )
     .unwrap();
@@ -729,7 +737,11 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     }
     assert!(found_window, "continuation retains the per-document window");
     let other = root.join("other-list-subject.toml");
-    std::fs::write(&other, text.replace("fixture-subject", "other-subject")).unwrap();
+    std::fs::write(
+        &other,
+        text.replace_exactly("fixture-subject", "other-subject", 1),
+    )
+    .unwrap();
     let identity_only = success(&other, &["writer", "commit"]);
     assert_eq!(
         identity_only["publication_id"],
@@ -745,9 +757,10 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     let revoked = root.join("list-revoked.toml");
     std::fs::write(
         &revoked,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -838,9 +851,10 @@ async fn tools_fetch_refuses_unreadable_locator_index_on_storage() {
     let proxied = root.join("unreadable-locator.toml");
     std::fs::write(
         &proxied,
-        text.replace(&endpoint, &proxy).replace(
+        text.replace_exactly(&endpoint, &proxy, 1).replace_exactly(
             &root.join("mirror").display().to_string(),
             &root.join("locator-mirror").display().to_string(),
+            1,
         ),
     )
     .unwrap();
@@ -868,7 +882,7 @@ async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
     let address = free_address();
     configure(&config, &address, "");
     if positions {
-        let text = std::fs::read_to_string(&config).unwrap().replacen(
+        let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
             "[namespace]\n",
             "[namespace]\nfts_positions = true\n",
             1,
@@ -1114,7 +1128,7 @@ async fn tools_aggregate_counts_as_the_json_route_does_on_storage() {
     let bound = root.join("bounded.toml");
     std::fs::write(
         &bound,
-        text.replace("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1"),
+        text.replace_exactly("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1", 1),
     )
     .unwrap();
     error(
@@ -1149,9 +1163,10 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     let variable = |name: &str| format!("FYRR_TEST_COUNT_{}", name.to_uppercase());
     let (config, root) = setup();
     let text = std::fs::read_to_string(&config).unwrap();
-    let prefix = text.split("[[sources]]").next().unwrap().replace(
+    let prefix = text.split("[[sources]]").next().unwrap().replace_exactly(
         "stdio_readers = [\"grp:allow\"]",
         "stdio_readers = [\"grp:ten\"]",
+        1,
     );
     let mut text = format!(
         "{prefix}\n[[sources]]\nid='allowed'\ntype='sentinel-docs'\npermissions='sync'\nintervals={{ permissions='30m' }}\n[sources.scope]\nfixture='{}'\n\
@@ -1212,7 +1227,7 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
-        text.replace("readers=['grp:all']", "readers=['grp:none']"),
+        text.replace_exactly("readers=['grp:all']", "readers=['grp:none']", 1),
     )
     .unwrap();
     let armed = Arc::new(AtomicBool::new(false));
@@ -1236,9 +1251,9 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     let proxied = root.join("proxied.toml");
     std::fs::write(
         &proxied,
-        text.replace(&endpoint, &proxy)
-            .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0")
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        text.replace_exactly(&endpoint, &proxy, 1)
+            .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1)
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let reader = Reader::start_appended(&proxied, &root, |address, base| {
@@ -1442,20 +1457,23 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     let fewer = root.join("fewer.toml");
     std::fs::write(
         &fewer,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:ten\"]",
             "stdio_readers = [\"grp:one\"]",
+            1,
         ),
     )
     .unwrap();
     writer(&fewer, "commit");
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while ask("aggregate") != Some(1) {
-        assert!(
-            std::time::Instant::now() < until,
-            "the rights never changed"
-        );
-    }
+    wait_until(
+        "the rights change",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::ZERO,
+        || match ask("aggregate") {
+            Some(1) => Ok(()),
+            count => Err(count),
+        },
+    );
     assert_eq!(ask("listing"), Some(1));
     assert_eq!(ask("search"), Some(1));
     assert_eq!(ask("listing"), Some(1));
@@ -1477,14 +1495,16 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         assert!(roots(&listed("all", page).await).is_empty(), "{offset}");
     }
     writer(&config, "commit");
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while counted("all", &Value::Null).await != 100 {
-        assert!(
-            std::time::Instant::now() < until,
-            "the rights never returned"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "the rights return",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(100),
+        async || {
+            let count = counted("all", &Value::Null).await;
+            (count == 100).then_some(()).ok_or(count)
+        },
+    )
+    .await;
 
     armed.store(true, Ordering::SeqCst);
     let refused = reqwest::Client::new()

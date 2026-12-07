@@ -51,13 +51,15 @@ impl Service {
         // with what it deletes.
         let text = std::fs::read_to_string(config)
             .unwrap()
-            .replace(
+            .replace_exactly(
                 "\"]\n[sources.scope]",
                 "\"]\n[sources.intervals]\ncontent='90d'\nreconcile='90d'\n[sources.scope]",
+                2,
             )
-            .replace(
+            .replace_exactly(
                 "permissions='5m'\nmembers='5m'",
                 "content='90d'\nreconcile='90d'\npermissions='90d'\nmembers='90d'",
+                1,
             );
         assert_eq!(text.matches("content='90d'").count(), 3);
         std::fs::write(config, format!("{text}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={{env='SCIM_TOKEN'}}\nsync_interval='5m'\n[writer.commit]\ncoalescing_timer='10m'\n[writer.serve.admin]\nlisten='{address}'\noperator_token={{env='OP_TOKEN'}}\n")).unwrap();
@@ -83,26 +85,28 @@ impl Service {
                 .build()
                 .unwrap(),
         };
-        for _ in 0..100 {
-            if ready_request(
-                &mut service.child,
-                &root.join("service.stderr"),
-                service
-                    .client
-                    .get(format!(
-                        "{}/scim/v2/ServiceProviderConfig",
-                        service.endpoint
-                    ))
-                    .bearer_auth(SCIM_TOKEN),
-            )
-            .await
-            .is_some_and(|status| status.is_success())
-            {
-                return service;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("writer HTTP startup deadline");
+        wait_until_async(
+            "the writer answers SCIM",
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            async || {
+                let status = ready_request(
+                    &mut service.child,
+                    &root.join("service.stderr"),
+                    service
+                        .client
+                        .get(format!(
+                            "{}/scim/v2/ServiceProviderConfig",
+                            service.endpoint
+                        ))
+                        .bearer_auth(SCIM_TOKEN),
+                )
+                .await;
+                status.filter(|status| status.is_success()).ok_or(status)
+            },
+        )
+        .await;
+        service
     }
     async fn request(
         &self,
@@ -214,9 +218,10 @@ async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
     for config in [&worker, &commit] {
         let text = std::fs::read_to_string(config).unwrap();
         assert_eq!(text.matches("[identity]\n").count(), 1);
-        let lowered = text.replace(
+        let lowered = text.replace_exactly(
             "[identity]\n",
             "[identity]\nmax_state_bytes='1MiB'\nmax_snapshot_bytes='1MiB'\n",
+            1,
         );
         std::fs::write(config, lowered).unwrap();
     }
@@ -970,13 +975,15 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
         let real_issuer = format!("{endpoint}/realms/{realm}");
         let config_text = std::fs::read_to_string(&commit)
             .unwrap()
-            .replace(
+            .replace_exactly(
                 &format!("endpoint='{endpoint}'"),
                 &format!("endpoint='{proxy}'"),
+                1,
             )
-            .replace(
+            .replace_exactly(
                 "provider='keycloak'",
                 &format!("provider='keycloak'\nissuer='{real_issuer}'"),
+                1,
             );
         std::fs::write(&truncated_config, config_text).unwrap();
         let before = state(&commit).await;
@@ -1081,17 +1088,19 @@ impl Service {
     /// The end of the storage log once the service and the source workers it
     /// woke have made no request for two windows in a row.
     async fn quiet(&self) -> u64 {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let mut quiet = 0;
-        let mut mark = self.mark();
-        while quiet < 2 {
-            assert!(Instant::now() < deadline, "storage requests never settled");
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let now = self.mark();
-            quiet = if now == mark { quiet + 1 } else { 0 };
-            mark = now;
-        }
-        mark
+        let (mut quiet, mut mark) = (0, None);
+        wait_until_async(
+            "storage requests settle",
+            Duration::from_secs(120),
+            Duration::from_secs(2),
+            async || {
+                let now = self.mark();
+                quiet = if mark == Some(now) { quiet + 1 } else { 0 };
+                mark = Some(now);
+                if quiet == 2 { Ok(now) } else { Err(now) }
+            },
+        )
+        .await
     }
     /// The storage requests of the service between `from` and `to`, as
     /// `METHOD kind`, in order. An object no longer stored, or never stored, is

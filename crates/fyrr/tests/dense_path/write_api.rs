@@ -12,11 +12,19 @@ use std::time::{Duration, Instant};
 /// Waits until no other data files than `before` are left: those of a refused
 /// request are removed beside its answer.
 async fn removed(config: &Path, before: &std::collections::BTreeSet<String>) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !objects(config, "dataset.lance/data").is_subset(before) {
-        assert!(Instant::now() < deadline, "the rows are not removed");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        "the rows are removed",
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+        async || {
+            let left: Vec<_> = objects(config, "dataset.lance/data")
+                .difference(before)
+                .cloned()
+                .collect();
+            if left.is_empty() { Ok(()) } else { Err(left) }
+        },
+    )
+    .await
 }
 
 /// Another process on the storage of the one that listens on `address`.
@@ -24,7 +32,11 @@ async fn another(config: &Path, root: &Path, address: std::net::SocketAddr, name
     let own = free_address();
     let text = std::fs::read_to_string(config).unwrap();
     let path = config.with_file_name(format!("{name}.toml"));
-    std::fs::write(&path, text.replace(&address.to_string(), &own.to_string())).unwrap();
+    std::fs::write(
+        &path,
+        text.replace_exactly(&address.to_string(), &own.to_string(), 1),
+    )
+    .unwrap();
     let logs = root.join(name);
     std::fs::create_dir_all(&logs).unwrap();
     Writer::start(&path, &logs, own).await
@@ -589,9 +601,11 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
     let own = root.join(format!("{other}.toml"));
     std::fs::write(
         &own,
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("name = \"dense-fixture\"", &format!("name = \"{other}\"")),
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
+            "name = \"dense-fixture\"",
+            &format!("name = \"{other}\""),
+            1,
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -1242,9 +1256,11 @@ async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() 
     let own = root.join(format!("{doomed}.toml"));
     std::fs::write(
         &own,
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("name = \"dense-fixture\"", &format!("name = \"{doomed}\"")),
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
+            "name = \"dense-fixture\"",
+            &format!("name = \"{doomed}\""),
+            1,
+        ),
     )
     .unwrap();
     let published = async |config: &Path| {
@@ -1388,14 +1404,16 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
     // Maintenance in its own time would shift the versions.
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace(
+        .replace_exactly(
             "[writer.serve.admin]",
             "[writer.serve]\nmaintenance=false\n[writer.serve.admin]",
+            1,
         )
         // A namespace that was deleted is created again once the deleter's lease is over.
-        .replace(
+        .replace_exactly(
             "coalescing_timer",
             "# fyrr-test-lease-ttl = 15s\ncoalescing_timer",
+            1,
         );
     let texts: Vec<String> = (0..6).map(|n| format!("entry {n}")).collect();
     embed(&root, &texts.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1417,15 +1435,15 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
     let service = root.join("service.toml");
     std::fs::write(
         &service,
-        text.replace(&endpoint, &observed)
-            .replace("coalescing_timer='10m'", "coalescing_timer='1s'"),
+        text.replace_exactly(&endpoint, &observed, 1)
+            .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1),
     )
     .unwrap();
     let writer = Writer::start(&service, &root, address).await;
     let (other, elsewhere) = (root.join("other.toml"), free_address());
     std::fs::write(
         &other,
-        text.replace(&address.to_string(), &elsewhere.to_string()),
+        text.replace_exactly(&address.to_string(), &elsewhere.to_string(), 1),
     )
     .unwrap();
     let logs = root.join("other");
@@ -1435,7 +1453,7 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
     let own = root.join("again.toml");
     std::fs::write(
         &own,
-        text.replace("name = \"dense-fixture\"", &format!("name = \"{name}\"")),
+        text.replace_exactly("name = \"dense-fixture\"", &format!("name = \"{name}\""), 1),
     )
     .unwrap();
     let write = async |writer: &Writer, ids: &[String]| {
@@ -1612,7 +1630,7 @@ async fn identity_write_api_writes_to_many_namespaces_from_one_process_on_storag
         let own = root.join(format!("{name}.toml"));
         std::fs::write(
             &own,
-            text.replace("name = \"dense-fixture\"", &format!("name = \"{name}\"")),
+            text.replace_exactly("name = \"dense-fixture\"", &format!("name = \"{name}\""), 1),
         )
         .unwrap();
         assert_eq!(hits(&own, text_of), [format!("doc-{name}")], "{name}");
@@ -2193,9 +2211,10 @@ async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_
     std::fs::write(&policy, declared).unwrap();
     std::fs::write(storage(&config).join("head.json"), head.to_string()).unwrap();
     let text = std::fs::read_to_string(&config).unwrap();
-    let file = text.replace(
+    let file = text.replace_exactly(
         "open = true\n",
         "open = true\n[namespace.attributes]\nid = 'int'\n",
+        1,
     );
     std::fs::write(&config, file).unwrap();
 
@@ -2404,11 +2423,21 @@ async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Waits up to `timeout` until the writer process, sent `TERM`, has exited.
+async fn exits(writer: &mut Writer, timeout: Duration) {
+    wait_until_async(
+        "the writer exits",
+        timeout,
+        Duration::from_millis(50),
+        async || writer.child.try_wait().unwrap().ok_or("running"),
+    )
+    .await;
+}
+
 /// Waits until the provider holds `count` embedding calls.
 /// Waits until the provider, which holds its calls, was asked for `text`:
 /// another call, such as a check of the model, does not count.
 async fn held(root: &FixtureRoot, text: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
     let asked = || {
         root.embedding
             .state
@@ -2422,10 +2451,16 @@ async fn held(root: &FixtureRoot, text: &str) {
                     .is_some_and(|inputs| inputs.iter().any(|input| input == text))
             })
     };
-    while root.embedding.held() == 0 || !asked() {
-        assert!(Instant::now() < deadline, "no embedding of {text} is held");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        &format!("an embedding of {text} is held"),
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+        async || {
+            let held = root.embedding.held();
+            (held > 0 && asked()).then_some(()).ok_or(held)
+        },
+    )
+    .await
 }
 
 /// A write that brings its vectors is prepared and published while a larger
@@ -2639,10 +2674,11 @@ async fn identity_write_api_bodies_in_preparation_stay_within_the_largest_body_o
     // A body of at most 256 KiB.
     let text = std::fs::read_to_string(&config).unwrap();
     let text = text
-        .replace("threads=2", "threads=2\ndocument_max_bytes='64KiB'")
-        .replace(
+        .replace_exactly("threads=2", "threads=2\ndocument_max_bytes='64KiB'", 1)
+        .replace_exactly(
             "coalescing_timer='10m'",
             "coalescing_timer='10m'\ngroup_max_bytes='256KiB'",
+            1,
         );
     std::fs::write(&config, text).unwrap();
     let writer = Writer::start(&config, &root, address).await;
@@ -2774,7 +2810,6 @@ async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_stor
     let waiting = tokio::spawn(send("stopped"));
     staged(&config, data, 1).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let stopping = Instant::now();
     Command::new("kill")
         .args(["-TERM", &writer.child.id().to_string()])
         .status()
@@ -2785,10 +2820,7 @@ async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_stor
         answer.json::<Value>().await.unwrap(),
         json!({"error": "unavailable"})
     );
-    while writer.child.try_wait().unwrap().is_none() {
-        assert!(stopping.elapsed() < Duration::from_secs(30), "it stops");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    exits(&mut writer, Duration::from_secs(30)).await;
     lease.release().await.unwrap();
     drop(writer);
     assert_eq!(objects(&config, "dataset.lance/data").len(), data);
@@ -2882,18 +2914,12 @@ async fn identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_
     // The first tick of the directory timer starts a pull, which waits for Keycloak.
     let mut writer = Writer::start_with(&config, &root, address, &token).await;
     keycloak.arrived(1);
-    let stopping = Instant::now();
     Command::new("kill")
         .args(["-TERM", &writer.child.id().to_string()])
         .status()
         .unwrap();
-    while writer.child.try_wait().unwrap().is_none() {
-        assert!(
-            stopping.elapsed() < Duration::from_secs(14),
-            "it stops only at the read's own timeout"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // It stops at the read's own timeout.
+    exits(&mut writer, Duration::from_secs(14)).await;
     let loaded = fyrr_core::config::load(&config).unwrap();
     let lease = fyrr_writer::lease::LeaseGuard::acquire(&loaded.config)
         .await
@@ -2935,7 +2961,7 @@ async fn identity_write_api_a_publication_refused_after_a_stop_is_logged_on_stor
     );
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace(&endpoint, &proxy)
+        .replace_exactly(&endpoint, &proxy, 1)
         + &format!(
             "\n[identity.directory]\nprovider = 'snapshot'\nsnapshot_file = '{}'\n\
              sync_interval = '15m'\n",
@@ -2951,11 +2977,7 @@ async fn identity_write_api_a_publication_refused_after_a_stop_is_logged_on_stor
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     gate.release();
-    let stopping = Instant::now();
-    while writer.child.try_wait().unwrap().is_none() {
-        assert!(stopping.elapsed() < Duration::from_secs(60), "it stops");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    exits(&mut writer, Duration::from_secs(60)).await;
     let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(
         log.contains("writer_service event=directory_pull_failed code=storage_unavailable"),
@@ -3222,14 +3244,22 @@ async fn identity_write_api_answers_before_the_rows_of_a_refused_write_are_remov
             .status()
             .unwrap();
         let mut held = true;
-        while writer.child.try_wait().unwrap().is_none() {
-            assert!(stopping.elapsed() < Duration::from_secs(20), "it stops");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            if answered && held && stopping.elapsed() > Duration::from_secs(1) {
-                gate.release();
-                held = false;
-            }
-        }
+        wait_until_async(
+            "the writer exits",
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            async || {
+                if let Some(exit) = writer.child.try_wait().unwrap() {
+                    return Ok(exit);
+                }
+                if answered && held && stopping.elapsed() > Duration::from_secs(1) {
+                    gate.release();
+                    held = false;
+                }
+                Err("running")
+            },
+        )
+        .await;
         // A writer that stops waits for the removal, but not for long.
         assert_eq!(held, !answered);
         gate.release();
@@ -3866,13 +3896,20 @@ async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_stor
         }
         let sequence = super::hosts::publication(&config).await.1.sequence;
         assert_eq!(sequence, 3 + u64::from(takeover), "{case}");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while lost != Some(false) && !objects(&config, "dataset.lance/data").is_disjoint(&rows) {
-            assert!(
-                Instant::now() < deadline,
-                "{case}: the rows are not removed"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        if lost != Some(false) {
+            wait_until_async(
+                &format!("{case}: the rows are removed"),
+                Duration::from_secs(30),
+                Duration::from_millis(20),
+                async || {
+                    let left: Vec<_> = objects(&config, "dataset.lance/data")
+                        .intersection(&rows)
+                        .cloned()
+                        .collect();
+                    if left.is_empty() { Ok(()) } else { Err(left) }
+                },
+            )
+            .await;
         }
         drop(writer);
         let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
@@ -3941,9 +3978,10 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
         let text = std::fs::read_to_string(&config).unwrap();
         std::fs::write(
             &config,
-            text.replace(
+            text.replace_exactly(
                 "coalescing_timer",
                 "# fyrr-test-lease-ttl = 5s\ncoalescing_timer",
+                1,
             ),
         )
         .unwrap();
@@ -4404,7 +4442,7 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
-        text.replacen(
+        text.replace_exactly(
             "[writer]\nthreads=2\n",
             "[writer]\nthreads=2\ndocument_max_bytes='64KiB'\n",
             1,
@@ -4460,7 +4498,7 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
-        text.replacen(
+        text.replace_exactly(
             "[writer.commit]\n",
             &format!("[writer.commit]\ngroup_max_bytes='{low}B'\n"),
             1,
@@ -4476,7 +4514,7 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
         .to_owned();
     std::fs::write(
         &config,
-        text.replacen(&listen, &format!("listen='{address}'"), 1),
+        text.replace_exactly(&listen, &format!("listen='{address}'"), 1),
     )
     .unwrap();
     let writer = Writer::start(&config, &root, address).await;

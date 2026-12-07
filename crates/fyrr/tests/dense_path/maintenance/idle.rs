@@ -25,11 +25,12 @@ impl Deployment {
         // The namespace of connector sources that this file configures.
         let text = std::fs::read_to_string(&config).unwrap();
         let sources = config.with_file_name("sources.toml");
-        std::fs::write(&sources, text.replace("dense-fixture", "shop-b")).unwrap();
+        std::fs::write(&sources, text.replace_exactly("dense-fixture", "shop-b", 1)).unwrap();
         configure(&config, &address, "open = true");
-        let text = std::fs::read_to_string(&config).unwrap().replace(
+        let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
             "coalescing_timer='10m'",
             "# fyrr-test-lease-ttl = 5s\ncoalescing_timer='1s'",
+            1,
         );
         std::fs::write(&config, text).unwrap();
         success(&config, &["writer", "namespace", "create"]);
@@ -44,7 +45,7 @@ impl Deployment {
     fn of(&self, name: &str) -> PathBuf {
         let path = self.config.with_file_name(format!("{name}.toml"));
         let text = std::fs::read_to_string(&self.config).unwrap();
-        std::fs::write(&path, text.replace("dense-fixture", name)).unwrap();
+        std::fs::write(&path, text.replace_exactly("dense-fixture", name, 1)).unwrap();
         path
     }
 
@@ -85,9 +86,8 @@ impl Deployment {
     fn long_lease(&self, from: &str, extra: &str) -> PathBuf {
         let path = self.config.with_file_name("long-lease.toml");
         let text = std::fs::read_to_string(&self.config).unwrap();
-        assert!(text.contains(from));
-        let text = text.replace("# fyrr-test-lease-ttl = 5s\n", "");
-        std::fs::write(&path, text.replace(from, extra)).unwrap();
+        let text = text.replace_exactly("# fyrr-test-lease-ttl = 5s\n", "", 1);
+        std::fs::write(&path, text.replace_exactly(from, extra, 1)).unwrap();
         path
     }
 
@@ -95,10 +95,9 @@ impl Deployment {
     async fn another(&self, name: &str, from: &str, to: &str) -> Writer {
         let own = free_address();
         let text = std::fs::read_to_string(&self.config).unwrap();
-        assert!(text.contains(from));
         let text = text
-            .replace(&self.address.to_string(), &own.to_string())
-            .replace(from, to);
+            .replace_exactly(&self.address.to_string(), &own.to_string(), 1)
+            .replace_exactly(from, to, 1);
         let config = self.config.with_file_name(format!("{name}.toml"));
         std::fs::write(&config, text).unwrap();
         let logs = self.root.join(name);
@@ -124,32 +123,54 @@ impl Deployment {
         before: Option<chrono::DateTime<chrono::Utc>>,
     ) -> chrono::DateTime<chrono::Utc> {
         let config = self.of(name);
-        let began = Instant::now();
-        loop {
-            let at = publication(&config).await.1.maintenance_completed_at;
-            if at > before {
-                self.free(name).await;
-                return at.unwrap();
-            }
-            assert!(began.elapsed() < LIMIT, "{name}: {}", self.log());
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let at = wait_until_async(
+            &format!("{name} is maintained"),
+            LIMIT,
+            Duration::from_millis(50),
+            async || {
+                let at = publication(&config).await.1.maintenance_completed_at;
+                if at > before {
+                    Ok(at.unwrap())
+                } else {
+                    Err(self.log())
+                }
+            },
+        )
+        .await;
+        self.free(name).await;
+        at
     }
 
     /// Nobody holds the lease of the namespace.
     async fn free(&self, name: &str) {
         let config = self.of(name);
-        let began = Instant::now();
-        let now = fyrr_core::clock::now;
-        while publication(&config)
-            .await
-            .0
-            .lease
-            .is_some_and(|l| l.expires_at > now())
-        {
-            assert!(began.elapsed() < LIMIT, "{name}: {}", self.log());
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        wait_until_async(
+            &format!("nobody holds the lease of {name}"),
+            LIMIT,
+            Duration::from_millis(50),
+            async || {
+                let lease = publication(&config).await.0.lease;
+                match lease.filter(|l| l.expires_at > fyrr_core::clock::now()) {
+                    Some(_) => Err(self.log()),
+                    None => Ok(()),
+                }
+            },
+        )
+        .await
+    }
+
+    /// Waits until the service has logged `text`.
+    async fn logged(&self, text: &str) {
+        wait_until_async(
+            &format!("the service logs {text}"),
+            LIMIT,
+            Duration::from_millis(20),
+            async || {
+                let log = self.log();
+                if log.contains(text) { Ok(()) } else { Err(log) }
+            },
+        )
+        .await
     }
 
     fn log(&self) -> String {
@@ -195,11 +216,17 @@ async fn ticks(log: &Path, count: usize) {
             })
             .sum::<usize>()
     };
-    let (before, began) = (idle(), Instant::now());
-    while idle() < before + count {
-        assert!(began.elapsed() < LIMIT, "the timer does not tick");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let before = idle();
+    wait_until_async(
+        &format!("the timer ticks {count} times"),
+        LIMIT,
+        Duration::from_millis(50),
+        async || {
+            let ticks = idle() - before;
+            (ticks >= count).then_some(()).ok_or(ticks)
+        },
+    )
+    .await
 }
 
 async fn post(writer: &Writer, name: &str, body: &Value) {
@@ -387,11 +414,17 @@ async fn maintenance_of_an_idle_namespace_waits_for_no_lease_on_storage() {
         }
     };
     let (_guard, writer) = deployment.serve_behind(hook).await;
-    let began = Instant::now();
-    while seen.lock().unwrap().0 == 0 {
-        assert!(began.elapsed() < LIMIT, "not looked at");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        "the head is looked at",
+        LIMIT,
+        Duration::from_millis(20),
+        async || {
+            (seen.lock().unwrap().0 > 0)
+                .then_some(())
+                .ok_or("not looked at")
+        },
+    )
+    .await;
     deployment.ticks(2).await;
     assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), (1, Vec::new()));
     lease.release().await.unwrap();
@@ -401,11 +434,7 @@ async fn maintenance_of_an_idle_namespace_waits_for_no_lease_on_storage() {
     reached(&held).await;
     let lease = held_lease(&deployment.of("shop-b")).await;
     go.store(true, Ordering::SeqCst);
-    let began = Instant::now();
-    while !deployment.log().contains("event=committer_busy") {
-        assert!(began.elapsed() < LIMIT, "{}", deployment.log());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    deployment.logged("event=committer_busy").await;
     deployment.ticks(2).await;
     let (heads, others) = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(heads, 2);
@@ -498,8 +527,8 @@ async fn maintenance_leaves_an_idle_namespace_of_connector_sources_on_storage() 
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("dense-fixture", "shop-primary")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'");
+        .replace_exactly("dense-fixture", "shop-primary", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1);
     std::fs::write(&config, text).unwrap();
     success(&config, &["writer", "namespace", "create"]);
     let looked = Arc::new(AtomicBool::new(false));
@@ -587,13 +616,16 @@ async fn maintenance_of_idle_namespaces_lets_a_write_pass_after_one_step_on_stor
     let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(4, 1024)}]});
     let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, "shop-d", &body), async {
         let data = storage_of(&deployment.config, "shop-d").join("dataset.lance/data");
-        let began = Instant::now();
-        while std::fs::read_dir(&data).is_ok_and(|mut files| files.next().is_none())
-            || !data.exists()
-        {
-            assert!(began.elapsed() < LIMIT, "the rows are not written");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until_async(
+            "the rows are written",
+            LIMIT,
+            Duration::from_millis(20),
+            async || {
+                let written = std::fs::read_dir(&data).map_or(0, Iterator::count);
+                (written > 0).then_some(()).ok_or("no data file")
+            },
+        )
+        .await;
         // Answered after the request before it is handed to the committer.
         assert_eq!(writer.post(WRITE_KEY, "shop-d", &json!({})).await.0, 400);
         go.store(true, Ordering::SeqCst);
@@ -667,11 +699,18 @@ async fn maintenance_of_a_namespace_replaced_by_one_of_connector_sources_ends_on
         serde_json::from_slice(&std::fs::read(path.join("head.json")).unwrap()).unwrap();
     let generations = (objects("policy"), objects("identity"));
     go.store(true, Ordering::SeqCst);
-    let began = Instant::now();
-    while *taken.lock().unwrap() < 2 {
-        assert!(began.elapsed() < LIMIT, "{}", deployment.log());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        "two leases are taken",
+        LIMIT,
+        Duration::from_millis(20),
+        async || {
+            let count = *taken.lock().unwrap();
+            (count >= 2)
+                .then_some(())
+                .ok_or_else(|| (count, deployment.log()))
+        },
+    )
+    .await;
     deployment.ticks(2).await;
     let now: Value =
         serde_json::from_slice(&std::fs::read(path.join("head.json")).unwrap()).unwrap();
@@ -736,21 +775,16 @@ async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
         }
     }));
     let watch = async {
-        let began = Instant::now();
-        while !deployment.log().contains("writer_busy holder=") {
-            assert!(began.elapsed() < LIMIT, "{}", deployment.log());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        deployment.logged("writer_busy holder=").await;
         go.store(true, Ordering::SeqCst);
         // Within the lease, which the schema changes would get then.
-        let began = Instant::now();
-        while !looked.load(Ordering::SeqCst) {
-            assert!(
-                began.elapsed() < Duration::from_secs(40),
-                "the look stopped"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until_async(
+            "the look goes on",
+            Duration::from_secs(40),
+            Duration::from_millis(20),
+            async || looked.load(Ordering::SeqCst).then_some(()).ok_or("stopped"),
+        )
+        .await;
         assert!(
             !deployment.log().contains("event=maintained"),
             "{}",
@@ -833,11 +867,7 @@ async fn maintenance_of_an_idle_namespace_keeps_its_place_behind_long_turns_on_s
         writer.post(WRITE_KEY, "dense-fixture", &body).await.0
     };
     let rest = async {
-        let began = Instant::now();
-        while !deployment.log().contains("writer_busy holder=") {
-            assert!(began.elapsed() < LIMIT, "{}", deployment.log());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        deployment.logged("writer_busy holder=").await;
         go.store(true, Ordering::SeqCst);
         reached(&looked).await;
         let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(4, 1024)}]});
@@ -920,11 +950,7 @@ async fn maintenance_of_an_idle_namespace_passed_over_keeps_its_place_behind_lon
         writer.post(WRITE_KEY, "dense-fixture", &body).await.0
     };
     let rest = async {
-        let began = Instant::now();
-        while !deployment.log().contains("writer_busy holder=") {
-            assert!(began.elapsed() < LIMIT, "{}", deployment.log());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        deployment.logged("writer_busy holder=").await;
         go.store(true, Ordering::SeqCst);
         let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(6, 1024)}]});
         post(&writer, "shop-e", &body).await;

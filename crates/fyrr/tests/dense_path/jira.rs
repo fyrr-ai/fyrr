@@ -311,10 +311,11 @@ async fn jira_issue_key_attribute_finds_one_issue_for_a_permitted_subject_on_sto
         &denied,
         std::fs::read_to_string(&worker)
             .unwrap()
-            .replace("fixture-subject", "no-grants-subject")
-            .replace(
+            .replace_exactly("fixture-subject", "no-grants-subject", 1)
+            .replace_exactly(
                 "stdio_readers = [\"grp:allow\"]",
                 "stdio_readers = [\"grp:nobody\"]",
+                1,
             ),
     )
     .unwrap();

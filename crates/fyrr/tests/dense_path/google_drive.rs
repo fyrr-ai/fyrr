@@ -10,7 +10,7 @@ use super::*;
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::EnvelopePayload;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const OWNER: &str = "owner@example.test";
 /// The stdio subject of the reader; the Directory snapshot links it by e-mail.
@@ -110,9 +110,10 @@ impl Drive {
 /// intervals, limits.
 fn fixture(drive: &Drive, keys: &str) -> (PathBuf, PathBuf, FixtureRoot) {
     let (config, root) = setup();
-    let text = std::fs::read_to_string(&config).unwrap().replace(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "stdio_user = \"fixture-subject\"",
         &format!("stdio_user = \"{READER}\""),
+        1,
     );
     std::fs::write(
         &config,
@@ -481,15 +482,23 @@ async fn google_drive_killed_worker_resumes_and_a_full_rescan_keeps_deletes_on_s
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while drive.server.call_async("parked", json!({})).await != 1 {
-        assert!(
-            sync.try_wait().unwrap().is_none(),
-            "the sync ended before its third page"
-        );
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    wait_until_async(
+        "the sync parks on its third page",
+        Duration::from_secs(120),
+        Duration::from_millis(25),
+        async || {
+            let parked = drive.server.call_async("parked", json!({})).await;
+            if parked == 1 {
+                return Ok(());
+            }
+            assert!(
+                sync.try_wait().unwrap().is_none(),
+                "the sync ended before its third page"
+            );
+            Err(parked)
+        },
+    )
+    .await;
     let killed = Command::new("pkill")
         .args(["-KILL", "-P", &sync.id().to_string()])
         .status()

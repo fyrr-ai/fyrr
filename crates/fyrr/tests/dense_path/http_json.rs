@@ -449,10 +449,10 @@ async fn identity_http_json_query_is_budgeted_by_its_body_on_storage() {
     // result, about two bodies, does not.
     let budgeted = root.join("budgeted.toml");
     let config = std::fs::read_to_string(&worker).unwrap();
-    assert!(config.contains("[reader]\n"));
-    let config = config.replace(
+    let config = config.replace_exactly(
         "[reader]\n",
         &format!("[reader]\nmax_response_bytes={}\n", size * 3 / 2),
+        1,
     );
     std::fs::write(&budgeted, config).unwrap();
     let reader = Reader::start(&budgeted, &root, &issuer, 1000, 1000).await;

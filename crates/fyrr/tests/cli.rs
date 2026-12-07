@@ -3,6 +3,7 @@
 //! service's required configuration, and the reader-only build's missing writer.
 
 use crate::common;
+use common::ReplaceExactly;
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -151,9 +152,10 @@ fn config_check_rejects_unknown_fields_and_inline_secrets() {
 
     let inline = temp_config(
         "inline",
-        &example.replace(
+        &example.replace_exactly(
             "secret_access_key = { env = \"FYRR_S3_SECRET_ACCESS_KEY\" }",
             &format!("secret_access_key = \"{SENTINEL}\""),
+            1,
         ),
     );
     let output = fyrr(
@@ -357,9 +359,10 @@ fn config_show_never_prints_inline_secrets() {
     let example = std::fs::read_to_string(common::example_config()).expect("example");
     let inline = temp_config(
         "show-inline",
-        &example.replace(
+        &example.replace_exactly(
             "api_token = { env = \"FYRR_JIRA_API_TOKEN\" }",
             &format!("api_token = \"{SENTINEL}\""),
+            1,
         ),
     );
     let output = fyrr(&["--config", &config_arg(&inline), "config", "show"], true);

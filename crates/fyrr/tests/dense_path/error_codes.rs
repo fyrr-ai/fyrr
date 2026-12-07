@@ -195,7 +195,7 @@ fn a_search_names_a_budget_it_cannot_meet_and_rows_that_fail_their_revision_on_l
     // no generation's warm claims and native cache.
     let small = config.with_file_name("small.toml");
     let text = std::fs::read_to_string(&config).unwrap();
-    let text = text.replace("[reader]", "[reader]\nmemory_max_bytes = \"300MiB\"");
+    let text = text.replace_exactly("[reader]", "[reader]\nmemory_max_bytes = \"300MiB\"", 1);
     std::fs::write(&small, text).unwrap();
     refuses(
         &small,

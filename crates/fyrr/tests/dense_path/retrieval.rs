@@ -83,9 +83,10 @@ async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
         ("selective", vec!["allowed"]),
         ("correlated", vec!["correlated"]),
     ] {
-        let cohort_text = text.replace(
+        let cohort_text = text.replace_exactly(
             "stdio_user = \"fixture-subject\"",
             &format!("stdio_user = \"fixture-{cohort}@example.test\""),
+            1,
         );
         for publication in 0..2 {
             if publication == 1 && cohort == "broad" {
@@ -109,21 +110,21 @@ async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
                             .unwrap()
                             .success()
                     );
-                    let started = std::time::Instant::now();
-                    loop {
-                        let result = client
-                            .call("search", json!({"query":"routing-only query", "limit":10}));
-                        assert_eq!(result["isError"], false, "{result}");
-                        if result["structuredContent"]["metadata"]["publication_id"] == publication
-                        {
-                            break;
-                        }
-                        assert!(
-                            started.elapsed() < std::time::Duration::from_secs(60),
-                            "live generation did not switch"
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
+                    wait_until(
+                        "the live generation switches",
+                        std::time::Duration::from_secs(60),
+                        std::time::Duration::from_millis(25),
+                        || {
+                            let result = client
+                                .call("search", json!({"query":"routing-only query", "limit":10}));
+                            assert_eq!(result["isError"], false, "{result}");
+                            let serving =
+                                &result["structuredContent"]["metadata"]["publication_id"];
+                            (*serving == publication)
+                                .then_some(())
+                                .ok_or(serving.clone())
+                        },
+                    );
                 }
             }
             let cohort_config = root.join(format!("{cohort}.toml"));
@@ -200,7 +201,11 @@ async fn retrieval_publication_authorization_cache_budget_on_storage() {
     use fyrr_core::directory::{DirectoryGroup, DirectoryUser};
     let (config, root) = setup();
     let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(&config, text.replace("[reader]", "[reader]\nconcurrency=2")).unwrap();
+    std::fs::write(
+        &config,
+        text.replace_exactly("[reader]", "[reader]\nconcurrency=2", 1),
+    )
+    .unwrap();
     success(&config, &["writer", "namespace", "create"]);
     let loaded = fyrr_core::config::load(&config).unwrap().config;
     let mut directory = super::directory::snapshot(&loaded, "scim");

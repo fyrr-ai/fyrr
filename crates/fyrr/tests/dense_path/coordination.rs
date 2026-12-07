@@ -46,9 +46,10 @@ async fn coordination_crash_boundaries_on_storage() {
         if policy_only {
             for config in [&worker, &committer] {
                 // A source's fixed readers are policy; the namespace's settings are not.
-                let text = std::fs::read_to_string(config).unwrap().replace(
+                let text = std::fs::read_to_string(config).unwrap().replace_exactly(
                     "permissions = \"fixed\"\nreaders = [\"grp:allow\"]",
                     "permissions = \"fixed\"\nreaders = [\"grp:allow\", \"grp:extra\"]",
+                    1,
                 );
                 std::fs::write(config, text).unwrap();
             }
@@ -76,7 +77,7 @@ async fn coordination_crash_boundaries_on_storage() {
             &proxied,
             std::fs::read_to_string(&committer)
                 .unwrap()
-                .replace(&endpoint, &proxy),
+                .replace_exactly(&endpoint, &proxy, 1),
         )
         .unwrap();
         let mut process = CommitProcess::spawn(&proxied, Arc::new(AtomicBool::new(false)));
@@ -181,7 +182,7 @@ async fn coordination_busy_and_expired_holder_on_storage() {
             &slow,
             std::fs::read_to_string(&committer)
                 .unwrap()
-                .replace(&endpoint, &proxy),
+                .replace_exactly(&endpoint, &proxy, 1),
         )
         .unwrap();
         let mut old = CommitProcess::spawn(&slow, Arc::new(AtomicBool::new(false)));
@@ -304,7 +305,7 @@ async fn coordination_stale_publish_preserves_authoritative_head(backend: Backen
                 &proxied,
                 std::fs::read_to_string(&config)
                     .unwrap()
-                    .replace(&endpoint, &proxy),
+                    .replace_exactly(&endpoint, &proxy, 1),
             )
             .unwrap();
             (
@@ -459,7 +460,7 @@ async fn coordination_foreign_native_commit_cannot_publish_head_on_real_s3() {
         &proxied,
         std::fs::read_to_string(&committer)
             .unwrap()
-            .replace(&endpoint, &proxy),
+            .replace_exactly(&endpoint, &proxy, 1),
     )
     .unwrap();
     let process = CommitProcess::spawn(&proxied, Arc::new(AtomicBool::new(false)));
@@ -624,7 +625,7 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
         &observed_config,
         std::fs::read_to_string(&config)
             .unwrap()
-            .replace(&endpoint, &proxy),
+            .replace_exactly(&endpoint, &proxy, 1),
     )
     .unwrap();
     let observed_config = fyrr_core::config::load(&observed_config).unwrap();
@@ -682,7 +683,7 @@ async fn s3_every_written_object_is_logged_and_carries_the_kms_key() {
     let (config, root) = setup_on(Backend::S3);
     if let Some(key) = &key {
         let text = std::fs::read_to_string(&config).unwrap();
-        let text = text.replacen(
+        let text = text.replace_exactly(
             "\n[embedding]",
             &format!("\nkms_key_id = \"{key}\"\n[embedding]"),
             1,

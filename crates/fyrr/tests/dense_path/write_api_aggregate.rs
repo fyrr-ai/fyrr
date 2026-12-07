@@ -71,7 +71,11 @@ async fn metric_recall(metric: &str, element: &str) {
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     // Every partition of the index is probed: the recall is that of the metric.
-    std::fs::write(&config, text.replace("nprobes = 1", "nprobes = 16")).unwrap();
+    std::fs::write(
+        &config,
+        text.replace_exactly("nprobes = 1", "nprobes = 16", 1),
+    )
+    .unwrap();
     let writer = Writer::start(&config, &root, address).await;
     let namespace = "dense-fixture";
     let rows: Vec<Value> = (0..ROWS)
@@ -517,7 +521,7 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
     let bounded = root.join("bounded.toml");
     std::fs::write(
         &bounded,
-        text.replace("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1"),
+        text.replace_exactly("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1", 1),
     )
     .unwrap();
     let narrow = super::http_reader::Reader::start_http(&bounded, &root).await;
@@ -1443,9 +1447,11 @@ async fn identity_write_api_pages_a_listing_and_scans_by_the_document_key_on_sto
 
     // The response budget truncates a page from its end, and the scan goes on
     // from the last document it kept.
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("[reader]\n", "[reader]\nmax_response_bytes=4096\n");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "[reader]\n",
+        "[reader]\nmax_response_bytes=4096\n",
+        1,
+    );
     std::fs::write(&config, text).unwrap();
     let mut bounded = Mcp::open(&config);
     let result = body(bounded.call(
@@ -1710,7 +1716,7 @@ async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on
     let address = free_address();
     configure(&config, &address, "");
     // The maintenance of this test is the one it runs (`configure` builds on 2 threads).
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\nanalyzer = { ascii_folding = true }\n",
         1,

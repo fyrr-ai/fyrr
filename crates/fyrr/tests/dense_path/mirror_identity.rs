@@ -147,30 +147,24 @@ fn await_publication(
     publication: &str,
     forbidden: &[&str],
 ) -> String {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        match served(client) {
-            Ok((id, hits)) => {
-                for text in forbidden {
-                    assert!(
-                        !hits.contains(text),
-                        "the running reader served {text:?} from publication {id} \
-                         while the head names {publication}: {hits}"
-                    );
-                }
-                assert_eq!(
-                    id, publication,
-                    "the running reader served another publication"
-                );
-                return hits;
-            }
-            Err(code) => assert!(
-                std::time::Instant::now() < deadline,
-                "the running reader never switched to {publication}: {code}"
-            ),
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+    let (id, hits) = wait_until(
+        &format!("the running reader switches to {publication}"),
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(250),
+        || served(client),
+    );
+    for text in forbidden {
+        assert!(
+            !hits.contains(text),
+            "the running reader served {text:?} from publication {id} \
+             while the head names {publication}: {hits}"
+        );
     }
+    assert_eq!(
+        id, publication,
+        "the running reader served another publication"
+    );
+    hits
 }
 
 #[tokio::test]
@@ -183,9 +177,11 @@ async fn running_reader_never_serves_a_replaced_namespace_incarnation(backend: B
     let (config, root) = setup_on(backend);
     std::fs::write(
         &config,
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
+            "[reader]",
+            "[reader]\nversion_check_interval = '1s'",
+            1,
+        ),
     )
     .unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
@@ -265,9 +261,10 @@ async fn running_reader_serves_a_replaced_namespace_at_the_same_lance_version_on
     let (config, root) = setup_on(Backend::Local);
     std::fs::write(
         &config,
-        std::fs::read_to_string(&config).unwrap().replace(
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
             "[reader]",
             "[reader]\nversion_check_interval = '1s'\nmemory_max_bytes = '640MiB'",
+            1,
         ),
     )
     .unwrap();
@@ -288,14 +285,19 @@ async fn running_reader_serves_a_replaced_namespace_at_the_same_lance_version_on
     assert_eq!(id, first.publication_id);
     assert!(hits.contains(DOOMED), "{hits}");
     // The first incarnation's warm generation holds most of the budget.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while !std::fs::read_to_string(&log)
-        .unwrap()
-        .contains("telemetry namespace=warmed")
-    {
-        assert!(std::time::Instant::now() < deadline, "never warmed");
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
+    wait_until(
+        "the reader is warm",
+        std::time::Duration::from_secs(120),
+        std::time::Duration::from_millis(200),
+        || {
+            let text = std::fs::read_to_string(&log).unwrap();
+            if text.contains("telemetry namespace=warmed") {
+                Ok(())
+            } else {
+                Err(text)
+            }
+        },
+    );
 
     export_and_delete(&config, &root).await;
     success(&config, &["writer", "namespace", "create"]);
@@ -334,9 +336,11 @@ async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version
     use super::http_reader::Reader;
     let (config, root) = setup_sized(Backend::Local, 0);
     let key = Key::new("cursor-key", "FYRR_TEST_CURSOR_KEY", 1, "grp:allow");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("[reader]", "[reader]\nversion_check_interval = '1s'");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "[reader]",
+        "[reader]\nversion_check_interval = '1s'",
+        1,
+    );
     std::fs::write(&config, format!("{text}{}", key.table())).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector.clone());
@@ -405,19 +409,21 @@ async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version
     assert_eq!(second.lance_version, first.lance_version);
     assert_ne!(second.incarnation, first.incarnation);
     await_publication(&mut client, &second.publication_id, &["first"]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        let (status, page) = json_fetch(&reader, &fetch).await;
-        if status == 200 {
-            assert_eq!(page["metadata"]["publication_id"], second.publication_id);
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "never switched: {page}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
+    let page = wait_until_async(
+        "the HTTP reader switches",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(250),
+        async || {
+            let (status, page) = json_fetch(&reader, &fetch).await;
+            if status == 200 {
+                Ok(page)
+            } else {
+                Err((status, page))
+            }
+        },
+    )
+    .await;
+    assert_eq!(page["metadata"]["publication_id"], second.publication_id);
 
     let answers = json!([
         json_fetch(&reader, &http_cursor).await.0,
@@ -456,8 +462,8 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
     let observed = root.join("observed.toml");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("local-storage", &endpoint)
-        .replace("# fyrr-test-head-check = every", "");
+        .replace_exactly("local-storage", &endpoint, 1)
+        .replace_exactly("# fyrr-test-head-check = every", "", 1);
     std::fs::write(&observed, text).unwrap();
     let mut reader = super::mcp::Mcp::open(&observed);
     let (id, hits) = served(&mut reader).unwrap();
@@ -506,20 +512,21 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
         ids.sort();
         ids
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut live = Vec::new();
-    while live.len() < 2 {
-        if let Ok((id, hits)) = served(&mut reader)
-            && id == new.publication_id
-        {
-            live.push(root_ids(hits));
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "new publication not served twice"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    wait_until(
+        "the new publication is served twice",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(100),
+        || {
+            let answer = served(&mut reader);
+            if let Ok((id, hits)) = &answer
+                && *id == new.publication_id
+            {
+                live.push(root_ids(hits.clone()));
+            }
+            if live.len() == 2 { Ok(()) } else { Err(answer) }
+        },
+    );
     let fresh = {
         let mut reader = super::mcp::Mcp::open(&config);
         let (id, hits) = served(&mut reader).unwrap();
@@ -550,9 +557,10 @@ async fn a_first_open_refuses_a_namespace_replaced_meanwhile_on_local_storage() 
     let both = root.join("both.toml");
     std::fs::write(
         &both,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:allow\",\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -567,8 +575,8 @@ async fn a_first_open_refuses_a_namespace_replaced_meanwhile_on_local_storage() 
     let observed = root.join("observed.toml");
     std::fs::write(
         &observed,
-        text.replace("local-storage", &endpoint)
-            .replace("# fyrr-test-head-check = every", ""),
+        text.replace_exactly("local-storage", &endpoint, 1)
+            .replace_exactly("# fyrr-test-head-check = every", "", 1),
     )
     .unwrap();
     let reader = super::hosts::host_command(&observed)
@@ -620,8 +628,8 @@ async fn running_reader_with_a_shared_head_check_follows_the_head_within_its_int
         &config,
         std::fs::read_to_string(&config)
             .unwrap()
-            .replace("# fyrr-test-head-check = every", "")
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+            .replace_exactly("# fyrr-test-head-check = every", "", 1)
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
@@ -636,34 +644,34 @@ async fn running_reader_with_a_shared_head_check_follows_the_head_within_its_int
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
     success(&config, &["writer", "commit"]);
     let second = super::hosts::publication(&config).await.1;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        // Until the reader has switched, an answer is a refusal or comes
-        // whole from the publication it holds.
-        match served(&mut client) {
-            Ok((id, hits)) if id == second.publication_id => {
-                assert!(hits.contains(EXTRA), "{hits}");
-                break;
-            }
+    // Until the reader has switched, an answer is a refusal or comes
+    // whole from the publication it holds.
+    let hits = wait_until(
+        "the reader switches",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(250),
+        || match served(&mut client) {
+            Ok((id, hits)) if id == second.publication_id => Ok(hits),
             Ok((id, hits)) => {
                 assert_eq!(id, first.publication_id);
                 assert!(!hits.contains(EXTRA), "{hits}");
+                Err(id)
             }
-            Err(_) => {}
-        }
-        assert!(std::time::Instant::now() < deadline, "never switched");
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
+            Err(code) => Err(code),
+        },
+    );
+    assert!(hits.contains(EXTRA), "{hits}");
 
     export_and_delete(&config, &root).await;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while served(&mut client) != Err("storage_unavailable".to_owned()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the reader kept serving a deleted namespace"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
+    wait_until(
+        "the reader stops serving the deleted namespace",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(250),
+        || match served(&mut client) {
+            Err(code) if code == "storage_unavailable" => Ok(()),
+            answer => Err(answer),
+        },
+    );
     drop(client);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -679,8 +687,8 @@ async fn reader_paused_past_its_version_check_answers_from_the_new_publication()
         &config,
         std::fs::read_to_string(&config)
             .unwrap()
-            .replace("# fyrr-test-head-check = every", "")
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+            .replace_exactly("# fyrr-test-head-check = every", "", 1)
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
@@ -722,9 +730,11 @@ async fn running_http_replacement(backend: Backend) {
     let (worker, commit, root, _) = fixture_for_issuer(&issuer.url, backend).await;
     std::fs::write(
         &worker,
-        std::fs::read_to_string(&worker)
-            .unwrap()
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        std::fs::read_to_string(&worker).unwrap().replace_exactly(
+            "[reader]",
+            "[reader]\nversion_check_interval = '1s'",
+            1,
+        ),
     )
     .unwrap();
     let namespace = fyrr_core::config::load(&worker)
@@ -794,29 +804,31 @@ async fn running_http_replacement(backend: Backend) {
 
     // Until the reader serves the new namespace it refuses; afterwards the
     // revoked holder reads nothing and the new grantee reads the document.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut id = 10;
-    loop {
-        id += 1;
-        let answer = reader.call(&holder, id, "fetch", fetch.clone()).await;
-        if answer["isError"] == false {
-            assert_eq!(
-                documents(&answer),
-                0,
-                "a revoked grant of the replaced namespace was served: {answer}"
-            );
-            assert_eq!(
-                answer["structuredContent"]["metadata"]["publication_id"],
-                second.publication_id
-            );
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the running reader never switched to the new namespace: {answer}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
+    let answer = wait_until_async(
+        "the running reader switches to the new namespace",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(250),
+        async || {
+            id += 1;
+            let answer = reader.call(&holder, id, "fetch", fetch.clone()).await;
+            if answer["isError"] == false {
+                Ok(answer)
+            } else {
+                Err(answer)
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        documents(&answer),
+        0,
+        "a revoked grant of the replaced namespace was served: {answer}"
+    );
+    assert_eq!(
+        answer["structuredContent"]["metadata"]["publication_id"],
+        second.publication_id
+    );
     let moved = reader.call(&grantee, id + 1, "fetch", fetch).await;
     assert_eq!(moved["isError"], false, "{moved}");
     assert_eq!(documents(&moved), 1, "{moved}");
