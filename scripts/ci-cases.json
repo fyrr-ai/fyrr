@@ -730,6 +730,14 @@
       "full:fyrr:test:integration/dense_path::index_errors::": {"tier": "full", "seconds": 8.989}
     }
   },
+  "local-error-codes": {
+    "title": "local: error-codes",
+    "kind": "rust",
+    "backend": "local",
+    "owns": {
+      "full:fyrr:test:integration/dense_path::error_codes::": {"tier": "full", "seconds": 5}
+    }
+  },
   "local-stdio-failure": {
     "title": "local: stdio-failure",
     "kind": "rust",

@@ -14,6 +14,8 @@ mod corrections;
 mod directory_ops;
 #[path = "dense_path/embedding.rs"]
 mod embedding;
+#[path = "dense_path/error_codes.rs"]
+mod error_codes;
 #[path = "dense_path/github.rs"]
 mod github;
 #[path = "dense_path/google_drive.rs"]

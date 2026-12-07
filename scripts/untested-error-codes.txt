@@ -58,7 +58,6 @@ WriterError::lineage_invalid
 WriterError::listing_invalid
 WriterError::local_files_readers_invalid
 WriterError::metrics_listen_unavailable
-WriterError::namespace_unavailable
 WriterError::native_update_failed
 WriterError::policy_generation_overflow
 WriterError::prepared_fragment_invalid
@@ -74,7 +73,6 @@ WriterError::retired_sources_full
 WriterError::revision_view_invalid
 WriterError::runtime_unavailable
 WriterError::signal_unavailable
-WriterError::source_invalid
 WriterError::transaction_invalid
 WriterError::verification_failed
 WriterError::version_cleanup_failed
