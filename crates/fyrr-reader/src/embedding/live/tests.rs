@@ -553,6 +553,87 @@ async fn the_namespaces_of_a_process_share_one_http_client_and_each_checks_the_m
     );
 }
 
+/// A query cache is refused, with the reader's code, for a configuration no
+/// call could honor: a batch of no texts, a spend limit of nothing and a
+/// profile of no dimensions.
+#[tokio::test]
+async fn a_query_cache_refuses_a_configuration_no_call_could_honor() {
+    use crate::ReaderError;
+    let server = server().await;
+    let spent = crate::provider::Spent::default();
+    let refused = |config: &EmbeddingConfig| {
+        spent
+            .query_embeddings(config, Arc::new(Semaphore::new(1 << 16)))
+            .unwrap_err()
+    };
+    let mut batch = config(&server);
+    batch.batch_size = 0;
+    assert_eq!(refused(&batch), ReaderError::EmbeddingConfigurationInvalid);
+    let mut spend = config(&server);
+    spend.spend = Some(SpendConfig {
+        limit_microusd: 0,
+        max_call_microusd: 1,
+    });
+    assert_eq!(
+        refused(&spend),
+        ReaderError::EmbeddingSpendConfigurationInvalid
+    );
+    let mut profile = config(&server);
+    profile.dimensions = 0;
+    assert_eq!(refused(&profile), ReaderError::EmbeddingProfileInvalid);
+    assert_eq!(server.fake.probes.load(Ordering::Relaxed), 0);
+}
+
+/// A live query embedding that fails answers every query of its call without
+/// a vector, each with the reader's code of the failure.
+#[tokio::test]
+async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
+    use crate::ReaderError;
+    let server = server().await;
+    let config = config(&server);
+    let spent = crate::provider::Spent::default();
+    let embedded = async |config: &EmbeddingConfig, memory: u32, queries: &[&str]| {
+        let embeddings = spent
+            .query_embeddings(config, Arc::new(Semaphore::new(memory as usize)))
+            .unwrap();
+        let mut work = embeddings.prepare(queries).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        embeddings
+            .complete(&mut work, queries, true, deadline, DenseElement::F32)
+            .await;
+        work.vectors
+    };
+    // More distinct queries than one call embeds.
+    let many: Vec<String> = (0..17).map(|n| format!("query {n}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(
+        embedded(&config, 1 << 16, &many).await,
+        vec![Err(ReaderError::EmbeddingBatchInvalid); 17]
+    );
+    // A key whose variable is not set.
+    let mut keyed = config.clone();
+    keyed.api_key = Some(fyrr_core::config::SecretRef {
+        env: "FYRR_TEST_UNSET_EMBEDDING_KEY".into(),
+    });
+    assert_eq!(
+        embedded(&keyed, 1 << 16, &["query"]).await,
+        [Err(ReaderError::EmbeddingCredentialsUnavailable)]
+    );
+    // Memory for the query's copies, but not for reading the model catalog.
+    assert_eq!(
+        embedded(&config, 16, &["query"]).await,
+        [Err(ReaderError::EmbeddingMemoryBudgetExhausted)]
+    );
+    assert_eq!(server.fake.probes.load(Ordering::Relaxed), 0);
+    // A response with one vector fewer than the queries it answers.
+    server.fake.case.store(2, Ordering::Relaxed);
+    assert_eq!(
+        embedded(&config, 1 << 16, &["first", "second"]).await,
+        vec![Err(ReaderError::EmbeddingResponseInvalid); 2]
+    );
+    assert_eq!(server.fake.posts.lock().unwrap().len(), 1);
+}
+
 /// Every publication and namespace of a process reranks with one client, where
 /// each publication built its own (#922, R4-07).
 #[test]
