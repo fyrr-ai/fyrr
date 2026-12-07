@@ -186,6 +186,7 @@
       "full:fyrr:test:integration/dense_path::storage_budget::a_first_read_of_a_source_reads_no_envelope_of_another_source": {"tier": "full", "seconds": 14.2},
       "full:fyrr:test:integration/dense_path::storage_budget::a_maintenance_run_reads_each_publication_once_on_storage": {"tier": "full", "seconds": 60},
       "full:fyrr:test:integration/dense_path::storage_budget::a_permissions_read_that_changes_nothing_writes_its_cursor_three_times": {"tier": "full", "seconds": 19.0},
+      "full:fyrr:test:integration/dense_path::storage_budget::a_source_command_reads_only_the_envelopes_of_its_source_on_storage": {"tier": "full", "seconds": 20},
       "full:fyrr:test:integration/dense_path::storage_budget::a_sync_with_nothing_due_reads_the_policy_once": {"tier": "full", "seconds": 17.8},
       "full:fyrr:test:integration/dense_path::storage_budget::a_sync_worker_reads_no_more_manifests_as_the_history_grows": {"tier": "full", "seconds": 23.8},
       "full:fyrr:test:integration/dense_path::storage_budget::status_and_receipts_read_the_chain_no_more_than_main": {"tier": "full", "seconds": 14.8},

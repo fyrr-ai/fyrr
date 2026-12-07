@@ -1,0 +1,99 @@
+# #918: the reader counts its mirror's bytes from the changes the kernel
+# reports, not a listing per miss, and does not scan a mirror full of pinned
+# files again while nothing changed. Queries against a mirror whose budget
+# holds only part of the namespace answer, read and evict as on main.
+
+[fixture]
+documents = 8
+mirror_max_bytes = 40000
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000078" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+metrics_listen = "127.0.0.1:{port2}"
+"""
+
+[[expect]]
+match = '^query \| answer\.metadata\.telemetry\.(stage_)?s3_'
+why = "the reader's prewarm races the first query: main against main reads 29 to 31 objects for it"
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "two more documents"
+input = { epoch = 2, content = [[
+    { id = "c", revision = "r1", texts = ["fixture document 2"] },
+    { id = "d", revision = "r1", texts = ["fixture document 3"] },
+  ]], permissions = [[
+    { id = "c", revision = "p1", readers = ["grp:group"] },
+    { id = "d", revision = "p1", readers = ["grp:group"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit them"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "query"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+# The reader's prewarm races this query for the same files (see the expect).
+requests = false
+snapshot = false
+
+[[step]]
+name = "query again"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 3", output = "metadata", consistency = "strong", deadline_ms = 120000 }, metrics = { port = 2, prefixes = ["fyrr_reader_mirror_", "fyrr_reader_object_store_"] } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "list every row"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000, order_by = [{ field = "root_id", direction = "asc" }] }, metrics = { port = 2, prefixes = ["fyrr_reader_mirror_", "fyrr_reader_object_store_"] } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

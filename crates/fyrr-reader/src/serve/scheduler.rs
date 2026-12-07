@@ -79,7 +79,10 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
             .worker_threads(worker_threads)
             // Every driver may park on native I/O. Two checksum verifiers can
             // also block; reserve those independently plus at least two I/O
-            // workers (one per admitted request at scale).
+            // workers (one per admitted request at scale). An artifact read on
+            // a miss (a policy or an identity) is hashed and parsed here too:
+            // it takes a thread for that time only, and waits for one when
+            // none is free.
             .max_blocking_threads(blocking_thread_limit(worker_count, cap))
             .enable_all()
             .build()
@@ -639,12 +642,17 @@ impl Scheduler {
                         };
                         let bound = bounded(&timing, reader.bind_subject(subject, rows)).await;
                         if let Err(code) = bound {
+                            // A binding its deadline stopped is answered
+                            // before its cleanup (#399 N126).
                             let Err(code) = settle::<()>(&mut reader, granted, Err(code)).await
                             else {
                                 unreachable!("a refused binding cannot settle successfully");
                             };
-                            reader.execution_slot.take();
                             let _ = job.reply.send(Err(code));
+                            if code == DeadlineExceeded {
+                                clean_up(&mut reader).await;
+                            }
+                            reader.execution_slot.take();
                             return (reader, None);
                         }
                     }

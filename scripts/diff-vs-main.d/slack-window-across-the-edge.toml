@@ -1,0 +1,118 @@
+# Slack (#929): a window that began before a run's recent-history edge (an
+# hour before the last run's frontier) and ends after it is completed from its
+# anchor at the end of the run, if it began at most an hour before the edge;
+# on main it is republished from the edge on, without its earlier messages.
+# Everything else the run emits, and when, must be main's: the old window the
+# rotation reads in full and finds empty is deleted, and an edit of a newer
+# window is published, in the same runs as on main.
+
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_SLACK_TOKEN = "xoxp-synthetic-only" }
+
+[fixture.fake]
+script = "slack/fake_slack.py"
+source = """
+[[sources]]
+id = "slack"
+type = "slack"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+workspace_id = "T001"
+token = { env = "FYRR_TEST_SLACK_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+include = ["*"]
+"""
+
+[[expect]]
+match = '^commit the (second|third) sync \| state\.rows\.slack/slack:T001:C001:window:1767242400000000: '
+why = "window A is published with its messages before the edge (Early 0 to 7) too"
+required = true
+
+[[expect]]
+match = '^commit the (second|third) sync \| state\.history: .*rows=27 files=104 deletions=1 env:slack/content/2/0.* -> .*rows=35 files=104 deletions=1 env:slack/content/2/0'
+why = "the eight messages of A before the edge are eight more rows"
+
+[[expect]]
+match = '^second sync \| report\[0\]: .*"sections": 17, "text_bytes": 157, .* -> .*"sections": 25, "text_bytes": 221, '
+why = "the run emits A's eight messages before the edge; the same deletes and upserts as main"
+
+[[step]]
+name = "six old windows, window A across the coming edge, window B"
+snapshot = false
+fake = [
+  { op = "post", args = { text = "fixture document 0", seconds = 2400 } },
+  { op = "post", args = { text = "fixture document 1", seconds = 2400 } },
+  { op = "post", args = { text = "fixture document 2", seconds = 2400 } },
+  { op = "post", args = { text = "fixture document 3", seconds = 2400 } },
+  { op = "post", args = { text = "fixture document 4", seconds = 2400 } },
+  { op = "post", args = { text = "fixture document 5", seconds = 2400 } },
+  { op = "post", args = { text = "Early 0.", seconds = 2400 } },
+  { op = "post", args = { text = "Early 1.", seconds = 180 } },
+  { op = "post", args = { text = "Early 2.", seconds = 180 } },
+  { op = "post", args = { text = "Early 3.", seconds = 180 } },
+  { op = "post", args = { text = "Early 4.", seconds = 180 } },
+  { op = "post", args = { text = "Early 5.", seconds = 180 } },
+  { op = "post", args = { text = "Early 6.", seconds = 180 } },
+  { op = "post", args = { text = "Early 7.", seconds = 180 } },
+  { op = "post", args = { text = "Early 8.", seconds = 180 } },
+  { op = "post", args = { text = "Early 9.", seconds = 180 } },
+  { op = "post", args = { text = "Early 10.", seconds = 180 } },
+  { op = "post", args = { text = "Early 11.", seconds = 180 } },
+  { op = "post", args = { text = "Early 12.", seconds = 180 } },
+  { op = "post", args = { text = "Early 13.", seconds = 180 } },
+  { op = "post", args = { text = "Early 14.", seconds = 180 } },
+  { op = "post", args = { text = "Early 15.", seconds = 180 } },
+  { op = "post", args = { text = "Early 16.", seconds = 180 } },
+  { op = "post", args = { text = "Early 17.", seconds = 180 } },
+  { op = "post", args = { text = "Early 18.", seconds = 180 } },
+  { op = "post", args = { text = "Early 19.", seconds = 180 } },
+  { op = "post", args = { text = "Late 0.", seconds = 1200 } },
+  { op = "post", args = { text = "Late 1.", seconds = 60 } },
+  { op = "post", args = { text = "Late 2.", seconds = 60 } },
+  { op = "post", args = { text = "Late 3.", seconds = 60 } },
+  { op = "post", args = { text = "Late 4.", seconds = 60 } },
+]
+
+[[step]]
+name = "first sync"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the first sync"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "A's last message edited, B's last message edited, the oldest window's message deleted"
+snapshot = false
+fake = [
+  { op = "edit", args = { channel = "C001", ts = "1767245820.000000", text = "Early 19, edited." } },
+  { op = "edit", args = { channel = "C001", ts = "1767247260.000000", text = "Late 4, edited." } },
+  { op = "remove", args = { channel = "C001", ts = "1767228000.000000" } },
+]
+
+[[step]]
+name = "second sync"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the second sync"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "third sync and listing"
+run = ["writer", "sync", "slack", "--kind", "content", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "commit the third sync"
+host = "commit"
+run = ["writer", "commit"]

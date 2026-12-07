@@ -13,17 +13,7 @@ async fn reader() -> (PreparedReader, SearchInput, Vec<f32>) {
     .unwrap()
     .config;
     let query = std::env::var("FYRR_TEST_RECALL_QUERY").unwrap();
-    let client = crate::embedding::EmbeddingClient::new(&config.embedding, None).unwrap();
-    let vector = client
-        .embed(
-            &[&query],
-            crate::embedding::Role::Query,
-            &mut Default::default(),
-        )
-        .await
-        .unwrap()
-        .remove(0);
-    let args = serde_json::from_value(json!({"query":query,"limit":1})).unwrap();
+    let (args, vector) = query_of(&config, &query).await;
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
     assert_eq!(
@@ -31,6 +21,22 @@ async fn reader() -> (PreparedReader, SearchInput, Vec<f32>) {
         crate::generation::GenerationState::WarmReady
     );
     (reader, args, vector)
+}
+/// The search of `query` for one hit, and its vector as the namespace's
+/// provider embeds it.
+async fn query_of(config: &fyrr_core::config::Config, query: &str) -> (SearchInput, Vec<f32>) {
+    let client = crate::embedding::EmbeddingClient::new(&config.embedding, None).unwrap();
+    let vector = client
+        .embed(
+            &[query],
+            crate::embedding::Role::Query,
+            &mut Default::default(),
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let args = serde_json::from_value(json!({"query":query,"limit":1})).unwrap();
+    (args, vector)
 }
 async fn enqueue(
     service: &McpService,
@@ -167,13 +173,7 @@ async fn reference_rows(
 #[tokio::test]
 #[ignore = "real S3 publication supplied by the sampler fixture"]
 async fn recall_sampler_cadence_poor_ann_and_same_filtered_reference() {
-    let (mut reader, args, vector) = reader().await;
-    // The exact order of the subject's rows: 75 for the plain request, and
-    // ten more for the request that excludes the ten nearest.
-    let exact = reference_rows(&reader, &vector, 85).await;
-    assert_eq!(exact.len(), 85);
-    let reference = &exact[..75];
-    let approximate = dense_roots(&mut reader, &args).await;
+    let (mut reader, args, _) = reader().await;
     // `k == 75` compares the sets; a smaller `k` compares by distance, so ties
     // at the cutoff count as found.
     let recall = |approximate: &[String], reference: &[(String, f32)], k: usize| {
@@ -190,12 +190,35 @@ async fn recall_sampler_cadence_poor_ann_and_same_filtered_reference() {
     // The filtered index path probes until it has seen as many selected rows
     // as an unfiltered query, so recall on this fixture is high but the
     // RaBitQ shortlist still loses rows. The measured recall below only
-    // proves something if it is not trivially 1.
-    assert!(
-        recall(&approximate, reference, 75) < 1.0,
-        "fixture must have imperfect ANN recall: {}",
-        recall(&approximate, reference, 75)
-    );
+    // proves something if it is not trivially 1. The index is trained anew
+    // with each fixture, so one query may find all its rows (#399 N128): the
+    // first of eight queries that does not is the one measured.
+    let base = args.query.clone().unwrap();
+    let mut found = Vec::new();
+    let mut measured = None;
+    for n in 0..8 {
+        let query = if n == 0 {
+            base.clone()
+        } else {
+            format!("{base} {n}")
+        };
+        let (args, vector) = query_of(&reader.config, &query).await;
+        // The exact order of the subject's rows: 75 for the plain request, and
+        // ten more for the request that excludes the ten nearest.
+        let exact = reference_rows(&reader, &vector, 85).await;
+        assert_eq!(exact.len(), 85);
+        let approximate = dense_roots(&mut reader, &args).await;
+        let at_75 = recall(&approximate, &exact[..75], 75);
+        found.push(at_75);
+        if at_75 < 1.0 {
+            measured = Some((args, exact, approximate));
+            break;
+        }
+    }
+    let Some((args, exact, approximate)) = measured else {
+        panic!("fixture must have imperfect ANN recall for one of eight queries: {found:?}");
+    };
+    let reference = &exact[..75];
     // The same request excluding the ten nearest: its reference is the same
     // filtered scan, so the sampler must measure against `exact[10..]`.
     let excluded: Vec<_> = exact[..10]

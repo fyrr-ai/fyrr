@@ -9,6 +9,22 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A filter time whose year in UTC falls outside 0000–9999, also one that only its offset
+  moves out, is refused. Lance cannot plan such a time.
+  - **Reader:** `400 invalid_argument`, before it reads anything. It answered
+    `503 incompatible_index` (before that, `503 storage_unavailable`).
+  - **Write API:** `400 condition_invalid` for a condition and `400 filter_invalid` for
+    `delete_where` or `patch_where`, when the request arrives. Before, a condition on a new
+    document passed with `200` and wrote it. A `delete_where` or `patch_where`, or a condition
+    on a stored document, was accepted and then failed the commit at every retry
+    (`commit_failed changed_row_scan_failed`), which stuck the namespace.
+  - **Envelopes already queued:** an envelope accepted before this release is refused
+    whole by the committer: `document_invalid` for a condition on a stored document,
+    `filter_invalid` for `delete_where` or `patch_where`. Connector batches carry no
+    conditions.
+
+  ([#399](https://github.com/fyrr-ai/fyrr/issues/399), N129).
+
 - A connector batch that the worker refuses for a reason of its own is reported with that
   code instead of `batch_rejected`: `batch_header_exceeds_limit` for a header longer than a
   batch holds, `batch_rows_exceed_limit` for more entries than a batch holds,
@@ -1114,6 +1130,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   so the earlier release would skip edits and deletions of published files.
 
 ### Fixed
+
+- `fyrr writer source purge` deletes every envelope of the source that does not parse,
+  also an older one behind another unreadable envelope of the same chain, which the
+  chain no longer names: it finds them by the source their ID states. Before, such an
+  envelope was left behind, and `fyrr writer commit` and `fyrr writer status` then failed
+  with `publication_invalid` for the whole namespace until it was deleted by hand
+  ([#966](https://github.com/fyrr-ai/fyrr/issues/966)).
+- The Notion connector publishes the pages beneath a synced block when a copy of that block
+  comes before it on the same page: a content sync that renders the page found them only
+  by search before ([#934](https://github.com/fyrr-ai/fyrr/issues/934)).
 
 - A write API request whose publication fails for a reason no retry passes, one answered
   without `Retry-After`, is answered at once instead of tried every 500 ms until its

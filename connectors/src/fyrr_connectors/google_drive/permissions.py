@@ -15,7 +15,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict
 from typing import Any
 
-from ..connector import EmailVerification, SourceGroup, SourceUser
+from ..connector import EmailVerification, SourceGroup, SourceUser, plain_address
 from ..validate import MAX_READERS
 from .bounds import Budget
 from .export import clean
@@ -116,12 +116,17 @@ def principals(
         if address is None:
             continue
         active = not (user.get("suspended") or user.get("archived"))
+        # The directory's address is the account's, but evidence only as it
+        # was given: one plain address, nothing the principal form dropped.
+        corporate = plain_address(user.get("primaryEmail"))
         people.append(
             SourceUser(
                 id=address,
                 active=active,
-                email=address,
-                email_verification=EmailVerification.VERIFIED_CORPORATE,
+                email=address if corporate else None,
+                email_verification=EmailVerification.VERIFIED_CORPORATE
+                if corporate
+                else EmailVerification.UNVERIFIED,
             )
         )
         budget.add(asdict(people[-1]))

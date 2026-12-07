@@ -1121,22 +1121,59 @@ async fn an_or_is_answered_from_indexes_only_when_every_side_is_indexed() {
 
 /// A filter whose SQL Lance refuses when it plans the scan answers
 /// `incompatible_index`, not `storage_unavailable` (#920): Lance 15 keeps the
-/// SQL of `Scanner::filter` and parses it only then. A time whose year in UTC
-/// leaves 0000-9999 is such a filter; one inside the range still selects rows.
+/// SQL of `Scanner::filter` and parses it only then. `filter_sql` refuses the
+/// times of years Lance cannot plan (#399 N129), so the SQL is written here.
 #[tokio::test]
 async fn a_predicate_lance_refuses_is_an_incompatible_index() {
     let (dataset, root) = fixture("refused", true).await;
     let admitted = admission(&dataset, "true", &[]).await;
-    for value in ["0000-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"] {
+    for time in [
+        "-0001-12-31 23:00:00.000000",
+        "+10000-01-01 00:59:59.000000",
+    ] {
         for field in ["seen", "updated_at"] {
-            let sql = compiled(json!({"field": field, "op": "gte", "value": value}));
+            let sql = format!("`{field}` >= timestamp(6) '{time}'");
             let refused = PreparedReader::filter_rows(&dataset, &sql, &admitted).await;
             assert_eq!(refused.err(), Some(IncompatibleIndex), "{sql}");
         }
     }
-    let sql = compiled(json!({"field": "seen", "op": "gte", "value": "0000-01-01T00:00:00Z"}));
-    let selected = PreparedReader::filter_rows(&dataset, &sql, &admitted).await;
-    assert!(!rows_of(&selected.unwrap()).is_empty(), "{sql}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A time is compiled when its year in UTC has four digits, the years Lance
+/// plans, and refused as `invalid_argument` otherwise, also where only its
+/// offset moves it out of them (#399 N129). The edges select the rows Lance
+/// finds for them.
+#[tokio::test]
+async fn a_time_of_a_year_lance_cannot_plan_is_invalid_argument() {
+    let attributes = attributes();
+    let sql = |field: &str, value: &str| {
+        let tree: Filter =
+            serde_json::from_value(json!({"field": field, "op": "gte", "value": value})).unwrap();
+        crate::filter_sql(&tree, &attributes)
+    };
+    for value in [
+        "0000-01-01T00:00:00+00:01",
+        "0000-01-01T00:00:00+01:00",
+        "9999-12-31T23:59:59-00:01",
+        "9999-12-31T23:59:59-01:00",
+    ] {
+        for field in ["seen", "updated_at"] {
+            assert_eq!(sql(field, value), Err(InvalidArgument), "{field} {value}");
+        }
+    }
+    let (dataset, root) = fixture("years", true).await;
+    let admitted = admission(&dataset, "true", &[]).await;
+    for (value, all) in [
+        ("0000-01-01T00:00:00Z", true),
+        ("0001-01-01T00:59:59+01:00", true),
+        ("9999-12-31T23:59:59.999999Z", false),
+        ("9999-12-31T23:00:00-00:59", false),
+    ] {
+        let sql = sql("seen", value).unwrap();
+        let selected = PreparedReader::filter_rows(&dataset, &sql, &admitted).await;
+        assert_eq!(!rows_of(&selected.unwrap()).is_empty(), all, "{sql}");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

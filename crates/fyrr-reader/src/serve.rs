@@ -308,32 +308,39 @@ type Grant = (
 fn grant(head: &fyrr_core::publication::ServingHead) -> Grant {
     (head.identity.clone(), head.policy.clone())
 }
+/// The cleanup after a request that its deadline or its caller stopped, and
+/// the head it read, if it read one. A parked request must not queue behind
+/// native work merely to cancel: `interrupted_reading` refuses a changed
+/// admission without rebuilding it if no native permit is held, and the next
+/// request performs its normal binding. The cleanup ends within 1 s, as under
+/// load: a mask that never finished is never served, and the next request
+/// binds again.
+async fn clean_up(reader: &mut PreparedReader) -> Option<fyrr_core::publication::ServingHead> {
+    let mut read = None;
+    let cleanup = async {
+        #[cfg(test)]
+        reader.test_hooks.cleanup.wait_once().await;
+        reader.interrupted_reading(&mut read).await
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), cleanup).await;
+    read
+}
+/// The answer of a request its caller cancelled, after the cleanup: a
+/// cancelled request holds no answer, so it is refused as one only when the
+/// head the cleanup read grants other rights than the one the request started
+/// under. Rights that did not change keep `cancelled`, also when the cleanup
+/// failed or did not end within 1 s. A request its deadline stopped is
+/// answered before its cleanup, at its deadline (#399 N126); any other result
+/// is returned as it is.
 async fn settle<T>(reader: &mut PreparedReader, granted: Grant, result: Result<T>) -> Result<T> {
-    if matches!(result, Err(Cancelled | DeadlineExceeded)) {
-        // A parked request must not queue behind native work merely to cancel.
-        // interrupted refuses changed admission without rebuilding it if no
-        // native permit is held; the next request performs its normal binding.
-        let mut read = None;
-        let cleanup = async {
-            #[cfg(test)]
-            reader.test_hooks.cleanup.wait_once().await;
-            reader.interrupted_reading(&mut read).await
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(1), cleanup).await;
-        // An interrupted request holds no answer, so it is refused as one only
-        // when the head the cleanup read grants other rights than the one the
-        // request started under. Rights that did not change keep the request's
-        // own code, also when its admission never finished or the cleanup
-        // failed or did not end within 1 s, as under load: a mask that never
-        // finished is never served, and the next request binds again.
-        if read.is_some_and(|head| grant(&head) != granted) {
-            Err(AuthorizationUnavailable)
-        } else {
-            result
-        }
-    } else {
-        result
+    if matches!(result, Err(Cancelled))
+        && clean_up(reader)
+            .await
+            .is_some_and(|head| grant(&head) != granted)
+    {
+        return Err(AuthorizationUnavailable);
     }
+    result
 }
 
 #[cfg(test)]

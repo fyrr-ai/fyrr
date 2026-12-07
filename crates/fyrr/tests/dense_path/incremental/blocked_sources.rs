@@ -323,6 +323,69 @@ async fn incremental_a_purge_of_the_blocked_source_deletes_its_unreadable_envelo
     assert!(source_roots(&worker, "incremental").await.is_empty());
 }
 
+/// Two envelopes of one chain that do not parse: the walk from the cursor stops
+/// at the newer, so only the ID names the older. A purge of their source
+/// deletes both, the namespace commits again, and an unreadable envelope of
+/// another source whose ID starts the same stays (#966).
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_purge_deletes_every_unreadable_envelope_of_its_source_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let mut paths = Vec::new();
+    for epoch in 2..4 {
+        input(
+            &root,
+            json!({"epoch":epoch,"permissions":[[{"id":"a","revision":format!("p{epoch}"),"readers":[]},{"id":"b","revision":"p1","readers":["grp:group"]}]]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+        let last = cursor_of(&worker, SyncKind::Permissions).await.last;
+        paths.push(
+            ns.clone()
+                .join("envelopes")
+                .join(format!("{}.json", last.unwrap().id)),
+        );
+    }
+    for path in &paths {
+        let bytes = store.get(path).await.unwrap().bytes().await.unwrap();
+        store
+            .put(path, bytes.slice(..bytes.len() / 2).into())
+            .await
+            .unwrap();
+    }
+    let other = ns.clone().join("envelopes").join(format!(
+        "{}.json",
+        fyrr_core::envelope::envelope_id(
+            &loaded.config.namespace.name,
+            "incremental-x",
+            SyncKind::Permissions,
+            1,
+            0,
+            None,
+        )
+    ));
+    store.put(&other, "{".into()).await.unwrap();
+    let purged = command(
+        &commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    assert_eq!(purged["purged"], true, "{purged}");
+    for path in &paths {
+        assert!(store.head(path).await.is_err(), "{path} is left");
+    }
+    assert!(
+        store.head(&other).await.is_ok(),
+        "an envelope of another source is deleted"
+    );
+    store.delete(&other).await.unwrap();
+    publish(&commit);
+    let status = command(&commit, &["writer", "status"]);
+    assert_eq!(status["blocked_sources"], json!([]), "{status}");
+    assert!(source_roots(&worker, "incremental").await.is_empty());
+}
+
 /// A source that is retired while an envelope of it is unreadable, or its chain
 /// is lost behind one, stops no other source, and its purge works (#425).
 #[tokio::test]

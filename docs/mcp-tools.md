@@ -77,7 +77,7 @@ empty result is not an error. Scores only order results.
 | `text_hits` | 0 to the effective `limit`; a larger value, or any value with `output: "metadata"`, is `invalid_argument`. Only the top `text_hits` hits carry text, the rest metadata only. With `queries`, per query before deduplication. |
 | `excerpt_chars` | 1–1200: caps the excerpt length. |
 | `sources`, `source_types`, `projects`, `authors` | Exact-match filters, 1–64 values of 1–512 characters each. An unknown value gives an empty result. |
-| `updated_after`, `updated_before` | RFC 3339 instants; exclusive bounds. |
+| `updated_after`, `updated_before` | RFC 3339 instants of a four-digit year in UTC; exclusive bounds. |
 | `attributes` | 1–16 connector attributes as `{ key, values }` (a key of 1–128 characters, 1–64 values of 1–384 characters each): equality or IN within one key, AND across keys. |
 | `exclude` | 1–100 `{ source_id, root_id }` pairs to leave out. |
 | `filter` | A tree of `and`, `or`, `not` and comparisons with at most 64 nodes; a hit must also match every argument above. See [Filters](#filters). |
@@ -120,8 +120,9 @@ declares ([typed attributes](tuning.md#namespaceattributes)). The operators are
 `eq`, `ne`, `in`, `not_in`, `lt`, `lte`, `gt` and `gte`; `in` and `not_in`
 take an array of 1 to 64 values. A value has the type of its field: text, a
 whole number (`int`), a number (`float`), `true` or `false` (`bool`), or an
-RFC 3339 string (`datetime` and `updated_at`). Any other field, value or
-operator is `invalid_argument`. A `uint` is a non-negative whole number and a
+RFC 3339 string (`datetime` and `updated_at`) whose year in UTC is 0000–9999,
+also after its offset is applied. Any other field, value or operator is
+`invalid_argument`. A `uint` is a non-negative whole number and a
 `uuid` a string of 8-4-4-4-12 hexadecimal digits. A `bytes` attribute cannot be
 filtered: any comparison, even with `null`, is `invalid_argument`.
 

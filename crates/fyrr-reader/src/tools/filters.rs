@@ -1,6 +1,6 @@
 use super::*;
 use crate::search::FilterSelection;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use fyrr_core::attributes::{AttributeSchema, AttributeType, parse_uuid};
 use fyrr_core::limits::mcp::{MAX_REGEX_BYTES, MAX_REGEX_PROGRAM_BYTES};
 use lance_index::scalar::{
@@ -262,11 +262,17 @@ fn literal(kind: AttributeType, value: &Value) -> Result<String> {
         }
         (AttributeType::Datetime, Value::String(text)) => {
             let time = DateTime::parse_from_rfc3339(text).map_err(|_| InvalidArgument)?;
+            let time = time.with_timezone(&Utc);
+            // Lance plans a time of a four-digit year only: another one would
+            // fail the scan as an unplannable predicate (#399 N129).
+            if !(0..=9999).contains(&time.year()) {
+                return Err(InvalidArgument);
+            }
             Ok(format!(
                 // Microseconds, as stored: a bare literal is nanoseconds and
                 // overflows past the year 2262.
                 "timestamp(6) '{}'",
-                time.with_timezone(&Utc).format("%Y-%m-%d %H:%M:%S%.6f")
+                time.format("%Y-%m-%d %H:%M:%S%.6f")
             ))
         }
         _ => Err(InvalidArgument),

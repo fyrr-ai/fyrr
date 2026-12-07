@@ -2,8 +2,9 @@
 # `sub_queries` request keeps main's hits and storage requests, and its storage
 # counts per stage charge the reads of its concurrent lanes once, to
 # `retrieval_concurrent`, as a batch does, with no dense stage. A filter whose
-# time Lance refuses when it plans the scan answers `incompatible_index`, not
-# `storage_unavailable`; both are 503.
+# time has a year Lance cannot plan is refused as `invalid_argument` (400)
+# before any read (#399 N129); before, Lance refused it at planning
+# (`incompatible_index`, 503).
 
 storage = ["local"]
 
@@ -25,8 +26,8 @@ match = '^sub-queries \| answer\.metadata\.telemetry\.stage_s3_(requests|bytes)\
 why = "the lanes' reads are charged once, to retrieval_concurrent; the dense stages are gone (#920)"
 
 [[expect]]
-match = '^refused filter \| answer\.error: "storage_unavailable" -> "incompatible_index"$'
-why = "a predicate Lance refuses at planning is incompatible_index (#920)"
+match = '^refused filter \| (status: 503 -> 400|answer\.error: "incompatible_index" -> "invalid_argument"|requests? )'
+why = "a time of a year Lance cannot plan is invalid_argument, refused before any read (#399 N129)"
 
 [[step]]
 name = "initial"

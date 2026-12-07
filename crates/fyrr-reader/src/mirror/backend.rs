@@ -477,7 +477,7 @@ impl MirrorStore {
     }
     /// Complete files and page files, counted against the byte budget at their
     /// apparent length.
-    fn counted(name: &str) -> bool {
+    pub(super) fn counted(name: &str) -> bool {
         [".blob", ".sparse", ".map"]
             .iter()
             .any(|suffix| Self::cache_name(name, suffix))
@@ -487,16 +487,23 @@ impl MirrorStore {
     //
     // Every change to the counted bytes (a partial's reservation, its rename, an
     // eviction, a sweep) happens under those same locks, in this or another
-    // process, so a listing taken here is exact. It is read without a stat:
-    // every counted file is made at its final length and never grows in place
-    // (a `.blob` has the size of the object its name addresses, a `.partial`
-    // is reserved at the full length of its download, `.sparse` and `.map` at
-    // the lengths their pages need), so a file already seen under the same
-    // name and inode keeps its size. Only the evicting path below scans the
-    // directory and the leases.
+    // process, so a count taken here is exact. It is kept up to date from the
+    // names the kernel reports changed, by any process, and the directory is
+    // listed only when no report is at hand: on the first count, or after a
+    // report was lost. Every counted file is made at its final length and
+    // never grows in place (a `.blob` has the size of the object its name
+    // addresses, a `.partial` is reserved at the full length of its download,
+    // `.sparse` and `.map` at the lengths their pages need), so a name
+    // reported unchanged keeps its size. Only the evicting path below scans
+    // the directory and the leases, and not again while nothing it found has
+    // changed.
     pub(super) fn make_room(&self, incoming: u64) -> Result<bool> {
         if self.used_bytes()?.saturating_add(incoming) <= self.max_bytes {
             return Ok(true);
+        }
+        if let Some(used) = crate::sync::lock(&self.usage).full_scan() {
+            self.reported.set(used);
+            return Ok(used.saturating_add(incoming) <= self.max_bytes);
         }
         self.make_room_by_eviction(incoming)
     }
@@ -517,14 +524,71 @@ impl MirrorStore {
         Ok(self.used_bytes()?.saturating_add(size) <= self.max_bytes)
     }
     // Apparent bytes of every counted file (`.blob`, `.partial`, `.sparse` and
-    // `.map`) seen under its name. Each is made at its final length and never
-    // grows in place, so an entry is statted once per name and inode; a dead
-    // partial stays counted until the eviction path or a sweep removes it,
-    // which only makes this count conservative.
+    // `.map`). A dead partial stays counted until the eviction path or a sweep
+    // removes it, which only makes this count conservative.
     pub(super) fn used_bytes(&self) -> Result<u64> {
+        watch::Usage::refresh(&self.directory, &self.usage);
+        let (changed, mut sizes) = {
+            let mut usage = crate::sync::lock(&self.usage);
+            (usage.begin_count(), std::mem::take(&mut usage.sizes))
+        };
+        let counted = match changed {
+            Some(names) => names
+                .iter()
+                .try_for_each(|name| self.examine(name, &mut sizes)),
+            None => self.list(&mut sizes),
+        };
+        let mut usage = crate::sync::lock(&self.usage);
+        usage.sizes = sizes;
+        if counted.is_err() {
+            usage.count_failed();
+        }
+        counted?;
+        let used = usage.sizes.values().map(|&(_, size)| size).sum();
+        self.reported.set(used);
+        Ok(used)
+    }
+    /// Brings the size of `name`, reported changed, up to date: a dead
+    /// partial is removed, as a listing removes it.
+    fn examine(&self, name: &str, sizes: &mut BTreeMap<String, (u64, u64)>) -> Result<()> {
+        #[cfg(test)]
+        self.room_probes.stats.fetch_add(1, Ordering::SeqCst);
+        let path = self.directory.join(name);
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                sizes.remove(name);
+                return Ok(());
+            }
+            Err(_) => return Err(Self::failure()),
+        };
+        if !Self::owned_private_file(&meta) {
+            return Err(Self::failure());
+        }
+        if Self::cache_name(name, ".partial") {
+            let lock = Self::private_file(&path.with_extension("download"), true)
+                .map_err(|_| Self::failure())?;
+            match lock.try_lock() {
+                Ok(()) => {
+                    Self::remove_partial(&path).map_err(|_| Self::failure())?;
+                    Self::remove_partial(&path.with_extension("download"))
+                        .map_err(|_| Self::failure())?;
+                    sizes.remove(name);
+                    return Ok(());
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(_) => return Err(Self::failure()),
+            }
+        }
+        // Its inode may be one a removed file had: its length is read again.
+        sizes.insert(name.to_owned(), (meta.ino(), meta.len()));
+        Ok(())
+    }
+    // Lists every counted file, statting only those not seen before under the
+    // same name and inode.
+    fn list(&self, known: &mut BTreeMap<String, (u64, u64)>) -> Result<()> {
         #[cfg(test)]
         self.room_probes.listings.fetch_add(1, Ordering::SeqCst);
-        let mut known = crate::sync::lock(&self.sizes);
         let mut seen = BTreeMap::new();
         for entry in std::fs::read_dir(&self.directory).map_err(|_| Self::failure())? {
             let entry = entry.map_err(|_| Self::failure())?;
@@ -568,10 +632,8 @@ impl MirrorStore {
             }
             seen.insert(name, (inode, meta.len()));
         }
-        let used = seen.values().map(|&(_, size)| size).sum();
         *known = seen;
-        self.reported.set(used);
-        Ok(used)
+        Ok(())
     }
 
     // The exact accounting: idle partials are removed, unpinned blobs are
@@ -579,7 +641,7 @@ impl MirrorStore {
     fn make_room_by_eviction(&self, incoming: u64) -> Result<bool> {
         #[cfg(test)]
         self.room_probes.scans.fetch_add(1, Ordering::SeqCst);
-        let pinned_files = self.live_files().map_err(|_| Self::failure())?;
+        let (pinned_files, mut held) = self.live_leases().map_err(|_| Self::failure())?;
         let mut entries = Vec::new();
         let mut used = 0;
         for entry in std::fs::read_dir(&self.directory).map_err(|_| Self::failure())? {
@@ -597,6 +659,7 @@ impl MirrorStore {
                             .map_err(|_| Self::failure())?;
                     }
                     Err(std::fs::TryLockError::WouldBlock) => {
+                        held.push(path.with_extension("download"));
                         let metadata = match path.symlink_metadata() {
                             Ok(metadata) => metadata,
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -664,7 +727,13 @@ impl MirrorStore {
             used -= size;
         }
         self.reported.set(used);
-
-        Ok(used + incoming <= self.max_bytes)
+        let fits = used + incoming <= self.max_bytes;
+        if !fits {
+            // Every unpinned file is gone. Its own removals taken in, the
+            // scan stands until something it found changes.
+            watch::Usage::refresh(&self.directory, &self.usage);
+            crate::sync::lock(&self.usage).record_full(used, held);
+        }
+        Ok(fits)
     }
 }

@@ -8,7 +8,7 @@ use crate::{Result, WriterError};
 use crate::{apply, commit, lease::LeaseGuard, maintenance};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
-use fyrr_core::envelope::PreparedEnvelope;
+use fyrr_core::envelope::{PreparedEnvelope, chain_position};
 use fyrr_core::publication::{MAX_RETIRED_SOURCES, PolicyArtifact, RetiredSource, ServingHead};
 use fyrr_reader::storage::{artifact, namespace_store, optional_head, pinned, sql};
 use object_store::ObjectStoreExt;
@@ -55,6 +55,25 @@ struct Holdings {
     cursors: Vec<object_store::path::Path>,
 }
 
+/// The envelopes of `unreadable` (IDs of envelopes that do not parse) that
+/// are the source's: those its chains name (`named`), and those whose ID
+/// states the source. A walk of a chain stops at the first envelope that does
+/// not parse, so an older one of the same chain is named by its ID alone. The
+/// ID is read from its end ([`chain_position`]): a source whose ID is the
+/// start of another's (`a` of `a-content`) is told from it.
+///
+/// [`chain_position`]: fyrr_core::envelope::chain_position
+fn unreadable_of<'a>(
+    unreadable: &'a std::collections::BTreeSet<String>,
+    named: &'a std::collections::BTreeSet<String>,
+    source: &'a str,
+) -> impl Iterator<Item = &'a String> {
+    unreadable.iter().filter(move |id| {
+        named.contains(*id)
+            || fyrr_core::envelope::chain_position(id).is_some_and(|at| at.source_id == source)
+    })
+}
+
 async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<Holdings> {
     let (store, root) = namespace_store(config)?;
     let rows = if head.content.is_some() {
@@ -66,19 +85,23 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
     } else {
         0
     };
-    let objects = commit::envelope_objects(config).await?;
+    let mut objects = commit::envelope_objects(config).await?;
+    // An ID states its source: an envelope of another source is not read. One whose
+    // name states none is read, as is any that does not parse.
+    objects.retain(|object| {
+        let at = commit::envelope_id_of(&object.location).and_then(chain_position);
+        at.is_none_or(|at| at.source_id == source)
+    });
     let (read, unreadable) = commit::read_envelopes(config, &objects).await?;
     let envelopes = read
         .into_iter()
         .filter(|(_, envelope)| envelope.source_id == source)
         .collect();
     let mut unparsed = Vec::new();
-    // One that does not parse is the source's when its chains name it.
     if !unreadable.is_empty() {
         let named = commit::named_by(config, head, source).await?;
         unparsed.extend(
-            unreadable
-                .intersection(&named)
+            unreadable_of(&unreadable, &named, source)
                 .map(|id| root.clone().join("envelopes").join(format!("{id}.json"))),
         );
     }
@@ -128,6 +151,17 @@ async fn mark(config: &Config, lease: &LeaseGuard, source: &str, purged: bool) -
     Ok(true)
 }
 
+/// Whether this namespace knows a source: configured, or with rows, envelopes or
+/// cursors. A mistyped ID must not take one of the retirement entries. A
+/// configured source is known without a read.
+async fn is_known(config: &Config, head: &ServingHead, source: &str) -> Result<()> {
+    fyrr_core::limits::check_id("source", source).map_err(|_| WriterError::SourceInvalid)?;
+    if config.sources.iter().any(|s| s.id == source) {
+        return Ok(());
+    }
+    known(config, head, source).await.map(drop)
+}
+
 /// What is held of a source this namespace knows: configured, or with rows,
 /// envelopes or cursors. A mistyped ID must not take one of the retirement
 /// entries.
@@ -149,7 +183,7 @@ async fn known(config: &Config, head: &ServingHead, source: &str) -> Result<Hold
 
 pub async fn retire(config: &Config, source: &str) -> Result<serde_json::Value> {
     LeaseGuard::with(config, |lease| async move {
-        known(config, &lease.head().await?, source).await?;
+        is_known(config, &lease.head().await?, source).await?;
         let changed = mark(config, &lease, source, false).await?;
         Ok(serde_json::json!({"source_id":source,"retired":true,"changed":changed}))
     })
@@ -237,6 +271,8 @@ pub async fn purge(config: &Config, source: &str, confirm: bool) -> Result<serde
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fyrr_core::envelope::envelope_id;
+    use std::collections::BTreeSet;
 
     /// No source is retired past the last one a policy holds; one retired
     /// already is retired again as before.
@@ -269,5 +305,51 @@ mod tests {
         assert!(!mark(&config, &lease, "s0", false).await.unwrap());
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An unreadable envelope is the source's when its chain names it or its
+    /// ID states the source, and never one of a source whose ID only starts or
+    /// ends like it (#966).
+    #[test]
+    fn unreadable_envelopes_are_of_the_source_their_id_states() {
+        let id = |source: &str, sequence| {
+            envelope_id("acme", source, SyncKind::Permissions, sequence, 0, None)
+        };
+        let unreadable: BTreeSet<String> = [
+            id("incremental", 5),
+            id("incremental", 6),
+            id("incremental-x", 5),
+            id("inc", 5),
+            id("a", 1),
+            id("a-content", 1),
+            id("x-incremental", 1),
+            "not-an-envelope-id".to_owned(),
+        ]
+        .into();
+        let of = |source: &str, named: &BTreeSet<String>| {
+            unreadable_of(&unreadable, named, source)
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        let none = BTreeSet::new();
+        assert_eq!(
+            of("incremental", &none),
+            [id("incremental", 5), id("incremental", 6)].into()
+        );
+        assert_eq!(of("inc", &none), [id("inc", 5)].into());
+        assert_eq!(of("a", &none), [id("a", 1)].into());
+        assert_eq!(of("a-content", &none), [id("a-content", 1)].into());
+        // What a chain names stays the source's, also an ID that states no
+        // position.
+        let named = ["not-an-envelope-id".to_owned()].into();
+        assert_eq!(
+            of("incremental", &named),
+            [
+                id("incremental", 5),
+                id("incremental", 6),
+                "not-an-envelope-id".to_owned()
+            ]
+            .into()
+        );
     }
 }

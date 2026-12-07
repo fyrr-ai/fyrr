@@ -119,6 +119,8 @@ def text(value):
     value = UUID.sub("{uuid}", value)
     # Lance numbers the parts of a full-text index by the thread that wrote them.
     value = re.sub(r"/part_\d+_", "/part_{n}_", value)
+    # A conditional-delete probe object is named by the process that writes it.
+    value = re.sub(r"\.conditional-delete-probe-\d+-", ".conditional-delete-probe-{pid}-", value)
     return HEX.sub("{hex}", value)
 
 
@@ -243,7 +245,8 @@ class Fake:
     """A synthetic connector API of `connectors/tests` (`[fixture.fake]`): the
     head's script on both sides, a fresh world for each. Its first line names
     its endpoint, which `source` (a `[[sources]]` table added to every host)
-    names as `{endpoint}`. A step's `fake` calls change its world before the
+    names as `{endpoint}`; `env` passes other fields of that line to every
+    process, by variable name. A step's `fake` calls change its world before the
     step runs: `{ op = "issue", args = { identity = 101 } }` posts the arguments
     to `/fake/issue`, which calls that method of the world."""
 
@@ -257,8 +260,12 @@ class Fake:
             stdout=subprocess.PIPE,
             text=True,
         )
-        self.endpoint = json.loads(self.child.stdout.readline())["endpoint"]
+        #: The first line the script prints: its endpoint, and what else it
+        #: names (a key), which `env` passes to every process.
+        self.connection = json.loads(self.child.stdout.readline())
+        self.endpoint = self.connection["endpoint"]
         self.source = table.get("source", "").replace("{endpoint}", self.endpoint)
+        self.env = {name: self.connection[key] for name, key in table.get("env", {}).items()}
 
     def call(self, operation, arguments):
         request = urllib.request.Request(
@@ -931,6 +938,8 @@ class Run:
         )
         self.environment.pop("PYTHONHOME", None)
         self.environment.update(fixture.get("env", {}))
+        if self.fake:
+            self.environment.update(self.fake.env)
         if self.keycloak:
             self.environment["FYRR_TEST_KEYCLOAK_TOKEN"] = "diff-fixture-token"
         if storage == "s3":
@@ -990,7 +999,7 @@ encryption_key = {{ env = "FYRR_TEST_ENCRYPTION_KEY" }}
 [reader]
 nprobes = 1
 mirror_path = "{self.root / "mirror"}"
-mirror_max_bytes = 16777216
+mirror_max_bytes = {fixture.get("mirror_max_bytes", 16777216)}
 {fixture.get("reader", "")}[[sources]]
 id = "allowed"
 type = "local-files"
@@ -1102,9 +1111,12 @@ fixture = "{self.root / "input.json"}"
         this one process."""
         host = step.get("host", "worker")
         binary = self.side["bins"][step.get("bin", "full")]
+        # `connector = "base"`: the base's connectors on both sides, as a
+        # deployment ran them before the head's.
+        connectors = self.sides["base"] if step.get("connector") == "base" else self.side
         environment = dict(
             self.environment,
-            VIRTUAL_ENV=str(self.side["checkout"] / "connectors/.venv"),
+            VIRTUAL_ENV=str(connectors["checkout"] / "connectors/.venv"),
             PYTHONPATH=self.providers,
         )
         environment.update(step.get("env", {}))
@@ -2036,6 +2048,7 @@ STEP = {
             *("name", "host", "run", "bin", "input", "files", "record", "snapshot"),
             *("snapshot_parts", "requests", "ignore_messages", "ignore_requests", "timeout"),
             *("env", "embeddings", "wait_held", "sleep", "background", "port", "stop"),
+            "connector",
             "collect",
             "want",
         ]
@@ -2062,12 +2075,12 @@ SCENARIO = {
         **dict.fromkeys(
             [
                 *("documents", "namespace", "publish", "sources", "incremental"),
-                *("reader", "append", "env", "copy", "sibling"),
+                *("reader", "mirror_max_bytes", "append", "env", "copy", "sibling"),
             ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
         "keycloak": dict.fromkeys(["users", "groups", "delay_ms"]),
-        "fake": dict.fromkeys(["script", "source"]),
+        "fake": {"script": None, "source": None, "env": None},
     },
     "step": [STEP],
     "expect": [MATCH],

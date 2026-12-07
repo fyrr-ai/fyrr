@@ -613,7 +613,10 @@ pub fn resolve(
         ),
         _ => scalar(kind, value)?,
     };
-    schema.entry(name.to_owned()).or_insert(kind);
+    // A declared attribute is in `schema` already: its name is not copied.
+    if declared.is_none() {
+        schema.insert(name.to_owned(), kind);
+    }
     Ok(typed)
 }
 

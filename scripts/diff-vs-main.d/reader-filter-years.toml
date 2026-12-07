@@ -1,0 +1,109 @@
+# Times in a filter through the HTTP JSON API (#399 N129): one whose year in
+# UTC leaves 0000-9999, also by its offset alone, is refused as
+# `invalid_argument` (400) before any read; main let Lance refuse it at
+# planning (`incompatible_index`, 503). The edges of the range answer as on
+# main.
+
+storage = ["local"]
+
+[fixture]
+documents = 8
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[expect]]
+match = '^(year before 0000|year after 9999) \| (status: 503 -> 400|answer\.error: "incompatible_index" -> "invalid_argument"|requests? )'
+why = "a time of a year Lance cannot plan is invalid_argument, refused before any read (#399 N129)"
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:deny"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "year before 0000"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", filter = { field = "updated_at", op = "gte", value = "0000-01-01T00:00:00+00:01" }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "year after 9999"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", filter = { field = "updated_at", op = "gte", value = "9999-12-31T23:59:59-00:01" }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "bound before 0000"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", updated_after = "0000-01-01T00:00:00+01:00", output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "first instant of 0000"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", filter = { field = "updated_at", op = "gte", value = "0000-01-01T00:00:00Z" }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "year 0001 by its offset"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", filter = { field = "updated_at", op = "gte", value = "0001-01-01T00:59:59+01:00" }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "last instant of 9999"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", filter = { field = "updated_at", op = "lte", value = "9999-12-31T23:59:59.999999Z" }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "year 9999 by its offset"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", filter = { field = "updated_at", op = "lte", value = "9999-12-31T23:00:00-00:59" }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

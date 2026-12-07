@@ -553,11 +553,12 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
                 return Err(ScimError::new(413, "tooLarge"));
             }
             let (store, root) = namespace_store(config)?;
-            crate::secrets::put(
+            // The bytes of the digest are the ones stored.
+            crate::secrets::put_plaintext(
                 config,
                 store.as_ref(),
                 &Path::from(format!("{root}/{object}")),
-                &state,
+                &bytes,
                 config.identity.max_state_bytes.as_u64(),
             )
             .await?;

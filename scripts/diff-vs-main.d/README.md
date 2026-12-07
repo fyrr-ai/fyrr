@@ -96,6 +96,7 @@ publish = true                # commit the local files first
 sources = false               # no sources and no setup steps: a write API namespace
 incremental = "row_error = 100\n"      # more keys of the `incremental` source
 reader = "concurrency = 1\n"   # more keys of `[reader]`
+mirror_max_bytes = 40000       # the reader's mirror budget (default 16 MiB)
 config = { all = "# fyrr-test-envelope-bytes = 16\n", commit = "" }  # prepended per host
 append = "\n[reader.http]\nlisten = '127.0.0.1:{port2}'\n"          # appended to every host;
                               # {port} = {port1}, {port2}, {port3}: free local ports
@@ -117,6 +118,8 @@ required = true               # and needs: the run fails without it (so main aga
 name = "writer maintain"
 host = "commit"               # worker (default: has the source files), commit, or copy
 run = ["writer", "maintain"]  # the CLI, with `$VAR`s; `bin = "reader"` for the reader-only build
+connector = "base"            # the base checkout's connectors (Python) on both sides: an
+                              # upgrade, with state the base wrote before the head runs
 env = { FYRR_TEST_KEY = "..." }  # more environment for this step's process and its `$VAR`s,
                               # such as another key for `writer keys` between two requests
 input = { epoch = 1, content = [...] }   # input.json of the `incremental` test provider:
@@ -144,6 +147,8 @@ With `fake`, the head's script of `connectors/tests` runs on both sides, a fresh
 world for each; `{endpoint}` in `source` is its address. A step's
 `fake = [{ op = "issue", args = { identity = 101 } }]` calls that method of the
 world (`POST /fake/issue`) before the step runs, also in a step an event runs.
+`env = { FYRR_TEST_GDRIVE_KEY = "service_account" }` in `fake` passes a field of
+the script's first line, such as a key it made, to every process.
 
 With `keycloak`, the realm has users `u00000`… (`user-N@example.test`) and
 top-level groups `g000`…, user N in groups N % groups and 7N % groups; each

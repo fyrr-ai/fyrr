@@ -1,0 +1,18 @@
+# A namespace deletion (#917): it deletes the head and, last, the deletion fence,
+# each conditionally. On S3 it proves before each that the server honors
+# If-Match on DELETE (PUT, conditional DELETE and DELETE of a probe object), as
+# main does: a backend behind the same URL may lose that support at any time.
+# The branch must make main's requests.
+
+[fixture]
+documents = 2
+# The deletion waits out a lease twice: 90 s keep that short, and a lease is
+# renewed every 30 s, after any setup step on S3 has finished, so that no
+# renewal by the clock falls into their requests.
+config = { all = "# fyrr-test-lease-ttl = 90s\n" }
+
+[[step]]
+name = "delete the namespace"
+host = "commit"
+run = ["writer", "namespace", "delete", "--delete-data", "diff-fixture"]
+timeout = 600

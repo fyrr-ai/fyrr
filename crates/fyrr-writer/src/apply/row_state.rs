@@ -216,11 +216,7 @@ pub fn strings<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray
         .ok_or(WriterError::ChangedRowsInvalid)
 }
 pub fn tokens(batch: &RecordBatch, row: usize) -> Result<Vec<String>> {
-    let a = batch
-        .column_by_name("readers")
-        .and_then(|a| a.as_any().downcast_ref::<ListArray>())
-        .ok_or(WriterError::ChangedRowsInvalid)?;
-    let values = a.value(row);
+    let values = readers_column(batch)?.value(row);
     let values = values
         .as_any()
         .downcast_ref::<StringArray>()
@@ -229,6 +225,20 @@ pub fn tokens(batch: &RecordBatch, row: usize) -> Result<Vec<String>> {
         .iter()
         .map(|s| s.unwrap_or_default().to_owned())
         .collect())
+}
+/// Whether the row `row` of `batch` has a reader token, without copying its tokens.
+pub(crate) fn has_readers(batch: &RecordBatch, row: usize) -> Result<bool> {
+    let readers = readers_column(batch)?;
+    if !readers.values().as_any().is::<StringArray>() {
+        return Err(WriterError::ChangedRowsInvalid);
+    }
+    Ok(readers.value_length(row) > 0)
+}
+fn readers_column(batch: &RecordBatch) -> Result<&ListArray> {
+    batch
+        .column_by_name("readers")
+        .and_then(|a| a.as_any().downcast_ref::<ListArray>())
+        .ok_or(WriterError::ChangedRowsInvalid)
 }
 pub fn state(batch: &RecordBatch, row: usize) -> Result<DocumentState> {
     let metadata: serde_json::Value =

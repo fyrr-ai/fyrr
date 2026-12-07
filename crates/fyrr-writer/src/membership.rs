@@ -96,6 +96,10 @@ pub async fn build(
         .filter(|e| matches!(&e.payload, EnvelopePayload::Members(p) if p.last))
         .map(|e| (&e.source_id, &e.envelope_id))
         .collect();
+    // The container grants of each source that has permission envelopes here, by the
+    // ID of its input: the set stored before, read once, each envelope's grants over
+    // it in order, and the newest of those envelopes. Each set is put once, below.
+    let mut held: BTreeMap<String, (Grants, &PreparedEnvelope)> = BTreeMap::new();
     for envelope in envelopes {
         match &envelope.payload {
             EnvelopePayload::Members(payload) if payload.last => {
@@ -118,21 +122,37 @@ pub async fn build(
                 inputs.push(input);
             }
             EnvelopePayload::Permissions(payload) if !payload.container_grants.is_empty() => {
-                let input = permission_input(
-                    config,
-                    store.as_ref(),
-                    &root,
-                    envelope,
-                    payload,
-                    &inputs,
-                    epoch,
-                )
-                .await?;
-                inputs.retain(|i| i.id != input.id);
-                inputs.push(input);
+                let id = format!("permissions:{}", envelope.source_id);
+                let (grants, newest) = match held.entry(id.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let prior =
+                            prior_grants(config, store.as_ref(), &root, &id, &inputs).await?;
+                        entry.insert((prior, envelope))
+                    }
+                };
+                // An envelope of a newer minor is refused, as storing it would be.
+                rewritten::<PreparedEnvelope>(envelope.schema_version)?;
+                merge(grants, payload);
+                *newest = envelope;
+                // The input takes the place of the newest envelope among the others;
+                // its object is put after the last one.
+                inputs.retain(|i| i.id != id);
+                inputs.push(IdentityInput {
+                    kind: IdentityInputKind::Source,
+                    id,
+                    object: String::new(),
+                    digest: String::new(),
+                    read_at: envelope.created_at,
+                });
             }
             _ => {}
         }
+    }
+    for (id, (grants, newest)) in held {
+        let input = grant_input(store.as_ref(), &root, newest, grants, epoch).await?;
+        let held = inputs.iter_mut().find(|i| i.id == id);
+        *held.ok_or(WriterError::PermissionSnapshotInvalid)? = input;
     }
     let directory = read_directory(
         config,
@@ -341,17 +361,18 @@ async fn member_input(
     Ok(input(object, hash))
 }
 
-async fn permission_input(
+/// Container grants by container ID.
+type Grants = BTreeMap<String, fyrr_core::connector::ContainerGrant>;
+
+/// The container grants that the input `id` of `inputs` holds.
+async fn prior_grants(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
-    envelope: &PreparedEnvelope,
-    payload: &PermissionsPayload,
+    id: &str,
     inputs: &[IdentityInput],
-    epoch: u64,
-) -> Result<IdentityInput> {
-    let id = format!("permissions:{}", envelope.source_id);
-    let mut grants = BTreeMap::new();
+) -> Result<Grants> {
+    let mut grants = Grants::new();
     if let Some(old) = inputs.iter().find(|i| i.id == id) {
         let prior: PreparedEnvelope = read_stored(
             config,
@@ -370,9 +391,25 @@ async fn permission_input(
             }
         }
     }
+    Ok(grants)
+}
+
+/// The grants of `payload` over `grants`, a container's newest in place of the one
+/// before it.
+fn merge(grants: &mut Grants, payload: &PermissionsPayload) {
     for grant in &payload.container_grants {
         grants.insert(grant.container_id.clone(), grant.clone());
     }
+}
+
+/// The input of `grants`, stored as `envelope` without its documents.
+async fn grant_input(
+    store: &dyn ObjectStore,
+    root: &Path,
+    envelope: &PreparedEnvelope,
+    grants: Grants,
+    epoch: u64,
+) -> Result<IdentityInput> {
     let mut snapshot = envelope.clone();
     snapshot.schema_version = rewritten::<PreparedEnvelope>(snapshot.schema_version)?;
     let EnvelopePayload::Permissions(p) = &mut snapshot.payload else {
@@ -383,7 +420,7 @@ async fn permission_input(
     let pointer = crate::prepare::put_generation(store, root, "grants", epoch, &snapshot).await?;
     Ok(IdentityInput {
         kind: IdentityInputKind::Source,
-        id,
+        id: format!("permissions:{}", envelope.source_id),
         object: pointer.object,
         digest: pointer.digest,
         read_at: envelope.created_at,
@@ -909,7 +946,10 @@ mod tests {
         let (config, _) = crate::lease::tests::local_config("newer-grants");
         let config = &config;
         let build = async |envelope: &PreparedEnvelope, inputs: &[IdentityInput], epoch| {
-            permission_input(config, store, root, envelope, payload, inputs, epoch).await
+            let id = format!("permissions:{}", envelope.source_id);
+            let mut grants = prior_grants(config, store, root, &id, inputs).await?;
+            merge(&mut grants, payload);
+            grant_input(store, root, envelope, grants, epoch).await
         };
         let error = Some(WriterError::NewerReleaseRequired);
         assert_eq!(build(&newer, &[], 1).await.err(), error);
@@ -920,6 +960,96 @@ mod tests {
             .unwrap();
         held.object = pointer.object;
         assert_eq!(build(&envelope, &[held], 4).await.err(), error);
+    }
+
+    /// The container grants of a source's permission envelopes in one build go
+    /// over the set stored before, a container's newest grant in place of the
+    /// one before it, and are put once: the set the newest envelope ends with,
+    /// where each envelope used to put the whole set it had so far.
+    #[tokio::test]
+    async fn a_source_s_grants_of_one_build_are_put_once() {
+        use futures::TryStreamExt;
+        let (config, directory) = hashed_config("grants-once", "PATH");
+        let (store, root) = namespace_store(&config).unwrap();
+        let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        let fixture: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/prepared-envelope/permissions.json"
+        ))
+        .unwrap();
+        let grants = |second: i64, grants: &[(&str, &str)]| {
+            let mut envelope = fixture.clone();
+            envelope.created_at += chrono::Duration::seconds(second);
+            let EnvelopePayload::Permissions(payload) = &mut envelope.payload else {
+                unreachable!()
+            };
+            let template = payload.container_grants[0].clone();
+            payload.container_grants = grants
+                .iter()
+                .map(
+                    |(container, revision)| fyrr_core::connector::ContainerGrant {
+                        container_id: (*container).into(),
+                        permission_revision: (*revision).into(),
+                        ..template.clone()
+                    },
+                )
+                .collect();
+            envelope
+        };
+        let build = async |inputs: &[IdentityInput], envelopes: &[PreparedEnvelope], epoch| {
+            let mut configured = fixture_identity();
+            configured.inputs = None;
+            let identity = build(&config, inputs, &policy, envelopes, configured, epoch, None)
+                .await
+                .unwrap();
+            identity.inputs.unwrap()
+        };
+        let stored = build(&[], &[grants(1, &[("a", "1"), ("b", "1")])], 1).await;
+        let envelopes = [
+            grants(2, &[("c", "1")]),
+            grants(3, &[("a", "2")]),
+            grants(4, &[("d", "1"), ("c", "2")]),
+        ];
+        let inputs = build(&stored, &envelopes, 2).await;
+        let put = store
+            .list(Some(&Path::from(format!("{root}/grants"))))
+            .map_ok(|meta| meta.location.filename().unwrap_or_default().to_owned())
+            .try_filter(|name| std::future::ready(name.starts_with("2-")))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(put.len(), 1, "{put:?}");
+        let [input] = &inputs[..] else {
+            panic!("{inputs:?}")
+        };
+        assert_eq!(input.object, format!("grants/{}", put[0]));
+        assert_eq!(input.read_at, envelopes[2].created_at);
+        let held: PreparedEnvelope = read_stored(
+            &config,
+            store.as_ref(),
+            &root,
+            &input.object,
+            &input.digest,
+            Stored::Contract,
+            |envelope: &PreparedEnvelope| Some(envelope.schema_version),
+            WriterError::PermissionSnapshotInvalid,
+        )
+        .await
+        .unwrap();
+        assert_eq!(held.created_at, envelopes[2].created_at);
+        let EnvelopePayload::Permissions(payload) = held.payload else {
+            unreachable!()
+        };
+        assert!(payload.documents.is_empty());
+        let held: Vec<_> = payload
+            .container_grants
+            .iter()
+            .map(|g| (g.container_id.as_str(), g.permission_revision.as_str()))
+            .collect();
+        assert_eq!(held, [("a", "2"), ("b", "1"), ("c", "2"), ("d", "1")]);
+        std::fs::remove_dir_all(directory).ok();
     }
 
     /// A namespace on local storage whose encryption key is set for this
@@ -996,20 +1126,13 @@ mod tests {
         );
 
         // The container grants a new grant read merges with.
-        let EnvelopePayload::Permissions(current) = &envelope.payload else {
-            unreachable!()
-        };
-        let mut current_envelope = envelope.clone();
-        current_envelope.schema_version.minor -= 1;
         assert_eq!(
-            permission_input(
+            prior_grants(
                 config,
                 store,
                 root,
-                &current_envelope,
-                current,
-                std::slice::from_ref(&permissions),
-                2
+                &permissions.id,
+                std::slice::from_ref(&permissions)
             )
             .await
             .err(),
@@ -1249,11 +1372,8 @@ mod tests {
             digest: wrong.clone(),
             read_at: envelope.created_at,
         };
-        let EnvelopePayload::Permissions(payload) = &envelope.payload else {
-            unreachable!()
-        };
         assert_eq!(
-            permission_input(config, store, root, &envelope, payload, &[prior], 2)
+            prior_grants(config, store, root, &prior.id, std::slice::from_ref(&prior))
                 .await
                 .err(),
             Some(WriterError::PermissionSnapshotInvalid)

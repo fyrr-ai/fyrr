@@ -4187,8 +4187,12 @@ async fn a_reader_stopped_a_second_past_its_check_answers_from_the_new_publicati
 }
 
 /// A head read that the test holds on its first call until `release`, and
-/// fails on the call `failing`. A head read that comes while the first is
-/// held, as a request's own read of the head, is not counted.
+/// fails on the call `failing` a second after it came. A head read that comes
+/// while the first is held, as a request's own read of the head, is not
+/// counted. The second gives the scheduler, which takes a request in only
+/// when it holds fewer than `concurrency`, the time to take in the ones that
+/// wait: a check that failed at once could end before it took in the next one
+/// on a loaded host (#399 N127).
 fn held_head_reads(
     armed: Arc<AtomicBool>,
     failing: usize,
@@ -4221,6 +4225,9 @@ fn held_head_reads(
                 .recv_timeout(Duration::from_secs(60))
                 .unwrap();
             holding.store(false, Ordering::SeqCst);
+        }
+        if n == failing {
+            std::thread::sleep(Duration::from_secs(1));
         }
         n == failing
     });
@@ -4409,4 +4416,44 @@ async fn a_maintenance_run_reads_each_publication_once_on_storage() {
         short_settled.versions <= 94 && long_settled.versions <= 143,
         "{all:?}"
     );
+}
+
+/// `writer source purge` reads only the envelopes of the source it plans for (an
+/// envelope's ID states its source), and `writer source retire` of a configured
+/// source reads none (#912).
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_source_command_reads_only_the_envelopes_of_its_source_on_storage() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    success(&config, &["writer", "namespace", "create"]);
+    // Envelopes of both sources, `allowed` and `denied`, wait.
+    sync_texts(
+        &config,
+        &root,
+        &[("a.txt", "ledger entry a"), ("b.txt", "ledger entry b")],
+    );
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
+    let proxied = super::boundary::proxied(&config, &observed);
+    let envelopes = |args: &[&str]| {
+        let mark = seen.len();
+        success(&proxied, args);
+        seen.all(mark)
+            .into_iter()
+            .filter_map(|request| request.strip_prefix("GET envelopes/").map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let planned = envelopes(&["writer", "source", "purge", "denied"]);
+    let retired = envelopes(&["writer", "source", "retire", "allowed"]);
+    stop.store(true, Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(!planned.is_empty(), "the plan reads the source's envelopes");
+    assert!(
+        planned.iter().all(|path| path.starts_with("env-denied-")),
+        "{planned:?}"
+    );
+    assert_eq!(retired, Vec::<String>::new());
 }

@@ -157,7 +157,17 @@ pub async fn put<T: Serialize>(
     max: u64,
 ) -> Result<()> {
     let plaintext = serde_json::to_vec(value).map_err(|_| WriterError::EncryptedInputInvalid)?;
-    let envelope = seal(config, path, &plaintext, max)?;
+    put_plaintext(config, store, path, &plaintext, max).await
+}
+/// Seals `plaintext`, the JSON of a value, at most `max` bytes, and writes it once.
+pub(crate) async fn put_plaintext(
+    config: &Config,
+    store: &dyn ObjectStore,
+    path: &Path,
+    plaintext: &[u8],
+    max: u64,
+) -> Result<()> {
+    let envelope = seal(config, path, plaintext, max)?;
     match store
         .put_opts(
             path,

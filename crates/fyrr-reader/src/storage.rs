@@ -92,7 +92,7 @@ impl HeadCache {
     /// `None` when there is no head or no content.
     pub(crate) async fn first(config: &Config) -> Result<Option<Self>, StorageError> {
         let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
-        let Some(head) = optional_head(config)
+        let Some(head) = unopened_head(config)
             .await?
             .filter(|head| head.content.is_some())
         else {
@@ -647,6 +647,17 @@ fn s3_builder(inputs: &StoreInputs) -> Result<AmazonS3Builder, StorageError> {
 }
 
 fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
+    let holds = HOLDING.get().is_some_and(|holding| {
+        tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
+    });
+    s3_store_of(config, holds.then_some(Holder::Process))
+}
+
+/// The S3 store of `config`, the one `holder` holds when it holds one.
+fn s3_store_of(
+    config: &Config,
+    holder: Option<Holder>,
+) -> Result<(BuiltStore, Path), StorageError> {
     let Some(StorageBackend::S3 { prefix, .. }) = config.storage.backend() else {
         return Err(StorageError::StorageConfigurationInvalid);
     };
@@ -654,10 +665,9 @@ fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
         .join("namespaces")
         .join(config.namespace.name.as_str());
     let inputs = s3_inputs(config, &ProcessEnvironment, client_environment())?;
-    let hold = HOLDING.get().is_some_and(|holding| {
-        tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
-    });
-    if hold && let Some(held) = held_store(&inputs)? {
+    if let Some(holder) = holder
+        && let Some(held) = held_store(holder, &inputs)?
+    {
         return Ok((held, root));
     }
     let started = store_clock();
@@ -677,8 +687,8 @@ fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
         .client()
         .map_err(|_| StorageError::StorageConfigurationInvalid)?;
     let built = Arc::new((store, client));
-    if hold {
-        return Ok((hold_store(inputs, built, started)?, root));
+    if let Some(holder) = holder {
+        return Ok((hold_store(holder, inputs, built, started)?, root));
     }
     Ok((built, root))
 }
@@ -727,10 +737,19 @@ fn hash_field(hash: &mut sha2::Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-/// The S3 stores this process built on the runtime of [`hold_stores`], least
-/// recently used first, with when each build started; until it is called every
-/// call builds its own store.
-type HeldStore = (StoreInputs, BuiltStore, std::time::Instant);
+/// Who a held S3 store serves: every call on the runtime of [`hold_stores`], or
+/// only the reads of [`unopened_store`] on one runtime. Each drives its
+/// connections on that one runtime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    Process,
+    Unopened(tokio::runtime::Id),
+}
+
+/// The S3 stores this process holds, least recently used first, with when each
+/// build started and whom it serves; a call that no holder serves builds its
+/// own store.
+type HeldStore = (StoreInputs, BuiltStore, std::time::Instant, Holder);
 static STORES: std::sync::Mutex<Vec<HeldStore>> = std::sync::Mutex::new(Vec::new());
 const STORES_MAX: usize = 8;
 /// How long a held store serves. A client reads the trusted CA certificates
@@ -768,13 +787,16 @@ fn young(started: std::time::Instant) -> bool {
     store_clock().saturating_duration_since(started) < STORE_MAX_AGE
 }
 
-/// The store held for `inputs`, unless it is older than [`STORE_MAX_AGE`]:
-/// then it is let go and built again.
-fn held_store(inputs: &StoreInputs) -> Result<Option<BuiltStore>, StorageError> {
+/// The store `holder` holds for `inputs`, unless it is older than
+/// [`STORE_MAX_AGE`]: then it is let go and built again.
+fn held_store(holder: Holder, inputs: &StoreInputs) -> Result<Option<BuiltStore>, StorageError> {
     let mut held = STORES
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
-    let Some(at) = held.iter().position(|(of, ..)| of == inputs) else {
+    let Some(at) = held
+        .iter()
+        .position(|(of, .., by)| of == inputs && *by == holder)
+    else {
         return Ok(None);
     };
     let entry = held.remove(at);
@@ -786,10 +808,12 @@ fn held_store(inputs: &StoreInputs) -> Result<Option<BuiltStore>, StorageError> 
     Ok(Some(found))
 }
 
-/// Holds `built`, whose build started at `started`, unless another call held a
-/// store for `inputs` meanwhile that still serves: that one is returned, and
-/// `built` let go. A slower build, maybe of an older trust, never replaces it.
+/// Holds `built` for `holder`, whose build started at `started`, unless another
+/// call held a store for `inputs` meanwhile that still serves: that one is
+/// returned, and `built` let go. A slower build, maybe of an older trust, never
+/// replaces it.
 fn hold_store(
+    holder: Holder,
     inputs: StoreInputs,
     built: BuiltStore,
     started: std::time::Instant,
@@ -797,7 +821,10 @@ fn hold_store(
     let mut held = STORES
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
-    if let Some(at) = held.iter().position(|(of, ..)| *of == inputs) {
+    if let Some(at) = held
+        .iter()
+        .position(|(of, .., by)| *of == inputs && *by == holder)
+    {
         if young(held[at].2) {
             return Ok(held[at].1.clone());
         }
@@ -806,7 +833,7 @@ fn hold_store(
     if held.len() >= STORES_MAX {
         held.remove(0);
     }
-    held.push((inputs, built.clone(), started));
+    held.push((inputs, built.clone(), started, holder));
     Ok(built)
 }
 
@@ -1067,6 +1094,41 @@ pub async fn optional_head(
     config: &Config,
 ) -> Result<Option<fyrr_core::publication::ServingHead>, StorageError> {
     let (store, root) = namespace_store(config)?;
+    head_in(store.as_ref(), &root).await
+}
+
+/// [`namespace_store`] for the requests of an HTTP reader to a namespace it
+/// has not opened: on S3 the store kept for them on the calling runtime, so a
+/// request neither builds a client nor connects anew. Only these requests use
+/// it, all on the runtime that serves HTTP; an open builds its own store, as
+/// it serves the namespace on the namespace's own runtime.
+pub fn unopened_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), StorageError> {
+    let Some(StorageBackend::S3 { .. }) = config.storage.backend() else {
+        return namespace_store(config);
+    };
+    let holder = tokio::runtime::Handle::try_current()
+        .ok()
+        .map(|runtime| Holder::Unopened(runtime.id()));
+    let (built, root) = s3_store_of(config, holder)?;
+    Ok((
+        diagnostics::wrap(Arc::new(built.0.clone()), false, &root),
+        root,
+    ))
+}
+
+/// [`optional_head`] read through [`unopened_store`].
+pub async fn unopened_head(
+    config: &Config,
+) -> Result<Option<fyrr_core::publication::ServingHead>, StorageError> {
+    let (store, root) = unopened_store(config)?;
+    head_in(store.as_ref(), &root).await
+}
+
+/// The head under `root`; `None` when there is none.
+async fn head_in(
+    store: &dyn ObjectStore,
+    root: &Path,
+) -> Result<Option<fyrr_core::publication::ServingHead>, StorageError> {
     let bytes = match store.get(&root.clone().join("head.json")).await {
         Ok(result) => result
             .bytes()
@@ -1376,15 +1438,24 @@ async fn read_artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
         .bytes()
         .await
         .map_err(|_| StorageError::StorageUnavailable)?;
-    if digest(&bytes) != pointer.digest {
-        return Err(StorageError::AuthorizationUnavailable);
-    }
-    let parsed: Arc<T> = Arc::new(parse_stored(
-        &bytes,
-        StorageError::AuthorizationUnavailable,
-    )?);
-    hold_artifact(key, bytes.len() as u64, parsed.clone())?;
-    Ok(parsed)
+    let expected = pointer.digest.clone();
+    // A directory's identity takes a second or more to hash and parse: off the
+    // runtime, whose other requests it would hold up meanwhile. It is held
+    // there too, as main holds it once read: a caller that gives up meanwhile
+    // leaves it held for the next one.
+    tokio::task::spawn_blocking(move || {
+        if digest(&bytes) != expected {
+            return Err(StorageError::AuthorizationUnavailable);
+        }
+        let parsed: Arc<T> = Arc::new(parse_stored(
+            &bytes,
+            StorageError::AuthorizationUnavailable,
+        )?);
+        hold_artifact(key, bytes.len() as u64, parsed.clone())?;
+        Ok(parsed)
+    })
+    .await
+    .map_err(|_| StorageError::AuthorizationUnavailable)?
 }
 
 #[derive(PartialEq)]

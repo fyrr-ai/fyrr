@@ -1,0 +1,112 @@
+# Requests to namespaces the reader has not opened, named by path (#924): two to
+# a namespace that does not exist, the first query of one that has content (it
+# opens there), and one more once it is open. The reader's storage requests,
+# head reads included, must be main's.
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_ALL_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[[identity.api_keys]]
+name = "all"
+key = { env = "FYRR_TEST_ALL_KEY" }
+readers = ["grp:all"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port1}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+[reader.http]
+listen = "127.0.0.1:{port2}"
+public_url = "http://127.0.0.1:{port2}/mcp"
+user_requests_per_minute = 1000000
+group_requests_per_minute = 1000000
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "seed the configured namespace"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "a", text = "row a", vector = { "$vector" = 0 } }] }, want = 200 }
+snapshot = false
+
+[[step]]
+name = "seed another namespace"
+http = { method = "POST", path = "/v1/namespaces/diff-second/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "b", text = "row b", vector = { "$vector" = 1 } }] }, want = 200 }
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+port = 2
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "a namespace that does not exist"
+http = { method = "POST", path = "/v1/namespaces/diff-missing/query", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { limit = 1, deadline_ms = 120000, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] } }
+# The configured namespace checks its version and warms its files by the clock.
+ignore_requests = ['^\S+ \S+ (head\.json|dataset\.lance/)']
+snapshot = false
+
+[[step]]
+name = "it again"
+http = { method = "POST", path = "/v1/namespaces/diff-missing/query", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { limit = 1, deadline_ms = 120000, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] } }
+# The configured namespace checks its version and warms its files by the clock.
+ignore_requests = ['^\S+ \S+ (head\.json|dataset\.lance/)']
+snapshot = false
+
+[[step]]
+name = "the first query of another namespace"
+http = { method = "POST", path = "/v1/namespaces/diff-second/query", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { limit = 1, deadline_ms = 120000, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] }, timeout = 300, want = 200, settle = 3 }
+# The open namespace checks its version a second after it opens: inside this step.
+# The reader warms the index files up in the background while the request runs,
+# and the configured namespace checks its version and warms its files by the clock.
+ignore_requests = ['^GET ok namespaces/diff-second/dataset\.lance/_indices/', '^\S+ \S+ (head\.json|dataset\.lance/)']
+snapshot = false
+
+[[step]]
+name = "a query of it once open"
+http = { method = "POST", path = "/v1/namespaces/diff-second/query", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { limit = 1, deadline_ms = 120000, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] }, want = 200 }
+# As in the step before.
+ignore_requests = ['^GET ok namespaces/diff-second/dataset\.lance/_indices/', '^\S+ \S+ (head\.json|dataset\.lance/)']
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+requests = false
+snapshot = false
+
+# The first answer's own storage requests count the identity and policy reads
+# or not, by when the open's first version check runs: main differs from main
+# the same way from run to run.
+[[expect]]
+match = '^the first query of another namespace \| answer\.metadata\.telemetry\.(s3_requests: (2 -> 4|4 -> 2)|s3_bytes: (2000 -> 8328|8328 -> 2000))$'
+why = "timing: main against main shows both"

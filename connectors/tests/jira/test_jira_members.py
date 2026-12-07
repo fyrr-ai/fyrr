@@ -19,6 +19,10 @@ from fyrr_connectors.jira.permissions import PolicyGraph
         (["corp.invalid"], "synthetic\ud800@corp.invalid", False),
         (["corp.invalid"], "synthetic@sub@corp.invalid", False),
         (["corp.invalid"], "synthetic user@corp.invalid", False),
+        (["corp.invalid"], "synthetic\u200b@corp.invalid", False),
+        (["corp.invalid"], "mailto:synthetic@corp.invalid", False),
+        (["kcorp.invalid"], "synthetic@" + chr(0x212A) + "corp.invalid", False),
+        (["corp.invalid"], "synthetic@CORP.invalid", True),
     ],
 )
 def test_jira_email_evidence_is_opt_in_returned_corporate_only(

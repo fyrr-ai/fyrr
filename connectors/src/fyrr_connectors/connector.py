@@ -122,24 +122,33 @@ class EmailVerification(StrEnum):
     VERIFIED_PERSONAL = "verified_personal"
 
 
-_CORPORATE_EMAIL = re.compile(r"[^@\s\x00-\x1f]+@[^@\s\x00-\x1f]+")
+# A local part and a domain of printable ASCII (0x21-0x7E) around one `@`.
+_CORPORATE_EMAIL = re.compile(r"([\x21-\x3f\x41-\x7e]+)@([\x21-\x3f\x41-\x7e]+)")
+
+
+def _plain(address: object) -> re.Match[str] | None:
+    """The local part and domain of `address` if it is one address of at most
+    320 bytes of plain ASCII: a local part and a domain without spaces,
+    control or formatting characters, and no scheme (no `:` in the local
+    part, as in `mailto:`)."""
+    if not isinstance(address, str) or not address.isascii() or len(address) > 320:
+        return None
+    parts = _CORPORATE_EMAIL.fullmatch(address)
+    return parts if parts is not None and ":" not in parts[1] else None
+
+
+def plain_address(address: object) -> bool:
+    """Whether `address` is one plain address (`_plain`)."""
+    return _plain(address) is not None
 
 
 def corporate_email(address: object, domains: Collection[str]) -> bool:
-    """Whether a source may report `address` as `VERIFIED_CORPORATE`: one
-    address of at most 320 bytes, a local part and a domain without spaces or
-    control characters, the domain one of `domains` (lowercase)."""
-    if not isinstance(address, str):
-        return False
-    try:
-        if len(address.encode()) > 320:
-            return False
-    except UnicodeError:
-        return False
-    return (
-        _CORPORATE_EMAIL.fullmatch(address) is not None
-        and address.rsplit("@", 1)[1].lower() in domains
-    )
+    """Whether a source may report `address` as `VERIFIED_CORPORATE`: a plain
+    address whose domain, in ASCII lowercase, is one of `domains` (lowercase).
+    Any other address is unverified and is not reported, as one with an empty
+    local part is not."""
+    parts = _plain(address)
+    return parts is not None and parts[2].lower() in domains
 
 
 @dataclass(frozen=True, kw_only=True)

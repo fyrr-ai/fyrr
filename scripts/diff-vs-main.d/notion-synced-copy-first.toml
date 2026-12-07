@@ -1,0 +1,113 @@
+# Notion (#934, #399 N77): page `plan` shows a synced copy of its own synced
+# block before the original, whose column and toggle hold the pages `in-column`
+# and `in-toggle` (and `deep` beneath it). Search shows nothing (it lags from
+# the start: a hint would walk `root` again, with `plan` no longer rendered), so
+# only the walk finds them. The content sync that renders `plan` reads the copy
+# first; on main the original's blocks are then seen and its pages are never
+# reached: no sync here publishes them, though the listing holds them. The
+# branch reads them after all else the first sync does and publishes them, in
+# a batch after that sync's last. Page `other`, whose original comes
+# first, is the control. Everything else must be main's.
+
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_NOTION_TOKEN = "fake-integration-secret" }
+
+[fixture.fake]
+script = "notion/fake_notion.py"
+source = """
+[[sources]]
+id = "notion"
+type = "notion"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+token = { env = "FYRR_TEST_NOTION_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+root_pages = ["7c26efed-680e-5524-a21f-39014aecde94"]
+"""
+
+[[expect]]
+match = '^commit the first sync \| state\.rows\.notion/(2d64da0f-b82d-531f-a614-f286bbff0f67|59216dcb-6edc-55d6-9221-0ec8ea593361|4c672ca7-8c34-5ab6-98bc-310193846670): - -> '
+why = "in-column, in-toggle and deep, beneath plan's synced original, are published by the first content sync; main publishes them in no sync"
+required = true
+
+[[expect]]
+match = '^(second sync|commit the second sync|listing|commit the listing) \| state\.(rows\.notion/(2d64da0f-b82d-531f-a614-f286bbff0f67|59216dcb-6edc-55d6-9221-0ec8ea593361|4c672ca7-8c34-5ab6-98bc-310193846670)|history): '
+why = "carried over: those three pages stay published, in publication #2 (three more rows); no later sync here publishes them on main"
+
+[[expect]]
+match = '^(second sync|commit the second sync|listing|commit the listing) \| (state\.objects: |state\.status\.(envelopes|fragments): |report\[0\]: .*env:notion/content/2/0|request GET ok dataset\.lance/data/|requests by kind GET dataset\.lance: )'
+why = "carried over: the three pages come in a batch of their own after the run's last (env:notion/content/2/0): one more envelope and staged fragment, whose data file the listing's reads of the published rows take too"
+
+[[expect]]
+match = '^(first sync|commit the first sync) \| '
+why = "the first sync reads, emits and the commit publishes those three pages too: their requests, rows, envelope sizes and the history"
+
+[[step]]
+name = "a workspace with a synced copy before its original"
+snapshot = false
+fake = [
+  { op = "set", args = { lag = true } },
+  { op = "user", args = { name = "ada", display = "Ada Example" } },
+  { op = "page", args = { name = "root", title = "Handbook" } },
+  { op = "page", args = { name = "plan", parent = "root", blocks = [
+    { kind = "paragraph", text = "Plan intro.", children = [], name = "", data = {} },
+    { kind = "synced_block", text = "", children = [], name = "", data = { synced_from = "plan/orig" } },
+    { kind = "synced_block", text = "", name = "orig", data = {}, children = [
+      { kind = "paragraph", text = "Shared text.", children = [], name = "", data = {} },
+      { kind = "column_list", text = "", name = "cols", data = {}, children = [
+        { kind = "column", text = "", children = [], name = "col", data = {} },
+      ] },
+      { kind = "toggle", text = "Open", children = [], name = "tg", data = {} },
+    ] },
+  ] } },
+  { op = "page", args = { name = "in-column", parent = "plan", under = "col", blocks = [
+    { kind = "paragraph", text = "In a column.", children = [], name = "", data = {} },
+  ] } },
+  { op = "page", args = { name = "in-toggle", parent = "plan", under = "tg", blocks = [
+    { kind = "paragraph", text = "In a toggle.", children = [], name = "", data = {} },
+  ] } },
+  { op = "page", args = { name = "deep", parent = "in-toggle", blocks = [
+    { kind = "paragraph", text = "Beneath it.", children = [], name = "", data = {} },
+  ] } },
+  { op = "page", args = { name = "other", parent = "root", blocks = [
+    { kind = "synced_block", text = "", name = "orig", data = {}, children = [
+      { kind = "toggle", text = "Kept", children = [], name = "tg", data = {} },
+    ] },
+    { kind = "synced_block", text = "", children = [], name = "", data = { synced_from = "other/orig" } },
+  ] } },
+  { op = "page", args = { name = "kept", parent = "other", under = "tg", blocks = [
+    { kind = "paragraph", text = "Under an original that comes first.", children = [], name = "", data = {} },
+  ] } },
+]
+
+[[step]]
+name = "first sync"
+run = ["writer", "sync", "notion", "--kind", "content"]
+
+[[step]]
+name = "commit the first sync"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "second sync"
+run = ["writer", "sync", "notion", "--kind", "content"]
+
+[[step]]
+name = "commit the second sync"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "listing"
+run = ["writer", "sync", "notion", "--kind", "reconcile", "--full"]
+
+[[step]]
+name = "commit the listing"
+host = "commit"
+run = ["writer", "commit"]

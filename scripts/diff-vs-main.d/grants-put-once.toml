@@ -1,0 +1,71 @@
+# A source's container grants put once per commit (#914): three permission
+# reads of `incremental`, each an envelope of container grants, wait for one
+# commit, which merges them over the grant set stored before and puts the set
+# once, where main put the whole set it had so far for each envelope. A grant
+# given, one taken back, one replaced and one new: what the reader may read
+# after each commit, what is published and the identity's inputs must be
+# main's; only the grant sets main put for the first two envelopes are gone.
+
+[fixture]
+documents = 1
+
+[[expect]]
+match = '^commit the three reads \| (request (GET|PUT) ok grants/3-\{hex\}\.json: 3 -> 1|requests by kind GET grants: 5 -> 3|requests by kind PUT grants: 3 -> 1)$'
+why = "the commit reads the stored grant set and puts the merged one once, where main read and put it for each of the three envelopes"
+
+[[expect]]
+match = '^commit the three reads \| state\.objects: '
+why = "two grant sets fewer: main put one for each of the first two envelopes, which no identity names"
+
+[[step]]
+name = "content, grants and members"
+input = { epoch = 1, content = [[
+    { id = "in-space-1", revision = "r1", permission_revision = "p1", readers = ["usr:nobody"], containers = ["space-1"], texts = ["in space one"] },
+    { id = "in-space-2", revision = "r1", permission_revision = "p1", readers = ["usr:nobody"], containers = ["space-2"], texts = ["in space two"] },
+    { id = "in-space-3", revision = "r1", permission_revision = "p1", readers = ["usr:nobody"], containers = ["space-3"], texts = ["in space three"] },
+  ]], permissions = [[
+    { id = "in-space-1", revision = "p1", readers = ["usr:nobody"], containers = ["space-1"] },
+    { id = "in-space-2", revision = "p1", readers = ["usr:nobody"], containers = ["space-2"] },
+    { id = "in-space-3", revision = "p1", readers = ["usr:nobody"], containers = ["space-3"] },
+  ]], container_grants = [[
+    { container_id = "space-1", container_kind = "space", permission_revision = "g1", readers = ["grp:allow"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "allow", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+
+[[step]]
+name = "commit the first grant"
+host = "commit"
+run = ["writer", "commit"]
+# Lance reads the index's auxiliary file 3 or 4 times in a commit, whichever build
+# runs it (see `commit-envelope-recreated-before-read`).
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+
+[[step]]
+name = "space two is granted"
+input = { epoch = 2, container_grants = [[
+    { container_id = "space-2", container_kind = "space", permission_revision = "g1", readers = ["grp:allow"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+
+[[step]]
+name = "space one is taken back"
+input = { epoch = 3, container_grants = [[
+    { container_id = "space-1", container_kind = "space", permission_revision = "g2", readers = ["usr:other"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+
+[[step]]
+name = "space two is replaced and space three granted"
+input = { epoch = 4, container_grants = [[
+    { container_id = "space-2", container_kind = "space", permission_revision = "g2", readers = ["grp:allow", "usr:other"] },
+    { container_id = "space-3", container_kind = "space", permission_revision = "g1", readers = ["usr:u"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+
+[[step]]
+name = "commit the three reads"
+host = "commit"
+run = ["writer", "commit"]
+# Lance reads the index's auxiliary file 3 or 4 times in a commit, whichever build
+# runs it (see `commit-envelope-recreated-before-read`).
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
