@@ -172,7 +172,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
-        text.replace("stdio_readers = [\"grp:allow\"]", "stdio_readers = []"),
+        text.replace_exactly("stdio_readers = [\"grp:allow\"]", "stdio_readers = []", 1),
     )
     .unwrap();
     let reject = Arc::new(AtomicBool::new(true));
@@ -188,7 +188,11 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
         None,
     );
     let proxied = root.join("proxy.toml");
-    std::fs::write(&proxied, text.replace(&endpoint, &proxy_endpoint)).unwrap();
+    std::fs::write(
+        &proxied,
+        text.replace_exactly(&endpoint, &proxy_endpoint, 1),
+    )
+    .unwrap();
     let failed = run(&proxied, &["writer", "sync"]);
     assert!(
         !failed.status.success(),
@@ -459,8 +463,8 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     // republished, and the new principal can read it while the old is refused.
     let changed = root.join("changed-token.toml");
     let changed_text = text
-        .replace("fixture-subject", "new-subject")
-        .replace("grp:allow", "grp:new");
+        .replace_exactly("fixture-subject", "new-subject", 1)
+        .replace_exactly("grp:allow", "grp:new", 2);
     std::fs::write(&changed, &changed_text).unwrap();
     let update = run(&changed, &["writer", "sync", "--full"]);
     assert!(update.status.success(), "{}", report(&update));
@@ -579,9 +583,10 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     let unsafe_config = root.join("unsafe.toml");
     std::fs::write(
         &unsafe_config,
-        changed_text.replace(
+        changed_text.replace_exactly(
             &root.join("mirror").display().to_string(),
             &unsafe_mirror.display().to_string(),
+            1,
         ),
     )
     .unwrap();
@@ -593,9 +598,10 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     symlink(&unsafe_mirror, &linked).unwrap();
     std::fs::write(
         &unsafe_config,
-        changed_text.replace(
+        changed_text.replace_exactly(
             &root.join("mirror").display().to_string(),
             &linked.display().to_string(),
+            1,
         ),
     )
     .unwrap();
@@ -712,9 +718,10 @@ fn revocable(edit: impl Fn(String) -> String) -> (PathBuf, FixtureRoot, String, 
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -738,7 +745,11 @@ fn correction_inflight_identity_change_on_storage() {
     });
     let (proxied_endpoint, thread) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let proxied = root.join("proxy.toml");
-    std::fs::write(&proxied, text.replace(&endpoint, &proxied_endpoint)).unwrap();
+    std::fs::write(
+        &proxied,
+        text.replace_exactly(&endpoint, &proxied_endpoint, 1),
+    )
+    .unwrap();
     let mut child = Command::new(crate::common::binary())
         .arg("--config")
         .arg(&proxied)
@@ -819,8 +830,9 @@ fn correction_inflight_identity_change_on_storage() {
 // The mirror is deliberately too small to retain immutable files, ensuring a
 // real retrieval read reaches the proxy after the admission head read.
 fn retrieval_error_during_identity_change(query: Option<&str>) {
-    let (_, root, text, revoked) =
-        revocable(|text| text.replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 1"));
+    let (_, root, text, revoked) = revocable(|text| {
+        text.replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 1", 1)
+    });
     let heads = Arc::new(HeadReads::default());
     let failures = Arc::new(Mutex::new(0));
     let stop = Arc::new(AtomicBool::new(false));
@@ -835,7 +847,11 @@ fn retrieval_error_during_identity_change(query: Option<&str>) {
         None,
     );
     let proxied = root.join("proxy.toml");
-    std::fs::write(&proxied, text.replace(&endpoint, &proxied_endpoint)).unwrap();
+    std::fs::write(
+        &proxied,
+        text.replace_exactly(&endpoint, &proxied_endpoint, 1),
+    )
+    .unwrap();
     let response = if let Some(query) = query {
         let mut child = Command::new(crate::common::binary())
             .arg("--config")
@@ -914,7 +930,11 @@ fn mirror_endpoint_isolation_on_real_s3() {
     // Same namespace and bucket at another endpoint gets a different cache.
     let before = std::fs::read_dir(root.join("mirror")).unwrap().count();
     let alternate = root.join("alternate.toml");
-    std::fs::write(&alternate, text.replace("127.0.0.1", "localhost")).unwrap();
+    std::fs::write(
+        &alternate,
+        text.replace_exactly("127.0.0.1", "localhost", 2),
+    )
+    .unwrap();
     success(
         &alternate,
         &["reader", "search", "fixture query", "--output", "content"],

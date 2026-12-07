@@ -3,7 +3,7 @@
 
 use crate::common;
 
-use common::{Sandbox, embedding::Provider, wait_until};
+use common::{ReplaceExactly, Sandbox, embedding::Provider, wait_until};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -162,7 +162,7 @@ async fn prepared_timeout_names_flag_and_rerun_preserves_durable_work_on_storage
     // Force a replay from the beginning: existing vectors remain reusable.
     let text = std::fs::read_to_string(&fixture.config)
         .unwrap()
-        .replace("mode='timeout-resume'", "mode='resume'");
+        .replace_exactly("mode='timeout-resume'", "mode='resume'", 1);
     std::fs::write(&fixture.config, text).unwrap();
     let replayed = fixture.run(&["writer", "sync", "--full", "--kind", "content"]);
     assert!(
@@ -325,11 +325,12 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
     let docs_path = docs("r1");
     let text = std::fs::read_to_string(&fixture.config)
         .unwrap()
-        .replace(
+        .replace_exactly(
             "[sources.settings]",
             "[sources.intervals]\ncontent='10m'\nreconcile='10m'\n[sources.settings]",
+            1,
         )
-        .replacen("[[sources]]", "coalescing_timer='1s'\n[[sources]]", 1)
+        .replace_exactly("[[sources]]", "coalescing_timer='1s'\n[[sources]]", 1)
         + &format!(
             "[[sources]]\nid='other'\ntype='sentinel-docs'\npermissions='fixed'\nreaders=['grp:fixture']\n[sources.settings]\n[sources.scope]\nfixture='{}'\n",
             docs_path.display()

@@ -251,7 +251,7 @@ async fn maintenance_that_missed_a_takeover_keeps_the_new_head_manifest_on_stora
         proxy_at_boundary(endpoint.clone(), Arc::new(AtomicBool::new(false)), hook);
     let lagging = commit.with_file_name("lagging.toml");
     let text = std::fs::read_to_string(&commit).unwrap();
-    std::fs::write(&lagging, text.replace(&endpoint, &proxy)).unwrap();
+    std::fs::write(&lagging, text.replace_exactly(&endpoint, &proxy, 1)).unwrap();
     let maintaining = host_command(&lagging)
         .args(["writer", "maintain"])
         .stdout(std::process::Stdio::piped())
@@ -725,7 +725,7 @@ async fn maintenance_purge_killed_before_its_head_publication_converges_on_stora
         &faulty,
         std::fs::read_to_string(&commit)
             .unwrap()
-            .replace(&endpoint, &proxy),
+            .replace_exactly(&endpoint, &proxy, 1),
     )
     .unwrap();
     let mut purge = super::hosts::CommitProcess::spawn_command(
@@ -1767,10 +1767,11 @@ async fn maintenance_repartitions_the_vector_index_of_a_growing_namespace_on_sto
         .split("[[sources]]")
         .next()
         .unwrap()
-        .replace("nprobes = 1", &format!("nprobes = {PROBES}"))
-        .replace(
+        .replace_exactly("nprobes = 1", &format!("nprobes = {PROBES}"), 1)
+        .replace_exactly(
             "[namespace]\n",
             &format!("[namespace]\ndense_partition_rows = {PARTITION_ROWS}\n"),
+            1,
         );
     let sources = root.join("sources");
     std::fs::remove_dir_all(&sources).unwrap();
@@ -1943,7 +1944,11 @@ async fn maintenance_trains_again_a_model_whose_segment_lost_its_rows_on_storage
         .split("[[sources]]")
         .next()
         .unwrap()
-        .replace("[namespace]\n", "[namespace]\ndense_partition_rows = 32\n");
+        .replace_exactly(
+            "[namespace]\n",
+            "[namespace]\ndense_partition_rows = 32\n",
+            1,
+        );
     let sources = root.join("sources");
     std::fs::remove_dir_all(&sources).unwrap();
     std::fs::create_dir_all(&sources).unwrap();
@@ -2011,7 +2016,11 @@ async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_
         .split("[[sources]]")
         .next()
         .unwrap()
-        .replace("[namespace]\n", "[namespace]\ndense_partition_rows = 32\n");
+        .replace_exactly(
+            "[namespace]\n",
+            "[namespace]\ndense_partition_rows = 32\n",
+            1,
+        );
     let sources = root.join("sources");
     std::fs::remove_dir_all(&sources).unwrap();
     std::fs::create_dir_all(&sources).unwrap();
@@ -2080,7 +2089,7 @@ async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
     let address = free_address();
     configure(&config, &address, "open = true");
     // Maintenance runs when the test asks for it.
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\ndense_partition_rows = 32\n",
         1,
@@ -2145,7 +2154,7 @@ async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
     let address = free_address();
     configure(&config, &address, "open = true");
     // Maintenance runs when the test asks for it.
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\ndense_partition_rows = 32\n",
         1,
@@ -2205,7 +2214,7 @@ async fn sparse_writer() -> (PathBuf, FixtureRoot, super::write_service::Writer)
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\ndense_partition_rows = 32\n",
         1,
@@ -2614,7 +2623,11 @@ async fn written(config: &Path, root: &Path, bodies: impl Iterator<Item = Value>
             .lines()
             .find(|line| line.starts_with("listen="))
             .unwrap();
-        std::fs::write(config, text.replace(listen, &format!("listen='{address}'"))).unwrap();
+        std::fs::write(
+            config,
+            text.replace_exactly(listen, &format!("listen='{address}'"), 1),
+        )
+        .unwrap();
     }
     let writer = super::write_service::Writer::start(config, root, address).await;
     for body in bodies {

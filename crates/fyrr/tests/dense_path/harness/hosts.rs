@@ -140,13 +140,15 @@ pub(super) fn committer_host(config: &Path, root: &Path) -> PathBuf {
     let separate = host.join("fyrr.toml");
     let text = std::fs::read_to_string(config)
         .unwrap()
-        .replace(
+        .replace_exactly(
             &root.join("sources").display().to_string(),
             &host.join("no-worker-files").display().to_string(),
+            2,
         )
-        .replace(
+        .replace_exactly(
             &root.join("mirror").display().to_string(),
             &host.join("mirror").display().to_string(),
+            1,
         );
     std::fs::write(&separate, text).unwrap();
     separate
@@ -221,21 +223,25 @@ pub(super) fn reader_config(worker: &Path, root: &Path, mode: &str) -> PathBuf {
     };
     let text = std::fs::read_to_string(worker)
         .unwrap()
-        .replace(
+        .replace_exactly(
             "[reader]",
             &format!("{hook}[reader]\nversion_check_interval='100ms'\n"),
+            1,
         )
-        .replace(
+        .replace_exactly(
             &root.join("mirror").display().to_string(),
             &host.join("mirror").display().to_string(),
+            1,
         )
-        .replace(
+        .replace_exactly(
             &root.join("sources").display().to_string(),
             &host.join("no-worker-files").display().to_string(),
+            2,
         )
-        .replace(
+        .replace_exactly(
             &root.join("input.json").display().to_string(),
             &host.join("no-worker-input").display().to_string(),
+            1,
         );
     std::fs::write(&config, text).unwrap();
     config
@@ -246,7 +252,7 @@ pub(super) fn declare(config: &Path, attributes: &[(&str, &str)]) -> String {
         .iter()
         .map(|(name, kind)| format!("{name} = \"{kind}\"\n"))
         .collect();
-    let text = std::fs::read_to_string(config).unwrap().replacen(
+    let text = std::fs::read_to_string(config).unwrap().replace_exactly(
         "[namespace]",
         &format!("[namespace.attributes]\n{declared}[namespace]"),
         1,

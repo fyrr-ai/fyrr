@@ -235,9 +235,10 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
     let address = free_address();
     super::write_service::configure(&config, &address, "");
     // Only the writes publish.
-    let text = std::fs::read_to_string(&config).unwrap().replace(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[writer.serve.admin]",
         "[writer.serve]\nmaintenance=false\n[writer.serve.admin]",
+        1,
     );
     std::fs::write(&config, text).unwrap();
     super::write_service::embed(&root, &["alpha", "bravo"]);

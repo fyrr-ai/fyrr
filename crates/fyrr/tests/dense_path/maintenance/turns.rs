@@ -69,8 +69,7 @@ impl Fixture {
 
     fn configure(&self, from: &str, to: &str) {
         let text = std::fs::read_to_string(&self.config).unwrap();
-        assert!(text.contains(from));
-        std::fs::write(&self.config, text.replace(from, to)).unwrap();
+        std::fs::write(&self.config, text.replace_exactly(from, to, 1)).unwrap();
     }
 
     /// The publication of `sequence`, however many came after it.
@@ -610,8 +609,8 @@ async fn maintenance_of_another_namespace_goes_on_until_its_cleanup_is_complete_
     fyrr_core::clock::advance(Duration::from_secs(2 * 24 * 3600)).unwrap();
     let text = std::fs::read_to_string(&fixture.config).unwrap();
     let primary = text
-        .replace(NAMESPACE, "shop-primary")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'");
+        .replace_exactly(NAMESPACE, "shop-primary", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1);
     let other = fixture.config.with_file_name("primary.toml");
     std::fs::write(&other, format!("# fyrr-test-group-rows = 3\n{primary}")).unwrap();
     success(&other, &["writer", "namespace", "create"]);
@@ -736,7 +735,11 @@ async fn maintenance_of_a_namespace_created_again_between_two_turns_starts_over_
     let text = std::fs::read_to_string(&fixture.config).unwrap();
     // A deletion waits for the lease to run out, twice.
     let short = "# fyrr-test-lease-ttl = 5s\ncoalescing_timer";
-    std::fs::write(&fixture.config, text.replace("coalescing_timer", short)).unwrap();
+    std::fs::write(
+        &fixture.config,
+        text.replace_exactly("coalescing_timer", short, 1),
+    )
+    .unwrap();
     let watch = Watch::new(fixture.pending);
     let (_guard, writer, answer) = between_turns(&fixture, &watch).await;
     let signal = |name: &str| {
@@ -826,7 +829,7 @@ async fn maintenance_lets_a_write_pass_between_two_tiers_of_text_on_storage() {
     let address = listen.unwrap().parse().unwrap();
     std::fs::write(
         &config,
-        text.replace("[writer.serve]\nmaintenance=false\n", ""),
+        text.replace_exactly("[writer.serve]\nmaintenance=false\n", "", 1),
     )
     .unwrap();
     let pending = publication(&config).await.1.sequence + 1;
@@ -963,7 +966,7 @@ async fn maintenance_bounds_two_busy_namespaces_on_storage() {
     let writer = Writer::start(&fixture.config, &fixture.root, fixture.address).await;
     let other = fixture.config.with_file_name("shop-b.toml");
     let text = std::fs::read_to_string(&fixture.config).unwrap();
-    std::fs::write(&other, text.replace(NAMESPACE, "shop-b")).unwrap();
+    std::fs::write(&other, text.replace_exactly(NAMESPACE, "shop-b", 1)).unwrap();
     post(&writer, &row("seed")).await;
     let seeded = writer.post(WRITE_KEY, "shop-b", &row("seed")).await;
     assert_eq!(seeded.0, 200);

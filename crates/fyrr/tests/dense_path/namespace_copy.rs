@@ -121,7 +121,7 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     let text = std::fs::read_to_string(&keyed).unwrap();
     std::fs::write(
         &keyed,
-        text.replacen("[storage]\n", "[storage]\nkms_key_id = \"alias/x\"\n", 1),
+        text.replace_exactly("[storage]\n", "[storage]\nkms_key_id = \"alias/x\"\n", 1),
     )
     .unwrap();
     refused(&copy(&config, &keyed), "storage.kms_key_id");
@@ -292,7 +292,7 @@ async fn overlapping_destinations_are_refused(backend: Backend) {
         let path = root.join(path);
         std::fs::write(
             &path,
-            text.replace(&format!("\"{base}\""), &format!("\"{uri}\"")),
+            text.replace_exactly(&format!("\"{base}\""), &format!("\"{uri}\""), 1),
         )
         .unwrap();
         path
@@ -356,7 +356,7 @@ async fn overlapping_destinations_are_refused(backend: Backend) {
 
     // The same prefix of another bucket, which does not exist.
     if uri.starts_with("s3://") {
-        let to = at("to.toml", &uri.replacen("s3://", "s3://other-", 1));
+        let to = at("to.toml", &uri.replace_exactly("s3://", "s3://other-", 1));
         refused(&copy(&config, &to), "storage_unavailable");
     }
     // Other storages, although the one name starts with the other.

@@ -437,9 +437,11 @@ pub(super) fn proxied(config: &Path, endpoint: &str) -> PathBuf {
     let path = config.parent().unwrap().join("fault.toml");
     std::fs::write(
         &path,
-        std::fs::read_to_string(config)
-            .unwrap()
-            .replace(&std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(), endpoint),
+        std::fs::read_to_string(config).unwrap().replace_exactly(
+            &std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+            endpoint,
+            1,
+        ),
     )
     .unwrap();
     path

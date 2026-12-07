@@ -51,13 +51,15 @@ impl Service {
         // with what it deletes.
         let text = std::fs::read_to_string(config)
             .unwrap()
-            .replace(
+            .replace_exactly(
                 "\"]\n[sources.scope]",
                 "\"]\n[sources.intervals]\ncontent='90d'\nreconcile='90d'\n[sources.scope]",
+                2,
             )
-            .replace(
+            .replace_exactly(
                 "permissions='5m'\nmembers='5m'",
                 "content='90d'\nreconcile='90d'\npermissions='90d'\nmembers='90d'",
+                1,
             );
         assert_eq!(text.matches("content='90d'").count(), 3);
         std::fs::write(config, format!("{text}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={{env='SCIM_TOKEN'}}\nsync_interval='5m'\n[writer.commit]\ncoalescing_timer='10m'\n[writer.serve.admin]\nlisten='{address}'\noperator_token={{env='OP_TOKEN'}}\n")).unwrap();
@@ -216,9 +218,10 @@ async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
     for config in [&worker, &commit] {
         let text = std::fs::read_to_string(config).unwrap();
         assert_eq!(text.matches("[identity]\n").count(), 1);
-        let lowered = text.replace(
+        let lowered = text.replace_exactly(
             "[identity]\n",
             "[identity]\nmax_state_bytes='1MiB'\nmax_snapshot_bytes='1MiB'\n",
+            1,
         );
         std::fs::write(config, lowered).unwrap();
     }
@@ -972,13 +975,15 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
         let real_issuer = format!("{endpoint}/realms/{realm}");
         let config_text = std::fs::read_to_string(&commit)
             .unwrap()
-            .replace(
+            .replace_exactly(
                 &format!("endpoint='{endpoint}'"),
                 &format!("endpoint='{proxy}'"),
+                1,
             )
-            .replace(
+            .replace_exactly(
                 "provider='keycloak'",
                 &format!("provider='keycloak'\nissuer='{real_issuer}'"),
+                1,
             );
         std::fs::write(&truncated_config, config_text).unwrap();
         let before = state(&commit).await;

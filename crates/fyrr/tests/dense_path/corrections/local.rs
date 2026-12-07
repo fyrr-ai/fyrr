@@ -16,7 +16,11 @@ async fn local_operation_boundaries_preserve_durability_and_release_killed_write
         hook,
     );
     let observed = root.join("observed.toml");
-    std::fs::write(&observed, original.replace("local-storage", &proxy)).unwrap();
+    std::fs::write(
+        &observed,
+        original.replace_exactly("local-storage", &proxy, 1),
+    )
+    .unwrap();
     let gate = gate;
     let child = super::super::hosts::CommitProcess::spawn_command(
         &observed,
@@ -64,7 +68,11 @@ async fn local_operation_boundaries_preserve_durability_and_release_killed_write
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    std::fs::write(&observed, original.replace("local-storage", &proxy)).unwrap();
+    std::fs::write(
+        &observed,
+        original.replace_exactly("local-storage", &proxy, 1),
+    )
+    .unwrap();
     let gate = gate;
     let mut child = super::super::hosts::CommitProcess::spawn_command(
         &observed,
@@ -119,7 +127,7 @@ async fn local_native_observer_preserves_warm_mirror_reads() {
         &config,
         std::fs::read_to_string(&worker)
             .unwrap()
-            .replace("local-storage", &proxy),
+            .replace_exactly("local-storage", &proxy, 1),
     )
     .unwrap();
     let mut reader = super::super::mcp::Mcp::open(&config);

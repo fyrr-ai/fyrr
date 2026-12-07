@@ -12,15 +12,15 @@ use std::time::Duration;
 /// partition-map path.
 async fn warm_reader(config: &Path, root: &Path, dimensions: usize) -> super::http_reader::Reader {
     let text = std::fs::read_to_string(config).unwrap();
-    assert!(text.contains("nprobes = 1\n") && text.contains("[embedding]\n"));
     let variant = root.join("warm.toml");
     std::fs::write(
         &variant,
-        text.replace(
+        text.replace_exactly(
             "[embedding]\n",
             &format!("[embedding]\ndimensions = {dimensions}\n"),
+            1,
         )
-        .replace("nprobes = 1\n", "nprobes = 65536\n"),
+        .replace_exactly("nprobes = 1\n", "nprobes = 65536\n", 1),
     )
     .unwrap();
     let reader = super::http_reader::Reader::start_appended(&variant, root, |address, base| {
@@ -218,7 +218,7 @@ async fn identity_write_api_highlights_the_tokens_an_excerpt_matches_on_storage(
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "");
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\nanalyzer = { language = \"english\", ascii_folding = true }\n",
         1,
@@ -2433,7 +2433,7 @@ async fn identity_write_api_requires_a_phrase_of_the_text_on_storage() {
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "");
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\nfts_positions = true\n",
         1,

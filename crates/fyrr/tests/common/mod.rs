@@ -404,6 +404,26 @@ fn timed_out(what: &str, timeout: Duration, last: impl std::fmt::Debug) -> ! {
     panic!("timed out after {timeout:?} waiting until {what}; last observed: {last:?}")
 }
 
+/// A test's edit of a configuration or other text: unlike `str::replace`, an
+/// anchor that is missing, or found another number of times than `count`,
+/// fails the test instead of leaving the text unchanged.
+pub trait ReplaceExactly {
+    /// The text with each of the `count` occurrences of `anchor` replaced by `to`.
+    fn replace_exactly(&self, anchor: &str, to: &str, count: usize) -> String;
+}
+
+impl ReplaceExactly for str {
+    #[track_caller]
+    fn replace_exactly(&self, anchor: &str, to: &str, count: usize) -> String {
+        let found = self.matches(anchor).count();
+        assert_eq!(
+            found, count,
+            "the anchor {anchor:?} occurs {found} times, not {count}, in:\n{self}"
+        );
+        self.replace(anchor, to)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +458,30 @@ mod tests {
             Err::<(), _>(503)
         })
         .await;
+    }
+
+    #[test]
+    fn replace_exactly_replaces_every_counted_anchor() {
+        let text = "[reader]\nname = 'a'\n[[sources]]\nname = 'a'\n";
+        assert_eq!(
+            text.replace_exactly("[reader]\n", "[reader]\nconcurrency = 1\n", 1),
+            "[reader]\nconcurrency = 1\nname = 'a'\n[[sources]]\nname = 'a'\n"
+        );
+        assert_eq!(
+            text.replace_exactly("'a'", "'b'", 2),
+            "[reader]\nname = 'b'\n[[sources]]\nname = 'b'\n"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the anchor \"[writer]\" occurs 0 times, not 1")]
+    fn replace_exactly_fails_on_a_missing_anchor() {
+        "[reader]\n".replace_exactly("[writer]", "[writer]\nthreads = 2", 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "the anchor \"name = 'a'\" occurs 2 times, not 1")]
+    fn replace_exactly_fails_on_a_repeated_anchor() {
+        "name = 'a'\n[[sources]]\nname = 'a'\n".replace_exactly("name = 'a'", "name = 'b'", 1);
     }
 }

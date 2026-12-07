@@ -177,9 +177,11 @@ async fn running_reader_never_serves_a_replaced_namespace_incarnation(backend: B
     let (config, root) = setup_on(backend);
     std::fs::write(
         &config,
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
+            "[reader]",
+            "[reader]\nversion_check_interval = '1s'",
+            1,
+        ),
     )
     .unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
@@ -259,9 +261,10 @@ async fn running_reader_serves_a_replaced_namespace_at_the_same_lance_version_on
     let (config, root) = setup_on(Backend::Local);
     std::fs::write(
         &config,
-        std::fs::read_to_string(&config).unwrap().replace(
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
             "[reader]",
             "[reader]\nversion_check_interval = '1s'\nmemory_max_bytes = '640MiB'",
+            1,
         ),
     )
     .unwrap();
@@ -333,9 +336,11 @@ async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version
     use super::http_reader::Reader;
     let (config, root) = setup_sized(Backend::Local, 0);
     let key = Key::new("cursor-key", "FYRR_TEST_CURSOR_KEY", 1, "grp:allow");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("[reader]", "[reader]\nversion_check_interval = '1s'");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "[reader]",
+        "[reader]\nversion_check_interval = '1s'",
+        1,
+    );
     std::fs::write(&config, format!("{text}{}", key.table())).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector.clone());
@@ -457,8 +462,8 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
     let observed = root.join("observed.toml");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("local-storage", &endpoint)
-        .replace("# fyrr-test-head-check = every", "");
+        .replace_exactly("local-storage", &endpoint, 1)
+        .replace_exactly("# fyrr-test-head-check = every", "", 1);
     std::fs::write(&observed, text).unwrap();
     let mut reader = super::mcp::Mcp::open(&observed);
     let (id, hits) = served(&mut reader).unwrap();
@@ -552,9 +557,10 @@ async fn a_first_open_refuses_a_namespace_replaced_meanwhile_on_local_storage() 
     let both = root.join("both.toml");
     std::fs::write(
         &both,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:allow\",\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -569,8 +575,8 @@ async fn a_first_open_refuses_a_namespace_replaced_meanwhile_on_local_storage() 
     let observed = root.join("observed.toml");
     std::fs::write(
         &observed,
-        text.replace("local-storage", &endpoint)
-            .replace("# fyrr-test-head-check = every", ""),
+        text.replace_exactly("local-storage", &endpoint, 1)
+            .replace_exactly("# fyrr-test-head-check = every", "", 1),
     )
     .unwrap();
     let reader = super::hosts::host_command(&observed)
@@ -622,8 +628,8 @@ async fn running_reader_with_a_shared_head_check_follows_the_head_within_its_int
         &config,
         std::fs::read_to_string(&config)
             .unwrap()
-            .replace("# fyrr-test-head-check = every", "")
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+            .replace_exactly("# fyrr-test-head-check = every", "", 1)
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
@@ -681,8 +687,8 @@ async fn reader_paused_past_its_version_check_answers_from_the_new_publication()
         &config,
         std::fs::read_to_string(&config)
             .unwrap()
-            .replace("# fyrr-test-head-check = every", "")
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+            .replace_exactly("# fyrr-test-head-check = every", "", 1)
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
@@ -724,9 +730,11 @@ async fn running_http_replacement(backend: Backend) {
     let (worker, commit, root, _) = fixture_for_issuer(&issuer.url, backend).await;
     std::fs::write(
         &worker,
-        std::fs::read_to_string(&worker)
-            .unwrap()
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        std::fs::read_to_string(&worker).unwrap().replace_exactly(
+            "[reader]",
+            "[reader]\nversion_check_interval = '1s'",
+            1,
+        ),
     )
     .unwrap();
     let namespace = fyrr_core::config::load(&worker)

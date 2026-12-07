@@ -68,8 +68,7 @@ fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3() {
         Some(hook),
     );
     let text = std::fs::read_to_string(&config).unwrap();
-    assert!(text.contains(&endpoint));
-    let metered = sandbox.input("fyrr.toml", &text.replace(&endpoint, &proxy));
+    let metered = sandbox.input("fyrr.toml", &text.replace_exactly(&endpoint, &proxy, 1));
     let output = sandbox.run_command(
         super::hosts::host_command(&metered),
         ["writer", "commit"],

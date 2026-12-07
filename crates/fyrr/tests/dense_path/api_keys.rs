@@ -146,9 +146,10 @@ impl Deployment {
         let name = format!("{}-{suffix}", self.namespace);
         let tables: String = keys.iter().map(|key| key.table()).collect();
         let config = self.root.join(format!("{suffix}.toml"));
-        let text = self.base_worker.replace(
+        let text = self.base_worker.replace_exactly(
             &format!("name = \"{}\"", self.namespace),
             &format!("name = \"{name}\""),
+            1,
         );
         assert_ne!(text, self.base_worker);
         std::fs::write(&config, format!("{text}{tables}")).unwrap();
@@ -184,9 +185,12 @@ impl Deployment {
     /// of its last version check.
     fn shipped(&self) -> PathBuf {
         let text = std::fs::read_to_string(&self.worker).unwrap();
-        assert!(text.contains("# fyrr-test-head-check = every"));
         let path = self.root.join("shipped.toml");
-        std::fs::write(&path, text.replace("# fyrr-test-head-check = every", "")).unwrap();
+        std::fs::write(
+            &path,
+            text.replace_exactly("# fyrr-test-head-check = every", "", 1),
+        )
+        .unwrap();
         path
     }
 }
@@ -592,7 +596,7 @@ async fn deployment_keys_carry_roles_and_a_namespace_prefix() {
         &fast,
         std::fs::read_to_string(deployment.shipped())
             .unwrap()
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&fast, &deployment.root, key_http).await;
@@ -1153,7 +1157,7 @@ async fn an_idle_namespace_answers_from_a_head_read_after_its_request() {
     let text = std::fs::read_to_string(deployment.shipped()).unwrap();
     std::fs::write(
         &config,
-        text.replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        text.replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&config, &deployment.root, key_http).await;
@@ -1208,7 +1212,7 @@ async fn a_namespace_replaced_during_its_first_open_is_not_served_under_the_old_
         &observed,
         std::fs::read_to_string(deployment.shipped())
             .unwrap()
-            .replace("local-storage", &endpoint),
+            .replace_exactly("local-storage", &endpoint, 1),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
@@ -1416,10 +1420,11 @@ impl Observed {
         let observed = deployment.root.join("observed.toml");
         let text = std::fs::read_to_string(deployment.shipped())
             .unwrap()
-            .replace("local-storage", &endpoint)
-            .replace(
+            .replace_exactly("local-storage", &endpoint, 1)
+            .replace_exactly(
                 "[reader]",
                 &format!("[reader]\nversion_check_interval = '{interval}'"),
+                1,
             );
         std::fs::write(&observed, text).unwrap();
         Self {
@@ -1455,7 +1460,7 @@ async fn a_query_that_read_only_the_head_is_cold() {
     let text = std::fs::read_to_string(deployment.shipped()).unwrap();
     std::fs::write(
         &config,
-        text.replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        text.replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&config, &deployment.root, key_http).await;
@@ -1701,7 +1706,7 @@ async fn a_revocation_that_overtakes_a_reload_binds_the_request_after_it() {
         &observed,
         std::fs::read_to_string(deployment.shipped())
             .unwrap()
-            .replace("local-storage", &endpoint),
+            .replace_exactly("local-storage", &endpoint, 1),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
@@ -1805,9 +1810,10 @@ async fn namespaces_opened_by_path_stay_inside_the_memory_budget() {
     let tight = deployment.root.join("tight-reader.toml");
     std::fs::write(
         &tight,
-        text.replace(
+        text.replace_exactly(
             "[reader]",
             &format!("[reader]\nmemory_max_bytes = '{budget}MiB'"),
+            1,
         ),
     )
     .unwrap();
@@ -1916,13 +1922,15 @@ async fn namespaces_opened_by_path_stay_inside_the_mirror_budget() {
     let kept = parent.join("mirror");
     std::fs::write(
         &tight,
-        text.replace(
+        text.replace_exactly(
             &format!("mirror_path = \"{}\"", mirror.display()),
             &format!("mirror_path = \"{}\"", kept.display()),
+            1,
         )
-        .replace(
+        .replace_exactly(
             "mirror_max_bytes = 16777216",
             &format!("mirror_max_bytes = {budget}"),
+            1,
         ),
     )
     .unwrap();
@@ -2004,10 +2012,9 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
     );
     let config = super::boundary::proxied(&deployment.shipped(), &endpoint);
     let text = std::fs::read_to_string(&config).unwrap();
-    assert!(text.contains("[reader]"));
     std::fs::write(
         &config,
-        text.replace("[reader]", "[reader]\nversion_check_interval = '2s'"),
+        text.replace_exactly("[reader]", "[reader]\nversion_check_interval = '2s'", 1),
     )
     .unwrap();
     let root = deployment.root.to_path_buf();
@@ -2059,7 +2066,7 @@ async fn unreadable_storage_is_told_to_api_keys_alone() {
     let text = std::fs::read_to_string(&deployment.worker).unwrap();
     std::fs::write(
         &deployment.worker,
-        text.replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        text.replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let mut reader = Reader::start(

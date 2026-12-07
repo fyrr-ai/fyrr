@@ -9,7 +9,7 @@
 
 use crate::common;
 
-use common::{Sandbox, Sentinels, assert_clean, config_with};
+use common::{ReplaceExactly, Sandbox, Sentinels, assert_clean, config_with};
 
 /// The example's secret variables.
 const SECRET_VARS: [&str; 5] = [
@@ -68,9 +68,11 @@ fn live_embedding_configuration_and_startup_keep_values_private() {
     }
     let uncapped = sandbox.input(
         "uncapped.toml",
-        &std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("spend={limit_microusd=100,max_call_microusd=10}", ""),
+        &std::fs::read_to_string(&config).unwrap().replace_exactly(
+            "spend={limit_microusd=100,max_call_microusd=10}",
+            "",
+            1,
+        ),
     );
     let output = sandbox.run(
         ["--config", uncapped.to_str().unwrap(), "config", "check"],
@@ -119,9 +121,10 @@ fn reranker_configuration_and_startup_keep_values_private() {
     }
     let invalid = sandbox.input(
         "invalid-rerank.toml",
-        &std::fs::read_to_string(&config).unwrap().replace(
+        &std::fs::read_to_string(&config).unwrap().replace_exactly(
             "api_key={env='RERANK_SENTINEL_KEY'}",
             &format!("api_key='{secret}{document}'"),
+            1,
         ),
     );
     let output = sandbox.run(
@@ -258,9 +261,10 @@ fn directory_snapshot_errors_never_echo_private_input() {
     let storage = snapshot.with_file_name("storage");
     let config = sandbox.input(
         "fyrr.toml",
-        &config.replace(
+        &config.replace_exactly(
             "s3://fyrr-data/acme",
             &format!("file://{}", storage.display()),
+            1,
         ),
     );
     let created = sandbox.configured(&config, ["writer", "namespace", "create"], &[]);
@@ -387,22 +391,24 @@ fn values_in_the_config_file_never_leave_through_errors() {
             true,
         ),
         (
-            config_with("").replace(
+            config_with("").replace_exactly(
                 "[embedding]\n",
                 &format!(
                     "[embedding]\ndimensions = \"a\\\"{} tail\"\n",
                     sentinels.mark("quoted-value")
                 ),
+                1,
             ),
             true,
         ),
         (
-            config_with("").replace(
+            config_with("").replace_exactly(
                 "[embedding]\n",
                 &format!(
                     "[embedding]\ndimensions = \"x`, expected {}\"\n",
                     sentinels.mark("expected-in-value")
                 ),
+                1,
             ),
             true,
         ),
@@ -435,9 +441,10 @@ fn values_in_the_config_file_never_leave_through_errors() {
             false,
         ),
         (
-            config_with("").replace(
+            config_with("").replace_exactly(
                 "name = \"acme\"",
                 &format!("name = \"{}\"", sentinels.mark("namespace")),
+                1,
             ),
             false,
         ),
@@ -1096,7 +1103,7 @@ mod providers {
             "baseline.toml",
             &std::fs::read_to_string(&config)
                 .unwrap()
-                .replace("text-huge", "baseline"),
+                .replace_exactly("text-huge", "baseline", 1),
         );
         let baseline_rss = sandbox.output().join("baseline-rss-kib.txt");
         let base = common::fyrr();

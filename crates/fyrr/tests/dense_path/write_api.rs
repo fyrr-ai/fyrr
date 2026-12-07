@@ -32,7 +32,11 @@ async fn another(config: &Path, root: &Path, address: std::net::SocketAddr, name
     let own = free_address();
     let text = std::fs::read_to_string(config).unwrap();
     let path = config.with_file_name(format!("{name}.toml"));
-    std::fs::write(&path, text.replace(&address.to_string(), &own.to_string())).unwrap();
+    std::fs::write(
+        &path,
+        text.replace_exactly(&address.to_string(), &own.to_string(), 1),
+    )
+    .unwrap();
     let logs = root.join(name);
     std::fs::create_dir_all(&logs).unwrap();
     Writer::start(&path, &logs, own).await
@@ -597,9 +601,11 @@ async fn identity_write_api_deletes_and_patches_the_documents_that_match_a_filte
     let own = root.join(format!("{other}.toml"));
     std::fs::write(
         &own,
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("name = \"dense-fixture\"", &format!("name = \"{other}\"")),
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
+            "name = \"dense-fixture\"",
+            &format!("name = \"{other}\""),
+            1,
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -1250,9 +1256,11 @@ async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() 
     let own = root.join(format!("{doomed}.toml"));
     std::fs::write(
         &own,
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("name = \"dense-fixture\"", &format!("name = \"{doomed}\"")),
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
+            "name = \"dense-fixture\"",
+            &format!("name = \"{doomed}\""),
+            1,
+        ),
     )
     .unwrap();
     let published = async |config: &Path| {
@@ -1396,14 +1404,16 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
     // Maintenance in its own time would shift the versions.
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace(
+        .replace_exactly(
             "[writer.serve.admin]",
             "[writer.serve]\nmaintenance=false\n[writer.serve.admin]",
+            1,
         )
         // A namespace that was deleted is created again once the deleter's lease is over.
-        .replace(
+        .replace_exactly(
             "coalescing_timer",
             "# fyrr-test-lease-ttl = 15s\ncoalescing_timer",
+            1,
         );
     let texts: Vec<String> = (0..6).map(|n| format!("entry {n}")).collect();
     embed(&root, &texts.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1425,15 +1435,15 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
     let service = root.join("service.toml");
     std::fs::write(
         &service,
-        text.replace(&endpoint, &observed)
-            .replace("coalescing_timer='10m'", "coalescing_timer='1s'"),
+        text.replace_exactly(&endpoint, &observed, 1)
+            .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1),
     )
     .unwrap();
     let writer = Writer::start(&service, &root, address).await;
     let (other, elsewhere) = (root.join("other.toml"), free_address());
     std::fs::write(
         &other,
-        text.replace(&address.to_string(), &elsewhere.to_string()),
+        text.replace_exactly(&address.to_string(), &elsewhere.to_string(), 1),
     )
     .unwrap();
     let logs = root.join("other");
@@ -1443,7 +1453,7 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
     let own = root.join("again.toml");
     std::fs::write(
         &own,
-        text.replace("name = \"dense-fixture\"", &format!("name = \"{name}\"")),
+        text.replace_exactly("name = \"dense-fixture\"", &format!("name = \"{name}\""), 1),
     )
     .unwrap();
     let write = async |writer: &Writer, ids: &[String]| {
@@ -1620,7 +1630,7 @@ async fn identity_write_api_writes_to_many_namespaces_from_one_process_on_storag
         let own = root.join(format!("{name}.toml"));
         std::fs::write(
             &own,
-            text.replace("name = \"dense-fixture\"", &format!("name = \"{name}\"")),
+            text.replace_exactly("name = \"dense-fixture\"", &format!("name = \"{name}\""), 1),
         )
         .unwrap();
         assert_eq!(hits(&own, text_of), [format!("doc-{name}")], "{name}");
@@ -2201,9 +2211,10 @@ async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_
     std::fs::write(&policy, declared).unwrap();
     std::fs::write(storage(&config).join("head.json"), head.to_string()).unwrap();
     let text = std::fs::read_to_string(&config).unwrap();
-    let file = text.replace(
+    let file = text.replace_exactly(
         "open = true\n",
         "open = true\n[namespace.attributes]\nid = 'int'\n",
+        1,
     );
     std::fs::write(&config, file).unwrap();
 
@@ -2663,10 +2674,11 @@ async fn identity_write_api_bodies_in_preparation_stay_within_the_largest_body_o
     // A body of at most 256 KiB.
     let text = std::fs::read_to_string(&config).unwrap();
     let text = text
-        .replace("threads=2", "threads=2\ndocument_max_bytes='64KiB'")
-        .replace(
+        .replace_exactly("threads=2", "threads=2\ndocument_max_bytes='64KiB'", 1)
+        .replace_exactly(
             "coalescing_timer='10m'",
             "coalescing_timer='10m'\ngroup_max_bytes='256KiB'",
+            1,
         );
     std::fs::write(&config, text).unwrap();
     let writer = Writer::start(&config, &root, address).await;
@@ -2949,7 +2961,7 @@ async fn identity_write_api_a_publication_refused_after_a_stop_is_logged_on_stor
     );
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace(&endpoint, &proxy)
+        .replace_exactly(&endpoint, &proxy, 1)
         + &format!(
             "\n[identity.directory]\nprovider = 'snapshot'\nsnapshot_file = '{}'\n\
              sync_interval = '15m'\n",
@@ -3966,9 +3978,10 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
         let text = std::fs::read_to_string(&config).unwrap();
         std::fs::write(
             &config,
-            text.replace(
+            text.replace_exactly(
                 "coalescing_timer",
                 "# fyrr-test-lease-ttl = 5s\ncoalescing_timer",
+                1,
             ),
         )
         .unwrap();
@@ -4429,7 +4442,7 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
-        text.replacen(
+        text.replace_exactly(
             "[writer]\nthreads=2\n",
             "[writer]\nthreads=2\ndocument_max_bytes='64KiB'\n",
             1,
@@ -4485,7 +4498,7 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
-        text.replacen(
+        text.replace_exactly(
             "[writer.commit]\n",
             &format!("[writer.commit]\ngroup_max_bytes='{low}B'\n"),
             1,
@@ -4501,7 +4514,7 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
         .to_owned();
     std::fs::write(
         &config,
-        text.replacen(&listen, &format!("listen='{address}'"), 1),
+        text.replace_exactly(&listen, &format!("listen='{address}'"), 1),
     )
     .unwrap();
     let writer = Writer::start(&config, &root, address).await;

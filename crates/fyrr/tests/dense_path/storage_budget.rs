@@ -93,7 +93,7 @@ fn behind(
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let (observed, observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
-    std::fs::write(&path, text.replace(&endpoint, &observed)).unwrap();
+    std::fs::write(&path, text.replace_exactly(&endpoint, &observed, 1)).unwrap();
     (path, stop, observer)
 }
 
@@ -101,10 +101,11 @@ fn behind(
 fn checked_every(config: &Path, interval: &str) -> String {
     std::fs::read_to_string(config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace(
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly(
             "[reader]",
             &format!("[reader]\nversion_check_interval = '{interval}'"),
+            1,
         )
 }
 
@@ -303,8 +304,8 @@ async fn open_requests(attributes: usize) -> usize {
         .collect();
     let declared: Vec<_> = declared.iter().map(|(n, k)| (n.as_str(), *k)).collect();
     let text = super::hosts::declare(&config, &declared)
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("[reader]", "[reader]\nversion_check_interval = '1s'");
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1);
     std::fs::write(&config, &text).unwrap();
     publish_kept(&config, &root);
     let seen = Seen::default();
@@ -792,9 +793,10 @@ async fn readiness_follows_an_identity_only_change() {
     // Another reader of the key changes the identity, not the content.
     std::fs::write(
         &config,
-        text.replace(
+        text.replace_exactly(
             "readers=['usr:budget']",
             "readers=['usr:budget','usr:other']",
+            1,
         ),
     )
     .unwrap();
@@ -875,9 +877,10 @@ async fn a_request_during_the_checks_identity_read_reads_it_not_again() {
     hold.store(true, Ordering::SeqCst);
     std::fs::write(
         &config,
-        text.replace(
+        text.replace_exactly(
             "readers=['usr:budget']",
             "readers=['usr:budget','usr:other']",
+            1,
         ),
     )
     .unwrap();
@@ -952,7 +955,11 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     let second = root.join("second.toml");
     std::fs::write(
         &second,
-        text.replace("name = \"dense-fixture\"", "name = \"dense-fixture-two\""),
+        text.replace_exactly(
+            "name = \"dense-fixture\"",
+            "name = \"dense-fixture-two\"",
+            1,
+        ),
     )
     .unwrap();
     success(&second, &["writer", "namespace", "create"]);
@@ -1132,7 +1139,11 @@ impl Prewarmed {
         assert!(keys.status.success(), "{}", report(&keys));
         let second = root.join("second.toml");
         let named = format!("name = \"{}\"", Self::NAME);
-        std::fs::write(&second, text.replace("name = \"dense-fixture\"", &named)).unwrap();
+        std::fs::write(
+            &second,
+            text.replace_exactly("name = \"dense-fixture\"", &named, 1),
+        )
+        .unwrap();
         success(&second, &["writer", "namespace", "create"]);
         let (seen, hold) = (Seen::default(), super::boundary::Hold::default());
         let observe = seen.hook();
@@ -1742,9 +1753,9 @@ async fn revoke_binds_a_request_two_intervals_later_while_the_version_check_wait
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &observed,
-        text.replace("local-storage", &endpoint)
-            .replace("# fyrr-test-head-check = every", "")
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        text.replace_exactly("local-storage", &endpoint, 1)
+            .replace_exactly("# fyrr-test-head-check = every", "", 1)
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let mut client = super::mcp::Mcp::open(&observed);
@@ -1758,9 +1769,10 @@ async fn revoke_binds_a_request_two_intervals_later_while_the_version_check_wait
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -1947,14 +1959,14 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replacen(
-            "[[sources]]",
-            "[writer.commit]\ncoalescing_timer = \"1s\"\n[[sources]]",
-            1,
-        );
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
+    // Before the first of the sources.
+    let (head, sources) = text.split_once("[[sources]]").unwrap();
+    let text = format!("{head}[writer.commit]\ncoalescing_timer = \"1s\"\n[[sources]]{sources}");
     std::fs::write(&config, &text).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector);
@@ -2039,9 +2051,10 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
 fn idle_committer(commit: &Path, root: &Path) -> (Vec<String>, usize, usize) {
     let seen = Seen::default();
     let text = std::fs::read_to_string(commit).unwrap();
-    let text = text.split("[[sources]]").next().unwrap().replace(
+    let text = text.split("[[sources]]").next().unwrap().replace_exactly(
         "[writer.commit]\n",
         "[writer.serve]\nmaintenance=false\n[writer.commit]\ncoalescing_timer='1s'\n",
+        1,
     );
     let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let log = root.join("service.log");
@@ -2121,8 +2134,8 @@ async fn an_idle_writer_service_without_sources_reads_the_head_once_a_tick() {
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'")
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1)
         + "[writer.serve]\nmaintenance=false\n";
     std::fs::write(&config, &text).unwrap();
     embed(&root, &["blue shirt"]);
@@ -2163,8 +2176,8 @@ async fn an_idle_writer_service_stays_idle_after_it_publishes_a_new_version() {
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'")
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1)
         + "[writer.serve]\nmaintenance=false\n";
     std::fs::write(&config, &text).unwrap();
     embed(&root, &["blue shirt", "red hat"]);
@@ -2218,8 +2231,8 @@ async fn an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3() {
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'")
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1)
         + "[writer.serve]\nmaintenance=false\n";
     std::fs::write(&config, &text).unwrap();
     embed(&root, &["blue shirt"]);
@@ -2334,13 +2347,11 @@ async fn an_idle_writer_service_with_a_directory_reads_no_identity_input() {
     let text = std::fs::read_to_string(&commit).unwrap();
     // The service's committer ticks by `[writer.commit]`, which this fixture has not.
     assert!(!text.contains("[writer.commit]"));
-    let text = text.replacen(
-        "[[sources]]",
-        &format!(
-            "[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n[writer.commit]\n[[sources]]",
-            file.display()
-        ),
-        1,
+    // Before the first of the sources: `idle_committer` reads only what precedes them.
+    let (head, sources) = text.split_once("[[sources]]").unwrap();
+    let text = format!(
+        "{head}[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n[writer.commit]\n[[sources]]{sources}",
+        file.display()
     );
     std::fs::write(&commit, text).unwrap();
     success(&commit, &["writer", "sync", "--directory"]);
@@ -2504,8 +2515,8 @@ async fn sweep_stays_within_its_budget(idle: usize) {
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'");
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1);
     std::fs::write(&config, &text).unwrap();
     embed(&root, &["blue shirt"]);
     let writer = Writer::start(&config, &root, address).await;
@@ -2541,7 +2552,7 @@ async fn sweep_stays_within_its_budget(idle: usize) {
         for n in 1..idle {
             let name = format!("shop-{n}");
             let to = from.as_ref().replace("/shop-0/", &format!("/{name}/"));
-            let text = text.replace("\"shop-0\"", &format!("\"{name}\""));
+            let text = text.replace_exactly("\"shop-0\"", &format!("\"{name}\""), 1);
             store.put(&to.into(), text.into()).await.unwrap();
         }
     }
@@ -2621,8 +2632,8 @@ async fn an_idle_writer_service_that_wrote_to_many_namespaces_stays_within_the_b
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'");
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1);
     let seen = Seen::default();
     let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let mut writer = Writer::start(&service, &root, address).await;
@@ -2792,9 +2803,11 @@ async fn a_sync_worker_reads_no_more_manifests_as_the_history_grows() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
     std::fs::write(&config, &text).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector);
@@ -3104,9 +3117,10 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
-        text.replace(
+        text.replace_exactly(
             "mirror_max_bytes = 16777216",
             "mirror_max_bytes = 268435456",
+            1,
         ),
     )
     .unwrap();
@@ -3238,11 +3252,16 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &small,
-        text.replace("mirror_max_bytes = 268435456", "mirror_max_bytes = 1000000")
-            .replace(
-                &root.join("mirror").display().to_string(),
-                &root.join("mirror-small").display().to_string(),
-            ),
+        text.replace_exactly(
+            "mirror_max_bytes = 268435456",
+            "mirror_max_bytes = 1000000",
+            1,
+        )
+        .replace_exactly(
+            &root.join("mirror").display().to_string(),
+            &root.join("mirror-small").display().to_string(),
+            1,
+        ),
     )
     .unwrap();
     let requests = cold(&small, "cold-query-small");
@@ -3265,17 +3284,19 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     ] {
         let seen = Seen::default();
         let text = text
-            .replace("# fyrr-test-head-check = every", "")
-            .replace(
+            .replace_exactly("# fyrr-test-head-check = every", "", 1)
+            .replace_exactly(
                 "mirror_max_bytes = 268435456",
                 &format!("mirror_max_bytes = {mirror}"),
+                1,
             )
-            .replace(
+            .replace_exactly(
                 &root.join("mirror").display().to_string(),
                 &root
                     .join(format!("mirror-http-{}", phase.replace(' ', "-")))
                     .display()
                     .to_string(),
+                1,
             );
         let (observed, stop, _observer) = behind(root.join("http.toml"), &text, seen.hook());
         let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
@@ -3354,12 +3375,12 @@ async fn counted() -> Counted {
     configure(&config, &address, "");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0")
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1)
         // Text alone has no dense lane.
-        .replace("reader_live = true", "reader_live = false")
+        .replace_exactly("reader_live = true", "reader_live = false", 1)
         // The longest interval of a reader: no check of its own during the test.
-        .replace("[reader]", "[reader]\nversion_check_interval = '30s'");
+        .replace_exactly("[reader]", "[reader]\nversion_check_interval = '30s'", 1);
     std::fs::write(&config, &text).unwrap();
     let writer = Writer::start(&config, &root, address).await;
     let upserts: Vec<Value> = (0..COUNTED_ROWS)
@@ -3555,9 +3576,11 @@ async fn requests_per_round(rounds: &[&[&str]], conditional: bool) -> Vec<Vec<St
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
     let address = free_address();
     configure(&config, &address, "open = true");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
     let seen = Seen::default();
     let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let writer = Writer::start(&service, &root, address).await;
@@ -3840,9 +3863,11 @@ async fn status_and_receipts_read_the_chain_no_more_than_main() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
     std::fs::write(&config, &text).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector);
@@ -3906,9 +3931,11 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
     std::fs::write(&config, &text).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector);
@@ -4058,7 +4085,7 @@ async fn a_cached_read_waits_behind_an_earlier_strong_one() {
     let (gate, hook) = super::boundary::RequestGate::new(move |request, _, after| {
         !after && request.contains("/head.json ") && toggle.load(Ordering::SeqCst)
     });
-    let text = text.replace("[reader]", "[reader]\nconcurrency=1");
+    let text = text.replace_exactly("[reader]", "[reader]\nconcurrency=1", 1);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
     let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     let ask = |level: &str| {
@@ -4208,7 +4235,7 @@ async fn answers_around_a_held_check(kinds: &[&str]) -> Vec<u16> {
     let (_config, root, text, namespace, key) = keyed("readers=['usr:budget']");
     let armed = Arc::new(AtomicBool::new(false));
     let (hook, entered, release) = held_head_reads(armed.clone(), 2);
-    let text = text.replace("[reader]", "[reader]\nconcurrency=2");
+    let text = text.replace_exactly("[reader]", "[reader]\nconcurrency=2", 1);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
     let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     let ask = |level: &str| {

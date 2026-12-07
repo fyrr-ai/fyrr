@@ -146,7 +146,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     let config = root.join("http-faulted.toml");
     let text = std::fs::read_to_string(&worker)
         .unwrap()
-        .replace(
+        .replace_exactly(
             loaded
                 .config
                 .storage
@@ -154,14 +154,16 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
                 .as_deref()
                 .unwrap_or("local-storage"),
             &endpoint,
+            1,
         )
-        .replace(
+        .replace_exactly(
             "[reader]",
             "[reader]\nconcurrency=1\nversion_check_interval='10s'",
+            1,
         )
         // This boundary test isolates request head reads from physical warming.
         // Mirror warming is exercised by the maintenance tests.
-        .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0");
+        .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1);
     std::fs::write(&config, text).unwrap();
     let mut reader = Reader::start(&config, &root, &issuer, 1000, 1000).await;
     let token = issuer.token("subject-0", json!({}), json!({}));
@@ -259,9 +261,10 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         drop(unread);
         reader.stop().await;
         let checked_config = root.join("http-every-check.toml");
-        let checked_text = std::fs::read_to_string(&config).unwrap().replace(
+        let checked_text = std::fs::read_to_string(&config).unwrap().replace_exactly(
             "[reader]\n",
             "# fyrr-test-version-check = every\n[reader]\n",
+            1,
         );
         std::fs::write(&checked_config, checked_text).unwrap();
         reader = Reader::start(&checked_config, &root, &issuer, 1000, 1000).await;
@@ -688,7 +691,7 @@ async fn identity_http_subject_in_more_groups_than_the_default_token_limit_on_st
     let issuer = Issuer::new(&issuer_root).await;
     let (worker, commit, root, mut snapshot) = fixture(&issuer).await;
     for path in [&worker, &commit] {
-        let text = std::fs::read_to_string(path).unwrap().replacen(
+        let text = std::fs::read_to_string(path).unwrap().replace_exactly(
             "[identity]\n",
             "[identity]\nmax_tokens_per_user = 6000\n",
             1,
@@ -723,9 +726,11 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     let (worker, commit, root, mut snapshot) = fixture(&issuer).await;
     std::fs::write(
         &worker,
-        std::fs::read_to_string(&worker)
-            .unwrap()
-            .replace("[reader]", "# fyrr-test-version-check = held\n[reader]"),
+        std::fs::read_to_string(&worker).unwrap().replace_exactly(
+            "[reader]",
+            "# fyrr-test-version-check = held\n[reader]",
+            1,
+        ),
     )
     .unwrap();
     let namespace = fyrr_core::config::load(&worker)

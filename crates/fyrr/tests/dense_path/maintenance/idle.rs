@@ -25,11 +25,12 @@ impl Deployment {
         // The namespace of connector sources that this file configures.
         let text = std::fs::read_to_string(&config).unwrap();
         let sources = config.with_file_name("sources.toml");
-        std::fs::write(&sources, text.replace("dense-fixture", "shop-b")).unwrap();
+        std::fs::write(&sources, text.replace_exactly("dense-fixture", "shop-b", 1)).unwrap();
         configure(&config, &address, "open = true");
-        let text = std::fs::read_to_string(&config).unwrap().replace(
+        let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
             "coalescing_timer='10m'",
             "# fyrr-test-lease-ttl = 5s\ncoalescing_timer='1s'",
+            1,
         );
         std::fs::write(&config, text).unwrap();
         success(&config, &["writer", "namespace", "create"]);
@@ -44,7 +45,7 @@ impl Deployment {
     fn of(&self, name: &str) -> PathBuf {
         let path = self.config.with_file_name(format!("{name}.toml"));
         let text = std::fs::read_to_string(&self.config).unwrap();
-        std::fs::write(&path, text.replace("dense-fixture", name)).unwrap();
+        std::fs::write(&path, text.replace_exactly("dense-fixture", name, 1)).unwrap();
         path
     }
 
@@ -85,9 +86,8 @@ impl Deployment {
     fn long_lease(&self, from: &str, extra: &str) -> PathBuf {
         let path = self.config.with_file_name("long-lease.toml");
         let text = std::fs::read_to_string(&self.config).unwrap();
-        assert!(text.contains(from));
-        let text = text.replace("# fyrr-test-lease-ttl = 5s\n", "");
-        std::fs::write(&path, text.replace(from, extra)).unwrap();
+        let text = text.replace_exactly("# fyrr-test-lease-ttl = 5s\n", "", 1);
+        std::fs::write(&path, text.replace_exactly(from, extra, 1)).unwrap();
         path
     }
 
@@ -95,10 +95,9 @@ impl Deployment {
     async fn another(&self, name: &str, from: &str, to: &str) -> Writer {
         let own = free_address();
         let text = std::fs::read_to_string(&self.config).unwrap();
-        assert!(text.contains(from));
         let text = text
-            .replace(&self.address.to_string(), &own.to_string())
-            .replace(from, to);
+            .replace_exactly(&self.address.to_string(), &own.to_string(), 1)
+            .replace_exactly(from, to, 1);
         let config = self.config.with_file_name(format!("{name}.toml"));
         std::fs::write(&config, text).unwrap();
         let logs = self.root.join(name);
@@ -528,8 +527,8 @@ async fn maintenance_leaves_an_idle_namespace_of_connector_sources_on_storage() 
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("dense-fixture", "shop-primary")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'");
+        .replace_exactly("dense-fixture", "shop-primary", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1);
     std::fs::write(&config, text).unwrap();
     success(&config, &["writer", "namespace", "create"]);
     let looked = Arc::new(AtomicBool::new(false));

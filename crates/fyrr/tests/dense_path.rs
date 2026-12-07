@@ -94,7 +94,7 @@ mod synthetic;
 mod write_service;
 
 use common::embedding::{FixtureRoot, configure as configure_embedding};
-use common::{wait_until, wait_until_async};
+use common::{ReplaceExactly, wait_until, wait_until_async};
 use fyrr_core::publication::{ContentManifest, PolicyArtifact, ServingHead};
 use fyrr_core::{Contract, parse_contract, write_contract};
 use fyrr_reader::embedding::digest;
@@ -405,9 +405,10 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     let both = root.join("both.toml");
     std::fs::write(
         &both,
-        config_text.replace(
+        config_text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:allow\",\"grp:deny\"]",
+            1,
         ),
     )
     .expect("both-token identity config");
@@ -439,9 +440,10 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     let denied = root.join("denied.toml");
     std::fs::write(
         &denied,
-        config_text.replace(
+        config_text.replace_exactly(
             "stdio_user = \"fixture-subject\"",
             "stdio_user = \"unknown-subject\"",
+            1,
         ),
     )
     .expect("denied config");
@@ -454,7 +456,7 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     let isolated = root.join("isolated.toml");
     std::fs::write(
         &isolated,
-        config_text.replace("name = \"dense-fixture\"", "name = \"isolated-fixture\""),
+        config_text.replace_exactly("name = \"dense-fixture\"", "name = \"isolated-fixture\"", 1),
     )
     .expect("isolated");
     assert!(!run(&isolated, &["reader", "check"]).status.success());
@@ -529,7 +531,7 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
-        config_text.replace("stdio_readers = [\"grp:allow\"]", "stdio_readers = []"),
+        config_text.replace_exactly("stdio_readers = [\"grp:allow\"]", "stdio_readers = []", 1),
     )
     .expect("revoked config");
     success(&revoked, &["writer", "commit"]);
@@ -580,9 +582,10 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
     let deny_only = root.join("deny-only.toml");
     std::fs::write(
         &deny_only,
-        config_text.replace(
+        config_text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();

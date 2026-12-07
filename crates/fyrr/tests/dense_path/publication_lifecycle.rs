@@ -305,7 +305,7 @@ async fn serve_timer_disabled_committer_on_storage() {
     // No source polling is needed for this timer proof; the backlog lives only in storage.
     let mut text = std::fs::read_to_string(&commit).unwrap();
     text.truncate(text.find("[[sources]]").unwrap());
-    let text = text.replace(&endpoint, &proxy)
+    let text = text.replace_exactly(&endpoint, &proxy, 1)
         + "\n[writer.commit]\ncoalescing_timer='2s'\n[writer.serve]\ncommitter=false\n";
     let service = root.join("committer-host/service.toml");
     std::fs::write(&service, &text).unwrap();
@@ -362,7 +362,11 @@ async fn serve_timer_disabled_committer_on_storage() {
         publication(&commit).await.0.content.unwrap().publication_id,
         initial.publication_id
     );
-    std::fs::write(&service, text.replace("committer=false", "committer=true")).unwrap();
+    std::fs::write(
+        &service,
+        text.replace_exactly("committer=false", "committer=true", 1),
+    )
+    .unwrap();
     let (process, log, started) = serve();
     let deadline = Instant::now() + Duration::from_secs(60);
     let published = loop {
@@ -496,7 +500,7 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
         &service,
         format!(
             "{}\n# fyrr-test-group-rows = 1\n[writer.commit]\ncoalescing_timer='1s'\n",
-            text.replace(&endpoint, &proxy)
+            text.replace_exactly(&endpoint, &proxy, 1)
         ),
     )
     .unwrap();

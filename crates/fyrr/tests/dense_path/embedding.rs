@@ -41,9 +41,11 @@ async fn tools_embedding_empty_admission_and_namespace_profile_make_no_calls_on_
     let mismatch = root.join("embedding-mismatch.toml");
     std::fs::write(
         &mismatch,
-        std::fs::read_to_string(&live)
-            .unwrap()
-            .replace("[embedding]\n", "[embedding]\ndimensions=512\n"),
+        std::fs::read_to_string(&live).unwrap().replace_exactly(
+            "[embedding]\n",
+            "[embedding]\ndimensions=512\n",
+            1,
+        ),
     )
     .unwrap();
     let mut client = Mcp::open(&mismatch);
@@ -64,9 +66,11 @@ async fn tools_embedding_empty_admission_and_namespace_profile_make_no_calls_on_
     let uncapped = root.join("embedding-uncapped.toml");
     std::fs::write(
         &uncapped,
-        std::fs::read_to_string(&live)
-            .unwrap()
-            .replace("spend = {limit_microusd=1000,max_call_microusd=10}", ""),
+        std::fs::read_to_string(&live).unwrap().replace_exactly(
+            "spend = {limit_microusd=1000,max_call_microusd=10}",
+            "",
+            1,
+        ),
     )
     .unwrap();
     let rejected = run(&uncapped, &["reader", "search", "fixture uncapped"]);
@@ -78,10 +82,11 @@ async fn tools_embedding_empty_admission_and_namespace_profile_make_no_calls_on_
         &denied,
         std::fs::read_to_string(&config)
             .unwrap()
-            .replace("fixture-subject", "no-document-subject")
-            .replace(
+            .replace_exactly("fixture-subject", "no-document-subject", 1)
+            .replace_exactly(
                 "stdio_readers = [\"grp:allow\"]",
                 "stdio_readers = [\"grp:nobody\"]",
+                1,
             ),
     )
     .unwrap();
@@ -144,10 +149,12 @@ fn writer_config(
         ),
     );
     let text = if dimensions == 1024 {
-        text.replace("send_dimensions=true\n", "").replace(
-            "roles={document={input_type='document'},query={input_type='query'}}",
-            "",
-        )
+        text.replace_exactly("send_dimensions=true\n", "", 1)
+            .replace_exactly(
+                "roles={document={input_type='document'},query={input_type='query'}}",
+                "",
+                1,
+            )
     } else {
         text
     };
@@ -261,11 +268,16 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
     provider.reject("uncached-lexical-only");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace(
+        .replace_exactly(
             "[reader]",
             "[reader]\nconcurrency=1\nversion_check_interval='30s'",
+            1,
         )
-        .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 67108864");
+        .replace_exactly(
+            "mirror_max_bytes = 16777216",
+            "mirror_max_bytes = 67108864",
+            1,
+        );
     std::fs::write(&config, text).unwrap();
     let binary =
         std::env::var_os("FYRR_ROUTING_TEST_BINARY").expect("reader libtest built by scripts/ci");
@@ -383,14 +395,14 @@ async fn tools_writer_embedding_failures_deadline_spend_and_no_partial_stage_on_
         let (config, root) = small_writer_fixture(&provider, cap);
         let mut text = std::fs::read_to_string(&config).unwrap();
         if code == "embedding_timeout" {
-            text = text.replace("timeout='1s'", "timeout='100ms'");
+            text = text.replace_exactly("timeout='1s'", "timeout='100ms'", 1);
         }
         if code == "embedding_spend_limit_required" {
-            text = text.replace("spend={limit_microusd=1000,max_call_microusd=10}", "");
+            text = text.replace_exactly("spend={limit_microusd=1000,max_call_microusd=10}", "", 1);
         }
         // Disable reader_live validation so the writer runtime itself must
         // refuse an uncapped live document path before a provider request.
-        text = text.replace("reader_live=true", "reader_live=false");
+        text = text.replace_exactly("reader_live=true", "reader_live=false", 1);
         std::fs::write(&config, text).unwrap();
         provider.state.mode.store(mode, Ordering::SeqCst);
         let before = provider.state.requests.lock().unwrap().len();
@@ -603,9 +615,10 @@ async fn tools_a_wide_multi_vector_batch_is_admitted_on_storage() {
 /// Lets the reader of `config` mirror long lists whole.
 fn mirrored(config: &std::path::Path) {
     let text = std::fs::read_to_string(config).unwrap();
-    let mirror = text.replace(
+    let mirror = text.replace_exactly(
         "mirror_max_bytes = 16777216",
         "mirror_max_bytes = 134217728",
+        1,
     );
     assert_ne!(mirror, text);
     std::fs::write(config, mirror).unwrap();

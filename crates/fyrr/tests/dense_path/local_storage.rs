@@ -144,9 +144,11 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
     let s3_key = root.join("s3-key.toml");
     std::fs::write(
         &s3_key,
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("[embedding]", "region = \"eu-central-1\"\n[embedding]"),
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
+            "[embedding]",
+            "region = \"eu-central-1\"\n[embedding]",
+            1,
+        ),
     )
     .unwrap();
     let refused = run(&s3_key, &["config", "check"]);
@@ -169,7 +171,11 @@ async fn local_storage_reaps_abandoned_uploads_but_protects_live_staging() {
     // Keep this lifecycle proof small while writing real Lance document data.
     std::fs::write(
         &config,
-        text.replace("[sources.scope]", "[sources.scope]\ninclude = [\"0.txt\"]"),
+        text.replace_exactly(
+            "[sources.scope]",
+            "[sources.scope]\ninclude = [\"0.txt\"]",
+            2,
+        ),
     )
     .unwrap();
     success(&config, &["writer", "namespace", "create"]);

@@ -28,7 +28,7 @@ fn measured_publication(config: &Path, root: &Path, snapshot: &DirectorySnapshot
         &proxied,
         std::fs::read_to_string(config)
             .unwrap()
-            .replace(&endpoint, &proxy),
+            .replace_exactly(&endpoint, &proxy, 1),
     )
     .unwrap();
     let output = pull(&proxied, snapshot);
@@ -260,9 +260,11 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
 async fn identity_large_grants_are_complete_and_over_limit_is_subject_local_on_storage() {
     let (worker, commit, root) = fixture();
     for path in [&worker, &commit] {
-        let text = std::fs::read_to_string(path)
-            .unwrap()
-            .replace("stdio_readers = [\"grp:allow\"]", "stdio_readers = []");
+        let text = std::fs::read_to_string(path).unwrap().replace_exactly(
+            "stdio_readers = [\"grp:allow\"]",
+            "stdio_readers = []",
+            1,
+        );
         std::fs::write(path, text).unwrap();
     }
     let loaded = fyrr_core::config::load(&commit).unwrap();
@@ -316,9 +318,11 @@ async fn identity_large_grants_are_complete_and_over_limit_is_subject_local_on_s
     let other_config = root.join("other-reader.toml");
     std::fs::write(
         &other_config,
-        std::fs::read_to_string(&worker)
-            .unwrap()
-            .replace("fixture@example.test", "other@example.test"),
+        std::fs::read_to_string(&worker).unwrap().replace_exactly(
+            "fixture@example.test",
+            "other@example.test",
+            1,
+        ),
     )
     .unwrap();
     let mut client = Mcp::open(&other_config);
@@ -495,8 +499,8 @@ async fn identity_directory_keeps_lease_alive_during_slow_storage_on_storage() {
         &proxied,
         std::fs::read_to_string(&commit)
             .unwrap()
-            .replace(&endpoint, &proxy)
-            .replace("[reader]", "# fyrr-test-lease-ttl = 3s\n[reader]"),
+            .replace_exactly(&endpoint, &proxy, 1)
+            .replace_exactly("[reader]", "# fyrr-test-lease-ttl = 3s\n[reader]", 1),
     )
     .unwrap();
     let (before, _) = artifact(&commit).await;
@@ -597,7 +601,7 @@ fn behind(config: &Path, proxy: &str, name: &str) -> PathBuf {
     let path = config.parent().unwrap().join(name);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let text = std::fs::read_to_string(config).unwrap();
-    std::fs::write(&path, text.replace(&endpoint, proxy)).unwrap();
+    std::fs::write(&path, text.replace_exactly(&endpoint, proxy, 1)).unwrap();
     path
 }
 

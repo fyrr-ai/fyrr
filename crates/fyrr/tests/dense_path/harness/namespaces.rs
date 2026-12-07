@@ -14,13 +14,16 @@ pub(super) fn storage_of(config: &Path) -> PathBuf {
 /// key of `config` unless `key` names another variable.
 pub(super) fn elsewhere(config: &Path, suffix: &str, key: Option<&str>) -> PathBuf {
     let storage = storage_of(config).display().to_string();
-    let mut text = std::fs::read_to_string(config)
-        .unwrap()
-        .replace(&storage, &format!("{storage}-{suffix}"));
+    let mut text = std::fs::read_to_string(config).unwrap().replace_exactly(
+        &storage,
+        &format!("{storage}-{suffix}"),
+        1,
+    );
     if let Some(key) = key {
-        text = text.replace(
+        text = text.replace_exactly(
             "hashing_key = { env = \"FYRR_TEST_SECRET\" }",
             &format!("hashing_key = {{ env = \"{key}\" }}"),
+            1,
         );
     }
     let path = config.with_file_name(format!("{suffix}.toml"));

@@ -30,7 +30,7 @@ async fn a_namespace_keeps_its_own_settings_on_storage() {
     let other = root.join("other-settings.toml");
     std::fs::write(
         &other,
-        text.replacen(
+        text.replace_exactly(
             "[namespace]",
             "[namespace]\nanalyzer = { language = \"english\" }\ndense_rq_bits = 2\n\
              retrieval = { dense_weight = 0.25, source_cap = 0 }",
@@ -275,9 +275,11 @@ async fn declared_attributes_are_nullable_columns_with_an_index_each_on_storage(
     let other = root.join("other-attributes.toml");
     std::fs::write(
         &other,
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("priority = \"int\"", "priority = \"float\""),
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
+            "priority = \"int\"",
+            "priority = \"float\"",
+            1,
+        ),
     )
     .unwrap();
     let output = super::hosts::host_command(&other)

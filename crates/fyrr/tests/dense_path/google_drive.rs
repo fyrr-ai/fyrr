@@ -110,9 +110,10 @@ impl Drive {
 /// intervals, limits.
 fn fixture(drive: &Drive, keys: &str) -> (PathBuf, PathBuf, FixtureRoot) {
     let (config, root) = setup();
-    let text = std::fs::read_to_string(&config).unwrap().replace(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "stdio_user = \"fixture-subject\"",
         &format!("stdio_user = \"{READER}\""),
+        1,
     );
     std::fs::write(
         &config,
