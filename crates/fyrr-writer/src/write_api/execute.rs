@@ -524,6 +524,7 @@ async fn publish(
         taken: taken.clone(),
         passed: false,
         reply,
+        ticket: None,
     };
     // After the requests that arrived before it and touch what it touches.
     let sent = turn.publish(|| queue.send(write).is_ok()).await;
