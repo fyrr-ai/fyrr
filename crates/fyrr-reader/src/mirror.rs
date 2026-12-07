@@ -19,11 +19,26 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-/// Both the Lance wrapper factory and its read-only wrapped object store.
+/// One handle on a mirror: the Lance wrapper factory, a per-publication
+/// mirror, or a store wrapped for one Lance object store. Every handle on a
+/// mirror shares its [`Shared`] state; a handle holds only what tells it apart.
 #[derive(Debug, Clone)]
 pub struct MirrorStore {
+    shared: Arc<Shared>,
+    counters: Arc<std::sync::RwLock<Arc<IoCounters>>>,
+    target: Option<Arc<dyn ObjectStore>>,
+    prefix: String,
+    /// The content publication that version manifest entries are bound to.
+    publication: Option<String>,
+    /// The version manifests of that publication, relative to the dataset root.
+    version_manifests: Option<Arc<std::collections::BTreeSet<String>>>,
+}
+
+/// The state every handle on one mirror shares.
+#[derive(Debug)]
+struct Shared {
     #[cfg(test)]
-    pub(crate) sample_read: Arc<crate::serve::TestGate>,
+    sample_read: Arc<crate::serve::TestGate>,
     #[cfg(test)]
     verified_read: Arc<crate::serve::TestGate>,
     #[cfg(test)]
@@ -46,29 +61,22 @@ pub struct MirrorStore {
     max_bytes: u64,
     /// A data file up to this size is downloaded whole on its first read.
     whole_bytes: u64,
-    oversized: Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
-    target: Option<Arc<dyn ObjectStore>>,
-    prefix: String,
+    oversized: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
     lock: Arc<tokio::sync::Mutex<()>>,
-    counters: Arc<std::sync::RwLock<Arc<IoCounters>>>,
-    totals: Arc<IoCounters>,
+    totals: IoCounters,
     reported: Arc<ReportedBytes>,
-    verified: Arc<std::sync::Mutex<BTreeMap<PathBuf, CachedFile>>>,
+    verified: std::sync::Mutex<BTreeMap<PathBuf, CachedFile>>,
     /// The counted files of the directory, shared by every mirror kept there.
     usage: Arc<std::sync::Mutex<watch::Usage>>,
-    dataset_cache_key: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    dataset_cache_key: std::sync::Mutex<Option<(String, String)>>,
     /// Object sizes stated by the pinned manifests, by blob name.
-    manifest_sizes: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
+    manifest_sizes: std::sync::Mutex<BTreeMap<String, u64>>,
     /// Pages of `data/` and `_indices/` files verified in this process, by blob path.
-    verified_pages: Arc<std::sync::Mutex<BTreeMap<PathBuf, range::VerifiedPages>>>,
-    /// The content publication that version manifest entries are bound to.
-    publication: Option<String>,
-    /// The version manifests of that publication, relative to the dataset root.
-    version_manifests: Option<Arc<std::collections::BTreeSet<String>>>,
+    verified_pages: std::sync::Mutex<BTreeMap<PathBuf, range::VerifiedPages>>,
     /// Requests that hold a pin of this mirror now. Warming downloads nothing
     /// while one runs, so that its copies do not take the bandwidth and the
     /// disk the request reads from.
-    requests: Arc<tokio::sync::watch::Sender<usize>>,
+    requests: tokio::sync::watch::Sender<usize>,
 }
 
 /// Holds the next write of a download, or with `publication` its next
@@ -283,7 +291,7 @@ pub(crate) struct MirrorRequest {
 }
 impl Drop for MirrorRequest {
     fn drop(&mut self) {
-        self.lease.mirror.requests.send_modify(|n| *n -= 1);
+        self.lease.mirror.shared.requests.send_modify(|n| *n -= 1);
         let final_pin = {
             // Serialize refcount inspection and close with release() and other
             // request drops, so concurrent final drops cannot miss one another.
@@ -322,7 +330,7 @@ impl MirrorLease {
             .map_err(|_| StorageUnavailable)?
             .clone()
             .ok_or(StorageUnavailable)?;
-        self.mirror.requests.send_modify(|n| *n += 1);
+        self.mirror.shared.requests.send_modify(|n| *n += 1);
         Ok(MirrorRequest {
             holder: Some(holder),
             lease: self.clone(),
@@ -406,14 +414,14 @@ impl MirrorStore {
             return false;
         };
         let versions = fyrr_core::layout::NamespaceLayout::VERSIONS;
-        crate::sync::lock(&self.dataset_cache_key)
+        crate::sync::lock(&self.shared.dataset_cache_key)
             .as_ref()
             .and_then(|(_, root)| path.strip_prefix(root.as_str())?.strip_prefix('/'))
             .is_some_and(|relative| relative.starts_with(versions) && !manifests.contains(relative))
     }
     fn version_manifest(&self, path: &str) -> bool {
         let versions = fyrr_core::layout::NamespaceLayout::VERSIONS;
-        match crate::sync::lock(&self.dataset_cache_key).as_ref() {
+        match crate::sync::lock(&self.shared.dataset_cache_key).as_ref() {
             Some((_, root)) => path
                 .strip_prefix(root.as_str())
                 .and_then(|relative| relative.strip_prefix('/'))
@@ -449,7 +457,7 @@ impl MirrorStore {
             Io::Hit => &crate::metrics::MIRROR_HITS,
         };
         crate::metrics::add(metric, &[], i64::try_from(amount).unwrap_or(i64::MAX));
-        for counters in [counters, &*self.totals] {
+        for counters in [counters, &self.shared.totals] {
             let counter = match io {
                 Io::Request => &counters.requests,
                 Io::Bytes => &counters.bytes,
@@ -459,7 +467,7 @@ impl MirrorStore {
         }
     }
     pub(crate) fn totals(&self) -> IoSnapshot {
-        self.totals.snapshot()
+        self.shared.totals.snapshot()
     }
     pub(crate) fn private_directory(directory: &std::path::Path) -> std::io::Result<()> {
         match std::fs::symlink_metadata(directory) {
@@ -517,40 +525,42 @@ impl MirrorStore {
         let reported = ReportedBytes::of(&directory);
         let usage = watch::Usage::of(&directory);
         Ok(Self {
-            #[cfg(test)]
-            sample_read: Arc::default(),
-            #[cfg(test)]
-            verified_read: Arc::default(),
-            #[cfg(test)]
-            sweep_runs: Arc::default(),
-            #[cfg(test)]
-            room_probes: Arc::default(),
-            #[cfg(test)]
-            write_hold: Arc::default(),
-            #[cfg(test)]
-            checksum_read_fails: Arc::default(),
-            #[cfg(test)]
-            data_read_interrupted: Arc::default(),
-            #[cfg(test)]
-            digests: Arc::default(),
-            directory,
-            max_bytes,
-            whole_bytes: range::WHOLE_FILE_BYTES,
-            oversized: Arc::default(),
+            shared: Arc::new(Shared {
+                #[cfg(test)]
+                sample_read: Arc::default(),
+                #[cfg(test)]
+                verified_read: Arc::default(),
+                #[cfg(test)]
+                sweep_runs: Arc::default(),
+                #[cfg(test)]
+                room_probes: Arc::default(),
+                #[cfg(test)]
+                write_hold: Arc::default(),
+                #[cfg(test)]
+                checksum_read_fails: Arc::default(),
+                #[cfg(test)]
+                data_read_interrupted: Arc::default(),
+                #[cfg(test)]
+                digests: Arc::default(),
+                directory,
+                max_bytes,
+                whole_bytes: range::WHOLE_FILE_BYTES,
+                oversized: std::sync::Mutex::default(),
+                lock: Arc::default(),
+                totals: IoCounters::default(),
+                reported,
+                verified: std::sync::Mutex::default(),
+                usage,
+                dataset_cache_key: std::sync::Mutex::default(),
+                manifest_sizes: std::sync::Mutex::default(),
+                verified_pages: std::sync::Mutex::default(),
+                requests: tokio::sync::watch::Sender::new(0),
+            }),
+            counters: Arc::default(),
             target: None,
             prefix: String::new(),
-            lock: Arc::default(),
-            counters: Arc::default(),
-            totals: Arc::default(),
-            reported,
-            verified: Arc::default(),
-            usage,
-            dataset_cache_key: Arc::default(),
-            manifest_sizes: Arc::default(),
-            verified_pages: Arc::default(),
             publication: None,
             version_manifests: None,
-            requests: Arc::new(tokio::sync::watch::Sender::new(0)),
         })
     }
     /// The same mirror with its version manifest entries bound to `manifest`.
@@ -590,7 +600,8 @@ impl MirrorStore {
                 Some(("file-object-store".to_owned(), path.to_string()))
             }),
         };
-        *crate::sync::lock(&self.dataset_cache_key) = Some(key.ok_or(StorageConfigurationInvalid)?);
+        *crate::sync::lock(&self.shared.dataset_cache_key) =
+            Some(key.ok_or(StorageConfigurationInvalid)?);
         Ok(())
     }
     // O_NOFOLLOW and descriptor metadata checks apply to every coordination file.
@@ -632,7 +643,7 @@ impl MirrorStore {
         }
     }
     async fn host_lock(&self) -> std::io::Result<std::fs::File> {
-        Self::lock_file(&self.directory.join("mirror.lock")).await
+        Self::lock_file(&self.shared.directory.join("mirror.lock")).await
     }
     async fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         let file = Self::private_file(path, true)?;
@@ -653,7 +664,7 @@ impl MirrorStore {
     fn live_leases(&self) -> std::io::Result<(std::collections::BTreeSet<String>, Vec<PathBuf>)> {
         let mut live = std::collections::BTreeSet::new();
         let mut leases = Vec::new();
-        for entry in std::fs::read_dir(&self.directory)? {
+        for entry in std::fs::read_dir(&self.shared.directory)? {
             let entry = entry?;
             // A partial that a cancelled download removed may be gone by now.
             let meta = match std::fs::symlink_metadata(entry.path()) {
@@ -696,7 +707,7 @@ impl MirrorStore {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
 
         let _host = self.host_lock().await?;
-        let (prefix, root) = crate::sync::lock(&self.dataset_cache_key)
+        let (prefix, root) = crate::sync::lock(&self.shared.dataset_cache_key)
             .clone()
             .ok_or_else(|| std::io::Error::other("storage_unavailable"))?;
         let paths: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
@@ -717,7 +728,7 @@ impl MirrorStore {
             )
             .as_bytes(),
         );
-        let lease_path = self.directory.join(format!("{}.lease", &name[7..]));
+        let lease_path = self.shared.directory.join(format!("{}.lease", &name[7..]));
         let mut holder = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -732,7 +743,7 @@ impl MirrorStore {
         // Read only while this process holds its lock; after a crash the lock
         // is gone and the lease with it, so it needs no sync.
         serde_json::to_writer(&mut holder, &blobs)?;
-        crate::sync::lock(&self.manifest_sizes).extend(
+        crate::sync::lock(&self.shared.manifest_sizes).extend(
             blobs
                 .iter()
                 .cloned()
@@ -752,21 +763,21 @@ impl MirrorStore {
     }
     async fn sweep(&self, preserve_last_cache: bool) -> std::io::Result<()> {
         #[cfg(test)]
-        self.sweep_runs.fetch_add(1, Ordering::SeqCst);
-        let _lock = self.lock.lock().await;
+        self.shared.sweep_runs.fetch_add(1, Ordering::SeqCst);
+        let _lock = self.shared.lock.lock().await;
         let _host = self.host_lock().await?;
         let allowed = self.live_files()?;
         if preserve_last_cache && allowed.is_empty() {
             return Ok(());
         }
-        crate::sync::lock(&self.manifest_sizes).retain(|name, _| allowed.contains(name));
-        crate::sync::lock(&self.verified_pages).retain(|blob, _| {
+        crate::sync::lock(&self.shared.manifest_sizes).retain(|name, _| allowed.contains(name));
+        crate::sync::lock(&self.shared.verified_pages).retain(|blob, _| {
             blob.file_name()
                 .is_some_and(|name| allowed.contains(name.to_string_lossy().as_ref()))
         });
         let mut expired = std::collections::BTreeSet::new();
         let mut expired_pages = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(&self.directory)? {
+        for entry in std::fs::read_dir(&self.shared.directory)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             if (Self::cache_name(&name, ".sparse") || Self::cache_name(&name, ".map"))
@@ -796,7 +807,7 @@ impl MirrorStore {
                 std::fs::remove_file(&file)?;
             }
             Self::remove_partial(&file.with_extension("checksum"))?;
-            crate::sync::lock(&self.verified).remove(&file);
+            crate::sync::lock(&self.shared.verified).remove(&file);
             Verifications::forget(&file);
         }
         for blob in expired_pages {
@@ -850,6 +861,11 @@ impl MirrorStore {
             Err(error) => Err(error),
         }
     }
+    /// The gate a test holds a sampled read at.
+    #[cfg(test)]
+    pub(crate) fn sample_read(&self) -> Arc<crate::serve::TestGate> {
+        self.shared.sample_read.clone()
+    }
     /// Separate a worker's counters while sharing the immutable-file miss lock.
     pub fn worker(&self) -> Self {
         let mut worker = self.clone();
@@ -900,7 +916,7 @@ impl MirrorStore {
             return Err(std::io::Error::other("storage_unavailable"));
         }
         let fingerprint = CachedFile::of(&metadata);
-        let known = crate::sync::lock(&self.verified).get(path) == Some(&fingerprint);
+        let known = crate::sync::lock(&self.shared.verified).get(path) == Some(&fingerprint);
         if !known {
             if !self.verified_file(path).await? {
                 return Ok(None);
@@ -912,13 +928,13 @@ impl MirrorStore {
                 return Err(std::io::Error::other("storage_unavailable"));
             }
             if CachedFile::of(&after) != fingerprint
-                || crate::sync::lock(&self.verified).get(path) != Some(&fingerprint)
+                || crate::sync::lock(&self.shared.verified).get(path) != Some(&fingerprint)
             {
                 return Ok(None);
             }
         }
         #[cfg(test)]
-        self.verified_read.wait_once().await;
+        self.shared.verified_read.wait_once().await;
         Ok(Some((file, metadata)))
     }
 
@@ -981,7 +997,7 @@ impl MirrorStore {
                 let mut text = Vec::new();
                 let read = proof.read_to_end(&mut text);
                 #[cfg(test)]
-                let read = if self.checksum_read_fails.load(Ordering::Relaxed) {
+                let read = if self.shared.checksum_read_fails.load(Ordering::Relaxed) {
                     Err(std::io::Error::other("injected read error"))
                 } else {
                     read
@@ -993,11 +1009,14 @@ impl MirrorStore {
             Err(error) => return Err(error),
         };
         #[cfg(test)]
-        self.digests.fetch_add(1, Ordering::SeqCst);
+        self.shared.digests.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         let digest = crate::file_digest::sha256(&mut InterruptedOnce {
             file: &mut file,
-            pending: self.data_read_interrupted.swap(false, Ordering::SeqCst),
+            pending: self
+                .shared
+                .data_read_interrupted
+                .swap(false, Ordering::SeqCst),
             read: false,
         })?;
         #[cfg(not(test))]
@@ -1008,7 +1027,7 @@ impl MirrorStore {
         {
             return Ok(false);
         }
-        crate::sync::lock(&self.verified).insert(path.to_owned(), fingerprint.clone());
+        crate::sync::lock(&self.shared.verified).insert(path.to_owned(), fingerprint.clone());
         Ok(true)
     }
     async fn verified_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
@@ -1017,7 +1036,7 @@ impl MirrorStore {
                 return Ok(false);
             };
             // The common immutable-file hit never enters the blocking pool.
-            if crate::sync::lock(&self.verified).get(path) == Some(&fingerprint) {
+            if crate::sync::lock(&self.shared.verified).get(path) == Some(&fingerprint) {
                 return Ok(true);
             }
             let checksum = Self::file_fingerprint(&path.with_extension("checksum"))?;
@@ -1093,7 +1112,7 @@ impl MirrorStore {
                 unreachable!("the verification task has completed");
             };
             if matches!(result, Ok(true)) {
-                crate::sync::lock(&self.verified).insert(path.to_owned(), fingerprint);
+                crate::sync::lock(&self.shared.verified).insert(path.to_owned(), fingerprint);
             }
             return result.map_err(std::io::Error::other);
         }
@@ -1129,7 +1148,7 @@ impl MirrorStore {
         files: &[fyrr_core::envelope::FileRef],
         warming: bool,
     ) -> Result<(), ReaderError> {
-        let (prefix, root) = crate::sync::lock(&self.dataset_cache_key)
+        let (prefix, root) = crate::sync::lock(&self.shared.dataset_cache_key)
             .clone()
             .ok_or(StorageUnavailable)?;
         let store = self.wrapped(&prefix, store);
@@ -1169,14 +1188,14 @@ impl MirrorStore {
     }
     /// Requests that hold a pin of this mirror now.
     pub(crate) fn requests(&self) -> usize {
-        *self.requests.borrow()
+        *self.shared.requests.borrow()
     }
     /// Whether a complete copy of `file` is here: filling it verifies the
     /// copy and downloads nothing.
     fn holds(&self, prefix: &str, root: &str, file: &fyrr_core::envelope::FileRef) -> bool {
         let path = Path::from(format!("{root}/{}", file.path));
         self.blob_name(prefix, path.as_ref())
-            .is_some_and(|name| self.directory.join(name).symlink_metadata().is_ok())
+            .is_some_and(|name| self.shared.directory.join(name).symlink_metadata().is_ok())
     }
     /// `prewarm` that reserves each missing file's room before any request,
     /// without evicting: a file the mirror has no room for costs no request and
@@ -1220,7 +1239,7 @@ impl MirrorStore {
         if result.meta.size != file.size_bytes {
             return Err(StorageUnavailable);
         }
-        let blob = self.directory.join(
+        let blob = self.shared.directory.join(
             self.blob_name(prefix, path.as_ref())
                 .ok_or(StorageUnavailable)?,
         );
@@ -1243,7 +1262,7 @@ impl MirrorStore {
             return false;
         }
         let path = path.as_ref();
-        let key = crate::sync::lock(&self.dataset_cache_key);
+        let key = crate::sync::lock(&self.shared.dataset_cache_key);
         if let Some((_, root)) = key.as_ref() {
             return path
                 .strip_prefix(root)

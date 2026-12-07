@@ -102,7 +102,7 @@ struct Fetched {
 impl MirrorStore {
     /// A `data/` or `_indices/` file of the bound dataset.
     pub(super) fn ranged_class(&self, location: &Path) -> bool {
-        let key = crate::sync::lock(&self.dataset_cache_key);
+        let key = crate::sync::lock(&self.shared.dataset_cache_key);
         key.as_ref().is_some_and(|(_, root)| {
             location
                 .as_ref()
@@ -116,7 +116,9 @@ impl MirrorStore {
     /// The size a pinned manifest states for the object behind `blob`.
     pub(super) fn manifest_size(&self, blob: &std::path::Path) -> Option<u64> {
         let name = blob.file_name()?.to_str()?;
-        crate::sync::lock(&self.manifest_sizes).get(name).copied()
+        crate::sync::lock(&self.shared.manifest_sizes)
+            .get(name)
+            .copied()
     }
     /// A head of a paged file answered from the manifest: no request, no download.
     pub(super) fn head_result(location: &Path, blob: &std::path::Path, size: u64) -> GetResult {
@@ -156,7 +158,7 @@ impl MirrorStore {
     }
     /// Whether the page files of an object of `size` bytes fit the budget.
     pub(super) fn pages_fit(&self, size: u64) -> bool {
-        size.saturating_add(Self::map_len(size)) <= self.max_bytes
+        size.saturating_add(Self::map_len(size)) <= self.shared.max_bytes
     }
     fn map_len(size: u64) -> u64 {
         HEADER + size.div_ceil(PAGE) * ENTRY
@@ -249,7 +251,7 @@ impl MirrorStore {
         // Which pages were verified, taken before the pages are read: a page
         // another read stores and verifies meanwhile may be read here before
         // its bytes landed, and is then checked against its entry.
-        let mut present = crate::sync::lock(&self.verified_pages)
+        let mut present = crate::sync::lock(&self.shared.verified_pages)
             .get(blob)
             .filter(|v| v.generation == pages.generation)
             .map_or_else(
@@ -289,7 +291,7 @@ impl MirrorStore {
         if pages.is_empty() {
             return;
         }
-        let mut verified = crate::sync::lock(&self.verified_pages);
+        let mut verified = crate::sync::lock(&self.shared.verified_pages);
         let entry = verified.entry(blob.to_owned()).or_default();
         if entry.generation != generation {
             *entry = VerifiedPages {
@@ -507,7 +509,7 @@ impl MirrorStore {
         let Some(header) = Self::header(size, generation, tag) else {
             return Ok(None);
         };
-        let _lock = self.lock.lock().await;
+        let _lock = self.shared.lock.lock().await;
         let _host = self.host_lock().await.map_err(|_| Self::failure())?;
         // The complete file, published or being downloaded, supersedes pages.
         // A partial left by a failed download is removed rather than obeyed.
@@ -554,7 +556,7 @@ impl MirrorStore {
     }
     /// Removes a stem's page files, under the global locks.
     async fn drop_pages(&self, blob: &std::path::Path) {
-        let _lock = self.lock.lock().await;
+        let _lock = self.shared.lock.lock().await;
         if let Ok(_host) = self.host_lock().await {
             let _ = self.remove_pages(blob);
         }
@@ -566,12 +568,12 @@ impl MirrorStore {
             let path = blob.with_extension(extension);
             Self::remove_partial(&path)?;
             if let Some(name) = path.file_name() {
-                crate::sync::lock(&self.usage)
+                crate::sync::lock(&self.shared.usage)
                     .sizes
                     .remove(name.to_string_lossy().as_ref());
             }
         }
-        crate::sync::lock(&self.verified_pages).remove(blob);
+        crate::sync::lock(&self.shared.verified_pages).remove(blob);
         Ok(())
     }
 }

@@ -398,7 +398,7 @@ async fn a_download_writes_off_the_runtime() {
     let files = numbered_files(&source, 1, 100).await;
     let mirror = bound_mirror(&directory, 1000);
     let (release, held) = std::sync::mpsc::channel();
-    *crate::sync::lock(&mirror.write_hold.release) = Some(held);
+    *crate::sync::lock(&mirror.shared.write_hold.release) = Some(held);
     // Another thread releases the write after a while, so that a write held
     // on the runtime's own thread ends too, and tells whether it had to.
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -413,7 +413,7 @@ async fn a_download_writes_off_the_runtime() {
         let (mirror, source, files) = (mirror.clone(), source.clone(), files.clone());
         async move { mirror.prewarm(source, &files).await }
     });
-    while !mirror.write_hold.entered.load(Ordering::SeqCst) {
+    while !mirror.shared.write_hold.entered.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     // This task runs while the write is held.
@@ -449,13 +449,17 @@ async fn a_caller_that_gives_up_during_publication_leaves_it_whole() {
     let mirror = bound_mirror(&directory, 1000);
     let _lease = mirror.pin(&files).await.unwrap();
     let (release, held) = std::sync::mpsc::channel();
-    *crate::sync::lock(&mirror.write_hold.release) = Some(held);
-    mirror.write_hold.publication.store(true, Ordering::SeqCst);
+    *crate::sync::lock(&mirror.shared.write_hold.release) = Some(held);
+    mirror
+        .shared
+        .write_hold
+        .publication
+        .store(true, Ordering::SeqCst);
     let first = tokio::spawn({
         let (mirror, source, files) = (mirror.clone(), source.clone(), files.clone());
         async move { mirror.prewarm(source, &files).await }
     });
-    while !mirror.write_hold.entered.load(Ordering::SeqCst) {
+    while !mirror.shared.write_hold.entered.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     first.abort();
@@ -518,7 +522,7 @@ async fn verified_descriptor_never_serves_a_swapped_or_rewritten_blob() {
         "{}.blob",
         &digest(format!("namespace:{path}").as_bytes())[7..]
     ));
-    let gate = mirror.verified_read.clone();
+    let gate = mirror.shared.verified_read.clone();
     gate.enabled.store(true, Ordering::SeqCst);
     let reading = tokio::spawn({
         let store = store.clone();
@@ -776,13 +780,13 @@ async fn numbered_files(
 /// data file in pages, however small.
 fn bound_mirror(directory: &std::path::Path, max_bytes: u64) -> Arc<MirrorStore> {
     let mut mirror = MirrorStore::new(directory.to_owned(), max_bytes).unwrap();
-    mirror.whole_bytes = 0;
+    Arc::get_mut(&mut mirror.shared).unwrap().whole_bytes = 0;
     mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
     Arc::new(mirror)
 }
 
 fn probes(mirror: &MirrorStore) -> (u64, u64, u64) {
-    let probes = &mirror.room_probes;
+    let probes = &mirror.shared.room_probes;
     (
         probes.listings.load(Ordering::SeqCst),
         probes.stats.load(Ordering::SeqCst),
@@ -896,7 +900,7 @@ async fn the_count_follows_files_another_process_adds_without_a_listing() {
     assert_eq!(mirror.used_bytes().unwrap(), 200);
     assert_eq!(probes(&mirror).0, listings, "no listing");
     // After a lost report, the directory is listed again.
-    crate::sync::lock(&mirror.usage).count_failed();
+    crate::sync::lock(&mirror.shared.usage).count_failed();
     write(&foreign, 300);
     assert_eq!(mirror.used_bytes().unwrap(), 500);
     assert_eq!(probes(&mirror).0, listings + 1);
@@ -1464,7 +1468,7 @@ async fn small_file_is_downloaded_whole(relative: &str) {
     let directory = temporary_directory("small-whole");
     let mirror = Arc::new({
         let mirror = MirrorStore::new(directory.clone(), 1 << 20).unwrap();
-        assert!(mirror.whole_bytes >= PAGED_SIZE as u64);
+        assert!(mirror.shared.whole_bytes >= PAGED_SIZE as u64);
         mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
         mirror
     });
@@ -1652,7 +1656,7 @@ async fn a_damaged_or_unrecorded_page_is_fetched_again() {
     }
     // A restarted process verifies each page before serving it.
     let mut restarted = MirrorStore::new(f.directory.clone(), 1 << 20).unwrap();
-    restarted.whole_bytes = 0;
+    Arc::get_mut(&mut restarted.shared).unwrap().whole_bytes = 0;
     restarted.bind_dataset("s3://bucket/dataset.lance").unwrap();
     let restarted = Arc::new(restarted);
     let _lease = restarted.pin(&f.files).await.unwrap();
@@ -1797,7 +1801,7 @@ async fn a_damaged_complete_file_is_downloaded_again() {
     // A new process verifies the complete file before trusting it.
     let restarted = Arc::new({
         let mut restarted = MirrorStore::new(f.directory.clone(), 1 << 20).unwrap();
-        restarted.whole_bytes = 0;
+        Arc::get_mut(&mut restarted.shared).unwrap().whole_bytes = 0;
         restarted.bind_dataset("s3://bucket/dataset.lance").unwrap();
         restarted
     });
@@ -2023,12 +2027,12 @@ async fn a_complete_copy_of_another_length_than_the_manifest_is_removed_not_serv
     f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
     assert!(f.exists("blob") && f.exists("checksum"));
     let name = f.blob.file_name().unwrap().to_string_lossy().into_owned();
-    crate::sync::lock(&f.mirror.manifest_sizes).insert(name.clone(), PAGED_SIZE as u64 + 1);
+    crate::sync::lock(&f.mirror.shared.manifest_sizes).insert(name.clone(), PAGED_SIZE as u64 + 1);
     // The object has another length than the manifest now says.
     assert!(f.read(0..10).await.is_err());
     assert!(!f.exists("blob") && !f.exists("checksum"));
     // With the manifest right again, the read is served from the object.
-    crate::sync::lock(&f.mirror.manifest_sizes).insert(name, PAGED_SIZE as u64);
+    crate::sync::lock(&f.mirror.shared.manifest_sizes).insert(name, PAGED_SIZE as u64);
     assert_eq!(f.read(0..10).await.unwrap(), PagedFixture::bytes(0)[..10]);
 }
 
@@ -2046,9 +2050,9 @@ async fn a_copy_repaired_while_a_reader_waits_to_discard_it_is_kept() {
     f.source.put(&f.path, longer.clone().into()).await.unwrap();
     f.files[0].size_bytes = longer.len() as u64;
     let name = f.blob.file_name().unwrap().to_string_lossy().into_owned();
-    crate::sync::lock(&f.mirror.manifest_sizes).insert(name, longer.len() as u64);
+    crate::sync::lock(&f.mirror.shared.manifest_sizes).insert(name, longer.len() as u64);
     // One reader opens the stale copy and waits before it takes the locks.
-    let gate = f.mirror.verified_read.clone();
+    let gate = f.mirror.shared.verified_read.clone();
     gate.enabled.store(true, Ordering::SeqCst);
     let reading = tokio::spawn({
         let store = f.store.clone();
@@ -2122,9 +2126,9 @@ async fn a_repaired_copy_never_takes_the_inode_a_waiting_reader_checked() {
     f.source.put(&f.path, longer.clone().into()).await.unwrap();
     f.files[0].size_bytes = longer.len() as u64;
     let name = f.blob.file_name().unwrap().to_string_lossy().into_owned();
-    crate::sync::lock(&f.mirror.manifest_sizes).insert(name, longer.len() as u64);
+    crate::sync::lock(&f.mirror.shared.manifest_sizes).insert(name, longer.len() as u64);
     // The reader finds the copy stale and waits for the process lock.
-    let held = f.mirror.lock.clone().lock_owned().await;
+    let held = f.mirror.shared.lock.clone().lock_owned().await;
     let reading = tokio::spawn({
         let store = f.store.clone();
         let path = f.path.clone();
@@ -2194,7 +2198,7 @@ async fn a_replacement_stale_for_the_waiting_reader_keeps_its_range_read_paged()
     files[0].size_bytes = first.len() as u64;
     let _older = f.mirror.pin(&files).await.unwrap();
     // One reader opens the stale copy and waits before it takes the locks.
-    let gate = f.mirror.verified_read.clone();
+    let gate = f.mirror.shared.verified_read.clone();
     gate.enabled.store(true, Ordering::SeqCst);
     let reading = tokio::spawn({
         let store = f.store.clone();
@@ -2296,7 +2300,7 @@ async fn a_damaged_complete_file_on_a_tight_mirror_is_replaced() {
         .unwrap();
     let restarted = Arc::new({
         let mut restarted = MirrorStore::new(f.directory.clone(), 150_000).unwrap();
-        restarted.whole_bytes = 0;
+        Arc::get_mut(&mut restarted.shared).unwrap().whole_bytes = 0;
         restarted.bind_dataset("s3://bucket/dataset.lance").unwrap();
         restarted
     });
@@ -2899,7 +2903,10 @@ async fn a_checksum_read_error_keeps_the_file() {
     let digest = std::fs::read(blob.with_extension("checksum")).unwrap();
     // A new process: nothing is verified yet.
     let restarted = bound_mirror(&directory, 1 << 20);
-    restarted.checksum_read_fails.store(true, Ordering::SeqCst);
+    restarted
+        .shared
+        .checksum_read_fails
+        .store(true, Ordering::SeqCst);
     let _lease = restarted.pin(&files).await.unwrap();
     let store = restarted.wrap("s3$bucket", source);
     assert!(store.get(&path).await.is_err());
@@ -2909,7 +2916,10 @@ async fn a_checksum_read_error_keeps_the_file() {
         std::fs::read(blob.with_extension("checksum")).unwrap(),
         digest
     );
-    restarted.checksum_read_fails.store(false, Ordering::SeqCst);
+    restarted
+        .shared
+        .checksum_read_fails
+        .store(false, Ordering::SeqCst);
     assert_eq!(
         store.get(&path).await.unwrap().bytes().await.unwrap(),
         bytes
@@ -2948,13 +2958,16 @@ async fn verifiable(name: &str) -> (PathBuf, Arc<MirrorStore>, PathBuf, Vec<u8>)
 #[tokio::test]
 async fn an_interrupted_read_does_not_fail_the_verification() {
     let (directory, mirror, blob, _) = verifiable("interrupted-read").await;
-    mirror.data_read_interrupted.store(true, Ordering::SeqCst);
+    mirror
+        .shared
+        .data_read_interrupted
+        .store(true, Ordering::SeqCst);
     assert!(mirror.verified_file(&blob).await.unwrap());
     assert!(
-        !mirror.data_read_interrupted.load(Ordering::SeqCst),
+        !mirror.shared.data_read_interrupted.load(Ordering::SeqCst),
         "it was interrupted"
     );
-    assert_eq!(mirror.digests.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.shared.digests.load(Ordering::SeqCst), 1);
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -2963,14 +2976,20 @@ async fn an_interrupted_read_does_not_fail_the_verification() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn callers_after_a_failed_verification_share_one_retry() {
     let (directory, mirror, blob, _) = verifiable("retry-after-error").await;
-    mirror.checksum_read_fails.store(true, Ordering::SeqCst);
+    mirror
+        .shared
+        .checksum_read_fails
+        .store(true, Ordering::SeqCst);
     assert!(mirror.verified_file(&blob).await.is_err());
-    mirror.checksum_read_fails.store(false, Ordering::SeqCst);
-    let before = mirror.digests.load(Ordering::SeqCst);
+    mirror
+        .shared
+        .checksum_read_fails
+        .store(false, Ordering::SeqCst);
+    let before = mirror.shared.digests.load(Ordering::SeqCst);
     let (first, second) = tokio::join!(mirror.verified_file(&blob), mirror.verified_file(&blob));
     assert!(first.unwrap() && second.unwrap());
     assert_eq!(
-        mirror.digests.load(Ordering::SeqCst) - before,
+        mirror.shared.digests.load(Ordering::SeqCst) - before,
         1,
         "one shared digest"
     );
@@ -2990,13 +3009,16 @@ async fn a_corrupt_file_fails_every_verification() {
     std::fs::write(&blob, &bytes).unwrap();
     std::fs::set_permissions(&blob, mode).unwrap();
     // The first verification computes the digest, through an interrupted read.
-    mirror.data_read_interrupted.store(true, Ordering::SeqCst);
+    mirror
+        .shared
+        .data_read_interrupted
+        .store(true, Ordering::SeqCst);
     assert!(!mirror.verified_file(&blob).await.unwrap());
     assert!(
-        !mirror.data_read_interrupted.load(Ordering::SeqCst),
+        !mirror.shared.data_read_interrupted.load(Ordering::SeqCst),
         "the read was interrupted"
     );
-    assert_eq!(mirror.digests.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.shared.digests.load(Ordering::SeqCst), 1);
     // The verdict is kept: the later ones answer it again.
     for _ in 0..3 {
         assert!(!mirror.verified_file(&blob).await.unwrap());
