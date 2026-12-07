@@ -401,14 +401,14 @@ pub(super) async fn execute(
             // A request that creates the namespace or adds attributes embeds its
             // texts before it publishes that: one whose texts cannot be embedded
             // (its spend refused, the provider failing) publishes nothing. Its
-            // rows then find their vectors in the cache.
-            let texts = crate::prepare::texts_to_embed(
+            // rows then take these vectors: no call follows the publication.
+            let calls = crate::prepare::texts_to_embed(
                 &request.config,
                 &api_source(),
                 &request.changes,
                 &request.attributes,
             )?;
-            embedding.embed(&texts).await?;
+            embedding.embed_ahead(&calls).await?;
             publish_settings(&request, existing).await?
         }
     };

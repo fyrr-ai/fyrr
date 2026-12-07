@@ -216,23 +216,29 @@ fn section_texts<'a>(changes: &'a [ContentChange], verdicts: &[Option<&str>]) ->
         .collect()
 }
 
-/// Every text that [`stage`] embeds for `changes` and `attributes`, in no
-/// particular order: for a caller that embeds them before, so that the cache
-/// holds them when the rows are written.
+/// The texts that [`stage`] embeds for `changes` and `attributes`, in the
+/// calls it makes: the sections, then each vector attribute filled from a
+/// source. For a caller that embeds them before, as [`stage`] would.
 pub(crate) fn texts_to_embed<'a>(
     config: &Config,
     source: &fyrr_core::config::SourceConfig,
     changes: &'a [ContentChange],
     attributes: &'a [(String, ArrayRef)],
-) -> Result<Vec<&'a str>> {
-    let mut texts = section_texts(changes, &verdicts(config, source, changes));
+) -> Result<Vec<Vec<&'a str>>> {
+    let mut calls = vec![section_texts(changes, &verdicts(config, source, changes))];
     for unfilled in unfilled(config, attributes)? {
         let strings = attributes[unfilled.from].1.as_any();
         let strings = strings.downcast_ref::<StringArray>();
         let strings = strings.ok_or(WriterError::PreparedRowsInvalid)?;
-        texts.extend(unfilled.missing.iter().map(|&row| strings.value(row)));
+        calls.push(
+            unfilled
+                .missing
+                .iter()
+                .map(|&row| strings.value(row))
+                .collect(),
+        );
     }
-    Ok(texts)
+    Ok(calls)
 }
 
 /// A vector attribute that names a source attribute and has rows to embed.

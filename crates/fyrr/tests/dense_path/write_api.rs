@@ -4594,9 +4594,10 @@ async fn identity_write_api_shares_one_spend_limit_in_a_process_on_storage() {
     let after = fyrr_reader::storage::optional_head(&loaded.config)
         .await
         .unwrap();
+    // The schema is the policy's; a publication of the committer may come meanwhile.
     assert_eq!(
-        after.as_ref().map(|head| (&head.content, &head.policy)),
-        before.as_ref().map(|head| (&head.content, &head.policy)),
+        after.as_ref().map(|head| &head.policy),
+        before.as_ref().map(|head| &head.policy),
         "the refused write published its attribute"
     );
     let supplied = json!({"upserts": [
@@ -4616,4 +4617,79 @@ async fn identity_write_api_shares_one_spend_limit_in_a_process_on_storage() {
             .0,
         200
     );
+}
+
+/// A write that adds an attribute embeds its texts before it publishes it, and
+/// its rows take those vectors: no provider call follows the publication, also
+/// when the writer's cache (256 MiB) cannot hold them all (review of #977). It
+/// makes main's calls, and a limit one call short publishes nothing.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_embeds_a_schema_change_once_whatever_its_cache_holds_on_storage() {
+    // One vector more than the cache holds at 1024 dimensions.
+    const TEXTS: usize = 21_846;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let base = std::fs::read_to_string(&config).unwrap();
+    let limited = |limit: usize| {
+        let text = base.replace(
+            "spend = { limit_microusd = 1000000, max_call_microusd = 10 }",
+            &format!("spend = {{ limit_microusd = {limit}, max_call_microusd = 10 }}"),
+        );
+        assert_ne!(text, base);
+        std::fs::write(&config, text).unwrap();
+    };
+    let texts: Vec<String> = (0..TEXTS).map(|n| format!("evicted text {n}")).collect();
+    for (n, text) in texts.iter().enumerate() {
+        root.embedding.insert_both(text, vector(n, 1024));
+    }
+    let rows: Vec<Value> = (texts.iter().enumerate())
+        .map(|(n, text)| json!({"id": format!("e{n}"), "text": text, "review_field": 7}))
+        .collect();
+    let write = json!({ "upserts": rows });
+    // Main's calls: the model check, and one per 32 texts.
+    let calls = 1 + TEXTS.div_ceil(32);
+    let inputs = || -> usize {
+        let requests = root.embedding.state.requests.lock().unwrap();
+        requests
+            .iter()
+            .map(|r| r["input"].as_array().unwrap().len())
+            .sum()
+    };
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    // The schema is the policy's; a publication of the committer may come meanwhile.
+    let policy = async || {
+        let head = fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap();
+        head.map(|head| head.policy)
+    };
+
+    limited((calls - 1) * 10);
+    let writer = Writer::start(&config, &root, address).await;
+    let seed = json!({"upserts": [{"id": "seed", "text": "seed", "vector": vector(0, 1024)}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &seed).await.0, 200);
+    let (before, made) = (policy().await, root.embedding.calls());
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &write).await,
+        (503, json!({"error": "embedding_spend_limit_exceeded"}))
+    );
+    assert_eq!(root.embedding.calls() - made, calls - 1, "one call short");
+    assert_eq!(
+        policy().await,
+        before,
+        "the refused write published its attribute"
+    );
+    drop(writer);
+
+    // Without what the refused write left in the cache, with main's limit.
+    let cache = loaded.config.embedding.local_cache.clone().unwrap();
+    std::fs::remove_dir_all(&cache).unwrap();
+    limited(calls * 10);
+    let writer = Writer::start(&config, &root, address).await;
+    let (made, embedded) = (root.embedding.calls(), inputs());
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &write).await.0, 200);
+    assert_eq!(root.embedding.calls() - made, calls, "main's calls");
+    assert_eq!(inputs() - embedded, TEXTS, "every text embedded once");
 }

@@ -33,6 +33,10 @@ pub(crate) struct WriterEmbedding {
     shared: Option<(PathBuf, Arc<tokio::sync::Mutex<()>>)>,
     /// The turn on a shared cache, from its opening until [`Self::release`].
     turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// Vectors embedded ahead ([`Self::embed_ahead`]), by cache key: what
+    /// [`Self::embed`] gives before it looks at the cache, which may have
+    /// dropped them since.
+    ahead: BTreeMap<String, Vec<f32>>,
     pub hits: u64,
     pub misses: u64,
     pub stats: ProviderStats,
@@ -148,6 +152,7 @@ impl WriterEmbedding {
             client: None,
             cap,
             spent: None,
+            ahead: BTreeMap::new(),
             local: None,
             shared: Some((local, Arc::default())),
             turn: None,
@@ -181,6 +186,10 @@ impl WriterEmbedding {
             .collect::<Vec<_>>();
         for (text, key) in texts.iter().zip(&keys) {
             if vectors.contains_key(key) || missing.contains_key(key) {
+                continue;
+            }
+            if let Some(vector) = self.ahead.get(key) {
+                vectors.insert(key.clone(), vector.clone());
                 continue;
             }
             let vector = read_vector(
@@ -221,6 +230,20 @@ impl WriterEmbedding {
                     .ok_or(WriterError::EmbeddingBatchInvalid)
             })
             .collect()
+    }
+
+    /// Embeds the texts of `calls`, one [`Self::embed`] each, and keeps their
+    /// vectors for the next [`Self::embed`] of the same texts: those make no
+    /// provider call, whatever the cache holds by then.
+    pub async fn embed_ahead(&mut self, calls: &[Vec<&str>]) -> Result<()> {
+        for texts in calls {
+            let vectors = self.embed(texts).await?;
+            for (text, vector) in texts.iter().zip(vectors) {
+                let key = cache_key(&self.config, text, Role::Document);
+                self.ahead.insert(key, vector);
+            }
+        }
+        Ok(())
     }
 
     /// Verify the provider even when all documents are unchanged or cached.
