@@ -144,7 +144,7 @@ writer_errors! {
     NamespaceReadOnly => ("namespace_read_only", false),
     NamespaceExists => ("namespace_exists", false),
     HashingKeyMismatch => ("hashing_key_mismatch", false),
-    CopyInputsUnsupported => ("copy_inputs_unsupported", false),
+    CopySourceUnsupported => ("copy_source_unsupported", false),
     CopySameStorage => ("copy_same_storage", false),
     CopyIncomplete => ("copy_incomplete", false),
     CopySourceChanged => ("copy_source_changed", false),

@@ -347,8 +347,12 @@ The copy is a namespace of its own and writable: point a reader or writer at it
 with the storage of `backup.toml`, and it finds the same documents with the same
 access. It holds no history, so `writer restore` reaches nothing older than the
 copied version, and its connector sources read again from their start. A namespace
-whose identity holds snapshots (`permissions = "sync"` sources or a directory)
-cannot be copied (`copy_inputs_unsupported`). The head is written last, so a copy
+whose rights are synchronized (`permissions = "sync"` sources or a directory) is
+copied behind a recovery gate: its snapshots are carried, sealed with the
+`identity.encryption_key` of `backup.toml`, and serve no one until the reads they
+came from are made again; meanwhile only the readers that `backup.toml` names
+literally are served (`copy_source_unsupported` when a source could not be read
+again). The head is written last, so a copy
 that was interrupted is no namespace at all; run the same command again and it
 removes what is left and starts over. A copy that finished fails with
 `namespace_exists` when run again; run one copy to a destination at a time.

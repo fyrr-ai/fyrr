@@ -380,13 +380,48 @@ async fn overlapping_destinations_are_refused_on_real_s3() {
     overlapping_destinations_are_refused(Backend::S3).await;
 }
 
-/// A copy of what cannot be copied whole is refused by a code of its own, and
-/// writes nothing: identity inputs are sealed for the storage they are in, and
-/// a data file of the published version that is not the size it was
-/// published at is not the file that version names.
+/// Reads `path` of the copy's namespace in the local storage of `config`.
+fn stored(config: &Path, path: &str) -> Value {
+    let path = storage_of(config)
+        .join("namespaces/dense-fixture")
+        .join(path);
+    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+}
+
+/// The head and the identity it names.
+fn served(config: &Path) -> (Value, Value) {
+    let head = stored(config, "head.json");
+    let identity = stored(config, head["identity"]["object"].as_str().unwrap());
+    (head, identity)
+}
+
+/// The documents of `root_id` in `source` that the stdio subject of `config`
+/// fetches.
+fn fetch(config: &Path, source: &str, root_id: &str) -> Value {
+    let mut client = super::mcp::Mcp::open(config);
+    let found = client.call("fetch", json!({"source_id": source, "root_id": root_id}));
+    assert_eq!(found["isError"], false, "{found}");
+    found["structuredContent"]["documents"].clone()
+}
+
+/// Replaces in the file `config` each `old` of `edits`, once, by its `new`.
+fn edited(config: &Path, edits: &[(&str, &str)]) {
+    let mut text = std::fs::read_to_string(config).unwrap();
+    for (old, new) in edits {
+        text = text.replace_exactly(old, new, 1);
+    }
+    std::fs::write(config, text).unwrap();
+}
+
+/// A copy of a namespace whose permissions are synchronized carries its
+/// member and grant snapshots, sealed again for the copy, and opens behind a
+/// recovery gate: the reads it requires have not followed it, so no source
+/// principal is served, and an operator's reader scoped to the source, which
+/// hashes to a row reader of it, is left out. A commit and a maintenance run in
+/// a new process keep it closed and keep what it carried.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
-async fn a_copy_is_refused_for_a_source_with_identity_inputs_or_a_changed_file_on_local_storage() {
+async fn a_copy_of_synchronized_rights_opens_closed_on_local_storage() {
     let (worker, commit, root) = incremental_source::fixture_host_at(
         8,
         false,
@@ -394,8 +429,247 @@ async fn a_copy_is_refused_for_a_source_with_identity_inputs_or_a_changed_file_o
         setup_sized(Backend::Local, 8),
     );
     incremental_source::publish_initial(&worker, &commit, &root);
-    let to = elsewhere(&commit, "refused", None);
-    refused(&copy(&commit, &to), "copy_inputs_unsupported");
+    // The source serves `a` to the stdio subject, a member of `group`.
+    assert_eq!(
+        fetch(&commit, "incremental", "a").as_array().unwrap().len(),
+        1
+    );
+
+    let to = elsewhere(&commit, "restored", None);
+    // An operator who names the source's group literally: its hash is the
+    // token of the rows of `a`.
+    edited(
+        &to,
+        &[(
+            "stdio_readers = [\"grp:allow\"]",
+            "stdio_readers = [\"grp:allow\", \"incremental:grp:group\"]",
+        )],
+    );
+    // Debris of an earlier run under the copy's new prefixes is cleared.
+    let loaded = fyrr_core::config::load(&to).unwrap();
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let debris = namespace.join("members").join("stopped.json");
+    store.put(&debris, "{}".into()).await.unwrap();
+    let done = copied(&commit, &to);
+    let recovery = &done["recovery"];
+    for entry in [
+        "incremental:members",
+        "incremental:permissions",
+        "incremental:reconcile",
+    ] {
+        assert!(
+            recovery["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(entry)),
+            "{done}"
+        );
+    }
+    assert_eq!(recovery["carried"], 1, "the members snapshot: {done}");
+    assert!(done["origin_scan_seconds"].as_f64().unwrap() >= 0.0);
+    assert!(store.head(&debris).await.is_err());
+
+    let (head, identity) = served(&to);
+    assert_eq!(head["recovering"], true, "{head}");
+    assert_eq!(identity["inputs"], json!([]), "{identity}");
+    let gate = &identity["recovery"];
+    assert!(
+        gate["drop"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("incremental"))
+    );
+    // The carried objects are in the copy, sealed for it.
+    for input in gate["carried"].as_array().unwrap() {
+        let object = input["object"].as_str().unwrap();
+        assert!(
+            storage_of(&to)
+                .join("namespaces/dense-fixture")
+                .join(object)
+                .exists(),
+            "{object}"
+        );
+    }
+    let closed = |to: &Path| {
+        assert_eq!(fetch(to, "incremental", "a"), json!([]), "closed");
+        // A fixed source is served by its grant.
+        assert_eq!(fetch(to, "allowed", "0.txt").as_array().unwrap().len(), 1);
+    };
+    closed(&to);
+    // A commit and maintenance in new processes keep the gate and what it
+    // carried.
+    success(&to, &["writer", "commit"]);
+    success(&to, &["writer", "maintain"]);
+    let (head, identity) = served(&to);
+    assert_eq!(head["recovering"], true, "{head}");
+    assert_eq!(identity["recovery"]["carried"], gate["carried"]);
+    for input in gate["carried"].as_array().unwrap() {
+        let object = input["object"].as_str().unwrap();
+        assert!(
+            storage_of(&to)
+                .join("namespaces/dense-fixture")
+                .join(object)
+                .exists(),
+            "{object}"
+        );
+    }
+    closed(&to);
+    success(&to, &["reader", "check"]);
+    std::fs::remove_dir_all(storage_of(&to)).ok();
+    std::fs::remove_dir_all(storage_of(&commit)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A source the copy's configuration leaves out is required, and the readers
+/// of its rows admit no one while the gate is closed, though they are the
+/// literal tokens of a source that was fixed: once the copy's configuration
+/// takes away its grant, a reader that holds the token reads none of them. A
+/// copy of that copy still requires the source.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_source_left_out_of_the_copy_is_withheld_on_local_storage() {
+    let (config, root) = setup_on(Backend::Local);
+    success(&config, &["writer", "namespace", "create"]);
+    sync(&config);
+    success(&config, &["writer", "commit"]);
+    let to = elsewhere(&config, "withheld", None);
+    let text = std::fs::read_to_string(&to).unwrap();
+    let denied = text.find("[[sources]]\nid = \"denied\"").unwrap();
+    std::fs::write(
+        &to,
+        text[..denied].replace_exactly(
+            "stdio_readers = [\"grp:allow\"]",
+            "stdio_readers = [\"grp:allow\", \"grp:deny\"]",
+            1,
+        ),
+    )
+    .unwrap();
+    let done = copied(&config, &to);
+    let required = done["recovery"]["required"].as_array().unwrap().clone();
+    for entry in ["denied:permissions", "denied:reconcile"] {
+        assert!(required.contains(&json!(entry)), "{done}");
+    }
+    assert!(
+        !required
+            .iter()
+            .any(|e| e.as_str().unwrap().starts_with("allowed:")),
+        "a fixed source requires nothing: {done}"
+    );
+    // The copy holds the source's policy: the stdio subject reads the
+    // left-out source by its grant, so it holds the token `grp:deny`.
+    assert_eq!(fetch(&to, "denied", "0.txt").as_array().unwrap().len(), 1);
+    // The copy's first commit takes that grant away; the rows' reader
+    // `grp:deny` then admits no one.
+    success(&to, &["writer", "commit"]);
+    assert_eq!(fetch(&to, "denied", "0.txt"), json!([]));
+    assert_eq!(fetch(&to, "allowed", "0.txt").as_array().unwrap().len(), 1);
+
+    // A copy of the copy keeps waiting for the source.
+    let again = elsewhere(&to, "again", None);
+    let done = copied(&to, &again);
+    let required = done["recovery"]["required"].as_array().unwrap();
+    assert!(required.contains(&json!("denied:permissions")), "{done}");
+    let (_, identity) = served(&again);
+    assert!(
+        identity["recovery"]["drop"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("denied"))
+    );
+    success(&again, &["writer", "commit"]);
+    assert_eq!(fetch(&again, "denied", "0.txt"), json!([]));
+    for path in [&to, &again] {
+        std::fs::remove_dir_all(storage_of(path)).ok();
+    }
+    std::fs::remove_dir_all(storage_of(&config)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A copy is refused, with nothing written, when its configuration
+/// synchronizes a source's permissions through a provider that has no
+/// permissions read or no listing, when it makes fixed a source whose
+/// synchronized rights it carries, when it has no key to seal what it
+/// carries, and when an input it would carry has a field this build does not
+/// know. A data file of the published version that is not the size it was
+/// published at is not the file that version names.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_copy_is_refused_when_it_could_not_read_the_rights_again_or_a_file_changed_on_local_storage()
+ {
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        false,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
+    incremental_source::publish_initial(&worker, &commit, &root);
+    let refused_to = |suffix: &str, edits: &[(&str, &str)], code: &str| {
+        let to = elsewhere(&commit, suffix, None);
+        edited(&to, edits);
+        refused(&copy(&commit, &to), code);
+        assert!(
+            !storage_of(&to).exists(),
+            "{suffix}: nothing is written to a refused destination"
+        );
+    };
+    refused_to(
+        "content-only",
+        &[("type='incremental-test'", "type='incremental-content-only'")],
+        "copy_source_unsupported",
+    );
+    refused_to(
+        "fixed",
+        &[(
+            "permissions='sync'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n",
+            "permissions='fixed'\nreaders=['grp:allow']\n",
+        )],
+        "copy_source_unsupported",
+    );
+    let text = std::fs::read_to_string(&commit).unwrap();
+    let source = text.find("\n[[sources]]\nid='incremental'").unwrap();
+    let unkeyed = elsewhere(&commit, "unkeyed", None);
+    std::fs::write(
+        &unkeyed,
+        text[..source]
+            .replace_exactly(
+                &storage_of(&commit).display().to_string(),
+                &storage_of(&unkeyed).display().to_string(),
+                1,
+            )
+            .replace_exactly(
+                "encryption_key = { env = \"FYRR_TEST_ENCRYPTION_KEY\" }\n",
+                "",
+                1,
+            ),
+    )
+    .unwrap();
+    refused(&copy(&commit, &unkeyed), "encryption_key_missing");
+    assert!(!storage_of(&unkeyed).exists());
+    // An input of the source's identity with a field this build does not
+    // know is never carried without it: the copy is refused, as one of a
+    // newer release, and nothing is written.
+    let namespace = storage_of(&commit).join("namespaces/dense-fixture");
+    let head_path = namespace.join("head.json");
+    let head_text = std::fs::read(&head_path).unwrap();
+    let mut head: Value = serde_json::from_slice(&head_text).unwrap();
+    let identity_path = namespace.join(head["identity"]["object"].as_str().unwrap());
+    let identity_text = std::fs::read(&identity_path).unwrap();
+    let mut identity: Value = serde_json::from_slice(&identity_text).unwrap();
+    assert!(
+        !identity["inputs"].as_array().unwrap().is_empty(),
+        "{identity}"
+    );
+    identity["inputs"][0]["condition"] = json!("future");
+    let changed = serde_json::to_vec(&identity).unwrap();
+    std::fs::write(&identity_path, &changed).unwrap();
+    head["identity"]["digest"] = json!(fyrr_core::limits::digest(&changed));
+    std::fs::write(&head_path, serde_json::to_vec(&head).unwrap()).unwrap();
+    let unknown = elsewhere(&commit, "unknown-input", None);
+    refused(&copy(&commit, &unknown), "newer_release_required");
+    assert!(!storage_of(&unknown).exists());
+    std::fs::write(&identity_path, identity_text).unwrap();
+    std::fs::write(&head_path, head_text).unwrap();
+    std::fs::remove_dir_all(storage_of(&commit)).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
 
     let (_, commit, root) = incremental_source::fixture_host_at(

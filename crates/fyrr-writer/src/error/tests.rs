@@ -125,7 +125,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("namespace_read_only", false),
         ("namespace_exists", false),
         ("hashing_key_mismatch", false),
-        ("copy_inputs_unsupported", false),
+        ("copy_source_unsupported", false),
         ("copy_same_storage", false),
         ("copy_incomplete", false),
         ("copy_source_changed", false),
