@@ -1343,6 +1343,205 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
     }
 }
 
+/// The rows a principal holding the tokens `held` may read, by the rule
+/// written apart from the predicate: in a namespace written open, the rows of
+/// the API's source; else a row of a source with fixed grants when the source
+/// grants one of the tokens, and any other row when it names one as a reader.
+fn readable(
+    rows: &[(String, Vec<String>)],
+    held: &BTreeSet<String>,
+    fixed: &BTreeMap<String, Vec<String>>,
+    open: bool,
+) -> BTreeSet<usize> {
+    let any = |readers: &[String]| readers.iter().any(|token| held.contains(token));
+    (0..rows.len())
+        .filter(|row| {
+            let (source, readers) = &rows[*row];
+            if open {
+                return source == fyrr_core::connector::API_SOURCE_ID;
+            }
+            fixed
+                .get(source)
+                .map_or_else(|| any(readers), |granted| any(granted))
+        })
+        .collect()
+}
+
+/// Generated rows, readers, fixed grants and principals: the permission
+/// predicate selects, in a real Lance scan, exactly the rows a token of the
+/// principal reads. The order of its tokens changes nothing, a token more
+/// never hides a row, a principal with no token reads nothing, and a grant
+/// of a token the principal does not hold shows it no row.
+#[tokio::test]
+async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
+    use arrow_array::RecordBatchIterator;
+    use arrow_array::builder::{ListBuilder, StringBuilder};
+    use arrow_schema::{DataType, Field, Schema};
+    use fyrr_core::identity::{IdentityArtifact, Principal};
+    let mut rng = fyrr_core::testgen::Rng::new(4711);
+    let pool: Vec<String> = (0..8u8)
+        .map(|n| format!("tok:{}", hex::encode([n; 32])))
+        .collect();
+    let sources = ["s0", "s1", "s2", fyrr_core::connector::API_SOURCE_ID];
+    let rows: Vec<(String, Vec<String>)> = (0..80)
+        .map(|_| {
+            let readers = pool.iter().filter(|_| rng.chance(0.2)).cloned().collect();
+            ((*rng.pick(&sources)).to_owned(), readers)
+        })
+        .collect();
+    let item = Field::new("item", DataType::Utf8, true);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("source_id", DataType::Utf8, false),
+        Field::new("root_id", DataType::Utf8, false),
+        Field::new("readers", DataType::List(Arc::new(item)), false),
+    ]));
+    let mut readers = ListBuilder::new(StringBuilder::new());
+    for (_, tokens) in &rows {
+        for token in tokens {
+            readers.values().append_value(token);
+        }
+        readers.append(true);
+    }
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|(source, _)| source.as_str())
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                (0..rows.len())
+                    .map(|row| format!("{row}"))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(readers.finish()),
+        ],
+    )
+    .unwrap();
+    let uri = format!("memory://principal-rows-{}", std::process::id());
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let config = fyrr_core::config::parse(
+        "[namespace]\nname='acme'\n[storage]\nuri='s3://acme'\n[embedding]\n\
+            endpoint='https://cache.invalid'\n",
+    )
+    .unwrap()
+    .config;
+    let fixture: PolicyArtifact = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    let artifact: IdentityArtifact = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/identity-artifact/artifact.json"
+    ))
+    .unwrap();
+    // The rows the principal holding `held`, as indexes of the identity's
+    // tokens, selects; `None` when its predicate is refused.
+    let selected = async |tokens: &[String], held: &[u32], policy: &PolicyArtifact| {
+        let identity = IndexedIdentity::from(IdentityArtifact {
+            tokens: tokens.to_vec(),
+            principals: vec![Principal {
+                key: "key:reader".into(),
+                tokens: held.to_vec(),
+                groups: Vec::new(),
+            }],
+            ..artifact.clone()
+        });
+        let predicate =
+            PreparedReader::predicate(&config, &identity, policy, Some("key:reader")).ok()?;
+        let mut scan = dataset.scan();
+        scan.project(&["root_id"]).unwrap();
+        scan.filter(&predicate).unwrap();
+        let batch = scan
+            .try_into_batch()
+            .await
+            .unwrap_or_else(|error| panic!("{predicate}: {error}"));
+        Some(
+            crate::search::strings(&batch, "root_id")
+                .unwrap()
+                .iter()
+                .map(|row| row.unwrap().parse::<usize>().unwrap())
+                .collect::<BTreeSet<_>>(),
+        )
+    };
+    let mut read_some = 0;
+    for case in 0..150 {
+        let mut policy = fixture.clone();
+        let open = rng.chance(0.15);
+        policy.settings.namespace.write_api.as_mut().unwrap().open = open;
+        policy.fixed_grants.clear();
+        for source in &sources[..3] {
+            if rng.chance(0.4) {
+                let granted = pool.iter().filter(|_| rng.chance(0.3)).cloned().collect();
+                policy.fixed_grants.insert((*source).to_owned(), granted);
+            }
+        }
+        // The identity's tokens in any order, and the principal's among them.
+        let mut tokens = pool.clone();
+        rng.shuffle(&mut tokens);
+        let mut held: Vec<u32> = (0..8).filter(|_| rng.chance(0.3)).collect();
+        if held.is_empty() {
+            held.push(u32::try_from(rng.index(8)).unwrap());
+        }
+        let names: BTreeSet<String> = held.iter().map(|at| tokens[*at as usize].clone()).collect();
+        let context = format!(
+            "case {case}: open {open}, fixed {:?}, held {names:?}",
+            policy.fixed_grants
+        );
+        let rows_read = selected(&tokens, &held, &policy)
+            .await
+            .unwrap_or_else(|| panic!("{context}: refused"));
+        let mut shuffled = held.clone();
+        rng.shuffle(&mut shuffled);
+        assert_eq!(
+            selected(&tokens, &shuffled, &policy).await,
+            Some(rows_read.clone()),
+            "{context}: tokens in the order {shuffled:?}"
+        );
+        if let Some(more) = (0..8).find(|at| !held.contains(at)) {
+            let wider = selected(&tokens, &[held.as_slice(), &[more]].concat(), &policy)
+                .await
+                .unwrap();
+            assert!(
+                wider.is_superset(&rows_read),
+                "{context}: with {} it reads {wider:?}, without {rows_read:?}",
+                tokens[more as usize]
+            );
+            // A source that grants only that token shows the principal no row.
+            let mut granted = policy.clone();
+            for granted in granted.fixed_grants.values_mut() {
+                granted.push(tokens[more as usize].clone());
+            }
+            assert_eq!(
+                selected(&tokens, &held, &granted).await,
+                Some(rows_read.clone()),
+                "{context}: granted {}",
+                tokens[more as usize]
+            );
+        }
+        if !open {
+            assert_eq!(
+                selected(&tokens, &[], &policy).await,
+                None,
+                "{context}: no token"
+            );
+        }
+        assert_eq!(
+            rows_read,
+            readable(&rows, &names, &policy.fixed_grants, open),
+            "{context}"
+        );
+        read_some += usize::from(!rows_read.is_empty() && rows_read.len() < rows.len());
+    }
+    assert!(read_some > 100, "{read_some} cases read some rows");
+}
+
 /// A `contains` of an array attribute matches once per element: two rows of
 /// 300 matching elements give 600 matches. The scan claims for the matches it
 /// may hold, not for the two rows, and still selects both rows.

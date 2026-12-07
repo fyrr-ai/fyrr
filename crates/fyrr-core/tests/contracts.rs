@@ -675,6 +675,21 @@ fn arrow_document_changes_schema_is_checked_before_rows() {
     }
     let unnamed = Schema::new(schema.fields().clone());
     assert!(check_document_changes_schema(&unnamed).is_err());
+
+    // A field given twice, also a nullable one, is refused: which of its
+    // columns a reader takes is not the contract's to say.
+    for name in ["root_id", "title"] {
+        let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+        fields.push(schema.field_with_name(name).cloned().map(Arc::new).unwrap());
+        let twice = Schema::new(fields).with_metadata(schema.metadata().clone());
+        let error = check_document_changes_schema(&twice).expect_err(name);
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("field {name} appears twice")),
+            "{error}"
+        );
+    }
 }
 
 /// At any nesting: a newer minor may add nullable fields inside the
@@ -724,6 +739,14 @@ fn arrow_nested_additions_follow_the_minor_rule() {
     let required = with_section_field(Field::new("page_number", DataType::UInt32, false));
     let error = check_document_changes_schema(&required).expect_err("non-nullable nested addition");
     assert!(error.to_string().contains("sections[][6]"), "{error}");
+    let twice = with_section_field(Field::new("text", DataType::Utf8, false));
+    let error = check_document_changes_schema(&twice).expect_err("a section field twice");
+    assert!(
+        error
+            .to_string()
+            .contains("field sections[].text appears twice"),
+        "{error}"
+    );
 
     let mut fields: Vec<Field> = schema
         .fields()

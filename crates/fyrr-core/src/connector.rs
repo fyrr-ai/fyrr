@@ -672,7 +672,8 @@ fn build_document_changes_arrow_schema() -> Schema {
 /// schema, recursively through structs and lists, with the same type and no
 /// weaker nullability. A newer minor version may add fields at any nesting
 /// level; added fields must be nullable and are ignored. Field order
-/// and list item names do not matter.
+/// and list item names do not matter; a name given twice at one level is
+/// refused.
 ///
 /// What a producer (part B's pyarrow SDK) must emit: the field names and types
 /// of [`document_changes_arrow_schema`] (`pa.string()`, not `large_string`;
@@ -722,7 +723,13 @@ fn check_fields(expected: &Fields, found: &Fields, prefix: &str) -> Result<(), S
         };
         check_field(wanted, present, &path(wanted.name()))?;
     }
+    // A name given twice is ambiguous: each reader of the batch could take
+    // another of its columns.
+    let mut names = BTreeSet::new();
     for (ordinal, present) in found.iter().enumerate() {
+        if !names.insert(present.name()) {
+            return Err(format!("field {} appears twice", path(present.name())));
+        }
         if expected.find(present.name()).is_none() && !present.is_nullable() {
             return Err(format!(
                 "added field at {prefix}[{ordinal}] must be nullable (a non-nullable addition is a major change)"
