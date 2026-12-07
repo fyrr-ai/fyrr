@@ -468,6 +468,8 @@ impl MirrorStore {
             // Both files are recoverable. Restart verifies their size and checksum.
             #[cfg(test)]
             tests::pause("proof");
+            #[cfg(test)]
+            mirror.write_hold.wait(true);
             std::fs::rename(&temporary, &blob)?;
             // Pages a concurrent read kept meanwhile are superseded too.
             mirror.remove_pages(&blob)?;
@@ -503,7 +505,7 @@ impl MirrorStore {
         let hold = self.write_hold.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<_> {
             #[cfg(test)]
-            hold.wait();
+            hold.wait(false);
             for chunk in &chunks {
                 output.write_all(chunk)?;
                 hasher.update(chunk);

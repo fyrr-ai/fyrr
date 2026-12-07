@@ -427,6 +427,70 @@ async fn a_download_writes_off_the_runtime() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A caller that gives up while its download is published does not end the
+/// publication early: the locks stay held until the blob is renamed, so a
+/// sweep meanwhile neither removes the partial nor the checksum, and a second
+/// fill of the same file waits and then reads the published blob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_gives_up_during_publication_leaves_it_whole() {
+    let extensions = |directory: &std::path::Path| {
+        let mut found: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter_map(|path| Some(path.extension()?.to_string_lossy().into_owned()))
+            .filter(|extension| extension != "lease")
+            .collect();
+        found.sort();
+        found
+    };
+    let directory = temporary_directory("publication-cancelled");
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 1, 100).await;
+    let mirror = bound_mirror(&directory, 1000);
+    let _lease = mirror.pin(&files).await.unwrap();
+    let (release, held) = std::sync::mpsc::channel();
+    *crate::sync::lock(&mirror.write_hold.release) = Some(held);
+    mirror.write_hold.publication.store(true, Ordering::SeqCst);
+    let first = tokio::spawn({
+        let (mirror, source, files) = (mirror.clone(), source.clone(), files.clone());
+        async move { mirror.prewarm(source, &files).await }
+    });
+    while !mirror.write_hold.entered.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    // The checksum is written, the blob not yet renamed, the caller gone.
+    let publishing = ["checksum", "download", "lock", "partial"];
+    assert_eq!(extensions(&directory), publishing);
+    let sweep = tokio::spawn({
+        let mirror = mirror.clone();
+        async move { mirror.evict_unpinned().await }
+    });
+    let second = tokio::spawn({
+        let (mirror, source, files) = (mirror.clone(), source.clone(), files.clone());
+        async move { mirror.prewarm(source, &files).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!sweep.is_finished(), "a sweep ran during the publication");
+    assert!(
+        !second.is_finished(),
+        "a second fill ran during the publication"
+    );
+    assert_eq!(extensions(&directory), publishing);
+    release.send(()).unwrap();
+    sweep.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(extensions(&directory), ["blob", "checksum", "lock"]);
+    assert_eq!(
+        mirror.totals().requests,
+        1,
+        "the published blob is read again"
+    );
+    assert_eq!(blob_bytes(&directory), 100);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn verified_descriptor_never_serves_a_swapped_or_rewritten_blob() {
     let root = std::env::temp_dir().join(format!(

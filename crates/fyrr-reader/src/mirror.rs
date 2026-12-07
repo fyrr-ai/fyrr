@@ -71,17 +71,22 @@ pub struct MirrorStore {
     requests: Arc<tokio::sync::watch::Sender<usize>>,
 }
 
-/// Holds the next write of a download, on the thread that writes, until the
-/// test releases it.
+/// Holds the next write of a download, or with `publication` its next
+/// publication once the checksum is written, on the thread that does it,
+/// until the test releases it.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct WriteHold {
     entered: AtomicBool,
+    publication: AtomicBool,
     release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 #[cfg(test)]
 impl WriteHold {
-    fn wait(&self) {
+    fn wait(&self, publication: bool) {
+        if self.publication.load(Ordering::SeqCst) != publication {
+            return;
+        }
         let release = crate::sync::lock(&self.release).take();
         if let Some(release) = release {
             self.entered.store(true, Ordering::SeqCst);
