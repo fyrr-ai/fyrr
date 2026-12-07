@@ -74,3 +74,13 @@ def test_every_test_file_is_declared_in_the_integration_root(tmp_path, undeclare
     (tests / undeclared).touch()
     with pytest.raises(ValueError, match="fyrr/tests/probe"):
         ci_cases.check_test_modules(tmp_path)
+
+
+def test_a_case_module_takes_shared_helpers_from_the_harness_only(tmp_path):
+    for name in ("reads.rs", "writes.rs", "writes/retries.rs", "harness/hosts.rs"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text("use super::hosts::command;\nuse super::super::writes::put;\n")
+    ci_cases.check_shared_helpers(tmp_path)
+    (tmp_path / "reads.rs").write_text("use super::writes::put;\n")
+    with pytest.raises(ValueError, match=r"reads\.rs: writes"):
+        ci_cases.check_shared_helpers(tmp_path)

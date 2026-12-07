@@ -1,111 +1,28 @@
 //! Canonical identity snapshots through real writer commands, MCP and RustFS.
-use super::coordination::{host_command, publication, worker_sync};
-use super::incremental::{fixture, initial, input, publish, publish_initial};
-use super::tools::Mcp;
+use super::directory::{artifact, publish_held, published, pull, pulled, snapshot, user};
+use super::hosts::{host_command, worker_sync};
+use super::incremental_source::{fixture, initial, input, publish, publish_initial};
+use super::mcp::Mcp;
 use super::*;
-use fyrr_core::directory::{
-    AccountLink, DirectoryGroup, DirectorySnapshot, DirectoryStatePointer, DirectoryUser,
-};
-use fyrr_core::identity::{IdentityArtifact, IdentityInputKind};
+use fyrr_core::directory::{AccountLink, DirectoryGroup, DirectorySnapshot, DirectoryStatePointer};
+use fyrr_core::identity::IdentityInputKind;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-
-pub(super) fn user(config: &fyrr_core::config::Config, email: &str) -> DirectoryUser {
-    DirectoryUser {
-        key: principal_hash(config, "key", email),
-        token: principal_hash(config, "tok", &format!("usr:{email}")),
-        active: true,
-        aliases: Vec::new(),
-        subjects: Vec::new(),
-    }
-}
-pub(super) fn snapshot(config: &fyrr_core::config::Config, provider: &str) -> DirectorySnapshot {
-    DirectorySnapshot {
-        schema_version: <DirectorySnapshot as fyrr_core::Contract>::VERSION,
-        namespace: config.namespace.name.clone(),
-        provider: provider.into(),
-        built_at: fyrr_core::clock::now(),
-        hashing: fyrr_core::identity::HashingScheme {
-            algorithm: "hmac-sha256".into(),
-            key_id: "namespace-v1".into(),
-        },
-        users: Vec::new(),
-        groups: Vec::new(),
-        links: Vec::new(),
-        state: None,
-    }
-}
-pub(super) async fn link_account(config: &Path, source: &str, account: &str) {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let mut directory = snapshot(&loaded.config, &format!("{source}-test-directory"));
-    directory.hashing = artifact(config).await.1.hashing;
-    let principal = user(&loaded.config, "fixture-subject");
-    directory.links.push(AccountLink {
-        source: source.into(),
-        user: principal_hash(&loaded.config, "key", account),
-        principal: principal.key.clone(),
-    });
-    directory.users.push(principal);
-    publish_held(config, &directory).await.unwrap();
-}
-
-/// Publishes a directory fixture as the pull and SCIM do, with no file.
-pub(super) async fn publish_held(
-    config: &Path,
-    snapshot: &DirectorySnapshot,
-) -> Result<Value, fyrr_writer::WriterError> {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let config = &loaded.config;
-    fyrr_writer::lease::LeaseGuard::with(config, |lease| async move {
-        fyrr_writer::directory::publish_held(config, snapshot, &lease).await
-    })
-    .await
-}
-
-/// `config` with the `snapshot` provider over a file that holds `snapshot`.
-pub(super) fn snapshot_config(config: &Path, snapshot: &DirectorySnapshot) -> PathBuf {
-    let file = config.with_file_name("directory-snapshot.json");
-    std::fs::write(&file, write_contract(snapshot)).unwrap();
-    let path = config.with_file_name("directory-snapshot.toml");
-    let text = std::fs::read_to_string(config).unwrap();
-    std::fs::write(
-        &path,
-        format!(
-            "{text}\n[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n",
-            file.display()
-        ),
-    )
-    .unwrap();
-    path
-}
-
-pub(super) fn pull(config: &Path, snapshot: &DirectorySnapshot) -> std::process::Output {
-    host_command(&snapshot_config(config, snapshot))
-        .args(["writer", "sync", "--directory"])
-        .output()
-        .unwrap()
-}
-pub(super) fn pulled(config: &Path, snapshot: &DirectorySnapshot) -> Value {
-    let result = pull(config, snapshot);
-    assert!(result.status.success(), "{}", report(&result));
-    serde_json::from_slice(&result.stdout).unwrap()
-}
 
 fn measured_publication(config: &Path, root: &Path, snapshot: &DirectorySnapshot) -> Value {
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
     let stop = Arc::new(AtomicBool::new(false));
-    let hook: super::corrections::BoundaryHook = Arc::new(move |_, _, after| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |_, _, after| {
         if !after {
             count.fetch_add(1, Ordering::Relaxed);
         }
         false
     });
-    let (proxy, thread) =
-        super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    let (proxy, thread) = super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let proxied = root.join("directory-measurement.toml");
     std::fs::write(
         &proxied,
@@ -121,43 +38,6 @@ fn measured_publication(config: &Path, root: &Path, snapshot: &DirectorySnapshot
     let mut receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
     receipt["s3_requests"] = json!(requests.load(Ordering::Relaxed));
     receipt
-}
-pub(super) async fn artifact(config: &Path) -> (ServingHead, IdentityArtifact) {
-    let (head, _) = publication(config).await;
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let identity = fyrr_reader::storage::read_contract(
-        store.as_ref(),
-        &object_store::path::Path::from(format!("{root}/{}", head.identity.object)),
-    )
-    .await
-    .unwrap();
-    (head, identity)
-}
-
-/// The published directory snapshot.
-pub(super) async fn published(config: &Path) -> DirectorySnapshot {
-    let (_, identity) = artifact(config).await;
-    let input = identity
-        .inputs
-        .iter()
-        .flatten()
-        .find(|i| i.kind == IdentityInputKind::Directory)
-        .unwrap();
-    stored(config, &input.object).await
-}
-
-pub(super) async fn stored(config: &Path, object: &str) -> DirectorySnapshot {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    fyrr_writer::secrets::read(
-        &loaded.config,
-        store.as_ref(),
-        &object_store::path::Path::from(format!("{root}/{object}")),
-        fyrr_writer::secrets::DIRECTORY_READ_MAX,
-    )
-    .await
-    .unwrap()
 }
 
 #[tokio::test]
@@ -596,7 +476,7 @@ async fn identity_directory_keeps_lease_alive_during_slow_storage_on_storage() {
     let renewals = Arc::new(AtomicUsize::new(0));
     let writes = renewals.clone();
     let stop = Arc::new(AtomicBool::new(false));
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, _, after| {
         if !after
             && request.starts_with("GET ")
             && request.contains("/identity/")
@@ -609,8 +489,7 @@ async fn identity_directory_keeps_lease_alive_during_slow_storage_on_storage() {
         }
         false
     });
-    let (proxy, thread) =
-        super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    let (proxy, thread) = super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let proxied = root.join("slow-directory.toml");
     std::fs::write(
         &proxied,
@@ -726,7 +605,7 @@ fn behind(config: &Path, proxy: &str, name: &str) -> PathBuf {
 /// new value, writes nothing over the value the next holder stored: its write
 /// is refused with `lease_lost`, and the later value stays.
 async fn a_stale_credential_write_keeps_the_later_value(backend: Backend) {
-    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::time::Duration;
     let (config, _root) = setup_sized(backend, 0);
     success(&config, &["writer", "namespace", "create"]);
@@ -797,7 +676,7 @@ async fn a_stale_credential_write_keeps_the_later_value_on_real_s3() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer executables on the S3 fixture; scripts/ci"]
 async fn a_credential_whose_reply_was_lost_is_stored_on_real_s3() {
-    use super::corrections::{proxied, proxy_transform};
+    use super::boundary::{proxied, proxy_transform};
     let (config, _root) = setup_sized(Backend::S3, 0);
     success(&config, &["writer", "namespace", "create"]);
     let lost = Arc::new(AtomicUsize::new(0));
@@ -839,7 +718,7 @@ async fn a_credential_whose_reply_was_lost_is_stored_on_real_s3() {
 /// takes the lease and reads the same version. A's write lands first, then B's
 /// is refused: B, which holds the lease, reads A's value and writes over it.
 async fn the_holder_writes_over_a_stale_write_that_landed_first(backend: Backend) {
-    use super::corrections::{RequestGate, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxy_at_boundary};
     use std::time::Duration;
     let (config, _root) = setup_sized(backend, 0);
     success(&config, &["writer", "namespace", "create"]);
@@ -903,7 +782,7 @@ async fn the_holder_writes_over_a_stale_write_that_landed_first(backend: Backend
 /// write is refused, and although its lease looks live to A, the stored head
 /// names B: A writes nothing more, and B's value stays.
 async fn a_writer_whose_clock_lags_writes_nothing_over_the_holder(backend: Backend) {
-    use super::corrections::{RequestGate, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxy_at_boundary};
     use std::os::unix::fs::PermissionsExt;
     let (config, root) = setup_sized(backend, 0);
     success(&config, &["writer", "namespace", "create"]);

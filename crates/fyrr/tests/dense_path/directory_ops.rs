@@ -1,7 +1,7 @@
 //! Directory operations through the CLI, HTTP, MCP, Keycloak and RustFS.
-use super::coordination::{host_command, publication};
-use super::incremental::{fixture, publish, publish_initial};
-use super::tools::Mcp;
+use super::hosts::{host_command, publication};
+use super::incremental_source::{fixture, publish, publish_initial};
+use super::mcp::Mcp;
 use super::*;
 use reqwest::{Client, Method};
 use std::time::{Duration, Instant};
@@ -65,7 +65,7 @@ impl Service {
     }
     async fn spawn(config: &Path, root: &Path, address: &str) -> Self {
         let log = root.join("service-storage.jsonl");
-        let child = super::coordination::worker_command(config)
+        let child = super::hosts::worker_command(config)
             .args(["writer", "serve", "--jobs", "1"])
             .env("SCIM_TOKEN", SCIM_TOKEN)
             .env("OP_TOKEN", OP_TOKEN)
@@ -161,7 +161,7 @@ async fn state(config: &Path) -> ServingHead {
 
 /// The provisioning state that the published directory snapshot names.
 async fn scim_state(config: &Path) -> fyrr_core::directory::DirectoryStatePointer {
-    super::identity::published(config).await.state.unwrap()
+    super::directory::published(config).await.state.unwrap()
 }
 
 /// A change that would take the sealed SCIM state over `identity.max_state_bytes`
@@ -244,13 +244,13 @@ async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
     drop(service);
     // A source group of a directory user changes what the identity grants.
     let before = state(&commit).await.identity;
-    super::incremental::input(
+    super::incremental_source::input(
         &root,
         json!({"epoch": 9, "members": [
             {"last": false, "users": [{"id": "u", "email": "user0@example.test", "email_verification": "verified_corporate", "active": true}]},
             {"last": true, "groups": [{"id": "group", "members": ["usr:u"]}]}]}),
     );
-    super::coordination::worker_sync(&worker, &["incremental", "--kind", "members"]);
+    super::hosts::worker_sync(&worker, &["incremental", "--kind", "members"]);
     publish(&commit);
     assert!(state(&commit).await.identity.generation > before.generation);
 }
@@ -303,14 +303,14 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .request(Method::POST, "/scim/v2/Users", attacker.clone(), None, 201)
         .await;
     assert!(
-        super::identity::artifact(&commit)
+        super::directory::artifact(&commit)
             .await
             .1
             .principals
             .is_empty()
     );
     assert!(
-        super::identity::artifact(&commit)
+        super::directory::artifact(&commit)
             .await
             .1
             .subjects
@@ -371,7 +371,7 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
     assert_eq!(state(&commit).await.identity, before.identity);
     let child=service.request(Method::POST,"/scim/v2/Groups",json!({"schemas":[GROUP],"displayName":"child","members":[{"value":u["id"],"type":"User"}]}),None,201).await;
     let mut parent=service.request(Method::POST,"/scim/v2/Groups",json!({"schemas":[GROUP],"displayName":"parent","members":[{"value":child["id"],"type":"Group"}]}),None,201).await;
-    let a = super::identity::artifact(&commit).await.1;
+    let a = super::directory::artifact(&commit).await.1;
     assert_eq!(a.subjects.len(), 1);
     assert!(a.principals.iter().any(|p| p.groups.len() == 4));
     let mut client = Mcp::open(&worker);
@@ -693,18 +693,18 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
     };
     let stored = directory().await;
     assert!(stored.len() > 20, "{stored:?}");
-    super::coordination::command(&commit, &["writer", "maintain"]);
+    super::hosts::command(&commit, &["writer", "maintain"]);
     assert_eq!(directory().await, stored);
     fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
-    let (gate, hook) = super::corrections::RequestGate::new(|request, _, after| {
+    let (gate, hook) = super::boundary::RequestGate::new(|request, _, after| {
         !after && request.starts_with("DELETE ") && request.contains("/directory/state-")
     });
-    let (endpoint, proxy) = super::corrections::proxy_at_boundary(
+    let (endpoint, proxy) = super::boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         hook,
     );
-    let late = super::corrections::proxied(&commit, &endpoint);
+    let late = super::boundary::proxied(&commit, &endpoint);
     let late = std::thread::spawn(move || {
         host_command(&late)
             .args(["writer", "maintain"])
@@ -737,7 +737,7 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
     drop(proxy);
     assert!(directory().await.contains(&back.object));
     fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
-    super::coordination::command(&commit, &["writer", "maintain"]);
+    super::hosts::command(&commit, &["writer", "maintain"]);
     let stored = directory().await;
     assert!(
         stored.len() == 2 && stored.contains(&back.object),
@@ -923,7 +923,7 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
     }
     let output = directory_command(&commit, Some(&fresh_token().await));
     assert!(output.status.success(), "{}", report(&output));
-    let a = super::identity::artifact(&commit).await.1;
+    let a = super::directory::artifact(&commit).await.1;
     assert_eq!(a.principals.len(), 1);
     assert_eq!(a.subjects.len(), 1);
     assert!(a.principals.iter().any(|p| p.groups.len() == 4));
@@ -945,27 +945,25 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
         let select = truncated.to_owned();
         let observed = Arc::new(AtomicBool::new(false));
         let captured = observed.clone();
-        let transform: super::corrections::ResponseTransform =
-            Arc::new(move |request, response| {
-                let route = request.split_whitespace().nth(1).unwrap_or_default();
-                let path = route.split('?').next().unwrap_or_default();
-                let truncate = match select.as_str() {
-                    "users" => path.ends_with("/users"),
-                    "groups" => path.ends_with("/groups") && !path.contains("/users/"),
-                    _ => path.ends_with("/groups") && path.contains("/users/"),
-                };
-                if request.starts_with("GET ") && truncate && response.starts_with(b"HTTP/1.1 200")
-                {
-                    super::corrections::rewrite_ok_body(response, |body| {
-                        captured.store(true, Ordering::SeqCst);
-                        *body = b"[]".to_vec();
-                        true
-                    });
-                }
-            });
+        let transform: super::boundary::ResponseTransform = Arc::new(move |request, response| {
+            let route = request.split_whitespace().nth(1).unwrap_or_default();
+            let path = route.split('?').next().unwrap_or_default();
+            let truncate = match select.as_str() {
+                "users" => path.ends_with("/users"),
+                "groups" => path.ends_with("/groups") && !path.contains("/users/"),
+                _ => path.ends_with("/groups") && path.contains("/users/"),
+            };
+            if request.starts_with("GET ") && truncate && response.starts_with(b"HTTP/1.1 200") {
+                super::boundary::rewrite_ok_body(response, |body| {
+                    captured.store(true, Ordering::SeqCst);
+                    *body = b"[]".to_vec();
+                    true
+                });
+            }
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let (proxy, thread) =
-            super::corrections::proxy_transform(endpoint.to_owned(), stop.clone(), transform, None);
+            super::boundary::proxy_transform(endpoint.to_owned(), stop.clone(), transform, None);
         let mut _guard = thread;
         _guard.resume = Arc::new(AtomicBool::new(true));
         let truncated_config = root.join(format!("truncated-{truncated}.toml"));
@@ -1048,7 +1046,7 @@ async fn identity_directory_keycloak_pull_nested_deactivation_on_storage() {
     let output = directory_command(&commit, Some(&fresh_token().await));
     assert!(output.status.success(), "{}", report(&output));
     assert_eq!(
-        super::identity::artifact(&commit).await.1.principals.len(),
+        super::directory::artifact(&commit).await.1.principals.len(),
         3400
     );
     assert_ne!(state(&commit).await.identity, before);
@@ -1191,7 +1189,7 @@ fn scim_budget(call: &str, requests: &[String], budget: &[(&str, usize)]) {
 /// kind of resource, nothing that names a user; a refused token logs nothing.
 async fn scim_requests_on(backend: Option<Backend>) {
     let (worker, commit, root) = match backend {
-        Some(backend) => super::incremental::fixture_on(backend),
+        Some(backend) => super::incremental_source::fixture_on(backend),
         None => fixture(),
     };
     publish_initial(&worker, &commit, &root);

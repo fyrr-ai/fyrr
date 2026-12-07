@@ -2,10 +2,10 @@
 //! real delegated sign-in and the owned RustFS, against the fake Drive served
 //! over HTTP (`connectors/tests/google_drive/fake_drive.py`). Path S of
 //! docs/connectors/google-drive.md §6.
-use super::coordination::{command, committer_host, earlier_release, worker_command, worker_sync};
-use super::incremental::{envelopes, publish, roots, row_readers, source_rows};
+use super::hosts::{command, committer_host, earlier_release, worker_command, worker_sync};
+use super::incremental_source::{envelopes, publish, roots, row_readers, source_rows};
+use super::mcp::Mcp;
 use super::synthetic::{FIXED, kind_stats};
-use super::tools::Mcp;
 use super::*;
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::EnvelopePayload;
@@ -123,7 +123,7 @@ fn fixture(drive: &Drive, keys: &str) -> (PathBuf, PathBuf, FixtureRoot) {
     )
     .unwrap();
     drive.embed(&root);
-    super::coordination::command(&config, &["writer", "namespace", "create"]);
+    super::hosts::command(&config, &["writer", "namespace", "create"]);
     worker_sync(&config, &["allowed", "denied", "--full"]);
     let commit = committer_host(&config, &root);
     publish(&commit);

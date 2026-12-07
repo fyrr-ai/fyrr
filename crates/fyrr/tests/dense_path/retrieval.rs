@@ -41,7 +41,7 @@ async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
     success(&config, &["writer", "namespace", "create"]);
     use fyrr_core::directory::{DirectoryGroup, DirectoryUser};
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let mut directory = super::identity::snapshot(&loaded.config, "scim");
+    let mut directory = super::directory::snapshot(&loaded.config, "scim");
     for cohort in ["broad", "selective", "correlated"] {
         let name = format!("fixture-{cohort}@example.test");
         directory.users.push(DirectoryUser {
@@ -71,13 +71,13 @@ async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
                 .collect(),
         });
     }
-    super::identity::pulled(&config, &directory);
+    super::directory::pulled(&config, &directory);
     {
         let output = run(&config, &["writer", "sync"]);
         assert!(output.status.success(), "{}", report(&output));
     }
     success(&config, &["writer", "commit"]);
-    let mut live: Option<(super::tools::Mcp, PathBuf)> = None;
+    let mut live: Option<(super::mcp::Mcp, PathBuf)> = None;
     for (cohort, permitted) in [
         ("broad", vec!["allowed", "denied", "correlated"]),
         ("selective", vec!["allowed"]),
@@ -99,7 +99,7 @@ async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
                     String::from_utf8_lossy(&sync.stderr)
                 );
                 success(&config, &["writer", "commit"]);
-                let (head, _) = super::coordination::publication(&config).await;
+                let (head, _) = super::hosts::publication(&config).await;
                 let publication = head.content.unwrap().publication_id;
                 if let Some((client, _)) = &mut live {
                     assert!(
@@ -144,7 +144,7 @@ async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
             );
             if cohort == "broad" && publication == 0 {
                 let log = root.join("live.log");
-                let mut client = super::tools::Mcp::open_logged(&cohort_config, &log);
+                let mut client = super::mcp::Mcp::open_logged(&cohort_config, &log);
                 let result =
                     client.call("search", json!({"query":"routing-only query", "limit":10}));
                 assert_eq!(result["isError"], false, "{result}");
@@ -203,7 +203,7 @@ async fn retrieval_publication_authorization_cache_budget_on_storage() {
     std::fs::write(&config, text.replace("[reader]", "[reader]\nconcurrency=2")).unwrap();
     success(&config, &["writer", "namespace", "create"]);
     let loaded = fyrr_core::config::load(&config).unwrap().config;
-    let mut directory = super::identity::snapshot(&loaded, "scim");
+    let mut directory = super::directory::snapshot(&loaded, "scim");
     for i in 0..3 {
         let name = format!("cache-user-{i}");
         directory.users.push(DirectoryUser {
@@ -237,7 +237,7 @@ async fn retrieval_publication_authorization_cache_budget_on_storage() {
         },
     ];
     directory.validate().unwrap();
-    super::identity::pulled(&config, &directory);
+    super::directory::pulled(&config, &directory);
     {
         let output = run(&config, &["writer", "sync"]);
         assert!(output.status.success(), "{}", report(&output));
@@ -246,7 +246,7 @@ async fn retrieval_publication_authorization_cache_budget_on_storage() {
     directory.users[0].active = false;
     directory.groups[0].members.remove(0);
     // The reader test pulls it.
-    super::identity::snapshot_config(&config, &directory);
+    super::directory::snapshot_config(&config, &directory);
     let binary = std::env::var_os("FYRR_ROUTING_TEST_BINARY")
         .expect("reader libtest built by real-S3 setup");
     let output = Command::new(binary)
@@ -292,10 +292,10 @@ async fn retrieval_publication_authorization_cache_budget_on_storage() {
 #[ignore = "real executable, reader libtest and local storage; scripts/ci"]
 fn retrieval_publication_mask_of_a_replaced_namespace_on_storage() {
     let (config, _root) = setup_sized(Backend::Local, 4);
-    let key = super::api_keys::Key::new("mask-key", "FYRR_TEST_MASK_KEY", 1, "grp:allow");
+    let key = super::api_key::Key::new("mask-key", "FYRR_TEST_MASK_KEY", 1, "grp:allow");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, format!("{text}{}", key.table())).unwrap();
-    super::namespace_delete::quick_lease(&config);
+    super::namespaces::quick_lease(&config);
     let output = Command::new(std::env::var_os("FYRR_ROUTING_TEST_BINARY").unwrap())
         .args([
             "search::authorization_cache_tests::a_mask_of_a_replaced_namespace_admits_no_row_on_storage",

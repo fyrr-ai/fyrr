@@ -1,6 +1,6 @@
 //! `writer serve` maintains the namespaces of its deployment that nobody writes to.
-use super::super::corrections::{BoundaryHook, ProxyGuard, proxy_at_boundary};
-use super::super::write_api::{WRITE_KEY, Writer, configure, held_lease, vector};
+use super::super::boundary::{BoundaryHook, ProxyGuard, proxy_at_boundary};
+use super::super::write_service::{WRITE_KEY, Writer, configure, held_lease, vector};
 use super::turns::{LIMIT, history, reached, storage_of, until};
 use super::*;
 use fyrr_core::limits::VERSION_GRACE;
@@ -484,8 +484,12 @@ async fn maintenance_of_an_idle_namespace_is_done_by_one_of_two_processes_on_sto
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executables on local storage; scripts/ci"]
 async fn maintenance_leaves_an_idle_namespace_of_connector_sources_on_storage() {
-    let (worker, commit, root) =
-        incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8));
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        true,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
     let before = std::fs::read(storage_of(&commit, "dense-fixture").join("head.json")).unwrap();
     advance(3 * DAY);
     let address = free_address();

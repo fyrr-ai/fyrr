@@ -1,77 +1,9 @@
 //! Fake HTTP reranker over the real executable and a real S3 publication.
-use super::tools::body;
+use super::mcp::body;
+use super::rerank_provider::Provider;
 use super::*;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
-use tools::Mcp;
-
-#[derive(Default)]
-pub(super) struct State {
-    pub(super) requests: Mutex<Vec<Value>>,
-    mode: AtomicUsize,
-}
-pub(super) struct Provider {
-    pub(super) endpoint: String,
-    pub(super) state: Arc<State>,
-    task: tokio::task::JoinHandle<()>,
-}
-impl Provider {
-    pub(super) async fn open() -> Self {
-        let state = Arc::new(State::default());
-        let app = axum::Router::new()
-            .route("/rerank", axum::routing::post(provider))
-            .with_state(state.clone());
-        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/rerank", socket.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            axum::serve(socket, app).await.unwrap();
-        });
-        Self {
-            endpoint,
-            state,
-            task,
-        }
-    }
-    pub(super) fn calls(&self) -> usize {
-        self.state.requests.lock().unwrap().len()
-    }
-}
-impl Drop for Provider {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-async fn provider(
-    axum::extract::State(state): axum::extract::State<Arc<State>>,
-    headers: axum::http::HeaderMap,
-    axum::Json(request): axum::Json<Value>,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    assert!(
-        headers
-            .get(axum::http::header::AUTHORIZATION)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            == format!("Bearer {}", std::env::var("FYRR_TEST_SECRET").unwrap()),
-        "expected test bearer authorization"
-    );
-    let count = request["documents"].as_array().unwrap().len();
-    state.requests.lock().unwrap().push(request);
-    let mode = state.mode.load(Ordering::SeqCst);
-    let rows: Vec<_> = (0..count)
-        .rev()
-        .map(|index| json!({"index":index,"relevance_score":index as f64}))
-        .collect();
-    if mode == 4 {
-        axum::Json(json!({"results": rows})).into_response()
-    } else {
-        axum::Json(json!({"data": rows})).into_response()
-    }
-}
+use mcp::Mcp;
+use std::sync::{Arc, atomic::Ordering};
 
 /// The fixture's configuration with a reranker, for a namespace of its own: a
 /// namespace keeps the retrieval settings it is created with. `extra` adds keys
@@ -92,7 +24,7 @@ fn configured(
     let path = config.with_file_name(format!("{name}.toml"));
     std::fs::write(&path, format!("{text}\n[namespace.rerank]\nendpoint='{}'\nmodel='fixture-rerank'\napi_key={{env='FYRR_TEST_SECRET'}}\ncandidates=10\nweight={weight}\ndeadline='{deadline}'\nspend_limit_microusd={cap}\nmax_call_cost_microusd=10\n{extra}", provider.endpoint)).unwrap();
     success(&path, &["writer", "namespace", "create"]);
-    super::tools::sync_fixture(&path);
+    super::mcp::sync_fixture(&path);
     success(&path, &["writer", "commit"]);
     path
 }
@@ -112,7 +44,7 @@ fn roots(body: &Value) -> Vec<String> {
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn tools_rerank_text_window_and_response_budget_are_authorized_on_storage() {
     let provider = Provider::open().await;
-    let (config, root, _) = tools::fixture();
+    let (config, root, _) = mcp::fixture();
     let configured = configured(&config, &provider, 1.0, 1000, "5s", "text_chars=200\n");
     let text = std::fs::read_to_string(&configured)
         .unwrap()
@@ -159,7 +91,7 @@ async fn tools_rerank_text_window_and_response_budget_are_authorized_on_storage(
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn tools_rerank_default_and_success_on_storage() {
     let provider = Provider::open().await;
-    let (config, root, _) = tools::fixture();
+    let (config, root, _) = mcp::fixture();
     let mut plain = Mcp::open(&config);
     let baseline = body(plain.call("search", query()));
     let again = body(plain.call("search", query()));
@@ -221,7 +153,7 @@ async fn tools_rerank_default_and_success_on_storage() {
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn tools_rerank_settings_come_from_the_namespace_on_storage() {
     let provider = Provider::open().await;
-    let (config, root, _) = tools::fixture();
+    let (config, root, _) = mcp::fixture();
     let enabled = configured(&config, &provider, 1.0, 1000, "5s", "");
     let mut client = Mcp::open(&enabled);
     let expected = roots(&body(client.call("search", query())));
@@ -248,10 +180,7 @@ async fn tools_rerank_settings_come_from_the_namespace_on_storage() {
             "configuration_invalid",
         ),
     ] {
-        let output = coordination::host_command(&bare)
-            .args(args)
-            .output()
-            .unwrap();
+        let output = hosts::host_command(&bare).args(args).output().unwrap();
         assert!(!output.status.success(), "{args:?}");
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.contains(code), "{args:?}: {error}");
@@ -263,7 +192,7 @@ async fn tools_rerank_settings_come_from_the_namespace_on_storage() {
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn tools_rerank_denied_and_listing_make_no_calls_on_storage() {
     let provider = Provider::open().await;
-    let (config, root, _) = tools::fixture();
+    let (config, root, _) = mcp::fixture();
     let enabled = configured(&config, &provider, 1.0, 1000, "5s", "");
     let mut client = Mcp::open(&enabled);
     assert!(
@@ -288,7 +217,7 @@ async fn tools_rerank_denied_and_listing_make_no_calls_on_storage() {
         document["revision"] = json!("r2");
     }
     std::fs::write(documents, serde_json::to_vec(&input).unwrap()).unwrap();
-    coordination::worker_sync(&enabled, &["--full"]);
+    hosts::worker_sync(&enabled, &["--full"]);
     success(&enabled, &["writer", "commit"]);
     let mut client = Mcp::open(&enabled);
     assert!(
@@ -308,7 +237,7 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
     use std::sync::atomic::AtomicBool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut provider = Provider::open().await;
-    let (config, root, _) = tools::fixture();
+    let (config, root, _) = mcp::fixture();
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     provider.endpoint = format!("http://{}/rerank", socket.local_addr().unwrap());
     let accepted = Arc::new(tokio::sync::Notify::new());
@@ -357,7 +286,7 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
     let stop = Arc::new(AtomicBool::new(false));
     let resume = Arc::new(AtomicBool::new(false));
     let held = Arc::new(tokio::sync::Notify::new());
-    let hook: corrections::BoundaryHook = Arc::new({
+    let hook: boundary::BoundaryHook = Arc::new({
         let (stop, resume, held) = (stop.clone(), resume.clone(), held.clone());
         move |request, _, after| {
             if !after && request.starts_with("RERANK ") && request.contains("/body-authorization ")
@@ -372,7 +301,7 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
     });
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let (proxy, mut guard) = corrections::proxy_at_boundary(endpoint.clone(), stop, hook);
+    let (proxy, mut guard) = boundary::proxy_at_boundary(endpoint.clone(), stop, hook);
     guard.resume = resume.clone(); // Also release held reads on assertion unwind.
     let proxied = root.join("body-disclosure.toml");
     std::fs::write(
@@ -382,7 +311,7 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
             .replace(&endpoint, &proxy),
     )
     .unwrap();
-    let admitted = coordination::publication(&enabled).await.0;
+    let admitted = hosts::publication(&enabled).await.0;
     let mut client = Mcp::open(&proxied);
     let task = tokio::task::spawn_blocking(move || {
         let mut held = query();
@@ -405,9 +334,9 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
         document["revision"] = json!("r2");
     }
     std::fs::write(path, serde_json::to_vec(&input).unwrap()).unwrap();
-    coordination::worker_sync(&enabled, &["--full"]);
+    hosts::worker_sync(&enabled, &["--full"]);
     success(&enabled, &["writer", "commit"]);
-    let revoked = coordination::publication(&enabled).await.0;
+    let revoked = hosts::publication(&enabled).await.0;
     assert_ne!(
         revoked.policy, admitted.policy,
         "revocation is published before release"
@@ -439,7 +368,7 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
 #[ignore = "local storage, MCP stdio and in-request admission rebuilding"]
 async fn tools_rerank_refresh_preserves_rebuilt_admission_on_storage() {
     let provider = Provider::open().await;
-    let (config, root, _) = tools::fixture();
+    let (config, root, _) = mcp::fixture();
     let config = configured(&config, &provider, 1.0, 1000, "5s", "");
     let binary =
         std::env::var_os("FYRR_ROUTING_TEST_BINARY").expect("reader libtest built by scripts/ci");

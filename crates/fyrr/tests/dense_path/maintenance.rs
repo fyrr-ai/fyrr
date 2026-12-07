@@ -1,7 +1,8 @@
 //! Maintenance lifecycle proofs through independent CLI hosts and owned RustFS.
-use super::coordination::{command, host_command, publication, worker_sync};
-use super::corrections::proxied;
-use super::incremental::{
+use super::boundary::proxied;
+use super::hosts::reader_config;
+use super::hosts::{command, host_command, publication, worker_sync};
+use super::incremental_source::{
     doc, envelopes, fixture, fixture_on, input, publish, publish_initial, rows, source_rows,
 };
 use super::*;
@@ -17,37 +18,6 @@ mod idle;
 #[path = "maintenance/turns.rs"]
 mod turns;
 
-pub(super) fn reader_config(worker: &Path, root: &Path, mode: &str) -> PathBuf {
-    let host = root.join(format!("reader-{mode}"));
-    std::fs::create_dir(&host).unwrap();
-    let config = host.join("fyrr.toml");
-    // `interval` is the shipped behavior; the others are test-only switches.
-    let hook = if mode == "interval" {
-        String::new()
-    } else {
-        format!("# fyrr-test-version-check = {mode}\n")
-    };
-    let text = std::fs::read_to_string(worker)
-        .unwrap()
-        .replace(
-            "[reader]",
-            &format!("{hook}[reader]\nversion_check_interval='100ms'\n"),
-        )
-        .replace(
-            &root.join("mirror").display().to_string(),
-            &host.join("mirror").display().to_string(),
-        )
-        .replace(
-            &root.join("sources").display().to_string(),
-            &host.join("no-worker-files").display().to_string(),
-        )
-        .replace(
-            &root.join("input.json").display().to_string(),
-            &host.join("no-worker-input").display().to_string(),
-        );
-    std::fs::write(&config, text).unwrap();
-    config
-}
 fn replacement(id: &str, revision: &str, prior: &str, text: &str) -> Value {
     let mut value = doc(id, revision, text);
     value["expected_prior_revision"] = json!(prior);
@@ -59,7 +29,7 @@ fn readable(result: &Value) -> bool {
         .is_some_and(|d| !d.is_empty())
 }
 
-fn fetch(client: &mut tools::Mcp, root: &str) -> Value {
+fn fetch(client: &mut mcp::Mcp, root: &str) -> Value {
     client.call("fetch", json!({"source_id":"incremental","root_id":root}))
 }
 
@@ -121,7 +91,7 @@ async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
     let observed = fired.clone();
     let writer_host = worker.clone();
     let input_root = root.to_path_buf();
-    let hook: corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: boundary::BoundaryHook = Arc::new(move |request, _, after| {
         if after
             && request.starts_with("PUT ")
             && request.contains("/_versions/")
@@ -137,7 +107,7 @@ async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
         false
     });
     let stop = Arc::new(AtomicBool::new(false));
-    let (endpoint, thread) = corrections::proxy_at_boundary(
+    let (endpoint, thread) = boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         stop.clone(),
         hook,
@@ -209,7 +179,7 @@ async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
     );
     command(&commit, &["writer", "verify"]);
     let reader = reader_config(&worker, &root, "interval");
-    let mut mcp = tools::Mcp::open(&reader);
+    let mut mcp = mcp::Mcp::open(&reader);
     assert!(!readable(&fetch(&mut mcp, "a")));
     assert!(!readable(&fetch(&mut mcp, "b")));
     let healthy = mcp.call(
@@ -225,7 +195,7 @@ async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
     );
     publish(&commit);
     assert_eq!(
-        incremental::rows(&worker).await.num_rows(),
+        incremental_source::rows(&worker).await.num_rows(),
         0,
         "pending content doesn't refill purged revoked text"
     );
@@ -239,7 +209,7 @@ async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_that_missed_a_takeover_keeps_the_new_head_manifest_on_storage() {
-    use super::corrections::{RequestGate, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxy_at_boundary};
     use std::os::unix::fs::PermissionsExt;
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
@@ -324,10 +294,10 @@ async fn maintenance_restore_refuses_a_namespace_of_connector_sources_on_storage
     let synced = run(&local, &["writer", "sync"]);
     assert!(synced.status.success(), "{}", report(&synced));
     publish(&local);
-    let copy = super::namespace_copy::elsewhere(&local, "copy", None);
+    let copy = super::namespaces::elsewhere(&local, "copy", None);
     let text = std::fs::read_to_string(&copy).unwrap();
     std::fs::write(&copy, &text[..text.find("[[sources]]").unwrap()]).unwrap();
-    super::namespace_copy::copied(&local, &copy);
+    super::namespaces::copied(&local, &copy);
     let copied = publication(&copy).await.1.publication_id;
     let refused = async |config: &Path, target: &str| {
         let head = publication(config).await.0;
@@ -471,7 +441,7 @@ async fn maintenance_crash_boundaries_on_storage() {
         let observed = fired.clone();
         let release = resume.clone();
         let minimum = before.sequence;
-        let hook: corrections::BoundaryHook = Arc::new(move |request, body, response| {
+        let hook: boundary::BoundaryHook = Arc::new(move |request, body, response| {
             let content_change = boundary != "/head.json"
                 || serde_json::from_slice::<Value>(body).is_ok_and(|v| {
                     v["content"]["sequence"]
@@ -491,7 +461,7 @@ async fn maintenance_crash_boundaries_on_storage() {
             selected
         });
         let stop = Arc::new(AtomicBool::new(false));
-        let (endpoint, thread) = corrections::proxy_at_boundary(
+        let (endpoint, thread) = boundary::proxy_at_boundary(
             std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
             stop.clone(),
             hook,
@@ -500,8 +470,7 @@ async fn maintenance_crash_boundaries_on_storage() {
         guard.resume = resume.clone();
         let config = proxied(&commit, &endpoint);
         let args = ["writer", "maintain"];
-        let mut process =
-            coordination::CommitProcess::spawn_command(&config, &args, resume.clone());
+        let mut process = hosts::CommitProcess::spawn_command(&config, &args, resume.clone());
         let started = Instant::now();
         while !fired.load(Ordering::SeqCst) {
             assert!(
@@ -537,7 +506,7 @@ async fn maintenance_crash_boundaries_on_storage() {
         command(&commit, &args);
         assert_eq!(command(&commit, &["writer", "verify"])["verified"], true);
         let config = reader_config(&worker, &root, "interval");
-        let mut mcp = tools::Mcp::open(&config);
+        let mut mcp = mcp::Mcp::open(&config);
         assert!(readable(&fetch(&mut mcp, "a")));
         assert!(
             !readable(&fetch(&mut mcp, "b")),
@@ -638,7 +607,7 @@ async fn maintenance_retired_source_commits_are_fenced_on_storage() {
         2,
         "nothing of it was applied"
     );
-    let refused = super::coordination::worker_command(&worker)
+    let refused = super::hosts::worker_command(&worker)
         .args(["writer", "sync", "incremental", "--kind", "content"])
         .output()
         .unwrap();
@@ -705,7 +674,7 @@ async fn maintenance_purge_killed_before_its_head_publication_converges_on_stora
     let resume = Arc::new(AtomicBool::new(false));
     let (hook_fired, hook_resume) = (fired.clone(), resume.clone());
     // The native delete has committed, but its head CAS has not reached S3.
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, body, response| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, body, response| {
         let publication = !response
             && request.starts_with("PUT ")
             && request.contains("/head.json ")
@@ -724,7 +693,7 @@ async fn maintenance_purge_killed_before_its_head_publication_converges_on_stora
     });
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let (proxy, mut guard) =
-        super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+        super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     guard.resume = resume.clone();
     let faulty = commit.parent().unwrap().join("fault.toml");
     // The crash victim uses the default TTL so it reaches the intended boundary.
@@ -735,7 +704,7 @@ async fn maintenance_purge_killed_before_its_head_publication_converges_on_stora
             .replace(&endpoint, &proxy),
     )
     .unwrap();
-    let mut purge = super::coordination::CommitProcess::spawn_command(
+    let mut purge = super::hosts::CommitProcess::spawn_command(
         &faulty,
         &["writer", "source", "purge", "incremental", "--confirm"],
         resume.clone(),
@@ -771,7 +740,7 @@ async fn maintenance_purge_killed_before_its_head_publication_converges_on_stora
         envelopes_of_incremental(envelopes(&worker).await) > 0,
         "the cleanup had not happened"
     );
-    assert!(!readable(&fetch(&mut tools::Mcp::open(&worker), "a")));
+    assert!(!readable(&fetch(&mut mcp::Mcp::open(&worker), "a")));
     // Wait for the recorded lease, including any renewal before the crash.
     let head = publication(&commit).await.0;
     let remaining = (head.lease.unwrap().expires_at - fyrr_core::clock::now())
@@ -866,7 +835,7 @@ fn age_observations(request: &str, response: &mut Vec<u8>, expired: Option<&str>
     if !request.starts_with("GET ") {
         return;
     }
-    super::corrections::rewrite_ok_body(response, |body| {
+    super::boundary::rewrite_ok_body(response, |body| {
         let mut changed = false;
         if request.contains("/publications/") && !request.contains("list-type=") {
             if let Ok(mut value) = serde_json::from_slice::<Value>(body) {
@@ -957,7 +926,7 @@ async fn rows_of(config: &Path, ids: &[String]) -> Vec<(String, String, bool, Op
         .try_into_batch()
         .await
         .unwrap();
-    let roots = super::incremental::roots(&batch);
+    let roots = super::incremental_source::roots(&batch);
     let sources = fyrr_writer::apply::strings(&batch, "source_id").unwrap();
     let mut rows: Vec<_> = (0..batch.num_rows())
         .map(|row| {
@@ -978,7 +947,7 @@ async fn rows_of(config: &Path, ids: &[String]) -> Vec<(String, String, bool, Op
 /// The documents of the source `incremental` and whether each was purged, in order.
 async fn purged_documents(worker: &Path) -> Vec<(String, bool)> {
     let batch = source_rows(worker, "incremental").await;
-    let roots = super::incremental::roots(&batch);
+    let roots = super::incremental_source::roots(&batch);
     let mut documents: Vec<_> = (0..batch.num_rows())
         .map(|row| {
             let state = fyrr_writer::apply::state(&batch, row).unwrap();
@@ -1096,7 +1065,7 @@ async fn maintenance_purges_a_grant_removed_between_its_turns_on_storage() {
     );
     let (host, input_root, committer) = (worker.clone(), root.to_path_buf(), commit.clone());
     let (delayed, fired) = (slow.clone(), revoked.clone());
-    let hook: corrections::BoundaryHook = Arc::new(move |request, body, after| {
+    let hook: boundary::BoundaryHook = Arc::new(move |request, body, after| {
         // The run's first data write outlasts a turn: the turn ends after its step.
         if !after
             && request.starts_with("PUT ")
@@ -1121,7 +1090,7 @@ async fn maintenance_purges_a_grant_removed_between_its_turns_on_storage() {
         }
         false
     });
-    let (endpoint, mut guard) = corrections::proxy_at_boundary(
+    let (endpoint, mut guard) = boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         Arc::new(AtomicBool::new(false)),
         hook,
@@ -1139,7 +1108,7 @@ async fn maintenance_purges_a_grant_removed_between_its_turns_on_storage() {
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     publish(&commit);
     let reader = reader_config(&worker, &root, "interval");
-    let mut mcp = tools::Mcp::open(&reader);
+    let mut mcp = mcp::Mcp::open(&reader);
     assert!(!readable(&fetch(&mut mcp, "a")), "{maintained}");
     assert!(readable(&fetch(&mut mcp, "b")));
 }
@@ -1153,7 +1122,7 @@ async fn held(config: &Path) -> Vec<Value> {
     let marker = fyrr_writer::apply::state_source("incremental");
     for (kind, source) in [("content", "incremental"), ("state", marker.as_str())] {
         let batch = source_rows(config, source).await;
-        let roots = super::incremental::roots(&batch);
+        let roots = super::incremental_source::roots(&batch);
         for (row, root) in roots.iter().enumerate() {
             let state = fyrr_writer::apply::state(&batch, row).unwrap();
             all.push(json!({
@@ -1179,8 +1148,8 @@ fn markers(rows: &[Value]) -> usize {
         .count()
 }
 
-fn proxy(hook: corrections::BoundaryHook) -> (String, corrections::ProxyGuard) {
-    let (endpoint, mut guard) = corrections::proxy_at_boundary(
+fn proxy(hook: boundary::BoundaryHook) -> (String, boundary::ProxyGuard) {
+    let (endpoint, mut guard) = boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         Arc::new(AtomicBool::new(false)),
         hook,
@@ -1215,7 +1184,7 @@ async fn denied_between_turns(
     let stage = Arc::new(AtomicUsize::new(0));
     let seen = stage.clone();
     let (host, direct, inputs) = (worker.clone(), commit.clone(), root.to_path_buf());
-    let hook: corrections::BoundaryHook = Arc::new(move |request, body, after| {
+    let hook: boundary::BoundaryHook = Arc::new(move |request, body, after| {
         if !after || !request.starts_with("PUT ") {
             return false;
         }
@@ -1247,7 +1216,7 @@ async fn denied_between_turns(
     );
     let after = held(&worker).await;
     let reader = reader_config(&worker, &root, "interval");
-    assert!(!readable(&fetch(&mut tools::Mcp::open(&reader), denied)));
+    assert!(!readable(&fetch(&mut mcp::Mcp::open(&reader), denied)));
     assert_eq!(of(&after, denied, "content").len(), 0, "{after:?}");
     assert_eq!(of(&after, denied, "state").len(), 1, "{after:?}");
     assert_eq!(markers(&after), 1, "{after:?}");
@@ -1326,7 +1295,7 @@ async fn maintenance_a_purge_step_out_of_time_halves_its_documents_on_storage() 
     // The data writes there were when the run first gave its lease back.
     let released = Arc::new(AtomicUsize::new(usize::MAX));
     let (seen, arm, given) = (data.clone(), armed.clone(), released.clone());
-    let hook: corrections::BoundaryHook = Arc::new(move |request, body, after| {
+    let hook: boundary::BoundaryHook = Arc::new(move |request, body, after| {
         if !request.starts_with("PUT ") {
             return false;
         }
@@ -1405,9 +1374,9 @@ async fn maintenance_purge_window_on_storage() {
         .collect();
     assert!(!removed.is_empty());
     let stop = Arc::new(AtomicBool::new(false));
-    let transform: corrections::ResponseTransform =
+    let transform: boundary::ResponseTransform =
         Arc::new(|request, response| age_observations(request, response, None));
-    let (endpoint, thread) = corrections::proxy_transform(
+    let (endpoint, thread) = boundary::proxy_transform(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         stop.clone(),
         transform,
@@ -1467,7 +1436,7 @@ async fn maintenance_purge_window_on_storage() {
     }
     assert_eq!(command(&commit, &["writer", "verify"])["verified"], true);
     let config = reader_config(&worker, &root, "held");
-    let mut mcp = tools::Mcp::open(&config);
+    let mut mcp = mcp::Mcp::open(&config);
     assert!(!readable(&fetch(&mut mcp, "a")));
     assert!(!readable(&fetch(&mut mcp, "b")));
     let healthy = mcp.call(
@@ -1860,7 +1829,7 @@ async fn maintenance_repartitions_the_vector_index_of_a_growing_namespace_on_sto
         sizes.len()
     );
 
-    let mut client = tools::Mcp::open(&config);
+    let mut client = mcp::Mcp::open(&config);
     let (mut recall, mut read) = (0.0, 0);
     let queries = 20;
     for k in 0..queries {
@@ -1869,7 +1838,7 @@ async fn maintenance_repartitions_the_vector_index_of_a_growing_namespace_on_sto
         root.embedding.insert_both(&text, query.clone());
         let mut exact: Vec<_> = (0..FINAL_ROWS).collect();
         exact.sort_by(|&a, &b| cosine(&query, &vectors[b]).total_cmp(&cosine(&query, &vectors[a])));
-        let result = tools::body(client.call("search", json!({"query": text, "limit": 10})));
+        let result = mcp::body(client.call("search", json!({"query": text, "limit": 10})));
         let found: Vec<usize> = result["hits"]
             .as_array()
             .unwrap()
@@ -1988,8 +1957,8 @@ async fn maintenance_trains_again_a_model_whose_segment_lost_its_rows_on_storage
     assert!(stderr.contains("index_model=trained"), "{stderr}");
     let partitions = vector_partitions(&config).await;
     assert_eq!(partitions, vec![Some(12); partitions.len()]);
-    let mut client = tools::Mcp::open(&config);
-    let found = tools::body(client.call("search", json!({"query": "model doc 377 b", "limit": 3})));
+    let mut client = mcp::Mcp::open(&config);
+    let found = mcp::body(client.call("search", json!({"query": "model doc 377 b", "limit": 3})));
     assert!(found.to_string().contains("model doc 377 b"), "{found}");
     drop(client);
     std::fs::remove_dir_all(root).unwrap();
@@ -2059,8 +2028,8 @@ async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_
     let query = "zzprobe 1234";
     root.embedding
         .insert_both(query, clustered(1234 % 64, 1234));
-    let mut client = tools::Mcp::open(&config);
-    let hits = tools::body(client.call("search", json!({"query": query, "limit": 3})));
+    let mut client = mcp::Mcp::open(&config);
+    let hits = mcp::body(client.call("search", json!({"query": query, "limit": 3})));
     assert!(hits.to_string().contains("outgrown doc 1234\""), "{hits}");
     drop(client);
     std::fs::remove_dir_all(root).unwrap();
@@ -2076,7 +2045,7 @@ async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
-    use super::write_api::{WRITE_KEY, Writer, configure, run_when_free, vector};
+    use super::write_service::{WRITE_KEY, Writer, configure, run_when_free, vector};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
@@ -2121,8 +2090,8 @@ async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
     drop(writer);
     assert_eq!(fragments(&config).await.len(), 1);
     assert_eq!(image().await, [Some(14)]);
-    let mut client = tools::Mcp::open(&config);
-    let found = tools::body(client.call(
+    let mut client = mcp::Mcp::open(&config);
+    let found = mcp::body(client.call(
         "search",
         json!({"vector": vector(200 + 5000, 16), "vector_attribute": "image", "limit": 3, "output": "metadata"}),
     ));
@@ -2141,7 +2110,7 @@ async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
-    use super::write_api::{WRITE_KEY, Writer, configure, run_when_free, vector};
+    use super::write_service::{WRITE_KEY, Writer, configure, run_when_free, vector};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
@@ -2190,8 +2159,8 @@ async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
     drop(writer);
     assert_eq!(fragments(&config).await.len(), 1);
     assert_eq!(image().await, [Some(2)]);
-    let mut client = tools::Mcp::open(&config);
-    let found = tools::body(client.call(
+    let mut client = mcp::Mcp::open(&config);
+    let found = mcp::body(client.call(
         "search",
         json!({"vector": vector(3 + 5000, 16), "vector_attribute": "image", "limit": 3, "output": "metadata"}),
     ));
@@ -2201,8 +2170,8 @@ async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
 }
 
 /// A writer of 32-row partitions whose maintenance runs when a test asks for it.
-async fn sparse_writer() -> (PathBuf, FixtureRoot, super::write_api::Writer) {
-    use super::write_api::{Writer, configure};
+async fn sparse_writer() -> (PathBuf, FixtureRoot, super::write_service::Writer) {
+    use super::write_service::{Writer, configure};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
@@ -2218,7 +2187,7 @@ async fn sparse_writer() -> (PathBuf, FixtureRoot, super::write_api::Writer) {
 
 /// Row `n` of a sparse writer, with an `image` or without.
 fn sparse_row(n: usize, image: bool) -> Value {
-    use super::write_api::vector;
+    use super::write_service::vector;
     let mut row =
         json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024)});
     if image {
@@ -2231,7 +2200,7 @@ fn sparse_row(n: usize, image: bool) -> Value {
 /// answered, the namespace is maintained, and a query of the attribute finds
 /// row `found`.
 async fn sparse_writes(then: Value, found: usize) {
-    use super::write_api::{WRITE_KEY, run_when_free, vector};
+    use super::write_service::{WRITE_KEY, run_when_free, vector};
     let (config, root, writer) = sparse_writer().await;
     let first = json!({
         "settings": {"vectors": {"image": {"dimensions": 16}}},
@@ -2251,8 +2220,8 @@ async fn sparse_writes(then: Value, found: usize) {
     assert_eq!(status, 200, "{answer}");
     run_when_free(&config, &["writer", "maintain"]).await;
     drop(writer);
-    let mut client = tools::Mcp::open(&config);
-    let hits = tools::body(client.call(
+    let mut client = mcp::Mcp::open(&config);
+    let hits = mcp::body(client.call(
         "search",
         json!({"vector": vector(found + 5000, 16), "vector_attribute": "image", "limit": 3, "output": "metadata"}),
     ));
@@ -2462,8 +2431,8 @@ async fn maintenance_grows_the_vector_model_in_bounded_steps_on_storage() {
         stderr
     };
     let found = |query: &str| {
-        let mut client = tools::Mcp::open(&config);
-        let found = tools::body(client.call("search", json!({"query": query, "limit": 3})));
+        let mut client = mcp::Mcp::open(&config);
+        let found = mcp::body(client.call("search", json!({"query": query, "limit": 3})));
         found.to_string().contains(query)
     };
     write(0..COMMITS * COMMIT_ROWS);
@@ -2528,8 +2497,8 @@ async fn maintenance_grows_the_vector_model_in_bounded_steps_on_storage() {
     for row in [77, 9001, 20000] {
         let query = format!("zzprobe {row}");
         root.embedding.insert_both(&query, clustered(row % 64, row));
-        let mut client = tools::Mcp::open(&config);
-        let hits = tools::body(client.call("search", json!({"query": query, "limit": 3})));
+        let mut client = mcp::Mcp::open(&config);
+        let hits = mcp::body(client.call("search", json!({"query": query, "limit": 3})));
         assert!(
             hits.to_string().contains(&format!("seg doc {row}\"")),
             "{row}: {hits}"
@@ -2602,7 +2571,7 @@ async fn written(config: &Path, root: &Path, bodies: impl Iterator<Item = Value>
         .unwrap();
     let text = std::fs::read_to_string(config).unwrap();
     if text.contains("[[sources]]") {
-        super::write_api::configure(config, &address, "open = true");
+        super::write_service::configure(config, &address, "open = true");
         // Maintenance runs when the test asks for it.
         let text = std::fs::read_to_string(config).unwrap();
         std::fs::write(config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
@@ -2613,10 +2582,10 @@ async fn written(config: &Path, root: &Path, bodies: impl Iterator<Item = Value>
             .unwrap();
         std::fs::write(config, text.replace(listen, &format!("listen='{address}'"))).unwrap();
     }
-    let writer = super::write_api::Writer::start(config, root, address).await;
+    let writer = super::write_service::Writer::start(config, root, address).await;
     for body in bodies {
         let (status, answer) = writer
-            .post(super::write_api::WRITE_KEY, "dense-fixture", &body)
+            .post(super::write_service::WRITE_KEY, "dense-fixture", &body)
             .await;
         assert_eq!(status, 200, "{answer}");
     }
@@ -2632,7 +2601,7 @@ async fn written(config: &Path, root: &Path, bodies: impl Iterator<Item = Value>
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn maintenance_joins_a_run_of_neighbors_in_one_step_on_storage() {
-    use super::write_api::vector;
+    use super::write_service::vector;
     // Publications of one row: 40 upserts and six deletes, which leave a state row each.
     const SINGLE: usize = 46;
     let (config, root) = setup_sized(Backend::Local, 0);
@@ -2662,7 +2631,7 @@ async fn maintenance_joins_a_run_of_neighbors_in_one_step_on_storage() {
     let deletes = (0..6).map(|t| json!({"deletes": [format!("t{t}-1")]}));
     written(&config, &root, single.chain(three).chain(deletes)).await;
     let answers = async || {
-        let reader = super::http_mcp::Reader::start_appended(&config, &root, |address, base| {
+        let reader = super::http_reader::Reader::start_appended(&config, &root, |address, base| {
             format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
         })
         .await;
@@ -2678,7 +2647,7 @@ async fn maintenance_joins_a_run_of_neighbors_in_one_step_on_storage() {
             let mut body = body;
             body["limit"] = json!(10);
             body["fields"] = json!({"scores": true});
-            let (status, answer) = super::write_api_query::ask(&reader, body).await;
+            let (status, answer) = super::write_service::ask(&reader, body).await;
             assert_eq!(status, 200, "{answer}");
             let hits = answer["hits"].as_array().unwrap();
             answers.push(
@@ -2700,7 +2669,7 @@ async fn maintenance_joins_a_run_of_neighbors_in_one_step_on_storage() {
     let maintain = async || {
         let before = publication(&config).await.1.sequence;
         // The run binds the key of the queries again, as the writer that serves does.
-        let key = super::write_api::secret(super::write_api::READ_KEY);
+        let key = super::write_service::secret(super::write_service::READ_KEY);
         let env = [("FYRR_TEST_READ_KEY", key.as_str())];
         let output = run_with(&config, &["writer", "maintain"], &env);
         assert!(output.status.success(), "{}", report(&output));
@@ -2767,7 +2736,7 @@ async fn maintenance_joins_a_run_of_neighbors_in_one_step_on_storage() {
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_joins_no_more_than_the_budget_of_a_step_on_storage() {
-    use super::write_api::vector;
+    use super::write_service::vector;
     let (config, root) = setup_sized(Backend::Local, 0);
     let single = |n: usize| json!({"upserts": [{"id": format!("s{n}"), "text": "row", "vector": vector(n, 1024)}]});
     written(&config, &root, (0..32).map(single)).await;
@@ -2795,7 +2764,7 @@ async fn maintenance_joins_no_more_than_the_budget_of_a_step_on_storage() {
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_copies_no_more_vectors_than_the_budget_of_a_step_on_storage() {
-    use super::write_api::vector;
+    use super::write_service::vector;
     const INDEX: &str = "vec_parts_idx";
     let (config, root) = setup_sized(Backend::Local, 0);
     let single = |n: usize| {
@@ -2831,7 +2800,7 @@ async fn maintenance_copies_no_more_vectors_than_the_budget_of_a_step_on_storage
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_copies_short_lists_beside_a_long_one_on_storage() {
-    use super::write_api::vector;
+    use super::write_service::vector;
     const INDEX: &str = "vec_parts_idx";
     let (config, root) = setup_sized(Backend::Local, 0);
     // Vectors of zeros and ones keep a row's body under the 1 MiB of a row.
@@ -2885,7 +2854,7 @@ async fn segment_vectors(config: &Path, index: &str) -> Vec<u64> {
 /// `writer maintain` with steps of `rows` rows (debug builds), and what it logged. It binds the
 /// key of the queries again, as the writer that serves does.
 async fn maintained(config: &Path, rows: &str) -> String {
-    let key = super::write_api::secret(super::write_api::READ_KEY);
+    let key = super::write_service::secret(super::write_service::READ_KEY);
     let env = [
         ("FYRR_TEST_STEP_ROWS", rows),
         ("FYRR_TEST_READ_KEY", key.as_str()),
@@ -2909,7 +2878,7 @@ async fn segments(config: &Path) -> std::collections::BTreeMap<String, usize> {
 
 /// The documents and BM25 scores that the reader answers each of `queries` with, best first.
 async fn scores(config: &Path, root: &Path, queries: &[Value]) -> Vec<Vec<(String, f64)>> {
-    let reader = super::http_mcp::Reader::start_http(config, root).await;
+    let reader = super::http_reader::Reader::start_http(config, root).await;
     let mut all = Vec::new();
     for query in queries {
         let mut body = query.clone();
@@ -2917,7 +2886,7 @@ async fn scores(config: &Path, root: &Path, queries: &[Value]) -> Vec<Vec<(Strin
         body["fields"] = json!({"scores": true});
         // The scores are the point, not the time: a loaded host may pass the default 10 s.
         body["deadline_ms"] = json!(60_000);
-        let (status, answer) = super::write_api_query::ask(&reader, body).await;
+        let (status, answer) = super::write_service::ask(&reader, body).await;
         assert_eq!(status, 200, "{answer}");
         let hits = answer["hits"].as_array().unwrap().iter();
         let hits = hits.map(|hit| {
@@ -2939,7 +2908,7 @@ fn worded(n: usize) -> Value {
         "id": format!("s{n}"),
         "text": format!("common needle{n} {third}{}", " filler".repeat(n % 5)),
         "word": format!("common word{n}"),
-        "vector": super::write_api::vector(n, 1024),
+        "vector": super::write_service::vector(n, 1024),
     })
 }
 
@@ -3080,7 +3049,7 @@ async fn maintenance_rewrites_stale_text_before_a_run_whose_files_pass_a_step_on
     // A segment of four rows costs two of the three rows of a step, and the run of the first
     // two about four, while it holds two rows that are left.
     let row = (largest / 2).to_string();
-    let key = super::write_api::secret(super::write_api::READ_KEY);
+    let key = super::write_service::secret(super::write_service::READ_KEY);
     let env = [
         ("FYRR_TEST_STEP_ROWS", "3"),
         ("FYRR_TEST_TEXT_ROW_BYTES", row.as_str()),
@@ -3138,7 +3107,7 @@ async fn maintenance_killed_between_two_tiers_of_text_converges_on_storage() {
         let (observed, release) = (fired.clone(), resume.clone());
         let tiers = std::sync::atomic::AtomicUsize::new(0);
         let published = std::sync::atomic::AtomicU64::new(0);
-        let hook: corrections::BoundaryHook = Arc::new(move |request, body, response| {
+        let hook: boundary::BoundaryHook = Arc::new(move |request, body, response| {
             if response || !request.starts_with("PUT ") {
                 return false;
             }
@@ -3162,7 +3131,7 @@ async fn maintenance_killed_between_two_tiers_of_text_converges_on_storage() {
             }
             selected
         });
-        let (endpoint, mut guard) = corrections::proxy_at_boundary(
+        let (endpoint, mut guard) = boundary::proxy_at_boundary(
             std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
             Arc::new(AtomicBool::new(false)),
             hook,
@@ -3174,9 +3143,9 @@ async fn maintenance_killed_between_two_tiers_of_text_converges_on_storage() {
             .env("FYRR_TEST_STEP_ROWS", "3")
             .env(
                 "FYRR_TEST_READ_KEY",
-                super::write_api::secret(super::write_api::READ_KEY),
+                super::write_service::secret(super::write_service::READ_KEY),
             );
-        let mut process = coordination::CommitProcess::from_command(maintain, resume.clone());
+        let mut process = hosts::CommitProcess::from_command(maintain, resume.clone());
         let began = Instant::now();
         while !fired.load(Ordering::SeqCst) {
             assert!(
@@ -3220,7 +3189,7 @@ async fn maintenance_killed_between_two_tiers_of_text_converges_on_storage() {
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_killed_while_it_joins_neighbors_converges_on_storage() {
-    use super::write_api::vector;
+    use super::write_service::vector;
     let (config, root) = setup_sized(Backend::Local, 0);
     let mut rows = 0;
     let cases = [
@@ -3258,7 +3227,7 @@ async fn maintenance_killed_while_it_joins_neighbors_converges_on_storage() {
         let resume = Arc::new(AtomicBool::new(false));
         let (observed, release) = (fired.clone(), resume.clone());
         let seen = std::sync::atomic::AtomicUsize::new(0);
-        let hook: corrections::BoundaryHook = Arc::new(move |request, body, response| {
+        let hook: boundary::BoundaryHook = Arc::new(move |request, body, response| {
             let content = boundary != "/head.json"
                 || serde_json::from_slice::<Value>(body).is_ok_and(|head| {
                     head["content"]["sequence"]
@@ -3276,7 +3245,7 @@ async fn maintenance_killed_while_it_joins_neighbors_converges_on_storage() {
             }
             selected
         });
-        let (endpoint, mut guard) = corrections::proxy_at_boundary(
+        let (endpoint, mut guard) = boundary::proxy_at_boundary(
             std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
             Arc::new(AtomicBool::new(false)),
             hook,
@@ -3284,8 +3253,7 @@ async fn maintenance_killed_while_it_joins_neighbors_converges_on_storage() {
         guard.resume = resume.clone();
         let faulty = proxied(&config, &endpoint);
         let args = ["writer", "maintain"];
-        let mut process =
-            coordination::CommitProcess::spawn_command(&faulty, &args, resume.clone());
+        let mut process = hosts::CommitProcess::spawn_command(&faulty, &args, resume.clone());
         let began = Instant::now();
         while !fired.load(Ordering::SeqCst) {
             assert!(
@@ -3335,7 +3303,7 @@ async fn maintenance_killed_while_it_joins_neighbors_converges_on_storage() {
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage() {
-    use super::write_api::vector;
+    use super::write_service::vector;
     let (config, root) = setup_sized(Backend::Local, 0);
     let three = (0..6).map(|t| {
         let rows = (0..3)
@@ -3357,7 +3325,7 @@ async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage
     let data = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let resume = Arc::new(AtomicBool::new(false));
     let (seen, release) = (data.clone(), resume.clone());
-    let hook: corrections::BoundaryHook = Arc::new(move |request, _, response| {
+    let hook: boundary::BoundaryHook = Arc::new(move |request, _, response| {
         if response || !request.starts_with("PUT ") || !request.contains("/data/") {
             return false;
         }
@@ -3375,7 +3343,7 @@ async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage
             }
         }
     });
-    let (endpoint, mut guard) = corrections::proxy_at_boundary(
+    let (endpoint, mut guard) = boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         Arc::new(AtomicBool::new(false)),
         hook,
@@ -3410,13 +3378,13 @@ async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage() {
-    use super::write_api::{self, WRITE_KEY, vector};
+    use super::write_service::{WRITE_KEY, vector};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
-    write_api::configure(&config, &address, "open = true");
+    write_service::configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
@@ -3427,17 +3395,17 @@ async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage()
         let row = |n| json!({"id": format!("s{n}"), "text": "row", "vector": vector(n, 1024)});
         json!({"upserts": rows.map(row).collect::<Vec<_>>()})
     };
-    let writer = write_api::Writer::start(&config, &root, address).await;
+    let writer = write_service::Writer::start(&config, &root, address).await;
     let (a, b, c) = (batch(0..6), batch(6..10), batch(10..14));
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &a).await.0, 200);
     // Both wait for the lease, so that one publication takes them.
-    let lease = write_api::held_lease(&config).await;
-    let before = write_api::objects(&config, "dataset.lance/data").len();
+    let lease = write_service::held_lease(&config).await;
+    let before = write_service::objects(&config, "dataset.lance/data").len();
     let (b, c, ()) = tokio::join!(
         writer.post(WRITE_KEY, "dense-fixture", &b),
         writer.post(WRITE_KEY, "dense-fixture", &c),
         async {
-            write_api::enqueued(&writer, &config, before, 2).await;
+            write_service::enqueued(&writer, &config, before, 2).await;
             lease.release().await.unwrap();
         }
     );
@@ -3460,7 +3428,7 @@ async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage()
         let files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let resume = Arc::new(AtomicBool::new(false));
         let (count, release) = (files.clone(), resume.clone());
-        let hook: corrections::BoundaryHook = Arc::new(move |request, _, response| {
+        let hook: boundary::BoundaryHook = Arc::new(move |request, _, response| {
             if response || !request.starts_with("PUT ") {
                 return false;
             }
@@ -3473,7 +3441,7 @@ async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage()
             }
             held
         });
-        let (endpoint, mut guard) = corrections::proxy_at_boundary(
+        let (endpoint, mut guard) = boundary::proxy_at_boundary(
             std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
             Arc::new(AtomicBool::new(false)),
             hook,
@@ -3511,8 +3479,12 @@ async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage()
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_ignores_an_alias_of_an_applied_member_snapshot() {
-    let (worker, commit, root) =
-        incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8));
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        true,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
     publish_initial(&worker, &commit, &root);
     let (path, _) = envelopes(&worker)
         .await
@@ -3548,8 +3520,12 @@ async fn maintenance_ignores_an_alias_of_an_applied_member_snapshot() {
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_reads_a_pending_content_envelope_a_bounded_number_of_times() {
-    let (worker, commit, root) =
-        incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8));
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        true,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
     input(
         &root,
         json!({"epoch":1, "content":[[doc("a","r1","fixture document 1")]]}),
@@ -3565,13 +3541,13 @@ async fn maintenance_reads_a_pending_content_envelope_a_bounded_number_of_times(
     let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = gets.clone();
     let name = format!("/envelopes/{}.json", pending.envelope_id);
-    let hook: corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: boundary::BoundaryHook = Arc::new(move |request, _, after| {
         if !after && request.starts_with("GET ") && request.contains(&name) {
             observed.fetch_add(1, Ordering::SeqCst);
         }
         false
     });
-    let (endpoint, _proxy) = corrections::proxy_at_boundary(
+    let (endpoint, _proxy) = boundary::proxy_at_boundary(
         "local-storage".into(),
         Arc::new(AtomicBool::new(false)),
         hook,
@@ -3591,8 +3567,12 @@ async fn maintenance_reads_a_pending_content_envelope_a_bounded_number_of_times(
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_then_expired() {
-    let (worker, commit, root) =
-        incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8));
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        true,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
     input(
         &root,
         json!({"epoch":1,"content":[[replacement("a","r2","absent","fixture document 2")]]}),
@@ -3644,8 +3624,12 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_then_expire
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_status_warns_of_a_missing_retained_manifest_near_the_purge_window() {
-    let (worker, commit, root) =
-        incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8));
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        true,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
     let (_, prior) = publication(&commit).await;
     input(
         &root,
@@ -3693,8 +3677,12 @@ async fn maintenance_status_warns_of_a_missing_retained_manifest_near_the_purge_
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_status_and_a_receipt_read_no_more_publications_than_main() {
-    let (worker, commit, root) =
-        incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8));
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        true,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
     input(
         &root,
         json!({"epoch":1,"content":[[doc("a","r1","fixture document 1")]]}),
@@ -3705,13 +3693,13 @@ async fn maintenance_status_and_a_receipt_read_no_more_publications_than_main() 
     let id = manifest.envelope_ids.first().unwrap();
     let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = reads.clone();
-    let hook: corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: boundary::BoundaryHook = Arc::new(move |request, _, after| {
         if !after && request.starts_with("GET ") {
             observed.lock().unwrap().push(request.to_owned());
         }
         false
     });
-    let (endpoint, _proxy) = corrections::proxy_at_boundary(
+    let (endpoint, _proxy) = boundary::proxy_at_boundary(
         "local-storage".into(),
         Arc::new(AtomicBool::new(false)),
         hook,

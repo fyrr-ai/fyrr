@@ -56,8 +56,6 @@ mod retrieval;
 mod slack;
 #[path = "dense_path/storage_budget.rs"]
 mod storage_budget;
-#[path = "dense_path/synthetic.rs"]
-mod synthetic;
 #[path = "dense_path/tools.rs"]
 mod tools;
 #[path = "dense_path/write_api.rs"]
@@ -66,6 +64,32 @@ mod write_api;
 mod write_api_aggregate;
 #[path = "dense_path/write_api_query.rs"]
 mod write_api_query;
+
+// The harness the case modules share: no cases of its own.
+#[path = "dense_path/harness/api_key.rs"]
+mod api_key;
+#[path = "dense_path/harness/boundary.rs"]
+mod boundary;
+#[path = "dense_path/harness/directory.rs"]
+mod directory;
+#[path = "dense_path/harness/hosts.rs"]
+mod hosts;
+#[path = "dense_path/harness/http_reader.rs"]
+mod http_reader;
+#[path = "dense_path/harness/incremental_source.rs"]
+mod incremental_source;
+#[path = "dense_path/harness/mcp.rs"]
+mod mcp;
+#[path = "dense_path/harness/mirror.rs"]
+mod mirror;
+#[path = "dense_path/harness/namespaces.rs"]
+mod namespaces;
+#[path = "dense_path/harness/rerank_provider.rs"]
+mod rerank_provider;
+#[path = "dense_path/harness/synthetic.rs"]
+mod synthetic;
+#[path = "dense_path/harness/write_service.rs"]
+mod write_service;
 
 use common::embedding::{FixtureRoot, configure as configure_embedding};
 use fyrr_core::publication::{ContentManifest, PolicyArtifact, ServingHead};
@@ -670,7 +694,7 @@ async fn dense_path_and_namespace_contracts(backend: Backend) {
         std::fs::write(file, bytes).expect("export file");
     }
     let deleted = success(
-        &namespace_delete::quick_lease(&config),
+        &namespaces::quick_lease(&config),
         &[
             "writer",
             "namespace",
@@ -700,7 +724,7 @@ fn principal_hash(config: &fyrr_core::config::Config, kind: &str, value: &str) -
     fyrr_reader::storage::hash_principal(config, kind, value).unwrap()
 }
 
-fn fixture_hits(client: &mut tools::Mcp) -> Value {
+fn fixture_hits(client: &mut mcp::Mcp) -> Value {
     client.call(
         "search",
         json!({"query":"fixture query","sources":["incremental"],"limit":5}),

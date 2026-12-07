@@ -1,4 +1,5 @@
 //! The reader mirror across a namespace recreated at the same storage URI.
+use super::mirror::{EXTRA, KEPT, held_head, held_open, served, sync_texts};
 use super::*;
 use futures::TryStreamExt;
 
@@ -46,7 +47,7 @@ async fn recreated_namespace_at_same_uri_never_serves_old_mirror_entries(backend
     let mirror = root.join("mirror");
 
     publish(&config, &root, FIRST);
-    let first = super::coordination::publication(&config).await.1;
+    let first = super::hosts::publication(&config).await.1;
     success(&config, &["reader", "prewarm"]);
     let search = success(&config, &["reader", "search", "ledger"]);
     assert!(search.to_string().contains(FIRST), "{search}");
@@ -65,7 +66,7 @@ async fn recreated_namespace_at_same_uri_never_serves_old_mirror_entries(backend
         store.delete(&object.location).await.unwrap();
     }
     publish(&config, &root, SECOND);
-    let second = super::coordination::publication(&config).await.1;
+    let second = super::hosts::publication(&config).await.1;
     assert_ne!(first.publication_id, second.publication_id);
     let versions = |files: &[fyrr_core::envelope::FileRef]| -> std::collections::BTreeSet<String> {
         files
@@ -100,23 +101,7 @@ async fn recreated_namespace_at_same_uri_never_serves_old_mirror_entries(backend
     std::fs::remove_dir_all(root).unwrap();
 }
 
-pub(super) const KEPT: &str = "kept ledger entry of both incarnations";
 const DOOMED: &str = "doomed ledger entry of the first incarnation only";
-pub(super) const EXTRA: &str = "extra ledger entry that advances the first sequence";
-
-/// Replaces the source files and syncs them; `commit` publishes them.
-pub(super) fn sync_texts(config: &Path, root: &FixtureRoot, texts: &[(&str, &str)]) {
-    let sources = root.join("sources");
-    std::fs::remove_dir_all(&sources).unwrap();
-    std::fs::create_dir_all(&sources).unwrap();
-    for (name, text) in texts {
-        std::fs::write(sources.join(name), text).unwrap();
-        let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-        root.embedding.insert_both(text, vector);
-    }
-    let sync = run(config, &["writer", "sync"]);
-    assert!(sync.status.success(), "{}", report(&sync));
-}
 
 /// `namespace delete --export` after writing the verified export it demands.
 async fn export_and_delete(config: &Path, root: &FixtureRoot) {
@@ -143,7 +128,7 @@ async fn export_and_delete(config: &Path, root: &FixtureRoot) {
         std::fs::write(file, bytes).unwrap();
     }
     let deleted = success(
-        &super::namespace_delete::quick_lease(config),
+        &super::namespaces::quick_lease(config),
         &[
             "writer",
             "namespace",
@@ -155,30 +140,10 @@ async fn export_and_delete(config: &Path, root: &FixtureRoot) {
     assert_eq!(deleted["deleted"], true, "{deleted}");
 }
 
-/// One search on the running reader: its publication and hits, or the
-/// refusal code.
-pub(super) fn served(client: &mut super::tools::Mcp) -> Result<(String, String), String> {
-    let result = client.call("search", json!({"query":"ledger"}));
-    if result["isError"] == true {
-        return Err(result["structuredContent"]["code"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned());
-    }
-    let content = &result["structuredContent"];
-    Ok((
-        content["metadata"]["publication_id"]
-            .as_str()
-            .unwrap()
-            .to_owned(),
-        content["hits"].to_string(),
-    ))
-}
-
 /// Polls the running reader until it serves `publication`. Every answer on
 /// the way is a refusal; none comes from another publication.
 fn await_publication(
-    client: &mut super::tools::Mcp,
+    client: &mut super::mcp::Mcp,
     publication: &str,
     forbidden: &[&str],
 ) -> String {
@@ -244,10 +209,10 @@ async fn running_reader_never_serves_a_replaced_namespace_incarnation(backend: B
         ],
     );
     success(&config, &["writer", "commit"]);
-    let first = super::coordination::publication(&config).await.1;
+    let first = super::hosts::publication(&config).await.1;
     assert_eq!(first.sequence, 2);
 
-    let mut client = super::tools::Mcp::open(&config);
+    let mut client = super::mcp::Mcp::open(&config);
     let (id, hits) = served(&mut client).unwrap();
     assert_eq!(id, first.publication_id);
     assert!(hits.contains(DOOMED) && hits.contains(EXTRA), "{hits}");
@@ -260,7 +225,7 @@ async fn running_reader_never_serves_a_replaced_namespace_incarnation(backend: B
         &[("kept.txt", KEPT), ("doomed.txt", DOOMED)],
     );
     success(&config, &["writer", "commit"]);
-    let restored = super::coordination::publication(&config).await.1;
+    let restored = super::hosts::publication(&config).await.1;
     assert_eq!(restored.sequence, 3);
     let hits = await_publication(&mut client, &restored.publication_id, &[EXTRA]);
     assert!(hits.contains(DOOMED), "{hits}");
@@ -281,7 +246,7 @@ async fn running_reader_never_serves_a_replaced_namespace_incarnation(backend: B
     );
     sync_texts(&config, &root, &[("kept.txt", KEPT)]);
     success(&config, &["writer", "commit"]);
-    let second = super::coordination::publication(&config).await.1;
+    let second = super::hosts::publication(&config).await.1;
     assert_eq!(second.sequence, 1);
     assert_ne!(second.publication_id, restored.publication_id);
     let hits = await_publication(&mut client, &second.publication_id, &[DOOMED, EXTRA]);
@@ -316,9 +281,9 @@ async fn running_reader_serves_a_replaced_namespace_at_the_same_lance_version_on
         &[("kept.txt", KEPT), ("doomed.txt", DOOMED)],
     );
     success(&config, &["writer", "commit"]);
-    let first = super::coordination::publication(&config).await.1;
+    let first = super::hosts::publication(&config).await.1;
     let log = root.join("reader.stderr");
-    let mut client = super::tools::Mcp::open_logged(&config, &log);
+    let mut client = super::mcp::Mcp::open_logged(&config, &log);
     let (id, hits) = served(&mut client).unwrap();
     assert_eq!(id, first.publication_id);
     assert!(hits.contains(DOOMED), "{hits}");
@@ -344,7 +309,7 @@ async fn running_reader_serves_a_replaced_namespace_at_the_same_lance_version_on
         ],
     );
     success(&config, &["writer", "commit"]);
-    let second = super::coordination::publication(&config).await.1;
+    let second = super::hosts::publication(&config).await.1;
     assert_ne!(second.publication_id, first.publication_id);
     assert_eq!(second.lance_version, first.lance_version);
     let hits = await_publication(&mut client, &second.publication_id, &[DOOMED]);
@@ -365,8 +330,8 @@ async fn running_reader_serves_a_replaced_namespace_at_the_same_lance_version_on
 #[ignore = "real HTTP MCP executable and local storage; scripts/ci"]
 async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version_on_local_storage()
 {
-    use super::api_keys::{Key, key_http, writer};
-    use super::http_mcp::Reader;
+    use super::api_key::{Key, key_http, writer};
+    use super::http_reader::Reader;
     let (config, root) = setup_sized(Backend::Local, 0);
     let key = Key::new("cursor-key", "FYRR_TEST_CURSOR_KEY", 1, "grp:allow");
     let text = std::fs::read_to_string(&config)
@@ -395,11 +360,11 @@ async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version
         write(&["keys"]);
     };
     publish("first ledger entry of 25 ");
-    let first = super::coordination::publication(&config).await.1;
+    let first = super::hosts::publication(&config).await.1;
 
     let fetch = json!({"source_id":"allowed","root_id":"ledger.txt"});
     let mut reader = Reader::start_appended(&config, &root, key_http).await;
-    let mut client = super::tools::Mcp::open(&config);
+    let mut client = super::mcp::Mcp::open(&config);
     let next_page = |answer: Value| {
         assert_eq!(answer["isError"], false, "{answer}");
         let content = &answer["structuredContent"];
@@ -420,11 +385,11 @@ async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version
     }
     other.stop().await;
     assert_eq!(
-        super::tools::Mcp::open(&config).call("fetch", stdio_cursor.clone())["isError"],
+        super::mcp::Mcp::open(&config).call("fetch", stdio_cursor.clone())["isError"],
         false
     );
 
-    let quick = super::namespace_delete::quick_lease(&config);
+    let quick = super::namespaces::quick_lease(&config);
     success(
         &quick,
         &[
@@ -436,7 +401,7 @@ async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version
         ],
     );
     publish("other ledger entry of 25 ");
-    let second = super::coordination::publication(&config).await.1;
+    let second = super::hosts::publication(&config).await.1;
     assert_eq!(second.lance_version, first.lance_version);
     assert_ne!(second.incarnation, first.incarnation);
     await_publication(&mut client, &second.publication_id, &["first"]);
@@ -475,7 +440,7 @@ async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn running_reader_opens_the_head_its_version_check_read_on_local_storage() {
-    use super::corrections::proxy_at_boundary;
+    use super::boundary::proxy_at_boundary;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let (config, root) = setup_sized(Backend::Local, 0);
@@ -484,7 +449,7 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
     success(&config, &["writer", "namespace", "create"]);
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("common.txt", FIRST)]);
     success(&config, &["writer", "commit"]);
-    let first = super::coordination::publication(&config).await.1;
+    let first = super::hosts::publication(&config).await.1;
     let (gate, hook) = held_head(2);
     let stop = Arc::new(AtomicBool::new(false));
     let (endpoint, proxy) = proxy_at_boundary("local-storage".into(), stop.clone(), hook);
@@ -494,7 +459,7 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
         .replace("local-storage", &endpoint)
         .replace("# fyrr-test-head-check = every", "");
     std::fs::write(&observed, text).unwrap();
-    let mut reader = super::tools::Mcp::open(&observed);
+    let mut reader = super::mcp::Mcp::open(&observed);
     let (id, hits) = served(&mut reader).unwrap();
     assert_eq!(id, first.publication_id);
     assert!(hits.contains(KEPT) && hits.contains(FIRST), "{hits}");
@@ -508,7 +473,7 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
     success(&config, &["writer", "commit"]);
     reader.signal("HUP");
     gate.entered();
-    let quick = super::namespace_delete::quick_lease(&config);
+    let quick = super::namespaces::quick_lease(&config);
     success(
         &quick,
         &[
@@ -527,7 +492,7 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
     ];
     sync_texts(&config, &root, &replacement);
     success(&config, &["writer", "commit"]);
-    let new = super::coordination::publication(&config).await.1;
+    let new = super::hosts::publication(&config).await.1;
     assert_eq!(first.lance_version, new.lance_version);
     assert_ne!(first.incarnation, new.incarnation);
     gate.release();
@@ -556,7 +521,7 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let fresh = {
-        let mut reader = super::tools::Mcp::open(&config);
+        let mut reader = super::mcp::Mcp::open(&config);
         let (id, hits) = served(&mut reader).unwrap();
         assert_eq!(id, new.publication_id);
         root_ids(hits)
@@ -568,39 +533,6 @@ async fn running_reader_opens_the_head_its_version_check_read_on_local_storage()
     drop(proxy);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(live, vec![fresh.clone(), fresh]);
-}
-
-/// Holds the first read of the head at `sequence`, after storage answered.
-pub(super) fn held_head(
-    sequence: u64,
-) -> (
-    super::corrections::RequestGate,
-    super::corrections::BoundaryHook,
-) {
-    super::corrections::RequestGate::new(move |request, body, after| {
-        if !after || !request.starts_with("GET ") || !request.contains("/head.json ") {
-            return false;
-        }
-        let Some(split) = body.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return false;
-        };
-        serde_json::from_slice::<Value>(&body[split + 4..])
-            .is_ok_and(|head| head["content"]["sequence"] == sequence)
-    })
-}
-
-/// Holds the first request for the dataset of `namespace`: a reader that opens
-/// it has read its head, manifest, policy and identity by then, and no row.
-pub(super) fn held_open(
-    namespace: &str,
-) -> (
-    super::corrections::RequestGate,
-    super::corrections::BoundaryHook,
-) {
-    let dataset = format!("/namespaces/{namespace}/dataset.lance/");
-    super::corrections::RequestGate::new(move |request, _, after| {
-        !after && request.contains(&dataset)
-    })
 }
 
 /// A namespace replaced while a reader opens it for the first time, between
@@ -627,12 +559,11 @@ async fn a_first_open_refuses_a_namespace_replaced_meanwhile_on_local_storage() 
     success(&both, &["writer", "namespace", "create"]);
     sync_texts(&both, &root, &[("kept.txt", FIRST)]);
     success(&both, &["writer", "commit"]);
-    let first = super::coordination::publication(&config).await.1;
+    let first = super::hosts::publication(&config).await.1;
 
     let (gate, hook) = held_open("dense-fixture");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (endpoint, proxy) =
-        super::corrections::proxy_at_boundary("local-storage".into(), stop, hook);
+    let (endpoint, proxy) = super::boundary::proxy_at_boundary("local-storage".into(), stop, hook);
     let observed = root.join("observed.toml");
     std::fs::write(
         &observed,
@@ -640,7 +571,7 @@ async fn a_first_open_refuses_a_namespace_replaced_meanwhile_on_local_storage() 
             .replace("# fyrr-test-head-check = every", ""),
     )
     .unwrap();
-    let reader = super::coordination::host_command(&observed)
+    let reader = super::hosts::host_command(&observed)
         .args(["reader", "search", "ledger"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -648,7 +579,7 @@ async fn a_first_open_refuses_a_namespace_replaced_meanwhile_on_local_storage() 
         .unwrap();
     gate.entered();
     success(
-        &super::namespace_delete::quick_lease(&config),
+        &super::namespaces::quick_lease(&config),
         &[
             "writer",
             "namespace",
@@ -660,7 +591,7 @@ async fn a_first_open_refuses_a_namespace_replaced_meanwhile_on_local_storage() 
     success(&config, &["writer", "namespace", "create"]);
     sync_texts(&config, &root, &[("kept.txt", SECOND)]);
     success(&config, &["writer", "commit"]);
-    let second = super::coordination::publication(&config).await.1;
+    let second = super::hosts::publication(&config).await.1;
     assert_eq!(second.lance_version, first.lance_version);
     assert_ne!(second.incarnation, first.incarnation);
     gate.release();
@@ -698,13 +629,13 @@ async fn running_reader_with_a_shared_head_check_follows_the_head_within_its_int
     success(&config, &["writer", "namespace", "create"]);
     sync_texts(&config, &root, &[("kept.txt", KEPT)]);
     success(&config, &["writer", "commit"]);
-    let first = super::coordination::publication(&config).await.1;
-    let mut client = super::tools::Mcp::open(&config);
+    let first = super::hosts::publication(&config).await.1;
+    let mut client = super::mcp::Mcp::open(&config);
     assert_eq!(served(&mut client).unwrap().0, first.publication_id);
 
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
     success(&config, &["writer", "commit"]);
-    let second = super::coordination::publication(&config).await.1;
+    let second = super::hosts::publication(&config).await.1;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         // Until the reader has switched, an answer is a refusal or comes
@@ -757,14 +688,14 @@ async fn reader_paused_past_its_version_check_answers_from_the_new_publication()
     success(&config, &["writer", "namespace", "create"]);
     sync_texts(&config, &root, &[("kept.txt", KEPT)]);
     success(&config, &["writer", "commit"]);
-    let first = super::coordination::publication(&config).await.1;
-    let mut client = super::tools::Mcp::open(&config);
+    let first = super::hosts::publication(&config).await.1;
+    let mut client = super::mcp::Mcp::open(&config);
     assert_eq!(served(&mut client).unwrap().0, first.publication_id);
 
     client.signal("STOP");
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
     success(&config, &["writer", "commit"]);
-    let second = super::coordination::publication(&config).await.1;
+    let second = super::hosts::publication(&config).await.1;
     // Longer than the check interval and the gap the reader takes for a pause.
     std::thread::sleep(std::time::Duration::from_secs(3));
     client.signal("CONT");
@@ -783,9 +714,9 @@ async fn running_http_reader_never_serves_a_revoked_grant_of_a_replaced_namespac
 }
 
 async fn running_http_replacement(backend: Backend) {
-    use super::coordination::worker_sync;
-    use super::http_mcp::{Issuer, Reader, fixture_for_issuer};
-    use super::incremental::{doc, input, publish};
+    use super::hosts::worker_sync;
+    use super::http_reader::{Issuer, Reader, fixture_for_issuer};
+    use super::incremental_source::{doc, input, publish};
     let (_, issuer_root) = setup_on(backend);
     let issuer = Issuer::new(&issuer_root).await;
     let (worker, commit, root, _) = fixture_for_issuer(&issuer.url, backend).await;
@@ -802,7 +733,7 @@ async fn running_http_replacement(backend: Backend) {
         .namespace
         .name;
     let root_id = format!("{namespace}-http-0");
-    let first = super::coordination::publication(&commit).await.1;
+    let first = super::hosts::publication(&commit).await.1;
     let mut reader =
         Reader::start_configured(&worker, &root, &issuer, 1000, 1000, false, true).await;
     let holder = issuer.token("subject-0", json!({}), json!({}));
@@ -853,12 +784,12 @@ async fn running_http_replacement(backend: Backend) {
         ],
     );
     publish(&commit);
-    let pull = super::coordination::host_command(&commit)
+    let pull = super::hosts::host_command(&commit)
         .args(["writer", "sync", "--directory"])
         .output()
         .unwrap();
     assert!(pull.status.success(), "{}", report(&pull));
-    let second = super::coordination::publication(&commit).await.1;
+    let second = super::hosts::publication(&commit).await.1;
     assert_ne!(second.publication_id, first.publication_id);
 
     // Until the reader serves the new namespace it refuses; afterwards the

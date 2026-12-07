@@ -1,9 +1,9 @@
 //! Native reader and MCP requests over real S3, using only a local fake provider.
-use super::tools::body;
+use super::mcp::body;
 use super::*;
 use common::embedding::Provider;
+use mcp::Mcp;
 use std::sync::atomic::Ordering;
-use tools::Mcp;
 
 fn configured(config: &Path, provider: &Provider, cap: u64) -> PathBuf {
     let text = configure_embedding(
@@ -25,7 +25,7 @@ fn query(text: &str) -> Value {
 #[ignore = "real executable, local fake embedding provider and local storage; scripts/ci"]
 async fn tools_embedding_empty_admission_and_namespace_profile_make_no_calls_on_storage() {
     let provider = Provider::open().await;
-    let (config, root, _) = tools::fixture();
+    let (config, root, _) = mcp::fixture();
     let live = configured(&config, &provider, 1000);
     let mut client = Mcp::open(&live);
     let empty = body(client.call("search", json!({"queries":["fixture private one", "fixture private two"],"sources":["denied"],"limit":4})));
@@ -109,7 +109,7 @@ async fn tools_embedding_empty_admission_and_namespace_profile_make_no_calls_on_
 #[ignore = "real executable, local fake embedding provider and local storage; scripts/ci"]
 async fn tools_embedding_provider_vector_the_namespace_cannot_store_is_not_cached_on_storage() {
     let provider = Provider::open().await;
-    let (config, root, _) = tools::fixture();
+    let (config, root, _) = mcp::fixture();
     let live = configured(&config, &provider, 1000);
     let mut huge = vec![1.0f32; 1024];
     huge[0] = 70_000.0;
@@ -198,7 +198,7 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
                 && post["dimensions"] == 512)
     );
     success(&config, &["writer", "commit"]);
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     assert_eq!(manifest.settings.embedding.dimensions, 512);
     let loaded = fyrr_core::config::load(&config).unwrap();
     let head = fyrr_reader::storage::optional_head(&loaded.config)
@@ -509,11 +509,11 @@ async fn tools_batch_claims_the_longest_lists_a_caller_may_read_on_storage() {
 /// readable by the reader's caller or not, and runs the reader's test of the claim
 /// of a batch of them.
 async fn multi_vector_claim(rows: &[(usize, bool)]) {
-    let (config, root, writer) = super::write_api::started("").await;
+    let (config, root, writer) = super::write_service::started("").await;
     mirrored(&config);
     posted(&writer, lists(rows, 0, true)).await;
     drop(writer);
-    let manifest = super::coordination::publication(&config).await.1;
+    let manifest = super::hosts::publication(&config).await.1;
     let longest = rows.iter().map(|&(length, _)| length as u64).max();
     assert_eq!(manifest.longest_lists.get("tokens").copied(), longest);
     reader_test_on(
@@ -528,19 +528,19 @@ async fn multi_vector_claim(rows: &[(usize, bool)]) {
 #[tokio::test]
 #[ignore = "real writer, namespace copy, publication of a multi-vector attribute and the serving memory budget"]
 async fn tools_batch_claims_the_lists_of_a_copied_namespace_on_storage() {
-    let (config, root, writer) = super::write_api::started("").await;
+    let (config, root, writer) = super::write_service::started("").await;
     mirrored(&config);
     posted(&writer, lists(&[(1024, true); 64], 0, true)).await;
     drop(writer);
-    let copy = super::namespace_copy::elsewhere(&config, "copy", None);
-    super::namespace_copy::copied(&config, &copy);
+    let copy = super::namespaces::elsewhere(&config, "copy", None);
+    super::namespaces::copied(&config, &copy);
     let text = std::fs::read_to_string(&copy).unwrap();
     let listen = text.lines().find_map(|line| line.strip_prefix("listen='"));
     let address = listen.unwrap().trim_end_matches('\'').parse().unwrap();
-    let writer = super::write_api::Writer::start(&copy, &root, address).await;
+    let writer = super::write_service::Writer::start(&copy, &root, address).await;
     posted(&writer, lists(&[(1, true)], 64, false)).await;
     drop(writer);
-    let manifest = super::coordination::publication(&copy).await.1;
+    let manifest = super::hosts::publication(&copy).await.1;
     assert_eq!(manifest.longest_lists.get("tokens").copied(), Some(1024));
     reader_test_on(
         &copy,
@@ -554,7 +554,7 @@ async fn tools_batch_claims_the_lists_of_a_copied_namespace_on_storage() {
 #[tokio::test]
 #[ignore = "real writer, publication of 3,000 rows and a warm reader"]
 async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
-    let (config, root, writer) = super::write_api::started("").await;
+    let (config, root, writer) = super::write_service::started("").await;
     mirrored(&config);
     posted(&writer, lists(&[(1, true); 3000], 0, true)).await;
     drop(writer);
@@ -572,7 +572,7 @@ async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
 #[tokio::test]
 #[ignore = "real writer, publication of a multi-vector attribute and the serving memory budget"]
 async fn tools_a_wide_multi_vector_batch_is_admitted_on_storage() {
-    let (config, root, writer) = super::write_api::started("").await;
+    let (config, root, writer) = super::write_service::started("").await;
     mirrored(&config);
     let axis = |at: usize, dimensions: usize| -> Vec<u8> {
         (0..dimensions)
@@ -634,15 +634,15 @@ fn lists(rows: &[(usize, bool)], first: usize, declares: bool) -> Value {
     body
 }
 
-async fn posted(writer: &super::write_api::Writer, body: Value) {
+async fn posted(writer: &super::write_service::Writer, body: Value) {
     let (status, answer) = writer
-        .post(super::write_api::WRITE_KEY, "dense-fixture", &body)
+        .post(super::write_service::WRITE_KEY, "dense-fixture", &body)
         .await;
     assert_eq!(status, 200, "{answer}");
 }
 
 fn parked_reader_test(selection: &str) {
-    let (config, root, _) = tools::fixture();
+    let (config, root, _) = mcp::fixture();
     reader_test_on(&config, selection);
     std::fs::remove_dir_all(root).unwrap();
 }

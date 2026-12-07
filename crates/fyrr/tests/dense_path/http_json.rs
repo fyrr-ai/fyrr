@@ -1,5 +1,5 @@
 //! The JSON query and fetch routes of the real reader executable: the gates of `/mcp`, plain JSON out.
-use super::http_mcp::{Issuer, Reader, fixture, fixture_with_documents};
+use super::http_reader::{Issuer, Reader, fixture, fixture_with_documents};
 use super::*;
 
 async fn post(reader: &Reader, token: &str, path: &str, body: &Value) -> reqwest::Response {
@@ -312,7 +312,7 @@ async fn identity_http_json_query_returns_every_record_and_caps_the_hits_per_aut
         ("hidden", vec!["alpha six"], "Ada", "usr:u1"),
     ]
     .map(|(id, texts, author, reader)| {
-        let mut document = super::incremental::doc(id, "r1", "");
+        let mut document = super::incremental_source::doc(id, "r1", "");
         document["texts"] = json!(texts);
         document["author"] = json!(author);
         document["readers"] = json!([reader]);
@@ -414,7 +414,7 @@ async fn identity_http_json_query_is_budgeted_by_its_body_on_storage() {
     let text = "alpha budget \"quoted\" line\n".repeat(80);
     let documents: Vec<_> = (0..8)
         .map(|n| {
-            let mut document = super::incremental::doc(&format!("budget-{n}"), "r1", "");
+            let mut document = super::incremental_source::doc(&format!("budget-{n}"), "r1", "");
             document["texts"] = json!([text]);
             document["readers"] = json!(["usr:u0"]);
             document

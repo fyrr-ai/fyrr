@@ -1,6 +1,6 @@
 //! Jira through the actual worker/reader and owned RustFS, using the one HTTP fake.
 //! Synced proofs cover published content, section audiences and revocation.
-use super::incremental::{publish, roots, source_roots, source_rows};
+use super::incremental_source::{publish, roots, source_roots, source_rows};
 use super::synthetic::{FIXED, SYNC, Server as Fake, connector_fixture};
 use super::*;
 use arrow_array::{Array, StringArray};
@@ -150,7 +150,7 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
     let (worker, commit, _root) = fixture(&fake, SYNC);
     fake.call("issue",json!({"identity":101,"summary":"fixture document 0","description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
     fake.call("comment",json!({"issue":101,"identity":201,"body":"fixture document 1","visibility":{"type":"group","identifier":"g1"}}));
-    super::identity::link_account(
+    super::directory::link_account(
         &worker,
         "jira",
         "atlassian.net:11111111-1111-4111-8111-111111111111:U001",
@@ -169,7 +169,7 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
     );
     publish(&commit);
     let root = "jira:11111111-1111-4111-8111-111111111111:issue:101";
-    let mut reader = super::tools::Mcp::open(&worker);
+    let mut reader = super::mcp::Mcp::open(&worker);
     for query in ["fixture query", "fixture document 1"] {
         let result = reader.call(
             "search",
@@ -230,7 +230,7 @@ async fn jira_sync_archived_issue_is_deleted_and_returns_hidden_until_its_rights
     for id in [101, 102, 103] {
         fake.call("issue", json!({"identity":id,"summary":format!("fixture document {}", id-101),"description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
     }
-    super::identity::link_account(
+    super::directory::link_account(
         &worker,
         "jira",
         "atlassian.net:11111111-1111-4111-8111-111111111111:U001",
@@ -250,9 +250,9 @@ async fn jira_sync_archived_issue_is_deleted_and_returns_hidden_until_its_rights
     publish(&commit);
     let root = |id: u32| format!("jira:11111111-1111-4111-8111-111111111111:issue:{id}");
     let readable = |id: u32| {
-        let mut reader = super::tools::Mcp::open(&worker);
+        let mut reader = super::mcp::Mcp::open(&worker);
         let result = reader.call("fetch", json!({"source_id":"jira","root_id":root(id)}));
-        !super::tools::body(result)["documents"]
+        !super::mcp::body(result)["documents"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -290,8 +290,8 @@ async fn jira_issue_key_attribute_finds_one_issue_for_a_permitted_subject_on_sto
     synced(&worker, &["--kind", "content"]);
     publish(&commit);
     let by_key = |key: &str| json!({"sources":["jira"],"attributes":[{"key":"jira.key","values":[key]}],"order":"updated_at","limit":10});
-    let mut reader = super::tools::Mcp::open(&worker);
-    let result = super::tools::body(reader.call("search", by_key("P1-101")));
+    let mut reader = super::mcp::Mcp::open(&worker);
+    let result = super::mcp::body(reader.call("search", by_key("P1-101")));
     let hits = result["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "one issue carries the key: {result}");
     assert_eq!(
@@ -302,7 +302,7 @@ async fn jira_issue_key_attribute_finds_one_issue_for_a_permitted_subject_on_sto
         hits[0]["source_uri"],
         "https://synthetic.atlassian.net/browse/P1-101"
     );
-    let result = super::tools::body(reader.call("search", by_key("P1-999")));
+    let result = super::mcp::body(reader.call("search", by_key("P1-999")));
     assert!(result["hits"].as_array().unwrap().is_empty());
     drop(reader);
 
@@ -319,8 +319,8 @@ async fn jira_issue_key_attribute_finds_one_issue_for_a_permitted_subject_on_sto
     )
     .unwrap();
     publish(&denied);
-    let mut reader = super::tools::Mcp::open(&denied);
-    let result = super::tools::body(reader.call("search", by_key("P1-101")));
+    let mut reader = super::mcp::Mcp::open(&denied);
+    let result = super::mcp::body(reader.call("search", by_key("P1-101")));
     assert!(
         result["hits"].as_array().unwrap().is_empty(),
         "a subject without the grant finds nothing: {result}"

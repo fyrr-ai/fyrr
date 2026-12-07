@@ -17,6 +17,17 @@ STORAGE_READER = [
     "local storage: reader version checks",
     "local storage: reader prewarm and API keys",
 ]
+# The rows the harness of the test modules selects: each that runs their cases.
+EVERY = [
+    "local: retrieval-publication",
+    "local: tools",
+    "local: identity",
+    *STORAGE_READER,
+    *WRITER,
+    "local: maintenance",
+    "local: incremental",
+    "external: keycloak",
+]
 SCRIPT = ROOT / "scripts/ci-rows-for-paths"
 loader = importlib.machinery.SourceFileLoader("ci_rows_for_paths", str(SCRIPT))
 rows = importlib.util.module_from_spec(importlib.util.spec_from_loader("ci_rows_for_paths", loader))
@@ -139,25 +150,11 @@ loader.exec_module(rows)
             ["local: retrieval-publication", "local: tools"],
         ),
         (["crates/fyrr/tests/dense_path/incremental/chunks.rs"], ["local: incremental"]),
-        # `local storage` modules build their fixtures with its helpers.
-        (
-            ["crates/fyrr/tests/dense_path/incremental.rs"],
-            [*STORAGE_READER, *WRITER, "local: incremental"],
-        ),
+        (["crates/fyrr/tests/dense_path/incremental.rs"], ["local: incremental"]),
         (["crates/fyrr/tests/dense_path/jira.rs"], []),
-        (
-            ["crates/fyrr/tests/dense_path.rs"],
-            [
-                "local: retrieval-publication",
-                "local: tools",
-                "local: identity",
-                *STORAGE_READER,
-                *WRITER,
-                "local: maintenance",
-                "local: incremental",
-                "external: keycloak",
-            ],
-        ),
+        (["crates/fyrr/tests/dense_path.rs"], EVERY),
+        # A helper that more than one module uses lives in the harness.
+        (["crates/fyrr/tests/dense_path/harness/hosts.rs"], EVERY),
         (["docs/connectors/jira.md", "CHANGELOG.md", "site/index.html"], []),
         (["connectors/src/fyrr_connectors/jira/connector.py"], []),
         (["crates/fyrr-writer/src/sync.rs", "crates/fyrr-core/src/config.rs"], []),
@@ -204,9 +201,10 @@ loader.exec_module(rows)
         "directory-ops-tests",
         "embedding-tests",
         "incremental-tests",
-        "incremental-helpers",
+        "incremental-module",
         "unmapped-tests",
         "harness",
+        "harness-module",
         "docs",
         "connector",
         "other",

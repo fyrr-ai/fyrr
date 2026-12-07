@@ -11,9 +11,9 @@ connectors selects no row.
 The map is short on purpose: it names the code whose breakage only full-tier
 rows have caught. The test modules each of those rows runs cases from, as
 `scripts/ci-cases.json` names them (`dense_path::<module>::`), select that row
-too, and the shared harness `crates/fyrr/tests/dense_path.rs` selects every
-row that runs cases from it. A row it selects runs whole, quick cases
-included. Patterns use `fnmatch`, where `*` also matches `/`.
+too, and the harness they share (`crates/fyrr/tests/dense_path.rs` and
+`dense_path/harness/`) selects every row that runs cases from them. A row it
+selects runs whole, quick cases included. Patterns use `fnmatch`, where `*` also matches `/`.
 """
 
 import fnmatch
@@ -39,7 +39,7 @@ STORAGE = WRITER + STORAGE_READER
 # Writer code that a reader row runs too, with that row (see `SOURCES`).
 WRITER_SERVICE = (*WRITER, "local storage: reader requests")
 TESTS = "crates/fyrr/tests/dense_path/"
-HARNESS = "crates/fyrr/tests/dense_path.rs"
+HARNESS = ("crates/fyrr/tests/dense_path.rs", TESTS + "harness/*")
 
 SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/*", READER),
@@ -97,9 +97,6 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-writer/src/python/prepared/*", STORAGE),
     ("crates/fyrr-writer/src/prepare.rs", STORAGE),
     ("crates/fyrr-writer/src/prepare/*", STORAGE),
-    # The fixtures every `local storage` module builds with (`fixture_host_at`,
-    # `publish_initial`, `envelopes`, `input`, `source_rows`).
-    ("crates/fyrr/tests/dense_path/incremental.rs", STORAGE),
     ("crates/fyrr-writer/src/maintenance.rs", MAINTENANCE),
     ("crates/fyrr-writer/src/maintenance/*", MAINTENANCE),
     # Applying content and listing batches.
@@ -123,7 +120,7 @@ def test_modules(manifest: dict, titles: set[str]) -> tuple[tuple[str, tuple[str
         for module in sorted({m for key in keys for m in re.findall(r"dense_path::(\w+)::", key)}):
             rows.setdefault(module, []).append(spec["title"])
     harness = tuple(dict.fromkeys(row for module in sorted(rows) for row in rows[module]))
-    return (HARNESS, harness), *(
+    return *((path, harness) for path in HARNESS), *(
         (TESTS + module + suffix, tuple(rows[module]))
         for module in sorted(rows)
         for suffix in (".rs", "/*")

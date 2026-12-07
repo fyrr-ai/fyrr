@@ -1,7 +1,7 @@
 //! Maintenance runs in turns: a write waits behind at most one step of it.
-use super::super::coordination::CommitProcess;
-use super::super::corrections::{BoundaryHook, ProxyGuard, proxy_at_boundary};
-use super::super::write_api::{
+use super::super::boundary::{BoundaryHook, ProxyGuard, proxy_at_boundary};
+use super::super::hosts::CommitProcess;
+use super::super::write_service::{
     WRITE_KEY, Writer, configure, enqueued, held_lease, objects, vector,
 };
 use super::*;

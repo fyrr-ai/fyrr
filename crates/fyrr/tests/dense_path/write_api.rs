@@ -1,250 +1,13 @@
 //! The document write API of the real writer executable: documents written
 //! over HTTP are published whole, searched, fetched and deleted.
-use super::coordination::{host_command, worker_command};
-use super::tools::{Mcp, body};
+use super::hosts::host_command;
+use super::mcp::{Mcp, body};
+use super::write_service::{
+    ADMIN_KEY, READ_KEY, SCOPED_KEY, WRITE_KEY, Writer, configure, embed, enqueued, held_lease,
+    hits, objects, publish_keys, run_when_free, secret, staged, started, storage, stored, vector,
+};
 use super::*;
-use reqwest::Client;
 use std::time::{Duration, Instant};
-
-const OPERATOR: &str = "owned-fixture-operator-token-only";
-
-pub(super) fn secret(n: usize) -> String {
-    format!("fyrr_key_{n:064}")
-}
-pub(super) const WRITE_KEY: usize = 41;
-pub(super) const READ_KEY: usize = 42;
-/// May write and, with `admin`, set conditions or write by filter.
-pub(super) const ADMIN_KEY: usize = 44;
-/// May write the namespaces whose names start with `shop-`.
-const SCOPED_KEY: usize = 43;
-/// May read the rows of `usr:x` and, with `admin`, measure recall.
-pub(super) const RECALL_KEY: usize = 45;
-
-/// A configuration without sources that writes through the API, with a key
-/// that may write and one that may only read.
-pub(super) fn configure(config: &Path, address: &std::net::SocketAddr, extra: &str) {
-    let text = std::fs::read_to_string(config).unwrap();
-    let base = &text[..text.find("[[sources]]").unwrap()];
-    std::fs::write(
-        config,
-        format!(
-            "{base}\n[namespace.write_api]\n{extra}\n\
-             [[identity.api_keys]]\nname='writer'\nkey={{env='FYRR_TEST_WRITE_KEY'}}\nroles=['write']\n\
-             [[identity.api_keys]]\nname='reader'\nkey={{env='FYRR_TEST_READ_KEY'}}\nreaders=['usr:x']\n\
-             [[identity.api_keys]]\nname='admin-writer'\nkey={{env='FYRR_TEST_ADMIN_KEY'}}\nroles=['write','admin']\n\
-             [[identity.api_keys]]\nname='recall-admin'\nkey={{env='FYRR_TEST_RECALL_KEY'}}\nroles=['read','admin']\nreaders=['usr:x']\n\
-             [[identity.api_keys]]\nname='scoped'\nkey={{env='FYRR_TEST_SCOPED_KEY'}}\nroles=['write']\nnamespace_prefix='shop-'\n\
-             [writer]\nthreads=2\n[writer.commit]\ncoalescing_timer='10m'\n\
-             [writer.serve.admin]\nlisten='{address}'\noperator_token={{env='FYRR_TEST_OPERATOR'}}\n"
-        ),
-    )
-    .unwrap();
-}
-
-pub(super) struct Writer {
-    pub(super) child: std::process::Child,
-    base: String,
-    client: Client,
-}
-impl Drop for Writer {
-    fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
-            .status();
-        let until = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < until {
-            if self.child.try_wait().unwrap().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-/// Publishes the keys of [`configure`].
-fn publish_keys(config: &Path) {
-    let keys = host_command(config)
-        .args(["writer", "keys"])
-        .env("FYRR_TEST_WRITE_KEY", secret(WRITE_KEY))
-        .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
-        .env("FYRR_TEST_SCOPED_KEY", secret(SCOPED_KEY))
-        .env("FYRR_TEST_ADMIN_KEY", secret(ADMIN_KEY))
-        .env("FYRR_TEST_RECALL_KEY", secret(RECALL_KEY))
-        .output()
-        .unwrap();
-    assert!(keys.status.success(), "{}", report(&keys));
-}
-
-impl Writer {
-    /// Publishes the keys, then serves.
-    pub(super) async fn start(config: &Path, root: &Path, address: std::net::SocketAddr) -> Self {
-        Self::start_with(config, root, address, &[]).await
-    }
-
-    pub(super) async fn start_with(
-        config: &Path,
-        root: &Path,
-        address: std::net::SocketAddr,
-        env: &[(&str, &str)],
-    ) -> Self {
-        publish_keys(config);
-        let child = worker_command(config)
-            .args(["writer", "serve", "--jobs", "1"])
-            .env("FYRR_TEST_WRITE_KEY", secret(WRITE_KEY))
-            .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
-            .env("FYRR_TEST_SCOPED_KEY", secret(SCOPED_KEY))
-            .env("FYRR_TEST_ADMIN_KEY", secret(ADMIN_KEY))
-            .env("FYRR_TEST_RECALL_KEY", secret(RECALL_KEY))
-            .env("FYRR_TEST_OPERATOR", OPERATOR)
-            .envs(env.iter().copied())
-            .stdout(std::fs::File::create(root.join("service.stdout")).unwrap())
-            .stderr(std::fs::File::create(root.join("service.stderr")).unwrap())
-            .spawn()
-            .unwrap();
-        let mut writer = Self {
-            child,
-            base: format!("http://{address}"),
-            client: Client::builder()
-                .timeout(Duration::from_secs(1200))
-                .build()
-                .unwrap(),
-        };
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while Instant::now() < deadline {
-            assert!(
-                writer.child.try_wait().unwrap().is_none(),
-                "the writer exited: {}",
-                std::fs::read_to_string(root.join("service.stderr")).unwrap()
-            );
-            // Up when it answers, even a refusal: the namespace may not exist yet.
-            let probe = writer.documents("dense-fixture").send().await;
-            if probe.is_ok_and(|response| response.status() == 401) {
-                return writer;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("writer HTTP startup deadline");
-    }
-
-    /// `PATCH /v1/namespaces/{namespace}` with `read_only`, repeated while the
-    /// committer holds the namespace lease.
-    async fn freeze(&self, key: usize, namespace: &str, read_only: bool) -> (u16, Value) {
-        for _ in 0..100 {
-            let answer = self.frozen(key, namespace, read_only).await;
-            if answer.0 != 503 {
-                return answer;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("the namespace lease stayed taken");
-    }
-
-    async fn frozen(&self, key: usize, namespace: &str, read_only: bool) -> (u16, Value) {
-        let response = self
-            .client
-            .patch(format!("{}/v1/namespaces/{namespace}", self.base))
-            .bearer_auth(secret(key))
-            .json(&json!({ "read_only": read_only }))
-            .send()
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        (status, response.json().await.unwrap_or(Value::Null))
-    }
-
-    /// `DELETE /v1/namespaces/{namespace}` with the name repeated in the body,
-    /// repeated while the committer holds the namespace lease.
-    async fn delete(&self, key: usize, namespace: &str) -> (u16, Value) {
-        for _ in 0..100 {
-            let answer = self.deleted(key, namespace).await;
-            if answer.0 != 503 {
-                return answer;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("the namespace lease stayed taken");
-    }
-
-    async fn deleted(&self, key: usize, namespace: &str) -> (u16, Value) {
-        let response = self
-            .client
-            .delete(format!("{}/v1/namespaces/{namespace}", self.base))
-            .bearer_auth(secret(key))
-            .json(&json!({ "namespace": namespace }))
-            .send()
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        (status, response.json().await.unwrap_or(Value::Null))
-    }
-
-    /// `POST /v1/namespaces/{namespace}/documents`, not sent yet.
-    fn documents(&self, namespace: &str) -> reqwest::RequestBuilder {
-        self.client
-            .post(format!("{}/v1/namespaces/{namespace}/documents", self.base))
-    }
-
-    pub(super) async fn post(&self, key: usize, namespace: &str, body: &Value) -> (u16, Value) {
-        let response = self
-            .documents(namespace)
-            .bearer_auth(secret(key))
-            .json(body)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        (status, response.json().await.unwrap_or(Value::Null))
-    }
-}
-
-/// The writer of an empty namespace on local storage, configured with `extra`.
-pub(super) async fn started(extra: &str) -> (PathBuf, FixtureRoot, Writer) {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, extra);
-    let writer = Writer::start(&config, &root, address).await;
-    (config, root, writer)
-}
-
-/// The directory of the configured namespace, on local storage.
-fn storage(config: &Path) -> PathBuf {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let storage = PathBuf::from(loaded.config.storage.uri.strip_prefix("file://").unwrap());
-    storage
-        .join("namespaces")
-        .join(&loaded.config.namespace.name)
-}
-
-/// The objects of the configured namespace under `prefix`, on local storage.
-pub(super) fn objects(config: &Path, prefix: &str) -> std::collections::BTreeSet<String> {
-    std::fs::read_dir(storage(config).join(prefix))
-        .into_iter()
-        .flatten()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        // A file that is being written has a temporary name.
-        .filter(|name| !name.contains('#'))
-        .collect()
-}
-
-/// Waits until `count` requests wrote the data files of their rows, which a
-/// request does before it waits for its publication.
-async fn staged(config: &Path, before: usize, count: usize) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while objects(config, "dataset.lance/data").len() < before + count {
-        assert!(Instant::now() < deadline, "the rows are not written");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-/// Waits until `count` requests wait for their publication. A request is handed to
-/// the committer before the next body is read, so the answer to an empty one comes
-/// after that: their rows alone are in storage earlier, while they are still checked.
-pub(super) async fn enqueued(writer: &Writer, config: &Path, before: usize, count: usize) {
-    staged(config, before, count).await;
-    let empty = writer.post(WRITE_KEY, "dense-fixture", &json!({})).await;
-    assert_eq!(empty, (400, json!({"error": "empty_request"})));
-}
 
 /// Waits until no other data files than `before` are left: those of a refused
 /// request are removed beside its answer.
@@ -265,36 +28,6 @@ async fn another(config: &Path, root: &Path, address: std::net::SocketAddr, name
     let logs = root.join(name);
     std::fs::create_dir_all(&logs).unwrap();
     Writer::start(&path, &logs, own).await
-}
-
-/// The lease of the namespace, which keeps the committer from publishing.
-pub(super) async fn held_lease(config: &Path) -> std::sync::Arc<fyrr_writer::lease::LeaseGuard> {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    loop {
-        match fyrr_writer::lease::LeaseGuard::acquire(&loaded.config).await {
-            Ok(lease) => return lease,
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    }
-}
-
-/// Embeddings of the texts the fixture will be asked for.
-pub(super) fn embed(root: &FixtureRoot, texts: &[&str]) {
-    for (n, text) in texts.iter().enumerate() {
-        let vector: Vec<f32> = (0..1024)
-            .map(|d| (((n + 2000) * (d + 7)) as f32).sin())
-            .collect();
-        root.embedding.insert_both(text, vector);
-    }
-}
-
-pub(super) fn hits(config: &Path, query: &str) -> Vec<String> {
-    success(config, &["reader", "search", query, "--limit", "10"])["hits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-        .collect()
 }
 
 #[tokio::test]
@@ -500,44 +233,6 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
     assert!(hits(&config, "blue shirt").contains(&"a1".to_owned()));
     let events = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(!events.contains("blue shirt"), "no text in the log");
-}
-
-/// The stored rows of the documents that pass `filter`, from the dataset the
-/// head serves.
-pub(super) async fn stored(config: &Path, filter: &str) -> arrow_array::RecordBatch {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
-        .await
-        .unwrap()
-        .unwrap();
-    let dataset = fyrr_reader::storage::pinned_with(&loaded.config, &head, None)
-        .await
-        .unwrap();
-    dataset
-        .scan()
-        .filter(&format!("source_id = '_api' AND ({filter})"))
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap()
-}
-
-/// Runs a writer command that needs the namespace's lease, which the service
-/// holds while it publishes: tries again until it is free.
-pub(super) async fn run_when_free(config: &Path, args: &[&str]) -> Value {
-    for _ in 0..40 {
-        let output = run(config, args);
-        if output.status.success() {
-            return serde_json::from_slice(&output.stdout).expect("JSON output");
-        }
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("committer_busy"),
-            "{}",
-            report(&output)
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("the namespace lease never came free");
 }
 
 /// A patch writes the attributes it names and leaves the document as stored:
@@ -1355,7 +1050,7 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
     // released, so the requests below are all prepared against the same document.
     let lease = held_lease(&config).await;
     let before = objects(&config, "dataset.lance/data").len();
-    let sequence = super::coordination::publication(&config).await.1.sequence;
+    let sequence = super::hosts::publication(&config).await.1.sequence;
     let owners = ["ann", "bob", "cy"];
     let release = async {
         enqueued(&writer, &config, before, owners.len()).await;
@@ -1375,7 +1070,7 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
         release,
     );
     assert_eq!(
-        super::coordination::publication(&config).await.1.sequence,
+        super::hosts::publication(&config).await.1.sequence,
         sequence + 1
     );
     let applied: Vec<_> = owners
@@ -1718,7 +1413,7 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
         })
     };
     let (observed, _observer) =
-        super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+        super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let service = root.join("service.toml");
     std::fs::write(
         &service,
@@ -1778,7 +1473,7 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
                 .collect();
             write(writer, &ids).await;
         }
-        versions.push(super::coordination::publication(&own).await.1.lance_version);
+        versions.push(super::hosts::publication(&own).await.1.lance_version);
         success(&own, &["writer", "verify"]);
     }
     write(&writer, &["i2-3-0".into()]).await;
@@ -1790,7 +1485,7 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
     refuse.store(true, Ordering::SeqCst);
     write(&writer, &["after-a-failed-commit".into()]).await;
     assert!(!refuse.load(Ordering::SeqCst), "no publication was refused");
-    let before = super::coordination::publication(&own).await.1;
+    let before = super::hosts::publication(&own).await.1;
     for args in [
         &["writer", "maintain"][..],
         &["writer", "restore", &before.publication_id],
@@ -1940,13 +1635,6 @@ async fn identity_write_api_writes_to_many_namespaces_from_one_process_on_storag
     assert_eq!(writer.post(SCOPED_KEY, "shop-e", &row).await.0, 200);
     assert_eq!(writer.post(SCOPED_KEY, "dense-fixture", &row).await.0, 403);
     assert_eq!(writer.post(WRITE_KEY, "Not_a_name", &row).await.0, 404);
-}
-
-/// A vector of `dimensions` numbers that no other `n` shares.
-pub(super) fn vector(n: usize, dimensions: usize) -> Vec<f32> {
-    (0..dimensions)
-        .map(|d| (((n + 3000) * (d + 5)) as f32).sin())
-        .collect()
 }
 
 #[tokio::test]
@@ -2320,7 +2008,7 @@ async fn identity_write_api_maintains_a_sparse_vector_attribute_on_storage() {
         assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
     }
     let maintained = run_when_free(&config, &["writer", "maintain"]).await;
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     let partitions = |name: &str| -> Vec<_> {
         manifest
             .indexes
@@ -2360,7 +2048,7 @@ async fn identity_write_api_builds_a_vector_index_when_the_first_vector_arrives_
         (200, json!({"upserted": 1, "deleted": 0}))
     );
     let index_names = async || -> Vec<String> {
-        let (_, manifest) = super::coordination::publication(&config).await;
+        let (_, manifest) = super::hosts::publication(&config).await;
         assert_eq!(manifest.schema_version.major, 6);
         manifest.indexes.iter().map(|i| i.name.clone()).collect()
     };
@@ -2439,7 +2127,7 @@ async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_s
             .await,
         (200, json!({"upserted": 1, "deleted": 0}))
     );
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     assert!(manifest.settings.namespace.fts_positions);
     // An existing namespace refuses an unknown key as it refuses a changed setting.
     assert_eq!(
@@ -2530,7 +2218,7 @@ async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
-    use super::coordination::publication;
+    use super::hosts::publication;
     use fyrr_core::limits::write::MAX_FILTER_WRITE_DOCUMENTS as MAX;
     let (config, root, writer) = started("open = true").await;
     let namespace = "dense-fixture";
@@ -2586,7 +2274,7 @@ async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
-    use super::coordination::publication;
+    use super::hosts::publication;
     const WRITERS: usize = 8;
     const REQUESTS: usize = 4;
     let (config, root, writer) = started("open = true").await;
@@ -2661,7 +2349,7 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on_storage() {
-    use super::coordination::publication;
+    use super::hosts::publication;
     const WRITERS: usize = 8;
     // A maintenance step between the writes would be a publication of its own.
     let (config, root, writer) = started("open = true\n[writer.serve]\nmaintenance = false").await;
@@ -3222,14 +2910,14 @@ async fn identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_a_publication_refused_after_a_stop_is_logged_on_storage() {
-    use super::corrections::{RequestGate, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxy_at_boundary};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
     success(&config, &["writer", "namespace", "create"]);
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let mut directory = super::identity::snapshot(&loaded.config, "snapshot");
-    directory.users.push(super::identity::user(
+    let mut directory = super::directory::snapshot(&loaded.config, "snapshot");
+    directory.users.push(super::directory::user(
         &loaded.config,
         "fixture@example.test",
     ));
@@ -3448,7 +3136,7 @@ async fn identity_write_api_processes_take_turns_beside_their_other_namespaces_o
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_removes_the_rows_that_storage_failed_to_take_on_storage() {
-    use super::corrections::{BoundaryHook, proxied, proxy_at_boundary};
+    use super::boundary::{BoundaryHook, proxied, proxy_at_boundary};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
@@ -3490,7 +3178,7 @@ async fn identity_write_api_removes_the_rows_that_storage_failed_to_take_on_stor
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_answers_before_the_rows_of_a_refused_write_are_removed_on_storage() {
-    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     for answered in [true, false] {
         let (config, root) = setup_sized(Backend::Local, 0);
@@ -3558,7 +3246,7 @@ async fn identity_write_api_answers_before_the_rows_of_a_refused_write_are_remov
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_storage() {
-    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
@@ -3593,10 +3281,7 @@ async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_
             json!({"upserted": 0, "deleted": 0, "patched": 1, "skipped": 0})
         )
     );
-    assert_eq!(
-        super::coordination::publication(&config).await.1.sequence,
-        2
-    );
+    assert_eq!(super::hosts::publication(&config).await.1.sequence, 2);
     drop(writer);
     let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(log.contains("code=head_cas_failed"), "{log}");
@@ -3610,7 +3295,7 @@ async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_counts_what_its_own_publication_applied_on_storage() {
-    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     for lost in [false, true] {
         let (config, root) = setup_sized(Backend::Local, 0);
@@ -3662,7 +3347,7 @@ async fn identity_write_api_counts_what_its_own_publication_applied_on_storage()
             ),
             "lost: {lost}"
         );
-        let (_, manifest) = super::coordination::publication(&config).await;
+        let (_, manifest) = super::hosts::publication(&config).await;
         assert_eq!(manifest.sequence, 3, "lost: {lost}");
         drop(writer);
         std::fs::remove_dir_all(root).unwrap();
@@ -3682,7 +3367,7 @@ enum Meanwhile {
 /// Two writes share a publication that refuses the second, whose rows are gone
 /// meanwhile, and its head's answer is lost, the head written or not.
 async fn lost_head(written: bool, meanwhile: Meanwhile) {
-    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
@@ -3761,7 +3446,7 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
     let other = usize::from(meanwhile != Meanwhile::Nothing);
     assert_eq!(count("other").await, other, "{case}");
     drop(writer);
-    let manifest = super::coordination::publication(&config).await.1;
+    let manifest = super::hosts::publication(&config).await.1;
     if meanwhile != Meanwhile::Cut {
         assert_eq!(manifest.sequence, 2 + other as u64, "{case}");
     }
@@ -3813,7 +3498,7 @@ async fn identity_write_api_a_head_whose_sequence_another_took_is_published_agai
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real HTTP, CLI and local storage; scripts/ci"]
 async fn identity_write_api_a_write_that_fails_anywhere_is_answered_once_on_storage() {
-    use super::corrections::{BoundaryHook, proxied, proxy_at_boundary};
+    use super::boundary::{BoundaryHook, proxied, proxy_at_boundary};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
@@ -3943,7 +3628,7 @@ async fn identity_write_api_creates_no_namespace_over_what_a_deleted_one_left_on
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real HTTP, CLI and local storage; scripts/ci"]
 async fn identity_write_api_creates_a_namespace_as_its_deletion_ends_on_storage() {
-    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
@@ -3997,7 +3682,7 @@ async fn identity_write_api_creates_a_namespace_as_its_deletion_ends_on_storage(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real HTTP and owned RustFS; scripts/ci"]
 async fn http_delete_needs_a_store_with_conditional_delete_on_real_s3() {
-    use super::corrections::{ResponseTransform, proxied, proxy_transform};
+    use super::boundary::{ResponseTransform, proxied, proxy_transform};
     use std::sync::{Arc, atomic::AtomicBool};
     let (config, root) = setup_sized(Backend::S3, 0);
     let address = free_address();
@@ -4033,7 +3718,7 @@ async fn http_delete_needs_a_store_with_conditional_delete_on_real_s3() {
 }
 
 async fn unread_for_a_moment(backend: Backend) {
-    use super::corrections::{BoundaryHook, proxied, proxy_at_boundary};
+    use super::boundary::{BoundaryHook, proxied, proxy_at_boundary};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     let (config, root) = setup_sized(backend, 0);
     let address = free_address();
@@ -4087,7 +3772,7 @@ async fn unread_for_a_moment(backend: Backend) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real HTTP, CLI and local storage; scripts/ci"]
 async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_storage() {
-    use super::corrections::{BoundaryHook, RequestGate, proxied, proxy_at_boundary};
+    use super::boundary::{BoundaryHook, RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     // The head whose answer is lost, written or not, and whether another process
     // publishes before the next try.
@@ -4179,7 +3864,7 @@ async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_stor
             let found = stored(&config, filter).await.num_rows();
             assert_eq!(found, count, "{case}: {filter}");
         }
-        let sequence = super::coordination::publication(&config).await.1.sequence;
+        let sequence = super::hosts::publication(&config).await.1.sequence;
         assert_eq!(sequence, 3 + u64::from(takeover), "{case}");
         let deadline = Instant::now() + Duration::from_secs(30);
         while lost != Some(false) && !objects(&config, "dataset.lance/data").is_disjoint(&rows) {
@@ -4246,7 +3931,7 @@ async fn identity_write_api_a_refusal_before_it_is_applied_leaves_nothing_on_sto
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwhile_on_storage() {
-    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     for queued in [true, false] {
         let (config, root) = setup_sized(Backend::Local, 0);
@@ -4346,7 +4031,7 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on_storage() {
-    use super::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
     let cases = [
         ("lance-not-sent", "/_versions/", false, false),
@@ -4427,7 +4112,7 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
         );
 
         // The killed writer cannot release its lease: advance past its deadline.
-        let (held, _) = super::coordination::publication(&config).await;
+        let (held, _) = super::hosts::publication(&config).await;
         let remaining = held.lease.unwrap().expires_at - fyrr_core::clock::now();
         fyrr_core::clock::advance(
             remaining.to_std().unwrap_or_default() + Duration::from_millis(50),
@@ -4471,7 +4156,7 @@ async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<Str
     use std::collections::{BTreeMap, BTreeSet};
     let loaded = fyrr_core::config::load(config).unwrap();
     let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let (head, mut manifest) = super::coordination::publication(config).await;
+    let (head, mut manifest) = super::hosts::publication(config).await;
     let dataset = fyrr_reader::storage::pinned_with(&loaded.config, &head, None)
         .await
         .unwrap();
@@ -4483,7 +4168,7 @@ async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<Str
             .unwrap();
         only_deletion_files_are_flagged(version.manifest());
         let native = version.load_indices().await.unwrap();
-        let described = super::coordination::described_indexes(&version).await;
+        let described = super::hosts::described_indexes(&version).await;
         for index in &manifest.indexes {
             let prefix = format!("_indices/{}/", index.uuid);
             let listed: BTreeMap<String, u64> = store
@@ -4582,7 +4267,7 @@ async fn identity_write_api_records_the_index_files_that_storage_lists_on_storag
     post(json!({"settings": settings, "upserts": [row(0), row(1), row(2)]})).await;
     post(json!({"upserts": [row(3)]})).await;
     post(json!({"upserts": [bare(4)]})).await;
-    let before = super::coordination::publication(&config).await.1;
+    let before = super::hosts::publication(&config).await.1;
     post(json!({"upserts": [row(5)], "deletes": ["r1"]})).await;
     // An index that a maintenance builds, on a column that holds no value.
     post(json!({"settings": {"attributes": {"late": "string"},
@@ -4613,14 +4298,14 @@ async fn identity_write_api_records_the_index_files_that_storage_lists_on_storag
 
     // The namespace and a copy of it are verified, searched and reported.
     embed(&root, &["bare"]);
-    let copy = super::namespace_copy::elsewhere(&config, "copy", None);
-    super::namespace_copy::copied(&config, &copy);
+    let copy = super::namespaces::elsewhere(&config, "copy", None);
+    super::namespaces::copied(&config, &copy);
     publish_keys(&copy);
     for config in [&config, &copy] {
         assert_eq!(success(config, &["writer", "verify"])["verified"], true);
         let found = hits(config, "bare");
         assert!(found.contains(&"r8".to_owned()), "{found:?}");
-        let reader = super::http_mcp::Reader::start_http(config, &root).await;
+        let reader = super::http_reader::Reader::start_http(config, &root).await;
         let url = format!("{}/v1/namespaces/dense-fixture", reader.base);
         let answer = reader.client.get(url).bearer_auth(secret(ADMIN_KEY)).send();
         let answer: Value = answer.await.unwrap().json().await.unwrap();

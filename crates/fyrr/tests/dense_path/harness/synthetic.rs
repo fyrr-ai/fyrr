@@ -1,7 +1,7 @@
 //! Owned synthetic connector APIs: process lifetime, handshake and control.
 
-use super::coordination::{command, committer_host, worker_command, worker_sync};
-use super::incremental::publish;
+use super::hosts::{command, committer_host, worker_command, worker_sync};
+use super::incremental_source::publish;
 use super::*;
 
 /// The permission keys of a connector's `[[sources]]` entry.

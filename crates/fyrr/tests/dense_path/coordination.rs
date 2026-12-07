@@ -1,211 +1,19 @@
 //! Real CLI crash boundaries against the local storage, using the existing proxy.
+use super::hosts::{
+    CommitProcess, command, committer_host, host_command, pinned_count, publication,
+    worker_command, worker_sync,
+};
 use super::*;
 use crate::common::Sentinels;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-// Test failures must not leave a stopped holder or a blocked proxy behind.
-pub(super) struct CommitProcess {
-    child: Option<std::process::Child>,
-    resume: Arc<AtomicBool>,
-}
-impl CommitProcess {
-    fn spawn(config: &Path, resume: Arc<AtomicBool>) -> Self {
-        Self::spawn_command(config, &["writer", "commit"], resume)
-    }
-    pub(super) fn spawn_command(config: &Path, args: &[&str], resume: Arc<AtomicBool>) -> Self {
-        let mut command = host_command(config);
-        command.args(args);
-        Self::from_command(command, resume)
-    }
-    pub(super) fn from_command(mut command: Command, resume: Arc<AtomicBool>) -> Self {
-        Self {
-            child: Some(
-                command
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap(),
-            ),
-            resume,
-        }
-    }
-    pub(super) fn child(&mut self) -> &mut std::process::Child {
-        self.child.as_mut().unwrap()
-    }
-    pub(super) fn finish(mut self) -> Output {
-        self.child.take().unwrap().wait_with_output().unwrap()
-    }
-    pub(super) fn finish_bounded(mut self) -> Output {
-        let child = self.child.take().unwrap();
-        let pid = child.id().to_string();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let waiter = std::thread::spawn(move || {
-            let _ = tx.send(child.wait_with_output());
-        });
-        let result = rx.recv_timeout(Duration::from_secs(60));
-        if result.is_err() {
-            let _ = Command::new("kill").args(["-KILL", &pid]).status();
-        }
-        waiter.join().unwrap();
-        result.expect("command completion watchdog").unwrap()
-    }
-}
-impl Drop for CommitProcess {
-    fn drop(&mut self) {
-        self.resume.store(true, Ordering::SeqCst);
-        if let Some(child) = &mut self.child {
-            let _ = Command::new("kill")
-                .args(["-CONT", &child.id().to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-pub(super) fn host_command(config: &Path) -> Command {
-    let mut command = Command::new(crate::common::binary());
-    command
-        .arg("--config")
-        .arg(config)
-        .current_dir(config.parent().unwrap());
-    command
-}
-
 fn host_commit(config: &Path) -> Output {
     host_command(config)
         .args(["writer", "commit"])
         .output()
         .unwrap()
-}
-
-pub(super) fn worker_command(config: &Path) -> Command {
-    let checkout = crate::common::repo();
-    let mut command = host_command(config);
-    command
-        .env("VIRTUAL_ENV", checkout.join("connectors/.venv"))
-        .env("PYTHONPATH", checkout.join("crates/fyrr/tests/providers"));
-    command
-}
-/// A `PYTHONPATH` for a worker that runs an earlier release of a connector:
-/// `patch` is Python that undoes what changed, run against the installed
-/// package. The embedded interpreter reads `sitecustomize` before it puts the
-/// virtual environment on its path, so this does it first.
-pub(super) fn earlier_release(config: &Path, patch: &str) -> String {
-    let dir = config.parent().unwrap().join("earlier-release");
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::write(
-        dir.join("sitecustomize.py"),
-        format!(
-            "import os, site, sysconfig\n\
-             venv = os.environ['VIRTUAL_ENV']\n\
-             site.addsitedir(sysconfig.get_path('purelib', vars={{'base': venv, 'platbase': venv}}))\n\
-             {patch}"
-        ),
-    )
-    .unwrap();
-    let providers = crate::common::test_providers();
-    format!("{}:{}", dir.display(), providers.display())
-}
-pub(super) fn command(config: &Path, args: &[&str]) -> Value {
-    let output = host_command(config).args(args).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("single JSON result")
-}
-pub(super) fn worker_sync(config: &Path, args: &[&str]) {
-    let output = worker_command(config)
-        .args(["writer", "sync"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "worker sync {args:?}: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-pub(super) fn committer_host(config: &Path, root: &Path) -> PathBuf {
-    let host = root.join("committer-host");
-    std::fs::create_dir(&host).unwrap();
-    let separate = host.join("fyrr.toml");
-    let text = std::fs::read_to_string(config)
-        .unwrap()
-        .replace(
-            &root.join("sources").display().to_string(),
-            &host.join("no-worker-files").display().to_string(),
-        )
-        .replace(
-            &root.join("mirror").display().to_string(),
-            &host.join("mirror").display().to_string(),
-        );
-    std::fs::write(&separate, text).unwrap();
-    separate
-}
-
-pub(super) async fn publication(config: &Path) -> (ServingHead, ContentManifest) {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let head: ServingHead =
-        fyrr_reader::storage::read_contract(store.as_ref(), &root.clone().join("head.json"))
-            .await
-            .unwrap();
-    let manifest = fyrr_reader::storage::read_contract(
-        store.as_ref(),
-        &object_store::path::Path::from(format!(
-            "{root}/{}",
-            head.content.as_ref().unwrap().manifest
-        )),
-    )
-    .await
-    .unwrap();
-    (head, manifest)
-}
-
-/// The column and the type of each index of `dataset` by its name, as Lance
-/// describes them.
-pub(super) async fn described_indexes(
-    dataset: &lance::Dataset,
-) -> std::collections::BTreeMap<String, (String, String)> {
-    use lance::index::DatasetIndexExt;
-    let described = dataset.describe_indices(None).await.unwrap();
-    described
-        .iter()
-        .map(|index| {
-            let field = i32::try_from(index.field_ids()[0]).unwrap();
-            let column = dataset.schema().field_by_id(field).unwrap().name.clone();
-            let kind = index.index_type().to_owned();
-            (index.name().to_owned(), (column, kind))
-        })
-        .collect()
-}
-
-pub(super) async fn pinned_count(config: &Path) -> usize {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let (head, _) = publication(config).await;
-    fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
-        loaded
-            .config
-            .storage
-            .object_store_options(&fyrr_core::config::ProcessEnvironment)
-            .unwrap(),
-        head.content.unwrap().lance_version,
-        None,
-    )
-    .await
-    .unwrap()
-    .count_rows(Some("source_id IN ('allowed', 'denied')".into()))
-    .await
-    .unwrap()
 }
 
 #[tokio::test]
@@ -249,7 +57,7 @@ async fn coordination_crash_boundaries_on_storage() {
             worker_sync(&worker, &["allowed"]);
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let (gate, hook) = corrections::RequestGate::rejecting(move |request, body, response| {
+        let (gate, hook) = boundary::RequestGate::rejecting(move |request, body, response| {
             let publication_put = boundary != "/head.json"
                 || serde_json::from_slice::<Value>(body)
                     .ok()
@@ -261,7 +69,7 @@ async fn coordination_crash_boundaries_on_storage() {
         });
         let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
         let (proxy, proxy_guard) =
-            corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+            boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
         let gate = gate; // Release a blocked request before joining the proxy on unwind.
         let proxied = committer.parent().unwrap().join("fault.toml");
         std::fs::write(
@@ -361,12 +169,12 @@ async fn coordination_busy_and_expired_holder_on_storage() {
         std::fs::remove_file(root.join("sources/0.txt")).unwrap();
         worker_sync(&worker, &["allowed"]);
         let stop = Arc::new(AtomicBool::new(false));
-        let (gate, hook) = corrections::RequestGate::new(move |request, _, after| {
+        let (gate, hook) = boundary::RequestGate::new(move |request, _, after| {
             after == pause_after && request.starts_with("PUT ") && request.contains("/_versions/")
         });
         let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
         let (proxy, proxy_guard) =
-            corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+            boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
         let gate = gate;
         let slow = committer.parent().unwrap().join("slow.toml");
         std::fs::write(
@@ -485,7 +293,7 @@ async fn coordination_stale_publish_preserves_authoritative_head(backend: Backen
                 }
             });
             let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-            let (proxy, proxy_guard) = corrections::proxy_transform(
+            let (proxy, proxy_guard) = boundary::proxy_transform(
                 endpoint.clone(),
                 Arc::new(AtomicBool::new(false)),
                 transform,
@@ -629,9 +437,8 @@ async fn coordination_foreign_native_commit_cannot_publish_head_on_real_s3() {
     let encoded_ns = ns.as_ref().replace('(', "%28").replace(')', "%29");
     let prefix = format!("PUT /{bucket}/{encoded_ns}/publications/");
     let head_request = format!("PUT /{bucket}/{encoded_ns}/head.json HTTP/1.1\r\n");
-    let (gate, pause) = corrections::RequestGate::new(move |request, _, after| {
-        after && request.starts_with(&prefix)
-    });
+    let (gate, pause) =
+        boundary::RequestGate::new(move |request, _, after| after && request.starts_with(&prefix));
     let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = heads.clone();
     let hook = Arc::new(move |request: &str, body: &[u8], after: bool| {
@@ -645,7 +452,7 @@ async fn coordination_foreign_native_commit_cannot_publish_head_on_real_s3() {
     });
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let (proxy, _proxy_guard) =
-        corrections::proxy_at_boundary(endpoint.clone(), Arc::new(AtomicBool::new(false)), hook);
+        boundary::proxy_at_boundary(endpoint.clone(), Arc::new(AtomicBool::new(false)), hook);
     let gate = gate;
     let proxied = root.join("foreign-lineage.toml");
     std::fs::write(
@@ -710,8 +517,8 @@ async fn coordination_foreign_native_commit_cannot_publish_head_on_real_s3() {
             .flatten()
             .all(|head| head.publication_id != pending.publication_id)
     );
-    let fetched = super::tools::body(
-        super::tools::Mcp::open(&committer)
+    let fetched = super::mcp::body(
+        super::mcp::Mcp::open(&committer)
             .call("fetch", json!({"source_id":"allowed","root_id":"0.txt"})),
     );
     assert_eq!(fetched["documents"].as_array().unwrap().len(), 1);
@@ -796,7 +603,7 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
         .unwrap();
     let pages = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = pages.clone();
-    let hook: corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: boundary::BoundaryHook = Arc::new(move |request, _, after| {
         if !after
             && request.starts_with("GET ")
             && request.contains("list-type=2")
@@ -811,7 +618,7 @@ async fn s3_conditional_writes_and_paginated_listing_are_visible() {
     });
     let endpoint = loaded.config.storage.endpoint.clone().unwrap();
     let (proxy, guard) =
-        corrections::proxy_at_boundary(endpoint.clone(), Arc::new(AtomicBool::new(false)), hook);
+        boundary::proxy_at_boundary(endpoint.clone(), Arc::new(AtomicBool::new(false)), hook);
     let observed_config = config.with_file_name("listing-observed.toml");
     std::fs::write(
         &observed_config,
@@ -982,7 +789,7 @@ async fn s3_every_written_object_is_logged_and_carries_the_kms_key() {
 #[test]
 #[ignore = "real CLI and RustFS; scripts/ci"]
 fn coordination_status_bounded_backlog_on_storage() {
-    let (worker, _, root) = super::incremental::fixture();
+    let (worker, _, root) = super::incremental_source::fixture();
     let mut sentinels = Sentinels::new();
     let marker = sentinels.mark("status-private-cursor");
     let result_path = root.join("status-counts.json");
@@ -1059,9 +866,9 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
     success(&config, &["writer", "keys"]);
     worker_sync(&config, &["allowed"]);
     success(&config, &["writer", "commit"]);
-    let storage = namespace_copy::storage_of(&config);
+    let storage = namespaces::storage_of(&config);
     let namespace = storage.join("namespaces/dense-fixture");
-    let backup = namespace_copy::elsewhere(&config, "newer", None);
+    let backup = namespaces::elsewhere(&config, "newer", None);
     let read = |path: &Path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap());
     // A newer minor of `current`, with a field that this build does not know. The
     // file is overwritten in place: the store keeps the version tag it carries.
@@ -1081,7 +888,7 @@ async fn coordination_documents_of_a_newer_minor_survive_the_older_writer_on_loc
     };
     let objects = || -> std::collections::BTreeMap<_, _> {
         let mut files = Vec::new();
-        namespace_copy::walk(&namespace, &mut files);
+        namespaces::walk(&namespace, &mut files);
         files
             .into_iter()
             .map(|file| (file.clone(), std::fs::read(file).unwrap()))

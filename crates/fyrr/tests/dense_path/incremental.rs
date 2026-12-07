@@ -1,8 +1,13 @@
 //! Incremental contracts through real executable processes and the owned RustFS.
-use super::coordination::{
+use super::boundary::writes_storage;
+use super::hosts::{
     command, committer_host, host_command, publication, worker_command, worker_sync,
 };
-use super::storage_budget::writes_storage;
+use super::incremental_source::{
+    doc, envelopes, fixture, fixture_host, fixture_host_at, fixture_on, initial, input,
+    many_readers, publish, publish_initial, roots, row_readers, rows, small_groups, source_roots,
+    source_rows, source_rows_at,
+};
 use super::*;
 use arrow_array::{Array, StringArray};
 use fyrr_core::connector::SyncKind;
@@ -79,7 +84,7 @@ fn field_documents(root: &Path) {
 
 /// The tools return a document's fields, filtering by `filter`.
 fn read_fields(worker: &Path, filter: Value) {
-    let mut client = super::tools::Mcp::open(worker);
+    let mut client = super::mcp::Mcp::open(worker);
     let found = client.call(
         "search",
         json!({"order":"updated_at","output":"metadata","filter":filter}),
@@ -223,14 +228,14 @@ async fn incremental_connector_title_has_a_full_text_index_on_storage() {
         "the title has a full-text index"
     );
 
-    super::write_api::embed(&root, &["alpha"]);
+    super::write_service::embed(&root, &["alpha"]);
     let keys = host_command(&commit)
         .args(["writer", "keys"])
         .env("FYRR_TEST_TITLE_KEY", key)
         .output()
         .unwrap();
     assert!(keys.status.success(), "{keys:?}");
-    let mut reader = super::http_mcp::Reader::start_http(&worker, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&worker, &root).await;
     let response = reader
         .client
         .post(format!("{}/v1/namespaces/title-fixture/query", reader.base))
@@ -322,161 +327,6 @@ async fn incremental_reader_refuses_a_policy_of_an_earlier_fyrr_by_name_on_stora
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("error: namespace_layout_old"), "{stderr}");
     std::fs::remove_dir_all(root).unwrap();
-}
-
-pub(super) fn fixture() -> (PathBuf, PathBuf, FixtureRoot) {
-    fixture_size(768)
-}
-pub(super) fn fixture_on(backend: Backend) -> (PathBuf, PathBuf, FixtureRoot) {
-    fixture_host_at(768, true, "dense-fixture", setup_on(backend))
-}
-fn fixture_size(documents: usize) -> (PathBuf, PathBuf, FixtureRoot) {
-    fixture_host(documents, true)
-}
-pub(super) fn fixture_host(
-    documents: usize,
-    publish_initial: bool,
-) -> (PathBuf, PathBuf, FixtureRoot) {
-    fixture_host_in_namespace(documents, publish_initial, "dense-fixture")
-}
-pub(super) fn fixture_host_in_namespace(
-    documents: usize,
-    publish_initial: bool,
-    namespace: &str,
-) -> (PathBuf, PathBuf, FixtureRoot) {
-    fixture_host_at(documents, publish_initial, namespace, setup())
-}
-
-pub(super) fn fixture_host_at(
-    documents: usize,
-    publish_initial: bool,
-    namespace: &str,
-    setup: (PathBuf, FixtureRoot),
-) -> (PathBuf, PathBuf, FixtureRoot) {
-    let (config, root) = setup;
-    for row in 768..documents {
-        std::fs::write(
-            root.join("sources").join(format!("{row}.txt")),
-            format!("fixture document {}", row % 768),
-        )
-        .unwrap();
-    }
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace(
-            "name = \"dense-fixture\"",
-            &format!("name = \"{namespace}\""),
-        )
-        .replace(
-            "stdio_user = \"fixture-subject\"",
-            "stdio_user = \"fixture@example.test\"",
-        );
-    std::fs::write(&config, format!("{text}\n[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n", root.join("input.json").display())).unwrap();
-    input(&root, json!({"epoch":0}));
-    super::coordination::command(&config, &["writer", "namespace", "create"]);
-    worker_sync(&config, &["allowed", "denied", "--full"]);
-    let commit = committer_host(&config, &root);
-    if publish_initial {
-        publish(&commit);
-    }
-    (config, commit, root)
-}
-
-pub(super) fn input(root: &Path, value: Value) {
-    std::fs::write(root.join("input.json"), serde_json::to_vec(&value).unwrap()).unwrap();
-}
-pub(super) fn doc(id: &str, revision: &str, text: &str) -> Value {
-    json!({"id":id,"revision":revision,"texts":[text]})
-}
-pub(super) fn publish(config: &Path) -> Value {
-    command(config, &["writer", "commit"])
-}
-
-pub(super) async fn rows(config: &Path) -> arrow_array::RecordBatch {
-    source_rows(config, "incremental").await
-}
-/// The published rows of one source.
-pub(super) async fn source_rows(config: &Path, source: &str) -> arrow_array::RecordBatch {
-    let (head, _) = publication(config).await;
-    source_rows_at(config, source, head.content.unwrap().lance_version).await
-}
-/// The rows of one source in the Lance version `version`.
-async fn source_rows_at(config: &Path, source: &str, version: u64) -> arrow_array::RecordBatch {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let ds = fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
-        loaded
-            .config
-            .storage
-            .object_store_options(&fyrr_core::config::ProcessEnvironment)
-            .unwrap(),
-        version,
-        None,
-    )
-    .await
-    .unwrap();
-    ds.scan()
-        .filter(&format!("source_id = '{source}'"))
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap()
-}
-pub(super) fn roots(batch: &arrow_array::RecordBatch) -> Vec<String> {
-    batch
-        .column_by_name("root_id")
-        .unwrap()
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap()
-        .iter()
-        .map(|v| v.unwrap().to_owned())
-        .collect()
-}
-pub(super) async fn source_roots(config: &Path, source: &str) -> Vec<String> {
-    let mut ids = roots(&source_rows(config, source).await);
-    ids.sort();
-    ids.dedup();
-    ids
-}
-pub(super) async fn envelopes(config: &Path) -> Vec<(object_store::path::Path, PreparedEnvelope)> {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let paths = fyrr_writer::commit::envelope_objects(&loaded.config)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|object| object.location);
-    let mut out = Vec::new();
-    for path in paths {
-        let envelope = fyrr_reader::storage::read_contract(store.as_ref(), &path)
-            .await
-            .unwrap();
-        out.push((path, envelope));
-    }
-    out
-}
-pub(super) fn initial(root: &Path) {
-    input(
-        root,
-        json!({"epoch":1,"content":[[doc("a","r1","fixture document 0"),doc("b","r1","fixture document 1")]],"permissions":[[{"id":"a","revision":"p1","readers":["grp:group"]},{"id":"b","revision":"p1","readers":["grp:group"]}]],"members":[{"users":[{"id":"u","email":"fixture@example.test","email_verification":"verified_corporate","active":true}],"groups":[{"id":"child","members":["usr:u"]},{"id":"group","members":["grp:child"]}]}]}),
-    );
-}
-pub(super) fn publish_initial(worker: &Path, commit: &Path, root: &Path) {
-    initial(root);
-    worker_sync(
-        worker,
-        &[
-            "incremental",
-            "--kind",
-            "content",
-            "--kind",
-            "permissions",
-            "--kind",
-            "members",
-        ],
-    );
-    publish(commit);
 }
 
 /// Requests for objects of the dataset by a commit of 60 or of 300 one-row envelopes
@@ -1921,7 +1771,7 @@ async fn incremental_read_only_namespace_publishes_a_revoke_and_refuses_content_
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let fetch = |root_id: &str| {
-        super::tools::Mcp::open(&worker).call(
+        super::mcp::Mcp::open(&worker).call(
             "fetch",
             json!({"source_id":"incremental","root_id":root_id}),
         )
@@ -1972,7 +1822,7 @@ async fn incremental_read_only_namespace_publishes_a_revoke_and_refuses_content_
 async fn incremental_row_revoke_refuses_the_session_pinned_before_it_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    let mut client = super::tools::Mcp::open(&worker);
+    let mut client = super::mcp::Mcp::open(&worker);
     let fetch = json!({"source_id":"incremental","root_id":"a"});
     let before = client.call("fetch", fetch.clone());
     assert_eq!(
@@ -2197,7 +2047,7 @@ async fn incremental_sub_envelope_cursor_recovery_and_atomic_chunk_groups_on_sto
         );
         let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let hook: super::corrections::BoundaryHook = Arc::new(move |request, body, after| {
+        let hook: super::boundary::BoundaryHook = Arc::new(move |request, body, after| {
             request.starts_with("PUT ")
                 && request.contains("/envelopes/")
                 && after == applied_without_response
@@ -2210,7 +2060,7 @@ async fn incremental_sub_envelope_cursor_recovery_and_atomic_chunk_groups_on_sto
                     })
         });
         let (proxy, thread) =
-            super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+            super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
         let proxied = root.join("fault.toml");
         std::fs::write(
             &proxied,
@@ -2219,7 +2069,7 @@ async fn incremental_sub_envelope_cursor_recovery_and_atomic_chunk_groups_on_sto
                 .replace(&endpoint, &proxy),
         )
         .unwrap();
-        let output = super::coordination::worker_command(&proxied)
+        let output = super::hosts::worker_command(&proxied)
             .args(["writer", "sync", "incremental", "--kind", "content"])
             .output()
             .unwrap();
@@ -2301,19 +2151,6 @@ async fn incremental_sub_envelope_cursor_recovery_and_atomic_chunk_groups_on_sto
              and their read is published whole, its rows written in steps"
         );
     }
-}
-
-pub(super) fn row_readers(batch: &arrow_array::RecordBatch, root: &str) -> Vec<String> {
-    let row = roots(batch).iter().position(|id| id == root).unwrap();
-    let readers = batch
-        .column_by_name("readers")
-        .unwrap()
-        .as_any()
-        .downcast_ref::<arrow_array::ListArray>()
-        .unwrap()
-        .value(row);
-    let readers = readers.as_any().downcast_ref::<StringArray>().unwrap();
-    readers.iter().map(|v| v.unwrap().to_owned()).collect()
 }
 
 /// The readers of the plain and of the restricted section of the two-section
@@ -2559,7 +2396,7 @@ async fn rejected_authorization(kind: SyncKind) {
         &root,
         json!({"epoch":41,"catch_revision_failure":"lookup_many"}),
     );
-    let failed = super::coordination::worker_command(&worker)
+    let failed = super::hosts::worker_command(&worker)
         .args(["writer", "sync", "incremental", "--kind", kind.as_str()])
         .output()
         .unwrap();
@@ -2742,8 +2579,7 @@ async fn rejected_authorization(kind: SyncKind) {
     std::fs::write(root.join("sources/0.txt"), "fixture document 4").unwrap();
     worker_sync(&worker, &["allowed", "--kind", "content"]);
     publish(&commit);
-    let receipt =
-        super::coordination::command(&commit, &["writer", "commit", "--receipt", &content_id]);
+    let receipt = super::hosts::command(&commit, &["writer", "commit", "--receipt", &content_id]);
     assert!(
         receipt.to_string().contains(&content_id),
         "{kind:?}: complete replacement receipt"
@@ -2767,7 +2603,7 @@ async fn rejected_authorization(kind: SyncKind) {
     if kind == SyncKind::Permissions {
         assert!(fyrr_writer::apply::tokens(&batch, row).unwrap().is_empty());
     }
-    let denied = super::tools::Mcp::open(&worker)
+    let denied = super::mcp::Mcp::open(&worker)
         .call("fetch", json!({"source_id":"incremental","root_id":"a"}));
     assert_eq!(
         denied["structuredContent"]["documents"],
@@ -2775,7 +2611,7 @@ async fn rejected_authorization(kind: SyncKind) {
         "{denied}"
     );
     if kind == SyncKind::Permissions {
-        let allowed = super::tools::Mcp::open(&worker)
+        let allowed = super::mcp::Mcp::open(&worker)
             .call("fetch", json!({"source_id":"incremental","root_id":"b"}));
         assert_eq!(
             allowed["structuredContent"]["documents"]
@@ -2818,7 +2654,7 @@ async fn rejected_authorization(kind: SyncKind) {
     publish(&commit);
     // No cursor confirmed it: it is neither applied nor rejected, and inert.
     assert_eq!(resolved(&commit, &late.envelope_id).await, (false, false));
-    let denied = super::tools::Mcp::open(&worker)
+    let denied = super::mcp::Mcp::open(&worker)
         .call("fetch", json!({"source_id":"incremental","root_id":"a"}));
     assert_eq!(denied["structuredContent"]["documents"], json!([]));
 }
@@ -2859,7 +2695,7 @@ async fn incremental_large_members_snapshot_passes_dry_run_and_a_prepared_run_on
     );
     input(&root, json!({"epoch": 3, "members": [part]}));
 
-    let dry = super::coordination::worker_command(&worker)
+    let dry = super::hosts::worker_command(&worker)
         .args([
             "writer",
             "sync",
@@ -2950,7 +2786,7 @@ async fn incremental_caught_revision_failure_fails_the_read_on_storage() {
             // Arm only when the provider calls the revision view, after admission
             // and recovery reads. The view reads the published rows, and a pending
             // content envelope that the kind's scan did not keep.
-            let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+            let hook: super::boundary::BoundaryHook = Arc::new(move |request, _, after| {
                 if !after
                     && (request.starts_with("GET ") || request.starts_with("HEAD "))
                     && (request.contains("/envelopes/") || request.contains("/data/"))
@@ -2963,7 +2799,7 @@ async fn incremental_caught_revision_failure_fails_the_read_on_storage() {
                 }
             });
             let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-            let (proxy, guard) = super::corrections::proxy_at_boundary(
+            let (proxy, guard) = super::boundary::proxy_at_boundary(
                 endpoint.clone(),
                 Arc::new(AtomicBool::new(false)),
                 hook,
@@ -2976,7 +2812,7 @@ async fn incremental_caught_revision_failure_fails_the_read_on_storage() {
                     .replace(&endpoint, &proxy),
             )
             .unwrap();
-            let output = super::coordination::worker_command(&proxied)
+            let output = super::hosts::worker_command(&proxied)
                 .args(["writer", "sync", "incremental", "--kind", kind.as_str()])
                 .output()
                 .unwrap();
@@ -3016,7 +2852,7 @@ async fn incremental_caught_refused_revision_request_fails_the_read_on_storage()
             &root,
             json!({"epoch":3,"catch_revision_failure":"lookup_many"}),
         );
-        let output = super::coordination::worker_command(&worker)
+        let output = super::hosts::worker_command(&worker)
             .args(["writer", "sync", "incremental", "--kind", kind.as_str()])
             .output()
             .unwrap();
@@ -3714,11 +3550,10 @@ async fn crash_after_the_first_version(commit: &Path) {
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
     let stop = Arc::new(AtomicBool::new(false));
-    let (gate, hook) = super::corrections::RequestGate::new(|request, _, after| {
+    let (gate, hook) = super::boundary::RequestGate::new(|request, _, after| {
         after && request.starts_with("PUT ") && request.contains("/_versions/")
     });
-    let (proxy, guard) =
-        super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    let (proxy, guard) = super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let gate = gate; // Release a blocked request before joining the proxy on unwind.
     let proxied = commit.parent().unwrap().join("crash.toml");
     std::fs::write(
@@ -3728,7 +3563,7 @@ async fn crash_after_the_first_version(commit: &Path) {
             .replace(&endpoint, &proxy),
     )
     .unwrap();
-    let mut process = super::coordination::CommitProcess::spawn_command(
+    let mut process = super::hosts::CommitProcess::spawn_command(
         &proxied,
         &["writer", "commit"],
         Arc::new(AtomicBool::new(false)),
@@ -4171,26 +4006,26 @@ fn observed(
 ) -> (
     PathBuf,
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    super::corrections::ProxyGuard,
+    super::boundary::ProxyGuard,
 ) {
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, _, after| {
         let line = request.lines().next().unwrap_or_default();
         if !after {
             seen.lock().unwrap().push(line.to_owned());
         }
         false
     });
-    let (proxy, guard) = super::corrections::proxy_at_boundary(
+    let (proxy, guard) = super::boundary::proxy_at_boundary(
         endpoint.clone(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    (super::corrections::proxied(commit, &proxy), requests, guard)
+    (super::boundary::proxied(commit, &proxy), requests, guard)
 }
 
 /// Before the first content, permissions envelopes wait for rows to be checked
@@ -4455,7 +4290,7 @@ async fn incremental_waiting_members_snapshots_are_read_twice_per_commit_on_stor
     one_row_groups(&commit);
     let requests = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = requests.clone();
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, _, after| {
         if !after {
             let line = request.lines().next().unwrap_or_default();
             seen.lock().unwrap().push(line.to_owned());
@@ -4464,8 +4299,7 @@ async fn incremental_waiting_members_snapshots_are_read_twice_per_commit_on_stor
     });
     let stop = Arc::new(AtomicBool::new(false));
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    let (proxy, guard) =
-        super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    let (proxy, guard) = super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let observed = commit.parent().unwrap().join("observed.toml");
     let config = std::fs::read_to_string(&commit).unwrap();
     std::fs::write(&observed, config.replace(&endpoint, &proxy)).unwrap();
@@ -4849,7 +4683,7 @@ async fn incremental_a_commit_reads_no_rejection_marker_on_storage() {
     add_source(&worker, "third");
     let reads = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = reads.clone();
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, _, after| {
         let line = request.lines().next().unwrap_or_default();
         if !after && line.starts_with("GET ") && line.contains("/rejections/") {
             seen.lock().unwrap().push(line.to_owned());
@@ -4858,8 +4692,7 @@ async fn incremental_a_commit_reads_no_rejection_marker_on_storage() {
     });
     let stop = Arc::new(AtomicBool::new(false));
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    let (proxy, guard) =
-        super::corrections::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    let (proxy, guard) = super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let observed = commit.parent().unwrap().join("observed.toml");
     let config = std::fs::read_to_string(&commit).unwrap();
     std::fs::write(&observed, config.replace(&endpoint, &proxy)).unwrap();
@@ -5352,8 +5185,8 @@ async fn incremental_copy_clears_the_chain_of_the_cursors_on_storage() {
             .is_some()
     );
     assert!(!publication(&commit).await.1.chains.is_empty());
-    let to = super::namespace_copy::elsewhere(&worker, "chain-copy", None);
-    super::namespace_copy::copied(&worker, &to);
+    let to = super::namespaces::elsewhere(&worker, "chain-copy", None);
+    super::namespaces::copied(&worker, &to);
     let copied = cursor_of(&to, SyncKind::Permissions).await;
     assert!(copied.last.is_none() && copied.cursor.is_none());
     assert!(copied.sequence > 0, "the numeric sequence is kept");
@@ -5839,24 +5672,6 @@ async fn identity_inputs_of(config: &Path) -> Vec<String> {
         .flatten()
         .map(|input| input.id)
         .collect()
-}
-
-/// Readers that, as the row of `a` states them, are over the bytes of a group.
-pub(super) fn many_readers() -> Vec<String> {
-    (0..4000).map(|n| format!("grp:reader-{n:05}")).collect()
-}
-
-/// The configuration that makes `many_readers` a row over the bytes of a group,
-/// for the committer: the worker, under the default bounds, writes the envelope
-/// that the committer refuses, as one prepared under larger bounds.
-pub(super) fn small_groups(configs: &[&PathBuf]) {
-    for config in configs {
-        let text = std::fs::read_to_string(config).unwrap().replace(
-            "[reader]",
-            "[writer]\ndocument_max_bytes='64KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
-        );
-        std::fs::write(config, text).unwrap();
-    }
 }
 
 /// A source alone in a namespace without a publication: the permissions envelope
@@ -6734,19 +6549,19 @@ async fn refused_links_cost(beside: Beside, budget: [[(usize, usize); 3]; 4]) {
     }
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let log = seen.clone();
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, _, after| {
         if !after {
             let line = request.lines().next().unwrap_or_default();
             log.lock().unwrap().push(line.to_owned());
         }
         false
     });
-    let (endpoint, _proxy) = super::corrections::proxy_at_boundary(
+    let (endpoint, _proxy) = super::boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    let counted = super::corrections::proxied(&commit, &endpoint);
+    let counted = super::boundary::proxied(&commit, &endpoint);
     let mut refused = Vec::<String>::new();
     let requests = |refused: &[String], action: &str| {
         seen.lock().unwrap().clear();
@@ -7837,12 +7652,12 @@ impl Run {
                 self.trace.push("copy".into());
                 self.check().await;
                 self.epoch += 1;
-                let to = super::namespace_copy::elsewhere(
+                let to = super::namespaces::elsewhere(
                     &self.worker,
                     &format!("schedule-{}-{}", self.seed, self.epoch),
                     None,
                 );
-                super::namespace_copy::copied(&self.worker, &to);
+                super::namespaces::copied(&self.worker, &to);
                 let here = self.visible().await;
                 let batch = rows(&to).await;
                 let readers = |root: &str| {
@@ -7861,7 +7676,7 @@ impl Run {
                 );
                 let copied = cursor_of(&to, SyncKind::Permissions).await;
                 assert!(copied.last.is_none(), "a copy has no chain");
-                std::fs::remove_dir_all(super::namespace_copy::storage_of(&to)).unwrap();
+                std::fs::remove_dir_all(super::namespaces::storage_of(&to)).unwrap();
                 std::fs::remove_file(&to).unwrap();
             }
             Step::OtherContent if published && !self.genesis => {
@@ -8508,7 +8323,7 @@ async fn schedule(seed: u64, genesis: bool, steps: &[Step], purge: bool) {
         run.recover().await;
     }
     // The storage of the fixture lives beside its root.
-    let storage = super::namespace_copy::storage_of(&run.worker);
+    let storage = super::namespaces::storage_of(&run.worker);
     std::fs::remove_dir_all(storage).unwrap();
     std::fs::remove_dir_all(&*run.root).unwrap();
 }
@@ -8628,15 +8443,15 @@ async fn incremental_a_lost_content_cursor_waits_for_a_publication_in_flight_on_
     // The committer stops once the manifest of r2 is written, before the head
     // names it, holding the namespace lease.
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    let (gate, hook) = super::corrections::RequestGate::new(|request, _, after| {
+    let (gate, hook) = super::boundary::RequestGate::new(|request, _, after| {
         after && request.starts_with("PUT /local/") && request.contains("/publications/")
     });
-    let (proxied_endpoint, proxy) = super::corrections::proxy_at_boundary(
+    let (proxied_endpoint, proxy) = super::boundary::proxy_at_boundary(
         endpoint,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         hook,
     );
-    let proxied = super::corrections::proxied(&commit, &proxied_endpoint);
+    let proxied = super::boundary::proxied(&commit, &proxied_endpoint);
     let committer = std::thread::spawn(move || command(&proxied, &["writer", "commit"]));
     gate.entered();
     lose_content_cursor(&worker).await;
@@ -8988,19 +8803,19 @@ async fn list_late(
     }
     input(root, json!({"epoch":2,"listing":listing}));
     let puts = AtomicUsize::new(0);
-    let (gate, hook) = super::corrections::RequestGate::new(move |request, _, after| {
+    let (gate, hook) = super::boundary::RequestGate::new(move |request, _, after| {
         !after
             && request.starts_with("PUT ")
             && request.contains("/envelopes/")
             && puts.fetch_add(1, Ordering::SeqCst) == landed
     });
-    let (proxy, guard) = super::corrections::proxy_at_boundary(
+    let (proxy, guard) = super::boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         std::sync::Arc::new(AtomicBool::new(false)),
         hook,
     );
     let gate = gate;
-    let late = worker_command(&super::corrections::proxied(worker, &proxy))
+    let late = worker_command(&super::boundary::proxied(worker, &proxy))
         .args(["writer", "sync", "incremental", "--kind", "reconcile"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -9092,7 +8907,7 @@ async fn killed_commit(commit: &Path, at: &'static str) {
     };
     let before = head().await.content.map_or(0, |p| p.sequence);
     // A head before that of the first publication only takes or renews the lease.
-    let (gate, hook) = super::corrections::RequestGate::new(move |request, body, after| {
+    let (gate, hook) = super::boundary::RequestGate::new(move |request, body, after| {
         after
             && request.starts_with("PUT ")
             && request.contains(at)
@@ -9100,14 +8915,14 @@ async fn killed_commit(commit: &Path, at: &'static str) {
                 || serde_json::from_slice::<Value>(body)
                     .is_ok_and(|head| head["content"]["sequence"].as_u64() == Some(before + 1)))
     });
-    let (proxy, guard) = super::corrections::proxy_at_boundary(
+    let (proxy, guard) = super::boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
     let gate = gate;
-    let mut committer = super::coordination::CommitProcess::spawn_command(
-        &super::corrections::proxied(commit, &proxy),
+    let mut committer = super::hosts::CommitProcess::spawn_command(
+        &super::boundary::proxied(commit, &proxy),
         &["writer", "commit"],
         Arc::new(AtomicBool::new(false)),
     );
@@ -9257,7 +9072,7 @@ async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on
         .collect();
     docs.extend((0..2).map(|d| doc(&format!("q{d}"), "r1", &"x".repeat(70 * 1024))));
     input(&root, json!({"epoch":5,"content":[docs]}));
-    let output = super::coordination::worker_command(&worker)
+    let output = super::hosts::worker_command(&worker)
         .args(["writer", "sync", "incremental", "--kind", "content"])
         .output()
         .unwrap();
@@ -9361,7 +9176,7 @@ async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_stora
     };
     grant(3);
     let log = root.join("objects.jsonl");
-    let output = super::coordination::host_command(&commit)
+    let output = super::hosts::host_command(&commit)
         .args(["writer", "commit"])
         .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)
         .output()
@@ -9673,7 +9488,7 @@ async fn incremental_an_envelope_replaced_then_gone_after_its_next_read_is_seen_
     let retiring_key = path.clone();
     let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = fired.clone();
-    let hook: super::corrections::BoundaryHook = std::sync::Arc::new(move |request, _, after| {
+    let hook: super::boundary::BoundaryHook = std::sync::Arc::new(move |request, _, after| {
         if after
             && go.exists()
             && request.contains(retiring_key.as_ref())
@@ -9688,12 +9503,12 @@ async fn incremental_an_envelope_replaced_then_gone_after_its_next_read_is_seen_
         }
         false
     });
-    let (endpoint, _proxy) = super::corrections::proxy_at_boundary(
+    let (endpoint, _proxy) = super::boundary::proxy_at_boundary(
         "local-storage".into(),
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         hook,
     );
-    let proxied = super::corrections::proxied(&worker, &endpoint);
+    let proxied = super::boundary::proxied(&worker, &endpoint);
     let mut child = worker_command(&proxied)
         .args(["writer", "sync", "incremental", "--kind", "content"])
         .stdout(std::process::Stdio::piped())
@@ -9936,7 +9751,7 @@ async fn incremental_a_commit_reads_each_waiting_envelope_once_on_real_s3() {
         .collect();
     assert_eq!(waiting.len(), 3);
     let log = root.join("s3-commit-reads.jsonl");
-    let output = super::coordination::host_command(&commit)
+    let output = super::hosts::host_command(&commit)
         .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)
         .args(["writer", "commit"])
         .output()
@@ -10028,7 +9843,7 @@ async fn incremental_an_envelope_changed_and_restored_around_its_read_is_seen_re
     let (hook_plain, hook_conditional) = (plain.clone(), conditional.clone());
     let hook_is_envelope = is_envelope.clone();
     // Before a GET is sent: its headers say whether it asks with an e-tag.
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, headers, after| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, headers, after| {
         if !after && hook_is_envelope(request) {
             let asks = String::from_utf8_lossy(headers)
                 .to_ascii_lowercase()
@@ -10044,7 +9859,7 @@ async fn incremental_an_envelope_changed_and_restored_around_its_read_is_seen_re
     });
     // Once it is answered, on the same thread: a plain read gets the changed
     // bytes, under an e-tag the restored object does not have.
-    let transform: super::corrections::ResponseTransform = Arc::new(move |request, response| {
+    let transform: super::boundary::ResponseTransform = Arc::new(move |request, response| {
         if !is_envelope(request) || !PLAIN.with(|plain| plain.replace(false)) {
             return;
         }
@@ -10074,13 +9889,13 @@ async fn incremental_an_envelope_changed_and_restored_around_its_read_is_seen_re
         bytes.extend_from_slice(&changed);
         *response = bytes;
     });
-    let (endpoint, _proxy) = super::corrections::proxy_transform(
+    let (endpoint, _proxy) = super::boundary::proxy_transform(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         transform,
         Some(hook),
     );
-    let proxied = super::corrections::proxied(&worker, &endpoint);
+    let proxied = super::boundary::proxied(&worker, &endpoint);
     let output = worker_command(&proxied)
         .args(["writer", "sync", "incremental", "--kind", "content"])
         .output()
