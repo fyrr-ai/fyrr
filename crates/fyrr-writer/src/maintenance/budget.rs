@@ -1,0 +1,233 @@
+//! The step cost model: what a maintenance step may take within its time budget.
+
+use crate::{Result, WriterError};
+
+use chrono::Utc;
+use futures::FutureExt;
+use fyrr_core::config::Config;
+use lance_index::vector::ivf::builder::recommended_num_partitions;
+
+// Rows × partitions × dimensions that a step encodes per second: a row is compared with every
+// centroid of the model. The slowest step measured on #319, its own work included: 150,000 rows
+// of 128 dimensions against 4,096 partitions in 104.0 s (350,000 rows took 80-108 s), on `writer
+// maintain`, cores 0-3, `writer.threads = 2`, a host at load 10 to 20. Re-measure with
+// `scripts/bench-scale` when the step changes.
+pub(super) const ENCODE_DISTANCES_PER_SECOND: f64 = 750e6;
+// Partitions² × `VECTOR_SAMPLE_RATE` × dimensions that training computes per second: k-means over
+// the sample and its loss against every centroid. Measured on #319: 4,096 partitions × 64 × 128
+// dimensions in 66-101 s, and 1,090 × 128 × 128 in 14.2 s.
+pub(super) const TRAIN_DISTANCES_PER_SECOND: f64 = 1.3e9;
+// Rows × dimensions that a step copies per second into one segment. The slowest measured on #319:
+// 3,000,000 rows of 128 dimensions in 37.7 s on a host at load 20.
+pub(super) const COPY_DIMENSIONS_PER_SECOND: f64 = 9.6e6;
+// Bytes of data files that a compaction reads, writes again and adds to every index per second,
+// against small models. The slowest step measured on #332: 80,000 rows of 500 words, 293 MB, in
+// 19.1 s, a debug build on tmpfs, a host at load 20; a third less for slower storage.
+pub(super) const REWRITE_BYTES_PER_SECOND: f64 = 10e6;
+// Bytes of full-text index files that a step merges into one segment per second: it decodes the
+// postings of every partition it merges and writes them again, so its time follows the bytes and
+// not the rows (a row of 240 words costs ten of 24). The slowest step measured on #319: 3,000,000
+// rows of 24 words, about 231 MB once merged, in 110.8 s, Lance 14, a host at load 10 to 20. On
+// Lance 15 a debug build merged 13 to 38 MB a second (#381). Re-measure with `scripts/bench-scale`:
+// a higher rate only makes the next run merge what there is into larger segments.
+pub(super) const TEXT_BYTES_PER_SECOND: f64 = 2e6;
+// A vector index gets a new model when its rows ask for this many times the partitions of the
+// model it has, or for Lance's ceiling: each model serves until the rows about double.
+pub(super) const MODEL_GROWTH: usize = 2;
+
+/// The work of one maintenance step, priced by `step_cost`.
+#[derive(Clone, Copy)]
+pub(super) enum Work<'a> {
+    /// Rows encoded into every vector index of `models`, each `(partitions, dimensions)`: an
+    /// encode step, the encoding of a step that trains, or a compaction.
+    Encode {
+        rows: u64,
+        models: &'a [(usize, usize)],
+    },
+    /// Data files read, written as new ones and added to the indexes that are no vector index.
+    Rewrite { bytes: u64 },
+    /// Rows of `dimensions` copied into one segment.
+    Copy { rows: u64, dimensions: usize },
+    /// Full-text segments of `rows`, whose files hold `bytes`, merged into one.
+    Text { rows: u64, bytes: u64 },
+    /// Training a model of `partitions` of `dimensions` on `VECTOR_SAMPLE_RATE` vectors each.
+    Train {
+        partitions: usize,
+        dimensions: usize,
+    },
+}
+
+/// The seconds `work` takes at the slowest rates measured, the one estimate every step, the
+/// compaction and `due` decide by. With `FYRR_TEST_STEP_ROWS` (debug builds) an encoded, copied or
+/// merged row costs one and the rest nothing, so that a test does not depend on how fast its host
+/// is.
+pub(super) fn step_cost(work: Work) -> f64 {
+    let test = test_env::<u64>("FYRR_TEST_STEP_ROWS").is_some();
+    match work {
+        Work::Encode { rows, models } if test => (rows * models.len().max(1) as u64) as f64,
+        Work::Encode { rows, models } => {
+            models
+                .iter()
+                .map(|&(partitions, dimensions)| rows as f64 * (partitions * dimensions) as f64)
+                .sum::<f64>()
+                / ENCODE_DISTANCES_PER_SECOND
+        }
+        Work::Copy { rows, .. } if test => rows as f64,
+        Work::Text { rows, bytes } if test => test_env::<f64>("FYRR_TEST_TEXT_ROW_BYTES")
+            .map_or(rows as f64, |row| bytes as f64 / row),
+        Work::Train { .. } | Work::Rewrite { .. } if test => 0.0,
+        Work::Rewrite { bytes } => bytes as f64 / REWRITE_BYTES_PER_SECOND,
+        Work::Copy { rows, dimensions } => {
+            rows as f64 * dimensions as f64 / COPY_DIMENSIONS_PER_SECOND
+        }
+        Work::Text { bytes, .. } => bytes as f64 / TEXT_BYTES_PER_SECOND,
+        Work::Train {
+            partitions,
+            dimensions,
+        } => {
+            (partitions * partitions * crate::commit::VECTOR_SAMPLE_RATE * dimensions) as f64
+                / TRAIN_DISTANCES_PER_SECOND
+        }
+    }
+}
+
+/// What a step's main work may cost: half of `step_max_duration`, in the units of `step_cost`.
+/// The other half covers opening the segments, writing the version and publishing it.
+pub(super) fn step_budget(config: &Config) -> f64 {
+    test_env::<u64>("FYRR_TEST_STEP_ROWS").map_or_else(
+        || {
+            config
+                .writer
+                .maintenance
+                .step_max_duration
+                .as_duration()
+                .as_secs_f64()
+                / 2.0
+        },
+        |rows| rows as f64,
+    )
+}
+
+/// `work` as one step: it ends after `step_max_duration`.
+pub(super) fn within_step<T>(
+    config: &Config,
+    work: impl Future<Output = Result<T>>,
+) -> impl Future<Output = Result<T>> {
+    tokio::time::timeout(
+        config.writer.maintenance.step_max_duration.as_duration(),
+        work,
+    )
+    .map(|result| result.unwrap_or(Err(WriterError::MaintenanceStepDeadline)))
+}
+
+/// The time since `at`; none if `at` is in the future.
+pub(crate) fn age(at: chrono::DateTime<Utc>) -> Option<std::time::Duration> {
+    (fyrr_core::clock::now() - at).to_std().ok()
+}
+
+/// Debug builds only: the test variable `name`, so that a test of small namespaces does not
+/// depend on how fast its host is. `FYRR_TEST_STEP_ROWS` fixes the rows a step encodes; with it,
+/// `FYRR_TEST_TEXT_ROW_BYTES` bytes of full-text files cost as much as a row.
+/// `FYRR_TEST_VECTOR_STEPS` ends a run's vector index steps after that many, so that a test can
+/// leave an index between two models. `FYRR_TEST_MODEL_PARTITIONS` is the most partitions a model
+/// grows to, as if training more did not fit a step.
+pub(super) fn test_env<T: std::str::FromStr>(name: &str) -> Option<T> {
+    if cfg!(debug_assertions) {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+    } else {
+        None
+    }
+}
+
+/// The most rows of which `work` (given for one row) fits `budget`, at least 1.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(super) fn rows_within(budget: f64, one_row: f64) -> u64 {
+    if one_row <= 0.0 {
+        return u64::MAX;
+    }
+    (budget / one_row).clamp(1.0, u64::MAX as f64) as u64
+}
+
+/// The rows a step copies into one segment of `dimensions`: 11,250,000 of 128 dimensions by
+/// default.
+pub(super) fn copy_rows(config: &Config, dimensions: usize) -> u64 {
+    rows_within(
+        step_budget(config),
+        step_cost(Work::Copy {
+            rows: 1,
+            dimensions,
+        }),
+    )
+}
+
+/// The partitions a model of `dimensions` grows to: Lance's ceiling of 4,096, or fewer where its
+/// training must fit a step's main work (about 1,720 of 1,024 dimensions by default).
+pub(super) fn largest_model(config: &Config, dimensions: usize) -> usize {
+    let ceiling = recommended_num_partitions(usize::MAX, 1);
+    let one = step_cost(Work::Train {
+        partitions: 1,
+        dimensions,
+    });
+    let fits = rows_within(step_budget(config), one) as f64;
+    usize::try_from(rows_within(fits.sqrt(), 1.0))
+        .unwrap_or(ceiling)
+        .min(test_env("FYRR_TEST_MODEL_PARTITIONS").unwrap_or(ceiling))
+        .min(ceiling)
+}
+
+/// What a compaction step rewrites: fragments, their rows and the bytes of their data files.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Extent {
+    pub(super) fragments: usize,
+    pub(super) rows: u64,
+    pub(super) bytes: u64,
+}
+
+impl Extent {
+    pub(super) fn and(self, other: Self) -> Self {
+        Self {
+            fragments: self.fragments + other.fragments,
+            rows: self.rows + other.rows,
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+}
+
+/// Whether one compaction step may rewrite `rows` in data files of `bytes`. Lance encodes them
+/// again into every vector index, so they must fit half a step against the largest models of all
+/// of them at once: no fragment it makes outgrows a later encode step, nor the half of one that
+/// the step that trains encodes. 107,000 rows for one column of 128 dimensions by default. With
+/// the rest of the work, the other indexes included, they must fit the step's whole main work.
+pub(super) fn compaction_fits(config: &Config, Extent { rows, bytes, .. }: Extent) -> bool {
+    let settings = &config.namespace.settings;
+    let encode: f64 = settings
+        .vectors
+        .iter()
+        .map(|(name, vector)| (name.as_str(), vector.dimensions))
+        .chain([("vector", config.embedding.dimensions)])
+        .map(|(name, dimensions)| {
+            let dimensions = dimensions as usize;
+            step_cost(Work::Encode {
+                rows: settings.vectors_held(name, rows, bytes),
+                models: &[(largest_model(config, dimensions), dimensions)],
+            })
+        })
+        .sum();
+    let budget = step_budget(config);
+    encode <= budget / 2.0 && encode + step_cost(Work::Rewrite { bytes }) <= budget
+}
+
+/// The widest vector column of the namespace.
+pub(super) fn max_dimensions(config: &Config) -> usize {
+    config
+        .namespace
+        .settings
+        .vectors
+        .values()
+        .map(|vector| vector.dimensions)
+        .chain([config.embedding.dimensions])
+        .max()
+        .unwrap_or(1) as usize
+}
