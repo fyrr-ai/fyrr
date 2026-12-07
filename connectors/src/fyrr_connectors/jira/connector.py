@@ -3,7 +3,6 @@
 import hashlib
 import json
 from dataclasses import replace
-from datetime import UTC, datetime
 
 from .._http import MAX_ENTRIES
 from ..arrow import Delete, Metadata, Section, Upsert, document_changes
@@ -21,11 +20,11 @@ from ..connector import (
 )
 from ..consistency import ConfirmedFacts
 from ..validate import ContractViolation
-from . import render
+from . import issues, render
 from .adf import ADFError
 from .auth import Identity
 from .client import ApiError, Client, number
-from .comments import Comment, visibility_signature
+from .comments import visibility_signature
 from .config import Scope, Settings
 from .feeds import Cursor, IssueBinding, fingerprint, rotation, stamp
 from .members import Directory, account_id, user_id
@@ -152,96 +151,6 @@ class Jira(Connector[Settings, Scope]):
         if self.graph is not None:
             self.graph.confirm()
 
-    def _fetch(self, identity, queued_project=None):
-        try:
-            issue = self.client.call(f"/issue/{identity}")
-        except ApiError as error:
-            if not error.gone or identity not in self.ids:
-                raise
-            return None
-        if (
-            not isinstance(issue, dict)
-            or number(issue.get("id")) != identity
-            or not isinstance(issue.get("fields"), dict)
-        ):
-            raise ValueError("jira_issue_identity_mismatch")
-        project_id = number(issue["fields"].get("project", {}).get("id"))
-        if queued_project is not None and project_id != queued_project:
-            raise ValueError("jira_issue_project_changed")
-        if (
-            not isinstance(issue.get("key"), str)
-            or not issue["key"]
-            or len(issue["key"].encode()) > 256
-        ):
-            raise ValueError("jira_issue_key_invalid")
-        if not self.scope.matches(issue):
-            return None
-        if self.scope.jql:
-            matches = list(
-                self.client.search(self._query(extra=f"id = {identity}"), reconcile=(identity,))
-            )
-            if not matches:
-                # A negative enhanced-search answer must surround a stable canonical read.
-                try:
-                    after = self.client.call(f"/issue/{identity}")
-                except ApiError as error:
-                    if error.gone:
-                        return None
-                    raise
-                if after != issue:
-                    raise ValueError("jira_scope_changed_during_read")
-                return None
-            if (
-                len(matches) != 1
-                or number(matches[0]["id"]) != identity
-                or number(matches[0]["fields"]["project"]["id"]) != project_id
-                or matches[0]["fields"]["updated"] != issue["fields"]["updated"]
-            ):
-                raise ValueError("jira_scope_membership_unproven")
-        project = self._project(project_id, known=identity in self.ids)
-        if project is None:
-            return None
-        return issue
-
-    def _canonical(self, identity, queued_project=None):
-        before = self._fetch(identity, queued_project)
-        if before is None:
-            return None, ()
-        comments = Comment.read(self.client, identity, self.scope.skip_comment_authors)
-        after = self._fetch(identity, number(before["fields"]["project"]["id"]))
-        if after != before:
-            raise ValueError("jira_issue_changed_during_read")
-        return after, comments
-
-    def _query(self, lower=0, upper=None, extra=""):
-        query = "(" + self.scope.query() + ")"
-        if self.scope.issue_types:
-            query += " AND issuetype in (" + ",".join(map(str, self.scope.issue_types)) + ")"
-        if self.scope.labels:
-            query += " AND labels in (" + ",".join(json.dumps(v) for v in self.scope.labels) + ")"
-        # Explicit UTC literals; overlap accounts for Jira JQL minute precision.
-        if lower:
-            query += (
-                ' AND updated >= "'
-                + datetime.fromtimestamp(max(0, lower - 120), UTC).strftime("%Y-%m-%d %H:%M")
-                + '"'
-            )
-        if upper is not None:
-            query += (
-                ' AND updated <= "'
-                + datetime.fromtimestamp(upper + 60, UTC).strftime("%Y-%m-%d %H:%M")
-                + '"'
-            )
-        if extra:
-            query += " AND " + extra
-        return query
-
-    def _candidates(self, lower=0, upper=None, extra=""):
-        return {
-            number(item["id"]): item
-            for item in self.client.search(self._query(lower, upper, extra))
-        }
-
     def _change(self, issue, comments):
         identity = number(issue["id"])
         project = self.projects[number(issue["fields"]["project"]["id"])]
@@ -307,7 +216,7 @@ class Jira(Connector[Settings, Scope]):
         )
         full = not self.state.full or upper - self.state.full >= 43200
         lower = 0 if full else self.state.updated
-        candidates = self._candidates(lower, upper)
+        candidates = issues.candidates(self, lower, upper)
         for identity in rotated:
             candidates.setdefault(identity, None)
         observed = {}
@@ -321,15 +230,18 @@ class Jira(Connector[Settings, Scope]):
                 readings = {}
                 for _ in range(3):
                     for identity, hint in hints.items():
-                        issue, comments = self._canonical(
-                            identity, number(hint["fields"]["project"]["id"]) if hint else None
+                        issue, comments = issues.canonical(
+                            self,
+                            identity,
+                            number(hint["fields"]["project"]["id"]) if hint else None,
                         )
                         readings[identity] = (issue, comments)
                         if issue or hint:
                             updated = (issue or hint)["fields"]["updated"]
                             stamp(updated)
                             observed[identity] = updated
-                    catchup = self._candidates(
+                    catchup = issues.candidates(
+                        self,
                         lower,
                         self.client.now,
                         extra="id in (" + ",".join(map(str, chunk)) + ")",
@@ -365,7 +277,7 @@ class Jira(Connector[Settings, Scope]):
                 if batcher:
                     self._confirm()
                     yield ContentBatch(changes=batcher.take()[1], cursor=durable)
-            catchup = self._candidates(lower, self.client.now)
+            catchup = issues.candidates(self, lower, self.client.now)
             candidates = {
                 identity: item
                 for identity, item in catchup.items()
@@ -395,7 +307,7 @@ class Jira(Connector[Settings, Scope]):
         before: dict[int, tuple[tuple, tuple]] = {}
         roots = set()
         for _ in range(3):
-            census = self._candidates(upper=self.client.now)
+            census = issues.candidates(self, upper=self.client.now)
             bindings = {}
             hints = {identity: _mark(hint) for identity, hint in census.items()}
             # Search can lag. An issue whose hint did not move since the pass
@@ -405,7 +317,7 @@ class Jira(Connector[Settings, Scope]):
             unchanged = set()
             for offset in range(0, len(same), RECONCILE_IDS):
                 ids = same[offset : offset + RECONCILE_IDS]
-                query = self._query(extra="id in (" + ",".join(map(str, ids)) + ")")
+                query = issues.query(self, extra="id in (" + ",".join(map(str, ids)) + ")")
                 for item in self.client.search(query, reconcile=ids):
                     identity = number(item["id"])
                     if identity in before and before[identity][0] == _mark(item):
@@ -414,7 +326,7 @@ class Jira(Connector[Settings, Scope]):
                 if identity in unchanged:
                     bindings[identity] = before[identity][1]
                     continue
-                issue = self._fetch(identity, number(hint["fields"]["project"]["id"]))
+                issue = issues.fetch(self, identity, number(hint["fields"]["project"]["id"]))
                 if issue:
                     bindings[identity] = (
                         number(issue["fields"]["project"]["id"]),
@@ -422,11 +334,11 @@ class Jira(Connector[Settings, Scope]):
                     )
             # Independently check every missing acknowledged/pending root.
             for identity in self.ids.keys() - bindings.keys():
-                issue = self._fetch(identity)
+                issue = issues.fetch(self, identity)
                 if issue:
                     match = list(
                         self.client.search(
-                            self._query(extra=f"id = {identity}"), reconcile=(identity,)
+                            issues.query(self, extra=f"id = {identity}"), reconcile=(identity,)
                         )
                     )
                     if match:
@@ -437,7 +349,7 @@ class Jira(Connector[Settings, Scope]):
                     # Enhanced search reconciles this specific ID, and a direct read
                     # answers for an archived issue too; verify the canonical binding
                     # did not change around the negative answer.
-                    elif self._fetch(identity) != issue:
+                    elif issues.fetch(self, identity) != issue:
                         raise ValueError("jira_listing_membership_unproven")
             # A project that moved during the pass leaves nothing of it to reuse.
             held = self._projects_held()
@@ -501,6 +413,53 @@ class Jira(Connector[Settings, Scope]):
             identity: IssueBinding.from_revision(revision)
             for identity, revision in self.ids.items()
         }
+        projects = self._access_projects(graph, descriptors)
+        before_hash = graph.membership_hash()
+        holder_types = graph.holder_type_hash()
+        upper = self.client.now
+        lower = 0 if not self.state.full or upper - self.state.full >= 43200 else self.state.updated
+        candidates = issues.candidates(self, lower, upper)
+        rotated, marker, complete = rotation(
+            self.ids, self.state.marker, upper - self.state.step if self.state.step else 900
+        )
+        for identity in rotated:
+            candidates.setdefault(identity, None)
+        # A policy change must revoke direct users now, not on the next rotation.
+        if self.state.policies != before_hash or self.state.holder_types != holder_types:
+            self._access_revoked(graph, descriptors, projects, candidates, holder_types)
+        documents = self._access_documents(graph, descriptors, candidates, lower)
+        for identity, binding in descriptors.items():
+            if binding and binding.project in self.gone:
+                documents[identity] = DocumentPermission(
+                    root_id=self._root(identity),
+                    permission_revision=digest(["gone"]),
+                    readers=(),
+                    containers=(),
+                )
+        if not self._projects_held():
+            raise ValueError("jira_project_changed_during_read")
+        groups = graph.finish()
+        grants = self._access_grants(graph, projects)
+        self.state.updated = upper
+        if lower == 0:
+            self.state.full = upper
+        self.state.marker = marker
+        self.state.step = self.client.now
+        if complete or not self.state.start:
+            self.state.start = self.client.now
+        self.state.policies = graph.membership_hash()
+        self.state.holder_types = holder_types
+        return (
+            tuple(documents.values()),
+            tuple(grants),
+            groups,
+            graph.directory.users(self.settings),
+        )
+
+    def _access_projects(self, graph, descriptors):
+        """The projects of the scope and of what is published, with their policies
+        and the audiences of the published bindings in `graph`; the ones gone are
+        noted."""
         bound = {b.project for b in descriptors.values() if b}
         projects = set(self.scope.projects) | bound
         if self.scope.projects:
@@ -521,71 +480,70 @@ class Jira(Connector[Settings, Scope]):
             graph.audience(binding.project, binding.level)
             for target in binding.targets:
                 graph.audience(binding.project, binding.level, target)
-        before_hash = graph.membership_hash()
-        holder_types = graph.holder_type_hash()
-        upper = self.client.now
-        lower = 0 if not self.state.full or upper - self.state.full >= 43200 else self.state.updated
-        candidates = self._candidates(lower, upper)
-        rotated, marker, complete = rotation(
-            self.ids, self.state.marker, upper - self.state.step if self.state.step else 900
-        )
-        for identity in rotated:
-            candidates.setdefault(identity, None)
-        # A policy change must revoke direct users now, not on the next rotation.
-        if self.state.policies != before_hash or self.state.holder_types != holder_types:
-            for project in sorted(projects - self.gone):
-                graph.project(project)
-                if self.state.holder_types != holder_types:
-                    candidates.update(self._candidates(extra=f"project = {project}"))
-                    continue
-                levels = set(graph.levels[project]) | {
-                    b.level
-                    for b in descriptors.values()
-                    if b and b.project == project and b.level is not None
-                }
-                for level in levels:
-                    candidates.update(
-                        self._candidates(extra=f"project = {project} AND level = {level}")
+        return projects
+
+    def _access_revoked(self, graph, descriptors, projects, candidates, holder_types):
+        """Adds to `candidates` every issue a changed policy may revoke a reader
+        of: a policy change must revoke direct users now, not on the next rotation."""
+        for project in sorted(projects - self.gone):
+            graph.project(project)
+            if self.state.holder_types != holder_types:
+                candidates.update(issues.candidates(self, extra=f"project = {project}"))
+                continue
+            levels = set(graph.levels[project]) | {
+                b.level
+                for b in descriptors.values()
+                if b and b.project == project and b.level is not None
+            }
+            for level in levels:
+                candidates.update(
+                    issues.candidates(self, extra=f"project = {project} AND level = {level}")
+                )
+            # Previously dynamic bindings also need a record when their holder disappears.
+            old = [
+                identity
+                for identity, b in descriptors.items()
+                if b and b.project == project and b.dynamic and b.level is None
+            ]
+            for offset in range(0, len(old), 100):
+                values = old[offset : offset + 100]
+                candidates.update(
+                    issues.candidates(
+                        self,
+                        extra="project = "
+                        + str(project)
+                        + " AND id in ("
+                        + ",".join(map(str, values))
+                        + ")",
                     )
-                # Previously dynamic bindings also need a record when their holder disappears.
-                old = [
-                    identity
-                    for identity, b in descriptors.items()
-                    if b and b.project == project and b.dynamic and b.level is None
-                ]
-                for offset in range(0, len(old), 100):
-                    values = old[offset : offset + 100]
-                    candidates.update(
-                        self._candidates(
-                            extra="project = "
-                            + str(project)
-                            + " AND id in ("
-                            + ",".join(map(str, values))
-                            + ")"
-                        )
+                )
+            terms = []
+            for holder in graph.rules[project]:
+                kind = holder["type"]
+                if kind in ("reporter", "assignee"):
+                    terms.append(kind + " IS NOT EMPTY")
+                elif kind in ("userCF", "groupCF"):
+                    value = field_id(holder)
+                    terms.append("cf[" + value[12:] + "] IS NOT EMPTY")
+            if terms:
+                candidates.update(
+                    issues.candidates(
+                        self,
+                        extra=f"project = {project} AND level IS EMPTY AND ("
+                        + " OR ".join(terms)
+                        + ")",
                     )
-                terms = []
-                for holder in graph.rules[project]:
-                    kind = holder["type"]
-                    if kind in ("reporter", "assignee"):
-                        terms.append(kind + " IS NOT EMPTY")
-                    elif kind in ("userCF", "groupCF"):
-                        value = field_id(holder)
-                        terms.append("cf[" + value[12:] + "] IS NOT EMPTY")
-                if terms:
-                    candidates.update(
-                        self._candidates(
-                            extra=f"project = {project} AND level IS EMPTY AND ("
-                            + " OR ".join(terms)
-                            + ")"
-                        )
-                    )
+                )
+
+    def _access_documents(self, graph, descriptors, candidates, lower):
+        """The permissions of the issues of `candidates`, each read canonically,
+        and of those changed meanwhile, until a read finds none changed."""
         observed = {}
         documents = {}
         for _ in range(3):
             for identity, hint in candidates.items():
-                issue, comments = self._canonical(
-                    identity, number(hint["fields"]["project"]["id"]) if hint else None
+                issue, comments = issues.canonical(
+                    self, identity, number(hint["fields"]["project"]["id"]) if hint else None
                 )
                 if issue:
                     binding = descriptors.get(identity)
@@ -601,7 +559,7 @@ class Jira(Connector[Settings, Scope]):
                         )
                     ):
                         raise ValueError("jira_published_visibility_stale")
-                    targets, dynamic, groups = self._content_binding(issue, comments)
+                    targets, dynamic, _groups = self._content_binding(issue, comments)
                     project = number(issue["fields"]["project"]["id"])
                     level = render.number_level(issue["fields"])
                     graph.audience(project, level)
@@ -637,7 +595,7 @@ class Jira(Connector[Settings, Scope]):
                     if hint:
                         stamp(hint["fields"]["updated"])
                         observed[identity] = hint["fields"]["updated"]
-            catchup = self._candidates(lower, self.client.now)
+            catchup = issues.candidates(self, lower, self.client.now)
             late = {
                 identity: item
                 for identity, item in catchup.items()
@@ -648,17 +606,10 @@ class Jira(Connector[Settings, Scope]):
             candidates = late
         else:
             raise ValueError("jira_permission_discovery_did_not_converge")
-        for identity, binding in descriptors.items():
-            if binding and binding.project in self.gone:
-                documents[identity] = DocumentPermission(
-                    root_id=self._root(identity),
-                    permission_revision=digest(["gone"]),
-                    readers=(),
-                    containers=(),
-                )
-        if not self._projects_held():
-            raise ValueError("jira_project_changed_during_read")
-        groups = graph.finish()
+        return documents
+
+    def _access_grants(self, graph, projects):
+        """The grant of each project: its policy, or nobody once it is gone."""
         grants = []
         for project in sorted(projects | set(graph.rules)):
             readers = () if project in self.gone else (policy_token(self.identity.cloud, project),)
@@ -670,21 +621,7 @@ class Jira(Connector[Settings, Scope]):
                     readers=readers,
                 )
             )
-        self.state.updated = upper
-        if lower == 0:
-            self.state.full = upper
-        self.state.marker = marker
-        self.state.step = self.client.now
-        if complete or not self.state.start:
-            self.state.start = self.client.now
-        self.state.policies = graph.membership_hash()
-        self.state.holder_types = holder_types
-        return (
-            tuple(documents.values()),
-            tuple(grants),
-            groups,
-            graph.directory.users(self.settings),
-        )
+        return grants
 
     def permissions(self, cursor):
         if self.context.permissions == "fixed":
