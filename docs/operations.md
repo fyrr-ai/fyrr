@@ -527,14 +527,16 @@ the same way only once a publication took one of its source or while the namespa
 lease is held. The committer logs
 `telemetry envelope=unreadable id=ID`, and the worker of that source fails,
 except at a members read or a listing, until the envelope is put back or the
-source is purged; a purge deletes the unreadable envelopes that the source's
-chains name. Retiring the source first is safe: while an envelope of it is
-unreadable or its chain is lost, the other sources go on. An unreadable envelope
-that no chain names lies behind a broken chain, if there is one, of a blocked
-source or of a retired one not yet purged, and stops no other source. With no
+source is purged; a purge deletes the unreadable envelopes of the source: those
+its chains name, and those whose ID states the source, as an older one behind
+another unreadable envelope of its chain. Retiring the source first is safe:
+while an envelope of it is unreadable or its chain is lost, the other sources go
+on. An unreadable envelope that no chain names lies behind a broken chain, if
+there is one, of a blocked source or of a retired one not yet purged, and stops
+no other source. With no
 broken chain, no cursor confirmed it and it publishes nothing either way, but
 `fyrr writer commit` and `fyrr writer status` fail with `publication_invalid` for
-every source until it is put back.
+every source until it is put back or the source its ID states is purged.
 
 ## Compatibility
 

@@ -1131,6 +1131,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- `fyrr writer source purge` deletes every envelope of the source that does not parse,
+  also an older one behind another unreadable envelope of the same chain, which the
+  chain no longer names: it finds them by the source their ID states. Before, such an
+  envelope was left behind, and `fyrr writer commit` and `fyrr writer status` then failed
+  with `publication_invalid` for the whole namespace until it was deleted by hand
+  ([#966](https://github.com/fyrr-ai/fyrr/issues/966)).
+
 - A write API request whose publication fails for a reason no retry passes, one answered
   without `Retry-After`, is answered at once instead of tried every 500 ms until its
   deadline. A storage read that fails while the first publication of connectors is checked
