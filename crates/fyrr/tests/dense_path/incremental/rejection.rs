@@ -338,12 +338,23 @@ async fn rejected_authorization(kind: SyncKind) {
     assert_eq!(denied["structuredContent"]["documents"], json!([]));
 }
 
+/// A permissions read rejected for its age holds the content of its source
+/// until a complete replacement is confirmed: a replacement that failed, or
+/// whose completing envelope is missing, publishes none of it while another
+/// source publishes, and an envelope prepared under the rejected generation
+/// never applies after it.
 #[tokio::test]
 #[ignore = "real CLI and RustFS; scripts/ci"]
-async fn incremental_rejected_authorization_requires_complete_replacement_on_storage() {
-    for kind in [SyncKind::Permissions, SyncKind::Members] {
-        rejected_authorization(kind).await;
-    }
+async fn incremental_a_rejected_permissions_read_requires_a_complete_replacement_on_storage() {
+    rejected_authorization(SyncKind::Permissions).await;
+}
+
+/// The same for a members read, whose replacement has parts before the one
+/// that completes it.
+#[tokio::test]
+#[ignore = "real CLI and RustFS; scripts/ci"]
+async fn incremental_a_rejected_members_read_requires_a_complete_replacement_on_storage() {
+    rejected_authorization(SyncKind::Members).await;
 }
 
 #[tokio::test]
