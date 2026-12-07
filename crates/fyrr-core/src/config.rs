@@ -19,9 +19,8 @@ pub(crate) use validation::{
     namespace_settings as check_namespace, rerank_settings as check_rerank,
 };
 
-pub use api_key::{
-    API_KEY_PREFIX, ApiKeyConfig, ApiKeyRole, is_api_key_secret, is_namespace_prefix, prefix_allows,
-};
+pub use api_key::{API_KEY_PREFIX, ApiKeyConfig, is_namespace_prefix};
+pub use api_key::{ApiKeyRole, is_api_key_secret, prefix_allows};
 pub use storage::StorageBackend;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,36 +38,36 @@ use crate::units::{ByteSize, ConfigDuration};
 
 /// Configuration schema revision: adding a storage backend changes the URI
 /// contract beyond an optional field, so it starts a new major revision.
-pub const CONFIG_SCHEMA_VERSION: crate::SchemaVersion = crate::SchemaVersion::new(6, 0);
+pub(crate) const CONFIG_SCHEMA_VERSION: crate::SchemaVersion = crate::SchemaVersion::new(6, 0);
 
 /// Namespace IDs: lowercase letters, digits and `-`, at most 63 bytes.
-pub const NAMESPACE_PATTERN: &str = r"^[a-z0-9][a-z0-9-]{0,62}$";
+pub(crate) const NAMESPACE_PATTERN: &str = r"^[a-z0-9][a-z0-9-]{0,62}$";
 /// Storage is S3 (`s3://bucket[/prefix]`) or a local directory
 /// (`file:///absolute/path`). An S3 prefix is one that `object_store::Path`
 /// and Lance's URL parser read as the same key: no `.`, `..` or empty segment
 /// and no character that either of them encodes, decodes or drops.
-pub const STORAGE_URI_PATTERN: &str = concat!(
+pub(crate) const STORAGE_URI_PATTERN: &str = concat!(
     r"^(s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]",
     r"(/(\.{0,2}[ !$&'()+,0-9:;=@A-Z_a-z-]|\.{3})[ !$&'()+,.0-9:;=@A-Z_a-z-]*)*/*",
     r"|file:///[^?#]+)$",
 );
 /// A KMS key by ID, ARN or alias (`alias/name`): the characters those use, at
 /// most 2048 bytes, so the value is a valid request header.
-pub const KMS_KEY_ID_PATTERN: &str = r"^[A-Za-z0-9:/_.+=@-]{1,2048}$";
+pub(crate) const KMS_KEY_ID_PATTERN: &str = r"^[A-Za-z0-9:/_.+=@-]{1,2048}$";
 /// Source IDs: lowercase letters, digits, `_` and `-`, at most 63 bytes.
 pub const SOURCE_ID_PATTERN: &str = r"^[a-z0-9][a-z0-9_-]{0,62}$";
 /// The longest source ID [`SOURCE_ID_PATTERN`] allows; none of its characters
 /// is escaped in JSON.
-pub const SOURCE_ID_MAX_BYTES: usize = 63;
+pub(crate) const SOURCE_ID_MAX_BYTES: usize = 63;
 /// Connector provider names.
 pub const PROVIDER_PATTERN: &str = r"^[a-z0-9][a-z0-9-]{0,62}$";
 /// Bit widths Lance accepts for an IVF_RQ index.
-pub const DENSE_RQ_BITS_MAX: u64 = 9;
+pub(crate) const DENSE_RQ_BITS_MAX: u64 = 9;
 /// Smallest and largest target rows per IVF_RQ partition. The floor keeps
 /// Lance's partition-join threshold (a quarter of the target) above a few
 /// rows; the ceiling is Lance's own default target for IVF_RQ.
-pub const DENSE_PARTITION_ROWS_MIN: u64 = 32;
-pub const DENSE_PARTITION_ROWS_MAX: u64 = 4096;
+pub(crate) const DENSE_PARTITION_ROWS_MIN: u64 = 32;
+pub(crate) const DENSE_PARTITION_ROWS_MAX: u64 = 4096;
 pub const DIMENSIONS_MAX: u64 = 8192;
 /// Lance builds an IVF_RQ index only over vectors whose dimension is a multiple
 /// of this (`vector dimension must be divisible by 8 for IVF_RQ`).
@@ -76,7 +75,7 @@ pub const DIMENSIONS_MULTIPLE: u64 = 8;
 pub const BATCH_SIZE_MAX: u64 = 2048;
 /// The HTTP reader tracks the request counts of at most 32,768 users and
 /// groups at once; one subject must fit well within that.
-pub const MAX_TOKENS_PER_USER_MAX: u64 = 8192;
+pub(crate) const MAX_TOKENS_PER_USER_MAX: u64 = 8192;
 /// Reranked documents and documents per source: one MCP search page.
 const RESULT_SLOTS_MAX: u64 = crate::limits::mcp::MAX_SEARCH_LIMIT as u64;
 const MAX_DOCUMENTS_MAX: u64 = 320;
@@ -113,10 +112,10 @@ pub static PROVIDER: LazyLock<regex::Regex> = LazyLock::new(|| compiled(PROVIDER
 pub const READER_MEMORY_HEADROOM: ByteSize = ByteSize::mib(128);
 /// Providers whose sources expose no permissions to read, so their
 /// connections always use fixed readers.
-pub const FIXED_ONLY_PROVIDERS: [&str; 2] = ["local-files", "notion"];
+pub(crate) const FIXED_ONLY_PROVIDERS: [&str; 2] = ["local-files", "notion"];
 /// Providers whose `settings.corporate_domains` defaults to
 /// `identity.directory.verified_domains`: the same operator assertion.
-pub const DIRECTORY_DOMAIN_PROVIDERS: [&str; 2] = ["slack", "jira"];
+pub(crate) const DIRECTORY_DOMAIN_PROVIDERS: [&str; 2] = ["slack", "jira"];
 
 /// The whole configuration file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -889,7 +888,7 @@ pub fn valid_env_name(name: &str) -> bool {
 }
 
 /// The longest credential variable name the provider host takes.
-pub const HOST_ENV_NAME_MAX: usize = 256;
+pub(crate) const HOST_ENV_NAME_MAX: usize = 256;
 
 /// Why the provider host refuses a stored credential under `name`, or `None`.
 /// `PATH`, `VIRTUAL_ENV`, `PYTHON*` and `LD_*` would change which interpreter,
@@ -1728,7 +1727,7 @@ default_from_serde!(
 /// any host) or `https://` URL with a host, without a user, a password, a
 /// query or a fragment. `None` for an endpoint no call can use; the
 /// configuration is checked with this at load.
-pub fn embedding_base(endpoint: &str) -> Option<url::Url> {
+pub(crate) fn embedding_base(endpoint: &str) -> Option<url::Url> {
     let url = url::Url::parse(endpoint).ok()?;
     (matches!(url.scheme(), "http" | "https")
         && url.host().is_some()

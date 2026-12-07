@@ -194,11 +194,10 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         &mut created,
         &lineage,
         manifest.sequence,
-        &[],
-        false,
-        false,
-        Some(&manifest.settings.namespace.attribute_indexes),
-        None,
+        PublishOptions {
+            carry: Some(&manifest.settings.namespace.attribute_indexes),
+            ..PublishOptions::default()
+        },
         Some(&manifest),
     )
     .await?;

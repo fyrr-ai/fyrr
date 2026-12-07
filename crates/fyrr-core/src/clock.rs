@@ -32,7 +32,7 @@ pub fn park_wanted(name: &str) -> bool {
 /// Whether a test parks the background loop `name` at this turn boundary.
 #[cfg(not(feature = "test-clock"))]
 #[inline(always)]
-pub const fn park_wanted(_name: &str) -> bool {
+pub(crate) const fn park_wanted(_name: &str) -> bool {
     false
 }
 

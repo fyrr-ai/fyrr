@@ -49,11 +49,11 @@ pub const CONNECTOR_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 4);
 pub const CURSOR_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(2, 0);
 
 /// Arrow schema metadata key naming the contract part.
-pub const ARROW_CONTRACT_KEY: &str = "fyrr.contract";
+pub(crate) const ARROW_CONTRACT_KEY: &str = "fyrr.contract";
 /// Arrow schema metadata key holding the `major.minor` version.
 pub const ARROW_VERSION_KEY: &str = "fyrr.schema_version";
 /// Value of [`ARROW_CONTRACT_KEY`] for document-change rows.
-pub const DOCUMENT_CHANGES_CONTRACT: &str = "connector.document_changes";
+pub(crate) const DOCUMENT_CHANGES_CONTRACT: &str = "connector.document_changes";
 
 /// Which of a source's independent syncs produced a batch.
 #[derive(
@@ -81,7 +81,7 @@ impl SyncKind {
         }
     }
 
-    pub fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         [
             Self::Content,
             Self::Permissions,

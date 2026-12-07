@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 
 /// The longest n-gram an index may ask for: every position of every token
 /// yields up to this many terms.
-pub const NGRAM_LENGTH_MAX: u32 = 16;
+pub(crate) const NGRAM_LENGTH_MAX: u32 = 16;
 /// The most words, and the most bytes in one, of a custom stop-word list.
-pub const STOP_WORDS_MAX: usize = 1024;
-pub const STOP_WORD_BYTES_MAX: usize = 64;
+pub(crate) const STOP_WORDS_MAX: usize = 1024;
+pub(crate) const STOP_WORD_BYTES_MAX: usize = 64;
 /// The most bytes `max_token_length` may name.
 const FTS_MAX_TOKEN_LENGTH_MAX: u64 = 1024;
 /// The tokens of an index are shorter than this many bytes when none is asked for.
@@ -150,7 +150,7 @@ impl Analyzer {
     /// Whether every setting is within its bounds, and none is set that its
     /// tokenizer ignores: the n-gram ones need the `ngram` tokenizer, which in
     /// turn keeps every n-gram and so takes no stemming and no stop words.
-    pub fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         let ngram = self.tokenizer == Tokenizer::Ngram;
         let stop_words = self.stop_words.as_deref().unwrap_or_default();
         (1..=FTS_MAX_TOKEN_LENGTH_MAX).contains(&u64::from(self.max_token_length))

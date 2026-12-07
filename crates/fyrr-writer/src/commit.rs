@@ -68,7 +68,7 @@ pub(crate) use namespace::{create, set_read_only};
 pub(crate) use namespace::{create_with, in_use, remove};
 pub use namespace::{delete, set_read_only_held};
 pub(crate) use namespace::{ensure_writable, publish_policy, rewritable_policy};
-pub(crate) use publication::{previous_manifest, publish, rewritable_manifest};
+pub(crate) use publication::{PublishOptions, previous_manifest, publish, rewritable_manifest};
 pub(crate) use select::commit_group;
 use select::envelope_work;
 #[cfg(test)]

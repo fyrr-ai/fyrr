@@ -487,7 +487,7 @@ impl RerankChoice {
     pub fn on(&self) -> bool {
         self.enabled.unwrap_or(true)
     }
-    pub fn validate(&self) -> Result<(), &'static str> {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self
             .attribute
             .as_ref()
@@ -1689,7 +1689,7 @@ fn valid_dense_key(
 }
 impl SearchInput {
     /// Whether the query brings `vector` or `vectors`.
-    pub fn has_dense(&self) -> bool {
+    pub(crate) fn has_dense(&self) -> bool {
         self.vector.is_some() || self.vectors.is_some()
     }
     /// The numbers of the dense query: `vector`, or `vectors` one after the
@@ -1767,7 +1767,7 @@ impl FetchInput {
     }
 }
 impl FetchWindow {
-    pub fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         bounded_text(&self.record_id, 512)
             && bounded_text(&self.revision, 256)
             && self

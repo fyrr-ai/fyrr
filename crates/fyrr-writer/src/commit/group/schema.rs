@@ -98,11 +98,7 @@ pub(crate) async fn change_schema(
             dataset,
             head,
             work.lineage,
-            &[],
-            false,
-            false,
-            None,
-            None,
+            PublishOptions::default(),
         )
         .await?;
         Ok(())

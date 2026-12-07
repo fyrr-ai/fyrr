@@ -17,7 +17,8 @@ from fyrr_connectors.config import SECRET_MARK
 def test_semantic_limits_match_the_worker():
     rust = (Path(__file__).parents[2] / "crates/fyrr-core/src/limits.rs").read_text()
     constants = re.findall(
-        r"pub const (MAX_\w+): usize = ([\d_* ]+);", rust.split("pub mod mcp")[0]
+        r"pub(?:\(crate\))? const (MAX_\w+): usize = ([\d_* ]+);",
+        rust.split("pub mod mcp")[0],
     )
     assert constants
     expected = {
