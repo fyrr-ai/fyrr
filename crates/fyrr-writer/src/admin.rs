@@ -612,22 +612,30 @@ mod tests {
     use super::*;
     use fyrr_core::config::{SecretRef, WriteApiSettings, WriterAdminConfig};
 
-    /// Variables that cargo sets for every test run: one long enough for an
-    /// operator token and one that is not.
-    const LONG: &str = "CARGO_MANIFEST_DIR";
-    const SHORT: &str = "CARGO_PKG_NAME";
+    /// Operator tokens stored in the namespace: one long enough, one not.
+    const LONG: &str = "FYRR_ADMIN_LONG";
+    const SHORT: &str = "FYRR_ADMIN_SHORT";
 
     fn reference(env: &str) -> SecretRef {
         SecretRef { env: env.into() }
     }
 
-    /// A namespace on local storage with an encryption key and an admin listener.
-    fn config(listen: &str, token: &str, tls_terminated: bool) -> Config {
+    /// A namespace on local storage with an encryption key and the two stored tokens.
+    async fn stored_tokens() -> Config {
         crate::secrets::tests::THREAD_KEYS.with_borrow_mut(|keys| {
             keys.insert("FYRR_THREAD_ENCRYPTION_KEY".into(), "ab".repeat(32))
         });
         let (mut config, _) = crate::lease::tests::local_config("admin-codes");
         config.identity.encryption_key = Some(reference("FYRR_THREAD_ENCRYPTION_KEY"));
+        let long = "a-token-of-sixteen-or-more";
+        crate::secrets::tests::store_credential(&mut config, LONG, long).await;
+        crate::secrets::tests::store_credential(&mut config, SHORT, "short").await;
+        config
+    }
+
+    /// `base` with an admin listener on `listen`, whose operator token is `token`.
+    fn listening(base: &Config, listen: &str, token: &str, tls_terminated: bool) -> Config {
+        let mut config = base.clone();
         config.writer.serve.admin = Some(WriterAdminConfig {
             listen: listen.into(),
             operator_token: reference(token),
@@ -648,35 +656,34 @@ mod tests {
     /// first, so only the function that listens reaches them all.
     #[tokio::test]
     async fn the_admin_listener_refuses_what_it_cannot_serve_with_a_code_each() {
+        let base = stored_tokens().await;
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken = held.local_addr().unwrap().to_string();
-        let mut scim = config("127.0.0.1:0", LONG, false);
+        let local = |token| listening(&base, "127.0.0.1:0", token, false);
+        let mut scim = local(LONG);
         scim.identity.directory.provider = DirectoryProvider::Scim;
         let mut unset = scim.clone();
         unset.identity.directory.credentials = None;
         scim.identity.directory.credentials = Some(reference(LONG));
-        let mut uncommitted = config("127.0.0.1:0", LONG, false);
+        let mut uncommitted = local(LONG);
         uncommitted.namespace.settings.write_api =
             Some(serde_json::from_value::<WriteApiSettings>(json!({})).unwrap());
         uncommitted.writer.serve.committer = false;
         for (config, code) in [
             (uncommitted, WriterError::WriteApiNeedsCommitter),
             (
-                config("not an address", LONG, false),
+                listening(&base, "not an address", LONG, false),
                 WriterError::AdminListenInvalid,
             ),
             (
-                config("0.0.0.0:0", LONG, false),
+                listening(&base, "0.0.0.0:0", LONG, false),
                 WriterError::AdminTlsRequired,
             ),
-            (
-                config("127.0.0.1:0", SHORT, false),
-                WriterError::AdminCredentialInvalid,
-            ),
+            (local(SHORT), WriterError::AdminCredentialInvalid),
             (unset, WriterError::CredentialUnavailable),
             (scim, WriterError::AdminCredentialsMustDiffer),
             (
-                config(&taken, LONG, false),
+                listening(&base, &taken, LONG, false),
                 WriterError::AdminListenUnavailable,
             ),
         ] {

@@ -404,6 +404,21 @@ pub(crate) mod tests {
         assert_eq!(read(DIRECTORY_READ_MAX).await.unwrap(), envelope);
     }
 
+    /// Stores `value` as the credential that the variable `env` names in
+    /// `config`, as `fyrr writer credentials put` does, so that no test depends
+    /// on the process environment.
+    pub(crate) async fn store_credential(config: &mut Config, env: &str, value: &str) {
+        let name = env.to_lowercase();
+        config.writer.credentials.insert(env.into(), name.clone());
+        let (store, root) = fyrr_reader::storage::namespace_store(config).unwrap();
+        let path = credential_path(&root, &name);
+        let sealed = seal(config, &path, value.as_bytes(), SEAL_MAX).unwrap();
+        store
+            .put(&path, write_contract(&sealed).into())
+            .await
+            .unwrap();
+    }
+
     /// A namespace on local storage whose encryption key is the variable `name`,
     /// set for this thread to `value`, or left unset.
     fn sealing(name: &str, value: Option<&str>) -> Config {
