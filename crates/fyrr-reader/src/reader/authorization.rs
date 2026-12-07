@@ -1051,7 +1051,7 @@ pub(super) const AUTHORIZATION_CACHE_SUBJECTS: usize = 1024;
 /// segment but does not own the root: a cached admission must not keep a
 /// generation's native index (and the memory its reservation pays for) alive.
 #[derive(Debug)]
-pub struct PartitionMap {
+pub(crate) struct PartitionMap {
     pub(super) segment: String,
     /// Rows the subject may read in each partition; zero means the partition
     /// is never probed for this subject.

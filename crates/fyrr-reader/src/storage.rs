@@ -1597,7 +1597,7 @@ pub async fn with_namespace_settings(config: &Config) -> Result<Option<Config>, 
 
 /// A reader configured with a directory provider serves only an identity that
 /// holds a published directory read; none is served before the first one.
-pub fn directory_published(
+pub(crate) fn directory_published(
     config: &Config,
     identity: &fyrr_core::identity::IdentityArtifact,
 ) -> bool {

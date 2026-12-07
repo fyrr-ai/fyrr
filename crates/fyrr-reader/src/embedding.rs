@@ -34,7 +34,7 @@ pub(crate) fn transform(config: &EmbeddingConfig, text: &str, role: Role) -> Str
 }
 
 /// Profile and role bound key of provider input `transformed`.
-pub fn transformed_key(config: &EmbeddingConfig, transformed: &str, role: Role) -> String {
+pub(crate) fn transformed_key(config: &EmbeddingConfig, transformed: &str, role: Role) -> String {
     digest_json(
         &serde_json::json!([
             identity(config).fingerprint,
@@ -49,7 +49,7 @@ pub fn transformed_key(config: &EmbeddingConfig, transformed: &str, role: Role) 
 }
 
 /// Refuses an embedding profile no vector could match.
-pub fn check_profile(config: &EmbeddingConfig) -> Result<()> {
+pub(crate) fn check_profile(config: &EmbeddingConfig) -> Result<()> {
     identity(config)
         .validate_profile()
         .map_err(|_| EmbeddingProfileInvalid)?;
@@ -85,7 +85,7 @@ pub fn identity(config: &EmbeddingConfig) -> EmbeddingIdentity {
 /// The largest magnitude of a number in a vector. A larger one could overflow in
 /// a distance of the widest vectors (8192 numbers), also inside the index, and
 /// the search would fail on it instead of ranking it. Embeddings are far below.
-pub const VECTOR_MAGNITUDE_MAX: f32 = 1e6;
+pub(crate) const VECTOR_MAGNITUDE_MAX: f32 = 1e6;
 
 /// Whether `vector` is a finite vector of `dimensions` numbers, none beyond
 /// [`VECTOR_MAGNITUDE_MAX`], whose sum of squares is a normal positive 32-bit
@@ -135,7 +135,7 @@ pub fn distance_type(metric: DenseMetric) -> lance_linalg::distance::DistanceTyp
 }
 
 /// A query as an array of the element type the namespace stores its vectors in.
-pub fn query_array(vector: &[f32], element: DenseElement) -> ArrayRef {
+pub(crate) fn query_array(vector: &[f32], element: DenseElement) -> ArrayRef {
     match element {
         DenseElement::F16 => Arc::new(Float16Array::from_iter_values(
             vector.iter().copied().map(half::f16::from_f32),
