@@ -141,7 +141,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
         .await
         .expect("the reader stops serving once its scheduler failed")
         .unwrap();
-    assert_eq!(ended.err(), Some(TransportUnavailable));
+    assert_eq!(ended.err(), Some(ReaderError::TransportUnavailable));
     server.abort();
 }
 
