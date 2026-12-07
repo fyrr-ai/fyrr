@@ -25,7 +25,8 @@ pub(super) struct Usage {
     /// Set by a scan that evicted every unpinned file and still had no room:
     /// the generation after it, the bytes it counted, and the leases and
     /// downloads held then. While nothing changed since and each is still
-    /// held, a scan would evict nothing and count the same bytes.
+    /// held, a scan would evict nothing and count the same bytes. Kept only
+    /// under a watch: without one, no change moves the generation.
     full: Option<(u64, u64, Vec<PathBuf>)>,
     watch: Option<i32>,
 }
@@ -203,16 +204,20 @@ impl Usage {
     /// bytes and still had no room, after `refresh` took in the scan's own
     /// changes.
     pub(super) fn record_full(&mut self, used: u64, held: Vec<PathBuf>) {
-        self.full = Some((self.generation, used, held));
+        if self.watch.is_some() {
+            self.full = Some((self.generation, used, held));
+        }
     }
 
     /// The bytes a scan now would count, having nothing to evict, if the
     /// recorded one stands: no counted file, partial or lease changed since,
-    /// and every lease and download then held is held still. The caller
-    /// holds the host lock and called `refresh`.
+    /// and every lease and download then held is held still. Without a
+    /// watch, none stands. The caller holds the host lock and called
+    /// `refresh`.
     pub(super) fn full_scan(&mut self) -> Option<u64> {
         let (generation, used, held) = self.full.as_ref()?;
-        let stands = *generation == self.generation
+        let stands = self.watch.is_some()
+            && *generation == self.generation
             && held.iter().all(|path| {
                 MirrorStore::private_file(path, false).is_ok_and(|file| {
                     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))

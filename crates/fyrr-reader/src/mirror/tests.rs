@@ -826,6 +826,67 @@ async fn a_full_mirror_is_scanned_again_only_once_its_scan_could_differ() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A full scan's result never lets a later fill past the budget, with a
+/// watch on the directory or without one (here the directory reached by a
+/// second path, which shares the first path's watch and gets none): a file
+/// added since is evicted first, as on main.
+#[test]
+fn a_full_scan_lets_no_fill_past_the_budget_with_or_without_a_watch() {
+    for second_path in [false, true] {
+        let directory = temporary_directory(if second_path {
+            "full-unwatched"
+        } else {
+            "full-watched"
+        });
+        let watched = MirrorStore::new(directory.clone(), 450).unwrap();
+        watched.used_bytes().unwrap();
+        let mirror = if second_path {
+            let alias = directory.join("..").join(directory.file_name().unwrap());
+            MirrorStore::new(alias, 450).unwrap()
+        } else {
+            watched
+        };
+        let write = |name: &str, len: u64| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(directory.join(name))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        };
+        let pinned: Vec<String> = (0..4)
+            .map(|i| format!("{}.blob", i.to_string().repeat(64)))
+            .collect();
+        for name in &pinned {
+            write(name, 100);
+        }
+        let lease = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join(format!("{}.lease", "b".repeat(64))))
+            .unwrap();
+        lease.lock().unwrap();
+        serde_json::to_writer(&lease, &pinned).unwrap();
+        assert!(!mirror.make_room(100).unwrap(), "full of pinned files");
+        assert!(mirror.make_room(50).unwrap());
+        write(&format!("{}.blob", "e".repeat(64)), 50);
+        assert!(
+            mirror.make_room(50).unwrap(),
+            "the unpinned file is evicted"
+        );
+        let used = mirror.used_bytes().unwrap();
+        assert!(
+            used + 50 <= 450,
+            "second path {second_path}: room granted past the budget: {used} + 50 > 450"
+        );
+        drop(lease);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
 #[cfg(feature = "test-store")]
 mod latency {
     use super::*;
