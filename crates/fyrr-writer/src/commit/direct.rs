@@ -283,12 +283,6 @@ impl Queue {
         self.asked.contains_key(namespace)
     }
 
-    /// Whether a write to `namespace` waits.
-    pub(crate) fn writes(&mut self, namespace: &str) -> bool {
-        self.take_in();
-        self.first(namespace).is_some()
-    }
-
     /// Whether the lease of `namespace` is asked for and another process holds it.
     pub(crate) fn asks_another(&self, namespace: &str) -> bool {
         let asked = self.asked.get(namespace);

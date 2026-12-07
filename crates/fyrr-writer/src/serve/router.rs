@@ -417,4 +417,67 @@ mod tests {
         shared.stop_admin.cancel();
         drop(router);
     }
+
+    /// A stop answers a write that waits for the next generation `503 unavailable`, unbegun, and the
+    /// router still waits for the task that ends (Astra on #983).
+    #[tokio::test]
+    async fn a_stop_drops_what_waits_for_a_generation_that_ends() {
+        let (config, _) = crate::lease::tests::local_config("stopping");
+        let (reports, reported) = mpsc::unbounded_channel();
+        let shared = shared_with(&config, reports.clone());
+        let (intake, writes) = mpsc::unbounded_channel();
+        let (_found, finds) = mpsc::channel(1);
+        let leaving = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let spawn = {
+            let state = shared.clone();
+            let leaving = leaving.clone();
+            let finish = finish.clone();
+            move |mut owner: Owner| {
+                let state = state.clone();
+                let leaving = leaving.clone();
+                let finish = finish.clone();
+                async move {
+                    if owner.namespace == "stopping" {
+                        state.stop_admin.cancelled().await;
+                    } else {
+                        // Only the initial, already-disconnected request is sent to this owner.
+                        assert_eq!(owner.queue.received(), 1);
+                        let (answer, answered) = oneshot::channel();
+                        state
+                            .reports
+                            .send(Report::Exit {
+                                namespace: owner.namespace.clone(),
+                                generation: owner.generation,
+                                received: 1,
+                                answer,
+                            })
+                            .unwrap();
+                        assert!(answered.await.unwrap());
+                        leaving.notify_one();
+                        finish.notified().await;
+                    }
+                    (owner.namespace, owner.generation)
+                }
+            }
+        };
+        let router = tokio::spawn(run(shared.clone(), writes, finds, reported, spawn));
+        let (seed, gone) = write("buffered");
+        drop(gone);
+        assert!(intake.send(seed).is_ok());
+        leaving.notified().await;
+        let (next, answer) = write("buffered");
+        let taken = next.taken.clone();
+        assert!(intake.send(next).is_ok());
+        while !shared.scheduler.contended("stopping") {
+            tokio::task::yield_now().await;
+        }
+        shared.stop.store(true, Ordering::Release);
+        shared.stop_admin.cancel();
+        assert!(answer.await.is_err());
+        assert!(!taken.load(Ordering::Acquire));
+        assert!(!router.is_finished());
+        finish.notify_one();
+        assert!(router.await.unwrap().is_none());
+    }
 }

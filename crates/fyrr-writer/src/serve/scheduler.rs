@@ -165,8 +165,12 @@ impl State {
         self.maintaining = None;
         self.releases += 1;
         if self.reserved.is_none() {
-            let first = self.order().into_iter().find(|&at| self.places[at].reserve);
-            if let Some(at) = first {
+            // A reservation waits for no place before it that can take the permit now.
+            let first = self.order().into_iter().find(|&at| {
+                let place = &self.places[at];
+                place.reserve || place.ready == Readiness::Ready
+            });
+            if let Some(at) = first.filter(|&at| self.places[at].reserve) {
                 self.places[at].reserve = false;
                 self.reserved = Some(self.places[at].name.clone());
             }
@@ -678,5 +682,36 @@ mod tests {
         drop(a);
         drop(scheduler.granted("c", &stop).await.unwrap());
         drop(scheduler.granted("e", &stop).await.unwrap());
+    }
+
+    /// Two places skipped at the same release: the older one, ready now, is granted before the younger
+    /// one's reservation (Astra on #983).
+    #[tokio::test]
+    async fn an_older_ready_place_goes_before_a_younger_reservation() {
+        let scheduler = Scheduler::new("a");
+        let holder = scheduler.maintain("holder").unwrap();
+        for name in ["a", "younger", "running"] {
+            assert!(scheduler.maintain(name).is_none());
+        }
+        scheduler.ready("a", Readiness::Pulling);
+        scheduler.ready("younger", Readiness::Writes);
+        drop(holder);
+        let stop = stop();
+        let running = scheduler.granted("running", &stop).await.unwrap();
+        assert!(scheduler.skipped("a") && scheduler.skipped("younger"));
+        scheduler.ready("a", Readiness::Ready);
+        drop(running);
+        let a = scheduler.granted("a", &stop);
+        tokio::pin!(a);
+        let goes_first = futures::poll!(a.as_mut()).is_ready();
+        if !goes_first {
+            let younger = scheduler.maintain("younger").expect("younger was reserved");
+            drop(younger);
+            assert!(futures::poll!(a.as_mut()).is_ready());
+        }
+        assert!(
+            goes_first,
+            "younger write reservation ran before the older ready configured place"
+        );
     }
 }

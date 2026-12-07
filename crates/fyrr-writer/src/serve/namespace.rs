@@ -199,11 +199,9 @@ pub(super) async fn serve(
             },
             // Between these, as between the arms of the one loop before, the choice is free.
             event = async {
+                let (pull, round) = (pulls && !defer_pull, committer && !publishing);
                 tokio::select! {
-                    () = tick(directory), if pulls && !defer_pull => Event::Pull,
-                    round = next_round(timer, queue, maintains), if committer && !publishing => {
-                        Event::Round(round)
-                    },
+                    event = pull_or_round(directory, pull, timer, queue, maintains, round), if pull || round => event,
                     Ok(()) = ticks.changed(), if !configured && maintains && committer => Event::Tick,
                     Some(control) = control.recv() => Event::Control(control),
                     () = sleep_until(leaves), if leaves.is_some() => Event::Leave,
@@ -227,8 +225,14 @@ pub(super) async fn serve(
                 task.boundary();
             }
             Event::Pull => task.pull().await,
-            Event::Round(Round::Writes) if !configured && task.queue.writes(&task.name) => {
-                // A write of the API waits for its place among the namespaces.
+            Event::Round(Round::Writes) if !configured => {
+                // A write of the API waits for its place among the namespaces, and so does a
+                // round that only settles a lease asked for: a write that comes meanwhile is
+                // published in it.
+                #[cfg(test)]
+                if task.name == "settling" {
+                    tests::SETTLING.notify_one();
+                }
                 publishing = true;
             }
             Event::Round(round) => {
@@ -269,6 +273,23 @@ pub(super) async fn serve(
     }
     shared.scheduler.forget(&name);
     (namespace, generation)
+}
+
+/// A pull of the directory or a round, whichever is ready; when both are, either, as when they
+/// were two of the four arms of the one loop before (#892 R4.2): another arm beside them does not
+/// change the odds between the two.
+async fn pull_or_round(
+    directory: Option<&mut Interval>,
+    pull: bool,
+    timer: Option<&mut Interval>,
+    queue: &mut Queue,
+    maintains: bool,
+    round: bool,
+) -> Event {
+    tokio::select! {
+        () = tick(directory), if pull => Event::Pull,
+        round = next_round(timer, queue, maintains), if round => Event::Round(round),
+    }
 }
 
 async fn sleep_until(at: Option<Instant>) {
@@ -604,7 +625,17 @@ impl Task {
 
     /// Asks the router to end. It does unless something was sent meanwhile.
     async fn leaves(&mut self, generation: u64) -> bool {
+        #[cfg(test)]
+        if self.name == "retiring" {
+            tests::REACHED.notify_one();
+            tests::RESUME.notified().await;
+        }
         let received = self.queue.received() + self.received;
+        // A write taken in with the count, after the last look, is published first: the router
+        // would let it end, as it sent no more than that.
+        if self.queue.empty_from().is_none() {
+            return false;
+        }
         let (answer, answered) = oneshot::channel();
         let exit = Report::Exit {
             namespace: self.name.clone(),
@@ -799,5 +830,177 @@ pub(super) mod tests {
         task.give_up(3);
         assert!(task.run.is_none() && task.swept.is_none());
         assert_eq!(gaves(&mut reported), [3]);
+    }
+
+    async fn api_namespace(name: &str) -> (Config, std::path::PathBuf) {
+        let (mut config, root) = crate::lease::tests::local_config(name);
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        config.namespace.settings.write_api = Some(fyrr_core::config::WriteApiSettings {
+            open: true,
+            text_attribute: "text".into(),
+        });
+        crate::commit::create(&config).await.unwrap();
+        (config, root)
+    }
+
+    /// The task of the namespace `retiring` asks to end: it waits for `RESUME` before it counts
+    /// what it took in.
+    pub(super) static REACHED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    pub(super) static RESUME: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+    /// A write that comes after the task's last look at its queue, while it asks the router to end, is
+    /// published: the task takes it in with its count and stays (Astra on #983).
+    #[tokio::test]
+    async fn a_write_that_comes_while_the_task_asks_to_end_is_published() {
+        let (target, root) = api_namespace("retiring").await;
+        let config = crate::write_api::named(&target, "configured");
+        let (reports, reported) = mpsc::unbounded_channel();
+        let shared = shared_with(&config, reports);
+        let (intake, writes) = mpsc::unbounded_channel();
+        let (_found, finds) = mpsc::channel(1);
+        let state = shared.clone();
+        let spawn = move |owner: Owner| {
+            let state = state.clone();
+            async move {
+                if owner.namespace == "configured" {
+                    state.stop_admin.cancelled().await;
+                    (owner.namespace, owner.generation)
+                } else {
+                    serve(state, owner, None).await
+                }
+            }
+        };
+        let router = tokio::spawn(super::super::router::run(
+            shared.clone(),
+            writes,
+            finds,
+            reported,
+            spawn,
+        ));
+        // Start an API owner with a request that has already gone away.
+        let (seed, gone) = crate::commit::direct::tests::write(&target, "");
+        drop(gone);
+        assert!(intake.send(seed).is_ok());
+        REACHED.notified().await;
+        assert!(!shared.scheduler.contended("configured"));
+        // The owner passed its last emptiness check. Wait until the real router has
+        // accepted the second write, then release the owner to send its exit request.
+        let head = fyrr_reader::storage::optional_head(&target)
+            .await
+            .unwrap()
+            .unwrap();
+        let (live, reply) = crate::commit::direct::tests::write(&target, &head.incarnation);
+        let taken = live.taken.clone();
+        assert!(intake.send(live).is_ok());
+        while !shared.scheduler.contended("configured") {
+            tokio::task::yield_now().await;
+        }
+        RESUME.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(8), reply).await;
+        let stopping = shared.stop_admin.is_cancelled();
+        shared.stop.store(true, Ordering::Release);
+        shared.stop_admin.cancel();
+        RESUME.notify_one();
+        router.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(!stopping);
+        assert!(
+            matches!(result, Ok(Ok(Ok(_)))),
+            "live write lost its reply: result={result:?}, taken={}",
+            taken.load(Ordering::Acquire)
+        );
+    }
+
+    /// The task of the namespace `settling` begins to wait for the publication permit.
+    pub(super) static SETTLING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+    /// With a pull and a round both ready, either is chosen about as often as the other, as in the
+    /// one loop before, where they were two of its four arms (Astra on #983: one in five).
+    #[tokio::test]
+    async fn a_pull_and_a_round_both_ready_are_chosen_alike() {
+        let (_, mut queue) = Queue::new();
+        let mut rounds = 0;
+        for _ in 0..400 {
+            let mut directory = tokio::time::interval(Duration::from_secs(3600));
+            let mut timer = tokio::time::interval(Duration::from_secs(3600));
+            let chosen = pull_or_round(
+                Some(&mut directory),
+                true,
+                Some(&mut timer),
+                &mut queue,
+                false,
+                true,
+            );
+            if let Event::Round(Round::Timer) = chosen.await {
+                rounds += 1;
+            }
+        }
+        // Expected 200 of 400, with a standard deviation of 10.
+        assert!((140..=260).contains(&rounds), "{rounds} rounds of 400");
+    }
+
+    /// A round of an API namespace that only settles a lease asked for, its write gone, waits for the
+    /// publication permit too: a write that comes meanwhile is not published while another namespace
+    /// holds it (Astra on #983).
+    #[tokio::test]
+    async fn a_round_that_settles_a_lease_asked_for_waits_for_the_permit() {
+        let (target, root) = api_namespace("settling").await;
+        let name = &target.namespace.name;
+        let config = crate::write_api::named(&target, "configured");
+        let (reports, _reported) = mpsc::unbounded_channel();
+        drop(_reported);
+        let shared = shared_with(&config, reports);
+        let (writes, mut queue) = Queue::new();
+        let (seed, gone) = crate::commit::direct::tests::write(&target, "");
+        assert!(writes.send(seed).is_ok());
+        let foreign = Held::acquire(&target).await.unwrap();
+        let busy = crate::commit::direct(&target, &mut queue, false, &shared.stop, &|| false).await;
+        assert_eq!(busy.err(), Some(WriterError::CommitterBusy));
+        queue.end(name, true);
+        drop(gone);
+        foreign.release().await.unwrap();
+
+        let other = shared
+            .scheduler
+            .publication("other", &shared.stop_admin)
+            .await
+            .unwrap();
+        let between_rounds = shared.park.write().await;
+        let (_control, control) = mpsc::unbounded_channel();
+        let owner = Owner {
+            namespace: name.to_owned(),
+            generation: 1,
+            queue,
+            control,
+        };
+        let worker = tokio::spawn(serve(shared.clone(), owner, None));
+        tokio::time::timeout(Duration::from_secs(8), SETTLING.notified())
+            .await
+            .unwrap();
+        // The orphan Asked is ready. The empty-write guard has passed, but the
+        // round cannot enter the read side of the park barrier yet.
+        let head = fyrr_reader::storage::optional_head(&target)
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut live, mut reply) = crate::commit::direct::tests::write(&target, &head.incarnation);
+        live.ticket = shared.scheduler.accept(name);
+        assert!(writes.send(live).is_ok());
+        drop(between_rounds);
+        let observed = tokio::time::timeout(Duration::from_secs(4), &mut reply).await;
+        let after = fyrr_reader::storage::optional_head(&target)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(other);
+        shared.stop.store(true, Ordering::Release);
+        shared.stop_admin.cancel();
+        worker.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            head.content.as_ref().map(|c| c.sequence),
+            after.content.as_ref().map(|c| c.sequence),
+            "published with the other namespace still holding the sole permit: {observed:?}"
+        );
     }
 }
