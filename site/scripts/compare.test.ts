@@ -1031,6 +1031,29 @@ test('ingest fields without a recorded observation leave a placeholder unmeasure
   counted.systems.find(system => system.id === 'onyx')!.ingest_diagnostics = [{ configuration_id: 'legacy', comparable: false, submitted: 1000, accepted: 900, rejected: 100 }];
   assertRejected(importInto(counted, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
 });
+test('a footprint observation keeps a placeholder-shaped run out of new fingerprints, a descriptive footprint does not', () => {
+  const described = structuredClone(fixture);
+  const onyx = described.systems.find(system => system.id === 'onyx')!;
+  onyx.footprint = { services: 12, containers: 12, processes: 0, concurrency: 8, external_services: ['Voyage API'], notes: ['Not run.'], monthly_cost_estimate: { status: 'estimate', total_usd: 1200, assumptions: { hours_per_month: 730 } }, idle: { rss_median_bytes: null } };
+  const accepted = importInto(described, oneRun({ freeze_sha256: fingerprint }));
+  assert.equal(accepted.child.status, 0, accepted.child.stderr);
+  for (const idle of [{ rss_median_bytes: 96_595_968, n: 238 }, { rss_median_bytes: 0 }]) {
+    const measured = structuredClone(fixture);
+    measured.systems.find(system => system.id === 'onyx')!.footprint = { idle };
+    assertRejected(importInto(measured, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
+  }
+});
+test('ingest coverage counts keep a placeholder-shaped run out of new fingerprints, null counts do not', () => {
+  const empty = structuredClone(fixture);
+  empty.systems.find(system => system.id === 'onyx')!.ingest_coverage = { submitted: null, accepted: null, rejected: null, rejected_documents: [] };
+  const accepted = importInto(empty, oneRun({ freeze_sha256: fingerprint }));
+  assert.equal(accepted.child.status, 0, accepted.child.stderr);
+  for (const counts of [{ submitted: 12, accepted: 11, rejected: 1, rejected_documents: ['rejected'] }, { submitted: 0, accepted: null, rejected: null, rejected_documents: [] }]) {
+    const counted = structuredClone(fixture);
+    counted.systems.find(system => system.id === 'onyx')!.ingest_coverage = counts;
+    assertRejected(importInto(counted, oneRun({ freeze_sha256: fingerprint })), /benchmark\.freeze_sha256 differs .*onyx/);
+  }
+});
 test('an import refuses detail results that are not an object keyed by system', () => {
   for (const results of [[], '']) {
     const row = { ...structuredClone(measuredData.details![0]), results };
