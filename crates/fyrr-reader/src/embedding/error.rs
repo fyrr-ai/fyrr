@@ -31,6 +31,7 @@ errors! {
     EmbeddingMemoryBudgetExhausted => "embedding_memory_budget_exhausted",
     EmbeddingTimeout => "embedding_timeout",
     EmbeddingProviderUnavailable => "embedding_provider_unavailable",
+    EmbeddingProviderRefused => "embedding_provider_refused",
     EmbeddingResponseInvalid => "embedding_response_invalid",
     EmbeddingModelMismatch => "embedding_model_mismatch",
     EmbeddingBatchInvalid => "embedding_batch_invalid",

@@ -2698,3 +2698,57 @@ async fn identity_write_api_gives_near_word_places_of_ungranted_documents_to_gra
         [] as [String; 0]
     );
 }
+
+/// A provider that refuses a text (`401`) is named (#922): an `exact` search for
+/// it is `424 embedding_provider_refused` without `Retry-After` over HTTP and a
+/// tool error that is not retryable in MCP, while the same search without
+/// `exact` answers from the lexical lane; a write whose text must be embedded is
+/// refused `424` alike.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_names_a_refusal_of_the_embedding_provider_on_storage() {
+    let (config, root, writer) = started("").await;
+    let readers = ["usr:x", "grp:allow"];
+    let upserts = json!({"upserts": [
+        {"id": "a", "text": "alpha", "vector": vector(0, 1024), "readers": readers},
+        {"id": "b", "text": "bravo", "vector": vector(1, 1024), "readers": readers},
+    ]});
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &upserts).await,
+        (200, json!({"upserted": 2, "deleted": 0}))
+    );
+    root.embedding.refuse("alpha");
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                "dense-fixture",
+                &json!({"upserts": [{"id": "c", "text": "alpha"}]})
+            )
+            .await,
+        (424, json!({"error": "embedding_provider_refused"}))
+    );
+    let mut reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let lexical = ask(&reader, json!({"query": "alpha", "limit": 2})).await;
+    assert_eq!(lexical.0, 200, "{}", lexical.1);
+    assert_eq!(lexical.1["hits"][0]["root_id"], "a");
+    assert_eq!(lexical.1["metadata"]["degraded"], json!(["dense"]));
+    let refused = reader
+        .client
+        .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
+        .bearer_auth(secret(READ_KEY))
+        .json(&json!({"query": "alpha", "exact": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 424);
+    assert!(refused.headers().get("retry-after").is_none());
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body, json!({"error": "embedding_provider_refused"}));
+    reader.stop().await;
+    let mut client = Mcp::open(&config);
+    error(
+        client.call("search", json!({"query": "alpha", "exact": true})),
+        "embedding_provider_refused",
+    );
+}
