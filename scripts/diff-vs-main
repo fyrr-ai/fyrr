@@ -1354,7 +1354,9 @@ fixture = "{self.root / "input.json"}"
                 stderr = Path(f"{logs}.stderr").read_text()
                 return {"exit": child.returncode, "messages": messages_of(stderr)}
             try:
-                status, _ = self.fetch(port, ready.get("method", "GET"), ready["path"], timeout=5)
+                status, _, _ = self.fetch(
+                    port, ready.get("method", "GET"), ready["path"], timeout=5
+                )
                 if status == ready.get("status", 200):
                     return {}
             except OSError:
@@ -1383,14 +1385,22 @@ fixture = "{self.root / "input.json"}"
         }
 
     def fetch(self, port, method, path, body=None, headers=None, timeout=120):
+        """Status, body and headers of one request. `headers` is a table, or a
+        list of `[name, value]` pairs, sent in order: a name may repeat."""
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
         data = None if body is None else json.dumps(body).encode()
-        headers = dict(headers or {})
+        headers = headers or {}
+        pairs = list(headers.items()) if isinstance(headers, dict) else list(headers)
+        if data is not None and not any(name.lower() == "content-type" for name, _ in pairs):
+            pairs.append(("Content-Type", "application/json"))
+        connection.putrequest(method, path)
+        for name, value in pairs:
+            connection.putheader(name, value)
         if data is not None:
-            headers.setdefault("Content-Type", "application/json")
-        connection.request(method, path, body=data, headers=headers)
+            connection.putheader("Content-Length", str(len(data)))
+        connection.endheaders(data)
         response = connection.getresponse()
-        return response.status, response.read()
+        return response.status, response.read(), response.headers
 
     def expanded(self, value, variables=None):
         """`$VAR` from the run's and the step's environment in strings (or from
@@ -1417,7 +1427,7 @@ fixture = "{self.root / "input.json"}"
         return value
 
     def metrics(self, port):
-        _, body = self.fetch(port, "GET", "/metrics", timeout=60)
+        _, body, _ = self.fetch(port, "GET", "/metrics", timeout=60)
         values = {}
         for line in body.decode().splitlines():
             if line and not line.startswith("#") and "_bucket" not in line:
@@ -1426,8 +1436,9 @@ fixture = "{self.root / "input.json"}"
         return values
 
     def send(self, request, port, variables=None):
-        """One request; `raw` sends those bytes, holds the connection for
-        `hold` seconds and drops it unanswered."""
+        """One request: its status, answer and the values of its
+        `response_headers` (none: not recorded). `raw` sends those bytes, holds
+        the connection for `hold` seconds and drops it unanswered."""
         timeout = request.get("timeout", 120)
         if "raw" in request:
             with socket.create_connection(("127.0.0.1", port), timeout=timeout) as connection:
@@ -1436,12 +1447,12 @@ fixture = "{self.root / "input.json"}"
                 )
                 connection.sendall(raw.replace("\n", "\r\n").encode())
                 time.sleep(request.get("hold", 0.5))
-            return None, "dropped"
+            return None, "dropped", None
         # `retry = N`: a `503 busy`, while another write holds the namespace,
         # is sent again up to N times, as a client would.
         for attempt in range(request.get("retry", 0) + 1):
             try:
-                status, body = self.fetch(
+                status, body, headers = self.fetch(
                     port,
                     request.get("method", "GET"),
                     request["path"],
@@ -1450,17 +1461,19 @@ fixture = "{self.root / "input.json"}"
                     timeout,
                 )
             except TimeoutError:
-                return None, "timed out"
+                return None, "timed out", None
             except (ConnectionError, http.client.RemoteDisconnected):
                 # The server died with the request (a `crash` event).
-                return None, "disconnected"
+                return None, "disconnected", None
             if status != 503 or b'"busy"' not in body or attempt == request.get("retry", 0):
                 break
             time.sleep(0.2)
+        kept = request.get("response_headers")
+        kept = None if kept is None else {name.lower(): headers.get(name) for name in kept}
         try:
-            return status, normalized(json.loads(body))
+            return status, normalized(json.loads(body)), kept
         except ValueError:
-            return status, text(body.decode("utf-8", "replace"))
+            return status, text(body.decode("utf-8", "replace")), kept
 
     def server(self, request):
         name = request.get("server") or next(iter(self.background), None)
@@ -1477,7 +1490,7 @@ fixture = "{self.root / "input.json"}"
         start = record.stat().st_size if record.exists() else 0
         watched = request.get("metrics")
         before = self.metrics(self.ports[watched["port"] - 1]) if watched else None
-        status, answer = self.send(request, port)
+        status, answer, headers = self.send(request, port)
         if "want" in request and status != request["want"]:
             self.unexpected.append(
                 f"{self.step_name}: {request['path']} answered {status}, not {request['want']}"
@@ -1485,6 +1498,8 @@ fixture = "{self.root / "input.json"}"
         time.sleep(request.get("settle", 0))
         end = record.stat().st_size if record.exists() else 0
         result = {"status": status, "answer": answer, "requests": self.requests(record, start, end)}
+        if headers is not None:
+            result["headers"] = headers
         if watched:
             after = self.metrics(self.ports[watched["port"] - 1])
             result["metrics"] = {
@@ -1510,8 +1525,10 @@ fixture = "{self.root / "input.json"}"
         start = record.stat().st_size if record.exists() else 0
 
         def send():
-            status, answer = self.send(request, port, variables)
+            status, answer, headers = self.send(request, port, variables)
             result = {"status": status, "answer": answer}
+            if headers is not None:
+                result["headers"] = headers
             if request.get("measure"):
                 end = record.stat().st_size if record.exists() else 0
                 result["requests"] = self.requests(record, start, end)
@@ -1529,7 +1546,11 @@ fixture = "{self.root / "input.json"}"
             answers = list(pool.map(lambda request: self.send(request, port), requests))
         end = record.stat().st_size if record.exists() else 0
         return {
-            "answers": [{"status": status, "answer": answer} for status, answer in answers],
+            "answers": [
+                {"status": status, "answer": answer}
+                | ({} if headers is None else {"headers": headers})
+                for status, answer, headers in answers
+            ],
             "requests": self.requests(record, start, end),
         }
 
@@ -2037,7 +2058,7 @@ REQUEST = {
     **dict.fromkeys(
         [
             *("method", "path", "body", "headers", "async", "raw", "hold", "retry", "server"),
-            *("settle", "timeout", "want", "measure"),
+            *("settle", "timeout", "want", "measure", "response_headers"),
         ]
     ),
     "metrics": {"port": None, "prefixes": None},

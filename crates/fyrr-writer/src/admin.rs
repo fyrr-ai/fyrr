@@ -1,6 +1,6 @@
 //! Authenticated bounded writer administration; HTTP diagnostics contain no request values.
 use crate::scim::{Mutation, ScimError};
-use crate::write_api::ApiError;
+use crate::write_api::{ApiError, PublishedKeys, WriteApi};
 use crate::{Result, WriterError};
 use axum::{
     Json, Router,
@@ -9,12 +9,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use fyrr_core::config::{
-    ApiKeyRole, Config, DirectoryProvider, is_api_key_secret, is_namespace_name, prefix_allows,
+    ApiKeyRole, Config, DirectoryProvider, is_api_key_secret, is_namespace_name,
 };
-use fyrr_core::identity::ApiKeysArtifact;
-use fyrr_reader::storage::{
-    API_KEYS_FILE, api_key_deployment_hash, deployment_root, namespace_store,
-};
+use fyrr_reader::storage::api_key_deployment_hash;
 use ring::hmac;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -27,12 +24,17 @@ struct AdminState {
     capacity: Arc<Semaphore>,
     /// Present when the namespace is written through the API.
     write: Option<crate::write_api::WriteApi>,
+    /// The published keys: the write API's when there is one.
+    keys: PublishedKeys,
 }
 impl std::fmt::Debug for AdminState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AdminState(<redacted>)")
     }
 }
+/// The longest bearer token the administration takes: a longer one is refused
+/// before it takes capacity or reads the published keys.
+const MAX_BEARER_BYTES: usize = 8192;
 fn token_key() -> hmac::Key {
     hmac::Key::new(hmac::HMAC_SHA256, b"fyrr-writer-admin-token-comparison-v1")
 }
@@ -122,24 +124,22 @@ fn reply(status: u16, value: Value) -> Response {
     reply
 }
 /// Admits an API key of the deployment with the `admin` role in this namespace.
-/// The keys are read from storage at each request, so a key withdrawn by
-/// `writer keys` is refused at once; an unreadable set refuses every key.
-async fn admin_key(config: &Config, secret: &str) -> std::result::Result<(), ApiError> {
+/// The keys are read after each request arrived, as for the write API, so a key
+/// withdrawn by `writer keys` is refused at the next request; an unreadable
+/// set refuses every key.
+async fn admin_key(
+    keys: &PublishedKeys,
+    config: &Config,
+    secret: &str,
+) -> std::result::Result<(), ApiError> {
     if !is_api_key_secret(secret) {
         return Err(ApiError(401, "unauthorized"));
     }
-    let (store, root) = namespace_store(config)?;
-    let keys: ApiKeysArtifact = fyrr_reader::storage::read_contract(
-        store.as_ref(),
-        &deployment_root(&root).join(API_KEYS_FILE),
-    )
-    .await?;
+    let keys = keys.read(config).await?;
     let grant = keys
         .grant(&api_key_deployment_hash(config, secret)?)
         .ok_or(ApiError(401, "unauthorized"))?;
-    if grant.roles.contains(&ApiKeyRole::Admin)
-        && prefix_allows(grant.namespace_prefix.as_deref(), &config.namespace.name)
-    {
+    if grant.allows(&[ApiKeyRole::Admin], Some(&config.namespace.name)) {
         Ok(())
     } else {
         Err(ApiError(403, "forbidden"))
@@ -167,20 +167,14 @@ async fn admitted(
     request: Request,
     config: &Config,
 ) -> std::result::Result<(tokio::sync::OwnedSemaphorePermit, axum::body::Bytes), ApiError> {
-    let secret = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .filter(|s| s.len() <= 8192)
-        .map(str::to_owned);
-    let Some(secret) = secret else {
+    let Some(secret) = fyrr_reader::bearer(request.headers(), MAX_BEARER_BYTES).map(str::to_owned)
+    else {
         return Err(ApiError(401, "unauthorized"));
     };
     let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
         return Err(ApiError(503, "busy"));
     };
-    admin_key(config, &secret).await?;
+    admin_key(&state.keys, config, &secret).await?;
     match tokio::time::timeout(
         std::time::Duration::from_secs(5),
         axum::body::to_bytes(request.into_body(), 4096),
@@ -286,12 +280,8 @@ async fn handle(State(state): State<Arc<AdminState>>, request: Request) -> Respo
     } else {
         return error(ScimError::new(404, "notFound"));
     };
-    let supplied = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "));
-    if !matches!((expected,supplied),(Some(tag),Some(value)) if value.len()<=8192 && hmac::verify(&token_key(),value.as_bytes(),tag.as_ref()).is_ok())
+    let supplied = fyrr_reader::bearer(request.headers(), MAX_BEARER_BYTES);
+    if !matches!((expected,supplied),(Some(tag),Some(value)) if hmac::verify(&token_key(),value.as_bytes(),tag.as_ref()).is_ok())
     {
         // Unauthenticated, it is no SCIM request: nothing is logged, so that
         // a caller without a token cannot fill the log.
@@ -470,14 +460,21 @@ pub(crate) async fn start(
     {
         return Err(WriterError::AdminCredentialsMustDiffer);
     }
+    let write = config
+        .namespace
+        .settings
+        .write_api
+        .is_some()
+        .then(|| WriteApi::new(writes, config.writer.envelope_max_bytes().as_u64()));
     let state = Arc::new(AdminState {
         config: config.clone(),
         operator,
         scim,
         capacity: Arc::new(Semaphore::new(8)),
-        write: config.namespace.settings.write_api.is_some().then(|| {
-            crate::write_api::WriteApi::new(writes, config.writer.envelope_max_bytes().as_u64())
-        }),
+        keys: write
+            .as_ref()
+            .map_or_else(PublishedKeys::default, WriteApi::keys),
+        write,
     });
     let listener = tokio::net::TcpListener::bind(address)
         .await
