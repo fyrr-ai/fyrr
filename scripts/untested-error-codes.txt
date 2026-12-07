@@ -8,15 +8,12 @@ ReaderError::embedding_profile_mismatch
 ReaderError::embedding_response_invalid
 ReaderError::embedding_spend_configuration_invalid
 ReaderError::index_rows_invalid
-ReaderError::mirror_capacity_exhausted
 ReaderError::partition_map_unavailable
-ReaderError::preparation_budget_exhausted
 ReaderError::preparation_budget_impossible
 ReaderError::publication_rows_invalid
 ReaderError::rerank_provider_failed
 ReaderError::search_result_invalid
 ReaderError::serialization_failed
-ReaderError::transport_unavailable
 WriterError::admin_service_failed
 WriterError::changed_row_scan_failed
 WriterError::chunk_profile_mismatch

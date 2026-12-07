@@ -959,7 +959,7 @@ mod latency {
         // the way a sequential one fails: out of capacity.
         assert_eq!(
             mirror.prewarm(Arc::new(store.clone()), &files).await,
-            Err(MirrorCapacityExhausted)
+            Err(ReaderError::MirrorCapacityExhausted)
         );
         assert!(store.peak_in_flight() <= MirrorStore::PREWARM_CONCURRENCY);
         assert!(worst.load(Ordering::SeqCst) <= budget);

@@ -377,7 +377,10 @@ fn a_replaced_namespace_gets_its_own_session_or_the_handover() {
     let same = NativeSession::acquire(tight.clone(), needed, 0, Some(old.clone()), "first");
     assert!(Arc::ptr_eq(&same.unwrap(), &old));
     let replaced = NativeSession::acquire(tight, needed, 0, Some(old.clone()), "second");
-    assert_eq!(replaced.unwrap_err(), PreparationBudgetExhausted);
+    assert_eq!(
+        replaced.unwrap_err(),
+        ReaderError::PreparationBudgetExhausted
+    );
 
     let roomy = pool(512 * mib);
     let old = NativeSession::acquire(roomy.clone(), needed, 0, None, "first").unwrap();
