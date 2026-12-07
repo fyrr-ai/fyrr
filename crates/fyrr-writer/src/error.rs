@@ -182,28 +182,13 @@ writer_errors! {
     EmbeddingUnavailable => ("embedding_unavailable", false),
 }
 
-impl From<fyrr_reader::embedding::EmbeddingError> for WriterError {
-    fn from(error: fyrr_reader::embedding::EmbeddingError) -> Self {
-        use fyrr_reader::embedding::EmbeddingError as E;
-        match error {
-            E::EmbeddingConfigurationInvalid => Self::EmbeddingConfigurationInvalid,
-            E::EmbeddingSpendLimitRequired => Self::EmbeddingSpendLimitRequired,
-            E::EmbeddingSpendConfigurationInvalid => Self::EmbeddingSpendConfigurationInvalid,
-            E::EmbeddingSpendLimitExceeded => Self::EmbeddingSpendLimitExceeded,
-            E::EmbeddingCredentialsUnavailable => Self::EmbeddingCredentialsUnavailable,
-            E::EmbeddingMemoryBudgetExhausted => Self::EmbeddingMemoryBudgetExhausted,
-            E::EmbeddingTimeout => Self::EmbeddingTimeout,
-            E::EmbeddingProviderUnavailable => Self::EmbeddingProviderUnavailable,
-            E::EmbeddingProviderRefused => Self::EmbeddingProviderRefused,
-            E::EmbeddingResponseInvalid => Self::EmbeddingResponseInvalid,
-            E::EmbeddingModelMismatch => Self::EmbeddingModelMismatch,
-            E::EmbeddingBatchInvalid => Self::EmbeddingBatchInvalid,
-            E::EmbeddingInvalid => Self::EmbeddingInvalid,
-            E::EmbeddingProfileInvalid => Self::EmbeddingProfileInvalid,
-            E::EmbeddingUnavailable => Self::EmbeddingUnavailable,
-        }
-    }
-}
+use fyrr_reader::from_same_variants;
+fyrr_reader::with_embedding_errors!(
+    from_same_variants!(fyrr_reader::embedding::EmbeddingError => WriterError)
+);
+fyrr_reader::with_storage_errors!(
+    from_same_variants!(fyrr_reader::storage::StorageError => WriterError)
+);
 
 impl From<fyrr_reader::IndexVerificationError> for WriterError {
     fn from(error: fyrr_reader::IndexVerificationError) -> Self {
@@ -212,23 +197,6 @@ impl From<fyrr_reader::IndexVerificationError> for WriterError {
             I::StorageUnavailable => Self::StorageUnavailable,
             I::ReadersIndexMissing => Self::ReadersIndexMissing,
             I::IncompatibleIndex => Self::IncompatibleIndex,
-        }
-    }
-}
-
-impl From<fyrr_reader::storage::StorageError> for WriterError {
-    fn from(error: fyrr_reader::storage::StorageError) -> Self {
-        use fyrr_reader::storage::StorageError as S;
-        match error {
-            S::StorageConfigurationInvalid => Self::StorageConfigurationInvalid,
-            S::StorageUnavailable => Self::StorageUnavailable,
-            S::PublicationInvalid => Self::PublicationInvalid,
-            S::AuthorizationUnavailable => Self::AuthorizationUnavailable,
-            S::StaleCursor => Self::StaleCursor,
-            S::PublicationUnavailable => Self::PublicationUnavailable,
-            S::TooManyNamespaces => Self::TooManyNamespaces,
-            S::StorageRootOld => Self::StorageRootOld,
-            S::NamespaceLayoutOld => Self::NamespaceLayoutOld,
         }
     }
 }

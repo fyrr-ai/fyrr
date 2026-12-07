@@ -77,8 +77,8 @@ fn changes(
     for change in &changes {
         match crate::prepare::quarantine_reason(config, &source, change) {
             None => {}
-            Some("document_oversized") => return Err(ApiError(413, "document_too_large")),
-            Some(_) => return Err(ApiError(400, "document_invalid")),
+            Some("document_oversized") => return Err(ApiError::DOCUMENT_TOO_LARGE),
+            Some(_) => return Err(ApiError::DOCUMENT_INVALID),
         }
     }
     let mut changes: Vec<_> = changes
@@ -113,7 +113,7 @@ async fn durable(config: &Config) -> Result<(), ApiError> {
     fyrr_reader::storage::observed_durability(config)?
         .persist()
         .await
-        .map_err(|_| ApiError(503, "unavailable"))
+        .map_err(|_| ApiError::UNAVAILABLE)
 }
 
 /// A request whose rows passed their checks, before anything is embedded or
@@ -186,7 +186,7 @@ async fn check(
     settings.namespace.attributes.extend(added.clone());
     let config = process.with_settings(&settings).ok_or(match head {
         // A namespace with a reranker, which this process cannot reach.
-        Some(_) => ApiError(503, "unavailable"),
+        Some(_) => ApiError::UNAVAILABLE,
         // Only the request asks for one.
         None => WriterError::SettingsInvalid.into(),
     })?;
@@ -203,7 +203,7 @@ async fn off_runtime<T: Send + 'static>(
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|_| ApiError(503, "unavailable"))
+        .map_err(|_| ApiError::UNAVAILABLE)
 }
 
 /// The rows of `body` checked against `config`, whose attributes are in `order`.
@@ -227,7 +227,7 @@ fn checked_request(
         && filter_writes.is_none()
         && body.settings.is_none()
     {
-        return Err(ApiError(400, "empty_request"));
+        return Err(ApiError::EMPTY_REQUEST);
     }
     let guarded = |id: &String| u64::from(conditions.contains_key(id));
     Ok(CheckedRequest {
@@ -273,7 +273,7 @@ async fn publish_settings(
                     Err(WriterError::NamespaceDeleting)
                         if crate::commit::in_use(config).await? =>
                     {
-                        return Err(ApiError(503, "unavailable"));
+                        return Err(ApiError::UNAVAILABLE);
                     }
                     // What refused it may have been the fence of a deletion that has
                     // ended since.
@@ -285,7 +285,7 @@ async fn publish_settings(
     }
     let head = fyrr_reader::storage::optional_head(config)
         .await?
-        .ok_or(ApiError(503, "unavailable"))?;
+        .ok_or(ApiError::UNAVAILABLE)?;
     if let Some(checked) = &existing {
         // It may have been deleted and created again since the lease was freed.
         same_namespace(&head, &checked.incarnation)?;
@@ -299,7 +299,7 @@ async fn publish_settings(
     // schema change won.
     let policy = writable_policy(config, store.as_ref(), &root, &head).await?;
     if policy.settings != request.settings {
-        return Err(ApiError(409, "namespace_settings_fixed"));
+        return Err(ApiError::NAMESPACE_SETTINGS_FIXED);
     }
     Ok(head)
 }
@@ -325,12 +325,11 @@ pub(super) async fn execute(
     let requested = match &body.settings {
         None => None,
         Some(raw) if raw.get().len() > SETTINGS_MAX_BYTES => {
-            return Err(ApiError(413, "settings_too_large"));
+            return Err(ApiError::SETTINGS_TOO_LARGE);
         }
-        Some(raw) => Some(
-            serde_json::from_str::<Value>(raw.get())
-                .map_err(|_| ApiError(400, "settings_invalid"))?,
-        ),
+        Some(raw) => {
+            Some(serde_json::from_str::<Value>(raw.get()).map_err(|_| ApiError::SETTINGS_INVALID)?)
+        }
     };
     // In the order of arrival in its namespace (`accept` waited for the
     // requests before it), the request reads it and decides whether it
@@ -371,7 +370,7 @@ pub(super) async fn execute(
             && body.delete_where.is_none()
             && body.patch_where.is_none())
         {
-            return Err(ApiError(400, "schema_change_with_rows"));
+            return Err(ApiError::SCHEMA_CHANGE_WITH_ROWS);
         }
         // The change is made again under the lease, to the settings it finds
         // there.
@@ -502,7 +501,7 @@ fn settle(
     published: Result<Applied, ApiError>,
     staged: Arc<Staged>,
 ) -> Result<Applied, ApiError> {
-    if published.is_err_and(|ApiError(_, code)| code != "outcome_unknown") {
+    if published.is_err_and(|error| error != ApiError::OUTCOME_UNKNOWN) {
         removals.spawn(config.clone(), staged);
     }
     published
@@ -531,14 +530,14 @@ async fn publish(
     // After the requests that arrived before it and touch what it touches.
     let sent = turn.publish(|| queue.send(write).is_ok()).await;
     if !sent {
-        return Err(ApiError(503, "unavailable"));
+        return Err(ApiError::UNAVAILABLE);
     }
     let waited = tokio::time::timeout(ANSWER_DEADLINE, answer).await;
     match waited {
         Ok(Ok(published)) => published,
-        _ if taken.swap(true, Ordering::AcqRel) => Err(ApiError(503, "outcome_unknown")),
-        Ok(Err(_)) => Err(ApiError(503, "unavailable")),
-        Err(_) => Err(ApiError(503, "busy")),
+        _ if taken.swap(true, Ordering::AcqRel) => Err(ApiError::OUTCOME_UNKNOWN),
+        Ok(Err(_)) => Err(ApiError::UNAVAILABLE),
+        Err(_) => Err(ApiError::BUSY),
     }
 }
 

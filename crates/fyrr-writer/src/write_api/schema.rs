@@ -96,7 +96,7 @@ pub(super) async fn writable_policy(
 ) -> Result<PolicyArtifact, ApiError> {
     let policy = crate::commit::rewritable_policy(config, store, root, head).await?;
     if policy.settings.namespace.write_api.is_none() {
-        return Err(ApiError(409, "namespace_not_writable"));
+        return Err(ApiError::NAMESPACE_NOT_WRITABLE);
     }
     Ok(policy)
 }
@@ -204,7 +204,7 @@ pub(super) async fn add_inferred(
     })
     .await
     .map_err(|error| match error {
-        WriterError::AttributeTypeChange => ApiError(400, "attribute_type_mismatch"),
+        WriterError::AttributeTypeChange => ApiError::ATTRIBUTE_TYPE_MISMATCH,
         other => other.into(),
     })
 }
@@ -217,7 +217,7 @@ pub(super) fn columns_unchanged(predicted: &[String], actual: &[String]) -> Resu
     if predicted == actual {
         Ok(())
     } else {
-        Err(ApiError(503, "busy"))
+        Err(ApiError::BUSY)
     }
 }
 

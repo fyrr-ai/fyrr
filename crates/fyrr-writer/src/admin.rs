@@ -133,16 +133,16 @@ async fn admin_key(
     secret: &str,
 ) -> std::result::Result<(), ApiError> {
     if !is_api_key_secret(secret) {
-        return Err(ApiError(401, "unauthorized"));
+        return Err(ApiError::UNAUTHORIZED);
     }
     let keys = keys.read(config).await?;
     let grant = keys
         .grant(&api_key_deployment_hash(config, secret)?)
-        .ok_or(ApiError(401, "unauthorized"))?;
+        .ok_or(ApiError::UNAUTHORIZED)?;
     if grant.allows(&[ApiKeyRole::Admin], Some(&config.namespace.name)) {
         Ok(())
     } else {
-        Err(ApiError(403, "forbidden"))
+        Err(ApiError::FORBIDDEN)
     }
 }
 
@@ -154,7 +154,7 @@ fn namespace_config(state: &AdminState, name: &str) -> std::result::Result<Confi
         return Ok(state.config.clone());
     }
     if !is_namespace_name(name) {
-        return Err(ApiError(404, "not_found"));
+        return Err(ApiError::NOT_FOUND);
     }
     Ok(crate::write_api::named(&state.config, name))
 }
@@ -169,10 +169,10 @@ async fn admitted(
 ) -> std::result::Result<(tokio::sync::OwnedSemaphorePermit, axum::body::Bytes), ApiError> {
     let Some(secret) = fyrr_reader::bearer(request.headers(), MAX_BEARER_BYTES).map(str::to_owned)
     else {
-        return Err(ApiError(401, "unauthorized"));
+        return Err(ApiError::UNAUTHORIZED);
     };
     let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
-        return Err(ApiError(503, "busy"));
+        return Err(ApiError::BUSY);
     };
     admin_key(&state.keys, config, &secret).await?;
     match tokio::time::timeout(
@@ -182,8 +182,8 @@ async fn admitted(
     .await
     {
         Ok(Ok(bytes)) => Ok((permit, bytes)),
-        Ok(Err(_)) => Err(ApiError(413, "body_too_large")),
-        Err(_) => Err(ApiError(408, "request_timeout")),
+        Ok(Err(_)) => Err(ApiError::BODY_TOO_LARGE),
+        Err(_) => Err(ApiError::REQUEST_TIMEOUT),
     }
 }
 
@@ -197,12 +197,12 @@ async fn delete_namespace(
     let config = namespace_config(&state, &name)?;
     let (permit, bytes) = admitted(&state, request, &config).await?;
     let body = serde_json::from_slice::<fyrr_core::http_api::DeleteNamespaceRequest>(&bytes)
-        .map_err(|_| ApiError(400, "body_invalid"))?;
+        .map_err(|_| ApiError::BODY_INVALID)?;
     if name != config.namespace.name {
-        return Err(ApiError(404, "not_found"));
+        return Err(ApiError::NOT_FOUND);
     }
     if body.namespace != name {
-        return Err(ApiError(400, "body_invalid"));
+        return Err(ApiError::BODY_INVALID);
     }
     // Keep the lease lifecycle, and the request's capacity, alive even if the
     // client closes its connection.
@@ -211,7 +211,7 @@ async fn delete_namespace(
         crate::commit::delete(&config, None, Some(&name)).await
     })
     .await
-    .map_err(|_| ApiError(503, "unavailable"))?;
+    .map_err(|_| ApiError::UNAVAILABLE)?;
     Ok((StatusCode::OK, Json(result?)).into_response())
 }
 
@@ -226,19 +226,19 @@ async fn patch_namespace(
     let config = namespace_config(&state, &name)?;
     let (permit, bytes) = admitted(&state, request, &config).await?;
     let body = serde_json::from_slice::<fyrr_core::http_api::PatchNamespaceRequest>(&bytes)
-        .map_err(|_| ApiError(400, "body_invalid"))?;
+        .map_err(|_| ApiError::BODY_INVALID)?;
     if name != config.namespace.name {
-        return Err(ApiError(404, "not_found"));
+        return Err(ApiError::NOT_FOUND);
     }
     let result = tokio::spawn(async move {
         let _permit = permit;
         crate::commit::set_read_only(&config, body.read_only).await
     })
     .await
-    .map_err(|_| ApiError(503, "unavailable"))?;
+    .map_err(|_| ApiError::UNAVAILABLE)?;
     let changed = match result {
         Ok(changed) => changed,
-        Err(WriterError::NamespaceUnavailable) => return Err(ApiError(404, "not_found")),
+        Err(WriterError::NamespaceUnavailable) => return Err(ApiError::NOT_FOUND),
         Err(e) => return Err(e.into()),
     };
     Ok((
@@ -262,7 +262,7 @@ async fn handle(State(state): State<Arc<AdminState>>, request: Request) -> Respo
         let answer = match *request.method() {
             axum::http::Method::PATCH => patch_namespace(state, request, name.to_owned()).await,
             axum::http::Method::DELETE => delete_namespace(state, request, name.to_owned()).await,
-            _ => Err(ApiError(405, "method_not_allowed")),
+            _ => Err(ApiError::METHOD_NOT_ALLOWED),
         };
         return answer.unwrap_or_else(ApiError::response);
     }
@@ -270,7 +270,7 @@ async fn handle(State(state): State<Arc<AdminState>>, request: Request) -> Respo
         // Its own authentication (an API key with the `write` role) and its own capacity.
         return match &state.write {
             Some(api) => crate::write_api::handle(api, &state.config, request).await,
-            None => ApiError(404, "not_found").response(),
+            None => ApiError::NOT_FOUND.response(),
         };
     }
     let expected = if path.starts_with("/scim/v2/") {

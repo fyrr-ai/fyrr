@@ -30,7 +30,9 @@ use fyrr_core::mcp::Filter;
 use fyrr_core::publication::{NamespaceSettings, PolicyArtifact, ServingHead};
 use fyrr_reader::storage::StorageError;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -144,7 +146,7 @@ impl PublishedKeys {
             keys
         })
         .await
-        .map_err(|_| ApiError(503, "unavailable"))?;
+        .map_err(|_| ApiError::UNAVAILABLE)?;
         Ok(keys?)
     }
 }
@@ -203,13 +205,72 @@ impl WriteApi {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// A refused request of the write API or the writer's namespace routes: its
+/// status and its code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ApiError(pub(crate) u16, pub(crate) &'static str);
+
+macro_rules! api_errors {
+    ($($name:ident => ($status:literal, $code:literal)),* $(,)?) => {
+        impl ApiError {
+            $(pub(crate) const $name: Self = Self($status, $code);)*
+        }
+    };
+}
+// The answers of the API's own, each code with one status; a writer code
+// it answers is spelled by `WriterError::as_str`.
+api_errors! {
+    ATTRIBUTE_TYPE_MISMATCH => (400, "attribute_type_mismatch"),
+    ATTRIBUTE_UNDECLARED => (400, "attribute_undeclared"),
+    BODY_INVALID => (400, "body_invalid"),
+    CONDITION_INVALID => (400, "condition_invalid"),
+    DOCUMENT_INVALID => (400, "document_invalid"),
+    DUPLICATE_ID => (400, "duplicate_id"),
+    EMBEDDING_NOT_CONFIGURED => (400, "embedding_not_configured"),
+    EMPTY_REQUEST => (400, "empty_request"),
+    FILTER_INVALID => (400, "filter_invalid"),
+    ID_MISSING => (400, "id_missing"),
+    READERS_INVALID => (400, "readers_invalid"),
+    READERS_NOT_ENFORCED => (400, "readers_not_enforced"),
+    SCHEMA_CHANGE_WITH_ROWS => (400, "schema_change_with_rows"),
+    SETTINGS_INVALID => (400, "settings_invalid"),
+    TEXT_MISSING => (400, "text_missing"),
+    TEXT_NOT_PATCHABLE => (400, "text_not_patchable"),
+    VECTOR_INVALID => (400, "vector_invalid"),
+    VECTOR_NOT_PATCHABLE => (400, "vector_not_patchable"),
+    UNAUTHORIZED => (401, "unauthorized"),
+    FORBIDDEN => (403, "forbidden"),
+    NOT_FOUND => (404, "not_found"),
+    METHOD_NOT_ALLOWED => (405, "method_not_allowed"),
+    REQUEST_TIMEOUT => (408, "request_timeout"),
+    NAMESPACE_LAYOUT_OLD => (409, "namespace_layout_old"),
+    NAMESPACE_NOT_EMPTY => (409, "namespace_not_empty"),
+    NAMESPACE_NOT_WRITABLE => (409, "namespace_not_writable"),
+    NAMESPACE_SETTINGS_FIXED => (409, "namespace_settings_fixed"),
+    REJECTED => (409, "rejected"),
+    STORAGE_ROOT_OLD => (409, "storage_root_old"),
+    BODY_TOO_LARGE => (413, "body_too_large"),
+    DOCUMENT_TOO_LARGE => (413, "document_too_large"),
+    REQUEST_TOO_LARGE => (413, "request_too_large"),
+    ROW_TOO_LARGE => (413, "row_too_large"),
+    SETTINGS_TOO_LARGE => (413, "settings_too_large"),
+    TEXT_TOO_LARGE => (413, "text_too_large"),
+    TOO_MANY_ROWS => (413, "too_many_rows"),
+    UNSUPPORTED_MEDIA_TYPE => (415, "unsupported_media_type"),
+    BUSY => (503, "busy"),
+    EMBEDDING_SPEND_LIMIT_EXCEEDED => (503, "embedding_spend_limit_exceeded"),
+    NEWER_RELEASE_REQUIRED => (503, "newer_release_required"),
+    OUTCOME_UNKNOWN => (503, "outcome_unknown"),
+    UNAVAILABLE => (503, "unavailable"),
+}
+
 impl ApiError {
     pub(crate) fn response(self) -> Response {
         let mut reply = (
             StatusCode::from_u16(self.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            Json(json!({ "error": self.1 })),
+            Json(fyrr_core::http_api::ErrorBody {
+                error: self.1.to_owned(),
+            }),
         )
             .into_response();
         if self.retryable() {
@@ -231,47 +292,112 @@ impl ApiError {
     pub(crate) fn retryable(self) -> bool {
         self.0 == 503
             && !matches!(
-                self.1,
-                "newer_release_required" | "embedding_spend_limit_exceeded"
+                self,
+                Self::NEWER_RELEASE_REQUIRED | Self::EMBEDDING_SPEND_LIMIT_EXCEEDED
             )
     }
 }
 impl From<WriterError> for ApiError {
+    /// A writer code the write API answers spells as the writer does; five
+    /// have a code of the API's own, and any other is `unavailable`.
     fn from(error: WriterError) -> Self {
-        match error {
-            WriterError::EnvelopeBoundsInvalid => Self(413, "request_too_large"),
-            WriterError::NamespaceSettingsFixed => Self(409, "namespace_settings_fixed"),
-            WriterError::NamespaceReadOnly => Self(409, "namespace_read_only"),
-            WriterError::AttributeTypeChange => Self(409, "attribute_type_change_refused"),
-            WriterError::AttributeRemoval => Self(409, "attribute_removal_refused"),
-            WriterError::NamespaceChanged => Self(409, "namespace_changed"),
-            WriterError::NamespaceDeleting => Self(409, "namespace_not_empty"),
-            WriterError::ConditionalDeleteUnsupported => {
-                Self(409, "conditional_delete_unsupported")
-            }
-            WriterError::NamespaceNotPublished => Self(409, "namespace_not_published"),
-            WriterError::ApiNamespaceHasSources => Self(409, "namespace_not_writable"),
-            WriterError::CommitterBusy => Self(503, "busy"),
-            WriterError::SettingsInvalid => Self(400, "settings_invalid"),
-            WriterError::DocumentInvalid => Self(400, "document_invalid"),
-            WriterError::SyncBusy => Self(503, "busy"),
-            WriterError::NamespaceLayoutOld => Self(409, "namespace_layout_old"),
-            WriterError::StorageRootOld => Self(409, "storage_root_old"),
-            WriterError::NewerReleaseRequired => Self(503, "newer_release_required"),
-            WriterError::EmbeddingProviderRefused => Self(424, "embedding_provider_refused"),
+        use WriterError as W;
+        let status = match error {
+            W::SettingsInvalid | W::DocumentInvalid => 400,
+            W::NamespaceSettingsFixed
+            | W::NamespaceReadOnly
+            | W::AttributeTypeChange
+            | W::AttributeRemoval
+            | W::NamespaceChanged
+            | W::ConditionalDeleteUnsupported
+            | W::NamespaceNotPublished
+            | W::NamespaceLayoutOld
+            | W::StorageRootOld => 409,
+            W::EmbeddingProviderRefused => 424,
             // Until the limit is raised or the process starts again.
-            WriterError::EmbeddingSpendLimitExceeded => Self(503, "embedding_spend_limit_exceeded"),
-            _ => Self(503, "unavailable"),
-        }
+            W::NewerReleaseRequired | W::EmbeddingSpendLimitExceeded => 503,
+            W::EnvelopeBoundsInvalid => return Self::REQUEST_TOO_LARGE,
+            W::NamespaceDeleting => return Self::NAMESPACE_NOT_EMPTY,
+            W::ApiNamespaceHasSources => return Self::NAMESPACE_NOT_WRITABLE,
+            W::CommitterBusy | W::SyncBusy => return Self::BUSY,
+            _ => return Self::UNAVAILABLE,
+        };
+        Self(status, error.as_str())
     }
 }
+#[cfg(test)]
+mod api_error_tests {
+    use super::{ApiError, WriterError};
+
+    /// Each writer code answers with main's status and code: the table main
+    /// spelled out, and `503 unavailable` for any other.
+    #[test]
+    fn every_writer_code_answers_as_on_main() {
+        use WriterError as W;
+        let main = [
+            (W::EnvelopeBoundsInvalid, 413, "request_too_large"),
+            (W::NamespaceSettingsFixed, 409, "namespace_settings_fixed"),
+            (W::NamespaceReadOnly, 409, "namespace_read_only"),
+            (W::AttributeTypeChange, 409, "attribute_type_change_refused"),
+            (W::AttributeRemoval, 409, "attribute_removal_refused"),
+            (W::NamespaceChanged, 409, "namespace_changed"),
+            (W::NamespaceDeleting, 409, "namespace_not_empty"),
+            (
+                W::ConditionalDeleteUnsupported,
+                409,
+                "conditional_delete_unsupported",
+            ),
+            (W::NamespaceNotPublished, 409, "namespace_not_published"),
+            (W::ApiNamespaceHasSources, 409, "namespace_not_writable"),
+            (W::CommitterBusy, 503, "busy"),
+            (W::SettingsInvalid, 400, "settings_invalid"),
+            (W::DocumentInvalid, 400, "document_invalid"),
+            (W::SyncBusy, 503, "busy"),
+            (W::NamespaceLayoutOld, 409, "namespace_layout_old"),
+            (W::StorageRootOld, 409, "storage_root_old"),
+            (W::NewerReleaseRequired, 503, "newer_release_required"),
+            (
+                W::EmbeddingProviderRefused,
+                424,
+                "embedding_provider_refused",
+            ),
+            (
+                W::EmbeddingSpendLimitExceeded,
+                503,
+                "embedding_spend_limit_exceeded",
+            ),
+        ];
+        for &code in WriterError::ALL {
+            let want = main
+                .iter()
+                .find(|(writer, ..)| *writer == code)
+                .map_or(ApiError(503, "unavailable"), |&(_, status, answer)| {
+                    ApiError(status, answer)
+                });
+            assert_eq!(ApiError::from(code), want, "{code:?}");
+        }
+    }
+
+    /// `Retry-After` on every 503 but `newer_release_required` and
+    /// `embedding_spend_limit_exceeded`.
+    #[test]
+    fn retryable_is_a_503_but_a_newer_release() {
+        assert!(ApiError::UNAVAILABLE.retryable());
+        assert!(ApiError::BUSY.retryable());
+        assert!(ApiError::OUTCOME_UNKNOWN.retryable());
+        assert!(!ApiError::NEWER_RELEASE_REQUIRED.retryable());
+        assert!(!ApiError::EMBEDDING_SPEND_LIMIT_EXCEEDED.retryable());
+        assert!(!ApiError::from(WriterError::NamespaceChanged).retryable());
+    }
+}
+
 impl From<StorageError> for ApiError {
     fn from(error: StorageError) -> Self {
         use StorageError as S;
         match error {
-            S::NamespaceLayoutOld => Self(409, "namespace_layout_old"),
-            S::StorageRootOld => Self(409, "storage_root_old"),
-            _ => Self(503, "unavailable"),
+            S::NamespaceLayoutOld => Self::NAMESPACE_LAYOUT_OLD,
+            S::StorageRootOld => Self::STORAGE_ROOT_OLD,
+            _ => Self::UNAVAILABLE,
         }
     }
 }
@@ -293,10 +419,10 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         .filter(|name| is_namespace_name(name));
     let Some(namespace) = namespace.filter(|_| config.namespace.settings.write_api.is_some())
     else {
-        return Err(ApiError(404, "not_found"));
+        return Err(ApiError::NOT_FOUND);
     };
     if request.method() != axum::http::Method::POST {
-        return Err(ApiError(405, "method_not_allowed"));
+        return Err(ApiError::METHOD_NOT_ALLOWED);
     }
     // The key is checked as the request arrives; a key revoked afterwards does
     // not cancel a write that was already accepted.
@@ -305,7 +431,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         .capacity
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ApiError(503, "busy"))?;
+        .map_err(|_| ApiError::BUSY)?;
     let config = &named(config, namespace);
     let headers = request.headers();
     if !headers
@@ -318,7 +444,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         })
         || headers.contains_key(header::CONTENT_ENCODING)
     {
-        return Err(ApiError(415, "unsupported_media_type"));
+        return Err(ApiError::UNSUPPORTED_MEDIA_TYPE);
     }
     let max = config.writer.envelope_max_bytes().as_u64();
     let length = headers
@@ -326,7 +452,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
     if length.is_some_and(|length| length > max) {
-        return Err(ApiError(413, "body_too_large"));
+        return Err(ApiError::BODY_TOO_LARGE);
     }
     let room = api
         .bytes
@@ -336,7 +462,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
             u64::from(api.units),
         ))
         .await
-        .map_err(|_| ApiError(503, "unavailable"))?;
+        .map_err(|_| ApiError::UNAVAILABLE)?;
     // It arrives where it took the one slot before.
     let turn = api.order.arrive(namespace);
     let bytes = read_body(request.into_body(), length, max).await?;
@@ -350,11 +476,11 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         (parsed, ROWS_EXCEEDED.get(), room)
     })
     .await
-    .map_err(|_| ApiError(503, "unavailable"))?;
+    .map_err(|_| ApiError::UNAVAILABLE)?;
     let body = match parsed {
         Ok(body) => body,
-        Err(_) if exceeded => return Err(ApiError(413, "too_many_rows")),
-        Err(_) => return Err(ApiError(400, "body_invalid")),
+        Err(_) if exceeded => return Err(ApiError::TOO_MANY_ROWS),
+        Err(_) => return Err(ApiError::BODY_INVALID),
     };
     // Whether a condition holds, and how many documents a filter matches,
     // tells about documents the key may not read.
@@ -363,7 +489,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
             || body.delete_where.is_some()
             || body.patch_where.is_some())
     {
-        return Err(ApiError(403, "forbidden"));
+        return Err(ApiError::FORBIDDEN);
     }
     // The work outlives a caller that goes away: a write that was begun is
     // finished, and the capacity is held until then.
@@ -385,7 +511,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         execute(&config, &queue, &removals, body, held).await
     })
     .await
-    .map_err(|_| ApiError(503, "unavailable"))??;
+    .map_err(|_| ApiError::UNAVAILABLE)??;
     Ok(Json(done).into_response())
 }
 
@@ -399,16 +525,16 @@ async fn authorize(
     // No length bound of its own: a published key of any length is taken.
     let token = fyrr_reader::bearer(headers, usize::MAX)
         .filter(|token| is_api_key_secret(token))
-        .ok_or(ApiError(401, "unauthorized"))?;
+        .ok_or(ApiError::UNAUTHORIZED)?;
     let hash = fyrr_reader::storage::api_key_deployment_hash(config, token)?;
     // Read after each request arrived: a revoked key stops at the next one.
     // Without the published keys no key is known.
     let keys = api.keys.read(config).await?;
-    let grant = keys.grant(&hash).ok_or(ApiError(401, "unauthorized"))?;
+    let grant = keys.grant(&hash).ok_or(ApiError::UNAUTHORIZED)?;
     if grant.allows(&[ApiKeyRole::Write], Some(namespace)) {
         Ok(grant.roles.contains(&ApiKeyRole::Admin))
     } else {
-        Err(ApiError(403, "forbidden"))
+        Err(ApiError::FORBIDDEN)
     }
 }
 
@@ -418,11 +544,11 @@ async fn read_body(body: Body, length: Option<u64>, max: u64) -> Result<Vec<u8>,
     let mut stream = body.into_data_stream();
     while let Some(chunk) = tokio::time::timeout(BODY_IDLE, stream.next())
         .await
-        .map_err(|_| ApiError(408, "request_timeout"))?
+        .map_err(|_| ApiError::REQUEST_TIMEOUT)?
     {
-        let chunk = chunk.map_err(|_| ApiError(400, "body_invalid"))?;
+        let chunk = chunk.map_err(|_| ApiError::BODY_INVALID)?;
         if bytes.len() as u64 + chunk.len() as u64 > max {
-            return Err(ApiError(413, "body_too_large"));
+            return Err(ApiError::BODY_TOO_LARGE);
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -527,7 +653,7 @@ mod tests {
         // Another writer added `z` first: the table holds z, a.
         assert!(matches!(
             columns_unchanged(&order(&["a", "z"]), &order(&["z", "a"])),
-            Err(ApiError(503, "busy"))
+            Err(ApiError::BUSY)
         ));
     }
 

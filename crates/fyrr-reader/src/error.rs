@@ -111,22 +111,8 @@ impl std::fmt::Display for IndexVerificationError {
 }
 impl std::error::Error for IndexVerificationError {}
 
-impl From<crate::storage::StorageError> for ReaderError {
-    fn from(error: crate::storage::StorageError) -> Self {
-        use crate::storage::StorageError as S;
-        match error {
-            S::StorageConfigurationInvalid => Self::StorageConfigurationInvalid,
-            S::StorageUnavailable => Self::StorageUnavailable,
-            S::PublicationInvalid => Self::PublicationInvalid,
-            S::AuthorizationUnavailable => Self::AuthorizationUnavailable,
-            S::StaleCursor => Self::StaleCursor,
-            S::PublicationUnavailable => Self::PublicationUnavailable,
-            S::TooManyNamespaces => Self::TooManyNamespaces,
-            S::StorageRootOld => Self::StorageRootOld,
-            S::NamespaceLayoutOld => Self::NamespaceLayoutOld,
-        }
-    }
-}
+use crate::from_same_variants;
+crate::with_storage_errors!(from_same_variants!(crate::storage::StorageError => ReaderError));
 
 impl std::fmt::Display for ReaderError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
