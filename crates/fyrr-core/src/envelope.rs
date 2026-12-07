@@ -69,7 +69,7 @@ fn to_the_microsecond<S: serde::Serializer>(
 /// ends a read; it may leave the cursor), and cursors of the most bytes, each
 /// escaped as JSON escapes a control character. `writer.commit.group_max_bytes` holds it, so
 /// that the envelope that ends a read is never over the bound.
-pub fn largest_permission_end(namespace: &str) -> PreparedEnvelope {
+pub(crate) fn largest_permission_end(namespace: &str) -> PreparedEnvelope {
     use chrono::TimeZone;
     // A source ID is of characters JSON does not escape.
     let source = "a".repeat(crate::config::SOURCE_ID_MAX_BYTES);

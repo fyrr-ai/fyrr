@@ -163,7 +163,7 @@ impl AttributeType {
     /// Whether an attribute of this type can have the index: a `string` has the
     /// text indexes besides its scalar one, an array of strings has a full-text
     /// index with one document per element, `bytes` has none.
-    pub fn supports(self, option: IndexOption) -> bool {
+    pub(crate) fn supports(self, option: IndexOption) -> bool {
         match option {
             IndexOption::Scalar => self.index_kind().is_some(),
             IndexOption::FullText => {
@@ -356,7 +356,7 @@ impl AttributeError {
 /// A name is a lowercase letter followed by lowercase letters, digits and `_`,
 /// at most [`MAX_NAME_BYTES`]: a Lance column name that needs
 /// no quoting. A built-in column name or a leading `_` is reserved.
-pub fn check_name(name: &str) -> Result<(), AttributeError> {
+pub(crate) fn check_name(name: &str) -> Result<(), AttributeError> {
     if name.starts_with('_') || BUILT_IN_COLUMNS.contains(&name) {
         return Err(AttributeError::NameReserved);
     }
@@ -371,7 +371,7 @@ pub fn check_name(name: &str) -> Result<(), AttributeError> {
 }
 
 /// Checks a schema as a whole: names and the bound on its size.
-pub fn check_schema(schema: &AttributeSchema) -> Result<(), AttributeError> {
+pub(crate) fn check_schema(schema: &AttributeSchema) -> Result<(), AttributeError> {
     if schema.len() > MAX_ATTRIBUTES {
         return Err(AttributeError::TooMany);
     }
@@ -382,7 +382,7 @@ pub fn check_schema(schema: &AttributeSchema) -> Result<(), AttributeError> {
 /// differs from the default, asks only for what the attribute's type can have,
 /// and sets the analyzer, within its bounds, only where the type can have a
 /// full-text index, whether it has one or not.
-pub fn check_indexes(
+pub(crate) fn check_indexes(
     schema: &AttributeSchema,
     indexes: &AttributeIndexes,
 ) -> Result<(), AttributeError> {
@@ -445,7 +445,7 @@ pub fn vector_index_name(attribute: &str) -> String {
 /// `from` that is a declared `string` attribute whose embeddings have the
 /// dimensions of the namespace's embedding model. A `multi` attribute needs the
 /// cosine metric, the one Lance scores a list of vectors by, and has no `from`.
-pub fn check_vectors(
+pub(crate) fn check_vectors(
     attributes: &AttributeSchema,
     vectors: &VectorAttributes,
     embedding_dimensions: u32,

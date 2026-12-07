@@ -26,10 +26,8 @@ use crate::connector::SyncKind;
 use crate::limits::check_text;
 use crate::version::{Contract, SchemaVersion};
 
-/// The entry point group providers register under.
-pub const ENTRY_POINT_GROUP: &str = "fyrr.connectors";
 /// The provider metadata contract version written by this build's SDK.
-pub const PROVIDER_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(2, 0);
+pub(crate) const PROVIDER_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(2, 0);
 /// The `fyrr-connectors` SDK series this build loads.
 pub const SDK_SERIES: SdkSeries = SdkSeries::Initial { minor: 1 };
 /// The distribution name of the SDK.
@@ -38,11 +36,11 @@ pub const SDK_DISTRIBUTION: &str = "fyrr-connectors";
 /// an environment reference `{ env = "VAR" }`.
 pub const SECRET_MARK: &str = "x-fyrr-secret";
 /// `module.path:attribute` of the connector class.
-pub const CONNECTOR_PATTERN: &str = r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$";
+pub(crate) const CONNECTOR_PATTERN: &str = r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$";
 /// `major.minor.patch` with canonical decimal numbers.
-pub const SDK_VERSION_PATTERN: &str = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$";
+pub(crate) const SDK_VERSION_PATTERN: &str = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$";
 /// Longest provider description.
-pub const MAX_DESCRIPTION_BYTES: usize = 1024;
+pub(crate) const MAX_DESCRIPTION_BYTES: usize = 1024;
 
 fn compiled(pattern: &str) -> regex::Regex {
     regex::Regex::new(pattern).unwrap_or_else(|error| unreachable!("valid pattern: {error}"))

@@ -749,17 +749,18 @@ def check_guarantees():
 
 
 def limit_constants(text):
-    """{name: value} of every `pub const` of limits.rs, a `Duration` in seconds. A
-    constant whose value this cannot read raises: it is never left out."""
+    """{name: value} of every `pub` or `pub(crate)` const of limits.rs, a `Duration`
+    in seconds. A constant whose value this cannot read raises: it is never left
+    out."""
     module, constants = None, {}
     for line in text.splitlines():
-        if m := re.match(r"pub mod (\w+) \{", line):
+        if m := re.match(r"pub(?:\(crate\))? mod (\w+) \{", line):
             module = m.group(1)
         elif line.startswith("}"):
             module = None
-        elif re.match(r"\s*pub const ", line):
+        elif re.match(r"\s*pub(?:\(crate\))? const ", line):
             m = re.match(
-                r"\s*pub const (\w+): \w+ = "
+                r"\s*pub(?:\(crate\))? const (\w+): \w+ = "
                 r"(?:Duration::from_secs\(([\d_ *]+)\)|([\d_ *e.]+));\s*(?://.*)?$",
                 line,
             )

@@ -7,23 +7,23 @@ use std::time::Duration;
 /// Source, root, record, container and listing identifiers.
 pub const MAX_ID_BYTES: usize = 512;
 /// Canonical source URIs.
-pub const MAX_URI_BYTES: usize = 4096;
+pub(crate) const MAX_URI_BYTES: usize = 4096;
 /// Small metadata strings: title, author, team, project, status, labels.
 pub const MAX_METADATA_VALUE_BYTES: usize = 1024;
 /// At most 32 labels per document.
-pub const MAX_LABELS: usize = 32;
+pub(crate) const MAX_LABELS: usize = 32;
 /// The connector-owned map is at most 16 KiB of JSON.
-pub const MAX_CONNECTOR_MAP_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_CONNECTOR_MAP_BYTES: usize = 16 * 1024;
 /// Bounded filterable `key=value` attributes per document.
-pub const MAX_ATTRIBUTES: usize = 64;
+pub(crate) const MAX_ATTRIBUTES: usize = 64;
 pub const MAX_ATTRIBUTE_KEY_BYTES: usize = 128;
 pub const MAX_ATTRIBUTE_BYTES: usize = 512;
 /// Reader references per document, section, grant or group.
 pub const MAX_READERS: usize = 16_384;
 /// Opaque connector cursors (e.g. Drive page tokens).
-pub const MAX_CURSOR_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_CURSOR_BYTES: usize = 16 * 1024;
 /// Source revisions and permission revisions.
-pub const MAX_REVISION_BYTES: usize = 256;
+pub(crate) const MAX_REVISION_BYTES: usize = 256;
 /// Reader and member references (`usr:<id>` / `grp:<id>`).
 pub const MAX_READER_REF_BYTES: usize = 600;
 /// A connector batch, a part of a permission read, and the body of one write request.
@@ -53,24 +53,24 @@ const _: () =
 
 /// Public request contract.
 pub mod mcp {
-    pub const MAX_QUERY_BYTES: usize = 4096;
-    pub const DEFAULT_SEARCH_LIMIT: u32 = 50;
+    pub(crate) const MAX_QUERY_BYTES: usize = 4096;
+    pub(crate) const DEFAULT_SEARCH_LIMIT: u32 = 50;
     pub const MAX_SEARCH_LIMIT: u32 = 75;
     /// The most documents a listing reaches: `offset + limit`. The reader
     /// reads every matching row before the first batch of an ordered scan, so a
     /// page deeper than this is a scan by the document key instead.
     pub const MAX_LISTING_WINDOW: u32 = 1_000;
-    pub const MAX_QUERIES: usize = 16;
+    pub(crate) const MAX_QUERIES: usize = 16;
     /// The most query vectors of a search of a multi-vector attribute: Lance
     /// searches the index once for each.
-    pub const MAX_QUERY_VECTORS: usize = 32;
+    pub(crate) const MAX_QUERY_VECTORS: usize = 32;
     /// The most `contains` conditions of one query.
-    pub const MAX_CONTAINS: usize = 16;
+    pub(crate) const MAX_CONTAINS: usize = 16;
     /// The most tokens a `phrase` condition may leave between two of its tokens.
     /// shortcut: Lance 15.0.0 loses matches for slop > 0; raise when `lance_pin.rs` finds them all.
-    pub const MAX_PHRASE_SLOP: u32 = 0;
+    pub(crate) const MAX_PHRASE_SLOP: u32 = 0;
     /// The most attributes the text ranking of one query names.
-    pub const MAX_QUERY_ATTRIBUTES: usize = 8;
+    pub(crate) const MAX_QUERY_ATTRIBUTES: usize = 8;
     /// The most terms `query_fuzziness` allows edits in, a repeated one each time, over
     /// all attributes a query ranks by: each adds its near words to the query.
     pub const MAX_FUZZY_TERMS: usize = 32;
@@ -80,32 +80,32 @@ pub mod mcp {
     pub const MAX_FUZZY_TERM_CHARS: usize = 24;
     /// The smallest weight of an attribute of the text ranking: it stays a
     /// positive, normal number as the `f32` boost of a match query.
-    pub const MIN_QUERY_ATTRIBUTE_WEIGHT: f64 = 0.000001;
+    pub(crate) const MIN_QUERY_ATTRIBUTE_WEIGHT: f64 = 0.000001;
     /// The largest weight of an attribute of the text ranking.
-    pub const MAX_QUERY_ATTRIBUTE_WEIGHT: f64 = 100.0;
+    pub(crate) const MAX_QUERY_ATTRIBUTE_WEIGHT: f64 = 100.0;
     /// The most `boosts` of one query.
-    pub const MAX_BOOSTS: usize = 8;
+    pub(crate) const MAX_BOOSTS: usize = 8;
     /// The most attributes `caps` limits in one query.
-    pub const MAX_CAPS: usize = 4;
+    pub(crate) const MAX_CAPS: usize = 4;
     /// The largest weight of a boost: the sum of `MAX_BOOSTS` of them added to
     /// a score stays finite.
-    pub const MAX_BOOST_WEIGHT: f64 = 1e6;
+    pub(crate) const MAX_BOOST_WEIGHT: f64 = 1e6;
     /// The rank constant of a reciprocal rank fusion that names none.
-    pub const DEFAULT_RANK_CONSTANT: u32 = 60;
+    pub(crate) const DEFAULT_RANK_CONSTANT: u32 = 60;
     /// The largest weight of a fusion: with a rank constant of 1 the score of a
     /// document in 16 sub-queries stays finite.
     pub const MAX_FUSION_WEIGHT: f64 = 1e6;
-    pub const MULTI_QUERY_LIMIT: u32 = 20;
+    pub(crate) const MULTI_QUERY_LIMIT: u32 = 20;
     pub const EXCERPT_CODEPOINTS: u32 = 1200;
     /// The most match ranges one excerpt reports.
     pub const MAX_HIGHLIGHTS: usize = 100;
-    pub const MAX_EXCLUSIONS: usize = 100;
+    pub(crate) const MAX_EXCLUSIONS: usize = 100;
     pub const MAX_FILTER_VALUES: usize = 64;
     /// Bytes of the regular expression of a `matches` filter.
     pub const MAX_REGEX_BYTES: usize = 512;
     /// Bytes the compiled program of a `matches` filter may take.
     pub const MAX_REGEX_PROGRAM_BYTES: usize = 256 * 1024;
-    pub const MAX_ATTRIBUTE_FILTERS: usize = 16;
+    pub(crate) const MAX_ATTRIBUTE_FILTERS: usize = 16;
     /// Rows an `exact` search may scan: those that pass the filter and the
     /// caller's permissions. Each is read as a stored vector, so the scan costs
     /// the rows times twice the dimensions in bytes. Set from that estimate, not
@@ -124,12 +124,12 @@ pub mod mcp {
     pub const FETCH_MAX_RECORDS: u32 = 32;
     pub const FETCH_MAX_CONTENT_BYTES: u32 = 64 * 1024;
     pub const MAX_CURSOR_BYTES: usize = 16 * 1024;
-    pub const MAX_WINDOW_CONTEXT_CODEPOINTS: u32 = 65_536;
+    pub(crate) const MAX_WINDOW_CONTEXT_CODEPOINTS: u32 = 65_536;
     pub const LIST_FILTERS_MAX_VALUES: usize = 64;
     /// Aggregates one `aggregate` request computes.
-    pub const MAX_AGGREGATIONS: usize = 16;
+    pub(crate) const MAX_AGGREGATIONS: usize = 16;
     /// Fields one `aggregate` request groups by.
-    pub const MAX_GROUP_BY_FIELDS: usize = 4;
+    pub(crate) const MAX_GROUP_BY_FIELDS: usize = 4;
     /// Groups one `aggregate` answer holds: more, and the request fails.
     pub const MAX_AGGREGATE_GROUPS: usize = 1_000;
     /// Hits each query keeps while the response budget still has tail hits to drop.
@@ -149,11 +149,11 @@ pub mod write {
 }
 
 /// Bounds of the recall report (not of connector documents).
-pub mod recall {
+pub(crate) mod recall {
     /// The most stored vectors one recall request samples. Each is searched
     /// twice, once by the index and once exactly over every row the caller may
     /// read, and the request deadline bounds the whole run.
-    pub const MAX_SAMPLES: u32 = 100;
+    pub(crate) const MAX_SAMPLES: u32 = 100;
 }
 
 /// Bounds of the namespace listing (not of connector documents).
@@ -167,7 +167,7 @@ pub mod schema {
     /// Typed attributes a namespace can declare, each its own column and index.
     pub const MAX_ATTRIBUTES: usize = 128;
     /// Bytes in the name of a typed attribute.
-    pub const MAX_NAME_BYTES: usize = 128;
+    pub(crate) const MAX_NAME_BYTES: usize = 128;
     /// Bytes in the value of a `string` attribute.
     pub const MAX_VALUE_BYTES: usize = 4096;
     /// Named vector attributes a namespace can declare, each its own column
@@ -188,7 +188,7 @@ pub fn check_id(field: &str, value: &str) -> Result<(), String> {
 }
 
 /// Checks bounded single-line text: non-empty, trimmed, no control characters.
-pub fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> {
+pub(crate) fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{field} is empty"));
     }
@@ -205,7 +205,7 @@ pub fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), Stri
 }
 
 /// Checks a list bound.
-pub fn check_count(field: &str, count: usize, max: usize) -> Result<(), String> {
+pub(crate) fn check_count(field: &str, count: usize, max: usize) -> Result<(), String> {
     if count > max {
         return Err(format!("{field} has {count} entries, more than {max}"));
     }
@@ -327,7 +327,7 @@ pub fn ascii_hex(value: &str, digits: usize) -> bool {
     value.len() == digits && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub fn lowercase_hex(value: &str, digits: usize) -> bool {
+pub(crate) fn lowercase_hex(value: &str, digits: usize) -> bool {
     value.len() == digits
         && value
             .bytes()
