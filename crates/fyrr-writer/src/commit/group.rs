@@ -189,11 +189,12 @@ pub(crate) async fn commit_as(
         &dataset,
         head,
         lineage,
-        &applied,
-        acl_changed,
-        false,
-        None,
-        read_by.as_ref().zip(previous_manifest.as_ref()),
+        PublishOptions {
+            applied: &applied,
+            acl_changed,
+            checked: read_by.as_ref().zip(previous_manifest.as_ref()),
+            ..PublishOptions::default()
+        },
     )
     .await?
     .1

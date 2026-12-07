@@ -152,11 +152,10 @@ pub(super) async fn restore_missing_held(
         &dataset,
         after,
         work,
-        &[],
-        false,
-        false,
-        None,
-        Some((&pointer, &follows)),
+        commit::PublishOptions {
+            checked: Some((&pointer, &follows)),
+            ..commit::PublishOptions::default()
+        },
     )
     .await?;
     Ok(serde_json::json!({
@@ -329,12 +328,12 @@ pub(super) async fn restore_held(
         &dataset,
         head,
         work,
-        &[],
-        true,
-        false,
-        // The indexes stand as the restored publication built them.
-        Some(&target.settings.namespace.attribute_indexes),
-        None,
+        commit::PublishOptions {
+            acl_changed: true,
+            // The indexes stand as the restored publication built them.
+            carry: Some(&target.settings.namespace.attribute_indexes),
+            ..commit::PublishOptions::default()
+        },
     )
     .await?
     .1
