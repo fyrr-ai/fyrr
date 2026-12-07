@@ -115,3 +115,12 @@ def test_every_error_code_is_named_by_a_test_or_listed(tmp_path):
     )
     with pytest.raises(ValueError, match="WriterError::beta_failed"):
         ci_cases.check_error_codes(tmp_path, listed)
+    # A variant behind a crate path is named, as it is without one.
+    (tmp_path / "crates/fyrr/tests").mkdir(parents=True)
+    (tmp_path / "crates/fyrr/tests/path.rs").write_text(
+        "fn is() { assert_eq!(run(), Err(fyrr_writer::WriterError::Alpha)); }\n"
+    )
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    listed.write_text("ReaderError::gamma_failed\nWriterError::alpha_failed\n")
+    with pytest.raises(ValueError, match="remove them.*WriterError::alpha_failed"):
+        ci_cases.check_error_codes(tmp_path, listed)

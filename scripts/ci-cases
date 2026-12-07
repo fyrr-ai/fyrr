@@ -137,7 +137,7 @@ def check_error_codes(root=ROOT, untested_file=UNTESTED_ERRORS):
         if name.endswith(".rs"):
             text = re.sub(r"//[^\n]*", "", text)
         words.update(found := set(re.findall(r"\w+", text)))
-        qualified.update(re.findall(r"\b(\w+)::(\w+)\b", text))
+        qualified.update(re.findall(r"\b(\w+)::(?=(\w+))", text))
         for _, enum, _ in ERROR_ENUMS:
             if re.search(rf"\buse [^;]*\b{enum}::", text):
                 bare.setdefault(enum, set()).update(found)

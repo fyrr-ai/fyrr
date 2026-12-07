@@ -31,7 +31,6 @@ WriterError::directory_endpoint_invalid
 WriterError::directory_pull_incomplete
 WriterError::directory_pull_timeout
 WriterError::directory_pull_unsupported
-WriterError::directory_snapshot_stale
 WriterError::directory_snapshot_unavailable
 WriterError::directory_verified_domains_required
 WriterError::document_revision_missing
