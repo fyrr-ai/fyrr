@@ -861,12 +861,12 @@ impl MirrorStore {
             Err(error) => Err(error),
         }
     }
-    /// Separate a worker's counters while sharing the immutable-file miss lock.
     /// The gate a test holds a sampled read at.
     #[cfg(test)]
     pub(crate) fn sample_read(&self) -> Arc<crate::serve::TestGate> {
         self.shared.sample_read.clone()
     }
+    /// Separate a worker's counters while sharing the immutable-file miss lock.
     pub fn worker(&self) -> Self {
         let mut worker = self.clone();
         worker.counters = Arc::default();
