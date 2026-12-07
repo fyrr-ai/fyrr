@@ -433,10 +433,6 @@ impl Contract for PreparedEnvelope {
             EnvelopePayload::Content(content) => {
                 content.embedding.validate_profile()?;
                 check_digest(
-                    "payload.embedding.fingerprint",
-                    &content.embedding.fingerprint,
-                )?;
-                check_digest(
                     "payload.chunk_profile.digest",
                     &content.chunk_profile.digest,
                 )?;

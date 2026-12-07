@@ -268,7 +268,7 @@ impl Contract for PolicyArtifact {
             check_id("fixed_grants.source", source)?;
             if tokens
                 .iter()
-                .any(|t| !crate::limits::prefixed_hex(t, "tok:", 64))
+                .any(|t| !crate::identity::is_hashed(t, crate::identity::TOKEN_PREFIX))
             {
                 return Err("fixed_grants contains an unhashed token".into());
             }
@@ -498,20 +498,13 @@ impl Contract for ContentManifest {
         check_id("namespace", &self.namespace)?;
         check_id("publication_id", &self.publication_id)?;
         check_id("incarnation", &self.incarnation)?;
-        check_digest(
-            "embedding.fingerprint",
-            &self.settings.embedding.fingerprint,
-        )?;
         check_digest("chunk_profile.digest", &self.chunk_profile.digest)?;
         self.settings.validate()?;
         if !self.indexes.iter().any(|index| index.name == "readers_idx") {
             // A publication lacking the readers index is refused.
             return Err("the readers index is missing".into());
         }
-        let mut seen = BTreeSet::new();
-        if !self.envelope_ids.iter().all(|id| seen.insert(id)) {
-            return Err("envelope_ids has duplicates".into());
-        }
+        check_unique("envelope_ids", &self.envelope_ids)?;
         for (source, kinds) in &self.chains {
             for (kind, end) in kinds {
                 if chain_position(&end.id).is_none_or(|at| {

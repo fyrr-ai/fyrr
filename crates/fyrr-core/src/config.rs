@@ -92,7 +92,8 @@ const INSTRUCTIONS_MAX_CHARS: u64 = 4096;
 const RESPONSE_BYTES_MIN: u64 = 4096;
 const RESPONSE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 
-fn compiled(pattern: &str) -> regex::Regex {
+/// `pattern`, which is a constant known to compile.
+pub fn compiled(pattern: &str) -> regex::Regex {
     regex::Regex::new(pattern).unwrap_or_else(|error| unreachable!("valid pattern: {error}"))
 }
 

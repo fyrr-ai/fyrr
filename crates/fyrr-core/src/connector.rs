@@ -68,6 +68,14 @@ pub enum SyncKind {
 }
 
 impl SyncKind {
+    /// Every kind, in the order their chains are listed.
+    pub const ALL: [Self; 4] = [
+        Self::Content,
+        Self::Permissions,
+        Self::Members,
+        Self::Reconcile,
+    ];
+
     pub fn is_authorization(self) -> bool {
         matches!(self, Self::Permissions | Self::Members)
     }
@@ -81,15 +89,8 @@ impl SyncKind {
         }
     }
 
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        [
-            Self::Content,
-            Self::Permissions,
-            Self::Members,
-            Self::Reconcile,
-        ]
-        .into_iter()
-        .find(|kind| kind.as_str() == text)
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == text)
     }
 }
 
