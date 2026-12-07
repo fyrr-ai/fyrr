@@ -244,6 +244,7 @@ async fn publish_rejections(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commit::namespace::next_identity;
     use arrow_array::Array;
     use arrow_array::types::{Float16Type, Float32Type};
     use arrow_array::{ArrayRef, FixedSizeListArray, RecordBatch, RecordBatchIterator};
