@@ -50,21 +50,29 @@ impl Preparation<'_> {
     }
 }
 
+/// What a content read stages its batches with: the pinned dataset and the
+/// pending revisions the changes are compared with, the embedding cache, and
+/// the row budget of the source.
+pub(super) struct ContentStage<'a> {
+    pub(super) dataset: &'a Option<Arc<lance::Dataset>>,
+    pub(super) revisions: &'a PendingRevisions,
+    pub(super) cache: &'a mut WriterEmbedding,
+    pub(super) budget: RowBudget,
+}
+
 impl Preparation<'_> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_batch(
         &self,
         batch: &ConnectorBatch,
         mut changes: Vec<DocumentChange>,
         stats: &mut KindStats,
         state: &mut CursorState,
-        base: &Option<BaseHead>,
-        dataset: &Option<Arc<lance::Dataset>>,
-        revisions: &PendingRevisions,
-        cache: &mut WriterEmbedding,
-        permission_stream: bool,
-        budget: &mut RowBudget,
+        context: ReadContext<'_>,
+        stage: &mut ContentStage<'_>,
     ) -> Result<()> {
+        let (base, permission_stream) = (context.base, context.permission_stream);
+        let (dataset, revisions) = (stage.dataset, stage.revisions);
+        let (cache, budget) = (&mut *stage.cache, &mut stage.budget);
         let config = self.config;
         let source = self.source;
         let rt = self.rt;

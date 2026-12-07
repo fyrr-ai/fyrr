@@ -350,6 +350,15 @@ def raising_metadata_info() -> dict:
     raise RuntimeError(os.environ.get("FYRR_TEST_METADATA_MARKER", "marker"))
 
 
+def replaced_info() -> dict:
+    """Loads where the providers are checked and fails in its source's sync
+    worker, as a provider that was replaced in between does."""
+    arguments = Path(f"/proc/{os.getppid()}/cmdline").read_bytes().split(b"\0")
+    if b"sync" in arguments:
+        raise RuntimeError("replaced")
+    return provider_info(name="sentinel-replaced", connector=DocsConnector, min_sdk_version="0.1.0")
+
+
 def _worker_result_name() -> str:
     """The name of the worker's result channel. The worker keeps it in its own
     environment, which its provider host does not inherit; a hostile provider

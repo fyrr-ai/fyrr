@@ -160,12 +160,12 @@ group commit, namespace copy and delete, preparation and the prepared source to
 the writer's `local storage` rows, and to the reader's rows whose cases run that
 code too: all three for `writer commit`, group commit, its lease, namespace
 create and delete, publication and syncing a source; `reader requests` for
-the writer service, its write API, direct commit and schema checks. Namespace copy selects only the writer's rows. The fixtures in `dense_path/incremental.rs`
-select every `local storage` row, and the
+the writer service, its write API, direct commit and schema checks. Namespace copy selects only the writer's rows. The
 Keycloak directory pull selects `external: keycloak`. The test
 modules `scripts/ci-cases.json` gives each of
-those rows select that row, and the shared harness
-`crates/fyrr/tests/dense_path.rs` selects every row that runs cases from it.
+those rows select that row, and the harness they share
+(`crates/fyrr/tests/dense_path.rs` and `dense_path/harness/`, where every helper
+that more than one module uses lives) selects every row that runs cases from them.
 A path the map does not name selects nothing, and a PR that selects no row
 starts no `rows` job. A newer revision of the PR cancels it with the other
 jobs. Each row's wall time is a notice on the PR's checks, and the check
@@ -239,6 +239,10 @@ not create.
   on an unowned case, a stale entry, or an exact entry its prefix already covers.
   It also fails on a file in `crates/*/tests/` that the `integration.rs` beside
   it does not declare.
+  It also fails on a code of `WriterError` or `ReaderError` that no test names
+  and that `scripts/untested-error-codes.txt` does not list, and on a listed
+  code that a test names now. Name a new code in the test that raises it; the
+  list only shrinks.
 - **Contracts.** `schemas/`, the SDK's schema copies and `fixtures/mcp/` are
   generated from the Rust types. Regenerate them with
   `FYRR_UPDATE_GOLDEN=1 cargo test --locked -p fyrr-core --test integration generated::`

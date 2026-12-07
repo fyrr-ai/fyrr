@@ -43,18 +43,18 @@ fn read_ok(worker: &Path) {
 /// `writes`: the first takes the lease, and each part is confirmed by one.
 fn read_dies(worker: &Path, writes: usize) {
     let seen = AtomicUsize::new(0);
-    let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: crate::dense_path::boundary::BoundaryHook = Arc::new(move |request, _, after| {
         !after
             && request.starts_with("PUT ")
             && request.contains("/cursors/incremental-reconcile.json")
             && seen.fetch_add(1, Ordering::SeqCst) >= writes
     });
-    let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
+    let (endpoint, proxy) = crate::dense_path::boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    let output = read(&crate::dense_path::corrections::proxied(worker, &endpoint));
+    let output = read(&crate::dense_path::boundary::proxied(worker, &endpoint));
     drop(proxy);
     assert!(!output.status.success(), "the cursor write was to fail");
     assert!(
@@ -209,7 +209,7 @@ pub(super) fn counted_with(
 ) -> (Requests, std::process::Output) {
     let requests = Arc::new(Mutex::new(Requests::new()));
     let seen = requests.clone();
-    let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: crate::dense_path::boundary::BoundaryHook = Arc::new(move |request, _, after| {
         let line = request.lines().next().unwrap_or_default();
         if !after {
             let method = if line.contains("list-type=2") {
@@ -227,12 +227,12 @@ pub(super) fn counted_with(
         }
         false
     });
-    let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
+    let (endpoint, proxy) = crate::dense_path::boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    let output = run(&crate::dense_path::corrections::proxied(config, &endpoint));
+    let output = run(&crate::dense_path::boundary::proxied(config, &endpoint));
     drop(proxy);
     let requests = requests.lock().unwrap().clone();
     (requests, output)
@@ -815,7 +815,7 @@ async fn incremental_a_lost_listing_cursor_reads_again_and_deletes_nothing_else_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_lost_listing_cursor_waits_for_a_publication_in_flight_on_storage() {
-    use crate::dense_path::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use crate::dense_path::boundary::{RequestGate, proxied, proxy_at_boundary};
     let (worker, commit, root) = published();
     listing(&root, 2, complete(&["a", "b"]));
     read_ok(&worker);
@@ -855,7 +855,7 @@ async fn incremental_a_lost_listing_cursor_waits_for_a_publication_in_flight_on_
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_lost_listing_cursor_fences_a_publication_that_outlasts_its_lease_on_storage()
 {
-    use crate::dense_path::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use crate::dense_path::boundary::{RequestGate, proxied, proxy_at_boundary};
     let (worker, commit, root) = published();
     listing(&root, 2, complete(&["a", "b"]));
     read_ok(&worker);
@@ -1036,14 +1036,25 @@ async fn incremental_an_unreadable_listing_blocks_only_its_source_on_storage() {
     ));
 }
 
-/// A purge reads the envelopes and the cursors of the namespace once.
+/// A purge reads the cursors of the namespace once, and once each the envelopes
+/// whose ID names its source or none (#971): none of another source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_purge_reads_the_source_once_on_storage() {
     let (worker, commit, _root) = published();
-    let envelopes = envelopes(&worker).await.len();
+    let all = envelopes(&worker).await;
+    let envelopes = all
+        .iter()
+        .filter(|(path, _)| {
+            path.filename()
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(fyrr_core::envelope::chain_position)
+                .is_none_or(|at| at.source_id == "incremental")
+        })
+        .count();
+    assert!(envelopes < all.len(), "other sources have envelopes");
     let seen = counted(&commit, |config| {
-        crate::dense_path::coordination::host_command(config)
+        crate::dense_path::hosts::host_command(config)
             .args(["writer", "source", "purge", "incremental"])
             .output()
             .unwrap()
@@ -1512,7 +1523,7 @@ async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_dele
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_listing_outlasts_a_storage_error_on_storage() {
-    use crate::dense_path::corrections::{proxied, proxy_at_boundary};
+    use crate::dense_path::boundary::{proxied, proxy_at_boundary};
     for manifest in [true, false] {
         let (worker, commit, root) = published_with(&["c"]);
         list_late(&worker, &root, &[vec![]], 0, async || {

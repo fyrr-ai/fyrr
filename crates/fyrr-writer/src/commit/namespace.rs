@@ -707,6 +707,195 @@ pub(crate) async fn remove(store: &dyn ObjectStore, path: &Path) -> Result<()> {
     }
 }
 
+/// The identity and policy, by namespace incarnation, from which this process
+/// last built an identity that changed nothing. With no envelope that adds an
+/// input, a build from the same pointers gives the same identity again.
+/// The namespace incarnation, the identity and policy pointers, and the digest of
+/// the configuration an identity build reads.
+type Unchanged = (
+    (String, String),
+    GenerationPointer,
+    GenerationPointer,
+    String,
+);
+static UNCHANGED: std::sync::Mutex<Vec<Unchanged>> = std::sync::Mutex::new(Vec::new());
+const UNCHANGED_MAX: usize = 16;
+
+/// What an identity build of `head` under `config` is remembered by: the
+/// pointers, and the configuration it reads with a digest of each secret that
+/// shapes what it writes (the hashing and encryption keys and the API keys'
+/// secrets), never the secret itself: a changed reader grant, source or key
+/// builds again.
+pub(super) fn unchanged_key(
+    config: &Config,
+    head: &ServingHead,
+    env: &dyn fyrr_core::config::Environment,
+) -> Result<Unchanged> {
+    let secret = |reference: Option<&fyrr_core::config::SecretRef>| {
+        reference
+            .and_then(|reference| reference.resolve(env).ok())
+            .map(|secret| digest(secret.expose().as_bytes()))
+            .unwrap_or_default()
+    };
+    let identity = &config.identity;
+    let secrets = [
+        secret(identity.hashing_key.as_ref()),
+        secret(identity.encryption_key.as_ref()),
+    ]
+    .into_iter()
+    .chain(identity.api_keys.iter().map(|key| secret(Some(&key.key))))
+    .collect::<Vec<_>>();
+    let read = serde_json::to_vec(&(identity, &config.sources, secrets))
+        .map_err(|_| WriterError::ConfigurationInvalid)?;
+    Ok((
+        (namespace_location(config)?, head.incarnation.clone()),
+        head.identity.clone(),
+        head.policy.clone(),
+        digest(&read),
+    ))
+}
+
+/// Whether `envelopes` leave the inputs of the identity as they are: no members
+/// snapshot and no container grants.
+pub(super) fn keeps_inputs(envelopes: &[PreparedEnvelope]) -> bool {
+    envelopes.iter().all(|envelope| match &envelope.payload {
+        EnvelopePayload::Members(_) => false,
+        EnvelopePayload::Permissions(p) => p.container_grants.is_empty(),
+        _ => true,
+    })
+}
+
+/// The identity the configuration and the inputs give, and whether the head
+/// must point at a new generation of it. `epoch` is that of the lease under which
+/// the objects of `envelopes` are written.
+pub(super) async fn next_identity(
+    config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    head: &ServingHead,
+    policy: &PolicyArtifact,
+    envelopes: &[PreparedEnvelope],
+    epoch: u64,
+) -> Result<(std::sync::Arc<IdentityArtifact>, bool)> {
+    let current_identity: std::sync::Arc<IdentityArtifact> =
+        fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.identity)
+            .await?;
+    let built = unchanged_key(config, head, &fyrr_core::config::ProcessEnvironment)?;
+    let unchanged = || {
+        UNCHANGED
+            .lock()
+            .map_err(|_| WriterError::RuntimeUnavailable)
+    };
+    if keeps_inputs(envelopes) && unchanged()?.contains(&built) {
+        return Ok((current_identity, false));
+    }
+    let identity_generation = head
+        .identity
+        .generation
+        .checked_add(1)
+        .ok_or(WriterError::IdentityGenerationOverflow)?;
+    let configured = configured_identity(config, identity_generation)?;
+    let mut next_identity = crate::membership::build(
+        config,
+        crate::membership::inputs(&current_identity)?,
+        policy,
+        envelopes,
+        configured,
+        epoch,
+        None,
+    )
+    .await?;
+    let identity_changed = next_identity.principals != current_identity.principals
+        || next_identity.tokens != current_identity.tokens
+        || next_identity.subjects != current_identity.subjects;
+    if !identity_changed {
+        next_identity.generation = head.identity.generation;
+    }
+    let pointer_changed = identity_changed || next_identity.inputs != current_identity.inputs;
+    if !pointer_changed && keeps_inputs(envelopes) {
+        let mut unchanged = unchanged()?;
+        unchanged.retain(|held| held.0 != built.0);
+        if unchanged.len() >= UNCHANGED_MAX {
+            unchanged.remove(0);
+        }
+        unchanged.push(built);
+    }
+    Ok((std::sync::Arc::new(next_identity), pointer_changed))
+}
+
+pub(super) async fn refresh_identity(
+    config: &Config,
+    lease: &LeaseGuard,
+    store: &dyn ObjectStore,
+    root: &Path,
+    head: &mut ServingHead,
+    policy: &PolicyArtifact,
+    envelopes: &[PreparedEnvelope],
+) -> Result<bool> {
+    let (next_identity, pointer_changed) = next_identity(
+        config,
+        store,
+        root,
+        head,
+        policy,
+        envelopes,
+        lease.holder().epoch,
+    )
+    .await?;
+    if pointer_changed {
+        head.identity = crate::prepare::put_generation(
+            store,
+            root,
+            "identity",
+            next_identity.generation,
+            next_identity.as_ref(),
+        )
+        .await?;
+    }
+    Ok(pointer_changed)
+}
+
+/// The configured policy, when it differs from the one published.
+pub(super) fn configured_policy(
+    config: &Config,
+    current_policy: &PolicyArtifact,
+) -> Result<Option<PolicyArtifact>> {
+    let source_grants = fixed_grants(config)?;
+    if current_policy.fixed_grants == source_grants {
+        return Ok(None);
+    }
+    let mut policy = current_policy.clone();
+    policy.fixed_grants = source_grants;
+    Ok(Some(policy))
+}
+
+pub(super) async fn refresh_policy(
+    config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    head: &mut ServingHead,
+    current_policy: &PolicyArtifact,
+    envelopes: &[PreparedEnvelope],
+) -> Result<(bool, bool)> {
+    let acl_changed = envelopes
+        .iter()
+        .any(|e| matches!(&e.payload,EnvelopePayload::Permissions(p) if !p.documents.is_empty()));
+    let policy_changed = if let Some(mut policy) = configured_policy(config, current_policy)? {
+        policy.generation = head
+            .policy
+            .generation
+            .checked_add(1)
+            .ok_or(WriterError::PolicyGenerationOverflow)?;
+        head.policy =
+            crate::prepare::put_generation(store, root, "policy", policy.generation, &policy)
+                .await?;
+        true
+    } else {
+        false
+    };
+    Ok((policy_changed, acl_changed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +937,67 @@ mod tests {
         assert_eq!(rerank.spend_limit_microusd, 7);
         // Without a reranker of its own, a process cannot reach the namespace's.
         assert!(parse("", "").with_settings(&settings).is_none());
+    }
+
+    /// A deletion fence that is too long, does not parse or is not this
+    /// namespace's is refused, not taken for a namespace without one.
+    #[tokio::test]
+    async fn a_deletion_fence_that_is_not_one_is_refused() {
+        let config = parse("", "");
+        let store = object_store::memory::InMemory::new();
+        let root = Path::from("namespaces/round-trip");
+        let at = root.clone().join(DELETE_FENCE);
+        assert!(
+            deletion_fence(&config, &store, &root)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let fence = |namespace: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "namespace": namespace, "incarnation": "",
+                "holder": format!("holder-{}", "0".repeat(32)), "epoch": 1,
+            }))
+            .unwrap()
+        };
+        let mut oversized = fence("round-trip");
+        oversized.resize(4097, b' ');
+        for refused in [b"not json".to_vec(), oversized, fence("other")] {
+            store.put(&at, refused.into()).await.unwrap();
+            assert_eq!(
+                deletion_fence(&config, &store, &root).await.err(),
+                Some(WriterError::LeaseInvalid)
+            );
+        }
+        store.put(&at, fence("round-trip").into()).await.unwrap();
+        assert!(
+            deletion_fence(&config, &store, &root)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A policy is not published past its last generation.
+    #[tokio::test]
+    async fn a_policy_at_its_last_generation_is_not_published_again() {
+        let (config, storage) = crate::lease::tests::created("policy-limit").await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let (store, root) = namespace_store(&config).unwrap();
+        let mut head = lease.head().await.unwrap();
+        let policy = rewritable_policy(&config, store.as_ref(), &root, &head)
+            .await
+            .unwrap();
+        head.policy.generation = u64::MAX;
+        assert_eq!(
+            publish_policy(&config, &lease, head.clone(), policy.clone())
+                .await
+                .unwrap_err(),
+            WriterError::PolicyGenerationOverflow
+        );
+        head.policy.generation = u64::MAX - 1;
+        publish_policy(&config, &lease, head, policy).await.unwrap();
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(storage).unwrap();
     }
 }

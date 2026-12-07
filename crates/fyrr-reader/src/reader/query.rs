@@ -768,9 +768,15 @@ impl PreparedReader {
                 }
             }
         }
-        // An exact search never settles for the lexical lane alone.
+        // An exact search never settles for the lexical lane alone. A provider
+        // that refused the text is named: asking again does not help.
         if failed && args.exact == Some(true) {
-            return Err(EmbeddingUnavailable);
+            let refused =
+                (vectors.vectors.iter()).any(|v| matches!(v, Err(EmbeddingProviderRefused)));
+            return Err(match refused {
+                true => EmbeddingProviderRefused,
+                false => EmbeddingUnavailable,
+            });
         }
         let mut results = Vec::with_capacity(queries.len());
         for vector in &mut vectors.vectors {

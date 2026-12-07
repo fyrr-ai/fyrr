@@ -1,82 +1,13 @@
 //! API keys through the real writer and reader executables: the identity the
 //! writer publishes, and what the HTTP reader admits with it, with and
 //! without OIDC.
-use super::coordination::{host_command, worker_command};
-use super::http_mcp::{Issuer, Reader, fixture};
+use super::api_key::{Key, identity, key_http, secret, writer};
+use super::hosts::{host_command, worker_command};
+use super::http_reader::{Issuer, Reader, fixture};
 use super::*;
 use fyrr_core::config::ApiKeyRole;
 use fyrr_reader::storage::{api_key_principal, api_key_subject};
 use std::time::Duration;
-
-/// A secret that is distinct per `n` and has the shape `openssl rand -hex 32`
-/// makes: `fyrr_key_` and 64 characters.
-fn secret(n: usize) -> String {
-    let secret = format!("fyrr_key_{n:064}");
-    assert!(fyrr_core::config::is_api_key_secret(&secret), "{secret}");
-    secret
-}
-
-pub(super) struct Key {
-    name: &'static str,
-    variable: &'static str,
-    pub(super) secret: String,
-    readers: &'static str,
-    /// More lines of the key's table, such as `roles`.
-    extra: String,
-}
-impl Key {
-    pub(super) fn new(
-        name: &'static str,
-        variable: &'static str,
-        n: usize,
-        readers: &'static str,
-    ) -> Self {
-        Self {
-            name,
-            variable,
-            secret: secret(n),
-            readers,
-            extra: String::new(),
-        }
-    }
-    pub(super) fn table(&self) -> String {
-        let readers = if self.readers.is_empty() {
-            String::new()
-        } else {
-            format!("readers=['{}']\n", self.readers)
-        };
-        format!(
-            "\n[[identity.api_keys]]\nname='{}'\nkey={{env='{}'}}\n{readers}{}\n",
-            self.name, self.variable, self.extra
-        )
-    }
-}
-
-/// Only the writer holds the secrets.
-pub(super) fn writer(config: &Path, keys: &[&Key]) -> Command {
-    let mut command = host_command(config);
-    for key in keys {
-        command.env(key.variable, &key.secret);
-    }
-    command
-}
-
-/// The identity generation the serving head names, and the identity.
-async fn identity(config: &Path) -> (u64, fyrr_core::identity::IdentityArtifact) {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
-        .await
-        .unwrap()
-        .expect("namespace head");
-    let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let identity = fyrr_reader::storage::read_contract(
-        store.as_ref(),
-        &object_store::path::Path::from(format!("{root}/{}", head.identity.object)),
-    )
-    .await
-    .unwrap();
-    (head.identity.generation, identity)
-}
 
 /// What a caller of `tools/list` is told with `token`: status, body, challenge.
 async fn refusal(reader: &Reader, token: &str) -> (u16, String, Option<String>) {
@@ -93,28 +24,26 @@ async fn refusal(reader: &Reader, token: &str) -> (u16, String, Option<String>) 
 /// reader read the serving head and apply the identity in it. The route allows
 /// one refresh every five seconds.
 async fn refresh(reader: &Reader) {
-    for _ in 0..30 {
-        let response = reader
-            .client
-            .post(format!("{}/admin/refresh", reader.base))
-            .bearer_auth("owned-http-operator-canary")
-            .send()
-            .await
-            .unwrap();
-        match response.status().as_u16() {
-            200 => return,
-            429 => tokio::time::sleep(Duration::from_secs(1)).await,
-            status => panic!("refresh answered {status}"),
-        }
-    }
-    panic!("refresh was rate limited for 30 s");
-}
-
-/// The reader's HTTP table for a deployment without OIDC.
-pub(super) fn key_http(address: &std::net::SocketAddr, base: &str) -> String {
-    format!(
-        "\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\noperator_credential={{env='FYRR_HTTP_OPERATOR'}}\nuser_requests_per_minute=1000\ngroup_requests_per_minute=1000\n"
+    wait_until_async(
+        "a refresh is not rate limited",
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+        async || {
+            let response = reader
+                .client
+                .post(format!("{}/admin/refresh", reader.base))
+                .bearer_auth("owned-http-operator-canary")
+                .send()
+                .await
+                .unwrap();
+            match response.status().as_u16() {
+                200 => Ok(()),
+                429 => Err(429),
+                status => panic!("refresh answered {status}"),
+            }
+        },
     )
+    .await
 }
 
 fn roots(result: &Value) -> Vec<String> {
@@ -217,9 +146,10 @@ impl Deployment {
         let name = format!("{}-{suffix}", self.namespace);
         let tables: String = keys.iter().map(|key| key.table()).collect();
         let config = self.root.join(format!("{suffix}.toml"));
-        let text = self.base_worker.replace(
+        let text = self.base_worker.replace_exactly(
             &format!("name = \"{}\"", self.namespace),
             &format!("name = \"{name}\""),
+            1,
         );
         assert_ne!(text, self.base_worker);
         std::fs::write(&config, format!("{text}{tables}")).unwrap();
@@ -255,9 +185,12 @@ impl Deployment {
     /// of its last version check.
     fn shipped(&self) -> PathBuf {
         let text = std::fs::read_to_string(&self.worker).unwrap();
-        assert!(text.contains("# fyrr-test-head-check = every"));
         let path = self.root.join("shipped.toml");
-        std::fs::write(&path, text.replace("# fyrr-test-head-check = every", "")).unwrap();
+        std::fs::write(
+            &path,
+            text.replace_exactly("# fyrr-test-head-check = every", "", 1),
+        )
+        .unwrap();
         path
     }
 }
@@ -287,11 +220,11 @@ async fn roles_are_isolated_without_oidc() {
             text
         })
         .collect();
-    super::incremental::input(
+    super::incremental_source::input(
         &deployment.root,
         json!({"epoch":2,"content":[[{"id":big,"revision":"r1","texts":texts,"readers":["usr:u1"],"section_readers":vec![vec!["usr:u1"]; 6]}]],"permissions":[[{"id":big,"revision":"p1","readers":["usr:u1"]}]]}),
     );
-    super::coordination::worker_sync(
+    super::hosts::worker_sync(
         &deployment.worker,
         &["incremental", "--kind", "content", "--kind", "permissions"],
     );
@@ -663,7 +596,7 @@ async fn deployment_keys_carry_roles_and_a_namespace_prefix() {
         &fast,
         std::fs::read_to_string(deployment.shipped())
             .unwrap()
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&fast, &deployment.root, key_http).await;
@@ -738,14 +671,16 @@ async fn deployment_keys_carry_roles_and_a_namespace_prefix() {
     .unwrap();
     let output = keys(&kept);
     assert!(output.status.success(), "{}", report(&output));
-    let started = std::time::Instant::now();
-    while refusal(&reader, &reads.secret).await.0 != 401 {
-        assert!(
-            started.elapsed() < Duration::from_secs(6),
-            "a removed key was still served"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    wait_until_async(
+        "a removed key is refused",
+        Duration::from_secs(6),
+        Duration::from_millis(250),
+        async || {
+            let status = refusal(&reader, &reads.secret).await.0;
+            (status == 401).then_some(()).ok_or(status)
+        },
+    )
+    .await;
     assert_eq!(refusal(&reader, &both.secret).await.0, 200);
     reader.stop().await;
 }
@@ -938,11 +873,7 @@ async fn a_prewarm_is_refused_as_a_query_and_gets_a_namespace_ready() {
         let started = (202, String::new());
         assert_eq!(prewarm(&reader, &both.secret, &name, body).await, started);
     }
-    assert!(
-        warmed(&reader, &name, 120).await,
-        "{}",
-        reader.stderr_text()
-    );
+    warmed(&reader, &name, 120).await;
     let (status, body) = path_query(&reader, &both.secret, &name).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(hits_of(&body), [deployment.doc(1)]);
@@ -1035,16 +966,17 @@ async fn a_namespace_report_needs_the_admin_or_list_role() {
         .output()
         .unwrap();
     assert!(frozen.status.success(), "{}", report(&frozen));
-    let until = std::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        let (status, body) = report_of(&reader, &admins.secret, &second).await;
-        assert_eq!(status, 200, "{body}");
-        if body["read_only"] == true {
-            break;
-        }
-        assert!(std::time::Instant::now() < until, "{body}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    wait_until_async(
+        "the report shows the namespace read-only",
+        Duration::from_secs(60),
+        Duration::from_millis(200),
+        async || {
+            let (status, body) = report_of(&reader, &admins.secret, &second).await;
+            assert_eq!(status, 200, "{body}");
+            (body["read_only"] == true).then_some(()).ok_or(body)
+        },
+    )
+    .await;
 
     // A key that reads, or acts in other namespaces only, is refused; so is a
     // secret nobody published, a caller without one, and a write to the route.
@@ -1225,7 +1157,7 @@ async fn an_idle_namespace_answers_from_a_head_read_after_its_request() {
     let text = std::fs::read_to_string(deployment.shipped()).unwrap();
     std::fs::write(
         &config,
-        text.replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        text.replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&config, &deployment.root, key_http).await;
@@ -1270,18 +1202,17 @@ async fn a_namespace_replaced_during_its_first_open_is_not_served_under_the_old_
     assert!(published.status.success(), "{}", report(&published));
     let name = deployment.sibling("open", &[&old]);
     let sibling = deployment.root.join("open.toml");
-    let first = super::coordination::publication(&sibling).await.1;
+    let first = super::hosts::publication(&sibling).await.1;
 
-    let (gate, hook) = super::mirror_identity::held_open(&name);
+    let (gate, hook) = super::mirror::held_open(&name);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (endpoint, proxy) =
-        super::corrections::proxy_at_boundary("local-storage".into(), stop, hook);
+    let (endpoint, proxy) = super::boundary::proxy_at_boundary("local-storage".into(), stop, hook);
     let observed = deployment.root.join("observed.toml");
     std::fs::write(
         &observed,
         std::fs::read_to_string(deployment.shipped())
             .unwrap()
-            .replace("local-storage", &endpoint),
+            .replace_exactly("local-storage", &endpoint, 1),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
@@ -1295,13 +1226,13 @@ async fn a_namespace_replaced_during_its_first_open_is_not_served_under_the_old_
             .send(),
     );
     gate.entered();
-    let deleted = writer(&super::namespace_delete::quick_lease(&sibling), &[&old])
+    let deleted = writer(&super::namespaces::quick_lease(&sibling), &[&old])
         .args(["writer", "namespace", "delete", "--delete-data", &name])
         .output()
         .unwrap();
     assert!(deleted.status.success(), "{}", report(&deleted));
     assert_eq!(deployment.sibling("open", &[&new]), name);
-    let second = super::coordination::publication(&sibling).await.1;
+    let second = super::hosts::publication(&sibling).await.1;
     assert_eq!(second.lance_version, first.lance_version);
     assert_ne!(second.incarnation, first.incarnation);
     gate.release();
@@ -1337,20 +1268,17 @@ async fn a_namespace_replaced_during_a_prewarm_is_not_served_under_the_old_ident
     assert!(published.status.success(), "{}", report(&published));
     let name = deployment.sibling("swap", &[&old, &other]);
     let sibling = deployment.root.join("swap.toml");
-    let first = super::coordination::publication(&sibling).await.1;
+    let first = super::hosts::publication(&sibling).await.1;
 
-    let (gate, hook) = super::mirror_identity::held_open(&name);
+    let (gate, hook) = super::mirror::held_open(&name);
     let mut reader = Observed::start(&deployment, "1s", hook).await;
     let started = (202, String::new());
     assert_eq!(prewarm(&reader, &old.secret, &name, "").await, started);
     gate.entered();
-    let deleted = writer(
-        &super::namespace_delete::quick_lease(&sibling),
-        &[&old, &other],
-    )
-    .args(["writer", "namespace", "delete", "--delete-data", &name])
-    .output()
-    .unwrap();
+    let deleted = writer(&super::namespaces::quick_lease(&sibling), &[&old, &other])
+        .args(["writer", "namespace", "delete", "--delete-data", &name])
+        .output()
+        .unwrap();
     assert!(deleted.status.success(), "{}", report(&deleted));
     tokio::time::sleep(Duration::from_secs(2)).await;
     let unauthorized = (401, json!({"error":"unauthorized"}));
@@ -1364,7 +1292,7 @@ async fn a_namespace_replaced_during_a_prewarm_is_not_served_under_the_old_ident
     // The namespace that takes its place binds `old`'s secret to other rows,
     // and `other` to none.
     assert_eq!(deployment.sibling("swap", &[&new]), name);
-    let second = super::coordination::publication(&sibling).await.1;
+    let second = super::hosts::publication(&sibling).await.1;
     assert_eq!(second.lance_version, first.lance_version);
     assert_ne!(second.incarnation, first.incarnation);
     gate.release();
@@ -1375,19 +1303,16 @@ async fn a_namespace_replaced_during_a_prewarm_is_not_served_under_the_old_ident
     );
     // The open that ends joins the request that asks for it, as it does on a
     // query: it may be refused once.
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    let body = loop {
-        let (status, body) = path_query(&reader, &new.secret, &name).await;
-        if status == 200 {
-            break body;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{status} {body}\n{}",
-            reader.stderr_text()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let body = wait_until_async(
+        "the new key's query is answered",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || match path_query(&reader, &new.secret, &name).await {
+            (200, body) => Ok(body),
+            (status, body) => Err((status, body, reader.stderr_text())),
+        },
+    )
+    .await;
     assert_eq!(hits_of(&body), [deployment.doc(2)]);
     assert_eq!(body["metadata"]["publication_id"], second.publication_id);
     assert_eq!(
@@ -1427,7 +1352,7 @@ async fn replaced_before_its_open(route: &str, before: usize) {
     let sibling = deployment.root.join(format!("{suffix}.toml"));
     let heads = std::sync::atomic::AtomicUsize::new(0);
     let head = format!("/namespaces/{name}/head.json ");
-    let (gate, hook) = super::corrections::RequestGate::new(move |request, _, after| {
+    let (gate, hook) = super::boundary::RequestGate::new(move |request, _, after| {
         !after
             && request.contains(&head)
             && heads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == before
@@ -1447,13 +1372,10 @@ async fn replaced_before_its_open(route: &str, before: usize) {
             .send(),
     );
     gate.entered();
-    let deleted = writer(
-        &super::namespace_delete::quick_lease(&sibling),
-        &[&old, &other],
-    )
-    .args(["writer", "namespace", "delete", "--delete-data", &name])
-    .output()
-    .unwrap();
+    let deleted = writer(&super::namespaces::quick_lease(&sibling), &[&old, &other])
+        .args(["writer", "namespace", "delete", "--delete-data", &name])
+        .output()
+        .unwrap();
     assert!(deleted.status.success(), "{}", report(&deleted));
     assert_eq!(deployment.sibling(suffix, &[&new]), name);
     gate.release();
@@ -1466,7 +1388,7 @@ async fn replaced_before_its_open(route: &str, before: usize) {
     } else {
         assert_eq!(answer.status(), 202);
         // No other request asks for it.
-        assert!(warmed(&reader, &name, 60).await, "{}", reader.stderr_text());
+        warmed(&reader, &name, 60).await;
     }
     let unauthorized = (401, json!({"error":"unauthorized"}));
     assert_eq!(
@@ -1484,24 +1406,25 @@ async fn replaced_before_its_open(route: &str, before: usize) {
 /// A shipped reader whose storage is behind a hook.
 struct Observed {
     reader: Reader,
-    _proxy: super::corrections::ProxyGuard,
+    _proxy: super::boundary::ProxyGuard,
 }
 impl Observed {
     async fn start(
         deployment: &Deployment,
         interval: &str,
-        hook: super::corrections::BoundaryHook,
+        hook: super::boundary::BoundaryHook,
     ) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (endpoint, _proxy) =
-            super::corrections::proxy_at_boundary("local-storage".into(), stop, hook);
+            super::boundary::proxy_at_boundary("local-storage".into(), stop, hook);
         let observed = deployment.root.join("observed.toml");
         let text = std::fs::read_to_string(deployment.shipped())
             .unwrap()
-            .replace("local-storage", &endpoint)
-            .replace(
+            .replace_exactly("local-storage", &endpoint, 1)
+            .replace_exactly(
                 "[reader]",
                 &format!("[reader]\nversion_check_interval = '{interval}'"),
+                1,
             );
         std::fs::write(&observed, text).unwrap();
         Self {
@@ -1537,16 +1460,12 @@ async fn a_query_that_read_only_the_head_is_cold() {
     let text = std::fs::read_to_string(deployment.shipped()).unwrap();
     std::fs::write(
         &config,
-        text.replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        text.replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&config, &deployment.root, key_http).await;
     assert_eq!(prewarm(&reader, &key.secret, &name, "").await.0, 202);
-    assert!(
-        warmed(&reader, &name, 120).await,
-        "{}",
-        reader.stderr_text()
-    );
+    warmed(&reader, &name, 120).await;
     // Asleep, and its head is older than two intervals.
     tokio::time::sleep(Duration::from_secs(5)).await;
     let (status, body) = path_query(&reader, &key.secret, &name).await;
@@ -1573,7 +1492,7 @@ async fn a_namespace_replaced_while_a_prewarm_copies_it_serves_no_row_under_the_
     assert!(published.status.success(), "{}", report(&published));
     let name = deployment.sibling("copy", &[&old, &other]);
     let sibling = deployment.root.join("copy.toml");
-    let first = super::coordination::publication(&sibling).await.1;
+    let first = super::hosts::publication(&sibling).await.1;
     let vector = first
         .indexes
         .iter()
@@ -1581,44 +1500,42 @@ async fn a_namespace_replaced_while_a_prewarm_copies_it_serves_no_row_under_the_
         .unwrap();
 
     // The open does not read these files; warming reads them first.
-    let hold = super::corrections::Hold::default();
+    let hold = super::boundary::Hold::default();
     hold.set(&format!("/{name}/dataset.lance/_indices/{}/", vector.uuid));
     let hook = hold.hook(std::sync::Arc::new(|_, _, _| false));
     let mut reader = Observed::start(&deployment, "1s", hook).await;
     assert_eq!(prewarm(&reader, &old.secret, &name, "").await.0, 202);
     hold.entered().await;
-    let deleted = writer(
-        &super::namespace_delete::quick_lease(&sibling),
-        &[&old, &other],
-    )
-    .args(["writer", "namespace", "delete", "--delete-data", &name])
-    .output()
-    .unwrap();
+    let deleted = writer(&super::namespaces::quick_lease(&sibling), &[&old, &other])
+        .args(["writer", "namespace", "delete", "--delete-data", &name])
+        .output()
+        .unwrap();
     assert!(deleted.status.success(), "{}", report(&deleted));
     assert_eq!(deployment.sibling("copy", &[&new]), name);
-    let second = super::coordination::publication(&sibling).await.1;
+    let second = super::hosts::publication(&sibling).await.1;
     assert_ne!(second.incarnation, first.incarnation);
     hold.release();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    loop {
-        let (status, body) = path_query(&reader, &other.secret, &name).await;
-        assert!(
-            status != 200 || body["metadata"]["publication_id"] == first.publication_id,
-            "{body}"
-        );
-        let (status, body) = path_query(&reader, &new.secret, &name).await;
-        if status == 200 && body["metadata"]["publication_id"] == second.publication_id {
-            assert_eq!(hits_of(&body), [deployment.doc(2)]);
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{status} {body}\n{}",
-            reader.stderr_text()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let body = wait_until_async(
+        "the new key is answered from the second publication",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        async || {
+            let (status, body) = path_query(&reader, &other.secret, &name).await;
+            assert!(
+                status != 200 || body["metadata"]["publication_id"] == first.publication_id,
+                "{body}"
+            );
+            let (status, body) = path_query(&reader, &new.secret, &name).await;
+            if status == 200 && body["metadata"]["publication_id"] == second.publication_id {
+                Ok(body)
+            } else {
+                Err((status, body, reader.stderr_text()))
+            }
+        },
+    )
+    .await;
+    assert_eq!(hits_of(&body), [deployment.doc(2)]);
     let unauthorized = (401, json!({"error":"unauthorized"}));
     assert_eq!(
         path_query(&reader, &other.secret, &name).await,
@@ -1641,14 +1558,10 @@ async fn a_prewarm_without_a_place_is_busy() {
     let names: Vec<String> = (0..9)
         .map(|n| deployment.sibling(&format!("full{n}"), &[&key]))
         .collect();
-    let hold = super::corrections::Hold::default();
+    let hold = super::boundary::Hold::default();
     let hook = hold.hook(std::sync::Arc::new(|_, _, _| false));
     let mut reader = Observed::start(&deployment, "30s", hook).await;
-    assert!(
-        warmed(&reader, &deployment.namespace, 120).await,
-        "{}",
-        reader.stderr_text()
-    );
+    warmed(&reader, &deployment.namespace, 120).await;
     hold.set("/dataset.lance/");
     let started = (202, String::new());
     for name in names[..8].iter().chain(&names[..8]) {
@@ -1675,15 +1588,20 @@ async fn a_prewarm_without_a_place_is_busy() {
     assert!(!reader.stderr_text().contains("telemetry namespace=closed"));
     hold.release();
     // An open one that serves nothing gives up its place.
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while prewarm(&reader, &key.secret, &names[8], "").await != started {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{}",
-            reader.stderr_text()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "a prewarm of another namespace is started",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        async || {
+            let answer = prewarm(&reader, &key.secret, &names[8], "").await;
+            if answer == started {
+                Ok(())
+            } else {
+                Err((answer, reader.stderr_text()))
+            }
+        },
+    )
+    .await;
     let (status, body) = path_query(&reader, &key.secret, &names[8]).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(hits_of(&body), [deployment.doc(1)]);
@@ -1695,11 +1613,7 @@ async fn a_prewarm_without_a_place_is_busy() {
     let text = std::fs::read_to_string(deployment.shipped()).unwrap();
     std::fs::write(&slow, format!("# fyrr-test-preparation-limit = 5s\n{text}")).unwrap();
     let mut reader = Reader::start_appended(&slow, &deployment.root, key_http).await;
-    assert!(
-        warmed(&reader, &deployment.namespace, 120).await,
-        "{}",
-        reader.stderr_text()
-    );
+    warmed(&reader, &deployment.namespace, 120).await;
     let configured = fyrr_core::config::load(&deployment.worker).unwrap().config;
     let locks = mirror_locks(Path::new(configured.reader.mirror_path.as_ref().unwrap()));
     for name in &names[..7] {
@@ -1721,15 +1635,20 @@ async fn a_prewarm_without_a_place_is_busy() {
     for name in &names[..7] {
         let waited =
             format!("telemetry namespace=prewarm_failed reason=preparation_deadline name={name}\n");
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while !reader.stderr_text().contains(&waited) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{}",
-                reader.stderr_text()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_until_async(
+            &format!("the reader logs {waited}"),
+            Duration::from_secs(60),
+            Duration::from_millis(100),
+            async || {
+                let log = reader.stderr_text();
+                if log.contains(&waited) {
+                    Ok(())
+                } else {
+                    Err(log)
+                }
+            },
+        )
+        .await;
     }
     // Longer than the limit for the open of the query, too.
     tokio::time::sleep(Duration::from_secs(8)).await;
@@ -1768,10 +1687,10 @@ async fn a_revocation_that_overtakes_a_reload_binds_the_request_after_it() {
     let key = Key::new("nm-over-p4z", "FYRR_TEST_API_KEY_OVER", 67, "usr:u1");
     let published = deployment.publish(&[&key], &[&key], "");
     assert!(published.status.success(), "{}", report(&published));
-    let first = super::coordination::publication(&deployment.worker).await.1;
+    let first = super::hosts::publication(&deployment.worker).await.1;
     let deliver = |kind: &str, delivered: Value| {
-        super::incremental::input(&deployment.root, delivered);
-        super::coordination::worker_sync(&deployment.worker, &["incremental", "--kind", kind]);
+        super::incremental_source::input(&deployment.root, delivered);
+        super::hosts::worker_sync(&deployment.worker, &["incremental", "--kind", kind]);
         let committed = writer(&deployment.commit, &[&key])
             .args(["writer", "commit"])
             .output()
@@ -1779,16 +1698,15 @@ async fn a_revocation_that_overtakes_a_reload_binds_the_request_after_it() {
         assert!(committed.status.success(), "{}", report(&committed));
     };
 
-    let (gate, hook) = super::mirror_identity::held_head(first.sequence + 1);
+    let (gate, hook) = super::mirror::held_head(first.sequence + 1);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (endpoint, proxy) =
-        super::corrections::proxy_at_boundary("local-storage".into(), stop, hook);
+    let (endpoint, proxy) = super::boundary::proxy_at_boundary("local-storage".into(), stop, hook);
     let observed = deployment.root.join("observed.toml");
     std::fs::write(
         &observed,
         std::fs::read_to_string(deployment.shipped())
             .unwrap()
-            .replace("local-storage", &endpoint),
+            .replace_exactly("local-storage", &endpoint, 1),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
@@ -1796,7 +1714,8 @@ async fn a_revocation_that_overtakes_a_reload_binds_the_request_after_it() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(hits_of(&body), [deployment.doc(1)]);
 
-    let mut changed = super::incremental::doc(&deployment.doc(3), "r2", "fixture document 3");
+    let mut changed =
+        super::incremental_source::doc(&deployment.doc(3), "r2", "fixture document 3");
     changed["readers"] = json!(["usr:u3"]);
     deliver("content", json!({"epoch":2,"content":[[changed]]}));
     let reload = tokio::spawn(
@@ -1822,21 +1741,23 @@ async fn a_revocation_that_overtakes_a_reload_binds_the_request_after_it() {
         "answered {status} {body}"
     );
     // That check does not wait for the periodic one, which is up to 30 s away.
-    let newest = super::coordination::publication(&deployment.worker).await.1;
-    let deadline = std::time::Instant::now() + Duration::from_secs(12);
-    loop {
-        let (status, body) = path_query(&reader, &key.secret, &deployment.namespace).await;
-        assert!(hits_of(&body).is_empty(), "answered {status} {body}");
-        if status == 200 {
-            assert_eq!(body["metadata"]["publication_id"], newest.publication_id);
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "still {status} {body}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let newest = super::hosts::publication(&deployment.worker).await.1;
+    let body = wait_until_async(
+        "the query is answered",
+        Duration::from_secs(12),
+        Duration::from_millis(100),
+        async || {
+            let (status, body) = path_query(&reader, &key.secret, &deployment.namespace).await;
+            assert!(hits_of(&body).is_empty(), "answered {status} {body}");
+            if status == 200 {
+                Ok(body)
+            } else {
+                Err((status, body))
+            }
+        },
+    )
+    .await;
+    assert_eq!(body["metadata"]["publication_id"], newest.publication_id);
     reader.stop().await;
     drop(gate);
     drop(proxy);
@@ -1889,9 +1810,10 @@ async fn namespaces_opened_by_path_stay_inside_the_memory_budget() {
     let tight = deployment.root.join("tight-reader.toml");
     std::fs::write(
         &tight,
-        text.replace(
+        text.replace_exactly(
             "[reader]",
             &format!("[reader]\nmemory_max_bytes = '{budget}MiB'"),
+            1,
         ),
     )
     .unwrap();
@@ -1945,16 +1867,22 @@ fn mirror_bytes(directory: &Path) -> u64 {
 }
 
 /// Waits until the reader's log says that it warmed the namespace `name`.
-async fn warmed(reader: &Reader, name: &str, seconds: u64) -> bool {
+async fn warmed(reader: &Reader, name: &str, seconds: u64) {
     let event = format!("telemetry namespace=warmed name={name}\n");
-    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
-    while !reader.stderr_text().contains(&event) {
-        if std::time::Instant::now() > deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    true
+    wait_until_async(
+        &format!("the reader warms {name}"),
+        Duration::from_secs(seconds),
+        Duration::from_millis(250),
+        async || {
+            let log = reader.stderr_text();
+            if log.contains(&event) {
+                Ok(())
+            } else {
+                Err(log)
+            }
+        },
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1977,15 +1905,11 @@ async fn namespaces_opened_by_path_stay_inside_the_mirror_budget() {
     let configured = fyrr_core::config::load(&deployment.worker).unwrap().config;
     let mirror = PathBuf::from(configured.reader.mirror_path.as_ref().unwrap());
     let mut probe = Reader::start_appended(&deployment.worker, &deployment.root, key_http).await;
-    assert!(warmed(&probe, &deployment.namespace, 120).await);
+    warmed(&probe, &deployment.namespace, 120).await;
     let own = mirror_bytes(&mirror);
     let (status, body) = path_query(&probe, &key.secret, &names[0]).await;
     assert_eq!(status, 200, "{body}");
-    assert!(
-        warmed(&probe, &names[0], 120).await,
-        "{}",
-        probe.stderr_text()
-    );
+    warmed(&probe, &names[0], 120).await;
     let each = mirror_bytes(&mirror) - own;
     probe.stop().await;
     assert!(own > 0 && each > 0, "the mirror holds {own} and {each}");
@@ -1998,18 +1922,20 @@ async fn namespaces_opened_by_path_stay_inside_the_mirror_budget() {
     let kept = parent.join("mirror");
     std::fs::write(
         &tight,
-        text.replace(
+        text.replace_exactly(
             &format!("mirror_path = \"{}\"", mirror.display()),
             &format!("mirror_path = \"{}\"", kept.display()),
+            1,
         )
-        .replace(
+        .replace_exactly(
             "mirror_max_bytes = 16777216",
             &format!("mirror_max_bytes = {budget}"),
+            1,
         ),
     )
     .unwrap();
     let mut reader = Reader::start_appended(&tight, &deployment.root, key_http).await;
-    assert!(warmed(&reader, &deployment.namespace, 120).await);
+    warmed(&reader, &deployment.namespace, 120).await;
     let ask = |name: String| {
         let (reader, key, deployment, parent) = (&reader, &key, &deployment, &parent);
         async move {
@@ -2026,17 +1952,13 @@ async fn namespaces_opened_by_path_stay_inside_the_mirror_budget() {
     // The first two fill the room, idle.
     for name in &names[..2] {
         ask(name.clone()).await;
-        assert!(warmed(&reader, name, 120).await, "{}", reader.stderr_text());
+        warmed(&reader, name, 120).await;
     }
     // The third finds none: it closes the one used least recently, the first,
     // never itself and never the second, and warms in its place.
     ask(names[2].clone()).await;
     // Within the first retry delay of 30 s: only a warming at once passes.
-    assert!(
-        warmed(&reader, &names[2], 25).await,
-        "the namespace was not warmed after the mirror ran out of room:\n{}",
-        reader.stderr_text()
-    );
+    warmed(&reader, &names[2], 25).await;
     let log = reader.stderr_text();
     let closed =
         |name: &str| format!("telemetry namespace=closed reason=mirror_capacity name={name}\n");
@@ -2080,24 +2002,28 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
     // for one and a half version checks. A held copy is refused once it is
     // two checks older than the start of its read.
     let interval = Duration::from_secs(2);
-    let (gate, hook) = super::corrections::RequestGate::new(|request, _, after| {
+    let (gate, hook) = super::boundary::RequestGate::new(|request, _, after| {
         !after && request.starts_with("GET ") && request.contains("/api-keys.json ")
     });
-    let (endpoint, proxy) = super::corrections::proxy_at_boundary(
+    let (endpoint, proxy) = super::boundary::proxy_at_boundary(
         "local-storage".into(),
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         hook,
     );
-    let config = super::corrections::proxied(&deployment.shipped(), &endpoint);
+    let config = super::boundary::proxied(&deployment.shipped(), &endpoint);
     let text = std::fs::read_to_string(&config).unwrap();
-    assert!(text.contains("[reader]"));
     std::fs::write(
         &config,
-        text.replace("[reader]", "[reader]\nversion_check_interval = '2s'"),
+        text.replace_exactly("[reader]", "[reader]\nversion_check_interval = '2s'", 1),
     )
     .unwrap();
     let root = deployment.root.to_path_buf();
-    let start = tokio::spawn(async move { Reader::start_appended(&config, &root, key_http).await });
+    // The start awaits an async closure, which the compiler cannot prove `Send`:
+    // it runs on a thread of its own.
+    let runtime = tokio::runtime::Handle::current();
+    let start = tokio::task::spawn_blocking(move || {
+        runtime.block_on(Reader::start_appended(&config, &root, key_http))
+    });
     let gate = tokio::task::spawn_blocking(move || {
         gate.entered();
         gate
@@ -2140,7 +2066,7 @@ async fn unreadable_storage_is_told_to_api_keys_alone() {
     let text = std::fs::read_to_string(&deployment.worker).unwrap();
     std::fs::write(
         &deployment.worker,
-        text.replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        text.replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let mut reader = Reader::start(
@@ -2175,15 +2101,20 @@ async fn unreadable_storage_is_told_to_api_keys_alone() {
     let config = fyrr_core::config::load(&deployment.worker).unwrap().config;
     let root = PathBuf::from(config.storage.uri.strip_prefix("file://").unwrap());
     let settled = async |expected: u16| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            let answer = path_query(&reader, &key.secret, named).await;
-            if answer.0 == expected || std::time::Instant::now() >= deadline {
-                assert_eq!(answer.0, expected, "{}", answer.1);
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_until_async(
+            &format!("the query is answered {expected}"),
+            Duration::from_secs(60),
+            Duration::from_millis(100),
+            async || {
+                let answer = path_query(&reader, &key.secret, named).await;
+                if answer.0 == expected {
+                    Ok(())
+                } else {
+                    Err(answer)
+                }
+            },
+        )
+        .await
     };
 
     // The published keys cannot be read: a key that holds a role and one

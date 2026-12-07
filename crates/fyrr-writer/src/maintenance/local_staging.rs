@@ -102,6 +102,23 @@ fn old(path: &std::path::Path, now: SystemTime) -> Result<bool> {
     Ok(metadata.is_file() && now.duration_since(modified).is_ok_and(|age| age >= MIN_AGE))
 }
 
+/// Removes `path` if it is still old enough, off the runtime: whether it was
+/// removed.
+async fn remove_old(path: PathBuf) -> Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        if !old(&path, std::time::SystemTime::from(fyrr_core::clock::now()))? {
+            return Ok(false);
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(WriterError::StorageUnavailable),
+        }
+    })
+    .await
+    .map_err(|_| WriterError::StorageUnavailable)?
+}
+
 pub(crate) async fn remove(
     config: &Config,
     lease: &LeaseGuard,
@@ -117,12 +134,8 @@ pub(crate) async fn remove(
         if uploading(config).await? {
             break;
         }
-        if old(&path, std::time::SystemTime::from(fyrr_core::clock::now()))? {
-            match std::fs::remove_file(path) {
-                Ok(()) => removed += 1,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(WriterError::StorageUnavailable),
-            }
+        if remove_old(path).await? {
+            removed += 1;
         }
     }
     Ok(removed)

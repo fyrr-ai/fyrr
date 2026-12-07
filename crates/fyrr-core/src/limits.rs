@@ -363,6 +363,44 @@ mod tests {
             assert_eq!(super::lowercase_hex(value, digits), lowercase, "{value}");
         }
     }
+
+    /// The documented rule, written apart from the check: some text, within
+    /// the bound, that neither starts nor ends with Unicode whitespace and holds
+    /// no C0 or C1 control character.
+    fn documented(value: &str, max_bytes: usize) -> bool {
+        let control = |c: char| u32::from(c) < 0x20 || (0x7f..=0x9f).contains(&u32::from(c));
+        let edge = |c: Option<char>| c.is_some_and(char::is_whitespace);
+        !value.is_empty()
+            && value.len() <= max_bytes
+            && !edge(value.chars().next())
+            && !edge(value.chars().next_back())
+            && !value.chars().any(control)
+    }
+
+    /// Generated text of every class of character, at and around each bound,
+    /// is accepted exactly when the documented rule accepts it; an identifier
+    /// is text bounded by `MAX_ID_BYTES`.
+    #[test]
+    fn text_and_identifiers_are_accepted_exactly_by_the_documented_rule() {
+        let mut rng = crate::testgen::Rng::new(186);
+        for case in 0..20_000 {
+            let max_bytes = *rng.pick(&[1, 4, 64, super::MAX_ID_BYTES]);
+            // Mostly letters, so that a long value can be valid and reach the bound.
+            let chars = rng.size(max_bytes);
+            let value = rng.text_from(&['a', 'é', '中', '😀', ' '], chars);
+            let accepted = super::check_text("field", &value, max_bytes).is_ok();
+            assert_eq!(
+                accepted,
+                documented(&value, max_bytes),
+                "case {case}: {value:?} at {max_bytes} bytes"
+            );
+            assert_eq!(
+                super::check_id("field", &value).is_ok(),
+                documented(&value, super::MAX_ID_BYTES),
+                "case {case}: {value:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

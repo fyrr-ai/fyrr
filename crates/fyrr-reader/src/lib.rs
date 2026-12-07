@@ -47,6 +47,7 @@ mod tools;
 
 pub use error::{IndexVerificationError, ReaderError};
 pub use excerpt::{analyzer_params, fts_params};
+pub use http::bearer;
 pub use tools::filter_sql;
 
 /// The repository root, read at run time: a path compiled into the test

@@ -326,7 +326,22 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
                 std::fs::write(path, b"corrupt").unwrap();
             }
         }
-        let mirror = MirrorStore::new(cache, 1024).unwrap();
+        let checksums = |cache: &std::path::Path| {
+            std::fs::read_dir(cache)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|e| e == "checksum"))
+                .map(|path| path.with_extension("blob").exists())
+                .collect::<Vec<_>>()
+        };
+        if stage == "proof" {
+            assert_eq!(checksums(&cache), [false], "the crash left its checksum");
+        }
+        let mirror = MirrorStore::new(cache.clone(), 1024).unwrap();
+        assert!(
+            checksums(&cache).iter().all(|blob| *blob),
+            "{stage}: a checksum without its blob is removed at start"
+        );
         let target = Arc::new(
             object_store::local::LocalFileSystem::new_with_prefix(root.join("source")).unwrap(),
         );
@@ -343,6 +358,137 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// A sweep removes a checksum whose blob is not there, as a process that died
+/// between the two leaves it, and keeps the checksum of a pinned blob.
+#[tokio::test]
+async fn a_sweep_removes_a_checksum_left_without_its_blob() {
+    let directory = temporary_directory("orphan-checksum");
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 1, 100).await;
+    let mirror = bound_mirror(&directory, 1000);
+    let _lease = mirror.pin(&files).await.unwrap();
+    mirror.prewarm(source.clone(), &files).await.unwrap();
+    let orphan = directory.join(format!("{}.checksum", "d".repeat(64)));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&orphan)
+        .unwrap();
+    mirror.evict_unpinned().await.unwrap();
+    assert!(!orphan.exists());
+    let kept: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "checksum"))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].with_extension("blob").exists());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A download writes and hashes its body off the runtime: while one write is
+/// held, the runtime that awaits it runs its other tasks.
+#[tokio::test(flavor = "current_thread")]
+async fn a_download_writes_off_the_runtime() {
+    let directory = temporary_directory("write-off-runtime");
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 1, 100).await;
+    let mirror = bound_mirror(&directory, 1000);
+    let (release, held) = std::sync::mpsc::channel();
+    *crate::sync::lock(&mirror.write_hold.release) = Some(held);
+    // Another thread releases the write after a while, so that a write held
+    // on the runtime's own thread ends too, and tells whether it had to.
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let late = std::thread::spawn(move || {
+        let timed_out = stopped
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_err();
+        let _ = release.send(());
+        timed_out
+    });
+    let fill = tokio::spawn({
+        let (mirror, source, files) = (mirror.clone(), source.clone(), files.clone());
+        async move { mirror.prewarm(source, &files).await }
+    });
+    while !mirror.write_hold.entered.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    // This task runs while the write is held.
+    let _ = stop.send(());
+    assert!(
+        !late.join().unwrap(),
+        "the held write stopped the runtime until another thread released it"
+    );
+    fill.await.unwrap().unwrap();
+    assert_eq!(blob_bytes(&directory), 100);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A caller that gives up while its download is published does not end the
+/// publication early: the locks stay held until the blob is renamed, so a
+/// sweep meanwhile neither removes the partial nor the checksum, and a second
+/// fill of the same file waits and then reads the published blob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_gives_up_during_publication_leaves_it_whole() {
+    let extensions = |directory: &std::path::Path| {
+        let mut found: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter_map(|path| Some(path.extension()?.to_string_lossy().into_owned()))
+            .filter(|extension| extension != "lease")
+            .collect();
+        found.sort();
+        found
+    };
+    let directory = temporary_directory("publication-cancelled");
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 1, 100).await;
+    let mirror = bound_mirror(&directory, 1000);
+    let _lease = mirror.pin(&files).await.unwrap();
+    let (release, held) = std::sync::mpsc::channel();
+    *crate::sync::lock(&mirror.write_hold.release) = Some(held);
+    mirror.write_hold.publication.store(true, Ordering::SeqCst);
+    let first = tokio::spawn({
+        let (mirror, source, files) = (mirror.clone(), source.clone(), files.clone());
+        async move { mirror.prewarm(source, &files).await }
+    });
+    while !mirror.write_hold.entered.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    // The checksum is written, the blob not yet renamed, the caller gone.
+    let publishing = ["checksum", "download", "lock", "partial"];
+    assert_eq!(extensions(&directory), publishing);
+    let sweep = tokio::spawn({
+        let mirror = mirror.clone();
+        async move { mirror.evict_unpinned().await }
+    });
+    let second = tokio::spawn({
+        let (mirror, source, files) = (mirror.clone(), source.clone(), files.clone());
+        async move { mirror.prewarm(source, &files).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!sweep.is_finished(), "a sweep ran during the publication");
+    assert!(
+        !second.is_finished(),
+        "a second fill ran during the publication"
+    );
+    assert_eq!(extensions(&directory), publishing);
+    release.send(()).unwrap();
+    sweep.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(extensions(&directory), ["blob", "checksum", "lock"]);
+    assert_eq!(
+        mirror.totals().requests,
+        1,
+        "the published blob is read again"
+    );
+    assert_eq!(blob_bytes(&directory), 100);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
@@ -1125,7 +1271,7 @@ mod latency {
         // the way a sequential one fails: out of capacity.
         assert_eq!(
             mirror.prewarm(Arc::new(store.clone()), &files).await,
-            Err(MirrorCapacityExhausted)
+            Err(ReaderError::MirrorCapacityExhausted)
         );
         assert!(store.peak_in_flight() <= MirrorStore::PREWARM_CONCURRENCY);
         assert!(worst.load(Ordering::SeqCst) <= budget);

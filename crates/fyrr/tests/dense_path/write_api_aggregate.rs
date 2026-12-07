@@ -1,8 +1,8 @@
 //! Reads of the attributes of documents written through the write API:
 //! listings, filters, aggregates, recall and the attribute schema of a live
 //! namespace.
-use super::tools::{Mcp, body, error};
-use super::write_api::{
+use super::mcp::{Mcp, body, error};
+use super::write_service::{
     ADMIN_KEY, READ_KEY, RECALL_KEY, WRITE_KEY, Writer, configure, embed, hits, run_when_free,
     secret, started, stored, vector,
 };
@@ -71,7 +71,11 @@ async fn metric_recall(metric: &str, element: &str) {
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     // Every partition of the index is probed: the recall is that of the metric.
-    std::fs::write(&config, text.replace("nprobes = 1", "nprobes = 16")).unwrap();
+    std::fs::write(
+        &config,
+        text.replace_exactly("nprobes = 1", "nprobes = 16", 1),
+    )
+    .unwrap();
     let writer = Writer::start(&config, &root, address).await;
     let namespace = "dense-fixture";
     let rows: Vec<Value> = (0..ROWS)
@@ -90,7 +94,7 @@ async fn metric_recall(metric: &str, element: &str) {
         (200, json!({"upserted": ROWS, "deleted": 0}))
     );
     // The manifest records them unless they are the defaults, which leave no entry.
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     assert_eq!(
         serde_json::to_value(&manifest).unwrap()["settings"]["dense_metric"]
             .as_str()
@@ -382,8 +386,8 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
             .await,
         (200, json!({"upserted": 5, "deleted": 0}))
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
-    let ask = async |reader: &super::http_mcp::Reader, body: Value| -> (u16, Value) {
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
+    let ask = async |reader: &super::http_reader::Reader, body: Value| -> (u16, Value) {
         reader
             .post(secret(READ_KEY), "dense-fixture/aggregate", &body)
             .await
@@ -517,10 +521,10 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
     let bounded = root.join("bounded.toml");
     std::fs::write(
         &bounded,
-        text.replace("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1"),
+        text.replace_exactly("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1", 1),
     )
     .unwrap();
-    let narrow = super::http_mcp::Reader::start_http(&bounded, &root).await;
+    let narrow = super::http_reader::Reader::start_http(&bounded, &root).await;
     let refused = narrow
         .client
         .post(format!(
@@ -568,7 +572,7 @@ async fn identity_write_api_reports_recall_to_an_admin_key_on_storage() {
             .await,
         (200, json!({"upserted": 5, "deleted": 0}))
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let ask = async |key: usize, body: Value| -> (u16, Value) {
         reader
             .post(secret(key), "dense-fixture/recall", &body)
@@ -801,7 +805,7 @@ async fn identity_write_api_takes_the_two_zeros_of_an_array_for_one_on_storage()
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let zeros = ["both", "minus", "minus_one", "plus", "plus_one"];
     let ones = ["minus_one", "plus_one"];
     let held: Vec<&str> = zeros.iter().copied().chain(["one"]).collect();
@@ -830,7 +834,7 @@ async fn identity_write_api_takes_the_two_zeros_of_an_array_for_one_on_storage()
                     expected.sort();
                     let body = json!({"order": "updated_at", "output": "metadata",
                                       "filter": filter.clone()});
-                    let (status, answer) = super::write_api_query::ask(&reader, body).await;
+                    let (status, answer) = super::write_service::ask(&reader, body).await;
                     assert_eq!(status, 200);
                     let mut found: Vec<String> = answer["hits"]
                         .as_array()
@@ -986,7 +990,7 @@ async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_
             .unwrap(),
         1
     );
-    let described = super::coordination::described_indexes(&dataset).await;
+    let described = super::hosts::described_indexes(&dataset).await;
     let kinds: std::collections::BTreeMap<_, _> = described
         .values()
         .map(|(column, kind)| (column.as_str(), kind.as_str()))
@@ -1138,12 +1142,12 @@ async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_
 
     // The HTTP query returns every type as its JSON form: `uint` a number,
     // a UUID its digits, `bytes` base64 and an array an array.
-    let mut reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
     let body = json!({
         "query": "alpha", "output": "metadata", "limit": 20,
         "fields": {"exclude": []},
     });
-    let (status, answer) = super::write_api_query::ask(&reader, body).await;
+    let (status, answer) = super::write_service::ask(&reader, body).await;
     assert_eq!(status, 200);
     let attributes = |id: &str| {
         answer["hits"]
@@ -1217,8 +1221,8 @@ async fn identity_write_api_returns_the_attributes_vectors_and_scores_a_query_as
             .await,
         (200, json!({"upserted": 4, "deleted": 0}))
     );
-    let mut reader = super::http_mcp::Reader::start_http(&config, &root).await;
-    let ask = async |body: Value| super::write_api_query::ask(&reader, body).await;
+    let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
+    let ask = async |body: Value| super::write_service::ask(&reader, body).await;
     let search = |fields: Value| json!({"query": "alpha", "vector": vector(0, 1024), "output": "metadata", "fields": fields});
     let hits = |answer: (u16, Value)| -> Vec<Value> {
         assert_eq!(answer.0, 200, "{}", answer.1);
@@ -1443,9 +1447,11 @@ async fn identity_write_api_pages_a_listing_and_scans_by_the_document_key_on_sto
 
     // The response budget truncates a page from its end, and the scan goes on
     // from the last document it kept.
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("[reader]\n", "[reader]\nmax_response_bytes=4096\n");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "[reader]\n",
+        "[reader]\nmax_response_bytes=4096\n",
+        1,
+    );
     std::fs::write(&config, text).unwrap();
     let mut bounded = Mcp::open(&config);
     let result = body(bounded.call(
@@ -1486,7 +1492,7 @@ async fn identity_write_api_changes_the_schema_of_a_live_namespace_on_storage() 
     let writer = Writer::start(&config, &root, address).await;
     let post = async |body: Value| writer.post(WRITE_KEY, "dense-fixture", &body).await;
     let names = async || -> BTreeSet<String> {
-        let (_, manifest) = super::coordination::publication(&config).await;
+        let (_, manifest) = super::hosts::publication(&config).await;
         manifest
             .indexes
             .iter()
@@ -1520,7 +1526,7 @@ async fn identity_write_api_changes_the_schema_of_a_live_namespace_on_storage() 
         names().await,
         set(&["attr_price_idx", "attrngram_note_idx"])
     );
-    let (head, manifest) = super::coordination::publication(&config).await;
+    let (head, manifest) = super::hosts::publication(&config).await;
     assert_eq!(
         serde_json::to_value(&manifest.settings.namespace.attribute_indexes).unwrap(),
         json!({"note": {"index": false, "full_text": false, "ngram": true}})
@@ -1537,7 +1543,7 @@ async fn identity_write_api_changes_the_schema_of_a_live_namespace_on_storage() 
         post(schema.clone()).await,
         (200, json!({"upserted": 0, "deleted": 0}))
     );
-    let (head, manifest) = super::coordination::publication(&config).await;
+    let (head, manifest) = super::hosts::publication(&config).await;
     assert_eq!(
         head.content.as_ref().unwrap().sequence,
         sequence + 1,
@@ -1582,7 +1588,7 @@ async fn identity_write_api_changes_the_schema_of_a_live_namespace_on_storage() 
 
     // The same schema again changes nothing.
     assert_eq!(post(schema).await.0, 200);
-    let (head, _) = super::coordination::publication(&config).await;
+    let (head, _) = super::hosts::publication(&config).await;
     assert_eq!(head.content.as_ref().unwrap().sequence, sequence + 1);
 
     // Rows with the new attribute are written and filtered by a scan until
@@ -1612,7 +1618,7 @@ async fn identity_write_api_changes_the_schema_of_a_live_namespace_on_storage() 
             "attrngram_note_idx"
         ])
     );
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     assert_eq!(
         serde_json::to_value(&manifest.settings.namespace.attribute_indexes).unwrap(),
         json!({
@@ -1633,7 +1639,7 @@ async fn identity_write_api_changes_the_schema_of_a_live_namespace_on_storage() 
 
     // What would change the meaning of a stored value is refused with its name,
     // and so is a request that changes anything else; nothing is published.
-    let (head, _) = super::coordination::publication(&config).await;
+    let (head, _) = super::hosts::publication(&config).await;
     for (settings, status, error) in [
         (
             json!({"attributes": {"price": "int"}}),
@@ -1678,7 +1684,7 @@ async fn identity_write_api_changes_the_schema_of_a_live_namespace_on_storage() 
             "{settings}"
         );
     }
-    let (after, _) = super::coordination::publication(&config).await;
+    let (after, _) = super::hosts::publication(&config).await;
     assert_eq!(after.content, head.content);
     assert_eq!(after.policy, head.policy);
 
@@ -1710,7 +1716,7 @@ async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on
     let address = free_address();
     configure(&config, &address, "");
     // The maintenance of this test is the one it runs (`configure` builds on 2 threads).
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\nanalyzer = { ascii_folding = true }\n",
         1,
@@ -1726,7 +1732,7 @@ async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on
     // The sequence of the served publication, the segments of the index and the
     // options its manifest records, and the parameters the index was built with.
     let served = async || {
-        let (head, manifest) = super::coordination::publication(&config).await;
+        let (head, manifest) = super::hosts::publication(&config).await;
         let mut segments: Vec<_> = manifest
             .indexes
             .iter()
@@ -1785,10 +1791,7 @@ async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on
     let (changed, segments, recorded, params) = served().await;
     assert_eq!(changed, sequence + 1);
     assert_eq!(segments, old);
-    let changed_id = super::coordination::publication(&config)
-        .await
-        .1
-        .publication_id;
+    let changed_id = super::hosts::publication(&config).await.1.publication_id;
     assert_eq!(
         recorded,
         json!({"note": {"index": false, "full_text": true, "ngram": false}})
@@ -1864,7 +1867,7 @@ async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on
             (200, json!({"upserted": 0, "deleted": 0}))
         );
         run_when_free(&config, &["writer", "maintain"]).await;
-        let (_, manifest) = super::coordination::publication(&config).await;
+        let (_, manifest) = super::hosts::publication(&config).await;
         assert_eq!(
             serde_json::to_value(&manifest.settings.namespace.attribute_indexes).unwrap(),
             json!({"note": {"index": false, "full_text": false, "ngram": false}})
@@ -1930,13 +1933,13 @@ async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
         ],
     }))
     .await;
-    let before = super::coordination::publication(&config).await.1;
+    let before = super::hosts::publication(&config).await.1;
     // A reader of its own for each request serves the head of then.
     let contains = async |attribute: &str, all: &str| {
-        let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+        let reader = super::http_reader::Reader::start_http(&config, &root).await;
         let body = json!({"query": "alpha", "output": "metadata",
             "contains": [{"attribute": attribute, "all": all}]});
-        let mut answer = super::write_api_query::ask(&reader, body).await;
+        let mut answer = super::write_service::ask(&reader, body).await;
         if let Some(Value::Array(hits)) = answer.1.get("hits") {
             let ids = hits.iter().map(|hit| hit["root_id"].clone());
             let mut ids: Vec<_> = ids.collect();
@@ -1956,7 +1959,7 @@ async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
     }}}))
     .await;
     let built = async || {
-        let (_, manifest) = super::coordination::publication(&config).await;
+        let (_, manifest) = super::hosts::publication(&config).await;
         let names = manifest.indexes.into_iter().map(|index| index.name);
         let mut names: Vec<_> = names
             .filter(|name| name.starts_with("attr") && name != "attributes_idx")
@@ -1995,7 +1998,7 @@ async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
         (&["writer", "maintain"], "maintained"),
     ] {
         // The identity it publishes holds the key the requests are made with.
-        let output = super::coordination::host_command(&config)
+        let output = super::hosts::host_command(&config)
             .args(args)
             .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
             .output()
@@ -2062,7 +2065,7 @@ async fn identity_write_api_keeps_the_columns_of_added_attributes_in_table_order
             .0,
         200
     );
-    let (head, _) = super::coordination::publication(&config).await;
+    let (head, _) = super::hosts::publication(&config).await;
     // A schema change carries nothing else, and a refused one changes nothing.
     assert_eq!(
         post(json!({"settings": {"attributes": {"c": "int"}},
@@ -2070,7 +2073,7 @@ async fn identity_write_api_keeps_the_columns_of_added_attributes_in_table_order
         .await,
         (400, json!({"error": "schema_change_with_rows"}))
     );
-    let (after, manifest) = super::coordination::publication(&config).await;
+    let (after, manifest) = super::hosts::publication(&config).await;
     assert_eq!(after.content, head.content);
     assert_eq!(manifest.settings.namespace.attributes.len(), 3);
     assert_eq!(
@@ -2122,7 +2125,7 @@ async fn identity_write_api_infers_undeclared_attributes_on_storage() {
     };
     let eq = |field: &str, value: Value| json!({"field": field, "op": "eq", "value": value});
     let schema = async || {
-        let (_, manifest) = super::coordination::publication(&config).await;
+        let (_, manifest) = super::hosts::publication(&config).await;
         serde_json::to_value(&manifest.settings.namespace.attributes).unwrap()
     };
 
@@ -2280,7 +2283,7 @@ async fn identity_write_api_bounds_the_inferred_attributes_on_storage() {
         row
     };
     let declared = async || {
-        let (_, manifest) = super::coordination::publication(&config).await;
+        let (_, manifest) = super::hosts::publication(&config).await;
         manifest.settings.namespace.attributes.len()
     };
     assert_eq!(
@@ -2328,19 +2331,19 @@ async fn identity_write_api_restores_a_version_from_before_an_attribute_was_adde
         .0,
         200
     );
-    let before = super::coordination::publication(&config).await.1;
+    let before = super::hosts::publication(&config).await.1;
     assert_eq!(
         post(json!({"settings": {"attributes": {"stock": "int"}}}))
             .await
             .0,
         200
     );
-    let (_, added) = super::coordination::publication(&config).await;
+    let (_, added) = super::hosts::publication(&config).await;
     assert!(added.settings.namespace.attributes.contains_key("stock"));
     let restored = run_when_free(&config, &["writer", "restore", &before.publication_id]).await;
     assert_eq!(restored["from_publication"], before.publication_id);
     // The publication has the column the namespace declares, and a reader opens it.
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     assert_eq!(
         manifest.settings.namespace.attributes,
         added.settings.namespace.attributes
@@ -2377,25 +2380,25 @@ async fn identity_write_api_restore_keeps_a_purged_source_deleted_on_storage() {
     let body = json!({"upserts": [{"id": "a", "text": "alpha", "readers": ["grp:allow"]}]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
     drop(writer);
-    let before = super::coordination::publication(&config).await.1;
+    let before = super::hosts::publication(&config).await.1;
     let api = fyrr_core::connector::API_SOURCE_ID;
     success(&config, &["writer", "source", "purge", api, "--confirm"]);
     assert_eq!(
-        super::incremental::source_rows(&config, api)
+        super::incremental_source::source_rows(&config, api)
             .await
             .num_rows(),
         0
     );
-    let head = super::coordination::publication(&config).await.0;
+    let head = super::hosts::publication(&config).await.0;
     let output = run(&config, &["writer", "restore", &before.publication_id]);
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("restore_unsupported"),
         "{}",
         report(&output)
     );
-    assert_eq!(super::coordination::publication(&config).await.0, head);
+    assert_eq!(super::hosts::publication(&config).await.0, head);
     assert_eq!(
-        super::incremental::source_rows(&config, api)
+        super::incremental_source::source_rows(&config, api)
             .await
             .num_rows(),
         0
