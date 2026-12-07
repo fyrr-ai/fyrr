@@ -244,6 +244,16 @@ async fn embeddings(
         };
         rows.push(json!({"index":index,"embedding":embedding}));
     }
+    // One vector fewer than the inputs.
+    if mode == 5 {
+        rows.pop();
+    }
+    // Numbers within a 32-bit vector's bound, beyond a 16-bit one's.
+    if mode == 6 {
+        for row in &mut rows {
+            row["embedding"] = json!(vec![70_000.0_f32; dimension]);
+        }
+    }
     axum::Json(json!({"model":service.model,"data":rows})).into_response()
 }
 

@@ -18,6 +18,12 @@
         "parents": [
           "full:fyrr-writer:lib:fyrr_writer/embedding::tests::local_cache_crash_boundaries_recover_as_misses"
         ]
+      },
+      "full:fyrr-writer:lib:fyrr_writer/embedding::tests::unparsable_cap_child_process": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr-writer:lib:fyrr_writer/embedding::tests::an_unparsable_cap_is_refused"
+        ]
       }
     }
   },

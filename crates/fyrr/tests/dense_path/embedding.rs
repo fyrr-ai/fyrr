@@ -373,6 +373,9 @@ async fn tools_writer_embedding_failures_deadline_spend_and_no_partial_stage_on_
         (3, 1000, "embedding_provider_unavailable", 4),
         (4, 1000, "embedding_timeout", 1),
         (2, 1000, "embedding_invalid", 1),
+        (5, 1000, "embedding_response_invalid", 1),
+        // The namespace stores 16-bit vectors.
+        (6, 1000, "embedding_batch_invalid", 1),
         (1, 1000, "embedding_model_mismatch", 0),
         (0, 10, "embedding_spend_limit_exceeded", 0),
         (0, 1000, "embedding_spend_limit_required", 0),
