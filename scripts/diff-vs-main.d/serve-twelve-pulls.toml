@@ -16,7 +16,7 @@ maintenance = true
 
 [[expect]]
 match = '^stop the service \| (messages\[\d+\]: ("writer_service event=(maintained|idle|published|started)"|-) -> ("writer_service event=(maintained|idle|published|started)"|-)$|requests? )'
-why = "how many timer rounds and pulls ran by the stop depends on time; the history and identity that they leave do not"
+why = "how many timer rounds and pulls ran by the stop depends on time, and maintenance may start after fewer idle rounds than on main (the pull no longer stands before it, #892); the history and identity that they leave do not"
 
 [[step]]
 name = "start the service"
