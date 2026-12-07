@@ -724,7 +724,9 @@ pub(super) async fn content_state(
     } else {
         &["root_id", "record_id", "readers", "metadata_json"]
     };
-    for page in roots.chunks(256) {
+    // A page bounds only its filter here: what each scan reads is kept for all
+    // of `roots`, so a root counts as one row.
+    for page in crate::apply::pages(roots, |_| 1) {
         let mut scan = dataset.scan();
         scan.project(columns)
             .map_err(|_| WriterError::ChangedRowsInvalid)?
