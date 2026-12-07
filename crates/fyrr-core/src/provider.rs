@@ -74,6 +74,14 @@ pub struct ProviderInfo {
     pub connection_types: Vec<PermissionsMode>,
     /// The sync kinds the connector implements; always includes `content`.
     pub sync_kinds: Vec<SyncKind>,
+    /// Whether the connector may state a `revision_order` on a document change.
+    /// One that states `false` never does: within one content read of it, the
+    /// change it sends last of a document published or pending when the read
+    /// began wins, and a change with an order fails its batch. A document the
+    /// read writes first, and every document of a provider that states `true` or
+    /// nothing, follows its revisions as they were before the read.
+    #[serde(default = "revision_orders")]
+    pub revision_orders: bool,
     /// The connector class as `module.path:Class`.
     #[schemars(regex(pattern = CONNECTOR_PATTERN))]
     pub connector: String,
@@ -88,6 +96,10 @@ pub struct ProviderInfo {
 pub struct ProviderConfigSchema {
     pub settings: Map<String, Value>,
     pub scope: Map<String, Value>,
+}
+
+fn revision_orders() -> bool {
+    true
 }
 
 impl Contract for ProviderInfo {

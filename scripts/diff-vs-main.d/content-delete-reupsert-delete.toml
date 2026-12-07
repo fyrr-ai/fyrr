@@ -1,0 +1,65 @@
+# #915, from the review of #954 (Opus): in one content read, a document is
+# deleted, read at a new revision, then deleted again. The source sent the delete
+# last, so the read ends with the document gone, as on main. 50c8ff66 gave the
+# last delete the prior revision published before the read (r1), not the one the
+# read staged (r2): the commit refused it and r2 stayed.
+
+storage = ["local"]
+
+[origin]
+pr = 954
+base = "4094c38c"
+head = "50c8ff66"
+finds = [
+  { match = '^commit the permissions \| state\.rows\.incremental/a', why = "the delete sent last is refused and r2 is served once its readers are read again" },
+]
+
+[[expect]]
+match = '^commit the (read|permissions) \| '
+why = "the read publishes all three batches: r2 is written and then deleted, where main refuses r2 (`revision_conflict`, the delete before it ended r1) and the last delete is a no-op; the document ends gone on both"
+
+[[expect]]
+match = '^permissions read again \| request (GET|HEAD) ok (dataset\.lance/_versions/\d+\.manifest|policy/\d+-\{hex\}\.json): '
+why = "the same reads of the head's manifest and policy, under the numbers the publications above leave"
+
+[fixture]
+documents = 8
+# A provider that declares it states no revision order: the read's last change wins.
+incremental_type = "incremental-unordered"
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "one read"
+input = { epoch = 2, content = [
+  [{ id = "a", delete = true }],
+  [{ id = "a", revision = "r2", texts = ["fixture document 0 r2"] }],
+  [{ id = "a", delete = true }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the read"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "permissions read again"
+input = { epoch = 3, permissions = [[{ id = "a", revision = "p2", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the permissions"
+host = "commit"
+run = ["writer", "commit"]

@@ -42,7 +42,9 @@ def provider_info():
 ```
 
 The provider's version is the distribution's version. Its sync kinds and
-config schema are derived from the connector class.
+config schema are derived from the connector class. `revision_orders=False`
+(SDK 0.1.4; default `True`) declares that the connector never sets
+`revision_order` on a change; see [Deletes and returns](#deletes-and-returns).
 
 ## The connector class
 
@@ -192,6 +194,15 @@ old change from news, and it calls `content(None)` again after `--full`, a lost
 cursor or a namespace copy, and goes back to an earlier cursor after a refused
 envelope. A connector that reads a log either compacts it or sets
 `revision_order`.
+
+A connector that declares `revision_orders=False` may send a document that was
+published or pending when the read began more than once in a read: the change it
+sends last wins, a delete included. A document the read writes first (new, or
+deleted before the read) is judged, for the rest of the read, against its revision
+as it was before the read began: send it once. Its changes must carry no
+`revision_order`; one that does fails its batch (`batch_invalid`). Across reads, and
+for a connector that may set orders, a change is judged against the document's
+revision as it was before the read began.
 
 When it is committed, a listing spares the documents delivered after it was read that
 a publication took or that wait for one, but no delivery that is unconfirmed or behind

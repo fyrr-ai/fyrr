@@ -1,0 +1,74 @@
+# #915, from the review of #954 round 2 (Fable): `a` (r1, order 5) is granted to
+# nobody and purged; then one content read deletes it with order 4, delivers r2
+# without an order and deletes it again. The commit skips the delete of order 4
+# (not above 5), which only the commit sees: a root that a change with an order
+# writes follows main's rule for the rest of the read. The last delete is
+# published, as on main. 4c22323e staged the skipped delete, gave r2 and the last
+# delete priors that did not hold, and the commit refused the last delete.
+storage = ["local"]
+
+[origin]
+pr = 954
+base = "496e09f4"
+head = "4c22323e"
+finds = [
+  { match = '^commit the read \| request PUT ok rejections/', why = "the last delete is refused" },
+]
+
+[fixture]
+documents = 8
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", revision_order = 5, texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "granted to nobody"
+input = { epoch = 2, permissions = [[{ id = "a", revision = "p2", readers = [] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the revoke"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "purge"
+host = "commit"
+run = ["writer", "maintain"]
+
+[[step]]
+name = "stale delete, r2, gone"
+input = { epoch = 3, content = [
+  [{ id = "a", delete = true, revision_order = 4 }],
+  [{ id = "a", revision = "r2", texts = ["fixture document 0 r2"] }],
+  [{ id = "a", delete = true }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the read"
+host = "commit"
+run = ["writer", "commit"]
+
+
+[[step]]
+name = "permissions read again"
+input = { epoch = 9, permissions = [[{ id = "a", revision = "p9", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the permissions"
+host = "commit"
+run = ["writer", "commit"]
+

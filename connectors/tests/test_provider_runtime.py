@@ -55,6 +55,13 @@ def test_bundled_connectors_are_installed_providers() -> None:
         if entry["info"]["connection_types"] == ["fixed"]
     }
     assert fixed_only == {"local-files", "notion"}
+    # Only Google Drive states a revision order (#915).
+    ordered = {
+        entry["entry_point"]
+        for entry in discovered["providers"]
+        if entry["info"]["revision_orders"]
+    }
+    assert ordered == {"google-drive"}
 
 
 def test_test_kit_runs_and_checks_a_sync() -> None:
@@ -228,6 +235,7 @@ def test_bundled_lazy_metadata_matches_the_real_connector_contract(provider):
         min_sdk_version=info["min_sdk_version"],
         connection_types=info["connection_types"],
         description=info["description"],
+        revision_orders=info["revision_orders"],
     )
     assert info == real
 

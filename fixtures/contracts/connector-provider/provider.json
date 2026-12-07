@@ -10,6 +10,7 @@
     "content",
     "reconcile"
   ],
+  "revision_orders": true,
   "connector": "fyrr_provider_markdown.connector:MarkdownConnector",
   "config_schema": {
     "settings": {

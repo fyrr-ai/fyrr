@@ -1,0 +1,48 @@
+# #915, from the review of #954 round 4 (Opus): of a provider that declares no
+# revision order, a document that did not exist before the read (`n` has readers
+# but no content) is written at r1, then at r2, in one read. A document the read
+# writes first follows main's rule for the rest of the read: r2 carries what was
+# there before the read (nothing) as its prior, and `n` ends the read at r1, as on
+# main. A next read delivers r2 again. The owner's rule covers documents
+# published or pending when the read began.
+storage = ["local"]
+
+[fixture]
+documents = 8
+incremental_type = "incremental-unordered"
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }, { id = "n", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "one read"
+input = { epoch = 2, content = [
+  [{ id = "n", revision = "r1", texts = ["fixture document n"] }],
+  [{ id = "n", revision = "r2", texts = ["fixture document n r2"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the read"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "next read"
+input = { epoch = 3, content = [[{ id = "n", revision = "r2", texts = ["fixture document n r2"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the next read"
+host = "commit"
+run = ["writer", "commit"]

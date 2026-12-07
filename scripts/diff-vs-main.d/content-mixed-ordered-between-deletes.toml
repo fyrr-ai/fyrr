@@ -1,0 +1,54 @@
+# #915, from the review of #954 round 3 (Fable): `a` is published at r1 without an
+# order; one content read deletes it, delivers r2 with order 5, and deletes it again.
+# The test provider declares revision orders, so the read follows main: `a` ends
+# deleted. 26ddbc5f served `a` after the next permissions read (a regression from
+# 4c22323e).
+storage = ["local"]
+
+[origin]
+pr = 954
+base = "034c58c7"
+head = "26ddbc5f"
+finds = [
+  { match = '^commit the (read|permissions) \| state\.rows\.incremental/a', why = "`a` is served where main has it deleted" },
+]
+
+[fixture]
+documents = 8
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "one read"
+input = { epoch = 3, content = [
+  [{ id = "a", delete = true }],
+  [{ id = "a", revision = "r2", revision_order = 5, texts = ["fixture document 0 r2"] }],
+  [{ id = "a", delete = true }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the read"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "permissions read again"
+input = { epoch = 9, permissions = [[{ id = "a", revision = "p9", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the permissions"
+host = "commit"
+run = ["writer", "commit"]

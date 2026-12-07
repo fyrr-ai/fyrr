@@ -1,0 +1,55 @@
+# #915, from the review of #954 round 3 (Fable): `a` is published at r1, order 5;
+# one content read delivers r2 without an order, deletes `a`, delivers r0 with order
+# 4 and r3 without one. The test provider declares revision orders, so the read
+# follows main, which serves `a`. 26ddbc5f staged the delete before r0 switched `a`
+# to main's rule, and served nothing.
+storage = ["local"]
+
+[origin]
+pr = 954
+base = "034c58c7"
+head = "26ddbc5f"
+finds = [
+  { match = '^commit the (read|permissions) \| state\.rows\.incremental/a', why = "`a` is not served where main serves it" },
+]
+
+[fixture]
+documents = 8
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", revision_order = 5, texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "one read"
+input = { epoch = 3, content = [
+  [{ id = "a", revision = "r2", texts = ["fixture document 0 r2"] }],
+  [{ id = "a", delete = true }],
+  [{ id = "a", revision = "r0", revision_order = 4, texts = ["fixture document 0 r0"] }],
+  [{ id = "a", revision = "r3", texts = ["fixture document 0 r3"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the read"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "permissions read again"
+input = { epoch = 9, permissions = [[{ id = "a", revision = "p9", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the permissions"
+host = "commit"
+run = ["writer", "commit"]

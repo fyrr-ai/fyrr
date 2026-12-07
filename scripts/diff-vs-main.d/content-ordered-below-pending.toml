@@ -1,0 +1,64 @@
+# #915, from the review of #954 round 2 (Fable): `a` is published at r1, order 5;
+# a read stages r2 with order 6, uncommitted; the next read delivers r1 with order
+# 5, then r1 with order 7. The commit applies r2, skips r1 of order 5 and applies
+# r1 of order 7, which follows r2: r1 is served, as on main. 4c22323e staged the
+# skipped r1, gave the last batch the prior r1, and the commit refused it: r2
+# stayed. The pending read before is how a Google Drive change list arrives.
+storage = ["local"]
+
+[origin]
+pr = 954
+base = "496e09f4"
+head = "4c22323e"
+finds = [
+  { match = '^commit the (read|permissions) \| state\.rows\.incremental/a', why = "the last batch is refused and r2 stays served" },
+]
+
+[fixture]
+documents = 8
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", revision_order = 5, texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "earlier read r2"
+input = { epoch = 2, content = [
+  [{ id = "a", revision = "r2", revision_order = 6, texts = ["fixture document 0 r2"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "stale r1, r1 above"
+input = { epoch = 3, content = [
+  [{ id = "a", revision = "r1", revision_order = 5, texts = ["fixture document 0"] }],
+  [{ id = "a", revision = "r1", revision_order = 7, texts = ["fixture document 0"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the read"
+host = "commit"
+run = ["writer", "commit"]
+
+
+[[step]]
+name = "permissions read again"
+input = { epoch = 9, permissions = [[{ id = "a", revision = "p9", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the permissions"
+host = "commit"
+run = ["writer", "commit"]
+

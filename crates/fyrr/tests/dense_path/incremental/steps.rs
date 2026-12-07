@@ -541,6 +541,57 @@ async fn replace_a(
     manifest.publication_id
 }
 
+/// #915: of a provider that declares it states no revision order, one content read
+/// finds `a` as published, then gone, then again at the published revision, each in
+/// its own batch. The read is committed as the source emitted it last: `a` stays with
+/// its rows. Before, the last batch was judged against the revisions pending before
+/// the read began, staged as presence only, and the delete before it removed `a`.
+/// A change of an order from that provider fails its batch, before it is written.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_document_read_again_after_its_delete_in_one_read_stays_on_storage() {
+    let (worker, commit, root) = fixture();
+    for config in [&worker, &commit] {
+        let text = std::fs::read_to_string(config).unwrap();
+        assert!(text.contains("type='incremental-test'"));
+        std::fs::write(
+            config,
+            text.replace("type='incremental-test'", "type='incremental-unordered'"),
+        )
+        .unwrap();
+    }
+    publish_initial(&worker, &commit, &root);
+    assert_eq!(revisions(&rows(&worker).await, "a"), ["r1"]);
+    input(
+        &root,
+        json!({"epoch":2,"content":[
+            [doc("a","r1","fixture document 0")],
+            [{"id":"a","delete":true}],
+            [doc("a","r1","fixture document 0")],
+        ]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(revisions(&rows(&worker).await, "a"), ["r1"]);
+    assert_eq!(revisions(&rows(&worker).await, "b"), ["r1"]);
+
+    let mut ordered = doc("a", "r2", "fixture document 0");
+    ordered["revision_order"] = json!(7);
+    input(&root, json!({"epoch":3,"content":[[ordered]]}));
+    let output = worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("batch_invalid"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    publish(&commit);
+    assert_eq!(revisions(&rows(&worker).await, "a"), ["r1"]);
+}
+
 /// A source of `a` and `b`, one row of `chars` characters each, read by
 /// `grp:group`, published once.
 async fn published_large_rows(chars: usize) -> (PathBuf, PathBuf, FixtureRoot) {

@@ -1,0 +1,52 @@
+# #915, from the review of #954 (Opus): a worker's content read stages a delete of
+# `a`, then its lease is taken over and another worker reads delete, `b`, `a` again
+# from the same cursor. The first worker's later batches are fenced as on main
+# (exit 1 on both). The second worker's read ends with `a` written again, the
+# delivery its source sent last; main refuses that batch (`revision_conflict`).
+# `a` has no readers until a permissions read names them, so the served rows (only
+# `b`) are main's.
+storage = ["local"]
+
+[[expect]]
+match = '^read taken over after the delete > the other worker reads \| (report\[0\]|requests? )'
+why = "the other worker's last batch writes `a`'s rows again (an embedding call and a data file) instead of presence only"
+
+[[expect]]
+match = '^commit \| '
+why = "the commit publishes the other worker's last batch (`a` written again, one more Lance version) where main writes its rejection"
+
+[fixture]
+documents = 8
+# A provider that declares it states no revision order: the read's last change wins.
+incremental_type = "incremental-unordered"
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "read taken over after the delete"
+input = { epoch = 2, content = [
+  [{ id = "a", delete = true }],
+  [{ id = "b", revision = "r1", texts = ["fixture document 1"] }],
+  [{ id = "a", revision = "r1", texts = ["fixture document 0"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+events = [
+  { phase = "after", method = "PUT", path = "envelopes/env:incremental/content/", nth = 1, do = ["replace", "run"], target = 'cursors/incremental-content\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [
+    { name = "the other worker reads", run = ["writer", "sync", "incremental", "--kind", "content"], snapshot = false },
+  ] },
+]
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]

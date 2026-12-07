@@ -22,10 +22,13 @@ def local_files() -> dict[str, Any]:
         min_sdk_version="0.1.0",
         connection_types=("fixed",),
         description="Local UTF-8 text files",
+        revision_orders=False,
     )
 
 
-def _cloud_info(name, class_name, description, *, fixed=False, dependencies=("requests",)):
+def _cloud_info(
+    name, class_name, description, *, fixed=False, dependencies=("requests",), orders=False
+):
     # Configuration modules depend only on the SDK and standard library. Package
     # exports resolve the real connector only when a worker opens the source.
     from importlib import import_module
@@ -50,6 +53,7 @@ def _cloud_info(name, class_name, description, *, fixed=False, dependencies=("re
         "sync_kinds": ["content", "reconcile"]
         if fixed
         else ["content", "permissions", "members", "reconcile"],
+        "revision_orders": orders,
         "connector": f"fyrr_connectors.{module}.connector:{class_name}",
         "config_schema": {
             "settings": config.Settings.json_schema(),
@@ -76,6 +80,7 @@ def google_drive() -> dict[str, Any]:
         "GoogleDrive",
         "Google Docs, Sheets and Slides exported to text",
         dependencies=("requests", "google.auth", "openpyxl"),
+        orders=True,
     )
 
 
