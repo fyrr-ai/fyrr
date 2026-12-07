@@ -37,12 +37,10 @@ errors! {
     EmbeddingBatchInvalid => ("embedding_batch_invalid", StorageUnavailable),
     EmbeddingConfigurationInvalid => ("embedding_configuration_invalid", StorageUnavailable),
     EmbeddingCredentialsUnavailable => ("embedding_credentials_unavailable", StorageUnavailable),
-    EmbeddingDimensionMismatch => ("embedding_dimension_mismatch", StorageUnavailable),
     EmbeddingInvalid => ("embedding_invalid", StorageUnavailable),
     EmbeddingMemoryBudgetExhausted => ("embedding_memory_budget_exhausted", StorageUnavailable),
     EmbeddingModelMismatch => ("embedding_model_mismatch", StorageUnavailable),
     EmbeddingProfileInvalid => ("embedding_profile_invalid", StorageUnavailable),
-    EmbeddingProfileMismatch => ("embedding_profile_mismatch", StorageUnavailable),
     EmbeddingProviderUnavailable => ("embedding_provider_unavailable", StorageUnavailable),
     // The provider refused the request: asking again does not help.
     EmbeddingProviderRefused => ("embedding_provider_refused", EmbeddingProviderRefused),
@@ -83,7 +81,6 @@ errors! {
     // More readable rows than `reader.filter_count_max_rows`.
     ScanLimitExceeded => ("scan_limit_exceeded", ScanLimitExceeded),
     SearchResultInvalid => ("search_result_invalid", StorageUnavailable),
-    SerializationFailed => ("serialization_failed", StorageUnavailable),
     StaleCursor => ("stale_cursor", StaleCursor),
     StorageConfigurationInvalid => ("storage_configuration_invalid", StorageUnavailable),
     StorageRootOld => ("storage_root_old", StorageUnavailable),

@@ -37,7 +37,7 @@ pub(crate) async fn apply_staged(
             ..
         } = staged.transaction.operation
         else {
-            return Err(WriterError::TransactionInvalid);
+            unreachable!("a staged delete is a Delete operation");
         };
         (updated_fragments, deleted_fragment_ids)
     };
@@ -87,7 +87,7 @@ pub(crate) async fn record_transaction(
     if version == before {
         return Ok(());
     }
-    if version != before.checked_add(1).ok_or(WriterError::LineageInvalid)? {
+    if version.checked_sub(1) != Some(before) {
         return Err(WriterError::ForeignLineage);
     }
     // The transaction this commit wrote, read through the manifest in hand:
@@ -99,7 +99,7 @@ pub(crate) async fn record_transaction(
         .read_version_transaction(version)
         .await?
         .transaction
-        .ok_or(WriterError::LineageInvalid)?;
+        .ok_or(WriterError::ForeignLineage)?;
     if tx.read_version != before {
         return Err(WriterError::ForeignLineage);
     }
