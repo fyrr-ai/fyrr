@@ -4347,3 +4347,43 @@ async fn a_maintenance_run_reads_each_publication_once_on_storage() {
         "{all:?}"
     );
 }
+
+/// `writer source purge` reads only the envelopes of the source it plans for (an
+/// envelope's ID states its source), and `writer source retire` of a configured
+/// source reads none (#912).
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_source_command_reads_only_the_envelopes_of_its_source_on_storage() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    success(&config, &["writer", "namespace", "create"]);
+    // Envelopes of both sources, `allowed` and `denied`, wait.
+    sync_texts(
+        &config,
+        &root,
+        &[("a.txt", "ledger entry a"), ("b.txt", "ledger entry b")],
+    );
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
+    let proxied = super::corrections::proxied(&config, &observed);
+    let envelopes = |args: &[&str]| {
+        let mark = seen.len();
+        success(&proxied, args);
+        seen.all(mark)
+            .into_iter()
+            .filter_map(|request| request.strip_prefix("GET envelopes/").map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let planned = envelopes(&["writer", "source", "purge", "denied"]);
+    let retired = envelopes(&["writer", "source", "retire", "allowed"]);
+    stop.store(true, Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(!planned.is_empty(), "the plan reads the source's envelopes");
+    assert!(
+        planned.iter().all(|path| path.starts_with("env-denied-")),
+        "{planned:?}"
+    );
+    assert_eq!(retired, Vec::<String>::new());
+}

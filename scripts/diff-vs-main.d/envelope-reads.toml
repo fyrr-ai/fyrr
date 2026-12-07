@@ -1,0 +1,103 @@
+# The envelope reads of `writer status`, of `writer source retire` and `purge`,
+# and of the committer once a source is purged (#912). What each answers, and
+# what a commit publishes and deletes, must be main's.
+#
+# Three reads of the incremental source wait beside the local files' envelopes.
+# `writer status` counts them; a dry-run purge of `denied` plans it; `allowed`
+# is retired and `denied` purged; then an idle commit, and a commit of a new
+# read, run with a purged source in the policy.
+
+[fixture]
+documents = 4
+
+[[step]]
+name = "first read"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "second read"
+input = { epoch = 2, content = [[
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "third read"
+input = { epoch = 3, content = [[
+    { id = "c", revision = "r1", texts = ["fixture document 2"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "status with envelopes waiting"
+host = "commit"
+run = ["writer", "status"]
+snapshot = false
+
+[[step]]
+name = "plan a purge of denied"
+host = "commit"
+run = ["writer", "source", "purge", "denied"]
+snapshot = false
+
+[[step]]
+name = "commit the reads"
+host = "commit"
+# Lance reads an index's auxiliary file a varying number of times.
+ignore_requests = ['auxiliary\.idx$']
+run = ["writer", "commit"]
+
+[[step]]
+name = "retire allowed"
+host = "commit"
+run = ["writer", "source", "retire", "allowed"]
+
+[[step]]
+name = "purge denied"
+host = "commit"
+# Lance reads an index's auxiliary file a varying number of times.
+ignore_requests = ['auxiliary\.idx$']
+run = ["writer", "source", "purge", "denied", "--confirm"]
+
+[[step]]
+name = "an idle commit after the purge"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "another read"
+input = { epoch = 4, content = [[
+    { id = "d", revision = "r1", texts = ["fixture document 3"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit it after the purge"
+host = "commit"
+# Lance reads an index's auxiliary file a varying number of times.
+ignore_requests = ['auxiliary\.idx$']
+run = ["writer", "commit"]
+
+[[step]]
+name = "status after the purge"
+host = "commit"
+run = ["writer", "status"]
+snapshot = false
+
+# W5-13: the plan and the purge of `denied` read only the envelopes whose ID
+# states it; the others' are not read.
+[[expect]]
+match = '^(plan a purge of denied|purge denied) \| (request GET ok envelopes/env:(allowed|incremental)/[^:]+: 1 -> 0|requests by kind GET envelopes: 7 -> 2)$'
+why = "an envelope of another source is not read (#912 W5-13)"
+
+# W5-13: retiring a configured source reads nothing of what it holds.
+[[expect]]
+match = '^retire allowed \| (request (GET|HEAD|LIST) (ok|not_found) (envelopes|dataset\.lance|cursors/allowed-).*: \d+ -> 0|requests by kind (GET|HEAD|LIST) (envelopes|dataset\.lance|cursors): \d+ -> 0)$'
+why = "a configured source is known without a read (#912 W5-13)"
