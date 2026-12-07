@@ -311,9 +311,11 @@ async fn incremental_a_cursor_put_back_to_a_refused_link_blocks_after_cleanup_on
 async fn incremental_a_lost_link_refused_before_apply_blocks_nothing_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    let text = std::fs::read_to_string(&commit)
-        .unwrap()
-        .replace("[reader]", "# fyrr-test-group-rows = 3\n[reader]");
+    let text = std::fs::read_to_string(&commit).unwrap().replace_exactly(
+        "[reader]",
+        "# fyrr-test-group-rows = 3\n[reader]",
+        1,
+    );
     std::fs::write(&commit, text).unwrap();
     let over: Vec<_> = ["c", "d", "e", "f"]
         .iter()
@@ -468,9 +470,11 @@ async fn incremental_refused_links_survive_a_lost_cursor_and_cleanup_on_storage(
 async fn incremental_a_refused_link_between_applied_ones_in_bounded_groups_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    let config = std::fs::read_to_string(&commit)
-        .unwrap()
-        .replace("[reader]", "# fyrr-test-group-rows = 1\n[reader]");
+    let config = std::fs::read_to_string(&commit).unwrap().replace_exactly(
+        "[reader]",
+        "# fyrr-test-group-rows = 1\n[reader]",
+        1,
+    );
     std::fs::write(&commit, config).unwrap();
     let first = change_a(&worker, &root, 2, "r1").await;
     // Expects the revision that the link before it replaced by then.

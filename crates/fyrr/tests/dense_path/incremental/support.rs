@@ -202,11 +202,12 @@ pub(super) fn revisions(batch: &arrow_array::RecordBatch, root: &str) -> Vec<Str
 /// The configuration of `configs` with an envelope and a group of `limit`.
 pub(super) fn equal_limits(configs: &[&PathBuf], limit: &str) {
     for config in configs {
-        let text = std::fs::read_to_string(config).unwrap().replace(
+        let text = std::fs::read_to_string(config).unwrap().replace_exactly(
             "[reader]",
             &format!(
                 "[writer]\ndocument_max_bytes='8KiB'\n[writer.commit]\ngroup_max_bytes='{limit}'\n[reader]"
             ),
+            1,
         );
         std::fs::write(config, text).unwrap();
     }
@@ -256,9 +257,11 @@ pub(super) fn observed(
 
 /// The groups of one row, and envelopes of one, that the cases here commit with.
 pub(super) fn one_row_groups(commit: &Path) {
-    let config = std::fs::read_to_string(commit)
-        .unwrap()
-        .replace("[reader]", "# fyrr-test-group-rows = 1\n[reader]");
+    let config = std::fs::read_to_string(commit).unwrap().replace_exactly(
+        "[reader]",
+        "# fyrr-test-group-rows = 1\n[reader]",
+        1,
+    );
     std::fs::write(commit, config).unwrap();
 }
 
@@ -269,7 +272,7 @@ pub(super) fn add_source(worker: &Path, id: &str) {
         .split("[[sources]]")
         .find(|s| s.contains("id='incremental'"))
         .unwrap()
-        .replace("id='incremental'", &format!("id='{id}'"));
+        .replace_exactly("id='incremental'", &format!("id='{id}'"), 1);
     std::fs::write(worker, format!("{config}\n[[sources]]{source}")).unwrap();
 }
 

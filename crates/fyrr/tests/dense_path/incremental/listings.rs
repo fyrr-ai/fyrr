@@ -580,7 +580,7 @@ async fn incremental_a_listing_over_a_group_deletes_everything_in_steps_on_stora
     let text = std::fs::read_to_string(&commit).unwrap();
     std::fs::write(
         &commit,
-        text.replace("[reader]", "# fyrr-test-group-rows = 2\n[reader]"),
+        text.replace_exactly("[reader]", "# fyrr-test-group-rows = 2\n[reader]", 1),
     )
     .unwrap();
     listing(&root, 3, complete(&["a"]));
@@ -1247,7 +1247,7 @@ async fn incremental_a_listing_that_does_not_apply_supersedes_none_on_storage() 
         if name.starts_with("over the bounds") {
             let text = std::fs::read_to_string(&commit).unwrap();
             let bounds = "# fyrr-test-group-rows = 2\n[reader]";
-            std::fs::write(&commit, text.replace("[reader]", bounds)).unwrap();
+            std::fs::write(&commit, text.replace_exactly("[reader]", bounds, 1)).unwrap();
         }
         let mut older = listed(&worker, &root, epoch, complete(&["a"])).await;
         older.extend(listed(&worker, &root, epoch + 1, complete(&["a", "b"])).await);
@@ -1296,7 +1296,7 @@ async fn incremental_a_superseded_listing_stops_its_deletes_on_storage() {
         let (worker, commit, root) = published_with(&["c", "d", "e"]);
         let text = std::fs::read_to_string(&commit).unwrap();
         let bounds = "# fyrr-test-group-rows = 2\n[reader]";
-        std::fs::write(&commit, text.replace("[reader]", bounds)).unwrap();
+        std::fs::write(&commit, text.replace_exactly("[reader]", bounds, 1)).unwrap();
         let older = listed(&worker, &root, 3, complete(&["a"])).await.remove(0);
         killed_commit(&commit, at).await;
         let left = documents(&worker).await;
@@ -1486,7 +1486,11 @@ async fn incremental_a_listing_spares_a_quarantined_revision_and_no_skipped_dele
             publish(&commit);
         }
         let text = std::fs::read_to_string(&worker).unwrap();
-        let text = text.replace("[reader]", "[writer]\ndocument_max_bytes='1KiB'\n[reader]");
+        let text = text.replace_exactly(
+            "[reader]",
+            "[writer]\ndocument_max_bytes='1KiB'\n[reader]",
+            1,
+        );
         std::fs::write(&worker, text).unwrap();
         list_late(&worker, &root, &[vec![]], 0, async || {
             input(&root, json!({"epoch":4,"content":[[change.clone()]]}));

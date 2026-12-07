@@ -330,10 +330,13 @@ async fn incremental_content_only_provider_empty_readers_narrow_to_nobody_on_sto
     let (worker, commit, root) = fixture();
     for config in [&worker, &commit] {
         let text = std::fs::read_to_string(config).unwrap();
-        assert!(text.contains("type='incremental-test'"));
         std::fs::write(
             config,
-            text.replace("type='incremental-test'", "type='incremental-content-only'"),
+            text.replace_exactly(
+                "type='incremental-test'",
+                "type='incremental-content-only'",
+                1,
+            ),
         )
         .unwrap();
     }

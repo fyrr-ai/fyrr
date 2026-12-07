@@ -258,7 +258,7 @@ async fn incremental_waiting_members_snapshots_are_read_twice_per_commit_on_stor
     let (proxy, guard) = super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let observed = commit.parent().unwrap().join("observed.toml");
     let config = std::fs::read_to_string(&commit).unwrap();
-    std::fs::write(&observed, config.replace(&endpoint, &proxy)).unwrap();
+    std::fs::write(&observed, config.replace_exactly(&endpoint, &proxy, 1)).unwrap();
     let counted = || {
         requests.lock().unwrap().clear();
         assert!(publish(&observed)["publication_id"].is_null());
@@ -589,7 +589,7 @@ async fn incremental_a_commit_reads_no_rejection_marker_on_storage() {
     let (proxy, guard) = super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
     let observed = commit.parent().unwrap().join("observed.toml");
     let config = std::fs::read_to_string(&commit).unwrap();
-    std::fs::write(&observed, config.replace(&endpoint, &proxy)).unwrap();
+    std::fs::write(&observed, config.replace_exactly(&endpoint, &proxy, 1)).unwrap();
     for (n, source) in ["incremental", "second", "third"].into_iter().enumerate() {
         input(&root, json!({"epoch":n + 1,"content":[[]]}));
         worker_sync(&worker, &[source, "--kind", "content"]);
@@ -769,9 +769,11 @@ async fn incremental_waiting_permissions_are_judged_beside_an_oversized_snapshot
         .await
         .last
         .unwrap();
-    let text = std::fs::read_to_string(&commit)
-        .unwrap()
-        .replace("[reader]", "# fyrr-test-group-rows = 1\n[reader]");
+    let text = std::fs::read_to_string(&commit).unwrap().replace_exactly(
+        "[reader]",
+        "# fyrr-test-group-rows = 1\n[reader]",
+        1,
+    );
     std::fs::write(&commit, text).unwrap();
     publish(&commit);
     assert!(
