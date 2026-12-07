@@ -124,3 +124,15 @@ def test_no_address_becomes_corporate_that_was_not():
         assert not now or before, repr(address)
         narrowed += before and not now
     assert narrowed > 0
+
+
+def test_a_string_subclass_is_judged_by_its_value():
+    """An address of a `str` subclass whose `str()` is not its value, as an
+    enum member's (`Mail.TEAM`), is judged by its value."""
+
+    class Labelled(str):
+        def __str__(self):
+            return "Mail.TEAM"
+
+    assert corporate_email(Labelled("team@corp.invalid"), DOMAINS)
+    assert not corporate_email(Labelled("team@other.invalid"), DOMAINS)

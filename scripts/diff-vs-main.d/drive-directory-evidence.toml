@@ -36,9 +36,9 @@ snapshot = false
 fake = [
   { op = "user", args = { email = "owner@example.test" } },
   { op = "user", args = { email = "ann@example.com" } },
-  { op = "user", args = { email = "Kim@example.com" } },
+  { op = "user", args = { email = "\u212Aim@example.com" } },
   { op = "user", args = { email = "lee@example.com\u007F" } },
-  { op = "user", args = { email = "ka​te@example.com" } },
+  { op = "user", args = { email = "ka\u200Bte@example.com" } },
   { op = "user", args = { email = "mailto:max@example.com" } },
 ]
 
