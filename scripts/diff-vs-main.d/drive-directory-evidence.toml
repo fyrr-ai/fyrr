@@ -1,0 +1,54 @@
+# Google Drive's directory users: an account's primary address is verified
+# corporate evidence only where it passes the shared rule (`plain_address`).
+# Every user stays a user under the same principal; only the evidence of the
+# addresses that are not given plainly is gone. Nothing else may differ.
+
+storage = ["local"]
+
+[fixture]
+documents = 2
+
+[fixture.fake]
+script = "google_drive/fake_drive.py"
+env = { FYRR_TEST_GDRIVE_KEY = "service_account" }
+source = """
+[[sources]]
+id = "drive"
+type = "google-drive"
+permissions = "sync"
+intervals = { permissions = "15m", members = "15m" }
+[sources.settings]
+service_account = { env = "FYRR_TEST_GDRIVE_KEY" }
+admin_email = "admin@example.com"
+api_endpoint = "{endpoint}"
+[sources.scope]
+owners = ["owner@example.test"]
+"""
+
+[[expect]]
+match = '^commit the members \| state\.status\.directory\.(principals: 7 -> 3|tokens: 11 -> 7)$'
+why = "the four users whose primary address is not given plainly give no corporate evidence"
+required = true
+
+[[step]]
+name = "a directory"
+snapshot = false
+fake = [
+  { op = "user", args = { email = "owner@example.test" } },
+  { op = "user", args = { email = "ann@example.com" } },
+  { op = "user", args = { email = "\u212Aim@example.com" } },
+  { op = "user", args = { email = "lee@example.com\u007F" } },
+  { op = "user", args = { email = "ka\u200Bte@example.com" } },
+  { op = "user", args = { email = "mailto:max@example.com" } },
+]
+
+[[step]]
+name = "members"
+run = ["writer", "sync", "drive", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit the members"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']

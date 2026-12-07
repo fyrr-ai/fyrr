@@ -144,6 +144,8 @@ With `fake`, the head's script of `connectors/tests` runs on both sides, a fresh
 world for each; `{endpoint}` in `source` is its address. A step's
 `fake = [{ op = "issue", args = { identity = 101 } }]` calls that method of the
 world (`POST /fake/issue`) before the step runs, also in a step an event runs.
+`env = { FYRR_TEST_GDRIVE_KEY = "service_account" }` in `fake` passes a field of
+the script's first line, such as a key it made, to every process.
 
 With `keycloak`, the realm has users `u00000`… (`user-N@example.test`) and
 top-level groups `g000`…, user N in groups N % groups and 7N % groups; each
