@@ -48,7 +48,7 @@ pub fn attribute_indexes(
 
 /// The indexes a namespace carries, as column, name and kind, in the order
 /// they are verified: the built-in ones, then those of the attributes.
-pub fn expected_indexes(
+pub(crate) fn expected_indexes(
     attributes: &AttributeSchema,
     options: &AttributeIndexes,
 ) -> Vec<(String, String, IndexType)> {

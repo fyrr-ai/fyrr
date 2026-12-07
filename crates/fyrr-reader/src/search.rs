@@ -214,9 +214,8 @@ mod report;
 mod verification;
 
 pub(crate) use crate::retrieval::{SelectedHit, select_hits};
-pub use authorization::PartitionMap;
 pub(crate) use authorization::{
-    AUTHORIZATION_CACHE_MAX_BYTES, Admission, AuthorizationCache, ContentRows,
+    AUTHORIZATION_CACHE_MAX_BYTES, Admission, AuthorizationCache, ContentRows, PartitionMap,
 };
 #[cfg(test)]
 use authorization::{AuthorizationCacheKey, CachedAdmission};
@@ -225,8 +224,8 @@ pub(crate) use recall::RecallSample;
 use recall::recall_at_k;
 use verification::INDEX_OPEN_CONCURRENCY;
 #[cfg(test)]
-use verification::{INDEX_KINDS, attribute_columns_match, verify_loaded_indices};
-pub use verification::{attribute_indexes, expected_indexes, verify_indices};
+use verification::{INDEX_KINDS, attribute_columns_match, expected_indexes, verify_loaded_indices};
+pub use verification::{attribute_indexes, verify_indices};
 
 #[cfg(test)]
 #[path = "reader/tests.rs"]

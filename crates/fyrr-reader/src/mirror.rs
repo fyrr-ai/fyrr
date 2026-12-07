@@ -461,7 +461,7 @@ impl MirrorStore {
     pub(crate) fn totals(&self) -> IoSnapshot {
         self.totals.snapshot()
     }
-    pub fn private_directory(directory: &std::path::Path) -> std::io::Result<()> {
+    pub(crate) fn private_directory(directory: &std::path::Path) -> std::io::Result<()> {
         match std::fs::symlink_metadata(directory) {
             Ok(meta)
                 if meta.is_dir()
@@ -858,7 +858,7 @@ impl MirrorStore {
     }
     /// Keep completions of earlier reads out of the next request's receipt.
     /// The receipt begins with a request if admitting it `read_storage`.
-    pub fn start_request(&self, read_storage: bool) {
+    pub(crate) fn start_request(&self, read_storage: bool) {
         *self.counters.write().expect("counter scope lock") = Arc::new(IoCounters {
             requests: u64::from(read_storage).into(),
             ..IoCounters::default()
