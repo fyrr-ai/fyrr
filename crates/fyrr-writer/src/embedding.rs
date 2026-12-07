@@ -239,7 +239,7 @@ impl WriterEmbedding {
     /// their looks at the cache, calls of the provider and writes to the cache,
     /// and keeps what each gave: the later calls of the same texts, in the same
     /// order, give it again and do nothing else, whatever the cache holds by then.
-    pub async fn embed_ahead(&mut self, calls: &[Vec<&str>]) -> Result<()> {
+    pub(crate) async fn embed_ahead(&mut self, calls: &[Vec<&str>]) -> Result<()> {
         let mut made = Vec::with_capacity(calls.len());
         for texts in calls {
             let vectors = self.embed(texts).await?;
