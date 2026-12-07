@@ -6,9 +6,9 @@ use super::control::{parse_stored, read_contract, unopened_head};
 use super::stores::namespace_location;
 #[cfg(feature = "test-store")]
 use super::test_store;
-use crate::embedding::digest;
 use fyrr_core::Contract;
 use fyrr_core::config::Config;
+use fyrr_core::limits::digest;
 use fyrr_core::publication::GenerationPointer;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::sync::Arc;

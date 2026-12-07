@@ -1,6 +1,6 @@
 use super::*;
-use crate::embedding::digest;
 use fyrr_core::config::Config;
+use fyrr_core::limits::digest;
 use fyrr_core::parse_contract;
 use fyrr_core::publication::GenerationPointer;
 use object_store::{

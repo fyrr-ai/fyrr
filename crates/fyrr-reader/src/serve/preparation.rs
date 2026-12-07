@@ -1,5 +1,7 @@
 use super::*;
-use fyrr_core::limits::{MAX_PREPARATION, VERSION_GRACE};
+use fyrr_core::limits::MAX_PREPARATION;
+#[cfg(feature = "test-store")]
+use fyrr_core::limits::VERSION_GRACE;
 pub(super) fn log_refresh(status: &str, sequence: u64) {
     emit(format_args!(
         "reader_refresh status={status} content_sequence={sequence}"

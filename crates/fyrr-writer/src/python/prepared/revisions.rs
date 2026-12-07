@@ -180,7 +180,7 @@ fn root_scan(
             ),
             fyrr_reader::storage::sql(source)
         ),
-        RootSelection::Keys(roots) => fyrr_reader::storage::roots_filter(source, roots),
+        RootSelection::Keys(roots) => crate::apply::rows_filter(source, roots),
     };
     scan.filter(&predicate)
         .map_err(|_| WriterError::PublicationInvalid)?;

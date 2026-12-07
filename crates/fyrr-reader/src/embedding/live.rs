@@ -36,7 +36,6 @@ pub enum Role {
 pub struct ProviderStats {
     pub calls: u64,
     pub embedding_calls: u64,
-    pub elapsed_us: u64,
     pub reserved_microusd: u64,
 }
 
@@ -47,9 +46,6 @@ pub struct EmbeddingClient {
     http: reqwest::Client,
     verified: tokio::sync::Mutex<bool>,
     reserved: Arc<AtomicU64>,
-    calls: AtomicU64,
-    embedding_calls: AtomicU64,
-    elapsed_us: AtomicU64,
     pool: Option<Arc<Semaphore>>,
 }
 
@@ -57,7 +53,7 @@ impl std::fmt::Debug for EmbeddingClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("EmbeddingClient")
-            .field("stats", &self.stats())
+            .field("reserved_microusd", &self.reserved_microusd())
             .finish_non_exhaustive()
     }
 }
@@ -134,9 +130,6 @@ impl EmbeddingClient {
             http,
             verified: false.into(),
             reserved: Arc::default(),
-            calls: AtomicU64::new(0),
-            embedding_calls: AtomicU64::new(0),
-            elapsed_us: AtomicU64::new(0),
             pool,
         })
     }
@@ -146,13 +139,9 @@ impl EmbeddingClient {
         self.reserved = spent;
         self
     }
-    pub fn stats(&self) -> ProviderStats {
-        ProviderStats {
-            calls: self.calls.load(Ordering::Relaxed),
-            embedding_calls: self.embedding_calls.load(Ordering::Relaxed),
-            elapsed_us: self.elapsed_us.load(Ordering::Relaxed),
-            reserved_microusd: self.reserved.load(Ordering::Relaxed),
-        }
+    /// What every client sharing this one's spend has reserved.
+    pub(crate) fn reserved_microusd(&self) -> u64 {
+        self.reserved.load(Ordering::Relaxed)
     }
     fn role(&self, role: Role) -> &EmbeddingRole {
         match role {
@@ -217,11 +206,8 @@ impl EmbeddingClient {
         stats.calls += 1;
         if body.is_some() {
             stats.embedding_calls += 1;
-            self.embedding_calls.fetch_add(1, Ordering::Relaxed);
         }
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        let start = std::time::Instant::now();
-        let result = async {
+        async {
             let response = request.send().await.map_err(|error| {
                 if error.is_timeout() {
                     EmbeddingTimeout
@@ -246,11 +232,7 @@ impl EmbeddingClient {
                 })?;
             Ok((status, bytes, None))
         }
-        .await;
-        let elapsed = crate::telemetry::micros(start.elapsed());
-        stats.elapsed_us += elapsed;
-        self.elapsed_us.fetch_add(elapsed, Ordering::Relaxed);
-        result
+        .await
     }
     async fn send(
         &self,
@@ -375,22 +357,13 @@ impl EmbeddingClient {
         role: Role,
         stats: &mut ProviderStats,
     ) -> Result<Vec<Vec<f32>>> {
-        let start = std::time::Instant::now();
-        let before = stats.elapsed_us;
         let deadline = Instant::now() + self.config.timeout.as_duration();
-        let result =
-            match tokio::time::timeout_at(deadline, self.embed_inner(texts, role, stats, deadline))
-                .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(EmbeddingTimeout),
-            };
-        let elapsed = crate::telemetry::micros(start.elapsed());
-        let recorded = stats.elapsed_us.saturating_sub(before);
-        self.elapsed_us
-            .fetch_add(elapsed.saturating_sub(recorded), Ordering::Relaxed);
-        stats.elapsed_us = before + elapsed;
-        result
+        match tokio::time::timeout_at(deadline, self.embed_inner(texts, role, stats, deadline))
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(EmbeddingTimeout),
+        }
     }
     async fn embed_inner(
         &self,
