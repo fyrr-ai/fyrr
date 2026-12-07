@@ -1,0 +1,518 @@
+//! What a commit accepts of the envelopes it reads, and whether a tick has
+//! nothing to commit.
+
+use super::{Outcome, native};
+use crate::commit::namespace::{configured_policy, next_identity};
+use crate::commit::{blocked_sources, envelope_work, open_rejections, pending, pending_of, taken};
+use crate::prepare::chunk_identity;
+use crate::{Result, WriterError};
+use fyrr_core::config::Config;
+use fyrr_core::connector::SyncKind;
+use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope, chain_position};
+use fyrr_core::identity::{IdentityInput, IdentityInputKind};
+use fyrr_core::limits::MAX_ENVELOPE_AGE;
+use fyrr_core::publication::{PolicyArtifact, ServingHead};
+use fyrr_reader::embedding::identity;
+use fyrr_reader::storage::namespace_store;
+use lance::Dataset;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The source and kind, the sequence and the ID of an envelope judged after the
+/// authorization envelopes.
+pub(super) type Judged = ((String, SyncKind), u64, String);
+
+/// Judges `envelopes`, the authorization envelopes first, against the rejections
+/// that are `open`: returns those it accepts, and the envelopes judged after the
+/// authorization ones. The rest are rejected or unread in `outcome`.
+pub(super) async fn judge(
+    config: &Config,
+    head: &ServingHead,
+    current_policy: &PolicyArtifact,
+    markers: &RejectionFences,
+    open: &[String],
+    envelopes: Vec<PreparedEnvelope>,
+    outcome: &mut Outcome,
+) -> Result<(Vec<PreparedEnvelope>, Vec<Judged>)> {
+    let (authorization, mut others): (Vec<_>, Vec<_>) = envelopes
+        .into_iter()
+        .partition(|e| e.kind.is_authorization());
+    let mut envelopes = Vec::new();
+    outcome.rejected.clone_from(&head.rejected_envelope_ids);
+    let rewinding = accept_envelopes(
+        config,
+        head,
+        current_policy,
+        markers,
+        authorization,
+        &mut envelopes,
+        outcome,
+    )
+    .await?;
+    let rejected = &mut outcome.rejected;
+    reject_rewound(config, head, &rewinding, &mut envelopes, rejected).await?;
+    let accepted: Vec<_> = envelopes.iter().collect();
+    let known = open.iter().chain(&*rejected);
+    let blocked = blocked_sources(&open_rejections(known, &accepted), current_policy);
+    // Content that is held back is not judged: none of it is refused past one
+    // that waits.
+    others.retain(|e| e.kind != SyncKind::Content || !blocked.contains(&e.source_id));
+    let judged: Vec<_> = others
+        .iter()
+        .map(|e| {
+            let key = (e.source_id.clone(), e.kind);
+            (key, e.sequence, e.envelope_id.clone())
+        })
+        .collect();
+    accept_envelopes(
+        config,
+        head,
+        current_policy,
+        markers,
+        others,
+        &mut envelopes,
+        outcome,
+    )
+    .await?;
+    // Before the first content a permissions envelope has no rows to be checked
+    // against: it waits, and none of its grants is prepared, while the rest of
+    // the commit (its rejections, identity and policy) is published.
+    if head.content.is_none() && !envelopes.iter().any(crate::commit::publishes) {
+        envelopes.retain(|e| e.kind != SyncKind::Permissions);
+    }
+    Ok((envelopes, judged))
+}
+
+/// Those of `ids` that a publication records: a write of the API is on no chain.
+pub(super) fn on_chains(ids: &[String]) -> Vec<String> {
+    let recorded = ids.iter().filter(|id| chain_position(id).is_some());
+    recorded.cloned().collect()
+}
+
+/// When an authorization envelope (permissions or members) of a source is
+/// rejected, every envelope of that source and kind and of no newer rejection
+/// generation that no publication resolved is rejected in the same one: those outside the group and those accepted in it,
+/// held back with the content or not. A replacement then starts where the oldest
+/// of them did, never after one that is lost, and a read is never applied
+/// without one of its parts. `envelopes` are those of this pass, which lose what
+/// is rejected.
+async fn reject_rewound(
+    config: &Config,
+    head: &ServingHead,
+    rewinding: &BTreeMap<(String, SyncKind), u32>,
+    envelopes: &mut Vec<PreparedEnvelope>,
+    rejected: &mut Vec<String>,
+) -> Result<()> {
+    if rewinding.is_empty() {
+        return Ok(());
+    }
+    for waiting in pending(config, head).await? {
+        if rewound(rewinding, &waiting) {
+            crate::apply::reject(config, &waiting, "authorization_rewind_required", rejected)
+                .await?;
+        }
+    }
+    envelopes.retain(|e| !rejected.contains(&e.envelope_id));
+    Ok(())
+}
+
+/// Whether `envelope` belongs to a read that a rejection of its source and kind
+/// rewinds: a replacement, of a newer rejection generation, is spared.
+fn rewound(rewinding: &BTreeMap<(String, SyncKind), u32>, envelope: &PreparedEnvelope) -> bool {
+    rewinding
+        .get(&(envelope.source_id.clone(), envelope.kind))
+        .is_some_and(|generation| envelope.rejection_generation <= *generation)
+}
+
+/// The newest rejection generation of each source and kind with an open
+/// rejection: an authorization envelope of no newer generation was prepared on a
+/// rewound cursor.
+#[derive(Debug)]
+pub(super) struct RejectionFences {
+    by_kind: BTreeMap<(String, SyncKind), u32>,
+}
+impl RejectionFences {
+    pub(super) fn new(open: &[String]) -> Self {
+        let mut by_kind = BTreeMap::<_, u32>::new();
+        for at in open.iter().filter_map(|id| chain_position(id)) {
+            let fence = by_kind.entry((at.source_id.to_owned(), at.kind));
+            let fence = fence.or_default();
+            *fence = (*fence).max(at.rejection_generation);
+        }
+        Self { by_kind }
+    }
+    pub(super) fn refusal(&self, envelope: &PreparedEnvelope) -> Option<&'static str> {
+        let fence = self
+            .by_kind
+            .get(&(envelope.source_id.clone(), envelope.kind))?;
+        (envelope.kind.is_authorization() && envelope.rejection_generation <= *fence)
+            .then_some("authorization_rewind_required")
+    }
+}
+
+pub(super) fn content_groups(envelopes: &[PreparedEnvelope]) -> Vec<Vec<&PreparedEnvelope>> {
+    // Batch disjoint keys, but flush before any key repeats. Revisions may cycle
+    // A->B->A; only envelope order determines which physical rows survive.
+    let mut groups: Vec<Vec<&PreparedEnvelope>> = Vec::with_capacity(1);
+    let mut group = Vec::new();
+    let mut keys = BTreeSet::new();
+    for envelope in envelopes {
+        let EnvelopePayload::Content(payload) = &envelope.payload else {
+            continue;
+        };
+        if payload
+            .documents
+            .iter()
+            .any(|d| keys.contains(&(envelope.source_id.clone(), d.root_id.clone())))
+        {
+            groups.push(std::mem::take(&mut group));
+            keys.clear();
+        }
+        keys.extend(
+            payload
+                .documents
+                .iter()
+                .map(|d| (envelope.source_id.clone(), d.root_id.clone())),
+        );
+        group.push(envelope);
+    }
+    groups.push(group);
+    groups
+}
+
+pub(super) async fn verify_content(
+    config: &Config,
+    dataset: &Dataset,
+    head: &ServingHead,
+    envelopes: &[PreparedEnvelope],
+    rejected: &mut Vec<String>,
+    sequence: u64,
+    written: &crate::apply::Written,
+) -> Result<Option<BTreeMap<String, crate::apply::Applied>>> {
+    let mut verification = Ok(BTreeMap::new());
+    // A first publication of the API is applied like a later one.
+    let bulk = head.content.is_none() && config.namespace.settings.write_api.is_none();
+    if bulk {
+        for envelope in envelopes {
+            if matches!(envelope.payload, EnvelopePayload::Content(_)) {
+                verification = crate::apply::verified_staged(config, dataset, envelope, true)
+                    .await
+                    .map(|_| BTreeMap::new());
+                if verification.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    if verification.is_ok() {
+        verification = crate::apply::verify_publication(
+            config, dataset, envelopes, sequence, rejected, written,
+        )
+        .await;
+    }
+    if let Err(reason) = verification {
+        // Storage that failed a read judges no envelope: the commit is tried again.
+        if !bulk || reason == WriterError::StorageUnavailable {
+            return Err(reason);
+        }
+        // A failed genesis bulk is still invisible. Reject and rewind its source
+        // inputs under the head CAS; the next first bulk overwrites the orphan.
+        for envelope in envelopes {
+            if matches!(envelope.payload, EnvelopePayload::Content(_)) {
+                crate::apply::reject(config, envelope, reason.as_str(), rejected).await?;
+            }
+        }
+        return Ok(None);
+    }
+    verification.map(Some)
+}
+
+/// Why the commit refuses `envelope`, judged on its own: none when it is
+/// accepted. Writes nothing.
+pub(super) async fn refusal(
+    config: &Config,
+    head: &ServingHead,
+    current_policy: &PolicyArtifact,
+    markers: &RejectionFences,
+    envelope: &PreparedEnvelope,
+) -> Result<Option<&'static str>> {
+    // A retired source's commits are fenced.
+    Ok(
+        if current_policy
+            .retired_sources
+            .contains_key(&envelope.source_id)
+        {
+            Some(WriterError::SourceRetired.as_str())
+        } else if current_policy.settings.namespace.write_api.is_some()
+            != (envelope.source_id == fyrr_core::connector::API_SOURCE_ID)
+        {
+            // A namespace takes documents from its connectors or from the API,
+            // as it was created; the policy under the lease decides.
+            Some(if current_policy.settings.namespace.write_api.is_some() {
+                "namespace_takes_api"
+            } else {
+                "namespace_takes_connectors"
+            })
+        } else if let Some(reason) = markers.refusal(envelope) {
+            Some(reason)
+        } else if (fyrr_core::clock::now() - envelope.created_at)
+            .to_std()
+            .is_ok_and(|age| age > MAX_ENVELOPE_AGE)
+        {
+            Some("envelope_expired")
+        } else {
+            // A permission envelope is weighed by its own roots and bytes, which
+            // its worker bounded, from the first publication on.
+            let (work, bytes) = envelope_work(config, envelope)?;
+            let over = (head.content.is_some() || envelope.kind == SyncKind::Permissions)
+                && (work > fyrr_reader::storage::group_max_rows()
+                    || bytes > config.writer.commit.group_max_bytes.as_u64());
+            if over {
+                Some("envelope_bounds_exceeded")
+            } else if let EnvelopePayload::Content(p) = &envelope.payload {
+                if p.embedding != identity(&config.embedding) || p.chunk_profile != chunk_identity()
+                {
+                    Some("envelope_profile_mismatch")
+                } else {
+                    crate::apply::verify_files(config, envelope, p, false)
+                        .await
+                        .err()
+                        .map(WriterError::as_str)
+                }
+            } else {
+                None
+            }
+        },
+    )
+}
+
+/// The part before `envelope` of its listing or members snapshot, the link
+/// before it of its chain: none for a first part and for every other kind.
+pub(crate) fn part_before(envelope: &PreparedEnvelope) -> Option<&String> {
+    match &envelope.payload {
+        EnvelopePayload::Reconcile(p) if p.part > 0 => envelope.previous.as_ref(),
+        EnvelopePayload::Members(p) if p.part > 0 => envelope.previous.as_ref(),
+        _ => None,
+    }
+}
+
+/// Whether a listing of `waiting`, newer than the listing `envelope` of its
+/// source, replaces it: one that is complete, whole and not refused. The listings
+/// of a source are taken in sequence order, so every part of a newer one waits.
+pub(super) async fn superseded(
+    config: &Config,
+    head: &ServingHead,
+    current_policy: &PolicyArtifact,
+    markers: &RejectionFences,
+    envelope: &PreparedEnvelope,
+    waiting: &[PreparedEnvelope],
+) -> Result<bool> {
+    for last in waiting
+        .iter()
+        .filter(|e| e.source_id == envelope.source_id && e.sequence > envelope.sequence)
+    {
+        let EnvelopePayload::Reconcile(listing) = &last.payload else {
+            continue;
+        };
+        if !listing.complete {
+            continue;
+        }
+        // Every part, back to the first, is there and not refused.
+        let (mut at, mut part) = (listing.part, Some(last));
+        while let Some(e) = part
+            && refusal(config, head, current_policy, markers, e)
+                .await?
+                .is_none()
+        {
+            if at == 0 {
+                return Ok(true);
+            }
+            at -= 1;
+            part = waiting.iter().find(|before| {
+                e.previous.as_ref() == Some(&before.envelope_id)
+                    && crate::apply::part_of(before, at, last).is_some()
+            });
+        }
+    }
+    Ok(false)
+}
+
+/// Judges `envelopes`: each goes into `accepted`, or is rejected or unread in
+/// `outcome`. Returns the sources and authorization kinds with an envelope
+/// rejected in this pass, with the newest rejection generation rejected.
+async fn accept_envelopes(
+    config: &Config,
+    head: &ServingHead,
+    current_policy: &PolicyArtifact,
+    markers: &RejectionFences,
+    envelopes: Vec<PreparedEnvelope>,
+    accepted: &mut Vec<PreparedEnvelope>,
+    outcome: &mut Outcome,
+) -> Result<BTreeMap<(String, SyncKind), u32>> {
+    let Outcome {
+        rejected, unread, ..
+    } = outcome;
+    let mut rewinding = BTreeMap::new();
+    // The listing parts after one that a publication applied.
+    let mut begun = BTreeSet::new();
+    let taken = taken(config, head).await?;
+    for envelope in envelopes {
+        let before = part_before(&envelope).filter(|_| !envelope.kind.is_authorization());
+        // Before one that is not taken is the watermark: refused, it is open.
+        let refused = |id: &String| taken.open_rejections.contains(id) || rejected.contains(id);
+        if before.is_some_and(|id| taken.contains(id) || begun.contains(id)) {
+            begun.insert(envelope.envelope_id.clone());
+        }
+        // An authorization envelope that follows a rejected one of its source
+        // and kind was prepared on the cursor the rejected one moved, or is a
+        // later part of its read: it is rejected and read again. So is a listing
+        // part that follows a rejected one, also one that lands later.
+        let reason = if rewound(&rewinding, &envelope) {
+            Some("authorization_rewind_required")
+        } else if before.is_some_and(refused) {
+            Some("listing_rewind_required")
+        } else {
+            // The age and the bounds of a listing are judged until a publication
+            // applied a part of it: a begun one is finished.
+            refusal(config, head, current_policy, markers, &envelope)
+                .await?
+                .filter(|reason| {
+                    !matches!(*reason, "envelope_expired" | "envelope_bounds_exceeded")
+                        || !begun.contains(&envelope.envelope_id)
+                })
+        };
+        if reason == Some(WriterError::StorageUnavailable.as_str())
+            && envelope.source_id == fyrr_core::connector::API_SOURCE_ID
+        {
+            unread.push(envelope.envelope_id);
+            continue;
+        }
+        if let Some(reason) = reason {
+            crate::apply::reject(config, &envelope, reason, rejected).await?;
+            // A listing is rejected whole: so are its parts before this one.
+            let mut before = before.cloned();
+            while let Some(at) = accepted
+                .iter()
+                .position(|e: &PreparedEnvelope| Some(&e.envelope_id) == before.as_ref())
+            {
+                let part = accepted.remove(at);
+                crate::apply::reject(config, &part, "listing_rewind_required", rejected).await?;
+                before = part_before(&part).cloned();
+            }
+            if envelope.kind.is_authorization() {
+                let generation = rewinding
+                    .entry((envelope.source_id.clone(), envelope.kind))
+                    .or_insert(envelope.rejection_generation);
+                *generation = (*generation).max(envelope.rejection_generation);
+            }
+        } else {
+            accepted.push(envelope);
+        }
+    }
+    Ok(rewinding)
+}
+
+/// Whether a tick has nothing to commit, found by reads alone: no envelope
+/// waits, no source was purged, and the policy, the identity, the dataset
+/// and its indexes need nothing from the writer. `commit_one` takes these
+/// decisions again under the lease, so a stale answer costs a lease, not
+/// correctness.
+pub(crate) async fn idle(
+    config: &Config,
+    head: &ServingHead,
+    policy: &PolicyArtifact,
+    read: &mut crate::commit::Read,
+    pins: Option<&crate::commit::Pins>,
+) -> Result<bool> {
+    let (store, root) = namespace_store(config)?;
+    // No lease, and no envelope to write an object of.
+    let (identity, identity_changed) =
+        next_identity(config, store.as_ref(), &root, head, policy, &[], 0).await?;
+    if identity_changed
+        || !crate::envelopes::purged_envelopes(config, policy)
+            .await?
+            .is_empty()
+        || !waits(
+            config,
+            head,
+            policy,
+            crate::membership::inputs(&identity)?,
+            &pending_of(config, head, Some(policy), read, false).await?,
+        )
+        .await?
+        || configured_policy(config, policy)?.is_some()
+    {
+        return Ok(false);
+    }
+    Ok(!native::interrupted_after(config, head, pins)
+        .await?
+        .unwrap_or(false))
+}
+
+/// Whether `pending` changes nothing a commit would publish: it is only content
+/// that a commit holds back and does not judge, of sources with a rejected
+/// authorization read that no published one replaced; or, before the first
+/// content, also permissions, members and listing envelopes and content that
+/// publishes nothing, none of them to be rejected. Permissions and listings wait
+/// for rows to be checked against; a members snapshot and content that publishes
+/// nothing have no manifest to be recorded as applied in, so they stay pending,
+/// the snapshot once its identity `inputs` are published.
+async fn waits(
+    config: &Config,
+    head: &ServingHead,
+    policy: &PolicyArtifact,
+    inputs: &[IdentityInput],
+    pending: &[PreparedEnvelope],
+) -> Result<bool> {
+    if pending.is_empty() {
+        return Ok(true);
+    }
+    let published = head.content.is_some();
+    if published && pending.iter().any(|e| e.kind != SyncKind::Content) {
+        return Ok(false);
+    }
+    let taken = taken(config, head).await?;
+    let reads: Vec<_> = pending.iter().collect();
+    let blocked = blocked_sources(&open_rejections(&taken.open_rejections, &reads), policy);
+    if published {
+        return Ok(pending.iter().all(|e| blocked.contains(&e.source_id)));
+    }
+    if pending
+        .iter()
+        .any(|e| crate::commit::publishes(e) && !blocked.contains(&e.source_id))
+    {
+        return Ok(false);
+    }
+    // The newest complete snapshot of each source is the one its input holds.
+    let mut snapshots = BTreeMap::new();
+    for e in pending {
+        if matches!(&e.payload, EnvelopePayload::Members(p) if p.last)
+            && snapshots
+                .get(&e.source_id)
+                .is_none_or(|n: &&PreparedEnvelope| n.sequence < e.sequence)
+        {
+            snapshots.insert(&e.source_id, e);
+        }
+    }
+    if snapshots.values().any(|e| {
+        !inputs.iter().any(|i| {
+            i.kind == IdentityInputKind::Source && i.id == e.source_id && i.read_at == e.created_at
+        })
+    }) {
+        return Ok(false);
+    }
+    let fences = RejectionFences::new(&taken.open_rejections);
+    // Content that is blocked here is none of the judgments below: a commit
+    // leaves it as it is.
+    for envelope in pending
+        .iter()
+        .filter(|e| e.kind != SyncKind::Content || !blocked.contains(&e.source_id))
+    {
+        if refusal(config, head, policy, &fences, envelope)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

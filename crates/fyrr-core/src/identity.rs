@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::config::{ApiKeyRole, is_namespace_prefix};
+use crate::config::{ApiKeyRole, is_namespace_prefix, prefix_allows};
 use crate::limits::check_id;
 use crate::version::{Contract, SchemaVersion};
 
@@ -331,6 +331,17 @@ impl ApiKeysArtifact {
     }
 }
 
+impl ApiKeyGrant {
+    /// Whether the key may use a route that needs one of `roles`, in the
+    /// namespace `namespace`: one its `namespace_prefix` starts. A route that
+    /// names no namespace (`None`) needs only the role; the prefix then limits
+    /// what it lists.
+    pub fn allows(&self, roles: &[ApiKeyRole], namespace: Option<&str>) -> bool {
+        roles.iter().any(|role| self.roles.contains(role))
+            && namespace.is_none_or(|name| prefix_allows(self.namespace_prefix.as_deref(), name))
+    }
+}
+
 impl Contract for ApiKeysArtifact {
     const NAME: &'static str = "api-keys-artifact";
     const VERSION: SchemaVersion = API_KEYS_CONTRACT_VERSION;
@@ -370,6 +381,31 @@ pub(crate) fn is_hashed(value: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key holds a route when it has one of its roles and, where the route
+    /// names a namespace, its prefix starts that name.
+    #[test]
+    fn a_key_holds_a_route_by_role_and_namespace_prefix() {
+        use ApiKeyRole::{Admin, List, Read, Write};
+        let grant = |roles: &[ApiKeyRole], prefix: Option<&str>| ApiKeyGrant {
+            subject: format!("{KEY_PREFIX}{}", "0".repeat(64)),
+            roles: roles.to_vec(),
+            namespace_prefix: prefix.map(str::to_owned),
+        };
+        let writer = grant(&[Write], Some("team-"));
+        assert!(writer.allows(&[Write], Some("team-a")));
+        assert!(writer.allows(&[Read, Write], Some("team-")));
+        assert!(!writer.allows(&[Write], Some("other")));
+        assert!(!writer.allows(&[Write], Some("team")));
+        assert!(!writer.allows(&[Admin], Some("team-a")));
+        assert!(!writer.allows(&[], Some("team-a")));
+        assert!(writer.allows(&[Write], None));
+        assert!(!writer.allows(&[List], None));
+        let unlimited = grant(&[Read, Admin], None);
+        assert!(unlimited.allows(&[Admin], Some("any")));
+        assert!(unlimited.allows(&[Read], None));
+        assert!(!unlimited.allows(&[Write], Some("any")));
+    }
 
     fn principal(key: &str) -> Principal {
         Principal {

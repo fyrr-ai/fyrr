@@ -15,7 +15,7 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from functools import partial, wraps
 from typing import Any
 from urllib.parse import quote
@@ -41,6 +41,7 @@ from ..connector import (
     SourceUser,
     SyncKind,
 )
+from . import acl
 from .bounds import Budget
 from .client import DIRECTORY, ApiError, Client
 from .config import MIME_TYPES, Scope, Settings
@@ -53,10 +54,9 @@ from .feeds import (
     Folders,
     beneath,
     discover,
-    listed,
     pages,
-    start_token,
 )
+from .listing import Listing
 from .permissions import PERMISSION_FIELDS, principals, readers, revision
 
 #: Bumped when the exported text of an unchanged file would differ; below 100,
@@ -70,14 +70,6 @@ LOOKUP_ROWS = 256
 PERMISSION_FILE_FIELDS = (
     f"{FILE_FIELDS},inheritedPermissionsDisabled,permissionIds,permissions({PERMISSION_FIELDS})"
 )
-#: What the full-ID listing needs to tell which feed reports a file.
-LISTING_FIELDS = "id,parents,driveId,ownedByMe,owners(emailAddress)"
-#: Passes over the changes made while a listing ran. A pass that adds no file
-#: older than the listing ends it; without one the listing is not complete.
-CATCH_UP_PASSES = 3
-#: Drive's clock against ours: a file created this long into a listing may
-#: still be older than the listing.
-CLOCK_SKEW = timedelta(minutes=5)
 #: Marks a document the worker must quarantine, as `local_files` does.
 QUARANTINE = [Section(text="\0")]
 
@@ -357,144 +349,8 @@ class GoogleDrive(Connector[Settings, Scope]):
 
     @_run
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
-        feeds = self._open()
-        found: list[str] = []
-        settled = False
-        fields = LISTING_FIELDS
-        # Every listed ID: another owner's file can be listed by each user it
-        # is shared with, and the catch-up must know what is still missing.
-        seen: set[str] = set()
-        budget = Budget()
-
-        def take(feed: Feed, file: dict[str, Any]) -> bool:
-            if file["id"] in seen or not feed.owns(file) or not self._folders.contain(feed, file):
-                return False
-            budget.add(file["id"])
-            seen.add(file["id"])
-            found.append(file["id"])
-            return True
-
-        def drain() -> Iterator[str]:
-            ids, found[:] = list(found), []
-            yield from ids
-
-        def roots() -> Iterator[str]:
-            nonlocal settled
-            try:
-                types = self._mime_types
-                # The feeds are listed one after another, so a file that moves from a
-                # feed not yet listed into one already listed is in neither listing.
-                # The changes of every feed since before the listing name such a file.
-                began = datetime.now(UTC) + CLOCK_SKEW
-                since = Cursor(feeds={feed.key: start_token(self._client, feed) for feed in feeds})
-                # Any failed page raises: no final part, so nothing is deleted.
-                for feed in feeds:
-                    for files in listed(self._client, feed, types, fields):
-                        for file in files:
-                            take(feed, file)
-                        yield from drain()
-                changed = f"{fields},mimeType,trashed,createdTime"
-                drives = {feed.drive_id for feed in feeds if feed.drive_id}
-                owners = {feed.subject for feed in feeds if feed.drive_id is None and feed.owned}
-
-                def elsewhere(file: dict[str, Any]) -> bool:
-                    """Whether another feed of this listing reports the file."""
-                    if file.get("driveId"):
-                        return file["driveId"] in drives
-                    return any(
-                        str(owner.get("emailAddress", "")).lower() in owners
-                        for owner in file.get("owners", [])
-                    )
-
-                for _ in range(CATCH_UP_PASSES):
-                    # Files the listing missed: taken here, or seen in a feed they
-                    # have left for another one, whose changes the next pass reads (a
-                    # file that changed feed again while this pass ran). A file
-                    # created since the listing began is listed too but asks for no
-                    # further pass: it cannot have been missed by moving, and new
-                    # files never stop arriving in a large domain.
-                    missed = 0
-                    for feed in feeds:
-                        for files, step in pages(
-                            self._client, feed, since, types, changed, recover_invalid=False
-                        ):
-                            for candidates in self._candidates(
-                                feed, files, changed, every_folder=True
-                            ):
-                                for file in candidates:
-                                    if file.get("mimeType") not in types or file.get("trashed"):
-                                        continue
-                                    unlisted = file["id"] not in seen
-                                    if take(feed, file) or (
-                                        unlisted and not feed.owns(file) and elsewhere(file)
-                                    ):
-                                        created = _instant(file.get("createdTime"))
-                                        missed += created is None or created <= began
-                            step()
-                            yield from drain()
-                    if not missed:
-                        settled = True
-                        break
-            finally:
-                # Once every read has ended, or one failed: the sessions of the
-                # feeds' users close.
-                for subject in sorted({feed.subject for feed in feeds}):
-                    self._client.release(subject)
-
-        yield from self.listing_batches(cursor, roots(), lambda: settled)
-
-    def _listed_permissions(
-        self, subject: str, file_id: str, **params: Any
-    ) -> list[dict[str, Any]]:
-        """The complete permission list, or an error: never a partial one."""
-        pages = self._client.pages(
-            subject,
-            f"files/{file_id}/permissions",
-            supportsAllDrives="true",
-            pageSize=100,
-            fields=f"nextPageToken,permissions({PERMISSION_FIELDS})",
-            **params,
-        )
-        return [permission for page in pages for permission in page.get("permissions", [])]
-
-    def _drive_permissions(self, drive_id: str) -> list[dict[str, Any]]:
-        return self._listed_permissions(self._admin, drive_id, useDomainAdminAccess="true")
-
-    def _permission(
-        self, feed: Feed, file: dict[str, Any], drives: dict[str, frozenset[str]]
-    ) -> DocumentPermission | None:
-        """The file's readers; None when it vanished since the change was
-        read. Any other failed read raises: nothing is derived from it."""
-        listed = file.get("permissions")
-        if (
-            feed.drive_id is not None
-            or listed is None
-            or {p.get("id") for p in listed} != set(file.get("permissionIds") or ())
-        ):
-            try:
-                listed = self._listed_permissions(feed.subject, file["id"])
-            except ApiError as error:
-                if error.transient or error.status != 404:
-                    raise
-                return None
-        with self._drives_lock:
-            drive = drives.get(feed.drive_id or "")
-            tokens, inherits = readers(listed, drive, feed.drive_id)
-            if drive is not None and not inherits:
-                # A member left since the drive was read, or a limited-access folder.
-                drive = drives[feed.drive_id or ""] = frozenset(
-                    permission["id"] for permission in self._drive_permissions(feed.drive_id or "")
-                )
-                tokens, inherits = readers(listed, drive, feed.drive_id)
-        # The list states the inheritance; a folder above may still cut it.
-        inherits = inherits and not self._folders.limited(feed, file)
-        containers = [feed.drive_id] if inherits and feed.drive_id else []
-        return DocumentPermission(
-            root_id=file["id"],
-            permission_revision=revision(tokens, containers),
-            readers=tokens,
-            containers=containers,
-        )
+        run = Listing(self, self._open())
+        yield from self.listing_batches(cursor, run.roots(), lambda: run.settled)
 
     @_run
     def permissions(self, cursor: str | None) -> Iterator[PermissionBatch]:
@@ -507,7 +363,7 @@ class GoogleDrive(Connector[Settings, Scope]):
         grants = []
         for feed in feeds:
             if feed.drive_id is not None:
-                members = self._drive_permissions(feed.drive_id)
+                members = acl.drive_permissions(self, feed.drive_id)
                 drives[feed.drive_id] = frozenset(member["id"] for member in members)
                 tokens, _ = readers(members)
                 if state.grants.get(feed.drive_id) != revision(tokens):
@@ -563,7 +419,9 @@ class GoogleDrive(Connector[Settings, Scope]):
                         and not file.get("trashed")
                         and self._folders.contain(feed, file)
                     ]
-                    read = self._pool.map(partial(self._permission, feed, drives=drives), wanted)
+                    read = self._pool.map(
+                        partial(acl.document_permission, self, feed, drives=drives), wanted
+                    )
                     for document in read:
                         if document is not None:
                             if len(pending) >= LOOKUP_ROWS:
