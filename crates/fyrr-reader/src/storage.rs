@@ -390,6 +390,17 @@ fn uses_instance_credentials(builder: &AmazonS3Builder) -> bool {
 /// Persist immutable native files before publishing a contract that names them.
 /// S3 already completes each upload before returning; local Lance rename does
 /// not flush file contents or parent directory entries.
+///
+/// Lance's `local_fsync` storage option does not replace this:
+/// - It flushes only the directories Lance creates. A directory made by a
+///   writer killed before its flush is never flushed again; this flushes
+///   every directory from each file up to the storage root, every time.
+/// - It does not check a file's size against the envelope that names it.
+/// - `durability_syncs` observes fyrr's flushes through `FYRR_TEST_SYNC_LOG`,
+///   not Lance's.
+/// - It flushes every object Lance writes. With it instead of this, the
+///   `prepare-once` scenario's three publications took 239, 423 and 144
+///   fsyncs instead of 84, 272 and 89; a connector page about as many (#779).
 pub async fn persist_native_files(
     config: &Config,
     files: Vec<fyrr_core::envelope::FileRef>,
