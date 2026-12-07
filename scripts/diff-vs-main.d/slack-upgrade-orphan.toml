@@ -1,0 +1,124 @@
+# Slack (#930), the upgrade: main's connector publishes ten windows, then a
+# replacement for the oldest, whose first message was deleted, while the old
+# window waits for the listing. Right after the upgrade the listing keeps the
+# old window (the replacement's revision is main's, not FORMAT 2's) until a
+# content run publishes the replacement again, then drops it. Owner decision
+# (6 Dec): accepted, about one rotation (12 h) later than on main.
+
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_SLACK_TOKEN = "xoxp-synthetic-only" }
+
+[fixture.fake]
+script = "slack/fake_slack.py"
+source = """
+[[sources]]
+id = "slack"
+type = "slack"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+workspace_id = "T001"
+token = { env = "FYRR_TEST_SLACK_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+include = ["*"]
+"""
+
+[[expect]]
+match = '^commit the (first listing after the upgrade|republish) \| state\.rows\.slack/slack:T001:C001:window:1767225601000000: - -> '
+why = "owner decision (6 Dec): the orphan stays until the replacement is published again under FORMAT 2"
+required = true
+
+[[expect]]
+match = '^(reconcile right after the upgrade|commit the first listing after the upgrade|content run of the connector under test|commit the republish|second reconcile|commit the second listing) \| '
+why = "the orphan's later deletion: one publication less after the first listing, its deletion in the second"
+
+[[step]]
+name = "post an old window and eight newer ones"
+snapshot = false
+fake = [
+  { op = "post", args = { text = "Old root, deleted later", seconds = 1 } },
+  { op = "post", args = { text = "Replacement", seconds = 10 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+  { op = "post", args = { text = "More recent window", seconds = 600 } },
+]
+
+[[step]]
+name = "first sync with main's connector on both sides"
+run = ["writer", "sync", "slack", "--kind", "content"]
+connector = "base"
+snapshot = false
+
+[[step]]
+name = "commit main's publications"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "delete the first message of the aged-out window"
+snapshot = false
+fake = [
+  { op = "remove", args = { channel = "C001", ts = "1767225601.000000" } },
+  { op = "advance", args = { seconds = 86400 } },
+]
+
+[[step]]
+name = "main's connector publishes the replacement on both sides"
+run = ["writer", "sync", "slack", "--kind", "content"]
+connector = "base"
+snapshot = false
+
+[[step]]
+name = "commit the replacement, the orphan still present"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "reconcile right after the upgrade"
+run = ["writer", "sync", "slack", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "commit the first listing after the upgrade"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "a day later"
+snapshot = false
+fake = [{ op = "advance", args = { seconds = 86400 } }]
+
+[[step]]
+name = "content run of the connector under test"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the republish"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "second reconcile"
+run = ["writer", "sync", "slack", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "commit the second listing"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']
+

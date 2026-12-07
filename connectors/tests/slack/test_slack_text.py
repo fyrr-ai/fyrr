@@ -47,3 +47,18 @@ def test_a_stale_replacement_keeps_the_old_window_in_the_listing(slack, slack_in
     slack_index.sync()
     slack.user("U002", profile={"display_name": "A &amp;amp;lt; B"})
     assert old in slack_index.listing()
+
+
+def test_a_thread_is_rendered_once_from_its_raw_messages(slack, slack_index):
+    """A thread's messages come raw from its read and are rendered once by its
+    document: an entity is unescaped once and a mention named."""
+    parent = slack.post(text="Parent &amp;lt; p", reply_count=1)
+    slack.post(text="Reply &amp;lt; r and <@U001>", thread=parent["ts"], seconds=1)
+    slack_index.sync()
+    texts = [
+        section["text"]
+        for change in slack_index.published.values()
+        if ":thread:" in change["root_id"]
+        for section in change["sections"]
+    ]
+    assert texts == ["Parent &lt; p", "Reply &lt; r and @Fixture author"]

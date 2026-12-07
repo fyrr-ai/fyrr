@@ -1104,9 +1104,12 @@ fixture = "{self.root / "input.json"}"
         this one process."""
         host = step.get("host", "worker")
         binary = self.side["bins"][step.get("bin", "full")]
+        # `connector = "base"`: the base's connectors on both sides, as a
+        # deployment ran them before the head's.
+        connectors = self.sides["base"] if step.get("connector") == "base" else self.side
         environment = dict(
             self.environment,
-            VIRTUAL_ENV=str(self.side["checkout"] / "connectors/.venv"),
+            VIRTUAL_ENV=str(connectors["checkout"] / "connectors/.venv"),
             PYTHONPATH=self.providers,
         )
         environment.update(step.get("env", {}))
@@ -2038,6 +2041,7 @@ STEP = {
             *("name", "host", "run", "bin", "input", "files", "record", "snapshot"),
             *("snapshot_parts", "requests", "ignore_messages", "ignore_requests", "timeout"),
             *("env", "embeddings", "wait_held", "sleep", "background", "port", "stop"),
+            "connector",
             "collect",
             "want",
         ]
