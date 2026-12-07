@@ -4015,7 +4015,8 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
 
 /// A stdio reader stopped (SIGSTOP) for more than six seconds, which resumes
 /// just after a version check came due, notices that it did not run: its
-/// first answer comes from the publication made while it was stopped.
+/// first answer comes from the publication made while it was stopped, and
+/// holds the document that publication added.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_reader_stopped_past_its_check_answers_from_the_new_publication() {
@@ -4064,13 +4065,14 @@ async fn a_reader_stopped_past_its_check_answers_from_the_new_publication() {
         elapsed < Duration::from_millis(6650),
         "the test missed its resume window: {elapsed:?}"
     );
-    let actual = served(&mut client).unwrap().0;
+    let (actual, hits) = served(&mut client).unwrap();
     stop.store(true, Ordering::SeqCst);
     drop(client);
     assert_eq!(
         actual, second,
         "the first answer after a resume at {elapsed:?}, previous publication {first}"
     );
+    assert!(hits.contains(EXTRA), "{hits}");
 }
 
 /// With one request at a time, a cached read that arrives while an earlier
