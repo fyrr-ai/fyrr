@@ -419,49 +419,100 @@ impl MirrorStore {
         let mut stream = download.into_stream();
         let mut hasher = Sha256::new();
         let mut written = 0u64;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            written = written
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(Self::failure)?;
-            if written > metadata.size {
-                return Err(Self::failure());
+        let mut batch = Vec::new();
+        let mut batched = 0;
+        loop {
+            let chunk = stream.next().await.transpose()?;
+            let ended = chunk.is_none();
+            if let Some(chunk) = chunk {
+                written = written
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(Self::failure)?;
+                if written > metadata.size {
+                    return Err(Self::failure());
+                }
+                batched += chunk.len();
+                batch.push(chunk);
             }
-            output.write_all(&chunk).map_err(|_| Self::failure())?;
-            hasher.update(&chunk);
-            self.record(counters, Io::Bytes, chunk.len() as u64);
+            if !batch.is_empty() && (ended || batched >= Self::WRITE_BATCH) {
+                (output, hasher) = self
+                    .write_chunks(output, hasher, std::mem::take(&mut batch))
+                    .await?;
+                self.record(counters, Io::Bytes, batched as u64);
+                batched = 0;
+            }
+            if ended {
+                break;
+            }
         }
         if written != metadata.size {
             return Err(Self::failure());
         }
         #[cfg(test)]
         tests::pause("downloaded");
-        let _lock = self.lock.lock().await;
-        let _host = self.host_lock().await.map_err(|_| Self::failure())?;
-        let checksum = file.with_extension("checksum");
-        // Readers never trust a checksum until it matches the complete immutable blob.
-        let mut proof = Self::private_file(&checksum, true).map_err(|_| Self::failure())?;
-        proof.set_len(0).map_err(|_| Self::failure())?;
-        proof.rewind().map_err(|_| Self::failure())?;
-        write!(proof, "{}", hex::encode(hasher.finalize())).map_err(|_| Self::failure())?;
-        // Both files are recoverable. Restart verifies their size and checksum.
-        #[cfg(test)]
-        tests::pause("proof");
-        std::fs::rename(&temporary, &file).map_err(|_| Self::failure())?;
-        // Pages a concurrent read kept meanwhile are superseded too.
-        self.remove_pages(&file).map_err(|_| Self::failure())?;
-        #[cfg(test)]
-        tests::pause("published");
-        crate::sync::lock(&self.verified).insert(
-            file.clone(),
-            CachedFile::of(&output.metadata().map_err(|_| Self::failure())?),
-        );
+        let lock = self.lock.clone().lock_owned().await;
+        let host = self.host_lock().await.map_err(|_| Self::failure())?;
+        let mirror = self.clone();
+        let blob = file.clone();
+        // Off the runtime, as the writes above; the locks go with it, so a
+        // caller that gives up meanwhile does not release them before the
+        // blob is published.
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let (_lock, _host) = (lock, host);
+            let checksum = blob.with_extension("checksum");
+            // Readers never trust a checksum until it matches the complete immutable blob.
+            let mut proof = Self::private_file(&checksum, true)?;
+            proof.set_len(0)?;
+            proof.rewind()?;
+            write!(proof, "{}", hex::encode(hasher.finalize()))?;
+            // Both files are recoverable. Restart verifies their size and checksum.
+            #[cfg(test)]
+            tests::pause("proof");
+            std::fs::rename(&temporary, &blob)?;
+            // Pages a concurrent read kept meanwhile are superseded too.
+            mirror.remove_pages(&blob)?;
+            #[cfg(test)]
+            tests::pause("published");
+            crate::sync::lock(&mirror.verified).insert(blob, CachedFile::of(&output.metadata()?));
+            Ok(())
+        })
+        .await
+        .map_err(|_| Self::failure())?
+        .map_err(|_| Self::failure())?;
         let (opened, metadata) = self
             .open_verified_blob(&file)
             .await
             .map_err(|_| Self::failure())?
             .ok_or_else(Self::failure)?;
         Self::blob_result(location, file, options, opened, metadata)
+    }
+
+    /// Bytes of a download written and hashed at once.
+    const WRITE_BATCH: usize = 256 * 1024;
+
+    /// Writes `chunks` to a download's partial file and hashes them, off the
+    /// runtime: a write to a busy disk can take a second, which would hold up
+    /// every other request of the runtime meanwhile.
+    async fn write_chunks(
+        &self,
+        mut output: std::fs::File,
+        mut hasher: Sha256,
+        chunks: Vec<axum::body::Bytes>,
+    ) -> Result<(std::fs::File, Sha256)> {
+        #[cfg(test)]
+        let hold = self.write_hold.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            #[cfg(test)]
+            hold.wait();
+            for chunk in &chunks {
+                output.write_all(chunk)?;
+                hasher.update(chunk);
+            }
+            Ok((output, hasher))
+        })
+        .await
+        .map_err(|_| Self::failure())?
+        .map_err(|_| Self::failure())
     }
 
     fn remember_oversized(
