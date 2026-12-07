@@ -305,10 +305,11 @@ async fn maintenance_lets_a_write_to_its_namespace_pass_after_one_step_on_storag
     fixture.intact(&["w0", "w1"]).await;
 }
 
-/// A write to another namespace of the process passes after one step, too.
+/// A write to another namespace of the process does not wait for the step at all: each
+/// namespace has its own task, and a turn of one holds none of another's publications (#892).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
-async fn maintenance_lets_a_write_to_another_namespace_pass_after_one_step_on_storage() {
+async fn maintenance_does_not_hold_a_write_to_another_namespace_on_storage() {
     let fixture = Fixture::new().await;
     let first = fixture.pending;
     let watch = Watch::new(first);
@@ -318,34 +319,20 @@ async fn maintenance_lets_a_write_to_another_namespace_pass_after_one_step_on_st
     post(&writer, &row("w0")).await;
     watch.held().await;
     let before = watch.served("shop-b");
-    let data = storage_of(&fixture.config, "shop-b");
-    let staged = data_files(&data);
+    // Published while the step is held.
     let body = row("b1");
-    let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, "shop-b", &body), async {
-        wait_until_async(
-            "the rows are written",
-            LIMIT,
-            Duration::from_millis(20),
-            async || {
-                (data_files(&data) != staged)
-                    .then_some(())
-                    .ok_or("no new data file")
-            },
-        )
-        .await;
-        // Answered after the request before it is handed to the committer.
-        let empty = writer.post(WRITE_KEY, "shop-b", &json!({})).await;
-        assert_eq!(empty.0, 400);
-        watch.go();
-    });
+    let answer = tokio::time::timeout(LIMIT, writer.post(WRITE_KEY, "shop-b", &body)).await;
+    let answer = answer.expect("the write waits for the step");
     assert_eq!(answer.0, 200, "{}", answer.1);
-    let served = watch.served.lock().unwrap().clone();
-    let step = served
-        .iter()
-        .position(|publication| *publication == (NAMESPACE.to_owned(), first + 1))
-        .unwrap();
-    assert_eq!(served[step + 1], ("shop-b".to_owned(), before + 1));
+    watch.go();
     fixture.completed().await;
+    let served = watch.served.lock().unwrap().clone();
+    let at = |publication: (&str, u64)| {
+        let publication = (publication.0.to_owned(), publication.1);
+        served.iter().position(|served| *served == publication)
+    };
+    let (write, step) = (at(("shop-b", before + 1)), at((NAMESPACE, first + 1)));
+    assert!(write.unwrap() < step.unwrap(), "{served:?}");
     drop(writer);
     fixture.intact(&["w0"]).await;
 }
@@ -356,20 +343,6 @@ pub(super) fn storage_of(config: &Path, namespace: &str) -> PathBuf {
     PathBuf::from(uri.strip_prefix("file://").unwrap())
         .join("namespaces")
         .join(namespace)
-}
-
-fn data_files(namespace: &Path) -> usize {
-    std::fs::read_dir(namespace.join("dataset.lance/data"))
-        .unwrap()
-        .filter(|entry| {
-            !entry
-                .as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains('#')
-        })
-        .count()
 }
 
 /// A write that adds an attribute takes the lease in its request, for which it waits 5 seconds:

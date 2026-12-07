@@ -295,7 +295,8 @@ class Keycloak(http.server.ThreadingHTTPServer):
     `[fixture.keycloak]`: `users` users `u00000`… (`user-N@example.test`, enabled
     and verified), `groups` top-level groups `g000`… without children, and user N
     in groups N % groups and 7N % groups. Each membership request is answered
-    `delay_ms` late. A step's `keycloak_events` change it, delay or refuse a
+    `delay_ms` late; the service pulls every `sync_interval` (15 min unless
+    given). A step's `keycloak_events` change it, delay or refuse a
     request while the pull runs; its requests are counted by kind, and its
     membership reads measured: the most users read at once and the most earlier
     users unfinished when a user's reads start (`keycloak.users in flight`,
@@ -325,6 +326,7 @@ class Keycloak(http.server.ThreadingHTTPServer):
             for n in range(len(self.users))
         }
         self.delay = realm.get("delay_ms", 0) / 1000
+        self.sync_interval = realm.get("sync_interval", "15m")
         self.counts = collections.Counter()
         self.events = []
         self.reads = {}
@@ -1050,7 +1052,8 @@ fixture = "{self.root / "input.json"}"
                     f"\n[identity.directory]\nprovider = 'keycloak'\n"
                     f"endpoint = '{self.keycloak.endpoint}'\nrealm = 'diff'\n"
                     "verified_domains = ['example.test']\n"
-                    "credentials = { env = 'FYRR_TEST_KEYCLOAK_TOKEN' }\nsync_interval = '15m'\n"
+                    "credentials = { env = 'FYRR_TEST_KEYCLOAK_TOKEN' }\n"
+                    f"sync_interval = '{self.keycloak.sync_interval}'\n"
                 )
             path = directory / "fyrr.toml"
             path.write_text(config)
@@ -2106,7 +2109,7 @@ SCENARIO = {
             ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
-        "keycloak": dict.fromkeys(["users", "groups", "delay_ms"]),
+        "keycloak": dict.fromkeys(["users", "groups", "delay_ms", "sync_interval"]),
         "fake": {"script": None, "source": None, "env": None},
     },
     "step": [STEP],

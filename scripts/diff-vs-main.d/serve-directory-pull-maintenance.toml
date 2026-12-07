@@ -1,0 +1,102 @@
+# From the review of #865 (Astra, round 3): maintenance of another namespace
+# during the pull, held 18 s, delayed the configured namespace beyond the
+# accepted bound. No namespace runs maintenance while a pull holds the
+# configured one, as on main where nothing ran during it; the configured write
+# goes first after the pull. A first service publishes to `diff-other`, so that
+# the second has its maintenance to do.
+
+# The first service answers the seed write to `diff-other` during its pull on
+# the branch and after it on main (accepted by the owner, 2026-12-05), so the
+# pull's own requests fall outside that step's window on the branch.
+[[expect]]
+match = '^a write to another namespace during the pull \| requests? '
+why = "accepted: a write to another namespace is answered during the pull; the pull's requests come after its answer"
+
+[[expect]]
+match = '^stop writer \| messages\[\d+\]: .*"writer_service event=(maintained|published|started)"$'
+why = "how many turns of maintenance ran by the stop depends on time (see the stop step)"
+
+[fixture]
+sources = false
+config = { worker = "[writer.serve]\nmaintenance = true\n", commit = "[writer.serve]\nmaintenance = false\n" }
+keycloak = { users = 1, groups = 1, delay_ms = 4000 }
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "namespace create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "seed service"
+host = "commit"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "a write to another namespace during the pull"
+sleep = 3
+http = { method = "POST", path = "/v1/namespaces/diff-other/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "other", text = "other", vector = { "$vector" = 1 } }] } }
+snapshot = false
+
+
+[[step]]
+name = "stop seed service after first pull"
+sleep = 14
+stop = "writer"
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+events = [{ phase = "after", method = "PUT", path = "^namespaces/diff-other/head[.]json$", do = "run", steps = [{ name = "inspect configured namespace while foreign maintenance holds the lease", sleep = 18, snapshot_parts = ["history","identity"] }] }]
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "a write to the configured namespace during the pull"
+sleep = 1
+http = { async = "held", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "held", text = "held", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+
+[[step]]
+name = "configured write answer"
+collect = "held"
+
+[[step]]
+name = "allow foreign maintenance to run"
+sleep = 21
+snapshot = false
+
+# How far maintenance got by the stop depends on time: on the branch the
+# other namespace's writes were published during the pull (accepted), so after
+# it maintenance gets its turns sooner than on main, where those writes still
+# fill the rounds. The stop compares the served identity only.
+[[step]]
+name = "stop writer"
+stop = "writer"
+snapshot_parts = ["identity"]

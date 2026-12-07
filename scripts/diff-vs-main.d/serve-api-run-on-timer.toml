@@ -1,0 +1,76 @@
+# #892: `writer serve` runs one task per namespace. A tick of the configured
+# namespace's commit timer is a round of every namespace's run, as when one
+# loop served them all: the run of an API namespace that the sweep found gets
+# its turns as on main.
+#
+# A first service, without maintenance, publishes to `diff-other`, which was
+# never maintained. The second service's sweep finds it due at once; its
+# commit timer fires every second, inside the 550 ms gap after which an idle
+# run's turn also comes.
+
+[fixture]
+sources = false
+config = { worker = "[writer.serve]\nmaintenance = true\n", commit = "[writer.serve]\nmaintenance = false\n" }
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "1s"
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "namespace create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "seed service"
+host = "commit"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "a write to another namespace"
+http = { method = "POST", path = "/v1/namespaces/diff-other/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "other", text = "other", vector = { "$vector" = 1 } }] } }
+snapshot = false
+
+[[step]]
+name = "stop seed service"
+stop = "writer"
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "let the run of the other namespace end"
+sleep = 20
+snapshot = false
+
+# Every storage request of the second service's life, the turns of
+# `diff-other` included, and its log.
+[[step]]
+name = "stop writer"
+stop = "writer"
+snapshot_parts = ["history"]

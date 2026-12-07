@@ -1,0 +1,36 @@
+# From the review of #865 (Astra, `twelve-pulls`): with a directory pull every
+# 250 ms, every pull started inside the 550 ms gap after which maintenance
+# comes, and the configured namespace's maintenance never ran. #892 keeps the
+# configured namespace's maintenance in its own task, between its rounds and
+# pulls as on main: by the stop it has ended, as on main.
+
+[fixture]
+documents = 8
+keycloak = { users = 1, groups = 1, delay_ms = 100, sync_interval = "250ms" }
+append = """
+[writer.commit]
+coalescing_timer = "1s"
+[writer.serve]
+maintenance = true
+"""
+
+[[expect]]
+match = '^stop the service \| (messages\[\d+\]: ("writer_service event=(maintained|idle|published|started)"|-) -> ("writer_service event=(maintained|idle|published|started)"|-)$|requests? )'
+why = "how many timer rounds and pulls ran by the stop depends on time; the history and identity that they leave do not"
+
+[[step]]
+name = "start the service"
+background = "service"
+run = ["writer", "serve", "--jobs", "1"]
+snapshot = false
+
+# Far more than twelve pulls.
+[[step]]
+name = "pulls every 250 ms"
+sleep = 25
+snapshot = false
+
+[[step]]
+name = "stop the service"
+stop = "service"
+snapshot_parts = ["history", "identity"]

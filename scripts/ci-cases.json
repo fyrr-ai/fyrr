@@ -433,6 +433,7 @@
       "full:fyrr:test:integration/dense_path::http_json::": {"tier": "full", "seconds": 30},
       "full:fyrr:test:integration/dense_path::http_mcp::": {"tier": "full", "seconds": 121.306},
       "full:fyrr:test:integration/dense_path::identity::": {"tier": "full", "seconds": 34.884},
+      "full:fyrr:test:integration/dense_path::serve_tasks::": {"tier": "full", "seconds": 30},
       "full:fyrr:test:integration/dense_path::write_api::": {"tier": "full", "seconds": 46.214},
       "full:fyrr:test:integration/dense_path::write_api_aggregate::": {"tier": "full", "seconds": 46.214},
       "full:fyrr:test:integration/dense_path::write_api_query::": {"tier": "full", "seconds": 46.214}

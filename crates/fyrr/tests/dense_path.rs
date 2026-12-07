@@ -54,6 +54,8 @@ mod publication_lifecycle;
 mod rerank;
 #[path = "dense_path/retrieval.rs"]
 mod retrieval;
+#[path = "dense_path/serve_tasks.rs"]
+mod serve_tasks;
 #[path = "dense_path/slack.rs"]
 mod slack;
 #[path = "dense_path/storage_budget.rs"]
