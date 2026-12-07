@@ -1,7 +1,7 @@
 //! Complete-union logistic-z scoring, document grouping and value caps.
 use crate::error::*;
 use fyrr_core::config::RetrievalConfig;
-use fyrr_core::mcp::Fusion;
+use fyrr_core::mcp::{Fusion, OutputMode, SearchInput};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Dense candidates of a query: what a request `limit` may ask for.
@@ -322,3 +322,96 @@ pub(crate) fn reciprocal_rank_fusion(
 #[cfg(test)]
 #[path = "retrieval/tests.rs"]
 mod tests;
+
+/// A surviving hit carries the winning query's text policy through hydration.
+pub(crate) struct SelectedHit<'a> {
+    pub candidate: Candidate,
+    pub query: &'a str,
+    pub query_index: Option<u32>,
+    pub output: OutputMode,
+    pub excerpt_chars: u32,
+}
+
+pub(crate) fn select_hits<'q>(
+    ranked: Vec<Vec<Candidate>>,
+    queries: &[&'q str],
+    args: &SearchInput,
+    output: OutputMode,
+    k: usize,
+    max_documents: usize,
+) -> Vec<SelectedHit<'q>> {
+    // `k` is the hits a query gives text to when `text_hits` says nothing.
+    let hit = |query_index: usize, rank: usize, k: usize, candidate: Candidate| SelectedHit {
+        candidate,
+        query: queries[query_index],
+        query_index: (args.queries.is_some() || args.members.sub_queries.is_some()).then(|| {
+            let Ok(index) = u32::try_from(query_index) else {
+                unreachable!("validated query batch index");
+            };
+            index
+        }),
+        output: if rank < args.text_hits.map_or(k, |count| count as usize) {
+            output
+        } else {
+            OutputMode::Metadata
+        },
+        excerpt_chars: args
+            .excerpt_chars
+            .unwrap_or(fyrr_core::limits::mcp::EXCERPT_CODEPOINTS),
+    };
+    if let Some(fusion) = &args.members.fusion {
+        return reciprocal_rank_fusion(ranked, fusion)
+            .into_iter()
+            .take(k.min(max_documents))
+            .enumerate()
+            .map(|(rank, (query_index, candidate))| hit(query_index, rank, k, candidate))
+            .collect();
+    }
+    let selected: Vec<Vec<_>> = ranked
+        .into_iter()
+        .enumerate()
+        .map(|(query_index, mut rows)| {
+            // A sub-query is cut at its own limit.
+            let k = args
+                .members
+                .sub_queries
+                .as_ref()
+                .map_or(k, |subs| subs[query_index].limit as usize);
+            rows.truncate(k);
+            rows.into_iter()
+                .enumerate()
+                .map(|(rank, candidate)| hit(query_index, rank, k, candidate))
+                .collect()
+        })
+        .collect();
+    if args.members.sub_queries.is_some() || args.members.group_documents == Some(false) {
+        // Each sub-query keeps its own hits, in request order; so does the one
+        // query that asks for every record, which `interleave` would take
+        // once for each document.
+        return selected.into_iter().flatten().take(max_documents).collect();
+    }
+    interleave(selected, max_documents)
+}
+
+fn interleave(queries: Vec<Vec<SelectedHit<'_>>>, cap: usize) -> Vec<SelectedHit<'_>> {
+    let mut queries: Vec<_> = queries.into_iter().map(Vec::into_iter).collect();
+    let mut seen = BTreeSet::new();
+    let mut selected = Vec::new();
+    loop {
+        let mut more = false;
+        for query in &mut queries {
+            if let Some(hit) = query.next() {
+                more = true;
+                if seen.insert((hit.candidate.source.clone(), hit.candidate.root.clone())) {
+                    selected.push(hit);
+                    if selected.len() == cap {
+                        return selected;
+                    }
+                }
+            }
+        }
+        if !more {
+            return selected;
+        }
+    }
+}
