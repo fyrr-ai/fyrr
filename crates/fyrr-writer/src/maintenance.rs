@@ -1477,6 +1477,9 @@ mod generation_key_tests {
     }
 }
 
+/// The most files one cleanup plan lists.
+const MAX_CANDIDATES: usize = 100_000;
+
 async fn cleanup_versions(
     config: &Config,
     lease: &LeaseGuard,
@@ -1521,7 +1524,7 @@ async fn cleanup_versions(
     let protected: BTreeSet<_> = named.into_iter().flatten().collect();
     let plan = dataset
         .cleanup(policy)
-        .with_max_candidate_files(100_000)
+        .with_max_candidate_files(MAX_CANDIDATES)
         .explain()
         .await
         .map_err(|_| WriterError::VersionCleanupFailed)?;
@@ -1530,8 +1533,8 @@ async fn cleanup_versions(
     }
     let dataset_root = root.join("dataset.lance");
     let start = std::time::Instant::now();
-    // The plan lists at most 100,000 files; a full list may be a cut one.
-    let listed_all = plan.candidate_files.len() < 100_000;
+    // The plan lists at most `MAX_CANDIDATES` files and says when it cut more.
+    let listed_all = !plan.candidate_files_truncated;
     let mut removed = 0;
     let mut protected_count = 0;
     let mut unverified_protected = 0;
