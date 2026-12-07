@@ -749,4 +749,66 @@ mod tests {
         // Without a reranker of its own, a process cannot reach the namespace's.
         assert!(parse("", "").with_settings(&settings).is_none());
     }
+
+    /// A deletion fence that is too long, does not parse or is not this
+    /// namespace's is refused, not taken for a namespace without one.
+    #[tokio::test]
+    async fn a_deletion_fence_that_is_not_one_is_refused() {
+        let config = parse("", "");
+        let store = object_store::memory::InMemory::new();
+        let root = Path::from("namespaces/round-trip");
+        let at = root.clone().join(DELETE_FENCE);
+        assert!(
+            deletion_fence(&config, &store, &root)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let fence = |namespace: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "namespace": namespace, "incarnation": "",
+                "holder": format!("holder-{}", "0".repeat(32)), "epoch": 1,
+            }))
+            .unwrap()
+        };
+        let mut oversized = fence("round-trip");
+        oversized.resize(4097, b' ');
+        for refused in [b"not json".to_vec(), oversized, fence("other")] {
+            store.put(&at, refused.into()).await.unwrap();
+            assert_eq!(
+                deletion_fence(&config, &store, &root).await.err(),
+                Some(WriterError::LeaseInvalid)
+            );
+        }
+        store.put(&at, fence("round-trip").into()).await.unwrap();
+        assert!(
+            deletion_fence(&config, &store, &root)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A policy is not published past its last generation.
+    #[tokio::test]
+    async fn a_policy_at_its_last_generation_is_not_published_again() {
+        let (config, storage) = crate::lease::tests::created("policy-limit").await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let (store, root) = namespace_store(&config).unwrap();
+        let mut head = lease.head().await.unwrap();
+        let policy = rewritable_policy(&config, store.as_ref(), &root, &head)
+            .await
+            .unwrap();
+        head.policy.generation = u64::MAX;
+        assert_eq!(
+            publish_policy(&config, &lease, head.clone(), policy.clone())
+                .await
+                .unwrap_err(),
+            WriterError::PolicyGenerationOverflow
+        );
+        head.policy.generation = u64::MAX - 1;
+        publish_policy(&config, &lease, head, policy).await.unwrap();
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(storage).unwrap();
+    }
 }
