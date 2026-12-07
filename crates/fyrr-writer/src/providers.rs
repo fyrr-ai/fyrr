@@ -75,7 +75,7 @@ struct RawEntry {
 
 /// What the worker found, validated.
 #[derive(Debug)]
-pub struct Discovery {
+pub(crate) struct Discovery {
     /// The installed SDK version as the distribution reports it.
     pub sdk_version: String,
     pub providers: Vec<Provider>,
@@ -83,7 +83,7 @@ pub struct Discovery {
 
 /// One installed provider entry point.
 #[derive(Debug)]
-pub struct Provider {
+pub(crate) struct Provider {
     /// The entry point name; shown only if it is a valid provider name.
     pub name: String,
     pub distribution: Option<String>,
@@ -95,13 +95,13 @@ pub struct Provider {
 
 /// The compiled config schemas of an accepted provider.
 #[derive(Debug)]
-pub struct Schemas {
+pub(crate) struct Schemas {
     settings: Validator,
     scope: Validator,
 }
 
 impl Provider {
-    pub fn display_name(&self) -> &str {
+    pub(crate) fn display_name(&self) -> &str {
         if PROVIDER.is_match(&self.name) {
             &self.name
         } else {
@@ -109,7 +109,7 @@ impl Provider {
         }
     }
 
-    pub fn is_compatible(&self) -> bool {
+    pub(crate) fn is_compatible(&self) -> bool {
         self.status.is_ok()
     }
 }
@@ -123,7 +123,7 @@ fn displayable(value: Option<&str>) -> &str {
 }
 
 /// Validates the worker's discovery output (`fyrr_connectors.runtime.discover`).
-pub fn parse_discovery(json: &[u8]) -> Result<Discovery, String> {
+pub(crate) fn parse_discovery(json: &[u8]) -> Result<Discovery, String> {
     let raw: RawDiscovery = serde_json::from_slice(json)
         .map_err(|_| "the Python worker's provider list is unreadable".to_owned())?;
     let installed = match SdkVersion::parse_installed(&raw.sdk_version) {
@@ -207,11 +207,11 @@ fn compile(part: &str, schema: &Map<String, Value>) -> Result<Validator, String>
 }
 
 impl Discovery {
-    pub fn find(&self, name: &str) -> Option<&Provider> {
+    pub(crate) fn find(&self, name: &str) -> Option<&Provider> {
         self.providers.iter().find(|provider| provider.name == name)
     }
 
-    pub fn refused(&self) -> usize {
+    pub(crate) fn refused(&self) -> usize {
         self.providers
             .iter()
             .filter(|provider| !provider.is_compatible())
@@ -219,7 +219,7 @@ impl Discovery {
     }
 
     /// The `fyrr writer providers` table.
-    pub fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let mut rows = vec![[
             "PROVIDER".to_owned(),
             "DISTRIBUTION".to_owned(),
@@ -286,7 +286,7 @@ fn join<'a>(values: impl Iterator<Item = &'a str>) -> String {
     values.collect::<Vec<_>>().join(",")
 }
 
-pub const fn permissions_str(mode: PermissionsMode) -> &'static str {
+pub(crate) const fn permissions_str(mode: PermissionsMode) -> &'static str {
     match mode {
         PermissionsMode::Sync => "sync",
         PermissionsMode::Fixed => "fixed",
@@ -296,7 +296,7 @@ pub const fn permissions_str(mode: PermissionsMode) -> &'static str {
 /// Checks every source against its provider: installed and compatible, the
 /// connection type supported, `settings` and `scope` valid under the
 /// provider's schemas, and secret fields only environment references.
-pub fn check_sources(config: &Config, discovery: &Discovery) -> Vec<Issue> {
+pub(crate) fn check_sources(config: &Config, discovery: &Discovery) -> Vec<Issue> {
     let mut issues = Vec::new();
     for (index, source) in config.sources.iter().enumerate() {
         issues.extend(check_source(index, source, discovery));
@@ -305,7 +305,11 @@ pub fn check_sources(config: &Config, discovery: &Discovery) -> Vec<Issue> {
 }
 
 /// The issues of one source (`index` locates it in the file).
-pub fn check_source(index: usize, source: &SourceConfig, discovery: &Discovery) -> Vec<Issue> {
+pub(crate) fn check_source(
+    index: usize,
+    source: &SourceConfig,
+    discovery: &Discovery,
+) -> Vec<Issue> {
     let at = |field: &str| format!("sources[{index}].{field}");
     let Some(provider) = discovery.find(&source.provider) else {
         return vec![Issue::error(
@@ -391,7 +395,7 @@ pub fn check_source(index: usize, source: &SourceConfig, discovery: &Discovery) 
 }
 
 /// See [`crate::config_show_redactions`].
-pub fn show_redactions(
+pub(crate) fn show_redactions(
     config: &Config,
     discovery: Option<&Discovery>,
 ) -> Vec<(String, &'static str)> {
@@ -574,7 +578,7 @@ fn is_env_reference(value: &Value) -> bool {
 /// in: a source's `type` must name one of them, and its `settings`
 /// and `scope` follow that provider's schemas. Each provider schema is
 /// embedded as its own resource (`$id`), so its internal references resolve.
-pub fn extend_config_schema(schema: &mut Value, discovery: &Discovery) {
+pub(crate) fn extend_config_schema(schema: &mut Value, discovery: &Discovery) {
     let mut names = Vec::new();
     let mut rules = Vec::new();
     let mut definitions = Map::new();
@@ -630,7 +634,7 @@ pub fn extend_config_schema(schema: &mut Value, discovery: &Discovery) {
 /// The sync kinds a source runs by default: what the provider implements,
 /// without permission and member reads on a fixed connection, whose readers
 /// come from the configuration.
-pub fn default_kinds(info: &ProviderInfo, source: &SourceConfig) -> Vec<SyncKind> {
+pub(crate) fn default_kinds(info: &ProviderInfo, source: &SourceConfig) -> Vec<SyncKind> {
     info.sync_kinds
         .iter()
         .copied()

@@ -24,11 +24,11 @@ use index::{build_indexes, fragment_rows, index_segments, merge_once, merge_tier
 #[cfg(test)]
 use purge::purged;
 use purge::{PURGE_ROOTS, purge_denied};
-pub use restore::{restore, restore_missing_head};
+pub(crate) use restore::{restore, restore_missing_head};
 use text::text_step;
 pub(crate) use vector::encode_uncovered;
 use vector::vector_step;
-pub use verify::verify;
+pub(crate) use verify::verify;
 
 #[cfg(test)]
 use crate::apply;
@@ -460,7 +460,7 @@ pub(crate) enum Outcome {
 
 /// `fyrr writer maintain`: the turns of one run, with a gap between them for a process that
 /// waits for the lease.
-pub async fn maintain(config: &Config) -> Result<serde_json::Value> {
+pub(crate) async fn maintain(config: &Config) -> Result<serde_json::Value> {
     let mut run = Run::default();
     loop {
         match turn(config, &mut run, false, &mut || false).await {

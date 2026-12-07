@@ -31,29 +31,29 @@ mod io_probe;
 pub use error::{Result, WriterError};
 
 pub mod apply;
-pub mod batch;
+mod batch;
 pub mod chunk;
 pub mod cli;
 pub mod commit;
 pub mod directory;
 mod embedding;
-pub mod envelopes;
-pub mod keys;
+mod envelopes;
+mod keys;
 pub mod lease;
-pub mod maintenance;
-pub mod membership;
+mod maintenance;
+mod membership;
 pub mod prepare;
-pub mod providers;
-pub mod python;
+mod providers;
+mod python;
 mod scratch;
-pub mod serve;
-pub mod source;
+mod serve;
+mod source;
 mod sweep;
-pub mod sync;
+mod sync;
 pub mod sync_lease;
 mod telemetry;
 mod threads;
-pub mod worker;
+mod worker;
 
 use fyrr_core::config::{Config, Issue};
 
@@ -103,7 +103,7 @@ pub fn effective_config_schema() -> Result<serde_json::Value, String> {
 
 pub mod secrets;
 
-pub mod directory_pull;
+mod directory_pull;
 
 mod admin;
 mod scim;

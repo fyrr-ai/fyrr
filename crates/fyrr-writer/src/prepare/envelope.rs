@@ -12,7 +12,7 @@ use fyrr_reader::storage::namespace_store;
 /// A members part or a listing part, as one envelope that moves the cursor,
 /// unless it ends a read. The cursor write after a listing part confirms it;
 /// no part of a members read is confirmed before the write that completes it.
-pub async fn non_content(
+pub(crate) async fn non_content(
     config: &Config,
     source: &str,
     batch: &ConnectorBatch,

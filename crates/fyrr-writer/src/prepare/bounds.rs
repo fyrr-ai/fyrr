@@ -7,7 +7,7 @@ use fyrr_core::connector::{ChangeOp, DocumentChange};
 use fyrr_core::envelope::*;
 
 /// One document-level decision shared by quota admission and fragment preparation.
-pub fn quarantine_reason(
+pub(crate) fn quarantine_reason(
     config: &Config,
     source: &fyrr_core::config::SourceConfig,
     change: &DocumentChange,

@@ -41,7 +41,7 @@ pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<Id
 
 /// The settings `config` asks for: what a new namespace is created with, and
 /// what an existing one must already have for a request to repeat its creation.
-pub fn namespace_settings(config: &Config) -> NamespaceSettings {
+pub(crate) fn namespace_settings(config: &Config) -> NamespaceSettings {
     NamespaceSettings {
         embedding: identity(&config.embedding),
         rerank: config
@@ -83,7 +83,7 @@ async fn repeat_create(
     }
 }
 
-pub async fn create(config: &Config) -> Result<()> {
+pub(crate) async fn create(config: &Config) -> Result<()> {
     create_with(config, namespace_settings(config)).await
 }
 
@@ -285,7 +285,7 @@ pub(crate) async fn publish_policy(
 
 /// Freezes the namespace or thaws it, under the namespace lease, as a new
 /// policy generation. Whether it changed anything: a repeated call is a no-op.
-pub async fn set_read_only(config: &Config, read_only: bool) -> Result<bool> {
+pub(crate) async fn set_read_only(config: &Config, read_only: bool) -> Result<bool> {
     fyrr_reader::storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;

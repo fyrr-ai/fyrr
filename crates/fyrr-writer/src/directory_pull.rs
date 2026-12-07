@@ -385,7 +385,7 @@ async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
     snapshot.state = None;
     Ok(snapshot)
 }
-pub async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value> {
+pub(crate) async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value> {
     Ok(pull_until(config, timeout, None).await?.unwrap_or_default())
 }
 /// A pull whose read `stop` ends: then none, and nothing is published. A stop

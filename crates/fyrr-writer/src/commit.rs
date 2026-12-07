@@ -39,7 +39,7 @@ pub(crate) use chain::{
     Chain, Facts, Link, State, chains, chains_of, classify, confirmed, delivered_since_read,
     every_chain, named_by, publishes, stored_link,
 };
-pub use copy::copy;
+pub(crate) use copy::copy;
 pub(crate) use direct::{GAP, Queue, TURN, Write, direct};
 #[cfg(test)]
 use fyrr_core::connector::LastEnvelope;
@@ -61,11 +61,12 @@ pub(crate) use log::{
 #[cfg(test)]
 use log::{Kept, READ_BYTES_MAX, read_run};
 pub use log::{envelope_objects, pending};
-pub use namespace::namespace_settings;
+pub(crate) use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;
 pub(crate) use namespace::{configured_identity, takes_row_key};
-pub use namespace::{create, delete, set_read_only, set_read_only_held};
+pub(crate) use namespace::{create, set_read_only};
 pub(crate) use namespace::{create_with, in_use, remove};
+pub use namespace::{delete, set_read_only_held};
 pub(crate) use namespace::{ensure_writable, publish_policy, rewritable_policy};
 pub(crate) use publication::{previous_manifest, publish, rewritable_manifest};
 pub(crate) use select::commit_group;
@@ -133,7 +134,7 @@ pub async fn receipt(config: &Config, envelope_id: &str) -> Result<CommitReceipt
 
 /// What one committer tick did.
 #[derive(Debug)]
-pub struct Tick {
+pub(crate) struct Tick {
     /// It took the lease and published, rather than finding nothing to commit.
     pub published: bool,
     /// What maintenance the served version shows due.
@@ -154,7 +155,7 @@ type PinMap = std::collections::HashMap<(String, String), (PinKey, std::sync::Ar
 /// takes the handle of the one before; an entry is dropped when a tick of its
 /// namespace fails.
 #[derive(Debug, Default)]
-pub struct Pins(tokio::sync::Mutex<PinMap>);
+pub(crate) struct Pins(tokio::sync::Mutex<PinMap>);
 
 impl Pins {
     fn namespace(config: &Config) -> (String, String) {
@@ -200,7 +201,7 @@ impl Pins {
 /// The lease costs two writes of the head, so a namespace with nothing to
 /// commit is looked at by reads alone: the answer says whether the lease was
 /// taken.
-pub async fn commit_until_stopped(
+pub(crate) async fn commit_until_stopped(
     config: &Config,
     stage_timings: bool,
     stop: Option<&std::sync::atomic::AtomicBool>,

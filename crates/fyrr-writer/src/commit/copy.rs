@@ -59,7 +59,7 @@ fn resolved(root: &std::path::Path) -> std::path::PathBuf {
 /// files. The source is only read. The copy's head is written last, so a copy
 /// that stops earlier leaves no namespace, and the next run clears what it left
 /// and starts over.
-pub async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
+pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value> {
     if overlaps(&from.storage, &to.storage) {
         return Err(WriterError::CopySameStorage);
     }

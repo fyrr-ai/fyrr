@@ -115,7 +115,7 @@ impl crate::commit::Link for StatusLink {
 /// Counts are relative to the content_sequence pinned here, not an atomic
 /// backlog snapshot. Listing may see later arrivals; counts are exact when the
 /// namespace is quiescent, and concurrent commits can overcount pending work.
-pub async fn status(config: &Config) -> Result<serde_json::Value> {
+pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
     let head = optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;

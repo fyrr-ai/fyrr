@@ -105,7 +105,7 @@ mod wire;
 use prepared::prepared_kind;
 
 /// One process loads only its own provider and runs independent leased kinds.
-pub fn prepared_sync(
+pub(crate) fn prepared_sync(
     loaded: &fyrr_core::config::LoadedConfig,
     source_id: &str,
     requested: &[fyrr_core::connector::SyncKind],

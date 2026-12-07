@@ -19,7 +19,7 @@ fn checksum(key: &str, dimensions: u32, bytes: &[u8]) -> String {
     digest(&[key.as_bytes(), &dimensions.to_le_bytes(), bytes].concat())
 }
 
-pub struct WriterEmbedding {
+pub(crate) struct WriterEmbedding {
     config: EmbeddingConfig,
     element: DenseElement,
     client: Option<EmbeddingClient>,
@@ -48,7 +48,7 @@ impl std::fmt::Debug for WriterEmbedding {
 }
 
 impl WriterEmbedding {
-    pub async fn open(config: &Config, source: &str) -> Result<Self> {
+    pub(crate) async fn open(config: &Config, source: &str) -> Result<Self> {
         let mut opened = Self::unopened(config, source)?;
         let root = opened.shared.take().map(|(root, _)| root);
         opened.local = root.map(LocalCache::open).transpose()?;
@@ -59,7 +59,7 @@ impl WriterEmbedding {
     /// process use too: the cache is opened, and `lock` taken until
     /// [`Self::release`], only once there is a text to embed. A request whose
     /// rows bring their vectors never waits for one that embeds.
-    pub fn open_shared(
+    pub(crate) fn open_shared(
         config: &Config,
         source: &str,
         lock: Arc<tokio::sync::Mutex<()>>,
@@ -71,7 +71,7 @@ impl WriterEmbedding {
 
     /// Gives up the turn on a shared cache. The cache is opened again at the
     /// next text to embed.
-    pub fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         if self.shared.is_some() {
             self.local = None;
             self.turn = None;
@@ -151,7 +151,7 @@ impl WriterEmbedding {
         })
     }
 
-    pub async fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    pub(crate) async fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -219,7 +219,7 @@ impl WriterEmbedding {
 
     /// Verify the provider even when all documents are unchanged or cached.
     /// Without one, every document brings its vector and there is nothing to verify.
-    pub async fn start(&mut self) -> Result<()> {
+    pub(crate) async fn start(&mut self) -> Result<()> {
         if self.config.endpoint.is_empty() {
             return Ok(());
         }

@@ -17,7 +17,7 @@ use object_store::{ObjectStoreExt, PutMode};
 /// silently everywhere. Written by compare-and-swap, and not at all when it is
 /// current, so a repeated run is harmless; a competing publisher fails the run
 /// as `committer_busy`.
-pub async fn publish(config: &Config) -> Result<serde_json::Value> {
+pub(crate) async fn publish(config: &Config) -> Result<serde_json::Value> {
     let usable = usable_api_keys(config)?;
     if usable.len() != config.identity.api_keys.len() {
         return Err(WriterError::ConfigurationInvalid);

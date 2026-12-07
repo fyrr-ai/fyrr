@@ -344,7 +344,7 @@ impl LeaseGuard {
         }))
     }
 
-    pub fn holder(&self) -> &Lease {
+    pub(crate) fn holder(&self) -> &Lease {
         &self.lease
     }
 

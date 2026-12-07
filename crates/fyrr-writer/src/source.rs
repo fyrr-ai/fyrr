@@ -21,7 +21,7 @@ pub(crate) const KINDS: [SyncKind; 4] = [
 ];
 
 /// Whether the published policy retires `source`.
-pub async fn retired(config: &Config, source: &str) -> Result<bool> {
+pub(crate) async fn retired(config: &Config, source: &str) -> Result<bool> {
     let Some(head) = optional_head(config).await? else {
         return Ok(false);
     };
@@ -181,7 +181,7 @@ async fn known(config: &Config, head: &ServingHead, source: &str) -> Result<Hold
     }
 }
 
-pub async fn retire(config: &Config, source: &str) -> Result<serde_json::Value> {
+pub(crate) async fn retire(config: &Config, source: &str) -> Result<serde_json::Value> {
     LeaseGuard::with(config, |lease| async move {
         is_known(config, &lease.head().await?, source).await?;
         let changed = mark(config, &lease, source, false).await?;
@@ -195,7 +195,11 @@ pub async fn retire(config: &Config, source: &str) -> Result<serde_json::Value> 
 /// they name and the cursors, then record
 /// the purge. Every step is a no-op once done, so a purge that was cut short
 /// is simply run again.
-pub async fn purge(config: &Config, source: &str, confirm: bool) -> Result<serde_json::Value> {
+pub(crate) async fn purge(
+    config: &Config,
+    source: &str,
+    confirm: bool,
+) -> Result<serde_json::Value> {
     LeaseGuard::with(config, |lease| async move {
         let head = lease.head().await?;
         let held = known(config, &head, source).await?;

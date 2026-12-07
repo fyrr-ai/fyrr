@@ -74,7 +74,7 @@ pub(crate) async fn read_stored<T: fyrr_core::Contract>(
 /// of what it stored: the directory input of that digest is taken from it, not
 /// read back.
 #[allow(clippy::too_many_arguments)]
-pub async fn build(
+pub(crate) async fn build(
     config: &Config,
     inputs: &[IdentityInput],
     policy: &PolicyArtifact,

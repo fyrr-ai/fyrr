@@ -21,10 +21,10 @@ use rustix::process::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const POLL: Duration = Duration::from_millis(20);
-pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
-pub const DEFAULT_MEMORY: u64 = 2 << 30;
-pub const RESULT_MAX_BYTES: usize = 1 << 20;
+pub(crate) const POLL: Duration = Duration::from_millis(20);
+pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const DEFAULT_MEMORY: u64 = 2 << 30;
+pub(crate) const RESULT_MAX_BYTES: usize = 1 << 20;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 // Only supervisor-created workers belong here. Hold the lock across spawn
 // and registration so orphan cleanup cannot mistake a new worker for an orphan.
@@ -33,7 +33,7 @@ static LIVE_WORKERS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 /// Closed worker diagnostics: no provider-controlled free text crosses here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Diagnostic {
+pub(crate) enum Diagnostic {
     ProviderFailure,
     BatchRejected,
     InvalidSource,
@@ -60,7 +60,7 @@ impl std::fmt::Display for Diagnostic {
 }
 
 #[derive(Debug, Clone)]
-pub enum Job {
+pub(crate) enum Job {
     Discover,
     Metadata {
         provider: String,
@@ -76,7 +76,7 @@ pub enum Job {
     },
 }
 
-pub fn command(job: &Job) -> io::Result<Command> {
+pub(crate) fn command(job: &Job) -> io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
     match job {
         Job::Discover => {
@@ -129,7 +129,7 @@ pub fn command(job: &Job) -> io::Result<Command> {
 /// restricting the allocator's virtual address-space reservations. The limit
 /// is inherited by the Python provider host the worker starts, so it bounds
 /// provider memory in that process and again in this one.
-pub fn initialize() -> io::Result<()> {
+pub(crate) fn initialize() -> io::Result<()> {
     let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
     rustix::stdio::dup2_stdout(&null)?;
     rustix::stdio::dup2_stderr(&null)?;
@@ -217,7 +217,7 @@ fn unblock_terminate() {
 
 /// A separate local result socket, never stdout/stderr. Linux abstract sockets
 /// leave no filesystem artifact and avoid path-length and cleanup races.
-pub fn send(bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn send(bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > RESULT_MAX_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -228,19 +228,19 @@ pub fn send(bytes: &[u8]) -> io::Result<()> {
 }
 
 #[derive(Debug)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     Exited { status: ExitStatus, result: Vec<u8> },
     TimedOut(Duration),
 }
 
 impl Outcome {
-    pub fn result_line(&self) -> Option<&[u8]> {
+    pub(crate) fn result_line(&self) -> Option<&[u8]> {
         match self {
             Self::Exited { result, .. } => Some(result),
             Self::TimedOut(_) => None,
         }
     }
-    pub fn failure(&self) -> Option<Diagnostic> {
+    pub(crate) fn failure(&self) -> Option<Diagnostic> {
         match self {
             Self::Exited { status, .. } if status.success() => None,
             Self::Exited { .. } => Some(Diagnostic::WorkerFailure),
@@ -250,7 +250,7 @@ impl Outcome {
 }
 
 #[derive(Debug)]
-pub struct Running {
+pub(crate) struct Running {
     child: Child,
     listener: UnixListener,
     stream: Option<UnixStream>,
@@ -265,7 +265,7 @@ pub struct Running {
 }
 
 impl Running {
-    pub fn spawn_with_memory(job: &Job, timeout: Duration, memory: u64) -> io::Result<Self> {
+    pub(crate) fn spawn_with_memory(job: &Job, timeout: Duration, memory: u64) -> io::Result<Self> {
         set_child_subreaper(Some(Pid::INIT))?;
         let mut live = LIVE_WORKERS
             .lock()
@@ -341,7 +341,7 @@ impl Running {
         Ok(())
     }
 
-    pub fn poll(&mut self) -> io::Result<Option<Outcome>> {
+    pub(crate) fn poll(&mut self) -> io::Result<Option<Outcome>> {
         self.drain()?;
         if self.invalid {
             return Err(io::ErrorKind::InvalidData.into());
@@ -428,7 +428,7 @@ impl Running {
         }
     }
 
-    pub fn wait(mut self) -> io::Result<Outcome> {
+    pub(crate) fn wait(mut self) -> io::Result<Outcome> {
         loop {
             if let Some(outcome) = self.poll()? {
                 return Ok(outcome);
