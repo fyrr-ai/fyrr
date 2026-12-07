@@ -535,51 +535,117 @@ fn retry_after(mut response: Response) -> Response {
 /// are not filtered by row permissions.
 const LIST_ROLES: &[ApiKeyRole] = &[ApiKeyRole::Admin, ApiKeyRole::List];
 
-/// The tool a JSON route runs, the roles an API key needs one of for it and the
-/// namespace the path names: `POST /v1/namespaces/{namespace}/query`,
-/// `.../fetch`, `.../aggregate` and `.../prewarm` need `read`, `.../recall` needs `admin` and `read`, `GET` and
-/// `HEAD /v1/namespaces/{namespace}` and `/v1/namespaces` need `admin` or `list`. `/mcp` needs `read` as well. A key
+/// A JSON route: what it runs, the roles an API key needs one of for it and how
+/// its body is read. `POST /v1/namespaces/{namespace}/query`, `.../fetch`,
+/// `.../aggregate` and `.../prewarm` need `read`, `.../recall` needs `admin`
+/// and `read`, `GET` and `HEAD /v1/namespaces/{namespace}` and
+/// `/v1/namespaces` need `admin` or `list`. `/mcp` needs `read` as well. A key
 /// without a role of a route gets 403 `forbidden`; `/readyz` and
 /// `/admin/refresh` take no API key.
-fn json_tool(request: &Request) -> Option<(&'static str, &'static [ApiKeyRole], Option<String>)> {
-    let path = request.uri().path();
-    // axum answers HEAD from the GET route: it needs the same admission.
-    let read = matches!(*request.method(), Method::GET | Method::HEAD);
-    if path == "/v1/namespaces" {
-        return read.then_some(("list", LIST_ROLES, None));
-    }
-    let path = path.strip_prefix("/v1/namespaces/")?;
-    if read {
-        return (!path.contains('/')).then(|| ("report", LIST_ROLES, Some(path.to_owned())));
-    }
-    if request.method() != Method::POST {
-        return None;
-    }
-    match path.split_once('/')? {
-        (namespace, "query") => Some((
-            "search",
-            &[ApiKeyRole::Read][..],
-            Some(namespace.to_owned()),
-        )),
-        (namespace, "fetch") => {
-            Some(("fetch", &[ApiKeyRole::Read][..], Some(namespace.to_owned())))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonRoute {
+    /// `GET /v1/namespaces`.
+    List,
+    /// `GET /v1/namespaces/{namespace}`.
+    Report,
+    /// `POST .../query`: the `search` tool with the query members.
+    Search,
+    Fetch,
+    Aggregate,
+    Prewarm,
+    Recall,
+}
+impl JsonRoute {
+    /// The route of `request` and the namespace its path names.
+    fn of(request: &Request) -> Option<(Self, Option<String>)> {
+        let path = request.uri().path();
+        // axum answers HEAD from the GET route: it needs the same admission.
+        let read = matches!(*request.method(), Method::GET | Method::HEAD);
+        if path == "/v1/namespaces" {
+            return read.then_some((Self::List, None));
         }
-        (namespace, "aggregate") => Some((
-            "aggregate",
-            &[ApiKeyRole::Read][..],
-            Some(namespace.to_owned()),
-        )),
-        (namespace, "prewarm") => Some((
-            "prewarm",
-            &[ApiKeyRole::Read][..],
-            Some(namespace.to_owned()),
-        )),
-        (namespace, "recall") => Some((
-            "recall",
-            &[ApiKeyRole::Admin][..],
-            Some(namespace.to_owned()),
-        )),
-        _ => None,
+        let path = path.strip_prefix("/v1/namespaces/")?;
+        if read {
+            return (!path.contains('/')).then(|| (Self::Report, Some(path.to_owned())));
+        }
+        if request.method() != Method::POST {
+            return None;
+        }
+        let (namespace, route) = path.split_once('/')?;
+        let route = match route {
+            "query" => Self::Search,
+            "fetch" => Self::Fetch,
+            "aggregate" => Self::Aggregate,
+            "prewarm" => Self::Prewarm,
+            "recall" => Self::Recall,
+            _ => return None,
+        };
+        Some((route, Some(namespace.to_owned())))
+    }
+    /// The route's label in the metrics.
+    fn label(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Report => "report",
+            Self::Search => "search",
+            Self::Fetch => "fetch",
+            Self::Aggregate => "aggregate",
+            Self::Prewarm => "prewarm",
+            Self::Recall => "recall",
+        }
+    }
+    /// The roles an API key needs one of.
+    fn roles(self) -> &'static [ApiKeyRole] {
+        match self {
+            Self::List | Self::Report => LIST_ROLES,
+            Self::Search | Self::Fetch | Self::Aggregate | Self::Prewarm => &[ApiKeyRole::Read],
+            Self::Recall => &[ApiKeyRole::Admin],
+        }
+    }
+    /// Roles it needs one of as well: `recall` reads rows, so it needs `read`.
+    fn also(self) -> &'static [ApiKeyRole] {
+        match self {
+            Self::Recall => &[ApiKeyRole::Read],
+            _ => &[],
+        }
+    }
+    /// Whether the caller acts as a principal whose reader tokens filter the
+    /// rows: every route but the listing and the report, which read none.
+    fn principal(self) -> bool {
+        !matches!(self, Self::List | Self::Report)
+    }
+    /// The call its body makes, `None` for a route without one. A body that
+    /// asks for `consistency: "strong"` marks `parts` with [`StrongRead`].
+    fn call(
+        self,
+        bytes: &[u8],
+        parts: &mut axum::http::request::Parts,
+    ) -> Option<Result<crate::serve::ToolCall, ReaderError>> {
+        use crate::serve::ToolCall;
+        let mut arguments = || {
+            serde_json::from_slice(bytes)
+                .map_err(|_| InvalidArgument)
+                .and_then(|mut arguments| {
+                    if strong_read(&mut arguments)? {
+                        parts.extensions.insert(StrongRead);
+                    }
+                    Ok(arguments)
+                })
+        };
+        Some(match self {
+            Self::List | Self::Prewarm => return None,
+            Self::Report => Ok(ToolCall::Report),
+            Self::Recall => arguments().and_then(ToolCall::recall),
+            Self::Search => arguments().and_then(|arguments| {
+                let (members, arguments) =
+                    fyrr_core::mcp::QueryMembers::split(arguments).ok_or(InvalidArgument)?;
+                ToolCall::query(arguments, members)
+            }),
+            Self::Fetch => arguments().and_then(|arguments| ToolCall::parse("fetch", arguments)),
+            Self::Aggregate => {
+                arguments().and_then(|arguments| ToolCall::parse("aggregate", arguments))
+            }
+        })
     }
 }
 
@@ -640,7 +706,7 @@ fn route_label(request: &Request) -> &'static str {
         "/readyz" => "readyz",
         "/admin/refresh" => "refresh",
         path if path.starts_with("/.well-known/") => "metadata",
-        _ => json_tool(request).map_or("other", |(tool, _, _)| tool),
+        _ => JsonRoute::of(request).map_or("other", |(route, _)| route.label()),
     }
 }
 async fn boundary(
@@ -689,22 +755,14 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
         crate::telemetry::emit(format_args!("http refused code={}", HostMismatch));
         return error(StatusCode::FORBIDDEN, HostMismatch);
     }
-    let route = json_tool(&request);
-    let tool = route.as_ref().map(|(tool, _, _)| *tool);
+    let (tool, namespace) = JsonRoute::of(&request).unzip();
+    let namespace = namespace.flatten();
     let needs = Needs {
-        roles: route
-            .as_ref()
-            .map_or(&[ApiKeyRole::Read][..], |(_, roles, _)| *roles),
-        also: if tool == Some("recall") {
-            &[ApiKeyRole::Read]
-        } else {
-            &[]
-        },
-        principal: !matches!(tool, Some("report" | "list")),
-        prewarm: tool == Some("prewarm"),
-        namespace: route
-            .as_ref()
-            .and_then(|(_, _, namespace)| namespace.as_deref()),
+        roles: tool.map_or(&[ApiKeyRole::Read][..], JsonRoute::roles),
+        also: tool.map_or(&[][..], JsonRoute::also),
+        principal: tool.is_none_or(JsonRoute::principal),
+        prewarm: tool == Some(JsonRoute::Prewarm),
+        namespace: namespace.as_deref(),
     };
     let _permit = if request.uri().path() != "/mcp" && tool.is_none() {
         match state.permits.clone().try_acquire_owned() {
@@ -738,29 +796,8 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
                     return error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded);
                 }
             };
-        let (message, parsed) = if matches!(tool, Some("list" | "prewarm")) {
-            (None, None)
-        } else if tool == Some("report") {
-            (None, Some(Ok(crate::serve::ToolCall::Report)))
-        } else if let Some(name) = tool {
-            let call = serde_json::from_slice(&bytes)
-                .map_err(|_| InvalidArgument)
-                .and_then(|mut arguments| {
-                    if strong_read(&mut arguments)? {
-                        parts.extensions.insert(StrongRead);
-                    }
-                    match name {
-                        "recall" => crate::serve::ToolCall::recall(arguments),
-                        "search" => {
-                            let (members, arguments) =
-                                fyrr_core::mcp::QueryMembers::split(arguments)
-                                    .ok_or(InvalidArgument)?;
-                            crate::serve::ToolCall::query(arguments, members)
-                        }
-                        _ => crate::serve::ToolCall::parse(name, arguments),
-                    }
-                });
-            (None, Some(call))
+        let (message, parsed) = if let Some(route) = tool {
+            (None, route.call(&bytes, &mut parts))
         } else {
             let message = serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(&bytes).ok();
             let parsed = match &message {
@@ -1630,6 +1667,10 @@ mod scheduler_tests;
 #[cfg(test)]
 #[path = "http/place_tests.rs"]
 mod place_tests;
+
+#[cfg(test)]
+#[path = "http/route_tests.rs"]
+mod route_tests;
 
 #[path = "http/windows.rs"]
 mod windows;
