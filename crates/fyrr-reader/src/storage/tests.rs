@@ -1330,3 +1330,42 @@ async fn a_read_given_up_after_its_get_is_held() {
         .await
         .expect("held by the read given up");
 }
+
+/// A deletion file is named as Lance names it, by its own path when it has
+/// one; a deletion vector held inline in the manifest has no file.
+#[test]
+fn fragment_paths_name_deletion_files_as_lance_does() {
+    use lance_table::format::{DataFile, DeletionFile, DeletionFileType, Fragment};
+    let deletion = |path: Option<&str>, inline: Option<&'static [u8]>| DeletionFile {
+        read_version: 7,
+        id: 3,
+        file_type: DeletionFileType::Array,
+        num_deleted_rows: Some(1),
+        base_id: None,
+        path: path.map(str::to_owned),
+        inline: inline.map(axum::body::Bytes::from_static),
+    };
+    let mut derived = Fragment::new(1);
+    derived.files = vec![DataFile::new_legacy_from_fields("one.lance", vec![0], None)];
+    derived.deletion_file = Some(deletion(None, None));
+    let mut named = Fragment::new(2);
+    named.deletion_file = Some(deletion(Some("_deletions/named.arrow"), None));
+    let mut inline = Fragment::new(4);
+    inline.files = vec![DataFile::new_legacy_from_fields(
+        "four.lance",
+        vec![0],
+        None,
+    )];
+    inline.deletion_file = Some(deletion(None, Some(&[1, 2, 3])));
+    assert_eq!(
+        fragment_paths(&[derived, named, inline]),
+        [
+            "_deletions/1-7-3.arrow",
+            "_deletions/named.arrow",
+            "data/four.lance",
+            "data/one.lance",
+        ]
+        .map(str::to_owned)
+        .into(),
+    );
+}
