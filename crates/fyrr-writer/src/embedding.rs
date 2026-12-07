@@ -685,11 +685,14 @@ mod tests {
     fn a_cache_directory_others_may_read_is_refused() {
         let scratch = Scratch::new();
         let config = scratch_config(&scratch, "endpoint=''");
-        let opened = WriterEmbedding::open_shared(&config, "source", Arc::default()).unwrap();
+        let opened =
+            WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
+                .unwrap();
         let (scope, _) = opened.shared.clone().unwrap();
         fs::set_permissions(&scope, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            WriterEmbedding::open_shared(&config, "source", Arc::default()).unwrap_err(),
+            WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
+                .unwrap_err(),
             WriterError::EmbeddingLocalCacheConfigurationInvalid
         );
     }
@@ -734,7 +737,8 @@ mod tests {
         let scratch = Scratch::new();
         let config = scratch_config(&scratch, "endpoint=''");
         assert_eq!(
-            WriterEmbedding::open_shared(&config, "source", Arc::default()).unwrap_err(),
+            WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
+                .unwrap_err(),
             WriterError::EmbeddingSpendConfigurationInvalid
         );
     }

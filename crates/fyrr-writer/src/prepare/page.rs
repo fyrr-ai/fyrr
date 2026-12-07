@@ -837,7 +837,8 @@ mod tests {
             "sections": [{"text": "text", "location": {"kind": "heading", "label": "a"}}],
         }))
         .unwrap();
-        let mut cache = WriterEmbedding::open_shared(&config, "files", Arc::default()).unwrap();
+        let mut cache =
+            WriterEmbedding::open_shared(&config, "files", Arc::default(), Arc::default()).unwrap();
         let changes = vec![ContentChange::Write(Box::new(change), None)];
         let refused = stage(
             &config,
@@ -868,7 +869,8 @@ mod tests {
             serde_json::json!({"summary": {"dimensions": 8, "from": "title"}}),
         )
         .unwrap();
-        let mut cache = WriterEmbedding::open_shared(&config, "_api", Arc::default()).unwrap();
+        let mut cache =
+            WriterEmbedding::open_shared(&config, "_api", Arc::default(), Arc::default()).unwrap();
         let attributes: Vec<(String, ArrayRef)> = vec![
             ("summary".into(), Arc::new(StringArray::from(vec!["x"]))),
             ("title".into(), Arc::new(StringArray::from(vec!["text"]))),
