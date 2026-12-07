@@ -1,0 +1,74 @@
+# A request its deadline stops while the reads of the head around it are slow
+# (#399 N126): the second and third reads of the head in the step take 2 s,
+# and the request's deadline is 700 ms. It answers 408 `deadline_exceeded`,
+# and the next request answers, as on main. Here the reads of the step are the
+# ones a cancelled binding shares, so the cleanup is not slow; this scenario
+# guards the answers. `reader-deadline-slow-cleanup` holds the cleanup's own
+# read, and `reader-deadline-revoked` changes the rights meanwhile.
+
+[fixture]
+documents = 8
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "stopped by its deadline"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 700 }, timeout = 1.3 }
+events = [
+  { method = "GET", path = 'head\.json$', nth = 2, do = "sleep", seconds = 2 },
+  { method = "GET", path = 'head\.json$', nth = 3, do = "sleep", seconds = 2 },
+]
+requests = false
+snapshot = false
+
+[[step]]
+name = "the next request"
+sleep = 5
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", deadline_ms = 60000 } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

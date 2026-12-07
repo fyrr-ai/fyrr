@@ -642,12 +642,17 @@ impl Scheduler {
                         };
                         let bound = bounded(&timing, reader.bind_subject(subject, rows)).await;
                         if let Err(code) = bound {
+                            // A binding its deadline stopped is answered
+                            // before its cleanup (#399 N126).
                             let Err(code) = settle::<()>(&mut reader, granted, Err(code)).await
                             else {
                                 unreachable!("a refused binding cannot settle successfully");
                             };
-                            reader.execution_slot.take();
                             let _ = job.reply.send(Err(code));
+                            if code == DeadlineExceeded {
+                                clean_up(&mut reader).await;
+                            }
+                            reader.execution_slot.take();
                             return (reader, None);
                         }
                     }

@@ -1037,7 +1037,9 @@ async fn interrupted_admission_rebuild(deadline: bool) {
 
 /// A request past its deadline whose cleanup does not end within its 1 s, as
 /// on a loaded host, answers `deadline_exceeded`, not
-/// `authorization_unavailable`, and the reader serves the next request.
+/// `authorization_unavailable`, and the reader serves the next request. It is
+/// answered at its deadline, before the cleanup ends (#399 N126): main
+/// answered once the cleanup gave up, a second later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real S3 publication and a stdio deadline with a slow cleanup"]
 async fn a_slow_cleanup_after_a_deadline_answers_deadline_exceeded_on_storage() {
@@ -1059,18 +1061,28 @@ async fn a_slow_cleanup_after_a_deadline_answers_deadline_exceeded_on_storage() 
     hooks.cleanup.enabled.store(true, Ordering::SeqCst);
     let mut late = args.clone();
     late["deadline_ms"] = json!(1000);
+    let sent = std::time::Instant::now();
     wire.call(1, "search", late).await;
     let stopped = wire.reply().await;
+    let answered = sent.elapsed();
     assert_eq!(stopped["id"], 1);
+    // The cleanup is held for its whole second: an answer that waited for it
+    // comes 2 s after the call at the earliest.
+    assert!(
+        answered < Duration::from_millis(1700),
+        "answered {answered:?} after the call"
+    );
     assert_eq!(
         stopped["result"]["structuredContent"]["code"], "deadline_exceeded",
         "{stopped}"
     );
-    assert!(!hooks.cleanup.enabled.load(Ordering::SeqCst));
     wire.call(2, "search", args).await;
     let next = wire.reply().await;
     assert_eq!(next["id"], 2);
     assert_ne!(next["result"]["isError"], true, "{next}");
+    // The cleanup runs after the answer: with one worker, the next request
+    // runs once it ended, so it reached its gate by now.
+    assert!(!hooks.cleanup.enabled.load(Ordering::SeqCst));
     wire.close().await;
 }
 
