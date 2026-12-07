@@ -49,7 +49,6 @@ WriterError::listing_invalid
 WriterError::metrics_listen_unavailable
 WriterError::native_update_failed
 WriterError::provider_invalid
-WriterError::restore_commit_failed
 WriterError::revision_view_invalid
 WriterError::runtime_unavailable
 WriterError::signal_unavailable

@@ -1,6 +1,8 @@
 //! Errors that the real executable names on its way out, each caused by the
 //! least that causes it.
+use super::hosts::publication;
 use super::namespaces::{copy, elsewhere, storage_of};
+use super::write_service::{WRITE_KEY, Writer, configure, embed};
 use super::*;
 use fyrr_core::envelope::PreparedEnvelope;
 use std::sync::{Arc, atomic::AtomicBool};
@@ -161,6 +163,55 @@ async fn a_copy_whose_source_changes_meanwhile_is_refused_on_local_storage() {
     drop(listing);
     drop(proxy);
     std::fs::remove_dir_all(storage_of(&to)).ok();
+    std::fs::remove_dir_all(storage_of(&config)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A restore whose native commit storage refuses names it, and publishes
+/// nothing.
+#[tokio::test]
+#[ignore = "real writer executables on local storage; scripts/ci"]
+async fn a_restore_whose_native_commit_is_refused_is_named_on_local_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "");
+    embed(&root, &["alpha", "beta"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let mut published = Vec::new();
+    for text in ["alpha", "beta"] {
+        let body = json!({"upserts": [{"id": text, "text": text, "readers": ["grp:allow"]}]});
+        assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
+        published.push(publication(&config).await.1.publication_id);
+    }
+    drop(writer);
+    assert_ne!(published[0], published[1]);
+    // Storage refuses the first write to the table: the restore's own.
+    let (gate, hook) = super::boundary::RequestGate::rejecting(|request, _, after| {
+        !after && request.starts_with("PUT ") && request.contains("dataset.lance/")
+    });
+    let (endpoint, proxy) = super::boundary::proxy_at_boundary(
+        "local-storage".into(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let refusal = gate;
+    let fault = super::boundary::proxied(&config, &endpoint);
+    let restoring = {
+        let target = published[0].clone();
+        std::thread::spawn(move || run(&fault, &["writer", "restore", &target]))
+    };
+    refusal.entered();
+    refusal.release();
+    let output = restoring.join().unwrap();
+    assert!(!output.status.success(), "{}", report(&output));
+    assert!(
+        report(&output).contains("restore_commit_failed"),
+        "{}",
+        report(&output)
+    );
+    assert_eq!(publication(&config).await.1.publication_id, published[1]);
+    drop(refusal);
+    drop(proxy);
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
