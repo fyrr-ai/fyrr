@@ -265,6 +265,26 @@ async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on
     assert!(!served.iter().any(|id| id.starts_with('q')), "{served:?}");
 }
 
+/// Waits until the provider of the running worker `child` stops at its gate.
+async fn gate_ready(root: &Path, child: &mut std::process::Child) {
+    let ready = root.join("gate-ready");
+    wait_until_async(
+        "the provider stops at its gate",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(25),
+        async || {
+            if ready.exists() {
+                return Ok(());
+            }
+            match child.try_wait().unwrap() {
+                Some(exit) => panic!("the worker ended early: {exit}"),
+                None => Err("running"),
+            }
+        },
+    )
+    .await;
+}
+
 /// A content envelope that an earlier kind of the worker listed, and that is
 /// gone when a later kind's provider asks for the revisions, is read from
 /// storage as it is without the index: the read fails, nothing of it is handed
@@ -303,16 +323,7 @@ async fn incremental_an_envelope_gone_before_a_later_kind_reads_it_fails_that_ki
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = root.join("gate-ready");
-    let started = std::time::Instant::now();
-    while !ready.exists() {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the worker ended early"
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(60));
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    gate_ready(&root, &mut child).await;
     let (store, _) =
         fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
             .unwrap();
@@ -361,16 +372,7 @@ async fn incremental_an_envelope_gone_before_its_kind_reads_it_fails_that_kind_o
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = root.join("gate-ready");
-    let started = std::time::Instant::now();
-    while !ready.exists() {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the worker ended early"
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(60));
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    gate_ready(&root, &mut child).await;
     let (store, _) =
         fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
             .unwrap();
@@ -417,16 +419,7 @@ async fn incremental_an_envelope_gone_before_the_next_revisions_fails_that_kind_
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = root.join("gate-ready");
-    let started = std::time::Instant::now();
-    while !ready.exists() {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the worker ended early"
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(60));
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    gate_ready(&root, &mut child).await;
     let (store, _) =
         fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
             .unwrap();
@@ -480,16 +473,7 @@ async fn incremental_an_envelope_replaced_after_the_row_budget_is_seen_as_replac
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = root.join("gate-ready");
-    let started = std::time::Instant::now();
-    while !ready.exists() {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the worker ended early"
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(60));
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    gate_ready(&root, &mut child).await;
     // The same envelope, its document at r3: another object under the key.
     let (store, _) =
         fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)
@@ -582,16 +566,7 @@ async fn incremental_an_envelope_replaced_then_gone_after_its_next_read_is_seen_
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = root.join("gate-ready");
-    let started = std::time::Instant::now();
-    while !ready.exists() {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the worker ended early"
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(60));
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    gate_ready(&root, &mut child).await;
     // The same envelope, its document at r3: another object under the key.
     let (store, _) =
         fyrr_reader::storage::namespace_store(&fyrr_core::config::load(&worker).unwrap().config)

@@ -168,11 +168,12 @@ impl Run {
                     .spawn()
                     .unwrap();
                 let paused = self.root.join("paused");
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                while !paused.exists() {
-                    assert!(std::time::Instant::now() < deadline, "the read never waits");
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+                wait_until(
+                    "the read waits",
+                    std::time::Duration::from_secs(60),
+                    std::time::Duration::from_millis(20),
+                    || paused.exists().then_some(()).ok_or("running"),
+                );
                 self.step(step, documents);
                 std::fs::remove_file(paused).unwrap();
                 assert!(sync.wait().unwrap().success());
