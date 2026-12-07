@@ -168,4 +168,16 @@ mod tests {
         std::fs::remove_dir(own).unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// Work that needs more space than the volume has free is refused.
+    #[test]
+    fn more_working_space_than_is_free_is_refused() {
+        let (config, _) = crate::lease::tests::local_config("scratch-space");
+        let base = base(&config).unwrap();
+        assert_eq!(
+            check_space(&base, u64::MAX),
+            Err(WriterError::RestoreWorkingSpaceExhausted)
+        );
+        check_space(&base, 0).unwrap();
+    }
 }

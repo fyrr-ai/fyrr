@@ -19,7 +19,6 @@ ReaderError::serialization_failed
 ReaderError::transport_unavailable
 WriterError::admin_service_failed
 WriterError::changed_row_scan_failed
-WriterError::chunk_profile_mismatch
 WriterError::cleanup_branch_unavailable
 WriterError::compaction_commit_failed
 WriterError::compaction_failed
@@ -45,9 +44,7 @@ WriterError::embedding_response_invalid
 WriterError::embedding_spend_configuration_invalid
 WriterError::encryption_unavailable
 WriterError::envelope_namespace_invalid
-WriterError::file_inventory_unavailable
 WriterError::fragment_write_failed
-WriterError::identity_generation_overflow
 WriterError::index_build_failed
 WriterError::index_merge_failed
 WriterError::lineage_invalid
@@ -60,7 +57,6 @@ WriterError::provider_invalid
 WriterError::publication_id_invalid
 WriterError::restore_commit_failed
 WriterError::restore_history_identity_changed
-WriterError::restore_working_space_exhausted
 WriterError::revision_view_invalid
 WriterError::runtime_unavailable
 WriterError::signal_unavailable
