@@ -1,0 +1,238 @@
+//! The `search`, `fetch` and `list_filters` outputs and their response metadata.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{McpTime, is_zero};
+use crate::version::SchemaVersion;
+
+/// `search` result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SearchOutput {
+    pub hits: Vec<SearchHit>,
+    /// Set when the response budget trimmed text or hits (narrow or lower `limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<Truncation>,
+    pub metadata: ResponseMetadata,
+}
+
+/// One hit, in a deterministic total order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SearchHit {
+    /// Winning query's zero-based index, present only for multi-query search and sub-queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 15))]
+    pub query_index: Option<u32>,
+    pub source_id: String,
+    pub root_id: String,
+    pub record_id: String,
+    /// Revision token of the record.
+    pub revision: String,
+    pub source_uri: String,
+    pub source_type: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub team: Option<String>,
+    pub project: Option<String>,
+    pub status: Option<String>,
+    pub labels: Vec<String>,
+    pub created_at: Option<McpTime>,
+    pub updated_at: Option<McpTime>,
+    /// Orders hits only.
+    pub score: f64,
+    pub excerpt: Option<Excerpt>,
+    pub content: Option<String>,
+    /// Typed attributes and vector asked for in `fields`, over HTTP only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub attributes: Option<serde_json::Map<String, Value>>,
+    /// Raw lexical score, with `fields.scores`; absent when the lexical lane did not find the hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub lexical_score: Option<f64>,
+    /// Raw vector distance, with `fields.scores`; absent when the dense lane did not find the hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub distance: Option<f64>,
+}
+
+/// A literal passage of the record; offsets are Unicode codepoints in the record text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Excerpt {
+    pub text: String,
+    pub start: u32,
+    pub end: u32,
+    /// `[start, end)` ranges of the tokens that match the query, with `fields.highlights`; offsets as `start` and `end`, at most `MAX_HIGHLIGHTS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub highlights: Option<Vec<[u32; 2]>>,
+}
+
+/// `fetch` result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FetchOutput {
+    pub documents: Vec<FetchedDocument>,
+    pub next_cursor: Option<String>,
+    /// Single-lookup window status; list requests report status on each document.
+    pub document_changed: bool,
+    /// Codepoint range served for a window, after the content limit.
+    pub window: Option<ServedWindow>,
+    pub metadata: ResponseMetadata,
+}
+
+/// A document with its records in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FetchedDocument {
+    /// Per-document window status for a list request; changed records have no text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<ServedWindow>,
+    pub source_id: String,
+    pub root_id: String,
+    pub source_uri: String,
+    pub source_type: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub team: Option<String>,
+    pub project: Option<String>,
+    pub status: Option<String>,
+    pub labels: Vec<String>,
+    pub created_at: Option<McpTime>,
+    pub updated_at: Option<McpTime>,
+    /// Untrusted connector metadata.
+    pub connector_map: Option<serde_json::Map<String, Value>>,
+    pub records: Vec<FetchedRecord>,
+}
+
+/// One record's text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FetchedRecord {
+    pub record_id: String,
+    pub revision: String,
+    pub text: String,
+}
+
+/// The span a window request returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ServedWindow {
+    pub record_id: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// `list_filters` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ListFiltersOutput {
+    pub projects: FilterValues,
+    pub source_types: FilterValues,
+    pub authors: FilterValues,
+    pub metadata: ResponseMetadata,
+}
+
+/// Values the caller may read, or `too_many` beyond 64.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FilterValues {
+    pub status: FilterStatus,
+    pub values: Vec<FilterValue>,
+}
+
+/// `values` (possibly empty: none) or `too_many` (values omitted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterStatus {
+    Values,
+    TooMany,
+}
+
+/// A filter value with the count of documents the caller may read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FilterValue {
+    pub value: String,
+    pub count: u64,
+}
+
+/// Metadata on every response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResponseMetadata {
+    pub schema_version: SchemaVersion,
+    pub publication_id: String,
+    pub committed_at: McpTime,
+    /// Lanes skipped by degradation (e.g. dense after a failed query embedding).
+    pub degraded: Vec<Lane>,
+    /// The answer comes from an older version than the serving head the
+    /// reader last read.
+    pub stale_version: bool,
+    /// UTF-8 bytes omitted by clipping or the payload budget.
+    pub omitted_bytes: u64,
+    pub telemetry: Telemetry,
+}
+
+// Tail hits are dropped first; text of the lowest-ranked hits only as a last resort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Truncation {
+    #[schemars(range(min = 0, max = 4294967295u64))]
+    pub text_dropped: u32,
+    #[schemars(range(min = 0, max = 4294967295u64))]
+    pub hits_dropped: u32,
+}
+
+/// A retrieval lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Lane {
+    Dense,
+    Lexical,
+    Rerank,
+}
+
+/// Bounded per-request telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Telemetry {
+    /// Rerank preparation and concurrent provider wait, separate from retrieval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_us: Option<u64>,
+    pub cache: CacheState,
+    pub queue_wait_ms: u64,
+    /// Fixed stage names, microseconds; no query or identity labels.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[schemars(length(max = 16))]
+    pub stage_us: std::collections::BTreeMap<String, u64>,
+    /// Requests and bytes on the same bounded stages.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[schemars(length(max = 16))]
+    pub stage_s3_requests: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[schemars(length(max = 16))]
+    pub stage_s3_bytes: std::collections::BTreeMap<String, u64>,
+    pub unindexed_rows_scanned: u64,
+    /// Authorized rows inspected for this call's document counts, never cached.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub filter_rows_scanned: u64,
+    /// Lexical candidates returned, including repeated fetches for cutoff ties.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lexical_candidates_fetched: u64,
+    /// Unresolved lexical cutoff ties at the fixed fetch bound (zero or one).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lexical_tie_bound_hits: u64,
+    /// Dense candidates read, including repeated fetches for cutoff ties.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dense_candidates_fetched: u64,
+    /// Unresolved dense cutoff ties at the fixed fetch bound (zero or one).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dense_tie_bound_hits: u64,
+    pub s3_requests: u64,
+    pub s3_bytes: u64,
+}
+
+/// Cache state of the request.
+// `Cold`: it read from object storage; `Warm`: from the local mirror only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheState {
+    #[default]
+    Hot,
+    Warm,
+    Cold,
+}
