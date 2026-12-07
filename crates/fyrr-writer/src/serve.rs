@@ -38,8 +38,10 @@ pub async fn run(
     if jobs == 0 || timeout.is_zero() {
         return Err(WriterError::ConfigInvalid);
     }
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|_| WriterError::SignalUnavailable)?;
+    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    else {
+        unreachable!("SIGTERM is not forbidden and the runtime's signal driver runs");
+    };
     let stop = Arc::new(AtomicBool::new(false));
     // The administration listener stops where `stop` is set.
     let stop_admin = tokio_util::sync::CancellationToken::new();
@@ -338,8 +340,11 @@ pub async fn run(
     if let Some(supervisor) = supervisor {
         supervisor.await.map_err(|_| WriterError::WorkerFailure)?;
     }
-    if let Some(task) = admin {
-        task.await.map_err(|_| WriterError::AdminServiceFailed)??;
+    // Nothing aborts the admin task: it fails only by a panic, which goes on here.
+    if let Some(task) = admin
+        && let Err(failure) = task.await
+    {
+        std::panic::resume_unwind(failure.into_panic());
     }
     Ok(serde_json::json!({"stopped":true}))
 }

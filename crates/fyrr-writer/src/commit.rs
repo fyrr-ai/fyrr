@@ -404,7 +404,7 @@ async fn verify_lineage(dataset: &Dataset, lineage: &CommitLineage) -> Result<()
             .read_version_transaction(recorded.version)
             .await?
             .transaction
-            .ok_or(WriterError::LineageInvalid)?;
+            .ok_or(WriterError::ForeignLineage)?;
         if tx.uuid != recorded.transaction_id || tx.read_version != previous {
             return Err(WriterError::ForeignLineage);
         }

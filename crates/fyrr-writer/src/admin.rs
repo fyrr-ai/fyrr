@@ -417,7 +417,7 @@ pub(crate) async fn start(
     config: &Config,
     stop: tokio_util::sync::CancellationToken,
     writes: tokio::sync::mpsc::UnboundedSender<crate::commit::Write>,
-) -> Result<Option<tokio::task::JoinHandle<Result<(), WriterError>>>> {
+) -> Result<Option<tokio::task::JoinHandle<()>>> {
     if config.namespace.settings.write_api.is_some() && !config.writer.serve.committer {
         return Err(WriterError::WriteApiNeedsCommitter);
     }
@@ -493,7 +493,6 @@ pub(crate) async fn start(
         if let Some(api) = &state.write {
             api.finish().await;
         }
-        Ok(())
     });
     Ok(Some(task))
 }
