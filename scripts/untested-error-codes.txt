@@ -19,12 +19,6 @@ WriterError::compaction_plan_failed
 WriterError::config_invalid
 WriterError::copy_source_changed
 WriterError::delete_stage_failed
-WriterError::directory_endpoint_invalid
-WriterError::directory_pull_incomplete
-WriterError::directory_pull_timeout
-WriterError::directory_pull_unsupported
-WriterError::directory_snapshot_unavailable
-WriterError::directory_verified_domains_required
 WriterError::document_revision_missing
 WriterError::embedding_batch_invalid
 WriterError::embedding_configuration_invalid
