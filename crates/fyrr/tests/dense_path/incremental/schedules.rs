@@ -1072,48 +1072,115 @@ async fn schedule(seed: u64, genesis: bool, steps: &[Step], purge: bool) {
 
 /// Bounded schedules of reads that succeed, fail, crash or are refused, of lease
 /// takeovers with late puts, of cleanup after the clock passes the age of an
-/// envelope, of copy and of purge, over the real worker, committer and reader
-/// (#325). A failure prints its seed and trace.
+/// envelope, of copy and of purge, drawn from a seed, over the real worker,
+/// committer and reader (#325). A failure prints its seed and trace.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_scheduled_reads_faults_cleanup_and_copy_keep_the_rights_exact_on_storage() {
-    for (seed, genesis, steps, purge) in SCRIPTS {
-        schedule(seed, genesis, steps, purge).await;
-    }
+async fn incremental_drawn_schedules_keep_the_rights_exact_on_storage() {
     for (seed, purge) in SCHEDULES {
         schedule(seed, seed % 2 == 1, &dealt(seed, 6), purge).await;
     }
 }
 
-/// The sequences each fault of the log needs, as one short schedule each.
-#[rustfmt::skip]
-const SCRIPTS: [(u64, bool, &[Step], bool); 17] = [
-    // A revoke waits when a read after it is refused for a row over the group.
-    (101, false, &[Step::ReadOk, Step::Oversize, Step::Publish], false),
-    (102, true, &[Step::ReadOk, Step::Oversize, Step::Publish], false),
-    // A commit wrote the marker of the read that was refused and died: the older
-    // read, accepted, is dropped with it, though it is held back with the content.
-    (108, true, &[Step::ReadOk, Step::Oversize, Step::CrashAfterRejection, Step::Publish], false),
-    (109, false, &[Step::ReadOk, Step::Oversize, Step::CrashAfterRejection, Step::Publish], false),
-    // A marker a commit wrote and died before it published.
-    (103, false, &[Step::ReadOk, Step::CrashAfterRejection, Step::Publish, Step::ReadOk, Step::Publish], false),
-    // An envelope of 0.1, that no chain confirms.
-    (104, false, &[Step::Debris, Step::Publish, Step::ReadOk, Step::Publish], false),
-    // Reads nobody published when the clock passes their age, and a purge.
-    (105, false, &[Step::ReadOk, Step::ReadOk, Step::ReadFails, Step::AgeAndClean, Step::LatePut], false),
-    (106, false, &[Step::ReadOk, Step::Takeover, Step::LatePut, Step::CrashAfterPut, Step::Publish, Step::ReadCrashAfterCursor, Step::Publish, Step::Copy], false),
-    // Content that no cursor confirmed, then a read of the same revisions (#331).
-    (110, false, &[Step::ContentCrashAfterPut, Step::Publish, Step::ContentRead, Step::ReadOk, Step::Publish], false),
-    (111, true, &[Step::ContentCrashAfterPut, Step::ContentCrashAfterPut, Step::ContentRead, Step::Publish], false),
-    (112, false, &[Step::ReadOk, Step::ContentCrashAfterPut, Step::CrashAfterPut, Step::ContentRead, Step::AgeAndClean, Step::ContentRead], false),
-    // Listings that no cursor confirmed, then one of the same sequence (#331).
-    (113, false, &[Step::ListingCrashAfterPut, Step::ListingRead, Step::ListingLatePut, Step::ListingCrashAfterPut, Step::ReadOk, Step::ListingRead], false),
-    (114, true, &[Step::ListingCrashAfterPut, Step::ListingRead, Step::ReadOk, Step::Publish, Step::ListingLatePut, Step::ListingRead], false),
-    (115, false, &[Step::ListingRead, Step::ListingCrashAfterPut, Step::ListingLatePut, Step::AgeAndClean, Step::ListingRead, Step::ContentRead], true),
-    // Members that no cursor confirmed, then a read of the same sequence (#331).
-    (116, false, &[Step::MembersCrashAfterPut, Step::MembersRead, Step::MembersLatePut, Step::MembersCrashAfterPut, Step::ReadOk, Step::MembersRead], false),
-    (117, true, &[Step::MembersCrashAfterPut, Step::MembersRead, Step::ReadOk, Step::Publish, Step::MembersLatePut, Step::MembersRead], false),
-    (118, false, &[Step::MembersRead, Step::MembersCrashAfterPut, Step::MembersLatePut, Step::AgeAndClean, Step::MembersRead, Step::ContentRead, Step::ListingRead], true),
-];
-
 const SCHEDULES: [(u64, bool); 4] = [(2, false), (3, false), (4, false), (5, true)];
+
+/// The sequence a fault of the log needs, as one short schedule: its seed,
+/// whether the namespace has no publication yet, its steps and whether it ends
+/// with a purge.
+type Script = (u64, bool, &'static [Step], bool);
+
+async fn scripted(scripts: &[Script]) {
+    for &(seed, genesis, steps, purge) in scripts {
+        schedule(seed, genesis, steps, purge).await;
+    }
+}
+
+/// A revoke waits when a read after it is refused for a row over the group.
+#[rustfmt::skip]
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_revoke_waits_when_a_read_after_it_is_refused_for_an_oversized_row_on_storage() {
+    scripted(&[
+        (101, false, &[Step::ReadOk, Step::Oversize, Step::Publish], false),
+        (102, true, &[Step::ReadOk, Step::Oversize, Step::Publish], false),
+    ]).await;
+}
+
+/// A commit wrote the marker of the read that was refused and died: the older
+/// read, accepted, is dropped with it, though it is held back with the content.
+#[rustfmt::skip]
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_an_accepted_read_is_dropped_with_a_refused_one_whose_commit_died_on_storage() {
+    scripted(&[
+        (108, true, &[Step::ReadOk, Step::Oversize, Step::CrashAfterRejection, Step::Publish], false),
+        (109, false, &[Step::ReadOk, Step::Oversize, Step::CrashAfterRejection, Step::Publish], false),
+    ]).await;
+}
+
+/// A marker a commit wrote and died before it published.
+#[rustfmt::skip]
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_marker_of_a_commit_that_died_before_it_published_stands_on_storage() {
+    scripted(&[
+        (103, false, &[Step::ReadOk, Step::CrashAfterRejection, Step::Publish, Step::ReadOk, Step::Publish], false),
+    ]).await;
+}
+
+/// An envelope of 0.1, that no chain confirms.
+#[rustfmt::skip]
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_an_envelope_that_no_chain_confirms_changes_no_rights_on_storage() {
+    scripted(&[
+        (104, false, &[Step::Debris, Step::Publish, Step::ReadOk, Step::Publish], false),
+    ]).await;
+}
+
+/// Reads nobody published when the clock passes their age, and a purge.
+#[rustfmt::skip]
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_reads_nobody_published_past_their_age_keep_the_rights_exact_on_storage() {
+    scripted(&[
+        (105, false, &[Step::ReadOk, Step::ReadOk, Step::ReadFails, Step::AgeAndClean, Step::LatePut], false),
+        (106, false, &[Step::ReadOk, Step::Takeover, Step::LatePut, Step::CrashAfterPut, Step::Publish, Step::ReadCrashAfterCursor, Step::Publish, Step::Copy], false),
+    ]).await;
+}
+
+/// Content that no cursor confirmed, then a read of the same revisions (#331).
+#[rustfmt::skip]
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_unconfirmed_content_then_a_read_of_its_revisions_keep_the_rights_exact_on_storage() {
+    scripted(&[
+        (110, false, &[Step::ContentCrashAfterPut, Step::Publish, Step::ContentRead, Step::ReadOk, Step::Publish], false),
+        (111, true, &[Step::ContentCrashAfterPut, Step::ContentCrashAfterPut, Step::ContentRead, Step::Publish], false),
+        (112, false, &[Step::ReadOk, Step::ContentCrashAfterPut, Step::CrashAfterPut, Step::ContentRead, Step::AgeAndClean, Step::ContentRead], false),
+    ]).await;
+}
+
+/// Listings that no cursor confirmed, then one of the same sequence (#331).
+#[rustfmt::skip]
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_unconfirmed_listings_then_one_of_their_sequence_keep_the_rights_exact_on_storage() {
+    scripted(&[
+        (113, false, &[Step::ListingCrashAfterPut, Step::ListingRead, Step::ListingLatePut, Step::ListingCrashAfterPut, Step::ReadOk, Step::ListingRead], false),
+        (114, true, &[Step::ListingCrashAfterPut, Step::ListingRead, Step::ReadOk, Step::Publish, Step::ListingLatePut, Step::ListingRead], false),
+        (115, false, &[Step::ListingRead, Step::ListingCrashAfterPut, Step::ListingLatePut, Step::AgeAndClean, Step::ListingRead, Step::ContentRead], true),
+    ]).await;
+}
+
+/// Members that no cursor confirmed, then a read of the same sequence (#331).
+#[rustfmt::skip]
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_unconfirmed_members_reads_then_one_of_their_sequence_keep_the_rights_exact_on_storage() {
+    scripted(&[
+        (116, false, &[Step::MembersCrashAfterPut, Step::MembersRead, Step::MembersLatePut, Step::MembersCrashAfterPut, Step::ReadOk, Step::MembersRead], false),
+        (117, true, &[Step::MembersCrashAfterPut, Step::MembersRead, Step::ReadOk, Step::Publish, Step::MembersLatePut, Step::MembersRead], false),
+        (118, false, &[Step::MembersRead, Step::MembersCrashAfterPut, Step::MembersLatePut, Step::AgeAndClean, Step::MembersRead, Step::ContentRead, Step::ListingRead], true),
+    ]).await;
+}
