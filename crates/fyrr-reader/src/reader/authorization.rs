@@ -884,10 +884,19 @@ impl PreparedReader {
             .collect::<Vec<_>>();
         let row_acl = format!("array_has_any(readers, [{}])", tokens.join(","));
         let fixed = &policy.fixed_grants;
-        if fixed.is_empty() {
+        // While a copy's rights are read again, the readers of a withheld
+        // source's rows admit no one: they are the rights the copy carried.
+        let withheld = identity.closed().map(|r| r.withheld()).unwrap_or_default();
+        if fixed.is_empty() && withheld.is_empty() {
             return Ok(row_acl);
         }
-        let sources = fixed.keys().map(|s| sql(s)).collect::<Vec<_>>().join(",");
+        let sources = fixed
+            .keys()
+            .map(String::as_str)
+            .chain(withheld)
+            .map(sql)
+            .collect::<Vec<_>>()
+            .join(",");
         let allowed = fixed
             .iter()
             .filter(|(_, readers)| readers.iter().any(|t| tokens.contains(&sql(t))))

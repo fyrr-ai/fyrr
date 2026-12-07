@@ -42,6 +42,17 @@
         "$ref": "#/$defs/SubjectBinding"
       },
       "description": "Hashed issuer/subject bindings; never taken from unverified token claims."
+    },
+    "recovery": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Recovery"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Set on a copy of a namespace whose rights were synchronized: the reads\nthe copy's rights still wait for. While it is not accepted, readers\nadmit no row of a withheld source (`Recovery::withheld`) through its readers."
     }
   },
   "required": [
@@ -125,8 +136,103 @@
         "principal"
       ],
       "description": "A hashed subject mapped to a principal: an issuer-scoped OIDC subject, or\nan API-key secret."
+    },
+    "Recovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rights_as_of": {
+          "type": "string",
+          "format": "date-time",
+          "description": "The oldest read the carried rights were taken from."
+        },
+        "carried": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/CarriedInput"
+          },
+          "description": "The source's identity inputs, sealed for this namespace. Only an\nexplicit acceptance makes them inputs; until then no right is read from\nthem. Readers do not look at them. Unlike `inputs`, an entry of a form\nthis build does not know refuses the whole artifact."
+        },
+        "required": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          },
+          "description": "The reads that must follow the copy: `<source>:<kind>`, the kind being\n`permissions`, `members` or `reconcile`, and `directory`."
+        },
+        "cleared": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          },
+          "description": "Those of `required` that have followed it."
+        },
+        "drop": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          },
+          "description": "The sources whose rows or reads the copy carried, the write API's aside."
+        },
+        "accepted_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "description": "When the operator accepted the carried rights; the gate is then open."
+        }
+      },
+      "required": [
+        "rights_as_of"
+      ],
+      "description": "The recovery gate of a copied namespace: what it carried of the source's\nrights, which reads must follow the copy before any of them is served, and\nwhich have. Unlike the rest of the contract it refuses a field it does\nnot know: a gate of a shape this build cannot read is never taken for open."
+    },
+    "CarriedInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/IdentityInputKind"
+        },
+        "id": {
+          "type": "string"
+        },
+        "object": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "read_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "object",
+        "digest",
+        "read_at"
+      ],
+      "description": "An identity input as a recovery carries it: a field this build does not\nknow refuses it."
+    },
+    "IdentityInputKind": {
+      "type": "string",
+      "enum": [
+        "source",
+        "directory"
+      ],
+      "description": "The origin of an identity input."
     }
   },
   "x-fyrr-contract": "identity-artifact",
-  "x-fyrr-schema-version": "2.0"
+  "x-fyrr-schema-version": "3.0"
 }

@@ -190,7 +190,7 @@ pub(crate) enum Published {
     Unchanged { generation: u64 },
     Changed {
         generation: u64,
-        identity: IdentityArtifact,
+        identity: Box<IdentityArtifact>,
     },
 }
 impl Published {
@@ -321,6 +321,7 @@ pub(crate) async fn publish_read(
     let next = crate::membership::build(
         config,
         &inputs,
+        current.recovery.as_ref(),
         &policy,
         &[],
         configured,
@@ -331,11 +332,12 @@ pub(crate) async fn publish_read(
     head.identity =
         crate::prepare::put_generation(store.as_ref(), &root, "identity", generation, &next)
             .await?;
+    head.recovering = next.closed().is_some();
     head.updated_at = fyrr_core::clock::now();
     lease.publish(head).await?;
     Ok(Published::Changed {
         generation,
-        identity: next,
+        identity: Box::new(next),
     })
 }
 

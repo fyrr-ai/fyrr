@@ -15,7 +15,7 @@ use crate::limits::check_id;
 use crate::version::{Contract, SchemaVersion};
 
 /// The identity artifact contract version written by this build.
-pub const IDENTITY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(2, 0);
+pub const IDENTITY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(3, 0);
 
 /// The API-keys artifact contract version written by this build.
 pub const API_KEYS_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
@@ -48,6 +48,74 @@ pub struct IdentityArtifact {
     /// Hashed issuer/subject bindings; never taken from unverified token claims.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subjects: Vec<SubjectBinding>,
+    /// Set on a copy of a namespace whose rights were synchronized: the reads
+    /// the copy's rights still wait for. While it is not accepted, readers
+    /// admit no row of a withheld source (`Recovery::withheld`) through its readers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
+}
+
+/// The recovery gate of a copied namespace: what it carried of the source's
+/// rights, which reads must follow the copy before any of them is served, and
+/// which have. Unlike the rest of the contract it refuses a field it does
+/// not know: a gate of a shape this build cannot read is never taken for open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Recovery {
+    /// The oldest read the carried rights were taken from.
+    pub rights_as_of: DateTime<Utc>,
+    /// The source's identity inputs, sealed for this namespace. Only an
+    /// explicit acceptance makes them inputs; until then no right is read from
+    /// them. Readers do not look at them. Unlike `inputs`, an entry of a form
+    /// this build does not know refuses the whole artifact.
+    #[serde(
+        default,
+        deserialize_with = "carried_inputs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Vec<CarriedInput>>")]
+    pub carried: Option<Vec<IdentityInput>>,
+    /// The reads that must follow the copy: `<source>:<kind>`, the kind being
+    /// `permissions`, `members` or `reconcile`, and `directory`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required: BTreeSet<String>,
+    /// Those of `required` that have followed it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cleared: BTreeSet<String>,
+    /// The sources whose rows or reads the copy carried, the write API's aside.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub drop: BTreeSet<String>,
+    /// When the operator accepted the carried rights; the gate is then open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<DateTime<Utc>>,
+}
+
+/// The reads of a source that a recovery can require.
+pub const RECOVERY_KINDS: [&str; 3] = ["permissions", "members", "reconcile"];
+
+/// The required read of a directory.
+pub const RECOVERY_DIRECTORY: &str = "directory";
+
+impl Recovery {
+    /// The sources of `drop` and `required` that have not read both their
+    /// permissions and their listing since the copy: no reader of one of their
+    /// rows is trusted, whatever it names.
+    pub fn withheld(&self) -> BTreeSet<&str> {
+        let required = self
+            .required
+            .iter()
+            .filter_map(|entry| entry.split_once(':').map(|(source, _)| source));
+        self.drop
+            .iter()
+            .map(String::as_str)
+            .chain(required)
+            .filter(|source| {
+                !["permissions", "reconcile"]
+                    .iter()
+                    .all(|kind| self.cleared.contains(&format!("{source}:{kind}")))
+            })
+            .collect()
+    }
 }
 
 /// Keyed hashing of principal keys and tokens.
@@ -100,8 +168,52 @@ fn known_inputs<'de, D: Deserializer<'de>>(
     Ok(serde_json::from_value(inputs).ok())
 }
 
+/// An identity input as a recovery carries it: a field this build does not
+/// know refuses it.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CarriedInput {
+    kind: IdentityInputKind,
+    id: String,
+    object: String,
+    digest: String,
+    read_at: DateTime<Utc>,
+}
+
+/// The carried inputs, each of a form this build knows.
+fn carried_inputs<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<IdentityInput>>, D::Error> {
+    let carried = Option::<Vec<CarriedInput>>::deserialize(deserializer)?;
+    Ok(carried.map(|inputs| {
+        inputs
+            .into_iter()
+            .map(|input| IdentityInput {
+                kind: input.kind,
+                id: input.id,
+                object: input.object,
+                digest: input.digest,
+                read_at: input.read_at,
+            })
+            .collect()
+    }))
+}
+
+/// Whether the `inputs` of the stored identity artifact `bytes` are each of a
+/// form this build knows whole, as [`Recovery::carried`] requires: none has a
+/// field or a kind that reading them as [`IdentityInput`] would drop.
+pub fn inputs_known_whole(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(default)]
+        #[allow(dead_code)]
+        inputs: Option<Vec<CarriedInput>>,
+    }
+    serde_json::from_slice::<Stored>(bytes).is_ok()
+}
+
 /// The origin of an identity input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentityInputKind {
     Source,
@@ -109,6 +221,11 @@ pub enum IdentityInputKind {
 }
 
 impl IdentityArtifact {
+    /// The recovery gate, while it is closed.
+    pub fn closed(&self) -> Option<&Recovery> {
+        self.recovery.as_ref().filter(|r| r.accepted_at.is_none())
+    }
+
     pub fn principal_for_subject(&self, subject: &str) -> Option<&Principal> {
         let binding = self.subjects.iter().find(|b| b.subject == subject)?;
         self.principals.iter().find(|p| p.key == binding.principal)
@@ -278,6 +395,24 @@ impl Contract for IdentityArtifact {
                 || !subjects.insert(&binding.subject)
             {
                 return Err("subject binding invalid".into());
+            }
+        }
+        if let Some(recovery) = &self.recovery {
+            let entry = |entry: &String| {
+                entry == RECOVERY_DIRECTORY
+                    || entry.split_once(':').is_some_and(|(source, kind)| {
+                        check_id("recovery source", source).is_ok()
+                            && !source.contains(':')
+                            && RECOVERY_KINDS.contains(&kind)
+                    })
+            };
+            if !recovery.required.iter().all(entry)
+                || !recovery.cleared.iter().all(entry)
+                || !recovery.drop.iter().all(|source| {
+                    check_id("recovery source", source).is_ok() && !source.contains(':')
+                })
+            {
+                return Err("recovery invalid".into());
             }
         }
         for principal in &self.principals {
@@ -483,6 +618,107 @@ mod tests {
             ..artifact
         });
         assert!(empty.principal_for_subject("s0").is_none());
+    }
+
+    /// A source is withheld while it is carried or required and has not read
+    /// both its permissions and its listing since the copy; the members and
+    /// the directory read do not release one.
+    #[test]
+    fn a_source_is_withheld_until_its_permissions_and_listing_cleared() {
+        let set = |entries: &[&str]| entries.iter().map(|e| (*e).to_owned()).collect();
+        let mut recovery = Recovery {
+            rights_as_of: DateTime::UNIX_EPOCH,
+            carried: Some(Vec::new()),
+            required: set(&[
+                "drive:permissions",
+                "drive:reconcile",
+                "drive:members",
+                "directory",
+            ]),
+            cleared: set(&["drive:members", "directory"]),
+            drop: set(&["drive", "old"]),
+            accepted_at: None,
+        };
+        assert_eq!(recovery.withheld(), BTreeSet::from(["drive", "old"]));
+        recovery.cleared.insert("drive:permissions".into());
+        assert_eq!(recovery.withheld(), BTreeSet::from(["drive", "old"]));
+        recovery.cleared.insert("drive:reconcile".into());
+        assert_eq!(recovery.withheld(), BTreeSet::from(["old"]));
+        // A carried source that is not required, such as one now fixed, stays
+        // withheld: no read of it clears.
+        recovery
+            .cleared
+            .extend(set(&["old:permissions", "old:reconcile"]));
+        assert!(recovery.withheld().is_empty());
+
+        let mut artifact: IdentityArtifact = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/identity-artifact/artifact.json"
+        ))
+        .unwrap();
+        assert!(artifact.closed().is_none());
+        artifact.recovery = Some(recovery.clone());
+        assert!(artifact.closed().is_some());
+        assert_eq!(artifact.validate(), Ok(()));
+        for invalid in ["drive", "drive:content", "a:b:permissions", ":permissions"] {
+            let mut broken = artifact.clone();
+            broken
+                .recovery
+                .as_mut()
+                .unwrap()
+                .required
+                .insert(invalid.into());
+            assert!(broken.validate().is_err(), "{invalid}");
+        }
+        let mut broken = artifact.clone();
+        broken.recovery.as_mut().unwrap().drop.insert("a:b".into());
+        assert!(broken.validate().is_err());
+        // A gate with a field this build does not know is refused, never
+        // read as the gate it can parse.
+        let mut unknown = serde_json::to_value(&artifact).unwrap();
+        unknown["recovery"]["opened_by"] = serde_json::json!("future");
+        let bytes = serde_json::to_vec(&unknown).unwrap();
+        assert!(crate::version::parse_contract::<IdentityArtifact>(&bytes).is_err());
+        unknown["recovery"]
+            .as_object_mut()
+            .unwrap()
+            .remove("opened_by");
+        let bytes = serde_json::to_vec(&unknown).unwrap();
+        assert!(crate::version::parse_contract::<IdentityArtifact>(&bytes).is_ok());
+        // So does one carried input with a field it does not know, or of a
+        // kind it does not know: the whole artifact is refused.
+        let input = serde_json::json!({
+            "kind": "source", "id": "drive", "object": "members/drive-1-a.json",
+            "digest": "sha256:00", "read_at": "1970-01-01T00:00:00Z",
+        });
+        unknown["recovery"]["carried"] = serde_json::json!([input.clone()]);
+        let bytes = serde_json::to_vec(&unknown).unwrap();
+        let parsed = crate::version::parse_contract::<IdentityArtifact>(&bytes).unwrap();
+        assert_eq!(parsed.recovery.unwrap().carried.unwrap().len(), 1);
+        // The stored inputs a copy would carry are checked by the same rule.
+        let mut stored = serde_json::to_value(&artifact).unwrap();
+        stored["inputs"] = serde_json::json!([input.clone()]);
+        assert!(inputs_known_whole(&serde_json::to_vec(&stored).unwrap()));
+        stored["inputs"][0]["condition"] = serde_json::json!("future");
+        assert!(!inputs_known_whole(&serde_json::to_vec(&stored).unwrap()));
+        for broken in [
+            serde_json::json!({"condition": "future"}),
+            serde_json::json!({"kind": "future"}),
+        ] {
+            let mut entry = input.clone();
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(broken.as_object().unwrap().clone());
+            unknown["recovery"]["carried"] = serde_json::json!([input.clone(), entry]);
+            let bytes = serde_json::to_vec(&unknown).unwrap();
+            assert!(
+                crate::version::parse_contract::<IdentityArtifact>(&bytes).is_err(),
+                "{broken}"
+            );
+        }
+        recovery.accepted_at = Some(DateTime::UNIX_EPOCH);
+        artifact.recovery = Some(recovery);
+        assert!(artifact.closed().is_none(), "an accepted gate is open");
     }
 
     /// An unsorted list of groups or tokens is checked as before: a group

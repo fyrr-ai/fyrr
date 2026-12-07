@@ -22,7 +22,7 @@ use crate::limits::{check_digest, check_id};
 use crate::version::{Contract, SchemaVersion};
 
 /// The version of the serving head and the history cut.
-pub const PUBLICATION_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 1);
+pub const PUBLICATION_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 2);
 /// The version of the content manifest.
 pub const MANIFEST_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
 /// The version of the policy artifact.
@@ -486,6 +486,10 @@ pub struct ServingHead {
     /// sequence; the incarnation tells its publications apart from the old
     /// ones.
     pub incarnation: String,
+    /// Whether the identity it names has a recovery gate that is not
+    /// accepted, so a worker learns it without reading the identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovering: bool,
 }
 
 /// Points at a content publication manifest.

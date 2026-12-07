@@ -415,3 +415,187 @@ pub(crate) fn marker_row(
         .collect();
     RecordBatch::try_new(schema, columns).map_err(|_| WriterError::ChangedRowsInvalid)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sync source's row tokens are the hashes of `<source>:<token>` and
+    /// `container:<source>:<id>`, which a recovery's closed identity tells
+    /// apart by their prefix; a fixed source's are the tokens as written.
+    #[test]
+    fn a_sync_source_scopes_its_row_tokens_by_its_id() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='tokens'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [identity]\nhashing_key={env='PATH'}\n\
+             [[sources]]\nid='drive'\ntype='test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\n\
+             [[sources]]\nid='notes'\ntype='test'\npermissions='fixed'\nreaders=['staff']\n",
+        )
+        .unwrap()
+        .config;
+        let hash = |text: &str| fyrr_reader::storage::hash_principal(&config, "tok", text).unwrap();
+        let hasher = fyrr_reader::storage::Hasher::new(&config);
+        for token in ["usr:alice", "grp:eng", "staff", "drive:usr:alice", ""] {
+            let sync = SourceTokens::new(&config, &hasher, "drive");
+            assert_eq!(sync.token(token).unwrap(), hash(&format!("drive:{token}")));
+            assert_eq!(
+                reader_token(&config, "drive", token).unwrap(),
+                hash(&format!("drive:{token}"))
+            );
+            assert_eq!(
+                container_token(&config, "drive", token).unwrap(),
+                hash(&format!("container:drive:{token}"))
+            );
+            let fixed = SourceTokens::new(&config, &hasher, "notes");
+            assert_eq!(fixed.token(token).unwrap(), hash(token));
+        }
+        assert_eq!(
+            permission_readers(&config, "drive", &["usr:a".into()], &["f1".into()]).unwrap(),
+            {
+                let mut both = vec![hash("drive:usr:a"), hash("container:drive:f1")];
+                both.sort();
+                both
+            }
+        );
+    }
+
+    /// The code of a source file before its inline test module. An
+    /// out-of-line `mod tests;` hides nothing after it.
+    fn production(text: &str) -> &str {
+        text.split("#[cfg(test)]\nmod tests {").next().unwrap()
+    }
+
+    /// The names of the string constants of `code` that hold the token domain.
+    fn domain_constants(code: &str) -> impl Iterator<Item = String> + '_ {
+        let constant =
+            regex::Regex::new(r#"(?:const|static)\s+(\w+)\s*:\s*&(?:'static\s+)?str\s*=\s*"tok""#)
+                .unwrap();
+        constant
+            .captures_iter(code)
+            .map(|captures| captures[1].to_owned())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// The function around each use in `code` of the token domain, the literal
+    /// or one of the constants `names` that hold it, their definitions aside.
+    fn domain_uses(code: &str, names: &BTreeSet<String>) -> Vec<String> {
+        let function = regex::Regex::new(r"\bfn\s+(\w+)").unwrap();
+        let definition =
+            regex::Regex::new(r#"(?:const|static)\s+\w+\s*:\s*&(?:'static\s+)?str\s*=\s*"tok""#)
+                .unwrap();
+        let mut pattern = String::from(r#""tok""#);
+        for name in names {
+            pattern.push_str(&format!(r"|\b{name}\b"));
+        }
+        let defined: Vec<_> = definition.find_iter(code).map(|m| m.range()).collect();
+        regex::Regex::new(&pattern)
+            .unwrap()
+            .find_iter(code)
+            .filter(|found| !defined.iter().any(|range| range.contains(&found.start())))
+            .map(|found| {
+                function
+                    .captures_iter(&code[..found.start()])
+                    .last()
+                    .map_or_else(String::new, |captures| captures[1].to_owned())
+            })
+            .collect()
+    }
+
+    /// A use of the token domain through a constant is found where it is
+    /// used, in the function that uses it.
+    #[test]
+    fn a_token_domain_in_a_constant_is_found_where_it_is_used() {
+        let text = "const DOMAIN: &str = \"tok\";\n\
+                    fn hidden(c: &Config) { hash(c, DOMAIN, \"x\") }\n\
+                    #[cfg(test)]\nmod tests;\n\
+                    fn plain(c: &Config) { hash(c, \"tok\", \"y\") }\n\
+                    #[cfg(test)]\nmod tests {\n\
+                    fn in_a_test(c: &Config) { hash(c, \"tok\", \"z\") }\n}\n";
+        let code = production(text);
+        let names = domain_constants(code).collect();
+        assert_eq!(domain_uses(code, &names), ["hidden", "plain"]);
+    }
+
+    /// Every function outside tests that hashes a reader token, and how many
+    /// times. A new one must be reviewed against the recovery gate: the
+    /// closed identity drops an operator's reader by the prefixes of
+    /// [`a_sync_source_scopes_its_row_tokens_by_its_id`], so a sync row token
+    /// of any other form would be readable through it. Then add it here.
+    #[test]
+    fn reader_tokens_are_hashed_only_where_reviewed() {
+        let allowed: BTreeMap<(&str, &str), usize> = [
+            // `SourceTokens`: a sync row's readers and containers.
+            (("fyrr-writer/src/apply/row_state.rs", "token"), 1),
+            (("fyrr-writer/src/apply/row_state.rs", "container_token"), 1),
+            // A fixed source's configured readers.
+            (("fyrr-writer/src/commit.rs", "fixed_grants"), 1),
+            // The stdio subject's readers.
+            (
+                ("fyrr-writer/src/commit/namespace.rs", "configured_identity"),
+                1,
+            ),
+            // Directory users and groups: `usr:` and `grp:keycloak:`, and an
+            // estimate of the shapes of a published snapshot.
+            (("fyrr-writer/src/directory_pull.rs", "keycloak"), 2),
+            (("fyrr-writer/src/directory_pull.rs", "keycloak_users"), 1),
+            (
+                ("fyrr-writer/src/directory_pull.rs", "least_snapshot_bytes"),
+                2,
+            ),
+            // The operators' readers, and the closed identity's literal ones.
+            (("fyrr-writer/src/membership.rs", "operator_grants"), 1),
+            (("fyrr-writer/src/membership.rs", "closed"), 1),
+            // SCIM users and groups: `usr:` and `grp:scim:`.
+            (("fyrr-writer/src/scim.rs", "snapshot"), 2),
+        ]
+        .into_iter()
+        .collect();
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let mut sources = BTreeMap::new();
+        let mut pending = vec![crates.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let path = entry.unwrap().path();
+                let relative = path.strip_prefix(crates).unwrap().to_string_lossy();
+                if path.is_dir() {
+                    // Sources only: no tests, no build output.
+                    let skipped = ["tests", "target", "benches", "examples"];
+                    if !skipped.iter().any(|name| path.ends_with(name)) {
+                        pending.push(path);
+                    }
+                    continue;
+                }
+                if !relative.contains("/src/")
+                    || path.extension().is_none_or(|e| e != "rs")
+                    || path.file_name().is_some_and(|name| name == "tests.rs")
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let code = production(&text).to_owned();
+                sources.insert(relative.replace('\\', "/"), code);
+            }
+        }
+        // A constant may be used in another file than its own.
+        let names: BTreeSet<String> = sources
+            .values()
+            .flat_map(|code| domain_constants(code))
+            .collect();
+        let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for (file, code) in &sources {
+            for function in domain_uses(code, &names) {
+                *found.entry((file.clone(), function)).or_default() += 1;
+            }
+        }
+        let found: BTreeMap<(&str, &str), usize> = found
+            .iter()
+            .map(|((file, function), count)| ((file.as_str(), function.as_str()), *count))
+            .collect();
+        assert_eq!(found, allowed);
+    }
+}
