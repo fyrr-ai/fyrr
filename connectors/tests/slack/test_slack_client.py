@@ -103,3 +103,22 @@ def test_slack_one_fake_runs_over_http(slack, monkeypatch):
         assert len(history(client, channel, 0, slack.clock + 1_000_000)) == 1
     finally:
         fake.close()
+
+
+def test_an_impatient_call_waits_three_seconds_to_connect_and_ten_to_read(slack, monkeypatch):
+    from fyrr_connectors import _http
+    from fyrr_connectors.slack import client
+
+    seen = []
+    original = _http.response
+
+    def response(*args, timeout=(10, 30), **kwargs):
+        seen.append(timeout)
+        return original(*args, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(_http, "response", response)
+    api = client.Client(slack.origin, slack.token)
+    api.get("auth.test")
+    api.patient = False
+    api.get("auth.test")
+    assert seen == [(10, 30), (3, 10)]

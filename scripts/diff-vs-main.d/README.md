@@ -117,6 +117,8 @@ required = true               # and needs: the run fails without it (so main aga
 name = "writer maintain"
 host = "commit"               # worker (default: has the source files), commit, or copy
 run = ["writer", "maintain"]  # the CLI, with `$VAR`s; `bin = "reader"` for the reader-only build
+connector = "base"            # the base checkout's connectors (Python) on both sides: an
+                              # upgrade, with state the base wrote before the head runs
 env = { FYRR_TEST_KEY = "..." }  # more environment for this step's process and its `$VAR`s,
                               # such as another key for `writer keys` between two requests
 input = { epoch = 1, content = [...] }   # input.json of the `incremental` test provider:

@@ -164,6 +164,8 @@ class Slack(Connector[Settings, Scope]):
         return result
 
     def _change(self, channel, kind, stamp, messages):
+        """The change of a window or a thread. A window's messages were
+        rendered when they were parsed (`_messages`) and are taken as they are."""
         identity = root(self.identity.workspace, channel.id, kind, stamp)
         try:
             rendered = render.document(
@@ -175,6 +177,7 @@ class Slack(Connector[Settings, Scope]):
                 self._name,
                 self.labels,
                 self.context.limits.document_max_bytes,
+                as_is=kind == "window",
             )
         except render.InvalidDocument:
             return Upsert(

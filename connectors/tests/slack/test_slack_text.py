@@ -1,0 +1,64 @@
+"""Window text rendered once, and what that changes."""
+
+from fyrr_connectors.connector import Limits
+from fyrr_connectors.slack.connector import root
+from fyrr_connectors.slack.feeds import timestamp
+
+
+def bodies(published):
+    return "\n".join(
+        section["text"]
+        for change in published.values()
+        for section in change.get("sections", [])
+        if ":window:" in change["root_id"]
+    )
+
+
+def test_a_typed_entity_and_a_typed_mention_are_indexed_as_typed(slack, slack_index):
+    slack.post(text="a &amp;lt; b, &lt;@U001&gt; and <@U001>")
+    slack_index.sync()
+    assert bodies(slack_index.published) == "a &lt; b, <@U001> and @Fixture author"
+
+
+def test_typed_mentions_within_the_bound_as_typed_are_published(slack, slack_index):
+    """Six typed `<@U001>` are 42 bytes as typed and 90 rendered as mentions:
+    with a 64-byte bound the window is published as typed, where rendering
+    them twice quarantined it."""
+    slack_index.limits = Limits(max_rows=100, max_bytes=1 << 20, document_max_bytes=64)
+    slack.post(text="Příliš žluťoučký kůň")
+    slack.post(text="&lt;@U001&gt;" * 6, seconds=600)
+    slack_index.sync()
+    assert bodies(slack_index.published) == "Příliš žluťoučký kůň\n" + "<@U001>" * 6
+
+
+def test_a_stale_replacement_keeps_the_old_window_in_the_listing(slack, slack_index):
+    """The old window's first message is deleted and its replacement published;
+    the replacement then goes stale (the mentioned user's name changes): the
+    listing keeps the old window, as long as its replacement is not current."""
+    slack.user("U002", profile={"display_name": "A &amp;lt; B"})
+    first = slack.post(text="Old root", seconds=1)["ts"]
+    slack.post(text="<@U002>", seconds=10)
+    for _ in range(8):
+        slack.post(text="More recent window", seconds=600)
+    slack_index.sync()
+    old = root("T001", "C001", "window", timestamp(first))
+    slack.remove("C001", first)
+    slack.clock += 86400 * 1_000_000
+    slack_index.sync()
+    slack.user("U002", profile={"display_name": "A &amp;amp;lt; B"})
+    assert old in slack_index.listing()
+
+
+def test_a_thread_is_rendered_once_from_its_raw_messages(slack, slack_index):
+    """A thread's messages come raw from its read and are rendered once by its
+    document: an entity is unescaped once and a mention named."""
+    parent = slack.post(text="Parent &amp;lt; p", reply_count=1)
+    slack.post(text="Reply &amp;lt; r and <@U001>", thread=parent["ts"], seconds=1)
+    slack_index.sync()
+    texts = [
+        section["text"]
+        for change in slack_index.published.values()
+        if ":thread:" in change["root_id"]
+        for section in change["sections"]
+    ]
+    assert texts == ["Parent &lt; p", "Reply &lt; r and @Fixture author"]

@@ -1,0 +1,61 @@
+# Slack (#930): six typed mentions are 42 bytes as typed and 90 rendered as
+# mentions. With a 64-byte bound, main quarantines the window; rendered once it
+# is published as typed.
+
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_SLACK_TOKEN = "xoxp-synthetic-only" }
+config = { all = "[writer]\ndocument_max_bytes = '64B'\n" }
+
+[fixture.fake]
+script = "slack/fake_slack.py"
+source = """
+[[sources]]
+id = "slack"
+type = "slack"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+workspace_id = "T001"
+token = { env = "FYRR_TEST_SLACK_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+include = ["*"]
+"""
+
+[[expect]]
+match = '^(first sync|commit the first sync|repeat sync without source changes|commit repeated sync) \| '
+why = "as typed the window fits the bound and is published, where main quarantines it rendered twice"
+required = true
+
+[[step]]
+name = "post plain control and six escaped mentions"
+snapshot = false
+fake = [
+  { op = "post", args = { text = "Příliš žluťoučký kůň", seconds = 1 } },
+  { op = "post", args = { text = "&lt;@U001&gt;&lt;@U001&gt;&lt;@U001&gt;&lt;@U001&gt;&lt;@U001&gt;&lt;@U001&gt;", seconds = 600 } },
+]
+
+[[step]]
+name = "first sync"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the first sync"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "repeat sync without source changes"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit repeated sync"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['auxiliary\.idx$']

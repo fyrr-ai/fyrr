@@ -1,0 +1,85 @@
+# Slack (#930), the bound case of #874: with a 64-byte document bound, a
+# window as typed (103 bytes) is over it and rendered twice (28 bytes) within
+# it. Rendered once (owner, 6 Dec: no fallback to rendering twice), the window
+# is quarantined where main publishes it; after its first message is deleted
+# and the second edited, it is published as typed. Declared, every difference.
+
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_SLACK_TOKEN = "xoxp-synthetic-only" }
+config = { all = "[writer]\ndocument_max_bytes = '64B'\n" }
+
+[fixture.fake]
+script = "slack/fake_slack.py"
+source = """
+[[sources]]
+id = "slack"
+type = "slack"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+workspace_id = "T001"
+token = { env = "FYRR_TEST_SLACK_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+include = ["*"]
+"""
+
+[[expect]]
+match = '^(first sync|commit the first sync|second sync|commit the second sync|listing|commit the listing) \| '
+why = "rendered once, the window is quarantined over the bound where main publishes it rendered twice; then published as typed"
+required = true
+
+[[step]]
+name = "a window whose single render is over the bound"
+snapshot = false
+fake = [
+  { op = "post", args = { text = "&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;abc", seconds = 1 } },
+  { op = "post", args = { text = "&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;&amp;lt;", seconds = 10 } },
+]
+
+[[step]]
+name = "first sync"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the first sync"
+host = "commit"
+run = ["writer", "commit"]
+# The reader warms the index in the background: its reads depend on timing.
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "the first message deleted, the second edited"
+snapshot = false
+fake = [
+  { op = "remove", args = { channel = "C001", ts = "1767225601.000000" } },
+  { op = "edit", args = { channel = "C001", ts = "1767225611.000000", text = "&amp;lt;&amp;lt; edited" } },
+]
+
+[[step]]
+name = "second sync"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the second sync"
+host = "commit"
+run = ["writer", "commit"]
+# The reader warms the index in the background: its reads depend on timing.
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "listing"
+run = ["writer", "sync", "slack", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "commit the listing"
+host = "commit"
+run = ["writer", "commit"]
+# The reader warms the index in the background: its reads depend on timing.
+ignore_requests = ['auxiliary\.idx$']
