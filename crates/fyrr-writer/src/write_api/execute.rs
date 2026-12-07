@@ -319,6 +319,7 @@ pub(super) async fn execute(
         room,
         gate,
         cache,
+        spent,
         turn,
     } = held;
     let requested = match &body.settings {
@@ -391,9 +392,25 @@ pub(super) async fn execute(
     let anything = existing.is_none() || requested.is_some() || !added.is_empty();
     let mut request = check(config, existing.as_ref(), settings, added, body).await?;
     turn.touches(touches(anything, &request.changes));
+    // Other requests prepare meanwhile: the cache is this request's only
+    // while it embeds.
+    let mut embedding = WriterEmbedding::open_shared(&request.config, API_SOURCE_ID, cache, spent)?;
     let head = match existing {
         Some(head) if request.added.is_empty() => head,
-        existing => publish_settings(&request, existing).await?,
+        existing => {
+            // A request that creates the namespace or adds attributes embeds its
+            // texts before it publishes that: one whose texts cannot be embedded
+            // (its spend refused, the provider failing) publishes nothing. Its
+            // rows then take these vectors: no call follows the publication.
+            let calls = crate::prepare::texts_to_embed(
+                &request.config,
+                &api_source(),
+                &request.changes,
+                &request.attributes,
+            )?;
+            embedding.embed_ahead(&calls).await?;
+            publish_settings(&request, existing).await?
+        }
     };
     let changes = std::mem::take(&mut request.changes);
     let attributes = std::mem::take(&mut request.attributes);
@@ -407,9 +424,6 @@ pub(super) async fn execute(
     }
     let envelope_id = new_id()?;
     let revision = format!("rev-{}", &envelope_id[4..20]);
-    // Other requests prepare meanwhile: the cache is this request's only
-    // while it embeds.
-    let mut embedding = WriterEmbedding::open_shared(config, API_SOURCE_ID, cache)?;
     let staged = Arc::<Staged>::default();
     let published = async {
         let envelope = crate::prepare::atomic(

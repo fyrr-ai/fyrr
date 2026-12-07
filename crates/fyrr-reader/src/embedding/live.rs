@@ -142,7 +142,7 @@ impl EmbeddingClient {
     }
     /// This client charges its calls to `spent`, which other clients share.
     #[must_use]
-    pub(crate) fn charging(mut self, spent: Arc<AtomicU64>) -> Self {
+    pub fn charging(mut self, spent: Arc<AtomicU64>) -> Self {
         self.reserved = spent;
         self
     }

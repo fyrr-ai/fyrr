@@ -100,25 +100,8 @@ pub(super) async fn stage(
     }
     // Each change is judged once, as it is written: the texts it sends to embed
     // and the rows it writes follow the same verdict.
-    let verdicts: Vec<_> = changes
-        .iter()
-        .map(|change| match change {
-            ContentChange::Write(change, _) => quarantine_reason(config, source, change),
-            ContentChange::Present(_) | ContentChange::Where(_) => None,
-        })
-        .collect();
-    let embedding_texts = changes
-        .iter()
-        .zip(&verdicts)
-        .filter_map(|(change, verdict)| match change {
-            ContentChange::Write(change, _) if verdict.is_none() => Some(change),
-            ContentChange::Write(..) | ContentChange::Present(_) | ContentChange::Where(_) => None,
-        })
-        .filter(|change| change.op == ChangeOp::Upsert)
-        .flat_map(|change| change.sections.iter())
-        .filter(|section| section.vector.is_none())
-        .flat_map(|section| crate::chunk::chunks(&section.text))
-        .collect::<Vec<_>>();
+    let verdicts = verdicts(config, source, &changes);
+    let embedding_texts = section_texts(&changes, &verdicts);
     let mut embedded = cache.embed(&embedding_texts).await?.into_iter();
     let filled;
     let attributes = if config
@@ -201,15 +184,77 @@ struct RowColumns {
     /// The typed columns of a connector's rows; an API request brings its own.
     typed: Option<AttributeColumns>,
 }
-/// `attributes` with each vector attribute that names a source attribute given,
-/// for every row that has none and a source value, the embedding of the value.
-async fn embed_sources(
+/// Why each change is quarantined, if it is: what [`stage`] judges it by.
+fn verdicts(
     config: &Config,
-    cache: &mut WriterEmbedding,
-    attributes: &[(String, ArrayRef)],
-) -> Result<Vec<(String, ArrayRef)>> {
+    source: &fyrr_core::config::SourceConfig,
+    changes: &[ContentChange],
+) -> Vec<Option<&'static str>> {
+    changes
+        .iter()
+        .map(|change| match change {
+            ContentChange::Write(change, _) => quarantine_reason(config, source, change),
+            ContentChange::Present(_) | ContentChange::Where(_) => None,
+        })
+        .collect()
+}
+
+/// The texts of the sections without a vector of the upserts that are not
+/// quarantined, chunk by chunk: what [`stage`] embeds of the documents.
+fn section_texts<'a>(changes: &'a [ContentChange], verdicts: &[Option<&str>]) -> Vec<&'a str> {
+    changes
+        .iter()
+        .zip(verdicts)
+        .filter_map(|(change, verdict)| match change {
+            ContentChange::Write(change, _) if verdict.is_none() => Some(change),
+            ContentChange::Write(..) | ContentChange::Present(_) | ContentChange::Where(_) => None,
+        })
+        .filter(|change| change.op == ChangeOp::Upsert)
+        .flat_map(|change| change.sections.iter())
+        .filter(|section| section.vector.is_none())
+        .flat_map(|section| crate::chunk::chunks(&section.text))
+        .collect()
+}
+
+/// The texts that [`stage`] embeds for `changes` and `attributes`, in the
+/// calls it makes: the sections, then each vector attribute filled from a
+/// source. For a caller that embeds them before, as [`stage`] would.
+pub(crate) fn texts_to_embed<'a>(
+    config: &Config,
+    source: &fyrr_core::config::SourceConfig,
+    changes: &'a [ContentChange],
+    attributes: &'a [(String, ArrayRef)],
+) -> Result<Vec<Vec<&'a str>>> {
+    let mut calls = vec![section_texts(changes, &verdicts(config, source, changes))];
+    for unfilled in unfilled(config, attributes)? {
+        let strings = attributes[unfilled.from].1.as_any();
+        let strings = strings.downcast_ref::<StringArray>();
+        let strings = strings.ok_or(WriterError::PreparedRowsInvalid)?;
+        calls.push(
+            unfilled
+                .missing
+                .iter()
+                .map(|&row| strings.value(row))
+                .collect(),
+        );
+    }
+    Ok(calls)
+}
+
+/// A vector attribute that names a source attribute and has rows to embed.
+struct Unfilled {
+    /// Where it is, and its source, among the attributes.
+    at: usize,
+    from: usize,
+    dimensions: u32,
+    /// The rows that have no vector and a source value.
+    missing: Vec<usize>,
+}
+
+/// Each vector attribute that names a source attribute and has rows to embed.
+fn unfilled(config: &Config, attributes: &[(String, ArrayRef)]) -> Result<Vec<Unfilled>> {
     use arrow_array::Array as _;
-    let mut filled = attributes.to_vec();
+    let mut unfilled = Vec::new();
     for (name, spec) in &config.namespace.settings.vectors {
         let Some(source) = &spec.from else {
             continue;
@@ -219,8 +264,11 @@ async fn embed_sources(
             continue;
         };
         let (Some(texts), Some(current)) = (
-            filled[from].1.as_any().downcast_ref::<StringArray>(),
-            filled[at].1.as_any().downcast_ref::<FixedSizeListArray>(),
+            attributes[from].1.as_any().downcast_ref::<StringArray>(),
+            attributes[at]
+                .1
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>(),
         ) else {
             return Err(WriterError::PreparedRowsInvalid);
         };
@@ -229,9 +277,43 @@ async fn embed_sources(
                 current.is_null(row) && texts.is_valid(row) && !texts.value(row).is_empty()
             })
             .collect();
-        if missing.is_empty() {
-            continue;
+        if !missing.is_empty() {
+            unfilled.push(Unfilled {
+                at,
+                from,
+                dimensions: spec.dimensions,
+                missing,
+            });
         }
+    }
+    Ok(unfilled)
+}
+
+/// `attributes` with each vector attribute that names a source attribute given,
+/// for every row that has none and a source value, the embedding of the value.
+async fn embed_sources(
+    config: &Config,
+    cache: &mut WriterEmbedding,
+    attributes: &[(String, ArrayRef)],
+) -> Result<Vec<(String, ArrayRef)>> {
+    use arrow_array::Array as _;
+    let mut filled = attributes.to_vec();
+    for Unfilled {
+        at,
+        from,
+        dimensions,
+        missing,
+    } in unfilled(config, attributes)?
+    {
+        let (Some(texts), Some(current)) = (
+            attributes[from].1.as_any().downcast_ref::<StringArray>(),
+            attributes[at]
+                .1
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>(),
+        ) else {
+            return Err(WriterError::PreparedRowsInvalid);
+        };
         let inputs: Vec<&str> = missing.iter().map(|&row| texts.value(row)).collect();
         let vectors = cache.embed(&inputs).await?;
         if vectors.len() != missing.len() {
@@ -249,7 +331,7 @@ async fn embed_sources(
         }
         let column = nullable_vector_column(
             config.namespace.settings.dense_element,
-            spec.dimensions,
+            dimensions,
             rows.iter().map(Option::as_deref),
         );
         filled[at].1 = column;
@@ -755,7 +837,8 @@ mod tests {
             "sections": [{"text": "text", "location": {"kind": "heading", "label": "a"}}],
         }))
         .unwrap();
-        let mut cache = WriterEmbedding::open_shared(&config, "files", Arc::default()).unwrap();
+        let mut cache =
+            WriterEmbedding::open_shared(&config, "files", Arc::default(), Arc::default()).unwrap();
         let changes = vec![ContentChange::Write(Box::new(change), None)];
         let refused = stage(
             &config,
@@ -786,7 +869,8 @@ mod tests {
             serde_json::json!({"summary": {"dimensions": 8, "from": "title"}}),
         )
         .unwrap();
-        let mut cache = WriterEmbedding::open_shared(&config, "_api", Arc::default()).unwrap();
+        let mut cache =
+            WriterEmbedding::open_shared(&config, "_api", Arc::default(), Arc::default()).unwrap();
         let attributes: Vec<(String, ArrayRef)> = vec![
             ("summary".into(), Arc::new(StringArray::from(vec!["x"]))),
             ("title".into(), Arc::new(StringArray::from(vec!["text"]))),

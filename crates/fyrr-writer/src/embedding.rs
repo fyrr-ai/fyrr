@@ -24,6 +24,8 @@ pub(crate) struct WriterEmbedding {
     element: DenseElement,
     client: Option<EmbeddingClient>,
     cap: Option<u64>,
+    /// What the calls of the scope reserve, when other requests share its limit.
+    spent: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// The cache of the scope, opened at once or, when other requests of the
     /// process share it, at the first text to embed.
     local: Option<LocalCache>,
@@ -31,6 +33,10 @@ pub(crate) struct WriterEmbedding {
     shared: Option<(PathBuf, Arc<tokio::sync::Mutex<()>>)>,
     /// The turn on a shared cache, from its opening until [`Self::release`].
     turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// The calls made ahead ([`Self::embed_ahead`]), in order: the texts of each
+    /// and the vectors it gave, which the same call of [`Self::embed`] gives
+    /// again without a look at the cache or the provider.
+    ahead: VecDeque<(Vec<String>, Vec<Vec<f32>>)>,
     pub hits: u64,
     pub misses: u64,
     pub stats: ProviderStats,
@@ -59,13 +65,16 @@ impl WriterEmbedding {
     /// process use too: the cache is opened, and `lock` taken until
     /// [`Self::release`], only once there is a text to embed. A request whose
     /// rows bring their vectors never waits for one that embeds.
+    /// Their calls are charged to `spent` too: the spend limit is theirs together.
     pub(crate) fn open_shared(
         config: &Config,
         source: &str,
         lock: Arc<tokio::sync::Mutex<()>>,
+        spent: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Self> {
         let mut opened = Self::unopened(config, source)?;
         opened.shared = opened.shared.take().map(|(root, _)| (root, lock));
+        opened.spent = Some(spent);
         Ok(opened)
     }
 
@@ -142,6 +151,8 @@ impl WriterEmbedding {
             element: config.namespace.settings.dense_element,
             client: None,
             cap,
+            spent: None,
+            ahead: VecDeque::new(),
             local: None,
             shared: Some((local, Arc::default())),
             turn: None,
@@ -152,6 +163,13 @@ impl WriterEmbedding {
     }
 
     pub(crate) async fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if let Some((made, _)) = self.ahead.front()
+            && made.len() == texts.len()
+            && made.iter().zip(texts).all(|(made, text)| made == text)
+            && let Some((_, vectors)) = self.ahead.pop_front()
+        {
+            return Ok(vectors);
+        }
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -192,7 +210,7 @@ impl WriterEmbedding {
         }
         let missing = missing.into_iter().collect::<Vec<_>>();
         for batch in missing.chunks(self.config.batch_size as usize) {
-            let client = initialize_client(&self.config, self.cap, &mut self.client)?;
+            let client = initialize_client(&self.config, self.cap, &self.spent, &mut self.client)?;
             let input = batch.iter().map(|(_, text)| *text).collect::<Vec<_>>();
             let embedded = client
                 .embed(&input, Role::Document, &mut self.stats)
@@ -217,13 +235,30 @@ impl WriterEmbedding {
             .collect()
     }
 
+    /// Makes `calls` of [`Self::embed`] now, as they will be made later, with
+    /// their looks at the cache, calls of the provider and writes to the cache,
+    /// and keeps what each gave: the later calls of the same texts, in the same
+    /// order, give it again and do nothing else, whatever the cache holds by then.
+    pub(crate) async fn embed_ahead(&mut self, calls: &[Vec<&str>]) -> Result<()> {
+        let mut made = Vec::with_capacity(calls.len());
+        for texts in calls {
+            let vectors = self.embed(texts).await?;
+            made.push((
+                texts.iter().map(|text| (*text).to_owned()).collect(),
+                vectors,
+            ));
+        }
+        self.ahead.extend(made);
+        Ok(())
+    }
+
     /// Verify the provider even when all documents are unchanged or cached.
     /// Without one, every document brings its vector and there is nothing to verify.
     pub(crate) async fn start(&mut self) -> Result<()> {
         if self.config.endpoint.is_empty() {
             return Ok(());
         }
-        initialize_client(&self.config, self.cap, &mut self.client)?
+        initialize_client(&self.config, self.cap, &self.spent, &mut self.client)?
             .verify_model(&mut self.stats)
             .await
             .map_err(WriterError::from)
@@ -233,6 +268,7 @@ impl WriterEmbedding {
 fn initialize_client<'a>(
     config: &EmbeddingConfig,
     cap: Option<u64>,
+    spent: &Option<Arc<std::sync::atomic::AtomicU64>>,
     slot: &'a mut Option<EmbeddingClient>,
 ) -> Result<&'a EmbeddingClient> {
     match slot {
@@ -252,7 +288,11 @@ fn initialize_client<'a>(
             if spend.limit_microusd < spend.max_call_microusd {
                 return Err(WriterError::EmbeddingSpendLimitExceeded);
             }
-            Ok(slot.insert(EmbeddingClient::new(&config, None).map_err(WriterError::from)?))
+            let client = EmbeddingClient::new(&config, None).map_err(WriterError::from)?;
+            Ok(slot.insert(match spent {
+                Some(spent) => client.charging(spent.clone()),
+                None => client,
+            }))
         }
     }
 }
@@ -601,8 +641,11 @@ mod tests {
         .unwrap()
         .config;
         let lock = Arc::new(tokio::sync::Mutex::new(()));
-        let mut first = WriterEmbedding::open_shared(&config, "_api", lock.clone()).unwrap();
-        let mut beside = WriterEmbedding::open_shared(&config, "_api", lock).unwrap();
+        let spent = Arc::default();
+        let mut first =
+            WriterEmbedding::open_shared(&config, "_api", lock.clone(), Arc::clone(&spent))
+                .unwrap();
+        let mut beside = WriterEmbedding::open_shared(&config, "_api", lock, spent).unwrap();
         let (root, _) = first.shared.clone().unwrap();
         // The text is cached: no provider is asked.
         let key = cache_key(&config.embedding, "cached", Role::Document);
@@ -642,11 +685,14 @@ mod tests {
     fn a_cache_directory_others_may_read_is_refused() {
         let scratch = Scratch::new();
         let config = scratch_config(&scratch, "endpoint=''");
-        let opened = WriterEmbedding::open_shared(&config, "source", Arc::default()).unwrap();
+        let opened =
+            WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
+                .unwrap();
         let (scope, _) = opened.shared.clone().unwrap();
         fs::set_permissions(&scope, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            WriterEmbedding::open_shared(&config, "source", Arc::default()).unwrap_err(),
+            WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
+                .unwrap_err(),
             WriterError::EmbeddingLocalCacheConfigurationInvalid
         );
     }
@@ -691,7 +737,8 @@ mod tests {
         let scratch = Scratch::new();
         let config = scratch_config(&scratch, "endpoint=''");
         assert_eq!(
-            WriterEmbedding::open_shared(&config, "source", Arc::default()).unwrap_err(),
+            WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
+                .unwrap_err(),
             WriterError::EmbeddingSpendConfigurationInvalid
         );
     }
